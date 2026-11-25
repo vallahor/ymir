@@ -322,17 +322,28 @@ pub const Client = struct {
         action: ScoutAction,
         deadline: u64,
     ) Allocator.Error!ScoutReply {
-        const late: ScoutReply = .{ .failed = .{
-            .status = .timeout,
-            .detail = "navigation deadline reached",
-        } };
-        const clock = client.options.clock;
-        if (clock.monotonic_ns() >= deadline) return late;
         if (!client.mutex.tryLock()) return .{ .failed = .{
             .status = .busy,
             .detail = "language server is in use; bounded scout did not wait",
         } };
         defer client.mutex.unlock(client.options.io);
+        return client.scout_locked(arena, table, doc, action, deadline);
+    }
+
+    pub fn scout_locked(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        doc: ScoutDocument,
+        action: ScoutAction,
+        deadline: u64,
+    ) Allocator.Error!ScoutReply {
+        const late: ScoutReply = .{ .failed = .{
+            .status = .timeout,
+            .detail = "exploration deadline reached",
+        } };
+        const clock = client.options.clock;
+        if (clock.monotonic_ns() >= deadline) return late;
         if (doc.bytes.len > 256 * 1024 or !std.fs.path.isAbsolute(doc.path)) return .{ .failed = .{
             .status = .@"error",
             .detail = "file is not bounded regular source",
@@ -391,9 +402,16 @@ pub const Client = struct {
             );
         };
         const response = reply catch |err| switch (err) {
+            error.RelationLimit => return .{ .failed = .{
+                .status = .@"error", .detail = "relation response exceeds bounded parse limit",
+            } },
             error.OutOfMemory => return error.OutOfMemory,
             else => |why| {
-                const line = try client.broken(arena, index, why, method, client.options.request_ns);
+                const line = if (try request_failure(arena, why, method, client.options.request_ns))
+                    |detail| report: {
+                        client.drop(index);
+                        break :report detail;
+                    } else try client.broken(arena, index, why, method, client.options.request_ns);
                 if (clock.monotonic_ns() >= deadline) return late;
                 return .{ .failed = .{ .status = .@"error", .detail = line } };
             },
@@ -409,7 +427,9 @@ pub const Client = struct {
                 };
                 break :result .{ .ready = .{ .value = v, .changed = changed.items } };
             },
-            .rejected => |why| .{ .failed = .{ .status = .@"error", .detail = why } },
+            .rejected => |why| .{ .failed = .{
+                .status = .@"error", .detail = try arena.print("{s}: {s}", .{ method, why }),
+            } },
         };
     }
 
@@ -1832,7 +1852,10 @@ pub const Client = struct {
         reply_ns: u64,
     ) (Allocator.Error || Broken)!Reply {        return client.call_reply_bounded(
             arena, index, method, params, navigation_deadline, reply_ns, rpc.BODY_BYTES_MAX,
-        );
+        ) catch |err| switch (err) {
+            error.RelationLimit => unreachable,
+            else => |rest| return rest,
+        };
     }
 
     fn call_reply_bounded(
@@ -1844,7 +1867,7 @@ pub const Client = struct {
         navigation_deadline: u64,
         reply_ns: u64,
         result_max: usize,
-    ) (Allocator.Error || Broken)!Reply {
+    ) (Allocator.Error || Broken || error{RelationLimit})!Reply {
         const session = &client.sessions.items[index];
         const id = session.next_id;
         session.next_id += 1;
@@ -1858,11 +1881,13 @@ pub const Client = struct {
         var messages: u32 = 0;
         while (messages < MESSAGES_MAX) : (messages += 1) {
             const bytes = try client.receive_body(arena, index, deadline);
+            if (client.options.clock.monotonic_ns() >= deadline) return error.Timeout;
             if (bytes.len > result_max) {
                 if (try oversized_result(arena, bytes, id, result_max)) {
-                    return .{ .rejected = "relation response exceeds bounded parse limit" };
+                    return error.RelationLimit;
                 }
             }
+            if (client.options.clock.monotonic_ns() >= deadline) return error.Timeout;
             const message = try parse_received(arena, bytes);
             if (try client.handle(arena, index, message, deadline)) |response| {
                 if (response.id != id) continue;
@@ -1987,6 +2012,7 @@ pub const Client = struct {
         var buffer: [READ_CHUNK]u8 = undefined;
         // Each read waits for data or the deadline; the inbox caps the message size.
         while (true) {
+            if (client.options.clock.monotonic_ns() >= deadline) return error.Timeout;
             const body = session.inbox.next(arena) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadHeader, error.TooLarge => return error.BadMessage,
@@ -3432,6 +3458,7 @@ fn read_some(clock: Clock, socket: Fd, buffer: []u8, deadline: u64) Broken!usize
     if (IS_WINDOWS) return error.Closed;
     // Wait for socket data or close. If the socket is not ready, poll to the deadline.
     while (true) {
+        if (clock.monotonic_ns() >= deadline) return error.Timeout;
         const n = std.c.read(socket, buffer.ptr, buffer.len);
         if (n > 0) return @intCast(n);
         if (n == 0) return error.Closed;

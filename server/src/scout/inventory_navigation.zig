@@ -31,11 +31,12 @@ pub fn append(
     var edges: std.ArrayList(pages.Relation) = .empty;
     const base = sources.base;
     const deadline = if (client) |c| c.options.clock.monotonic_ns() +| std.time.ns_per_s else 0;
+    const locked = if (client) |c| c.mutex.tryLock() else false;
+    defer if (locked) client.?.mutex.unlock(client.?.options.io);
     for (page.items) |row| {
         if (row.kind != .file) continue;
         if (entries.items.len == FILES_MAX) break;
         const path = try Rules.join(arena, base, row.path);
-        if ((try tree.denied(arena, path)).len != 0) continue;
         const full = try @import("tree.zig").canonical(arena, tree.checkout, path);
         const quoted = std.json.fmt(full, .{});
         var entry: pages.Lsp = .{
@@ -46,7 +47,22 @@ pub fn append(
                 "lsp{{action=\"symbols\",path={f}}} after checking Settings → Code checks",
                 .{ quoted, quoted }),
         };
-        if (row.measured_files == 1) {
+        if (client != null and client.?.options.clock.monotonic_ns() >= deadline) {
+            entry.status = "timeout";
+            entry.detail = "exploration deadline reached";
+        } else if (row.measured_files == 1) {
+            if ((try tree.denied(arena, path)).len != 0 or tree.kind(path) != .file) {
+                entry.status = "blocked";
+                entry.detail = "source not admitted by scope/read policy or not bounded regular source";
+                try entries.append(arena, entry);
+                continue;
+            }
+            if (client != null and !locked) {
+                entry.status = "busy";
+                entry.detail = "language server is in use; bounded scout did not wait";
+                try entries.append(arena, entry);
+                continue;
+            }
             const configured = try config.candidates(arena, settings, path);
             if (configured.len == 0) {
                 entry.detail = "no configured language server for this file";

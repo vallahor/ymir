@@ -166,6 +166,13 @@ pub fn main(init: std.process.Init) !u8 {
                 continue;
             }
         }
+        if (std.mem.eql(u8, method, "textDocument/documentSymbol") and
+            std.mem.endsWith(u8, uri, "/symbols_error.fk"))
+        {
+            try send(arena, out, try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{f}," ++
+                "\"error\":{{\"code\":-32603,\"message\":\"bad\"}}}}", .{std.json.fmt(request_id, .{})}));
+            continue;
+        }
         const result: []const u8 = if (std.mem.eql(u8, method, "textDocument/definition"))
             try definition(arena, uri)
         else if (std.mem.eql(u8, method, "textDocument/references"))

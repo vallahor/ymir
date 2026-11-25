@@ -231,6 +231,42 @@ test "scout client: reject an oversized relation result and changed targets" {
     try expect_contains(stale.text, "rejected targets 2");
 }
 
+test "scout client: render symbols failures at the receiver" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const repo = try fixture.tmp.dir.openDir(testing.io, "ws", .{});
+    defer repo.close(testing.io);
+    var disk: DiskTree = .{ .io = testing.io, .root = repo };
+    var tree = disk.tree();
+    tree.checkout = fixture.workspace;
+    var receiver: scout_tool.Scout = .{
+        .io = testing.io, .tree = tree, .finder = fixture.line_finder.finder(),
+        .store = null, .session = "", .inventory_client = &fixture.client,
+        .inventory_settings = &fixture.table,
+    };
+    for ([_][]const u8{ "symbols_error.fk", "ended.fke" }, [_][]const u8{
+        "textDocument/documentSymbol: bad", "the server ended",
+    }) |path, detail| {
+        try repo.writeFile(testing.io, .{ .sub_path = path, .data = "fixture\n" });
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .depth = 1 }, .{});
+        const result = try receiver.call(arena, args, false);
+        try testing.expect(!result.failed);
+        try expect_contains(result.text, try arena.print("[LSP {s}: error; {s};", .{path, detail}));
+    }
+    const late = try fixture.client.scout_document(arena, &fixture.table, .{
+        .root = fixture.workspace, .path = fixture.workspace, .bytes = "",
+    }, .symbols, 0);
+    try testing.expectEqualStrings("exploration deadline reached", late.failed.detail);
+    fixture.client.mutex.lockUncancelable(testing.io);
+    defer fixture.client.mutex.unlock(testing.io);
+    try repo.writeFile(testing.io, .{ .sub_path = "unknown.txt", .data = "x" });
+    const busy = try receiver.call(arena, "{\"path\":\"unknown.txt\",\"depth\":1}", false);
+    try expect_contains(busy.text, "[LSP unknown.txt: busy; language server is in use;");
+}
+
 test "scout client: use admitted bytes when the file becomes a folder" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

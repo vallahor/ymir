@@ -32,14 +32,14 @@ pub fn fill(
     deadline: u64,
 ) Allocator.Error!void {
     const seeds = row.symbols orelse &.{};
-    const reply = try client.scout_document(arena, settings, doc, .symbols, deadline);
+    const reply = try client.scout_locked(arena, settings, doc, .symbols, deadline);
     switch (reply) {
         .failed => |f| {
             entry.status = @tagName(f.status);
             entry.detail = prefix(f.detail, 384);
             if (f.status == .busy) return;
         },
-        .ready => |v| try select_symbols(arena, entry, doc.path, v.value, seeds),
+        .ready => |v| try select_symbols(arena, entry, doc.path, v.value, seeds, client, deadline),
     }
     if (seeds.len == 0 or edges.items.len == EDGES_MAX) {
         entry.relation_status = "skipped";
@@ -61,7 +61,7 @@ pub fn fill(
                 .references => .{ .references = pos },
                 .definition => .{ .definition = pos },
             };
-            const result = try client.scout_document(arena, settings, doc, op, deadline);
+            const result = try client.scout_locked(arena, settings, doc, op, deadline);
             const value = switch (result) {
                 .ready => |v| v,
                 .failed => |f| {
@@ -81,6 +81,11 @@ pub fn fill(
                 },
             };
             for (locations, 0..) |loc, i| {
+                if (client.options.clock.monotonic_ns() >= deadline) {
+                    status = "timeout";
+                    detail = "exploration deadline reached";
+                    break :seeds_loop;
+                }
                 if (i >= TARGETS_MAX or edges.items.len == EDGES_MAX) {
                     omitted += locations.len - i;
                     break;
@@ -184,6 +189,8 @@ fn select_symbols(
     path: []const u8,
     v: Value,
     seeds: []const page.Symbol,
+    client: *Client,
+    deadline: u64,
 ) Allocator.Error!void {
     const uri = try lsp.uri_of(arena, path);
     var frames: [DEPTH_MAX]Frame = undefined;
@@ -200,6 +207,11 @@ fn select_symbols(
     var left: u32 = NODES_MAX;
     var defs: std.ArrayList(page.ServerSymbol) = .empty;
     while (depth > 0 and left > 0 and defs.items.len < SYMBOLS_MAX) {
+        if (client.options.clock.monotonic_ns() >= deadline) {
+            entry.status = "timeout";
+            entry.detail = "exploration deadline reached";
+            return;
+        }
         const f = &frames[depth - 1];
         if (f.next == f.nodes.len) {
             depth -= 1;
