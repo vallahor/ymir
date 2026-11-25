@@ -119,17 +119,12 @@ pub fn search_answer(arena: Allocator, place: Place, args_json: []const u8) Allo
         return refused(arena, "search: query is required (at most {d} bytes)", .{QUERY_MAX});
     var in: search.Sources = .empty;
     if (args.get("in")) |given| switch (given) {
-        .string => |name| in.insert(
+        .string => |name| if (name.len != 0) in.insert(
             search.Source.parse(name) orelse return unknown_source(arena, name),
         ),
-        .array => |list| for (list.items) |item| switch (item) {
-            .string => |name| in.insert(
-                search.Source.parse(name) orelse return unknown_source(arena, name),
-            ),
-            else => return .{
-                .text = "search: in is a list of source names (lessons, plans, reports)",
-                .failed = true,
-            },
+        .array => |list| for (list.items) |item| {
+            const name = if (item == .string) item.string else "";
+            in.insert(search.Source.parse(name) orelse return unknown_source(arena, name));
         },
         else => {},
     };

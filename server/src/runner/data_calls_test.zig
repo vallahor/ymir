@@ -98,3 +98,10 @@ test "db read: native bind types precede statement preparation" {
         }});
     }
 }
+
+test "lessons: native search source item is not a name" {
+    try expect_calls(&.{.{
+        .source = "return select(2, pcall(tools.search_index, {query='q',['in']={1}}))",
+        .text = "search: unknown source \"\" (lessons, plans, reports)",
+    }});
+}
