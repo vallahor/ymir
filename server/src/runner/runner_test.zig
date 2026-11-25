@@ -1135,9 +1135,10 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
         opened,
         "\"id\":1,\"method\":\"request/approval\"",
     ));
-    // request.opened and request/approval carry the same request.
-    // The mode's card: the tool in the title, the path as message and reason, once or deny.
-    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"tool\",\"reason\":\"out.txt" ++
+    // The request item's item.started, request.opened and request/approval carry the same
+    // request. The mode's card: the tool in the title, the path as message and reason, once
+    // or deny.
+    try testing.expectEqual(@as(usize, 3), count(opened, "\"kind\":\"tool\",\"reason\":\"out.txt" ++
         "\",\"title\":\"Allow write?\",\"message\":\"out.txt\",\"available_decisions\":[\"once\"" ++
         ",\"deny\"]"));
     try testing.expectEqual(@as(usize, 0), count(opened, "\"type\":\"turn.completed\""));
@@ -1152,7 +1153,8 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
     const resolved = try fixture.take();
     defer testing.allocator.free(resolved);
     try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"request.resolved\""));
-    try testing.expectEqual(@as(usize, 1), count(
+    // request.resolved and the answer of the request item's item.completed.
+    try testing.expectEqual(@as(usize, 2), count(
         resolved,
         "\"decision\":\"once\",\"author\":{\"id\":\"u_b\"",
     ));
@@ -1216,7 +1218,8 @@ test "runner: an error reply to request/approval keeps it open; request/respond 
     try run_turn(&runner);
     const resolved = try fixture.take();
     defer testing.allocator.free(resolved);
-    try testing.expectEqual(@as(usize, 1), count(resolved, "\"decision\":\"once\""));
+    // request.resolved and the answer of the request item's item.completed.
+    try testing.expectEqual(@as(usize, 2), count(resolved, "\"decision\":\"once\""));
     try testing.expect(count(resolved, "fake tool ran: write") >= 1);
     try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"turn.completed\""));
 }
@@ -1253,7 +1256,8 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
         "\":{\"session\":\"s_1\"}}");
     const cancelled = try fixture.take();
     defer testing.allocator.free(cancelled);
-    try testing.expectEqual(@as(usize, 1), count(cancelled, "\"decision\":\"cancel\""));
+    // request.resolved and the answer of the request item's item.completed.
+    try testing.expectEqual(@as(usize, 2), count(cancelled, "\"decision\":\"cancel\""));
     try testing.expectEqual(@as(usize, 1), count(cancelled, "\"status\":\"interrupted\""));
     try testing.expect(!runner.busy());
     try testing.expectEqualStrings("", runner.open_request());
@@ -1320,10 +1324,13 @@ test "runner: a policy card's Deny asks for a note, and the refusal carries the 
     try respond_json(&runner, 2, "{\"value\":\"Deny\"}");
     const denied = try fixture.take();
     defer testing.allocator.free(denied);
-    try testing.expectEqual(@as(usize, 2), count(denied, "\"options\":[\"Allow once\",\"Allow" ++
+    // The request item's item.started, request.opened and request/dialog.
+    try testing.expectEqual(@as(usize, 3), count(denied, "\"options\":[\"Allow once\",\"Allow" ++
         " for this session\",\"Always in this project\",\"Deny\"]}}"));
-    try testing.expectEqual(@as(usize, 1), count(denied, "\"decision\":{\"value\":\"Deny\"}"));
-    try testing.expectEqual(@as(usize, 2), count(denied, "\"kind\":\"input\",\"title\":\"Why" ++
+    // request.resolved and the answer of the request item's item.completed.
+    try testing.expectEqual(@as(usize, 2), count(denied, "\"decision\":{\"value\":\"Deny\"}"));
+    // The note's request item's item.started, request.opened and request/dialog.
+    try testing.expectEqual(@as(usize, 3), count(denied, "\"kind\":\"input\",\"title\":\"Why" ++
         " not? (optional: the model sees this note)\""));
     try testing.expectEqual(@as(usize, 2), count(denied, "\"method\":\"request/dialog\""));
     try testing.expectEqual(@as(usize, 0), count(denied, "fake tool refused"));
@@ -1334,7 +1341,8 @@ test "runner: a policy card's Deny asks for a note, and the refusal carries the 
     try run_turn(&runner);
     const noted = try fixture.take();
     defer testing.allocator.free(noted);
-    try testing.expectEqual(@as(usize, 1), count(
+    // request.resolved and the answer of the request item's item.completed.
+    try testing.expectEqual(@as(usize, 2), count(
         noted,
         "\"decision\":{\"value\":\" use the staging registry \"}",
     ));
@@ -1392,10 +1400,12 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     try testing.expectEqual(@as(usize, 1), count(granted, "\"method\":\"request/dialog\""));
     try testing.expectEqual(@as(usize, 0), count(granted, "\"method\":\"request/approval\""));
     // The answer is matched by its label: the four labels are exact, in this order.
-    try testing.expectEqual(@as(usize, 2), count(granted, "\"kind\":\"select\",\"title\":\"Allow" ++
+    // The request item's item.started, request.opened and request/dialog carry the card.
+    try testing.expectEqual(@as(usize, 3), count(granted, "\"kind\":\"select\",\"title\":\"Allow" ++
         " bash?\\n\\ngit push\\n\\nThe global policy asks: ask exec git push *\",\"options\":[\"" ++
         "Allow once\",\"Allow for this session\",\"Always in this project\",\"Deny\"]"));
-    try testing.expectEqual(@as(usize, 1), count(
+    // request.resolved and the answer of the request item's item.completed.
+    try testing.expectEqual(@as(usize, 2), count(
         granted,
         "\"decision\":{\"value\":\"Allow for this session\"}",
     ));
@@ -1428,7 +1438,8 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     const card = try fixture.take();
     defer testing.allocator.free(card);
     try testing.expectEqual(@as(usize, 1), count(card, "\"type\":\"request.opened\""));
-    try testing.expectEqual(@as(usize, 2), count(
+    // The request item's item.started, request.opened and request/dialog.
+    try testing.expectEqual(@as(usize, 3), count(
         card,
         "The global policy asks: ask exec npm publish *",
     ));
@@ -1449,11 +1460,13 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     try run_turn(&runner);
     const refused_card = try fixture.take();
     defer testing.allocator.free(refused_card);
-    try testing.expectEqual(@as(usize, 1), count(
+    // request.resolved and the answer of the request item's item.completed.
+    try testing.expectEqual(@as(usize, 2), count(
         refused_card,
         "\"decision\":{\"value\":\"Deny\"}",
     ));
-    try testing.expectEqual(@as(usize, 1), count(
+    // request.resolved and the answer of the request item's item.completed.
+    try testing.expectEqual(@as(usize, 2), count(
         refused_card,
         "\"decision\":{\"cancelled\":true}",
     ));
@@ -1583,7 +1596,8 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
     const card = try fixture.take();
     defer testing.allocator.free(card);
     try testing.expectEqual(@as(usize, 1), count(card, "\"type\":\"request.opened\""));
-    try testing.expectEqual(@as(usize, 2), count(card, "\"title\":\"Allow write?\""));
+    // The request item's item.started, request.opened and the call to the host.
+    try testing.expectEqual(@as(usize, 3), count(card, "\"title\":\"Allow write?\""));
     try respond(&runner, 6, "once");
     try run_turn(&runner);
     try testing.expect(!runner.busy());
@@ -3034,7 +3048,20 @@ test "runner: a call the model asked for opens its item as pending; its start re
     try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"one\""));
 }
 
-test "runner: an approval names the item of the tool call that waits on it" {
+/// The id of the first request item whose `item.started` or `item.completed` has `status`.
+fn request_item_id(lines: []const u8, status: []const u8) ![]const u8 {
+    var buffer: [64]u8 = undefined;
+    const needle = try std.mem.print(&buffer, "\"kind\":\"request\",\"status\":\"{s}\"", .{status});
+    const at = std.mem.find(u8, lines, needle) orelse return error.TestUnexpectedResult;
+    const key = "\"id\":\"";
+    const id_at = (std.mem.findLast(u8, lines[0..at], key) orelse
+        return error.TestUnexpectedResult) + key.len;
+    const id_end = id_at + (std.mem.findScalar(u8, lines[id_at..], '"') orelse
+        return error.TestUnexpectedResult);
+    return lines[id_at..id_end];
+}
+
+test "runner: an approval opens its own request item and completes it after request.resolved" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var gate = try ask_gate(fixture);
@@ -3078,14 +3105,65 @@ test "runner: an approval names the item of the tool call that waits on it" {
         lines[id_at..],
         '"',
     ) orelse return error.TestUnexpectedResult);
-    const item = try testing.allocator.print(
+    const tool_request = try testing.allocator.print(
         "\"session\":\"s_1\",\"item\":\"{s}\",\"kind\":\"tool\"",
         .{lines[id_at..id_end]},
     );
+    defer testing.allocator.free(tool_request);
+    // The request names its own item, not the tool call's.
+    const request_item = try testing.allocator.dupe(u8, try request_item_id(lines, "running"));
+    defer testing.allocator.free(request_item);
+    try testing.expect(!std.mem.eql(u8, request_item, lines[id_at..id_end]));
+    const item = try testing.allocator.print(
+        "\"session\":\"s_1\",\"item\":\"{s}\",\"kind\":\"tool\"",
+        .{request_item},
+    );
     defer testing.allocator.free(item);
-    // request.opened and request/approval both carry the item.
+    // item.started (kind request, running), request.opened and request/approval carry it.
     try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"request.opened\""));
-    try testing.expectEqual(@as(usize, 2), count(lines, item));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"kind\":\"request\",\"status\":\"running\""));
+    try testing.expectEqual(@as(usize, 3), count(lines, item));
+    try testing.expectEqual(@as(usize, 0), count(lines, tool_request));
+    var buffer: [256]u8 = undefined;
+    const started = try std.mem.print(&buffer, "\"item\":\"{s}\",\"type\":\"item.started\"", .{
+        request_item,
+    });
+    const started_at = std.mem.find(u8, lines, started) orelse return error.TestUnexpectedResult;
+    const opened = try std.mem.print(&buffer, "\"item\":\"{s}\",\"type\":\"request.opened\"", .{
+        request_item,
+    });
+    const opened_at = std.mem.find(u8, lines, opened) orelse return error.TestUnexpectedResult;
+    const asked_at = std.mem.find(u8, lines, "\"method\":\"request/approval\"") orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(started_at < opened_at);
+    try testing.expect(opened_at < asked_at);
+    const request = try testing.allocator.dupe(u8, runner.open_request());
+    defer testing.allocator.free(request);
+
+    // The answer: request.resolved names the item, then the item completes with the
+    // request's ids and the answer.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"decision\":\"once\",\"au" ++
+        "thor\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}");
+    try run_turn(&runner);
+    const answered = try fixture.take();
+    defer testing.allocator.free(answered);
+    const resolved = try std.mem.print(&buffer, "\"item\":\"{s}\",\"type\":\"request.resolved\"", .{
+        request_item,
+    });
+    const resolved_at = std.mem.find(u8, answered, resolved) orelse
+        return error.TestUnexpectedResult;
+    const completed_data = try testing.allocator.print(
+        "\"data\":{{\"request\":{{\"request\":\"{s}\",\"session\":\"s_1\",\"item\":\"{s}\",\"kind" ++
+            "\":\"tool\"}},\"answer\":{{\"request\":\"{s}\",\"decision\":\"once\",\"author\":{{\"id" ++
+            "\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}}}}",
+        .{ request, request_item, request },
+    );
+    defer testing.allocator.free(completed_data);
+    const completed_at = std.mem.find(u8, answered, completed_data) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), count(answered, "\"kind\":\"request\",\"status\":" ++
+        "\"completed\""));
+    try testing.expect(resolved_at < completed_at);
 }
 
 test "runner: a settings/write of mode and a policy rule applies both to the next decision" {
@@ -4785,7 +4863,8 @@ test "runner: a shell line that the policy asks about opens a card; once runs it
     defer testing.allocator.free(asked);
     try testing.expectEqual(@as(usize, 1), count(asked, "\"type\":\"request.opened\""));
     try testing.expectEqual(@as(usize, 1), count(asked, "\"method\":\"request/approval\",\"param" ++
-        "s\":{\"request\":\"rq1767323100000.2\",\"session\":\"s_1\",\"kind\":\"tool\",\"reason\"" ++
+        "s\":{\"request\":\"rq1767323100000.2\",\"session\":\"s_1\",\"item\":\"i1767323100000.3\"" ++
+        ",\"kind\":\"tool\",\"reason\"" ++
         ":\"touch made.txt\",\"title\":\"Allow bash?\""));
     try testing.expect(runner.open_request().len > 0);
     try testing.expect(!runner.command_runs());
@@ -4795,7 +4874,8 @@ test "runner: a shell line that the policy asks about opens a card; once runs it
     const ran = try fixture.take();
     defer testing.allocator.free(ran);
     try testing.expectEqual(@as(usize, 1), count(ran, "\"type\":\"request.resolved\""));
-    try testing.expectEqual(@as(usize, 1), count(ran, "\"status\":\"completed\",\"at\""));
+    // The shell item and the request item complete.
+    try testing.expectEqual(@as(usize, 2), count(ran, "\"status\":\"completed\",\"at\""));
     try fixture.tmp.dir.access(testing.io, "made.txt", .{});
 
     const second = try exec(fixture, &runner, 3, "touch other.txt");
@@ -6605,9 +6685,9 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     thread.join();
     try testing.expect(opened_ok);
     // The card: one select whose title is the prefix and the questions as JSON, in
-    // request.opened and in the call to the host.
+    // the request item's item.started, request.opened and in the call to the host.
     try testing.expectEqual(@as(usize, 1), count(opened, "\"method\":\"request/dialog\""));
-    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"select\",\"title\":\"ymir.a" ++
+    try testing.expectEqual(@as(usize, 3), count(opened, "\"kind\":\"select\",\"title\":\"ymir.a" ++
         "sk_user {\\\"questions\\\":[{\\\"question\\\":\\\"Which database?\\\",\\\"options\\\":[" ++
         "{\\\"label\\\":\\\"SQLite\\\",\\\"recommended\\\":true}," ++
         "{\\\"label\\\":\\\"Postgres\\\"}]}]}\"}"));
@@ -6618,7 +6698,8 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     const resolved = try fixture.take();
     defer testing.allocator.free(resolved);
     try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"request.resolved\""));
-    try testing.expectEqual(@as(usize, 1), count(resolved, "\"decision\":{\"value\":\"{\\\"answe" ++
+    // request.resolved and the answer of the request item's item.completed.
+    try testing.expectEqual(@as(usize, 2), count(resolved, "\"decision\":{\"value\":\"{\\\"answe" ++
         "rs\\\":[{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}]}\"}"));
     try testing.expectEqual(@as(usize, 1), count(resolved, "\"id\":7,\"result\":{\"seq\":"));
     try testing.expectEqualStrings("", runner.ask_request.items);
@@ -6641,7 +6722,8 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
         "on\":{{\"cancelled\":true}}}}}}", .{second_request}));
     const closed = try fixture.take();
     defer testing.allocator.free(closed);
-    try testing.expectEqual(@as(usize, 1), count(closed, "\"decision\":{\"cancelled\":true}"));
+    // request.resolved and the answer of the request item's item.completed.
+    try testing.expectEqual(@as(usize, 2), count(closed, "\"decision\":{\"cancelled\":true}"));
     try testing.expectEqual(@as(usize, 1), count(closed, "\"id\":8,\"error\":"));
     try testing.expectEqual(@as(usize, 1), count(closed, "conflict"));
 }
@@ -6737,7 +6819,8 @@ test "runner: a close with an open question card stops the call and cancels the 
         const out = fixture.out.written();
         try testing.expectEqual(@as(usize, 1), count(out, "\"type\":\"request.opened\""));
         try testing.expectEqual(@as(usize, 1), count(out, "\"type\":\"request.resolved\""));
-        try testing.expectEqual(@as(usize, 1), count(out, "\"decision\":{\"cancelled\":true}"));
+        // request.resolved and the answer of the request item's item.completed.
+        try testing.expectEqual(@as(usize, 2), count(out, "\"decision\":{\"cancelled\":true}"));
         const opened_at = std.mem.find(u8, out, "\"type\":\"request.opened\"").?;
         const resolved_at = std.mem.find(u8, out, "\"type\":\"request.resolved\"").?;
         try testing.expect(opened_at < resolved_at);
@@ -7163,7 +7246,8 @@ test "runner: a grant card is a select; an Allow writes secret_grants to its lay
     const opened = try fixture.take();
     defer testing.allocator.free(opened);
     try testing.expectEqual(@as(usize, 1), count(opened, "\"method\":\"request/dialog\""));
-    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"select\",\"title\":\"Allow " ++
+    // The request item's item.started, request.opened and the call to the host.
+    try testing.expectEqual(@as(usize, 3), count(opened, "\"kind\":\"select\",\"title\":\"Allow " ++
         "access to a hidden path?\",\"options\":[\"Allow for this session\",\"Allow for this " ++
         "project\",\"Deny\"]"));
     try testing.expectEqual(@as(usize, 1), count(opened, "\"type\":\"settings.updated\""));

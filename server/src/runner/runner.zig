@@ -155,6 +155,9 @@ id_count: u64 = 0,
 /// row (0: none) and the id of the `request/approval` call to the host.
 approval_request: std.ArrayList(u8) = .empty,
 approval_call: std.ArrayList(u8) = .empty,
+/// The item of the open approval's card (kind request): opened with the card, completed
+/// with its answer.
+approval_item: std.ArrayList(u8) = .empty,
 approval_audit: i64 = 0,
 approval_nonce: agent_module.ApprovalNonce = .none,
 approval_rpc: u64 = 0,
@@ -184,6 +187,8 @@ mcp_reload: bool = false,
 /// The open question card: its request id (empty: none) and its `request/dialog` call id.
 ask_request: std.ArrayList(u8) = .empty,
 ask_rpc: u64 = 0,
+/// The item of the open question card (kind request).
+ask_item: std.ArrayList(u8) = .empty,
 /// The hidden path of the open card when it is a grant card (empty: ask_user's card).
 ask_grant: std.ArrayList(u8) = .empty,
 /// The ids of the runner's calls to the host.
@@ -1087,11 +1092,13 @@ pub fn close(runner: *Runner) void {
     runner.open_tools.deinit(runner.gpa);
     runner.approval_request.deinit(runner.gpa);
     runner.approval_call.deinit(runner.gpa);
+    runner.approval_item.deinit(runner.gpa);
     runner.approval_asked.deinit(runner.gpa);
     runner.approval_queue.deinit(runner.gpa);
     runner.queue_card.deinit(runner.gpa);
     runner.resolved_request.deinit(runner.gpa);
     runner.ask_request.deinit(runner.gpa);
+    runner.ask_item.deinit(runner.gpa);
     runner.ask_grant.deinit(runner.gpa);
     // A closing oracle gives main's calls back; it cannot end a later oracle.
     if (runner.oracle_source.len > 0 and valid_session_id(runner.oracle_source)) {
@@ -2229,8 +2236,7 @@ fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
         std.mem.print(&title_buffer, "Allow {s}?", .{approval.tool}) catch "Allow the tool call?"
     else
         "Allow the tool call?";
-    // The card names the tool item that waits on it (null: the call has no item).
-    const item = runner.open_tool_item(approval.call_id);
+    const item = try runner.new_request_item(&runner.approval_item);
     if (!runner.approval_dialog) {
         const request: protocol.Request = .{
             .request = runner.approval_request.items,
@@ -2242,6 +2248,7 @@ fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
             .message = approval.what,
             .available_decisions = &APPROVAL_DECISIONS,
         };
+        try runner.start_request_item(request);
         _ = try runner.publish(
             .@"request.opened",
             runner.turn_or_null(),
@@ -2267,9 +2274,65 @@ fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
         .title = text,
         .options = &POLICY_OPTIONS,
     };
+    try runner.start_request_item(request);
     _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
     try event.write_request(runner.out, runner.approval_rpc, "request/dialog", request);
     try runner.out.writeByte('\n');
+}
+
+/// Makes the id of a new request item in `slot`: each card has its own item, as the
+/// reference runner does for each ask. Returns the id.
+fn new_request_item(runner: *Runner, slot: *std.ArrayList(u8)) ![]const u8 {
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    slot.clearRetainingCapacity();
+    try slot.appendSlice(runner.gpa, runner.new_id(&id_buffer, "i"));
+    return slot.items;
+}
+
+/// Starts the request item of a card (`item.started`, kind request, running), before its
+/// `request.opened`.
+fn start_request_item(runner: *Runner, request: protocol.Request) !void {
+    const id = request.item orelse unreachable;
+    var time_buffer: [24]u8 = undefined;
+    const Item = protocol.ItemOf(protocol.RequestData);
+    const item: Item = .{
+        .id = id,
+        .turn = runner.turn_or_null(),
+        .kind = .request,
+        .status = .running,
+        .at = runner.now_text(&time_buffer),
+        .data = .{ .request = request },
+    };
+    _ = try runner.publish(.@"item.started", runner.turn_or_null(), id, null, item, item);
+}
+
+/// Completes the request item of a card after its `request.resolved`: the request's ids
+/// (kind tool for an approval, input for any dialog) and the answer.
+fn complete_request_item(
+    runner: *Runner,
+    id: []const u8,
+    kind: protocol.RequestKind,
+    answer: protocol.RequestResolvedData,
+) !void {
+    var time_buffer: [24]u8 = undefined;
+    const Item = protocol.ItemOf(protocol.RequestData);
+    const item: Item = .{
+        .id = id,
+        .turn = runner.turn_or_null(),
+        .kind = .request,
+        .status = .completed,
+        .at = runner.now_text(&time_buffer),
+        .data = .{
+            .request = .{
+                .request = answer.request,
+                .session = runner.session_id,
+                .item = id,
+                .kind = kind,
+            },
+            .answer = answer,
+        },
+    };
+    _ = try runner.publish(.@"item.completed", runner.turn_or_null(), id, null, item, item);
 }
 
 /// The decision of a policy card's option; null: not an option.
@@ -2317,12 +2380,15 @@ fn resolve_approval(
             "{{\"value\":\"{s}\"}}",
             .{dialog_option(decision)},
         ) catch unreachable;
-    const seq = try runner.publish(.@"request.resolved", runner
-        .turn_or_null(), null, author, protocol.RequestResolvedData{
+    const answer: protocol.RequestResolvedData = .{
         .request = runner.approval_request.items,
         .decision = .{ .json = decision_json },
         .author = author,
-    }, null);
+    };
+    const item = runner.approval_item.items;
+    const turn = runner.turn_or_null();
+    const seq = try runner.publish(.@"request.resolved", turn, item, author, answer, null);
+    try runner.complete_request_item(item, if (runner.approval_dialog) .input else .tool, answer);
     if (runner.approval_audit != 0) {
         // Best effort, as every audit write: a lost answer loses nothing else.
         audit.write_answer(
@@ -2373,7 +2439,7 @@ fn open_approval_note(runner: *Runner) !void {
     runner.approval_note = true;
     runner.rpc_count += 1;
     runner.approval_rpc = runner.rpc_count;
-    const item = runner.open_tool_item(runner.approval_call.items);
+    const item = try runner.new_request_item(&runner.approval_item);
     const request: protocol.Request = .{
         .request = runner.approval_request.items,
         .session = runner.session_id,
@@ -2381,6 +2447,7 @@ fn open_approval_note(runner: *Runner) !void {
         .kind = .input,
         .title = approval_module.NOTE_TITLE,
     };
+    try runner.start_request_item(request);
     _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
     try event.write_request(runner.out, runner.approval_rpc, "request/dialog", request);
     try runner.out.writeByte('\n');
@@ -2402,12 +2469,15 @@ fn resolve_approval_note(
         try codec.write_string(&decision.writer, text);
         try decision.writer.writeByte('}');
     } else try decision.writer.writeAll("{\"cancelled\":true}");
-    const seq = try runner.publish(.@"request.resolved", runner
-        .turn_or_null(), null, author, protocol.RequestResolvedData{
+    const answer: protocol.RequestResolvedData = .{
         .request = runner.approval_request.items,
         .decision = .{ .json = decision.written() },
         .author = author,
-    }, null);
+    };
+    const item = runner.approval_item.items;
+    const turn = runner.turn_or_null();
+    const seq = try runner.publish(.@"request.resolved", turn, item, author, answer, null);
+    try runner.complete_request_item(item, .input, answer);
     runner.resolved_request.clearRetainingCapacity();
     try runner.resolved_request.appendSlice(runner.gpa, runner.approval_request.items);
     runner.approval_request.clearRetainingCapacity();
@@ -3061,9 +3131,11 @@ pub fn ask_poll(runner: *Runner) !void {
     runner.ask_rpc = runner.rpc_count;
     // A grant card's title is the card's own text, with its options.
     const grant_card = posted.grant.len > 0;
+    const item = try runner.new_request_item(&runner.ask_item);
     const request: protocol.Request = .{
         .request = runner.ask_request.items,
         .session = runner.session_id,
+        .item = item,
         .kind = .select,
         .title = if (grant_card)
             posted.text
@@ -3071,7 +3143,8 @@ pub fn ask_poll(runner: *Runner) !void {
             try std.mem.concat(arena, u8, &.{ ask_card_module.ASK_TITLE, posted.text }),
         .options = if (grant_card) &ask_card_module.GRANT_OPTIONS else &.{},
     };
-    _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
+    try runner.start_request_item(request);
+    _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
     try event.write_request(runner.out, runner.ask_rpc, "request/dialog", request);
     try runner.out.writeByte('\n');
 }
@@ -3137,12 +3210,15 @@ fn resolve_ask(
         try codec.write_string(&decision.writer, value);
         try decision.writer.writeByte('}');
     } else try decision.writer.writeAll("{\"cancelled\":true}");
-    const seq = try runner.publish(.@"request.resolved", runner
-        .turn_or_null(), null, author, protocol.RequestResolvedData{
+    const resolved: protocol.RequestResolvedData = .{
         .request = runner.ask_request.items,
         .decision = .{ .json = decision.written() },
         .author = author,
-    }, null);
+    };
+    const item = runner.ask_item.items;
+    const turn = runner.turn_or_null();
+    const seq = try runner.publish(.@"request.resolved", turn, item, author, resolved, null);
+    try runner.complete_request_item(item, .input, resolved);
     runner.resolved_request.clearRetainingCapacity();
     try runner.resolved_request.appendSlice(runner.gpa, runner.ask_request.items);
     runner.ask_request.clearRetainingCapacity();
