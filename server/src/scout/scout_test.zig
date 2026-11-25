@@ -859,9 +859,27 @@ test "scout watch: each receiver captures and refreshes once" {
             "\"symbol\":\"\",\"mode\":\"definitions\",\"depth\":1,\"offset\":0,\"limit\":20000}", watches.items[0].key);
         try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
         watches.folded();
+        const baseline = watches.items[0].body;
+        try testing.expectEqual(0, (try fixture.scout.refresh(arena, denied, &stop)).len);
+        try testing.expect(watches.items[0].pending);
+        try testing.expectEqualStrings(baseline, watches.items[0].body);
         const resent = try fixture.scout.refresh(arena, .none, &stop);
         try testing.expectEqualStrings(changed[0], resent[0]);
         try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
+        const refuse_stop = struct {
+            fn check(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) Allocator.Error![]const u8 {
+                return "not admitted";
+            }
+        }.check;
+        const refused = try codemode.run(testing.allocator, arena, layer.catalog(), "return tools.scout{path='file.md',watch=false}", .{
+            .stop = &stop,
+            .gate = .{ .context = &fixture, .check = refuse_stop },
+        });
+        try testing.expect(refused.failed);
+        try testing.expect(std.mem.find(u8, refused.text, "not admitted") != null);
+        try testing.expectEqual(1, watches.count);
+        fixture.memory.files = &.{};
+        defer fixture.memory.files = &files;
         const reads = fixture.memory.reads;
         const stopped = try fixture.scout.call(arena, "{\"path\":\"./file.md\",\"watch\":false}", false);
         try testing.expectEqualStrings("Explore watch stopped.", stopped.text);
@@ -893,11 +911,11 @@ test "scout watch: bound the recipes and ignore navigation changes" {
     try testing.expectEqual(0, watches.count);
     const request = try std.json.parseFromSliceLeaky(Value, arena, "{\"watch\":true}", .{});
     try testing.expectEqual(null, try tool.Watches.key(arena, spaces, request));
-    try watches.capture("key", "{}", "line\n[LSP active]\n  volatile\n[relation foo]");
-    try testing.expectEqual(null, try watches.changed(arena, 0, "line\n[LSP absent]\n  none"));
+    try watches.capture("key", "{}", false, "line\n[LSP active]\n  volatile\n[relation foo]");
+    try testing.expectEqual(null, try watches.changed(arena, 0, "line\n[LSP absent]\n  none\n"));
     const large = try arena.alloc(u8, tool.Watches.BYTES_MAX + 3);
     @memset(large, 'x');
-    try watches.capture("key", "{}", large);
+    try watches.capture("key", "{}", false, large);
     try testing.expectEqual(tool.Watches.BYTES_MAX, watches.items[0].body.len);
 }
 

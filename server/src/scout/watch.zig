@@ -9,6 +9,7 @@ const Entry = struct {
     key: []const u8,
     args: []const u8,
     body: []const u8,
+    json: bool,
     pending: bool = false,
 };
 pub const COUNT_MAX = 3;
@@ -80,7 +81,7 @@ pub fn stop(w: *Watches, id: []const u8) void {
     }
 }
 
-pub fn capture(w: *Watches, id: []const u8, args: []const u8, text: []const u8) Allocator.Error!void {
+pub fn capture(w: *Watches, id: []const u8, args: []const u8, json: bool, text: []const u8) Allocator.Error!void {
     std.debug.assert(id.len <= QUERY_MAX);
     std.debug.assert(args.len <= QUERY_MAX);
     w.mutex.lockUncancelable(w.io);
@@ -96,7 +97,7 @@ pub fn capture(w: *Watches, id: []const u8, args: []const u8, text: []const u8) 
     errdefer w.gpa.free(recipe);
     const body = try w.gpa.dupe(u8, clipped(text));
     if (at < w.count) w.free(w.items[at]) else w.count += 1;
-    w.items[at] = .{ .key = kept, .args = recipe, .body = body };
+    w.items[at] = .{ .key = kept, .args = recipe, .json = json, .body = body };
 }
 fn clipped(text: []const u8) []const u8 {
     var end = @min(text.len, BYTES_MAX);
@@ -107,7 +108,8 @@ fn stable(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     var lsp = false;
-    while (lines.next()) |line| {
+    while (lines.index != null and lines.index.? < text.len) {
+        const line = lines.next().?;
         if (std.mem.startsWith(u8, line, "[LSP ")) {
             lsp = true;
             continue;
@@ -121,7 +123,7 @@ fn stable(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-/// The caller holds the lock from replay through delivery; a concurrent stop cannot be lost.
+/// The caller holds the lock through the baseline update; a concurrent stop cannot be lost.
 pub fn changed(w: *Watches, arena: Allocator, i: usize, text: []const u8) Allocator.Error!?[]const u8 {
     const entry = &w.items[i];
     const body = clipped(text);

@@ -208,12 +208,15 @@ pub const Scout = struct {
                     shown = out.written();
                 }
             };
-            if (id) |key| if (scout.watches) |watches|
-                try watches.capture(key, args_json, packet.text);
-            return scout_result(try dispatch.with_problems(arena, .{
+            const result = scout_result(try dispatch.with_problems(arena, .{
                 .text = shown,
                 .details_json = if (structured) encoded else "",
             }));
+            if (id) |key| if (scout.watches) |watches| {
+                const body = try watch_body(arena, opts.json, result.text);
+                try watches.capture(key, args_json, opts.json, body);
+            };
+            return result;
         }
         const outcome = if (query.get(request, "investigation_id") != null or
             query.get(request, "run") != null)
@@ -247,14 +250,9 @@ pub const Scout = struct {
                 .allow => {},
                 .deny, .ask => continue,
             }
-            const result = try scout.execute(arena, entry.args, true, false);
+            const result = try scout.execute(arena, entry.args, false, false);
             if (result.failed or stop.load(.acquire)) continue;
-            const page = std.json.parseFromSliceLeaky(JsonValue, arena, result.details_json, .{}) catch |err|
-                switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => continue,
-                };
-            const body = query.string_of(query.get(page, "text")) orelse continue;
+            const body = try watch_body(arena, entry.json, result.text);
             if (try w.changed(arena, index, body)) |notice| try notices.append(arena, notice);
         }
         return notices.items;
@@ -909,6 +907,15 @@ fn write_expired(
 
 fn failure(text: []const u8) Result {
     return .{ .text = text, .failed = true };
+}
+
+fn watch_body(arena: Allocator, json: bool, text: []const u8) Allocator.Error![]const u8 {
+    if (!json) return text;
+    const page = std.json.parseFromSliceLeaky(JsonValue, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return text,
+    };
+    return query.string_of(query.get(page, "text")) orelse "";
 }
 
 fn scout_result(result: @import("../harness/catalog.zig").Result) Result {
