@@ -140,6 +140,38 @@ test "sandbox macos: resolve the agent link before the listener starts" {
     try testing.expect(try unix.accept(fd) == null);
 }
 
+test "sandbox macos: a socket directory can appear after child start" {
+    var f: Fixture = undefined;
+    if (!try f.init()) return error.SkipZigTest;
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    try f.tmp.dir.setPermissions(testing.io, .fromMode(0o700));
+    try f.tmp.dir.symLink(testing.io, "./second/", "root/first", .{});
+    try f.tmp.dir.symLink(testing.io, "future", "root/second", .{});
+    const profile = try Profile.build(arena, testing.io, .{
+        .write = &.{f.root},
+        .sockets_deny = &.{try std.fs.path.join(arena, &.{ f.root, "first/socket" })},
+        .net = .{ .mode = .on },
+    });
+    const expected = try std.fs.path.join(arena, &.{ f.root, "future/socket" });
+    try testing.expectEqualStrings(expected, profile.sockets_deny[0]);
+    // Both the directory and the private listener are created by the already confined child.
+    var output = try f.bash(&profile,
+        \\/usr/bin/python3 - <<'PY'
+        \\import errno, os, select, socket
+        \\os.mkdir('future', 0o700)
+        \\with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as client:
+        \\    listener.bind('future/socket')
+        \\    listener.listen(1)
+        \\    assert client.connect_ex('future/socket') == errno.EPERM
+        \\    assert not select.select([listener], [], [], 0)[0]
+        \\PY
+    );
+    defer output.deinit(testing.allocator);
+    errdefer std.debug.print("{s}\n", .{output.stderr});
+    try testing.expect(output.end.success());
+}
+
 test "sandbox macos: writes stay in the root" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;

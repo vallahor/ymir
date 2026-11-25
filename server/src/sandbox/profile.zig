@@ -644,11 +644,7 @@ pub fn real_path_lenient(
         if (std.Io.Dir.readLinkAbsolute(io, head, &buffer)) |n| {
             if (hops == 8) return error.PathUnresolved;
             hops += 1;
-            const target = buffer[0..n];
-            head = if (std.fs.path.isAbsolute(target))
-                try arena.dupe(u8, target)
-            else
-                try std.fs.path.join(arena, &.{ parent, target });
+            head = try std.fs.path.resolveAlloc(arena, &.{ parent, buffer[0..n] });
         } else |err| switch (err) {
             error.FileNotFound, error.NotLink, error.NotDir => {
                 rest = try std.fs.path.join(arena, &.{ std.fs.path.basename(head), rest });
