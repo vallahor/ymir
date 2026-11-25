@@ -1737,10 +1737,31 @@ fn effects_load(
 ) support_io.Effects.Error!support_io.Loaded {
     const ev: *Eval = @ptrCast(@alignCast(context));
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
-    const read = try Link.read(&link, arena, path);
-    if (read.binary) return .{ .fail = "is a binary file" };
-    if (read.err.len > 0) return .{ .fail = read.err };
-    return .{ .data = read.content };
+    var data: std.ArrayList(u8) = .empty;
+    while (true) {
+        const args = try std.json.Stringify.valueAlloc(arena, .{
+            .path = path,
+            .whole = true,
+            .byte = data.items.len,
+            .bytes = true,
+        }, .{});
+        const result = try nested_call(
+            ev,
+            link.runner,
+            .{ .builtin = .read },
+            args,
+            false,
+            link.effect_of(.read),
+            .ok,
+        );
+        if (result.failed) return .{ .fail = result.text };
+        const header, const chunk = std.mem.cutScalar(u8, result.text, '\n') orelse
+            return .{ .fail = result.text };
+        const size = std.fmt.parseInt(usize, header, 10) catch return .{ .fail = result.text };
+        try data.appendSlice(arena, chunk);
+        if (chunk.len == 0 or data.items.len >= size) break;
+    }
+    return .{ .data = data.items };
 }
 
 /// s.KEY of a string the string library does not give, or s.lines (Eval.on_string_field):

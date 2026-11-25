@@ -569,6 +569,31 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!
             ),
         };
     }
+    if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"bytes\":true") != null) {
+        const Page = struct { path: []const u8, byte: usize, bytes: bool, whole: bool };
+        const page = std.json.parseFromSliceLeaky(Page, arena, args, .{}) catch
+            return .{ .text = "invalid read form", .failed = true };
+        if (std.mem.eql(u8, page.path, "piece.bin")) {
+            const data = "A\x00\xffB\r\nC";
+            const at = @min(page.byte, data.len);
+            const part = data[at..][0..@min(3, data.len - at)];
+            return .{ .text = try arena.print("{d}\n{s}", .{ data.len, part }) };
+        }
+        if (std.mem.eql(u8, page.path, "empty.bin")) return .{ .text = "0\n" };
+        for (RULES) |rule| {
+            if (!std.mem.eql(u8, rule.name, name)) continue;
+            if (std.mem.find(u8, args, rule.has) == null) continue;
+            if (rule.failed) return .{ .text = rule.text, .failed = true };
+            const file = std.json.parseFromSliceLeaky(
+                struct { content: []const u8 },
+                arena,
+                rule.details,
+                .{ .ignore_unknown_fields = true },
+            ) catch continue;
+            return .{ .text = try arena.print("{d}\n{s}", .{ file.content.len, file.content }) };
+        }
+        return .{ .text = "no such file", .failed = true };
+    }
     for (RULES) |rule| {
         if (std.mem.eql(u8, rule.name, name) and std.mem.find(u8, args, rule.has) != null) {
             return .{ .text = rule.text, .details_json = rule.details, .failed = rule.failed };
@@ -1166,6 +1191,24 @@ test "codemode helpers: a file helper takes the exact bytes of one raw read, wit
     });
 }
 
+test "codemode io: read binary pieces by byte offset and stop at EOF" {
+    const prefix = "read {\"path\":\"piece.bin\",\"whole\":true,\"byte\":";
+    const end = ",\"bytes\":true}\n";
+    try expect_cases(&.{
+        .{
+            .source = "local f = assert(io.open('piece.bin','rb')); " ++
+                "return f:read('*a') == string.char(65,0,255,66,13,10,67)",
+            .text = "true",
+            .calls = prefix ++ "0" ++ end ++ prefix ++ "3" ++ end ++ prefix ++ "6" ++ end,
+        },
+        .{
+            .source = "local f = assert(io.open('empty.bin','rb')); return #f:read('*a')",
+            .text = "0",
+            .calls = "read {\"path\":\"empty.bin\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+        },
+    });
+}
+
 test "codemode files: absent module shows candidates and clean read row paths" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1188,7 +1231,7 @@ test "codemode files: loadfile, dofile and require read each file through the re
         .{
             .source = "return select(2, loadfile('missing'))",
             .text = "cannot open missing: No such file or directory",
-            .calls = "read {\"path\":\"missing\",\"raw\":true}\n",
+            .calls = "read {\"path\":\"missing\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
         },
         .{
             .source = "return select(2, pcall(dofile, 'missing'))",
@@ -1199,14 +1242,14 @@ test "codemode files: loadfile, dofile and require read each file through the re
             .source = "local m, f = require('mod') local m2 = require('mod') " ++
                 "return m.name..' '..m.file..' '..f..' '..tostring(m == m2)",
             .text = "mod ./mod.lua ./mod.lua true",
-            .calls = "read {\"path\":\"./mod.lua\",\"raw\":true}\n",
+            .calls = "read {\"path\":\"./mod.lua\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
         },
         .{
             .source = "return select(2, pcall(require, 'nope'))",
             .text = "module 'nope' not found:\n\tno field package.preload['nope']\n\t" ++
                 "no file './nope.lua'\n\tno file './nope/init.lua'",
-            .calls = "read {\"path\":\"./nope.lua\",\"raw\":true}\n" ++
-                "read {\"path\":\"./nope/init.lua\",\"raw\":true}\n",
+            .calls = "read {\"path\":\"./nope.lua\",\"whole\":true,\"byte\":0,\"bytes\":true}\n" ++
+                "read {\"path\":\"./nope/init.lua\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
         },
         .{
             .source = "return (select(2, pcall(require, 'bad')):match('^[^\\n]*\\n\\t[^:]*:1:'))",

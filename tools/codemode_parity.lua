@@ -224,6 +224,11 @@ local function lines_code(n, fmt_line)
   return table.concat(out, "\n")
 end
 local RESULTS = {
+  { "io_read_three_pieces", 'local f = assert(io.open("pages.bin", "rb"))\n' ..
+    'local s = f:read("*a"); f:close()\n' ..
+    'text(#s .. ":" .. s:byte(1) .. ":" .. s:byte(1048513) .. ":" .. s:byte(-1))',
+    { tree = { ["pages.bin"] = string.rep("a", 1048512) .. string.rep("b", 1048512) .. "\0" },
+      want = { "2097025:97:98:0" } } },
   { "script_error_summary", 'tools.write{path="w1.txt", content="a\\n"}\nlocal x = nil\nlocal y = x.field\n' ..
     'tools.write{path="w2.txt", content="b\\n"}' },
   { "tool_error_summary", 'tools.write{path="w1.txt", content="a\\n"}\ntext(tools.read{path="src/a.go"})\n' ..
@@ -729,7 +734,20 @@ local function run_arm(bin, case, dir)
     local asked
     local turns, done, seq = 0, nil, 0
     local function take(line)
+      -- The nested read reports a full page. Keep its frame below the script JSON limit.
+      -- The top-level tool result and the text in the provider request stay byte-exact.
+      local page = case.name == "io_read_three_pieces" and #line > 1048576
+      if page then
+        for _, byte in ipairs({ "a", "b" }) do
+          local first, last = line:find(string.rep(byte, 1048512), 1, true)
+          if first then line = line:sub(1, first - 1) .. line:sub(last + 1); break end
+        end
+      end
       local m = json.decode(line)
+      if page then
+        assert(m.method == "event" and m.params.type == "item.completed")
+        assert(m.params.data.data.tool == "read", "expected a nested read page")
+      end
       if m.method == "event" then
         events[#events + 1] = m.params
         if type(m.params.seq) == "number" and m.params.seq > seq then seq = m.params.seq end
