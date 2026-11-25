@@ -23,6 +23,7 @@ const types = @import("../providers/types.zig");
 /// Off: no pings at all (`YMIR_KEEPWARM=0` or a wire without the flag).
 enabled: bool = false,
 ttl_ms: i64 = CACHE_LIFE_MS,
+prices: Prices = .{},
 limit_ms: i64 = KEEPWARM_LIMIT_MS,
 /// A request is kept and may be sent again as a ping.
 kept: bool = false,
@@ -62,6 +63,11 @@ pub const KEEPWARM_MIN_USD: f64 = 0.05;
 pub const CACHE_WRITE_USD: f64 = 6.25;
 pub const CACHE_READ_USD: f64 = 0.5;
 
+pub const Prices = struct {
+    write: f64 = CACHE_WRITE_USD,
+    read: f64 = CACHE_READ_USD,
+};
+
 /// The ping interval of a cache that lives `ttl_ms`.
 pub fn every_ms(ttl_ms: i64) i64 {
     assert(ttl_ms > 0);
@@ -72,8 +78,9 @@ pub fn every_ms(ttl_ms: i64) i64 {
 }
 
 /// A context of `tokens` is worth a ping: the cache write it saves less the read it costs.
-pub fn worth(tokens: u64) bool {
-    const saving = @as(f64, @floatFromInt(tokens)) * (CACHE_WRITE_USD - CACHE_READ_USD) / 1_000_000;
+pub fn worth(tokens: u64, prices: Prices) bool {
+    const rates: Prices = if (prices.write > prices.read) prices else .{};
+    const saving = @as(f64, @floatFromInt(tokens)) * (rates.write - rates.read) / 1_000_000;
     return saving >= KEEPWARM_MIN_USD;
 }
 
@@ -90,7 +97,7 @@ pub fn remember(
     keepwarm.touched_ms = touched_ms;
     const context = usage.input + usage.cache_read + usage.cache_write;
     keepwarm.kept = keepwarm.enabled and usage.cache_read + usage.cache_write > 0 and
-        !long_cache and worth(context);
+        !long_cache and worth(context, keepwarm.prices);
 }
 
 /// The kept request goes: a new request or the turn's end.
@@ -153,8 +160,12 @@ const testing = std.testing;
 test "agent keepwarm: the interval, the worth and the stop rules" {
     try testing.expectEqual(@as(i64, 270_000), every_ms(CACHE_LIFE_MS));
     try testing.expectEqual(@as(i64, 10_000), every_ms(20_000));
-    try testing.expect(!worth(8_000));
-    try testing.expect(worth(10_000));
+    try testing.expect(!worth(8_000, .{}));
+    try testing.expect(worth(10_000, .{}));
+    try testing.expect(!worth(49_999, .{ .write = 2, .read = 1 }));
+    try testing.expect(worth(50_000, .{ .write = 2, .read = 1 }));
+    try testing.expect(worth(10_000, .{ .write = 1, .read = 1 }));
+    try testing.expect(worth(10_000, .{ .write = 0, .read = 1 }));
 
     const warm: types.Usage = .{ .input = 10, .cache_read = 50_000 };
     var keepwarm: Keepwarm = .{ .enabled = true };
@@ -189,7 +200,9 @@ test "agent keepwarm: the interval, the worth and the stop rules" {
     try testing.expect(keepwarm.next_ms() == null);
     // Small contexts, the hour cache, no cache use, a disabled schedule and a forgotten
     // request: none.
-    var small: Keepwarm = .{ .enabled = true };
+    var small: Keepwarm = .{ .enabled = true, .prices = .{ .write = 2, .read = 1 } };
+    small.remember(0, 0, .{ .cache_write = 49_999 }, false);
+    try testing.expect(!small.may_start(0));
     small.remember(0, 0, .{ .cache_read = 100 }, false);
     try testing.expect(!small.may_start(0));
     small.remember(0, 0, warm, true);
