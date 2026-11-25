@@ -114,9 +114,13 @@ const Fake = struct {
         const text = try fake.gpa.dupe(u8, call);
         errdefer fake.gpa.free(text);
         const id: CallId = @fromBackingInt(@intCast(fake.pending.items.len));
+        const wire = if (structured and std.mem.eql(u8, name, "grep"))
+            "{\"search\":\"rg\"}"
+        else
+            "";
         try fake.pending.append(
             fake.gpa,
-            .{ .text = text, .details_json = details, .failed = failed },
+            .{ .text = text, .details_json = details, .wire_details = wire, .failed = failed },
         );
         fake.started.set(testing.io);
         return id;
@@ -128,6 +132,7 @@ const Fake = struct {
         return .{
             .text = try arena.dupe(u8, result.text),
             .details_json = result.details_json,
+            .wire_details = result.wire_details,
             .failed = result.failed,
         };
     }
@@ -1102,6 +1107,23 @@ test "codemode: nested script call: the observer sees each call start and end, n
         "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} []\n" ++
             "start 2 bash {\"command\":\"x\",\"fail\":true}\nend 2 bash " ++
             "{\"command\":\"x\",\"fail\":true} [] failed\n",
+        observed.lines.items,
+    );
+}
+
+test "codemode: a structured grep's item shows the wire details, the script its items" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var observed: Observed = .{};
+    defer observed.lines.deinit(testing.allocator);
+    var o = r.opts();
+    o.observer = observed.observer();
+    try r.go("local g = tools.grep({pattern='x'}, {structured=true})\ntext(#g.items)", o);
+    try testing.expectEqualStrings("3", r.result.text);
+    try testing.expectEqualStrings(
+        "start 1 grep {\"pattern\":\"x\"}\n" ++
+            "end 1 grep {\"pattern\":\"x\"} [{\"search\":\"rg\"}]\n",
         observed.lines.items,
     );
 }

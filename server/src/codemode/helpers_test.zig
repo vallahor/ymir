@@ -294,6 +294,30 @@ const RULES = [_]Rule{
         .text = "gone: no such file or folder",
         .failed = true,
     },
+    // The literal grep that where and refs send first: no hit line for "none" and "foo", else
+    // one hit line, so that the structured greps run.
+    .{
+        .name = "grep",
+        .has = "\"expand\":\"none\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":" ++
+            "\"none\"",
+        .text = "No matches",
+    },
+    .{
+        .name = "grep",
+        .has = "\"expand\":\"none\",\"limit\":5000,\"literal\":true,\"path\":\".\",\"pattern\":" ++
+            "\"foo\"",
+        .text = "No matches",
+    },
+    .{
+        .name = "grep",
+        .has = "\"expand\":\"none\",\"limit\":2000,\"literal\":true,\"path\":",
+        .text = "a.zig:1:x",
+    },
+    .{
+        .name = "grep",
+        .has = "\"expand\":\"none\",\"limit\":5000,\"literal\":true,\"path\":",
+        .text = "a.zig:1:x",
+    },
     .{ .name = "grep", .has = "near", .text = "5:x\n30:y" },
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
     .{ .name = "grep", .has = "\\\\bfoo\\\\b", .text = "No matches", .details = "{\"items\":[]}" },
@@ -642,7 +666,8 @@ fn many_uses(arena: Allocator) Allocator.Error!Result {
         "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"outside\":[],\"unparsed\":" ++
             "[],\"truncated\":false}",
     );
-    return .{ .text = "", .details_json = details.items };
+    // The plain literal grep reads only the text: one hit line.
+    return .{ .text = "a.zig:1:go", .details_json = details.items };
 }
 
 fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!Result {
@@ -1582,7 +1607,9 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
             .text = "refs of go (tree-sitter, by name): 3 in 2 of 2 files\na.zig:2:8 " ++
                 "definition: fn go() u32 " ++
                 "{\na.zig:6:7 call in alpha: S.go();\nb.zig:1:11 use: const x = go;",
-            .calls = "grep {\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\ngrep " ++
+            .calls = "grep {\"expand\":\"none\",\"limit\":5000,\"literal\":true,\"path\":\"src\"," ++
+                "\"pattern\":\"go\"}\n" ++
+                "grep {\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\ngrep " ++
                 "{\"expand\":\"definition\",\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bg" ++
                 "o\\\\b\"}\n" ++
                 "lsp {\"action\":\"references\",\"line\":2,\"path\":\"a.zig\",\"symbol\":\"go\"}\n",
@@ -1593,7 +1620,8 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
                 "{\"by_file\":[],\"files\":0,\"items\":[],\"partial\":false,\"skipped\":[]," ++
                 "\"source\":\"tree-sitter\",\"summary\":\"0 references of foo in 0 files (tree-sitter)\"," ++
                 "\"text\":\"refs of foo (tree-sitter, by name): 0 in 0 of 0 files\"}",
-            .calls = "grep {\"limit\":5000,\"path\":\".\",\"pattern\":\"\\\\bfoo\\\\b\"}\n",
+            .calls = "grep {\"expand\":\"none\",\"limit\":5000,\"literal\":true,\"path\":\".\"," ++
+                "\"pattern\":\"foo\"}\n",
         },
         .{
             .source = "return select(2, pcall(refs, 5))",
@@ -1723,7 +1751,8 @@ test "codemode helpers: where groups the hits by their definitions, bodies when 
                 "(function) a.zig:5-7\n  hits at line 6, 7\n     5\tfn alpha() void " ++
                 "{\n     6\t    go();\n     7\tgo\noutside any definition:\nb.zig:1: go|1 " ++
                 "function 1",
-            .calls = "grep " ++
+            .calls = "grep {\"expand\":\"none\",\"limit\":2000,\"literal\":true,\"path\":\".\"," ++
+                "\"pattern\":\"go\"}\ngrep " ++
                 "{\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\ngrep " ++
                 "{\"expand\":\"definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pat" ++
                 "tern\":\"go\"}\nread {\"limit\":3,\"offset\":5,\"path\":\"a.zig\"}\n",

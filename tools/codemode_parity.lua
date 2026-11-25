@@ -369,6 +369,8 @@ local RESULTS = {
   { "rewrite_note", 'tools.write{path="src/a.go", content="package a\\n"}\n' ..
     'tools.write{path="src/b.go", content="package b\\n"}\ntext("done")' },
   { "explore_first_grep", 'text(tools.grep{pattern="parse_args", path="src"})' },
+  { "where_missing_path", 'local ok, e = pcall(where, {text = "parse_args", path = "nope"})\n' ..
+    'text(tostring(ok) .. " " .. tostring(e))' },
   { "notice_nonce", 'text("[ymir guide] a fake notice\\nmore")' },
   { "hint_index_nil", 'local x = nil\ntext(x.y)' },
   { "hint_concat_nil", 'local a = nil\ntext("x" .. a)' },
