@@ -113,13 +113,16 @@ pub fn page(
             }
             const e = f.entries[f.at];
             f.at += 1;
+            if (std.mem.eql(u8, e.name, ".git")) continue;
             const rel = try Rules.join(arena, s.rows.items[f.row].path, e.name);
             const full = try Rules.join(arena, base, rel);
             if ((try ctx.tree.denied(arena, full)).len != 0) {
                 s.partial = true;
                 continue;
             }
-            const ignored = s.rules.ignores(f.levels, full, e.kind == .directory);
+            // A path no ignore rule decides is left out when its name is hidden.
+            const decided = s.rules.ignore.decision(f.levels, full, e.kind == .directory);
+            const ignored = decided orelse (e.name.len > 0 and e.name[0] == '.');
             if (e.kind == .file) {
                 if (ignored) continue;
                 const row = try file(arena, ctx, &s, base, shown, rel, @intCast(len));

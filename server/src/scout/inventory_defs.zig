@@ -82,7 +82,7 @@ pub fn fill(
                         bytes,
                         "\n",
                     ))) else @intCast(last),
-                    .truncated = if (cut) true else null,
+                    .truncated = cut,
                     .basis = try arena.print(
                         "source; {t} role inferred",
                         .{role},

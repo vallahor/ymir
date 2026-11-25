@@ -285,24 +285,39 @@ pub const Investigation = struct {
     }
 };
 
+/// Source bytes the reference keeps for two language server calls: two files of the file bound
+/// and three 64 KiB configuration files each (a0301b53d `scout_query_usage`).
+pub const SEMANTIC_IO_RESERVED_BYTES: u32 = 2 * (2 * (256 * 1024 + 1) + 3 * (64 * 1024 + 1));
+
+/// What one call used of its shared bounds.
+pub const Usage = struct {
+    harness_io_bytes: u32 = 0,
+    metadata_entries: u32 = 0,
+    semantic_calls: u32 = 0,
+};
+
 pub const Packet = struct {
     queries: std.ArrayList(QueryResult) = .empty,
     partial: bool = false,
     retention: Retention = .none,
     investigation: ?Investigation = null,
+    usage: Usage = .{},
 };
 
 /// Paths to show in a Scout reply. The dispatch orders roots from longest to shortest.
 pub const PathAliases = struct {
     checkout: []const u8,
     roots: []const LibraryRoots.Root,
+    /// A path under no alias is shown absolute (the JSON packet), not relative to the checkout.
+    absolute: bool = false,
 
     pub fn path(
         aliases: PathAliases,
         arena: Allocator,
         native_path: []const u8,
     ) Allocator.Error![]const u8 {
-        if (aliases.roots.len == 0 or native_path.len == 0) return native_path;
+        if (native_path.len == 0) return native_path;
+        if (aliases.roots.len == 0 and !aliases.absolute) return native_path;
         const absolute = if (std.fs.path.isAbsolute(native_path))
             native_path
         else
@@ -313,6 +328,7 @@ pub const PathAliases = struct {
             const tail = tree_module.relative(prefix, full) orelse continue;
             return arena.print("{s}:{s}", .{ root.name, tail });
         }
+        if (aliases.absolute) return absolute;
         return native_path;
     }
 };
@@ -324,7 +340,7 @@ pub fn display_packet(
     packet: *const Packet,
     aliases: PathAliases,
 ) Allocator.Error!Packet {
-    if (aliases.roots.len == 0) return packet.*;
+    if (aliases.roots.len == 0 and !aliases.absolute) return packet.*;
     var shown = packet.*;
     shown.queries = try packet.queries.clone(arena);
     for (shown.queries.items) |*query| {
@@ -358,19 +374,20 @@ pub fn display_packet(
 }
 
 const SymbolOut = struct {
+    path: []const u8,
     name: []const u8,
     kind: []const u8,
-    path: []const u8,
     first: u32,
     last: u32,
 };
+/// `text` and `def` are left out when empty.
 const RangeOut = struct {
     path: []const u8,
     name: []const u8,
     first: u32,
     last: u32,
-    text: []const u8,
-    def: []const u8,
+    text: ?[]const u8 = null,
+    def: ?[]const u8 = null,
 };
 const GroupOut = struct {
     path: []const u8,
@@ -379,55 +396,67 @@ const GroupOut = struct {
     symbols: []const SymbolOut,
     ranges: []const RangeOut,
 };
+/// The reference field order; optional fields are left out when empty. `searched` is always
+/// written, as the reference's encoder writes a zero int.
 const QueryOut = struct {
     id: []const u8,
     op: []const u8,
     status: []const u8,
     coverage: []const u8,
-    partial: bool,
+    groups: []const GroupOut,
     more: bool,
     next: u32,
+    partial: bool,
+    stop: ?[]const u8 = null,
+    searched: u32,
+    note: ?[]const u8 = null,
     hits: u32,
     hit_files: u32,
-    stop: []const u8,
-    note: []const u8,
-    groups: []const GroupOut,
+    rest: ?[]const Rest = null,
+    tests: ?[]const Rest = null,
+    focus: ?[]const u8 = null,
+    unsearched: ?[]const Unsearched = null,
+};
+const CollectionOut = struct {
+    paths: []const []const u8,
+    symbols: []const SymbolOut,
+    ranges: []const RangeOut,
+};
+const UsageOut = struct {
+    harness_io_bytes: u32,
+    semantic_io_reserved_bytes: u32,
+    metadata_entries: u32,
+    semantic_calls: u32,
 };
 
-/// The packet as one JSON object `{queries, partial, recall}` for a structured call.
+fn non_empty(text: []const u8) ?[]const u8 {
+    return if (text.len == 0) null else text;
+}
+
+fn rows_or_null(comptime T: type, rows: []const T) ?[]const T {
+    return if (rows.len == 0) null else rows;
+}
+
+/// The packet as one JSON object `{queries, collection, retention, partial, usage}` in the
+/// reference order, with `recall` after it when `recall` is not null (a structured call).
 pub fn details(
     arena: Allocator,
     packet: *const Packet,
-    recall: []const u8,
+    recall: ?[]const u8,
 ) Allocator.Error![]const u8 {
     const queries = try arena.alloc(QueryOut, packet.queries.items.len);
     for (packet.queries.items, queries) |q, *out| {
+        // Only orient and files name a group's kind and language.
+        const typed = q.op == .orient or q.op == .files;
         const groups = try arena.alloc(GroupOut, q.groups.items.len);
         for (q.groups.items, groups) |g, *group_out| {
-            const symbols = try arena.alloc(SymbolOut, g.symbols.items.len);
-            for (g.symbols.items, symbols) |s, *o| o.* = .{
-                .name = s.name,
-                .kind = @tagName(s.kind),
-                .path = s.path,
-                .first = s.first,
-                .last = s.last,
-            };
-            const ranges = try arena.alloc(RangeOut, g.ranges.items.len);
-            for (g.ranges.items, ranges) |r, *o| o.* = .{
-                .path = r.path,
-                .name = r.name,
-                .first = r.first,
-                .last = r.last,
-                .text = r.text,
-                .def = r.def,
-            };
             const language = if (g.language) |l| @tagName(l) else "";
             group_out.* = .{
                 .path = g.path,
-                .kind = @tagName(g.kind),
-                .language = language,
-                .symbols = symbols,
-                .ranges = ranges,
+                .kind = if (typed) @tagName(g.kind) else "",
+                .language = if (typed) language else "",
+                .symbols = try symbols_out(arena, g.symbols.items),
+                .ranges = try ranges_out(arena, g.ranges.items, .with_text),
             };
         }
         out.* = .{
@@ -435,27 +464,141 @@ pub fn details(
             .op = @tagName(q.op),
             .status = @tagName(q.status),
             .coverage = try q.coverage_text(arena),
-            .partial = q.partial,
+            .groups = groups,
             .more = q.more,
             .next = q.next,
+            .partial = q.partial,
+            .stop = non_empty(try q.stop.text(arena)),
+            .searched = q.searched,
+            .note = non_empty(q.note.message()),
             .hits = q.hits,
             .hit_files = q.hit_files,
-            .stop = try q.stop.text(arena),
-            .note = q.note.message(),
-            .groups = groups,
+            .rest = rows_or_null(Rest, q.rest.items),
+            .tests = rows_or_null(Rest, q.tests.items),
+            .focus = non_empty(q.focus),
+            .unsearched = rows_or_null(Unsearched, q.unsearched.items),
         };
     }
+    const collection = try collect(arena, packet);
     var out: std.Io.Writer.Allocating = .init(arena);
-    var json: std.json.Stringify = .{ .writer = &out.writer };
-    write_details(&json, packet, queries, recall) catch return error.OutOfMemory;
+    var json: std.json.Stringify = .{
+        .writer = &out.writer,
+        .options = .{ .emit_null_optional_fields = false },
+    };
+    write_details(&json, packet, queries, collection, recall) catch return error.OutOfMemory;
     return out.written();
+}
+
+const RangeText = enum { with_text, identity };
+
+fn symbols_out(arena: Allocator, symbols: []const Symbol) Allocator.Error![]const SymbolOut {
+    const out = try arena.alloc(SymbolOut, symbols.len);
+    for (symbols, out) |s, *o| o.* = .{
+        .path = s.path,
+        .name = s.name,
+        .kind = @tagName(s.kind),
+        .first = s.first,
+        .last = s.last,
+    };
+    return out;
+}
+
+fn ranges_out(
+    arena: Allocator,
+    ranges: []const Range,
+    form: RangeText,
+) Allocator.Error![]const RangeOut {
+    const out = try arena.alloc(RangeOut, ranges.len);
+    for (ranges, out) |r, *o| o.* = .{
+        .path = r.path,
+        .name = r.name,
+        .first = r.first,
+        .last = r.last,
+        .text = switch (form) {
+            .with_text => non_empty(r.text),
+            .identity => null,
+        },
+        .def = switch (form) {
+            .with_text => non_empty(r.def),
+            .identity => null,
+        },
+    };
+    return out;
+}
+
+fn range_less(_: void, a: Range, b: Range) bool {
+    const order = std.mem.order(u8, a.path, b.path);
+    if (order != .eq) return order == .lt;
+    if (a.first != b.first) return a.first < b.first;
+    return a.last < b.last;
+}
+
+/// The union of the query rows: group paths in first-seen order, distinct symbols, and ranges
+/// without text sorted by path and lines, overlaps merged (a0301b53d `scout_query_collect`).
+fn collect(arena: Allocator, packet: *const Packet) Allocator.Error!CollectionOut {
+    var paths: std.ArrayList([]const u8) = .empty;
+    var symbols: std.ArrayList(Symbol) = .empty;
+    var ranges: std.ArrayList(Range) = .empty;
+    for (packet.queries.items) |q| {
+        for (q.groups.items) |g| {
+            if (!has_path(paths.items, g.path)) try paths.append(arena, g.path);
+            for (g.symbols.items) |s| {
+                if (!has_symbol(symbols.items, s)) try symbols.append(arena, s);
+            }
+            for (g.ranges.items) |span| {
+                if (!has_range(ranges.items, span)) try ranges.append(arena, span);
+            }
+        }
+    }
+    std.mem.sort(Range, ranges.items, {}, range_less);
+    var merged: std.ArrayList(Range) = .empty;
+    for (ranges.items) |span| {
+        if (merged.items.len > 0) {
+            const previous = &merged.items[merged.items.len - 1];
+            if (std.mem.eql(u8, previous.path, span.path) and span.first <= previous.last) {
+                previous.last = @max(previous.last, span.last);
+                if (!std.mem.eql(u8, previous.name, span.name)) previous.name = "";
+                continue;
+            }
+        }
+        try merged.append(arena, span);
+    }
+    return .{
+        .paths = paths.items,
+        .symbols = try symbols_out(arena, symbols.items),
+        .ranges = try ranges_out(arena, merged.items, .identity),
+    };
+}
+
+fn has_path(paths: []const []const u8, path: []const u8) bool {
+    for (paths) |seen| {
+        if (std.mem.eql(u8, seen, path)) return true;
+    }
+    return false;
+}
+
+fn has_symbol(symbols: []const Symbol, s: Symbol) bool {
+    for (symbols) |seen| {
+        if (seen.first == s.first and seen.last == s.last and
+            std.mem.eql(u8, seen.path, s.path) and std.mem.eql(u8, seen.name, s.name)) return true;
+    }
+    return false;
+}
+
+fn has_range(ranges: []const Range, span: Range) bool {
+    for (ranges) |seen| {
+        if (seen.first == span.first and seen.last == span.last and
+            std.mem.eql(u8, seen.path, span.path)) return true;
+    }
+    return false;
 }
 
 fn write_details(
     json: *std.json.Stringify,
     packet: *const Packet,
     queries: []const QueryOut,
-    recall: []const u8,
+    collection: CollectionOut,
+    recall: ?[]const u8,
 ) std.Io.Writer.Error!void {
     try json.beginObject();
     if (packet.investigation) |investigation| {
@@ -465,8 +608,8 @@ fn write_details(
     }
     try json.objectField("queries");
     try json.write(queries);
-    try json.objectField("partial");
-    try json.write(packet.partial);
+    try json.objectField("collection");
+    try json.write(collection);
     if (packet.retention != .none) {
         const retained: Retention.Available = switch (packet.retention) {
             .available => |available| available,
@@ -479,9 +622,20 @@ fn write_details(
             .targets = retained.targets,
         });
     }
-    if (packet.investigation == null or recall.len > 0) {
-        try json.objectField("recall");
-        try json.write(recall);
+    try json.objectField("partial");
+    try json.write(packet.partial);
+    try json.objectField("usage");
+    try json.write(UsageOut{
+        .harness_io_bytes = packet.usage.harness_io_bytes,
+        .semantic_io_reserved_bytes = SEMANTIC_IO_RESERVED_BYTES,
+        .metadata_entries = packet.usage.metadata_entries,
+        .semantic_calls = packet.usage.semantic_calls,
+    });
+    if (recall) |id| {
+        if (packet.investigation == null or id.len > 0) {
+            try json.objectField("recall");
+            try json.write(id);
+        }
     }
     try json.endObject();
 }

@@ -1775,6 +1775,13 @@ pub fn run(
         .entries_left = bounds.entries_max,
         .source_left = bounds.source_bytes_max,
     };
+    // A root that is not an existing file or folder stops the request before any scan.
+    for (request.roots) |root| {
+        if ((try tree.denied(arena, root)).len != 0) continue;
+        if (tree.kind(root) == null) return .{
+            .failure = "scout needs an existing non-symlink file or directory",
+        };
+    }
     // When every independent query names a path, unrelated parts of the roots are not walked.
     var scan_roots = request.roots;
     var targeted: std.ArrayList([]const u8) = .empty;
@@ -1865,6 +1872,11 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
     }
     try name_hits(scan, &packet, sources);
     packet.partial = packet.partial or scan.partial;
+    packet.usage = .{
+        .harness_io_bytes = scan.bounds.source_bytes_max - scan.source_left,
+        .metadata_entries = scan.bounds.entries_max - scan.entries_left,
+        .semantic_calls = scan.semantic_calls,
+    };
     return .{
         .packet = packet,
         .sources = sources,

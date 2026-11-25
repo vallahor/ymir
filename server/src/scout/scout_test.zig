@@ -223,6 +223,37 @@ test "scout query: the request is checked before any file is read" {
     ));
 }
 
+test "scout query: a JSON packet has the reference keys, a collection and absolute paths" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const out = try run(arena, &FILES,
+        \\{"path":"src","json":true,"queries":[{"id":"s","op":"symbols","path":"src/util.zig"}]}
+    , .{});
+    const shown = try packet_module.display_packet(arena, &out.result.packet, .{
+        .checkout = "/work",
+        .roots = &.{},
+        .absolute = true,
+    });
+    const encoded = try packet_module.details(arena, &shown, null);
+    try testing.expectStringStartsWith(encoded, "{\"queries\":[{\"id\":\"s\",\"op\":\"symbols\"," ++
+        "\"status\":\"ok\",\"coverage\":\"");
+    const group = "\"groups\":[{\"path\":\"/work/src/util.zig\",\"kind\":\"\",\"language\":\"\"," ++
+        "\"symbols\":[{\"path\":\"/work/src/util.zig\",\"name\":\"twice\",\"kind\":\"function\"," ++
+        "\"first\":1,\"last\":3},";
+    try testing.expect(std.mem.find(u8, encoded, group) != null);
+    const tail = "\"more\":false,\"next\":0,\"partial\":false,\"searched\":1,\"hits\":0," ++
+        "\"hit_files\":0,\"focus\":\"/work/src/util.zig\"}],\"collection\":{\"paths\":" ++
+        "[\"/work/src/util.zig\"],\"symbols\":[" ++
+        "{\"path\":\"/work/src/util.zig\",\"name\":\"twice\",";
+    try testing.expect(std.mem.find(u8, encoded, tail) != null);
+    try testing.expect(std.mem.find(u8, encoded, "\"usage\":{\"harness_io_bytes\":") != null);
+    try testing.expect(std.mem.find(u8, encoded, "\"semantic_io_reserved_bytes\":1441802,") != null);
+    try testing.expect(std.mem.find(u8, encoded, "\"recall\"") == null);
+    try testing.expect(std.mem.find(u8, encoded, "\"stop\"") == null);
+    try testing.expect(std.mem.find(u8, encoded, "\"note\"") == null);
+}
+
 test "scout query: symbols list identities and a full body is numbered source" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -623,7 +654,7 @@ test "scout query: hidden file roots follow the folder visibility rules" {
     }
 }
 
-test "scout query: explicit file roots apply ignores and missing roots are partial" {
+test "scout query: explicit file roots apply ignores and a missing root fails the call" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const files = [_]File{
@@ -634,10 +665,17 @@ test "scout query: explicit file roots apply ignores and missing roots are parti
         \\{"path":"src/omit.py","queries":[{"id":"q","op":"occurrences","pattern":"hit"}]}
     , .{});
     try testing.expectEqual(0, ignored.result.packet.queries.items[0].groups.items.len);
-    const missing = try run(state.allocator(), &files,
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    const missing = try fixture.scout.call(state.allocator(),
         \\{"path":"src/gone.py","queries":[{"id":"q","op":"occurrences","pattern":"hit"}]}
-    , .{});
-    try testing.expect(missing.result.packet.queries.items[0].partial);
+    , false);
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings(
+        "scout needs an existing non-symlink file or directory",
+        missing.text,
+    );
 }
 
 /// A checkout `wk` whose `.git` file leads to the common folder `common` outside it; the
@@ -1619,6 +1657,49 @@ test "scout inventory: tree page counts measured subtrees and excludes denied fi
     try testing.expect(!simple.failed);
     try expect_line(simple.text, ".: 2 files, 2 folders; 2 lines in 2 measured text files " ++
         "(summarized subtrees excluded)");
+}
+
+const LARGE_SOURCE: [256 * 1024 + 1]u8 = @splat('x');
+
+test "scout core: tree skips .git, hidden and ignored paths and marks unread lines unknown" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = ".git/config", .data = "ignored" },
+        .{ .path = ".gitignore", .data = "ignored/\n" },
+        .{ .path = "ignored/secret.py", .data = "def hidden(): pass\n" },
+        .{ .path = "vendor/dependency.py", .data = "def hidden(): pass\n" },
+        .{ .path = "build/generated.py", .data = "def hidden(): pass\n" },
+        .{ .path = "src/a.py", .data = "def visible():\n    pass\n" },
+        .{ .path = "binary.dat", .data = "abc\x00def" },
+        .{ .path = "large.py", .data = &LARGE_SOURCE },
+    });
+    defer fixture.deinit();
+    const args = "{\"mode\":\"tree\",\"depth\":2,\"json\":true}";
+    const result = try fixture.scout.call(arena, args, false);
+    try testing.expect(!result.failed);
+    const obj = (try std.json.parseFromSliceLeaky(Value, arena, result.text, .{})).object;
+    const counts = obj.get("counts").?.object;
+    try testing.expectEqual(3, counts.get("files").?.integer);
+    try testing.expectEqual(1, counts.get("measured_files").?.integer);
+    try testing.expect(std.mem.find(u8, result.text, "partial line coverage") != null);
+    try testing.expect(std.mem.find(u8, result.text, "contents not scanned") != null);
+    for (obj.get("items").?.array.items) |item| {
+        const row = item.object;
+        const path = row.get("path").?.string;
+        try testing.expect(row.get("symbols") == null);
+        try testing.expect(std.mem.find(u8, path, "secret.py") == null);
+        try testing.expect(std.mem.find(u8, path, "dependency.py") == null);
+        try testing.expect(!std.mem.startsWith(u8, path, ".git"));
+        const unread = std.mem.eql(u8, path, "large.py") or std.mem.eql(u8, path, "binary.dat");
+        if (unread) {
+            const measured = if (row.get("measured_files")) |m| m.integer else 0;
+            try testing.expectEqual(0, measured);
+            try testing.expect(row.get("error").?.string.len > 0);
+        }
+    }
 }
 
 test "scout inventory: report a listing refusal for an admitted directory" {
