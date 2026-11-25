@@ -3649,46 +3649,50 @@ test "codemode helpers: git blame gives runs of one commit for lines and symbols
 }
 
 test "codemode helpers: a Git range needs a separator" {
+    // The host tool refuses before it starts git: its own test gives it no environment
+    // ("git state tool: refusals come before any git runs").
     try expect_cases_with(&GIT_TOOLS, &.{
         .{
             .source = "return select(2, pcall(git, {range='x'}))",
             .text = "range \"x\": give A..B or A...B",
-            .calls = "",
+            .calls = "git_state {\"range\":\"x\"}\n",
         },
         .{
             .source = "return select(2, pcall(git_data, {range='x'}))",
             .text = "range \"x\": give A..B or A...B",
-            .calls = "",
+            .calls = "git_state {\"range\":\"x\"}\n",
         },
     });
 }
 
 test "codemode helpers: a Git ref that looks like an option is refused before git runs" {
+    // One git_state call each; the host tool refuses before it starts git (the test
+    // "git state tool: refusals come before any git runs" gives it no environment).
     try expect_cases_with(&GIT_TOOLS, &.{
         .{
             .source = "return select(2, pcall(git, {rev='--output=x'}))",
             .text = "bad ref \"--output=x\"",
-            .calls = "",
+            .calls = "git_state {\"rev\":\"--output=x\"}\n",
         },
         .{
             .source = "return select(2, pcall(git, {base='-o'}))",
             .text = "bad ref \"-o\"",
-            .calls = "",
+            .calls = "git_state {\"base\":\"-o\"}\n",
         },
         .{
             .source = "return select(2, pcall(git_data, {range='--output=x..HEAD'}))",
             .text = "bad ref \"--output=x\"",
-            .calls = "",
+            .calls = "git_state {\"range\":\"--output=x..HEAD\"}\n",
         },
         .{
             .source = "return select(2, pcall(git, {range='HEAD...--output=x'}))",
             .text = "bad ref \"--output=x\"",
-            .calls = "",
+            .calls = "git_state {\"range\":\"HEAD...--output=x\"}\n",
         },
         .{
             .source = "return select(2, pcall(git, {show='--output=x:y'}))",
             .text = "bad ref \"--output=x\"",
-            .calls = "",
+            .calls = "git_state {\"show\":\"--output=x:y\"}\n",
         },
         .{
             .source = "return select(2, pcall(git, {show='--output=x:y', symbols=true}))",
@@ -3698,17 +3702,17 @@ test "codemode helpers: a Git ref that looks like an option is refused before gi
         .{
             .source = "return select(2, pcall(git, {show='--output=x'}))",
             .text = "bad ref \"--output=x\"",
-            .calls = "",
+            .calls = "git_state {\"rev\":\"--output=x\"}\n",
         },
         .{
             .source = "return select(2, pcall(git, {show='HEAD:'}))",
             .text = "show \"HEAD:\": give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
-            .calls = "",
+            .calls = "git_state {\"show\":\"HEAD:\"}\n",
         },
         .{
             .source = "return select(2, pcall(git, {rev='-x\\n--output=y'}))",
             .text = "bad ref \"-x\\n--output=y\"",
-            .calls = "",
+            .calls = "git_state {\"rev\":\"-x\\n--output=y\"}\n",
         },
     });
 }
@@ -3746,6 +3750,7 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
     try testing.expect(std.mem.find(u8, queries.text, "\ntrace[") == null);
     // No bash call and no trace row: one host tool call per query, and only git runs.
     try testing.expectEqualStrings("git_state {}\ngit_state {}\n", fake.calls.items);
+    fake.calls.clearRetainingCapacity();
 
     const mixed = try codemode.run(
         testing.allocator,
@@ -3760,7 +3765,10 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
         "\nshell\n\ntrace[1]{line,call,outcome,effect:raw}:\n  2,bash,ok,-\n" ++
             "net: no file changed\nverified: none in this run",
     ));
-    try testing.expectEqualStrings("bash {\"command\":\"printf shell\"}\n", fake.calls.items);
+    try testing.expectEqualStrings(
+        "git_state {}\nbash {\"command\":\"printf shell\"}\n",
+        fake.calls.items,
+    );
 }
 
 test "codemode helpers: git files bounds commit file lists" {
@@ -4052,7 +4060,7 @@ test "codemode helpers: git and git_data call the host tool git_state" {
         // The host tool checks the show form's fields (state_tool.zig).
         .{
             .source = "return select(2, pcall(git, {show='HEAD:a', log=2}))",
-            .text = "git_state result",
+            .text = "git: show takes only from=, symbols= and dir= (got log)",
             .calls = "git_state {\"log\":2,\"show\":\"HEAD:a\"}\n",
         },
         .{
