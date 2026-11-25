@@ -239,6 +239,13 @@ pub const Entry = struct {
     answer_unsaved: ?[]u8 = null,
     /// What the run's last update to clients showed; null: none went out.
     shown: ?Shown = null,
+    /// A change of the running run waits for its row write: the scheduler writes a running
+    /// run's row at most every `SAVE_EVERY_MS` while its state stays running.
+    dirty: bool = false,
+    /// The wall time of the last row write that reached project.db; 0: none yet.
+    saved_ms: i64 = 0,
+    /// The state that the last row write saved; null: no write yet.
+    saved: ?State = null,
 };
 
 /// The fields of a run that its update to clients (`worker.updated`) shows.
