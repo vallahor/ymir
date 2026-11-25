@@ -31,6 +31,17 @@ The release includes both licences.
 | tree-sitter-json | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-markdown (the block grammar) | tree-sitter-grammars, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-bash | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-javascript | tree-sitter, pinned commit (`server/vendor/tree_sitter/javascript`) | ymir-server | MIT | `server/vendor/tree_sitter/javascript/LICENSE` |
+| tree-sitter-typescript (the typescript and tsx grammars) | tree-sitter, pinned commit (`server/vendor/tree_sitter/typescript`) | ymir-server | MIT | `server/vendor/tree_sitter/typescript/LICENSE` |
+| tree-sitter-toml | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-html | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-css | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-dockerfile | camdencheek, v0.2.0 | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-make | tree-sitter-grammars, v1.1.1 | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-gitignore | shunsambongi, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-gitattributes | tree-sitter-grammars, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-git-config | the-mikedavis, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| git-firefly-queries (the gitignore highlight query) | git_firefly, commit `c63c6c0287ab5c8eb3872cf2bc8803e21c7a9675` | ymir-server, embedded | Apache-2.0 | `server/src/syntax/queries/gitignore/LICENSE-git-firefly` |
 | tree-sitter-zig | crate 1.1.2 | ymir-server | MIT | `licenses/tree-sitter-zig-LICENSE` (the crate has no licence file) |
 | tree-sitter-d2ca8efb | tree-sitter-grammars, revision `d2ca8efb4487e156a60d5bd6db2598b872629403` in `build.zig.zon` | ymir-server | MIT | `LICENSE` of the package (Amaan Qureshi) |
 | zed-queries-d2ca8efb (highlights and outline for that grammar) | Zed extension v0.3.16 | ymir-server, embedded | MIT | `LICENSE-zed` beside the query files (Mo Nematzadeh) |
