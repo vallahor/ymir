@@ -960,8 +960,8 @@ fn wait_foreground(
     var stack: []const u8 = "";
     // A stop asked an interrupt already: the command ends by it, with no stack.
     if (!stop.load(.acquire)) {
-        const pid = shells.shell_pid(id);
-        shells.cancel(id, .timeout);
+        const pid = shells.timeout_stack_pid(id);
+        defer shells.cancel(id, .timeout);
         stack = proc_stacks.hang_stack(arena, io, pid) catch "";
     }
     if (!shells.wait(id, stop, null, true)) return null;

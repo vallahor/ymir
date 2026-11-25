@@ -571,6 +571,7 @@ const Slot = struct {
     job_sent: std.atomic.Value(bool) = .init(false),
     /// Set by a caller; the thread acts on it.
     cancel: outcome.Stop = .none,
+    sampling: bool = false,
     command: std.ArrayList(u8) = .empty,
     timeout_ns: u64 = 0,
     // The thread's side.
@@ -1094,11 +1095,24 @@ pub fn shell_pid(procs: *Procs, id: SlotId) i32 {
     return procs.slots[@backingInt(id)].pid.load(.acquire);
 }
 
+/// Claim the timeout before reading the stack. A leader exit now cannot transfer its group.
+/// The caller releases the signal with `cancel` as soon as the bounded stack read returns.
+pub fn timeout_stack_pid(procs: *Procs, id: SlotId) i32 {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    const slot = &procs.slots[@backingInt(id)];
+    if (slot.done.isSet() or slot.cancel != .none) return 0;
+    slot.cancel = .timeout;
+    slot.sampling = true;
+    return slot.pid.load(.acquire);
+}
+
 /// Asks the thread to end the command (`.interrupt`, `.kill` or `.timeout`).
 pub fn cancel(procs: *Procs, id: SlotId, why: outcome.Stop) void {
     assert(why != .none);
     const slot = &procs.slots[@backingInt(id)];
     procs.mutex.lockUncancelable(procs.io);
+    slot.sampling = false;
     if (slot.cancel == .none) slot.cancel = why;
     procs.mutex.unlock(procs.io);
     procs.wake();
@@ -1567,7 +1581,8 @@ fn service(procs: *Procs) void {
                 sends[index] = true;
             },
             .running => {
-                if (slot.cancel != .none and slot.stop == .none) cancels[index] = slot.cancel;
+                if (slot.cancel != .none and slot.stop == .none and !slot.sampling)
+                    cancels[index] = slot.cancel;
             },
             .releasing => releases[index] = true,
             else => {},
