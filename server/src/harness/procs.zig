@@ -1304,7 +1304,7 @@ fn thread_main(procs: *Procs) void {
     for (0..SLOTS_MAX) |index| procs.release(index);
     if (!IS_WINDOWS) {
         for (procs.groups, 0..) |entry, i| {
-            if (entry) |group| group.end();
+            if (entry) |group| _ = group.end(procs.io);
             procs.close_retired(i);
         }
     }
@@ -1393,17 +1393,24 @@ fn dispatch(procs: *Procs, ev: Event) void {
 /// If no entry is free, end the new group before its identity can be lost.
 fn keep_group(procs: *Procs, group: Child.Group) ?usize {
     if (!group.empty()) {
-        for (&procs.groups, 0..) |*entry, i| {
-            if (entry.*) |old| {
+        var count: u32 = 0;
+        for (procs.groups) |entry| count += @intFromBool(entry != null);
+        if (count >= 32) {
+            for (&procs.groups, 0..) |*entry, i| {
+                const old = entry.* orelse continue;
                 if (!old.empty()) continue;
-                old.end();
+                _ = old.end(procs.io);
                 procs.close_retired(i);
+                entry.* = null;
             }
+        }
+        for (&procs.groups, 0..) |*entry, i| {
+            if (entry.* != null) continue;
             entry.* = group;
             return i;
         }
     }
-    group.end();
+    _ = group.end(procs.io);
     return null;
 }
 

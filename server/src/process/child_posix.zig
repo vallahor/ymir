@@ -420,8 +420,8 @@ pub const Group = union(enum) {
 
     const PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2;
 
-    fn signal_fd(fd: c.fd_t, signal: linux.SIG) linux.E {
-        return linux.errno(linux.pidfd_send_signal(fd, signal, null, PIDFD_SIGNAL_PROCESS_GROUP));
+    fn signal_fd(fd: c.fd_t, sig: linux.SIG) linux.E {
+        return linux.errno(linux.pidfd_send_signal(fd, sig, null, PIDFD_SIGNAL_PROCESS_GROUP));
     }
 
     pub fn empty(group: Group) bool {
@@ -443,21 +443,43 @@ pub const Group = union(enum) {
         }
     }
 
-    pub fn end(group: Group) void {
+    fn signal(group: Group, sig: c.SIG) void {
         switch (group) {
             .descriptor => |fd| {
                 if (os_tag != .linux) unreachable;
-                _ = signal_fd(fd, .KILL);
-                fd_module.close(fd);
+                _ = signal_fd(fd, sig);
             },
+            .leader => |pid| _ = c.kill(-pid, sig),
+        }
+    }
+
+    pub fn end(group: Group, io: std.Io) bool {
+        if (!group.empty()) {
+            group.signal(.TERM);
+            // Give the group two seconds to finish its writes before escalation.
+            for (0..100) |_| {
+                if (group.empty()) break;
+                io.sleep(.fromMilliseconds(20), .awake) catch break;
+            }
+            for (0..3) |_| {
+                if (group.empty()) break;
+                group.signal(.KILL);
+                io.sleep(.fromMilliseconds(20), .awake) catch continue;
+            }
+        }
+        const empty_after = group.empty();
+        switch (group) {
+            .descriptor => |fd| fd_module.close(fd),
             .leader => |pid| {
-                _ = c.kill(-pid, .KILL);
+                // waitid confirmed an exited child. Only this thread can reap it.
                 var status: c_int = 0;
                 for (0..1000) |_| {
-                    if (c.waitpid(pid, &status, c.W.NOHANG) >= 0 or errno_now() != .INTR) break;
-                }
+                    if (c.waitpid(pid, &status, 0) == pid) break;
+                    if (errno_now() != .INTR) return false;
+                } else return false;
             },
         }
+        return empty_after;
     }
 };
 

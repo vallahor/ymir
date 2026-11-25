@@ -750,6 +750,68 @@ test "harness procs: a child can write after the foreground result" {
     try testing.expectEqualStrings("second\n", second.output);
 }
 
+test "harness procs: orderly end gives a writer time and reaps its leader" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    defer fixture.arena_state.deinit();
+    try start_plain(&fixture, false);
+    fixture.no_stop = .init(false);
+    const pid = live: {
+        defer fixture.procs.deinit();
+        const call = try fixture.run(.{
+            .command = "(trap 'sleep .1; echo closed >closed; exit' TERM; " ++
+                "touch ready; while :; do sleep .05; done) & " ++
+                "(trap '' TERM; exec sleep 300) & echo $$ $!; while ! test -f ready; do :; done",
+            .keep_group = true,
+        });
+        const line = std.mem.trimEnd(u8, call.output, "\n");
+        const leader, const ignore = std.mem.cutScalar(u8, line, ' ') orelse
+            return error.TestUnexpectedResult;
+        break :live [2]i32{
+            try std.fmt.parseInt(i32, leader, 10),
+            try std.fmt.parseInt(i32, ignore, 10),
+        };
+    };
+    var bytes: [16]u8 = undefined;
+    const closed = try fixture.tmp.dir.readFile(testing.io, "root/closed", &bytes);
+    try testing.expectEqualStrings("closed\n", closed);
+    for (pid) |member| {
+        try testing.expectEqual(std.c.E.SRCH, std.c.errno(std.c.kill(member, @fromBackingInt(0))));
+    }
+}
+
+test "harness procs: the bounded group table reuses an empty group" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try start_plain(&fixture, false);
+    defer fixture.deinit();
+    fixture.no_stop = .init(false);
+    var pids: [66]i32 = undefined;
+    for (&pids, 0..) |*pid, i| {
+        if (i == 65) {
+            try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "root/go", .data = "" });
+            for (0..200) |_| {
+                if (std.c.errno(std.c.kill(pids[0], @fromBackingInt(0))) == .SRCH) break;
+                try testing.io.sleep(.fromMilliseconds(10), .awake);
+            } else return error.TestUnexpectedResult;
+        }
+        const first = "(while ! test -f go; do sleep .02; done) & echo $!";
+        const call = try fixture.run(.{
+            .command = if (i == 0) first else "sleep 300 & echo $!",
+            .keep_group = true,
+        });
+        pid.* = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, call.output, "\n"), 10);
+        const result = std.c.errno(std.c.kill(pid.*, @fromBackingInt(0)));
+        try testing.expectEqual(if (i == 64) std.c.E.SRCH else std.c.E.SUCCESS, result);
+        if (i == 64) for (pids[0..64]) |other| {
+            try testing.expectEqual(0, std.c.kill(other, @fromBackingInt(0)));
+        };
+    }
+}
+
 test "harness procs: a foreground group survives its shell but not its run" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var first: Fixture = undefined;
