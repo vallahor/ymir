@@ -2735,8 +2735,7 @@ test "codemode helpers: the caller selects the tools.wait binding" {
         const script = "return select(2, pcall(tools.wait, " ++
             "{['for']=false, ids={'absent'}, seconds=0}))";
         const result = try codemode.run(gpa, arena, catalog, script, options);
-        const expected = if (worker) "wait: the arguments are not JSON" else missing;
-        try testing.expectEqualStrings(expected, result.text);
+        try testing.expectEqualStrings(missing, result.text);
         for ([_][]const u8{ "wait", "tools.read_mail" }) |name| {
             const source = try arena.print("return select(2, pcall({s}, " ++
                 "{{ids={{'absent'}}, seconds=0}}))", .{name});
@@ -2745,7 +2744,7 @@ test "codemode helpers: the caller selects the tools.wait binding" {
         }
         try testing.expect(coordination.turn_wait() == null);
         if (worker) {
-            const valid = "return tools.wait{['for']='message', arg='sender'}";
+            const valid = "return tools.mcp__ymir__wait{['for']='message', arg='sender'}";
             const turn = try codemode.run(gpa, arena, catalog, valid, options);
             const waiting = "Waiting: your turn ends here; you go on when it comes.";
             try testing.expectEqualStrings(waiting, turn.text);
