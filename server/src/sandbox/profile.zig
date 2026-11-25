@@ -468,6 +468,124 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     return profile;
 }
 
+/// The most bytes of a `.git` file (`gitdir: <path>`) that `session_trees` reads.
+const GIT_FILE_MAX = 4096;
+
+/// The writable trees and the ordered rules of a session's shells (`Inputs.write` and
+/// `Inputs.rules`).
+pub const Trees = struct {
+    write: []const []const u8,
+    rules: []const Rule,
+};
+
+/// The trees of a session whose root is `cwd` (a project or one of its worktrees), with its
+/// scratch folder (empty: none). The git top of `cwd` and git's common dir are writable
+/// (commits from a worktree). ymir's state (`<main>/.ymir/local`) stays read-only, except the
+/// worktrees folder (the project's session: merges) or the session's own worktree (a worker),
+/// and the scratch folder. A worktree's own `.ymir/local` stays read-only. In the common dir,
+/// git's hooks and config stay read-only. A missing hooks folder is made first: bwrap binds
+/// only existing paths. If it cannot be made, the whole common dir stays read-only.
+pub fn session_trees(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    scratch: []const u8,
+) BuildError!Trees {
+    const top = try git_top(arena, io, cwd);
+    const main = if (top.common.len > 0 and
+        std.mem.eql(u8, std.fs.path.basename(top.common), ".git"))
+        std.fs.path.dirname(top.common) orelse top.root
+    else
+        top.root;
+    const project = std.mem.eql(u8, top.root, main);
+    const git_open = top.common.len > 0 and try make_hooks(arena, io, top.common);
+    const state = try std.fs.path.join(arena, &.{ main, paths.STATE_FOLDER, "local" });
+    const worktrees = try std.fs.path.join(arena, &.{ state, "worktrees" });
+    var write: std.ArrayList([]const u8) = .empty;
+    var rules: std.ArrayList(Rule) = .empty;
+    try write.append(arena, top.root);
+    if (git_open) try write.append(arena, top.common);
+    if (project) try write.append(arena, worktrees);
+    // The order matters: a later rule wins.
+    try rules.append(arena, .{ .path = state, .write = false });
+    try rules.append(arena, .{ .path = if (project) worktrees else top.root, .write = true });
+    if (!project) try rules.append(arena, .{
+        .path = try std.fs.path.join(arena, &.{ top.root, paths.STATE_FOLDER, "local" }),
+        .write = false,
+    });
+    if (scratch.len > 0) {
+        try write.append(arena, scratch);
+        try rules.append(arena, .{ .path = scratch, .write = true });
+    }
+    // `build` adds the rules of `<write root>/.git`; a worktree's common dir is elsewhere.
+    if (git_open) {
+        const own_git = try std.fs.path.join(arena, &.{ top.root, ".git" });
+        if (!std.mem.eql(u8, top.common, own_git)) {
+            try git_folder_rules(arena, io, top.common, &rules);
+        }
+    } else if (top.common.len > 0) {
+        try rules.append(arena, .{ .path = top.common, .write = false });
+    }
+    return .{ .write = write.items, .rules = rules.items };
+}
+
+/// Makes `<git>/hooks` when it is missing. False: the folder is not there.
+fn make_hooks(arena: std.mem.Allocator, io: std.Io, git: []const u8) error{OutOfMemory}!bool {
+    const hooks = try std.fs.path.join(arena, &.{ git, "hooks" });
+    if (exists(io, hooks)) return true;
+    std.Io.Dir.cwd().createDir(io, hooks, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => return true,
+        else => {
+            std.log.warn("sandbox: {s} was not made ({t}): git stays read-only", .{ hooks, err });
+            return false;
+        },
+    };
+    return true;
+}
+
+const GitTop = struct {
+    /// The git top of the folder, else the folder itself.
+    root: []const u8,
+    /// Git's common dir; empty: none.
+    common: []const u8,
+};
+
+/// The first folder at or above `cwd` with a `.git` folder or a `.git` file
+/// (`gitdir: <common>/worktrees/<name>` for a linked worktree).
+fn git_top(arena: std.mem.Allocator, io: std.Io, cwd: []const u8) error{OutOfMemory}!GitTop {
+    var folder = cwd;
+    for (0..DEPTH_MAX) |_| {
+        const git = try std.fs.path.join(arena, &.{ folder, ".git" });
+        if (is_folder(io, git)) return .{ .root = folder, .common = git };
+        const cwd_dir = std.Io.Dir.cwd();
+        const limit: std.Io.Limit = .limited(GIT_FILE_MAX);
+        const text = cwd_dir.readFileAlloc(io, git, arena, limit) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (text) |content| {
+            const prefix = "gitdir:";
+            const line = std.mem.trim(u8, content, " \t\r\n");
+            if (!std.mem.startsWith(u8, line, prefix)) return .{ .root = folder, .common = "" };
+            const named = std.mem.trim(u8, line[prefix.len..], " \t\r\n");
+            const dir = if (std.fs.path.isAbsolute(named))
+                named
+            else
+                try std.fs.path.join(arena, &.{ folder, named });
+            const parent = std.fs.path.dirname(dir) orelse dir;
+            // `<common>/worktrees/<name>`: a linked worktree.
+            if (std.mem.eql(u8, std.fs.path.basename(parent), "worktrees")) {
+                return .{ .root = folder, .common = std.fs.path.dirname(parent) orelse parent };
+            }
+            return .{ .root = folder, .common = dir };
+        }
+        const up = std.fs.path.dirname(folder) orelse break;
+        if (up.len == folder.len) break;
+        folder = up;
+    }
+    return .{ .root = cwd, .common = "" };
+}
+
 /// Inside a writable `.git` folder: the hooks folder, `config`, `config.worktree` and each
 /// linked worktree's `config.worktree` stay read-only. Git runs hooks and config commands
 /// later, outside the sandbox, and neither shows in a diff. Tracked hook folders (`.husky`)
@@ -480,6 +598,16 @@ fn git_rules(
 ) BuildError!void {
     const git = try std.fs.path.join(arena, &.{ root, ".git" });
     if (!is_folder(io, git)) return;
+    try git_folder_rules(arena, io, git, rules);
+}
+
+/// The read-only rules of `git_rules` for the git folder `git` itself.
+fn git_folder_rules(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    git: []const u8,
+    rules: *std.ArrayList(Rule),
+) BuildError!void {
     for ([_][]const u8{ "hooks", "config", "config.worktree" }) |name| {
         if (rules.items.len == LIST_MAX) return error.TooManyEntries;
         try rules.append(
@@ -1053,6 +1181,59 @@ test "sandbox profile: a deny glob becomes a tree only when the tree is the rule
     try testing.expectEqual(@as(?[]const u8, null), glob_tree("/p/a/*/b/**", false));
     try testing.expectEqual(@as(?[]const u8, null), glob_tree("relative/**", false));
     try testing.expectEqual(@as(?[]const u8, null), glob_tree("/**", false));
+}
+
+test "sandbox profile: session trees make a missing git hooks folder and keep it read-only" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "main/.git/worktrees/w1");
+    try tmp.dir.createDirPath(io, "main/.ymir/local/worktrees/w1");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const main = try std.fs.path.join(arena, &.{ base, "main" });
+    const git = try std.fs.path.join(arena, &.{ main, ".git" });
+    const hooks = try std.fs.path.join(arena, &.{ git, "hooks" });
+    const worktree = try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees/w1" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.ymir/local/worktrees/w1/.git",
+        .data = try arena.print("gitdir: {s}/worktrees/w1\n", .{git}),
+    });
+    // A project and a worker: the folder is made and its read-only rule names it.
+    for ([_][]const u8{ main, worktree }) |root| {
+        try tmp.dir.deleteTree(io, "main/.git/hooks");
+        const trees = try session_trees(arena, io, root, "");
+        try testing.expect(is_folder(io, hooks));
+        try testing.expect(contains(trees.write, git));
+        const profile = try build(arena, io, .{ .write = trees.write, .rules = trees.rules });
+        var named = false;
+        for (profile.write_rules) |rule| {
+            if (!rule.write and std.mem.eql(u8, rule.path, hooks)) named = true;
+        }
+        try testing.expect(named);
+    }
+    // The folder cannot be made: the common dir is not writable at all.
+    try tmp.dir.deleteTree(io, "main/.git/hooks");
+    var git_dir = try tmp.dir.openDir(io, "main/.git", .{});
+    defer git_dir.close(io);
+    try git_dir.setPermissions(io, .fromMode(0o555));
+    defer git_dir.setPermissions(io, .fromMode(0o755)) catch |err| {
+        std.log.warn("the fixture's .git stays read-only: {t}", .{err});
+    };
+    if (tmp.dir.createDir(io, "main/.git/probe", .default_dir)) |_| {
+        return error.SkipZigTest; // a superuser writes anyway
+    } else |_| {}
+    for ([_][]const u8{ main, worktree }) |root| {
+        const trees = try session_trees(arena, io, root, "");
+        try testing.expect(!is_folder(io, hooks));
+        try testing.expect(!contains(trees.write, git));
+        const last = trees.rules[trees.rules.len - 1];
+        try testing.expectEqualStrings(git, last.path);
+        try testing.expect(!last.write);
+    }
 }
 
 test "sandbox profile: the key tells profiles apart" {
