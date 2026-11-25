@@ -1478,7 +1478,7 @@ const PlanArgs = struct {
     summary: []const u8 = "",
     steps: ?std.json.Value = null,
     plan: i64 = 0,
-    step: u32 = 0,
+    step: ?u32 = null,
     state: []const u8 = "",
     brief: []const u8 = "",
     who: ?std.json.Value = null,
@@ -1526,8 +1526,13 @@ fn plan(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    const args = parse_args(PlanArgs, arena, args_json) catch |err|
+    const fields = parse_args(std.json.Value, arena, args_json) catch |err|
         return bad_args(arena, .plan, err);
+    const args = std.json.parseFromValueLeaky(PlanArgs, arena, fields, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| return bad_args(arena, .plan, err);
+    const has_step = fields.object.contains("step");
+    const step = args.step orelse 0;
     if (args.title) |title| {
         if (title != .string) return .{ .text = "plan.title must be string", .failed = true };
         // Steps that are not a list are no steps, as the reference gives them.
@@ -1633,13 +1638,13 @@ fn plan(
             .text = result.text,
         } });
     }
-    if (args.step != 0) {
+    if (has_step) {
         if (std.meta.stringToEnum(planner.StepState, args.state) == .done)
             return .{
                 .text = try arena.print(
                     "plan: a step closes with close{{step={d}, " ++
                         "checks={{{{n=1, pass=true}}}}}}, not state=\"done\".",
-                    .{args.step},
+                    .{step},
                 ),
                 .failed = true,
             };
@@ -1650,7 +1655,7 @@ fn plan(
     if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
     coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
     const id = coordination.coordinator.caller.plan;
-    if (args.step != 0) {
+    if (has_step) {
         if (id == 0) return NO_OPEN_PLAN;
         var skills: ?[]const []const u8 = null;
         if (try coordination.step_skills(arena, args.skills)) |given| switch (given) {
@@ -1658,7 +1663,7 @@ fn plan(
             .refused => |refusal| return refusal,
         };
         const result = try coordination.forward(arena, .{ .plan_step = .{
-            .step = args.step,
+            .step = step,
             .state = args.state,
             .brief = args.brief,
             .who = args.who,
@@ -4182,6 +4187,12 @@ test "runner coordination: an empty task takes precedence over start skills" {
         \\return select(2, pcall(tools.worker, {action='start', task='', scout_skip='known',
         \\  skills=17}))
     , "worker start: the task is empty");
+}
+
+test "runner coordination: a supplied zero step closes with checks" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(plan, {plan=99, step=0, state='done'}))
+    , "plan: a step closes with close{step=0, checks={{n=1, pass=true}}}, not state=\"done\".");
 }
 
 test "runner coordination: done takes precedence over a missing plan" {
