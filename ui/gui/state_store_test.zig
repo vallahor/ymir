@@ -274,6 +274,60 @@ test "GUI state never uses the loose file beside an unreadable existing database
     try testing.expectEqualStrings(seed, bytes);
 }
 
+/// The name, size and content hash of each file in `path`, one per line.
+fn listing(path: []const u8, arena: std.mem.Allocator) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = dir.iterate();
+    var names: std.ArrayList([]const u8) = .empty;
+    while (try walker.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.less);
+    for (names.items) |name| {
+        const bytes = try dir.readFileAlloc(io, name, arena, .unlimited);
+        try out.writer.print("{s} {d} {x}\n", .{ name, bytes.len, std.hash.Wyhash.hash(0, bytes) });
+    }
+    return out.written();
+}
+
+test "GUI state: the print read creates or changes no SQLite side file; a busy journal gives the default; a damaged store is a user error" {
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state: State = .{};
+    state.settings.start_at = .git_root;
+    {
+        var store = try Store.open(io, f.root);
+        defer store.close(io);
+        try store.save(io, gpa, &state);
+    }
+    const closed = try listing(f.root, arena);
+    try testing.expectEqual(.git_root, try storage.start_at(arena, io, &f.env));
+    try testing.expectEqualStrings(closed, try listing(f.root, arena));
+
+    // The GUI runs: its journal holds the newer data, which only a side file can read.
+    var open = try Store.open(io, f.root);
+    state.settings.start_at = .launch;
+    try open.save(io, gpa, &state);
+    state.settings.start_at = .git_root;
+    try open.save(io, gpa, &state);
+    const busy = try listing(f.root, arena);
+    const preference = try storage.start_at(arena, io, &f.env);
+    try testing.expectEqualStrings(busy, try listing(f.root, arena));
+    try testing.expectEqual(.launch, preference);
+    open.close(io);
+
+    try f.tmp.dir.deleteFile(io, "ymir.db");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "ymir.db", .data = "not a database" });
+    try testing.expectError(error.StateUnreadable, storage.start_at(arena, io, &f.env));
+}
+
 test "GUI state launches with defaults and preserves a row with a bad enum on exit" {
     const previous = quiet_warnings();
     defer testing.log_level = previous;
