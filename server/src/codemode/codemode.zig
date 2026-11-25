@@ -4609,11 +4609,27 @@ fn run_details(
     );
 }
 
-fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!Result {
+fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator.Error!Result {
+    const end: engine.End = switch (engine_end) {
+        .exited => |code| if (code == 0) .done else .failed,
+        else => engine_end,
+    };
     const code_bytes = source.len;
     const arena = runner.arena;
     var w: std.ArrayList(u8) = .empty;
-    var texts = runner.texts.items;
+    var texts: []const u8 = runner.texts.items;
+    if (engine_end == .exited) {
+        const code = engine_end.exited;
+        if (code == 0) {
+            const line = "os.exit(0): the script ended here (success).";
+            texts = if (texts.len == 0) line else try std.mem.join(arena, "\n", &.{ texts, line });
+        } else {
+            runner.err = try arena.print(
+                "os.exit({d}): the script ended here with exit code {d}.",
+                .{ code, code },
+            );
+        }
+    }
     const miss = runner.miss;
     // The unread failure is the run's last printed text: one line feed after the others.
     if (miss.set and !(miss.implicit and miss.handled)) {
@@ -4626,7 +4642,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     try part(&w, arena, if (texts.len > 0 or console.len > 0) "returned" else "", runner.returned);
     var line: u32 = 0;
     var open: u32 = 0;
-    var ending: Trace.Ending = .{ .why = why_not_run(end) };
+    var ending: Trace.Ending = .{ .why = why_not_run(engine_end) };
     switch (end) {
         .done, .exited => {},
         .failed => {

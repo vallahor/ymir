@@ -100,6 +100,32 @@ test "codemode os: completed commands return exit tuples and file errors" {
     for (fake.results.items) |r| try testing.expect(r.failed);
 }
 
+test "codemode os: exit closes dirty files and ends even a protected call" {
+    for ([_]u8{ 0, 3 }) |code| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fake: Fake = .{ .arena = arena };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const source = try arena.print(
+            \\local f = assert(io.open('marker', 'w')); f:write('kept')
+            \\text('earlier'); pcall(os.exit, {d}); text('late')
+        , .{code});
+        const received = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{
+            .stop = &stop,
+        });
+        try testing.expectEqual(code != 0, received.failed);
+        const want = if (code == 0)
+            "earlier\nos.exit(0): the script ended here (success)."
+        else
+            "earlier\n\n[script error]\nos.exit(3): the script ended here with exit code 3.";
+        try testing.expect(std.mem.startsWith(u8, received.text, want));
+        try testing.expect(std.mem.find(u8, received.text, "\nlate") == null);
+        try testing.expectEqual(1, fake.results.items.len);
+        try testing.expect(std.mem.find(u8, fake.calls.items, "\"content\":\"kept\"") != null);
+    }
+}
+
 const RULES = [_]Rule{
     .{
         .name = "bash",
