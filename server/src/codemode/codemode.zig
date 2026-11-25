@@ -3712,7 +3712,12 @@ fn call_args(
             );
         }
         const k = value.as_str(&ev.o, next.k);
-        if (std.meta.stringToEnum(Option, k) != null) continue;
+        // expect="ok"|"fail"|"any" is the call's outcome; any other expect (a count) is the
+        // tool's own argument.
+        if (std.meta.stringToEnum(Option, k)) |option| switch (option) {
+            .always => continue,
+            .expect => if (next.v.kind == .string) continue,
+        };
         if (is_dropped(dropped, k)) continue;
         try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, 0));
         count += 1;

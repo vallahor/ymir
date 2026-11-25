@@ -8102,7 +8102,9 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · " ++
         "fix the login\ncleanup: none\nworktree: none (worktree=false), works in \n\n" ++
-        "fixed\nmore|fix the login|worker cancel: " ++
+        "fixed\nmore|Task of yw_c1 (fixer) (done):\nfix the login\n\nSent later (0):\n\n" ++
+        "Last report:\nfixed\nmore\n\nResult: none (no report{} in this attempt)\n\n" ++
+        "No branch of its own.|worker cancel: " ++
         "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
         "answer|worker: no worker yw_zz|worker: id is required; fields: " ++
         "id, cancel, model, effort, brief|yw_c1 has ended: worker action=resume id=yw_c1 " ++
@@ -8439,7 +8441,9 @@ test "runner process: case 35 control refusals and the worker brief" {
         \\refuses(decide, nil, 'what is required; why is required; evidence is required')
         \\refuses(close, {}, 'step= is required')
         \\local w = worker{id='yw_1', brief=true}
-        \\assert(w.id == nil and w.text == 'look')
+        \\assert(w.id == nil and w.text == 'Task of yw_1 (running):\nlook\n\nSent later (0):' ..
+        \\  '\n\nLast report:\n(none yet)\n\nResult: none (no report{} in this attempt)' ..
+        \\  '\n\nNo branch of its own.', w.text)
         \\refuses(worker, {brief=true}, 'id is required')
         \\refuses(done, {}, 'status is required')
         \\refuses(done, {status='x'}, 'is not one of')

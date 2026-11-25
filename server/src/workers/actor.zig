@@ -861,6 +861,10 @@ fn end(
     run.wait_kind = .none;
     run.told = false;
     if (message.len != 0) try run.set(actor.gpa, "error", message);
+    // Each end writes its resume note head; a fresh worker's brief shows it before any resume.
+    const note = try resume_note.head(actor.gpa, state, cause, run.@"error");
+    actor.gpa.free(run.note);
+    run.note = note;
     // What it made waits for its cleanup; the execution state stays terminal apart from it.
     const refused_restore = cause == .start and needs_retained_check(run);
     if (run.wt_path.len != 0 and run.cleanup == .none and !refused_restore) {

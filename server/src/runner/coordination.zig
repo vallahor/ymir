@@ -41,6 +41,9 @@ const worker_query = @import("../workers/query.zig");
 const agent_module = @import("agent.zig");
 const policy_check = @import("../policy/check.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
+const look_module = @import("../workers/look.zig");
+const resume_note = @import("../workers/resume_note.zig");
+const focus_age_text = @import("../agent/focus.zig").age_text;
 
 gpa: Allocator,
 io: std.Io,
@@ -2239,7 +2242,7 @@ fn read_worker_look(
 const BriefLater = struct {
     at: i64,
     from: []const u8,
-    kind: enum { mail, call },
+    kind: enum { mail, call, steer },
     text: []const u8,
     stamp: []const u8,
 };
@@ -2253,13 +2256,26 @@ fn brief_mail(db: sqlite.Db, arena: Allocator, id: []const u8) ![]const BriefLat
     try statement.bind_text(1, id);
     try statement.bind_int(2, db_module.ROWS_MAX);
     var later: std.ArrayList(BriefLater) = .empty;
-    while (try statement.step()) try later.append(arena, .{
-        .at = statement.column_int(1),
-        .from = try arena.dupe(u8, statement.column_text(2)),
-        .kind = if (statement.column_int(4) != 0) .call else .mail,
-        .text = try arena.print("#{d} {s}", .{ statement.column_int(0), statement.column_text(3) }),
-        .stamp = try arena.dupe(u8, statement.column_text(5)),
-    });
+    while (try statement.step()) {
+        const body = statement.column_text(3);
+        var item: BriefLater = .{
+            .at = statement.column_int(1),
+            .from = try arena.dupe(u8, statement.column_text(2)),
+            .kind = if (statement.column_int(4) != 0) .call else .mail,
+            .text = try arena.print("#{d} {s}", .{ statement.column_int(0), body }),
+            .stamp = try arena.dupe(u8, statement.column_text(5)),
+        };
+        // A steer is mail with the steer head: its sender is the head's name, its text the rest.
+        if (std.mem.startsWith(u8, body, db_module.STEER_PREFIX)) {
+            const end = std.mem.findScalar(u8, body, ']') orelse body.len;
+            if (end > db_module.STEER_PREFIX.len and end < body.len) {
+                item.kind = .steer;
+                item.from = try arena.dupe(u8, body[db_module.STEER_PREFIX.len..end]);
+                item.text = try arena.dupe(u8, std.mem.trimStart(u8, body[end + 1 ..], "\n"));
+            }
+        }
+        try later.append(arena, item);
+    }
     return later.items;
 }
 
@@ -2267,13 +2283,21 @@ const Commit = struct { hash: []const u8, subject: []const u8 };
 const BriefGit = struct { branch: []const u8 = "", base: []const u8 = "", ahead: u32 = 0, commits: []const Commit = &.{} };
 const BRIEF_COMMITS_MAX = 60;
 
+const LookRepo = struct { dir: []const u8, head: []const u8 };
+
+/// The run's checkout and the tip to read: its worktree and HEAD, or (its worktree gone) the
+/// repository and its branch; null: no branch or no checkout.
+fn look_repo(io: std.Io, run: *const run_module.Run) ?LookRepo {
+    if (run.wt_branch.len == 0 or run.wt_base.len == 0) return null;
+    if (exists(io, run.wt_path)) return .{ .dir = run.wt_path, .head = "HEAD" };
+    if (exists(io, run.cwd)) return .{ .dir = run.cwd, .head = run.wt_branch };
+    return null;
+}
+
 fn brief_git(io: std.Io, arena: Allocator, run: *const run_module.Run) Allocator.Error!BriefGit {
-    if (run.wt_branch.len == 0 or run.wt_base.len == 0) return .{};
-    const in_worktree = exists(io, run.wt_path);
-    const dir = if (in_worktree) run.wt_path else run.cwd;
-    if (!in_worktree and !exists(io, dir)) return .{};
-    const head = if (in_worktree) "HEAD" else run.wt_branch;
-    const range = try arena.print("{s}..{s}", .{ run.wt_base, head });
+    const repo = look_repo(io, run) orelse return .{};
+    const dir = repo.dir;
+    const range = try arena.print("{s}..{s}", .{ run.wt_base, repo.head });
     var facts: BriefGit = .{ .branch = run.wt_branch, .base = run.wt_base };
     if (try risk_review.git(arena, io, dir, &.{ "rev-list", "--count", "--end-of-options", range })) |text| {
         facts.ahead = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \r\n\t"), 10) catch 0;
@@ -2321,18 +2345,42 @@ fn worker_brief(
         item.stamp, item.kind, item.from, item.text,
     });
     try writer.print("\n\nLast report:\n{s}", .{if (report.len == 0) "(none yet)" else report});
-    if (run.report == .none) {
-        try writer.writeAll("\n\nResult: none (no report{} in this attempt)");
-    } else {
-        // The host keeps the report's status and the answer, not its structured check list.
-        try writer.print("\n\nResult: {t}", .{run.report});
-    }
+    const result = try coordination.filed_result(arena, run);
+    if (result) |filed| {
+        try writer.print("\n\nResult: {s}", .{filed.line});
+        const object = filed.value.object;
+        const summary = json_string(object.get("summary"));
+        if (summary.len > 0) try writer.print("\n{s}", .{summary});
+        for (json_items(object.get("checks"))) |check| {
+            if (check != .object) continue;
+            const exit = if (check.object.get("exit")) |code| switch (code) {
+                .integer => |n| n,
+                else => 0,
+            } else 0;
+            const command = json_string(check.object.get("cmd"));
+            try writer.print("\n- check {s}: exit {d}", .{ command, exit });
+        }
+        for (json_items(object.get("issues"))) |issue| {
+            try writer.print("\n- issue: {s}", .{json_string(issue)});
+        }
+        for (json_items(object.get("not_checked"))) |item| {
+            try writer.print("\n- not checked: {s}", .{json_string(item)});
+        }
+    } else try writer.writeAll("\n\nResult: none (no report{} in this attempt)");
     if (git.branch.len == 0) {
         try writer.writeAll("\n\nNo branch of its own.");
     } else {
         try writer.print("\n\nBranch {s}, base {s}: {d} commits ahead", .{ git.branch, git.base, git.ahead });
         for (git.commits) |item| try writer.print("\n{s} {s}", .{ item.hash, item.subject });
         if (git.ahead > git.commits.len) try writer.print("\n({d} older not listed)", .{git.ahead - git.commits.len});
+    }
+    var note: []const u8 = "";
+    if (run.note.len > 0) {
+        // The host keeps the note's head; its facts are read now from the tree and transcript.
+        var rows_log: look_module.RowsLog = .{ .rows = try coordination.look_rows(arena, run.id) };
+        note = resume_note.text(arena, coordination.io, run, rows_log.log()) catch
+            return error.OutOfMemory;
+        try writer.print("\n\nResume note (the host's, at its last stop):\n{s}", .{note});
     }
     const Later = struct { at: i64, from: []const u8, kind: @FieldType(BriefLater, "kind"), text: []const u8 };
     const items = try arena.alloc(Later, later.len);
@@ -2354,9 +2402,51 @@ fn worker_brief(
         .later = items,
         .ahead = git.ahead,
         .commits = git.commits,
-        .note = "",
+        .note = note,
+        .result = if (result) |filed| filed.value else null,
         .text = text,
     }, .{}) };
+}
+
+const LookResult = struct { value: std.json.Value, status: []const u8, line: []const u8 };
+
+/// report{}'s result of the run's current attempt; null: none, or not a JSON object.
+fn filed_result(
+    coordination: *Coordination,
+    arena: Allocator,
+    run: *const run_module.Run,
+) !?LookResult {
+    const data = try db_module.result_get(coordination.db, arena, run) orelse return null;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    if (value != .object) return null;
+    return .{
+        .value = value,
+        .status = json_string(value.object.get("status")),
+        .line = json_string(value.object.get("line")),
+    };
+}
+
+fn json_string(value: ?std.json.Value) []const u8 {
+    const v = value orelse return "";
+    return if (v == .string) v.string else "";
+}
+
+fn json_items(value: ?std.json.Value) []const std.json.Value {
+    const v = value orelse return &.{};
+    return if (v == .array) v.array.items else &.{};
+}
+
+/// The rows of run `id`'s transcript, oldest first; a transcript that does not read has none.
+fn look_rows(coordination: *Coordination, arena: Allocator, id: []const u8) ![]const []const u8 {
+    const path = try worker_query.session_path(coordination.coordinator.query_place(), arena, id);
+    return look_module.read_rows(arena, path) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => &.{},
+    };
 }
 
 const ActivityChild = struct { id: []const u8, name: []const u8, state: run_module.State };
@@ -2376,16 +2466,53 @@ fn activity_children(db: sqlite.Db, arena: Allocator, id: []const u8) ![]const A
     return children.items;
 }
 
+const LookPlan = struct {
+    id: i64 = 0,
+    step: u32 = 0,
+    done: u32 = 0,
+    total: u32 = 0,
+    running: []const u32 = &.{},
+    text: []const u8 = "",
+};
+
+/// A worker's progress, in the field order of worker_activity{}'s data.
 const WorkerActivity = struct {
     id: []const u8,
     name: []const u8,
     state: run_module.State,
+    branch: []const u8 = "",
+    base: []const u8 = "",
+    /// The window of the counts "in the last N min".
     minutes: i64,
+    active_s: i64,
+    /// Since its current attempt started; -1: not started.
     started_s: i64,
     attempt: u32,
+    ahead: u32 = 0,
+    ahead_window: u32 = 0,
+    /// -1: no commit ahead.
+    last_commit_age_s: i64 = -1,
+    last_commit_subject: []const u8 = "",
+    committed: look_module.Lines = .{},
+    uncommitted: look_module.Lines = .{},
+    last_edit_at: i64 = 0,
+    tool_calls: u32 = 0,
+    nested_calls: u32 = 0,
+    edits: u32 = 0,
+    reads: u32 = 0,
+    tests: u32 = 0,
+    now_tool: []const u8 = "",
+    now_tool_s: i64 = 0,
+    /// The run row keeps no process id, so the process is never named.
+    now_process: []const u8 = "",
+    now_process_s: i64 = 0,
     children: []const ActivityChild,
-    line: []const u8,
+    plan: LookPlan = .{},
+    result: ?std.json.Value = null,
+    line: []const u8 = "",
 };
+
+const LOOK_MINUTES = 20;
 
 fn worker_activity(
     coordination: *Coordination,
@@ -2393,41 +2520,55 @@ fn worker_activity(
     row: *sqlite.Statement,
     args: LookArgs,
 ) !catalog_module.Result {
-    const minutes: i64 = if (args.minutes >= 1 and args.minutes < @as(f64, @floatFromInt(std.math.maxInt(i64))))
+    const minutes_max: f64 = @floatFromInt(std.math.maxInt(i32));
+    const minutes: i64 = if (args.minutes >= 1 and args.minutes < minutes_max)
         @intFromFloat(args.minutes)
     else
-        20;
+        LOOK_MINUTES;
     var rows: std.ArrayList(WorkerActivity) = .empty;
-    const time = coordination.clock.wall_ms();
+    const now = coordination.clock.wall_ms();
     const all = args.id.len == 0;
     while (true) {
         const run = try parse_args(run_module.Run, arena, row.column_text(0));
-        const children = try activity_children(coordination.db, arena, run.id);
-        var out: std.Io.Writer.Allocating = .init(arena);
-        const writer = &out.writer;
-        try writer.print("{s} {t}", .{ if (run.name.len == 0) run.id else run.name, run.state });
-        for (children) |child| try writer.print(" · child {s} {t}", .{
-            if (child.name.len == 0) child.id else child.name, child.state,
-        });
-        if (run.report != .none) try writer.print(" · result {t}", .{run.report});
-        const line = out.written();
-        const activity: WorkerActivity = .{
-            .id = run.id,
-            .name = run.name,
-            .state = run.state,
-            .minutes = minutes,
-            .started_s = if (run.started_ms > 0)
-                @divTrunc(@max(time -| run.started_ms, 0), 1_000)
-            else
-                -1,
-            .attempt = run.attempts,
-            .children = children,
-            .line = line,
-        };
-        if (!all) return .{
-            .text = line,
-            .details_json = try std.json.Stringify.valueAlloc(arena, activity, .{}),
-        };
+        var activity = try coordination.look_activity(arena, &run, now, minutes);
+        if (!all) {
+            var out: std.Io.Writer.Allocating = .init(arena);
+            const writer = &out.writer;
+            try writer.writeAll(activity.line);
+            try writer.print(
+                "\nin the last {d} min: {d} calls ({d} by its scripts), {d} edits, {d} reads, " ++
+                    "{d} tests",
+                .{
+                    minutes,        activity.tool_calls, activity.nested_calls,
+                    activity.edits, activity.reads,      activity.tests,
+                },
+            );
+            if (activity.last_edit_at > 0) try writer.print("; last edit {s} ago", .{
+                try focus_age_text(arena, @divTrunc(now - activity.last_edit_at, 1000)),
+            });
+            if (activity.branch.len > 0) {
+                const kept = activity.committed;
+                try writer.print("\n{s} on {s}: {d} files +{d}/-{d} committed", .{
+                    activity.branch, activity.base, kept.files, kept.add, kept.del,
+                });
+                const loose = activity.uncommitted;
+                if (loose.files > 0) try writer.print(", {d} files +{d}/-{d} uncommitted", .{
+                    loose.files, loose.add, loose.del,
+                });
+                if (activity.last_commit_subject.len > 0) {
+                    try writer.print("\nlast commit: {s}", .{activity.last_commit_subject});
+                }
+            }
+            if (activity.plan.text.len > 0) try writer.print("\nplan {s}", .{activity.plan.text});
+            if (activity.result) |filed| {
+                try writer.print("\nresult: {s}", .{json_string(filed.object.get("line"))});
+            }
+            activity.line = out.written();
+            return .{
+                .text = activity.line,
+                .details_json = try std.json.Stringify.valueAlloc(arena, activity, .{}),
+            };
+        }
         try rows.append(arena, activity);
         if (!try row.step()) break;
     }
@@ -2438,6 +2579,137 @@ fn worker_activity(
         .workers = rows.items,
         .text = text,
     }, .{}) };
+}
+
+/// One run's activity: its branch against its base, its transcript in the window, its plan
+/// step and its result, with the one line that sums them up.
+fn look_activity(
+    coordination: *Coordination,
+    arena: Allocator,
+    run: *const run_module.Run,
+    now: i64,
+    minutes: i64,
+) !WorkerActivity {
+    const io = coordination.io;
+    const result = try coordination.filed_result(arena, run);
+    var x: WorkerActivity = .{
+        .id = run.id,
+        .name = run.name,
+        .state = run.state,
+        .minutes = minutes,
+        .active_s = @divTrunc(run.active_ms, 1000),
+        .started_s = if (run.started_ms > 0) @max(@divTrunc(now - run.started_ms, 1000), 0) else -1,
+        .attempt = run.attempts,
+        .children = try activity_children(coordination.db, arena, run.id),
+        .result = if (result) |filed| filed.value else null,
+    };
+    const since = now - minutes * 60_000;
+    if (look_repo(io, run)) |repo| {
+        x.branch = run.wt_branch;
+        x.base = run.wt_base;
+        const range = try arena.print("{s}..{s}", .{ run.wt_base, repo.head });
+        const log_args = [_][]const u8{ "log", "--format=%h%x1f%ct%x1f%s", range };
+        if (try risk_review.git(arena, io, repo.dir, &log_args)) |log| {
+            var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, log, "\n"), '\n');
+            while (lines.next()) |line| {
+                var fields = std.mem.splitScalar(u8, line, 0x1f);
+                _ = fields.next();
+                const seconds = fields.next() orelse continue;
+                const subject = fields.next() orelse continue;
+                const commit_s = std.fmt.parseInt(i64, seconds, 10) catch 0;
+                x.ahead += 1;
+                if (commit_s * 1000 >= since) x.ahead_window += 1;
+                if (x.ahead == 1) {
+                    x.last_commit_age_s = @max(@divTrunc(now, 1000) - commit_s, 0);
+                    x.last_commit_subject = subject;
+                }
+            }
+        }
+        const both = try arena.print("{s}...{s}", .{ run.wt_base, repo.head });
+        const diff_args = [_][]const u8{ "diff", "--shortstat", both };
+        if (try risk_review.git(arena, io, repo.dir, &diff_args)) |stat| {
+            x.committed = look_module.shortstat(stat);
+        }
+        if (std.mem.eql(u8, repo.head, "HEAD")) {
+            const open_args = [_][]const u8{ "diff", "--shortstat", "HEAD" };
+            if (try risk_review.git(arena, io, repo.dir, &open_args)) |stat| {
+                x.uncommitted = look_module.shortstat(stat);
+            }
+        }
+    }
+    const scan = try look_module.scan(arena, try coordination.look_rows(arena, run.id), since);
+    x.tool_calls = scan.tools;
+    x.nested_calls = scan.nested;
+    x.edits = scan.edits;
+    x.reads = scan.reads;
+    x.tests = scan.tests;
+    x.last_edit_at = scan.last_edit;
+    if (run.state == .running and scan.open_name.len > 0) {
+        x.now_tool = scan.open_name;
+        x.now_tool_s = @max(@divTrunc(now - scan.open_at, 1000), 0);
+    }
+    if (run.plan > 0) {
+        if (try planner.load(coordination.planner_db, arena, run.plan)) |loaded| {
+            var running: std.ArrayList(u32) = .empty;
+            for (loaded.steps) |step| {
+                x.plan.total += 1;
+                switch (step.state) {
+                    .done, .skipped => x.plan.done += 1,
+                    .active => try running.append(arena, step.n),
+                    .todo, .blocked => {},
+                }
+            }
+            std.mem.sort(u32, running.items, {}, std.sort.asc(u32));
+            x.plan.id = run.plan;
+            x.plan.step = run.step;
+            x.plan.running = running.items;
+            if (x.plan.total > 0) {
+                var text: std.Io.Writer.Allocating = .init(arena);
+                const plan_line = "{d}: {d} of {d} done";
+                try text.writer.print(plan_line, .{ run.plan, x.plan.done, x.plan.total });
+                for (running.items) |n| try text.writer.print(", {d}", .{n});
+                if (running.items.len > 0) try text.writer.writeAll(" running");
+                x.plan.text = text.written();
+            }
+        }
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    try writer.print("{s} {t}", .{ if (run.name.len == 0) run.id else run.name, run.state });
+    if (x.plan.total > 0) try writer.print(" · {d} step {d} · {d}/{d}", .{
+        run.plan, run.step, x.plan.done, x.plan.total,
+    });
+    if (x.branch.len > 0) {
+        try writer.print(" · {d} commit{s}", .{ x.ahead, if (x.ahead == 1) "" else "s" });
+        if (x.ahead > 0) try writer.print(" ({d} in the last {d} min, last {s} ago)", .{
+            x.ahead_window, minutes, try focus_age_text(arena, x.last_commit_age_s),
+        });
+        try writer.print(" · +{d}/-{d}", .{ x.committed.add, x.committed.del });
+        if (x.uncommitted.files > 0) try writer.print(" (+{d}/-{d} uncommitted)", .{
+            x.uncommitted.add, x.uncommitted.del,
+        });
+    }
+    try writer.print(" · {d} calls in the last {d} min (run active {s}", .{
+        x.tool_calls, minutes, try focus_age_text(arena, x.active_s),
+    });
+    if (x.started_s >= 0) {
+        try writer.writeAll(", ");
+        if (x.attempt > 1) try writer.print("attempt {d} ", .{x.attempt});
+        try writer.print("started {s} ago", .{try focus_age_text(arena, x.started_s)});
+    }
+    try writer.writeByte(')');
+    if (x.last_edit_at > 0) try writer.print(", edit {s} ago", .{
+        try focus_age_text(arena, @divTrunc(now - x.last_edit_at, 1000)),
+    });
+    if (x.now_tool.len > 0) try writer.print(" · now: {s} {s}", .{
+        x.now_tool, try focus_age_text(arena, x.now_tool_s),
+    });
+    for (x.children) |child| try writer.print(" · child {s} {t}", .{
+        if (child.name.len == 0) child.id else child.name, child.state,
+    });
+    if (result) |filed| try writer.print(" · result {s}", .{filed.status});
+    x.line = out.written();
+    return x;
 }
 
 fn native_worker(
@@ -2698,9 +2970,10 @@ fn worker(
         return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
     }
     if (args.brief) {
-        const task = coordination.task_of(arena, found.id) catch |err|
-            return failed(arena, "worker", err);
-        return with_text(arena, .{ .text = task }, .{ .text = .{ .text = task } });
+        const look_args = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id }, .{});
+        const brief = try coordination.worker_look(arena, .brief_of, look_args);
+        if (brief.failed) return brief;
+        return with_text(arena, .{ .text = brief.text }, .{ .text = .{ .text = brief.text } });
     }
     const shown = coordination.worker_text(arena, &found, .status, 0, "") catch |err|
         return failed(arena, "worker", err);
@@ -2775,16 +3048,6 @@ fn is_child(coordination: *Coordination, id: []const u8) !bool {
     try statement.bind_text(1, id);
     try statement.bind_text(2, coordination.coordinator.caller.id);
     return statement.step();
-}
-
-/// The task of run `id`.
-fn task_of(coordination: *Coordination, arena: Allocator, id: []const u8) ![]const u8 {
-    var statement = try coordination.db.prepare("SELECT data FROM run WHERE id = ?1");
-    defer statement.finalize();
-    try statement.bind_text(1, id);
-    if (!try statement.step()) return "";
-    const run = try run_module.Run.decode(arena, statement.column_text(0));
-    return arena.dupe(u8, run.task);
 }
 
 /// The whole form of done{}, at the end of each refusal of a shape.
@@ -4897,6 +5160,166 @@ test "codemode helpers: worker look reads the stored task, mail, branch and chil
     try testing.expectEqual(1, children.len);
     try testing.expectEqualStrings("reader", children[0].object.get("name").?.string);
     try testing.expectEqualStrings("sleeping", children[0].object.get("state").?.string);
+}
+
+// The reference test of worker activity and brief: a running worker with 2 commits, an
+// uncommitted file, a plan step, a child, a steer, a mail and a transcript.
+test "worker look: the activity line and the brief give the reference text" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var system: clock_module.SystemClock = .init(io);
+    const now = system.clock().wall_ms();
+    var clock: clock_module.FakeClock = .{ .wall = now };
+    const project_db = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{
+        root, "project.db",
+    }), 0);
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .root = root,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    });
+    defer coordination.deinit();
+    const steps: []const planner.StepIn = &.{ .{ .title = "one" }, .{ .title = "two" }, .{
+        .title = "three",
+    } };
+    const pdb = coordination.planner_db;
+    const plan_id = (try planner.create(pdb, root, "s_1", "T", "", steps, 1)).ok;
+    _ = (try planner.set_step(pdb, gpa, plan_id, 1, .{ .state = .active }, 2)).ok;
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_w1",
+        .parent = "sup:s_1",
+        .name = "looked",
+        .task = "Do X.",
+        .state = .running,
+        .active_ms = 241_000,
+        .started_ms = now - 30 * 60_000 - 5_000,
+        .wt_path = tree,
+        .wt_branch = "ymir/w",
+        .wt_base = "main",
+        .cwd = root,
+        .plan = plan_id,
+        .step = 1,
+    }, "s_1", "the old report");
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_w2",
+        .parent = "yw_w1",
+        .name = "kid",
+        .state = .done,
+    }, "s_1", null);
+    const steer = db_module.STEER_PREFIX ++ "sup:x]\nAlso Y.";
+    _ = try db_module.mail_send(coordination.db, .{
+        .sender = "sup:x",
+        .recipient = "yw_w1",
+        .text = steer,
+    }, now - 10 * 60_000);
+    _ = try db_module.mail_send(coordination.db, .{
+        .sender = "sup:s_1",
+        .recipient = "yw_w1",
+        .text = "Main moved.",
+    }, now - 9 * 60_000);
+    try tmp.dir.createDirPath(io, "runs/yw_w1");
+    {
+        const path = try std.fs.path.join(arena, &.{ root, "runs", "yw_w1", "session.db" });
+        var session = try sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_write_create);
+        defer session.close();
+        try session.exec("CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, " ++
+            "data TEXT)");
+        const rows = [_]struct { minutes: i64, data: []const u8 }{
+            .{ .minutes = 30, .data = "{{\"role\":\"user\",\"timestamp\":{d}," ++
+                "\"content\":[{{\"type\":\"text\",\"text\":\"Do X.\"}}]}}" },
+            .{ .minutes = 25, .data = "{{\"role\":\"assistant\",\"timestamp\":{d},\"content\":" ++
+                "[{{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"edit\"," ++
+                "\"arguments\":{{\"path\":\"a\"}}}}]}}" },
+            .{ .minutes = 25, .data = "{{\"role\":\"toolResult\",\"toolCallId\":\"c1\"," ++
+                "\"toolName\":\"edit\",\"timestamp\":{d},\"content\":[]}}" },
+            .{ .minutes = 5, .data = "{{\"role\":\"assistant\",\"timestamp\":{d},\"content\":" ++
+                "[{{\"type\":\"toolCall\",\"id\":\"c2\",\"name\":\"codemode\"," ++
+                "\"arguments\":{{\"code\":\"tools.read{{}} tests{{}}\"}}}}]}}" },
+            .{ .minutes = 5, .data = "{{\"role\":\"toolResult\",\"toolCallId\":\"c2\"," ++
+                "\"toolName\":\"codemode\",\"timestamp\":{d},\"details\":{{\"calls\":3}}," ++
+                "\"content\":[]}}" },
+            .{ .minutes = 1, .data = "{{\"role\":\"assistant\",\"timestamp\":{d},\"content\":" ++
+                "[{{\"type\":\"toolCall\",\"id\":\"c3\",\"name\":\"bash\"," ++
+                "\"arguments\":{{\"command\":\"./test.sh agent_core\"}}}}]}}" },
+        };
+        inline for (rows) |row| {
+            const at = now - row.minutes * 60_000;
+            var insert = try session.prepare("INSERT INTO agent_message (at, data) " ++
+                "VALUES (?1, ?2)");
+            defer insert.finalize();
+            try insert.bind_int(1, at);
+            try insert.bind_text(2, try arena.print(row.data, .{at}));
+            _ = try insert.step();
+        }
+    }
+
+    const activity = try coordination.worker_look(arena, .worker_activity, "{\"id\":\"looked\"}");
+    try testing.expect(!activity.failed);
+    const data = (try parse_args(std.json.Value, arena, activity.details_json)).object;
+    const counts = [_]struct { field: []const u8, want: i64 }{
+        .{ .field = "ahead", .want = 2 },
+        .{ .field = "ahead_window", .want = 2 },
+        .{ .field = "tool_calls", .want = 2 },
+        .{ .field = "nested_calls", .want = 3 },
+        .{ .field = "edits", .want = 0 },
+        .{ .field = "reads", .want = 1 },
+        .{ .field = "tests", .want = 2 },
+        .{ .field = "active_s", .want = 241 },
+        .{ .field = "minutes", .want = 20 },
+    };
+    for (counts) |count| try testing.expectEqual(count.want, data.get(count.field).?.integer);
+    try testing.expectEqual(1, data.get("uncommitted").?.object.get("files").?.integer);
+    try testing.expectEqual(2, data.get("committed").?.object.get("add").?.integer);
+    try testing.expectEqual(2, data.get("committed").?.object.get("files").?.integer);
+    try testing.expectEqualStrings("bash test.sh", data.get("now_tool").?.string);
+    try testing.expect(data.get("last_edit_at").?.integer > 0);
+    try testing.expectEqual(30, @divTrunc(data.get("started_s").?.integer, 60));
+    const wants = [_][]const u8{
+        "2 commits (2 in the last 20 min, last ",
+        " · 2 calls in the last 20 min (run active 4 min, started 30 min ago)",
+        " · child kid done",
+        try arena.print("looked running · {d} step 1 · 0/3 · 2 commits", .{plan_id}),
+        "\nin the last 20 min: 2 calls (3 by its scripts), 0 edits, 1 reads, 2 tests; " ++
+            "last edit 25 min ago\nymir/w on main: 2 files +2/-0 committed, " ++
+            "1 files +1/-1 uncommitted\nlast commit: two",
+        try arena.print("\nplan {d}: 0 of 3 done, 1 running", .{plan_id}),
+    };
+    for (wants) |want| {
+        if (std.mem.find(u8, activity.text, want) == null) {
+            std.debug.print("want {s} in {s}\n", .{ want, activity.text });
+            return error.TestExpectedText;
+        }
+    }
+
+    const brief_args = "{\"action\":\"brief\",\"id\":\"yw_w1\"}";
+    const brief = try native_worker(&coordination, arena, brief_args);
+    try testing.expect(!brief.failed);
+    const brief_wants = [_][]const u8{
+        "Task of yw_w1 (looked) (running):\nDo X.\n\nSent later (2):",
+        " steer from sup:x:\nAlso Y.",
+        " mail from sup:s_1:\n#2 Main moved.",
+        "\n\nLast report:\nthe old report\n\nResult: none (no report{} in this attempt)",
+        "\n\nBranch ymir/w, base main: 2 commits ahead",
+    };
+    for (brief_wants) |want| {
+        if (std.mem.find(u8, brief.text, want) == null) {
+            std.debug.print("want {s} in {s}\n", .{ want, brief.text });
+            return error.TestExpectedText;
+        }
+    }
+    const nobody_args = "{\"action\":\"activity\",\"id\":\"nobody\"}";
+    const nobody = try native_worker(&coordination, arena, nobody_args);
+    try testing.expect(nobody.failed);
+    try testing.expect(std.mem.find(u8, nobody.text, "no worker nobody") != null);
 }
 
 test "runner coordination: plan create, the family and worker give the reference results" {

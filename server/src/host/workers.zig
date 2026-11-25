@@ -1552,7 +1552,10 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
     try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), branch_refusal, false);
     try fixture.expect_run("yw_branch", "deleted", "", "ymir/branch-only");
     try testing.expectEqualStrings(branch_head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" }));
-    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_branch'}"), "yw_branch · worker · done · done: answered · " ++
+    try DeleteReceiver.outcome(try fixture.tool_call(
+        arena,
+        "{action='status', id='yw_branch'}",
+    ), "yw_branch · worker · done · done: answered · " ++
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
@@ -1582,7 +1585,10 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
 
     try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_missing'}", true), "1 deleted.\nyw_missing · done · orphan row · 0 min → deleted", false);
     try fixture.expect_run("yw_missing", "deleted", "", "");
-    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_missing'}"), "yw_missing · worker · done · done: answered · " ++
+    try DeleteReceiver.outcome(try fixture.tool_call(
+        arena,
+        "{action='status', id='yw_missing'}",
+    ), "yw_missing · worker · done · done: answered · " ++
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
