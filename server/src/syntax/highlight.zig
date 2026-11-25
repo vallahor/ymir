@@ -224,17 +224,25 @@ pub const Highlighter = struct {
     /// The grammar of a path's extension that the server has: a user grammar, a built-in one,
     /// or a pinned one already installed. Nothing downloads, and no Install notice comes.
     pub fn grammar_of_path(highlighter: *Highlighter, path: []const u8) ?Grammar {
-        return highlighter.grammar_of_extension(grammars.extension_of(path));
+        if (highlighter.present_grammar(grammars.extension_of(path))) |grammar| return grammar;
+        return builtin_of(grammars.known_of_path(path) orelse return null);
     }
 
     pub fn grammar_of_extension(highlighter: *Highlighter, extension: []const u8) ?Grammar {
+        if (highlighter.present_grammar(extension)) |grammar| return grammar;
+        return builtin_of(grammars.known_of_extension(extension) orelse return null);
+    }
+
+    /// A user grammar or an installed pinned grammar of the store, with a highlight query.
+    fn present_grammar(highlighter: *Highlighter, extension: []const u8) ?Grammar {
         if (extension.len == 0) return null;
-        if (highlighter.store) |store| {
-            if (store.present_grammar(extension)) |grammar| {
-                if (grammar.highlights.len > 0) return grammar;
-            }
-        }
-        const known = grammars.known_of_extension(extension) orelse return null;
+        const store = highlighter.store orelse return null;
+        const grammar = store.present_grammar(extension) orelse return null;
+        return if (grammar.highlights.len > 0) grammar else null;
+    }
+
+    /// A built-in grammar; a pinned one is read only once installed (`present_grammar`).
+    fn builtin_of(known: grammars.Known) ?Grammar {
         return switch (known) {
             .builtin => |builtin| grammars.builtin_grammar(builtin),
             .download => null,
@@ -255,7 +263,10 @@ pub const Highlighter = struct {
         });
         const name = ALIASES.get(lower) orelse lower;
         if (grammars.known_of_id(name)) |known| {
-            return highlighter.grammar_of_extension(grammars.extensions_of(known)[0]);
+            const extensions = grammars.extensions_of(known);
+            // A grammar of file names only (gitignore) has no extension to look up.
+            if (extensions.len == 0) return builtin_of(known);
+            return highlighter.grammar_of_extension(extensions[0]);
         }
         return highlighter.grammar_of_extension(name);
     }

@@ -4,6 +4,7 @@ const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const highlight = @import("highlight.zig");
 const grammars = @import("grammars.zig");
+const ts = @import("ts.zig");
 
 const Highlighter = highlight.Highlighter;
 const Role = highlight.Role;
@@ -184,7 +185,7 @@ test "highlight: no grammar, or a grammar with no highlight query, gives no span
     var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
     defer highlighter.deinit();
     try testing.expectEqual(null, highlighter.grammar_of_path("a.unknown"));
-    try testing.expectEqual(null, highlighter.grammar_of_path("Makefile"));
+    try testing.expectEqual(null, highlighter.grammar_of_path("LICENSE"));
     var grammar = highlighter.grammar_of_path("a.lua").?;
     grammar.highlights = "";
     var budget: highlight.Budget = .{};
@@ -203,6 +204,106 @@ test "highlight: no grammar, or a grammar with no highlight query, gives no span
         (try highlighter.spans(arena, grammar, "local x = 1\n", &budget)).len,
     );
     try testing.expectEqual(1, highlighter.compiled_count);
+}
+
+test "highlight built-ins: each grammar built into the binary parses and highlights a sample" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const Sample = struct { path: []const u8, source: []const u8, needle: []const u8, role: Role };
+    const samples = [_]Sample{
+        .{
+            .path = "a.tsx",
+            .source = "interface P { x: number }\nconst e = <div>{1}</div>;\n",
+            .needle = "interface",
+            .role = .keyword,
+        },
+        .{
+            .path = "a.toml",
+            .source = "[server]\nport = 1\n",
+            .needle = "port",
+            .role = .property,
+        },
+        .{
+            .path = "a.html",
+            .source = "<div class=\"a\">x</div>\n",
+            .needle = "class",
+            .role = .attribute,
+        },
+        .{ .path = "a.css", .source = "a { color: red; }\n", .needle = "color", .role = .property },
+        .{
+            .path = "Dockerfile",
+            .source = "# c\nFROM alpine\n",
+            .needle = "FROM",
+            .role = .keyword,
+        },
+        .{
+            .path = "Makefile",
+            .source = "# c\nall:\n\techo hi\n",
+            .needle = "# c",
+            .role = .comment,
+        },
+        .{ .path = ".gitignore", .source = "# c\n*.o\n", .needle = "# c", .role = .comment },
+        .{
+            .path = ".gitattributes",
+            .source = "# c\n*.txt text\n",
+            .needle = "# c",
+            .role = .comment,
+        },
+        .{
+            .path = ".gitconfig",
+            .source = "[user]\n\tname = x\n",
+            .needle = "name",
+            .role = .property,
+        },
+    };
+    const parser = ts.ts_parser_new() orelse return error.NoParser;
+    defer ts.ts_parser_delete(parser);
+    for (samples) |sample| {
+        errdefer std.debug.print("sample {s}\n", .{sample.path});
+        const grammar = highlighter.grammar_of_path(sample.path) orelse return error.NoGrammar;
+        try testing.expect(ts.ts_parser_set_language(parser, grammar.language));
+        const length: u32 = @intCast(sample.source.len);
+        const tree = ts.ts_parser_parse_string(parser, null, sample.source.ptr, length).?;
+        defer ts.ts_tree_delete(tree);
+        try testing.expect(!std.mem.eql(u8, "ERROR", ts.kind(ts.ts_tree_root_node(tree))));
+        const found = try spans_of(arena, &highlighter, sample.path, sample.source);
+        try testing.expectEqual(sample.role, role_at(found, sample.source, sample.needle));
+    }
+}
+
+test "highlight names: a file name maps to its grammar before the extension" {
+    const Case = struct { path: []const u8, id: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "a/Cargo.lock", .id = "toml" },
+        .{ .path = "Containerfile", .id = "dockerfile" },
+        .{ .path = "x/GNUmakefile", .id = "make" },
+        .{ .path = "rules.mk", .id = "make" },
+        .{ .path = "sub/.gitignore", .id = "gitignore" },
+        .{ .path = ".gitattributes", .id = "gitattributes" },
+        .{ .path = ".gitmodules", .id = "gitconfig" },
+        .{ .path = "a.tsx", .id = "tsx" },
+    };
+    for (cases) |case| {
+        const known = grammars.known_of_path(case.path) orelse return error.NoGrammar;
+        try testing.expectEqualStrings(case.id, grammars.id_of(known));
+    }
+    try testing.expectEqual(null, grammars.known_of_path("NOTES"));
+    try testing.expectEqual(null, grammars.known_of_path("Makefile.unknown"));
+}
+
+test "highlight markdown: a fenced gitignore block gets spans" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const text = "Ignore:\n```gitignore\n# build\n*.o\n```\n";
+    var budget: highlight.Budget = .{};
+    const found = try highlighter.markdown_spans(state.allocator(), text, &budget);
+    try testing.expectEqual(Role.comment, role_at(found, text, "# build"));
+    try testing.expectEqual(Role.plain, role_at(found, text, "Ignore"));
 }
 
 test "highlight capture names: the table, a shorter name, and plain for the rest" {

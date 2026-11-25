@@ -1078,6 +1078,26 @@ const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
         .scanner = true,
         .local_root = "server/vendor/tree_sitter/typescript",
     },
+    .{
+        .dependency = "grammar_tsx",
+        .src = "tsx/src",
+        .scanner = true,
+        .local_root = "server/vendor/tree_sitter/typescript",
+    },
+    .{ .dependency = "grammar_toml", .src = "src", .scanner = true },
+    .{ .dependency = "grammar_html", .src = "src", .scanner = true },
+    .{ .dependency = "grammar_css", .src = "src", .scanner = true },
+    .{ .dependency = "grammar_dockerfile", .src = "src", .scanner = true },
+    .{ .dependency = "grammar_make", .src = "src", .scanner = false },
+    .{
+        .dependency = "grammar_gitignore",
+        .src = "src",
+        .scanner = false,
+        // The repository has no highlight query: the reference's pinned query (ORIGIN.md there).
+        .local_highlights = "server/src/syntax/queries/gitignore/highlights.scm",
+    },
+    .{ .dependency = "grammar_gitattributes", .src = "src", .scanner = false },
+    .{ .dependency = "grammar_gitconfig", .src = "src", .scanner = false },
 };
 
 /// The tree-sitter runtime (`src/lib.c` of the published 0.27.1 crate, without

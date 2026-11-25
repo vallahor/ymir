@@ -340,30 +340,22 @@ const RefusedNetwork = struct {
 /// One file a fake network serves: its path in the grammar repository and its bytes.
 const Served = struct { []const u8, []const u8 };
 
-/// The test copy of the pinned html grammar (testdata/html): sources, headers and queries.
-const HTML_FILES = [_]Served{
-    .{ "src/parser.c", @embedFile("testdata/html/src/parser.c") },
-    .{ "src/scanner.c", @embedFile("testdata/html/src/scanner.c") },
-    .{ "src/tag.h", @embedFile("testdata/html/src/tag.h") },
-    .{ "src/tree_sitter/parser.h", @embedFile("testdata/html/src/tree_sitter/parser.h") },
-    .{ "src/tree_sitter/alloc.h", @embedFile("testdata/html/src/tree_sitter/alloc.h") },
-    .{ "src/tree_sitter/array.h", @embedFile("testdata/html/src/tree_sitter/array.h") },
-    .{ "LICENSE", @embedFile("testdata/html/LICENSE") },
-    .{ "queries/highlights.scm", @embedFile("testdata/html/queries/highlights.scm") },
-};
-
-/// The test copy of the pinned toml grammar (testdata/toml): it has no outline query.
-const TOML_FILES = [_]Served{
-    .{ "src/parser.c", @embedFile("testdata/toml/src/parser.c") },
-    .{ "src/scanner.c", @embedFile("testdata/toml/src/scanner.c") },
-    .{ "src/tree_sitter/parser.h", @embedFile("testdata/toml/src/tree_sitter/parser.h") },
-    .{ "LICENSE", @embedFile("testdata/toml/LICENSE") },
-    .{ "queries/highlights.scm", @embedFile("testdata/toml/queries/highlights.scm") },
+/// The test copy of the pinned swift grammar (testdata/swift): sources, headers and queries.
+const SWIFT_FILES = [_]Served{
+    .{ "src/parser.c", @embedFile("testdata/swift/src/parser.c") },
+    .{ "src/scanner.c", @embedFile("testdata/swift/src/scanner.c") },
+    .{ "src/tree_sitter/parser.h", @embedFile("testdata/swift/src/tree_sitter/parser.h") },
+    .{ "src/tree_sitter/alloc.h", @embedFile("testdata/swift/src/tree_sitter/alloc.h") },
+    .{ "src/tree_sitter/array.h", @embedFile("testdata/swift/src/tree_sitter/array.h") },
+    .{ "LICENSE", @embedFile("testdata/swift/LICENSE") },
+    .{ "queries/highlights.scm", @embedFile("testdata/swift/queries/highlights.scm") },
+    .{ "queries/tags.scm", @embedFile("testdata/swift/queries/tags.scm") },
+    .{ "queries/locals.scm", @embedFile("testdata/swift/queries/locals.scm") },
 };
 
 /// A network that serves the test copy of one pinned grammar, or other bytes for parser.c.
 const FakeNetwork = struct {
-    files: []const Served = &HTML_FILES,
+    files: []const Served = &SWIFT_FILES,
     fetches: u32 = 0,
     /// Serve these bytes for parser.c instead of the right ones.
     parser_override: ?[]const u8 = null,
@@ -843,40 +835,40 @@ test "syntax install_now: a user install with a good file, a bad sha and no comp
     // auto_download off: the user's install runs all the same.
     try fixture.init_with(arena, network.network(), compiler.compiler(), false);
     defer fixture.deinit();
-    const rev = grammars.DOWNLOADS.get(.html).rev;
+    const rev = grammars.DOWNLOADS.get(.swift).rev;
     // A bad sha: refused, with its one line; nothing compiles and no version folder stays.
-    const bad = fixture.store.install_now(.html);
+    const bad = fixture.store.install_now(.swift);
     try testing.expectEqualStrings(
-        "grammar html: src/parser.c does not match its sha256; it is not installed; " ++
+        "grammar swift: src/parser.c does not match its sha256; it is not installed; " ++
             "the line finder reads its files",
         bad.failed,
     );
     try testing.expectEqual(@as(u32, 0), compiler.runs);
-    try testing.expect(!try fixture.exists(arena, &.{ "html", rev }));
+    try testing.expect(!try fixture.exists(arena, &.{ "swift", rev }));
     // No compiler: the earlier failure is tried again and gives its own line.
     network.parser_override = null;
     const fetches = network.fetches;
-    const none = fixture.store.install_now(.html);
+    const none = fixture.store.install_now(.swift);
     try testing.expect(network.fetches > fetches);
     const name = if (builtin.os.tag == .windows) "zig cc, clang" else "zig cc, clang, cc";
     const expected = try arena.print(
-        "grammar html: no C compiler found ({s}); install one to read these files with the " ++
+        "grammar swift: no C compiler found ({s}); install one to read these files with the " ++
             "grammar; the line finder reads its files",
         .{name},
     );
     try testing.expectEqualStrings(expected, none.failed);
-    try testing.expect(!fixture.store.has_installed("html"));
+    try testing.expect(!fixture.store.has_installed("swift"));
     // Good files and a compiler: installed with its query files, and the store says so.
     if (!have_zig(arena)) return error.SkipZigTest;
     compiler.mode = .real;
-    try testing.expect(fixture.store.install_now(.html) == .installed);
-    const library_parts = [_][]const u8{ "html", rev, Store.library_name(builtin.os.tag) };
+    try testing.expect(fixture.store.install_now(.swift) == .installed);
+    const library_parts = [_][]const u8{ "swift", rev, Store.library_name(builtin.os.tag) };
     try testing.expect(try fixture.exists(arena, &library_parts));
-    try testing.expect(try fixture.exists(arena, &.{ "html", rev, "queries", "highlights.scm" }));
-    try testing.expect(fixture.store.has_installed("html"));
+    try testing.expect(try fixture.exists(arena, &.{ "swift", rev, "queries", "highlights.scm" }));
+    try testing.expect(fixture.store.has_installed("swift"));
     // Installed: a second install is the loaded grammar, with no fetch.
     const installed_fetches = network.fetches;
-    try testing.expect(fixture.store.install_now(.html) == .installed);
+    try testing.expect(fixture.store.install_now(.swift) == .installed);
     try testing.expectEqual(installed_fetches, network.fetches);
 }
 
@@ -892,7 +884,7 @@ test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" 
     defer fixture.deinit();
     // Two older versions, the index naming one as the current and the other as the previous.
     for ([_][]const u8{ "older", "prev" }) |version| {
-        const path = try std.fs.path.join(arena, &.{ fixture.root, "html", version, "x" });
+        const path = try std.fs.path.join(arena, &.{ fixture.root, "swift", version, "x" });
         try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
         try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "" });
     }
@@ -901,58 +893,65 @@ test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" 
         testing.io,
         .{
             .sub_path = index_path,
-            .data = "{\"langs\":{\"html\":{\"version\":\"prev\",\"previous\":\"older\"}}}",
+            .data = "{\"langs\":{\"swift\":{\"version\":\"prev\",\"previous\":\"older\"}}}",
         },
     );
-    const source = "<div class=\"a\">\n  <p>x</p>\n</div>\n";
-    const found = (try fixture.finder.finder().defs(arena, "a.html", source)).?;
+    const source = "class Point {\n  func run() {}\n}\n";
+    const found = (try fixture.finder.finder().defs(arena, "a.swift", source)).?;
     try testing.expectEqualDeep(@as([]const Def, &.{
-        .{ .name = "div", .kind = .section, .first = 1, .last = 3 },
-        .{ .name = "p", .kind = .section, .first = 2, .last = 2, .depth = 1, .parent = "div" },
+        .{ .name = "class Point", .kind = .class, .first = 1, .last = 3 },
+        .{
+            .name = "func run()",
+            .kind = .method,
+            .first = 2,
+            .last = 2,
+            .depth = 1,
+            .parent = "class Point",
+        },
     }), found);
-    const rev = grammars.DOWNLOADS.get(.html).rev;
+    const rev = grammars.DOWNLOADS.get(.swift).rev;
     // The library is in <rev>, and no .tmp or .download folder is left.
     try testing.expect(try fixture.exists(arena, &.{
-        "html",
+        "swift",
         rev,
         Store.library_name(builtin.os.tag),
     }));
     try testing.expect(
-        !try fixture.exists(arena, &.{ "html", try std.mem.concat(arena, u8, &.{ rev, ".tmp" }) }),
+        !try fixture.exists(arena, &.{ "swift", try std.mem.concat(arena, u8, &.{ rev, ".tmp" }) }),
     );
     try testing.expect(
         !try fixture.exists(
             arena,
-            &.{ "html", try std.mem.concat(arena, u8, &.{ rev, ".download" }) },
+            &.{ "swift", try std.mem.concat(arena, u8, &.{ rev, ".download" }) },
         ),
     );
     // The index names <rev> and keeps the old current version as the previous one.
     const index = try Io.Dir.cwd().readFileAlloc(testing.io, index_path, arena, .limited(1 << 16));
     const expected = try arena.print(
-        "\"html\": {{\n      \"version\": \"{s}\",\n      \"previous\": \"prev\"\n    }}",
+        "\"swift\": {{\n      \"version\": \"{s}\",\n      \"previous\": \"prev\"\n    }}",
         .{rev},
     );
     try testing.expect(std.mem.find(u8, index, expected) != null);
     // The previous version stays; the older one is pruned.
-    try testing.expect(try fixture.exists(arena, &.{ "html", "prev" }));
-    try testing.expect(!try fixture.exists(arena, &.{ "html", "older" }));
+    try testing.expect(try fixture.exists(arena, &.{ "swift", "prev" }));
+    try testing.expect(!try fixture.exists(arena, &.{ "swift", "older" }));
     // The checked highlight query is in <rev>/queries; an installed grammar gets spans.
-    try testing.expect(try fixture.exists(arena, &.{ "html", rev, "queries", "highlights.scm" }));
+    try testing.expect(try fixture.exists(arena, &.{ "swift", rev, "queries", "highlights.scm" }));
     var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, &fixture.store);
     defer highlighter.deinit();
     var budget: highlight.Budget = .{};
     const spans = try highlighter.spans(
         arena,
-        highlighter.grammar_of_path("a.html").?,
+        highlighter.grammar_of_path("a.swift").?,
         source,
         &budget,
     );
-    const attribute = std.mem.find(u8, source, "class").?;
-    var attribute_role: highlight.Role = .plain;
+    const keyword = std.mem.find(u8, source, "func").?;
+    var keyword_role: highlight.Role = .plain;
     for (spans) |span| {
-        if (span.start == attribute) attribute_role = span.role;
+        if (span.start == keyword) keyword_role = span.role;
     }
-    try testing.expectEqual(highlight.Role.attribute, attribute_role);
+    try testing.expectEqual(highlight.Role.keyword, keyword_role);
 }
 
 test "syntax store: a user grammar of the same id wins over the pinned download" {
@@ -966,16 +965,19 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const root = try std.fs.path.join(arena, &.{ base, "grammars" });
-    // The user's html grammar: its sources and its own queries, which name the attributes.
-    const local = try std.fs.path.join(arena, &.{ root, "html", "local" });
-    for (HTML_FILES) |file| {
+    // The user's swift grammar: its sources and its own queries, which name the identifiers.
+    const local = try std.fs.path.join(arena, &.{ root, "swift", "local" });
+    for (SWIFT_FILES) |file| {
         const path = try std.fs.path.join(arena, &.{ local, file[0] });
         try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
         try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = file[1] });
     }
     const queries = [_]Served{
-        .{ "queries/outline.scm", "(attribute (attribute_name) @name) @item\n" },
-        .{ "queries/highlights.scm", "(attribute_name) @keyword\n" },
+        .{
+            "queries/outline.scm",
+            "(function_declaration name: (simple_identifier) @name) @item\n",
+        },
+        .{ "queries/highlights.scm", "(simple_identifier) @keyword\n" },
     };
     for (queries) |file| {
         const path = try std.fs.path.join(arena, &.{ local, file[0] });
@@ -994,10 +996,10 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     defer store.deinit();
     var finder_state: TreeFinder = .{ .io = testing.io, .store = &store };
     defer finder_state.deinit();
-    const source = "<a href=\"x\"></a>\n";
-    const found = (try finder_state.finder().defs(arena, "a.html", source)).?;
+    const source = "func run() {}\n";
+    const found = (try finder_state.finder().defs(arena, "a.swift", source)).?;
     try testing.expectEqualDeep(
-        @as([]const Def, &.{.{ .name = "href", .kind = .section, .first = 1, .last = 1 }}),
+        @as([]const Def, &.{.{ .name = "run", .kind = .function, .first = 1, .last = 1 }}),
         found,
     );
     // Nothing of the pinned download was fetched.
@@ -1008,47 +1010,12 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     var budget: highlight.Budget = .{};
     const spans = try highlighter.spans(
         arena,
-        highlighter.grammar_of_path("a.html").?,
+        highlighter.grammar_of_path("a.swift").?,
         source,
         &budget,
     );
     try testing.expectEqual(1, spans.len);
     try testing.expectEqual(highlight.Role.keyword, spans[0].role);
-}
-
-test "syntax store: a download with no outline query keeps the line finder's definitions" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const arena = state.allocator();
-    if (!have_zig(arena)) return error.SkipZigTest;
-    try testing.expectEqualStrings("", grammars.DOWNLOADS.get(.toml).outline);
-    var network: FakeNetwork = .{ .files = &TOML_FILES };
-    var compiler: FakeCompiler = .{ .mode = .real };
-    var fixture: StoreFixture = undefined;
-    try fixture.init_with(arena, network.network(), compiler.compiler(), false);
-    defer fixture.deinit();
-    const source = "[server]\nport = 1\n";
-    const before = try fixture.finder.finder().defs(arena, "a.toml", source);
-    try testing.expect(fixture.store.install_now(.toml) == .installed);
-    try testing.expect(fixture.store.has_library(.toml));
-    // Installed, the grammar highlights; the line finder still gives the definitions.
-    const after = try fixture.finder.finder().defs(arena, "a.toml", source);
-    try testing.expectEqualDeep(before, after);
-    var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, &fixture.store);
-    defer highlighter.deinit();
-    var budget: highlight.Budget = .{};
-    const spans = try highlighter.spans(
-        arena,
-        highlighter.grammar_of_path("a.toml").?,
-        source,
-        &budget,
-    );
-    const key = std.mem.find(u8, source, "port").?;
-    var key_role: highlight.Role = .plain;
-    for (spans) |span| {
-        if (span.start == key) key_role = span.role;
-    }
-    try testing.expectEqual(highlight.Role.property, key_role);
 }
 
 test "syntax metric: defs time on a 10k-line file, tree-sitter against the line finder" {
@@ -1164,6 +1131,15 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         .json = "{\"name\": 1}\n",
         .markdown = "# Title\n\n## Part\n\nText.\n",
         .bash = "build() {\n  make\n}\n",
+        .tsx = "function run() { return <div />; }\n",
+        .toml = "[server]\nport = 1\n",
+        .html = "<div><p>x</p></div>\n",
+        .css = "a { color: red; }\n",
+        .dockerfile = "FROM alpine\n",
+        .make = "all:\n\techo hi\n",
+        .gitignore = "*.o\n",
+        .gitattributes = "*.txt text\n",
+        .gitconfig = "[user]\n\tname = x\n",
     });
     inline for (comptime std.enums.values(grammars.Builtin)) |id| {
         const grammar = grammars.builtin_grammar(id);

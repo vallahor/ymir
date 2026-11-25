@@ -84,12 +84,12 @@ pub fn count(arena: std.mem.Allocator, paths: []const []const u8) error{OutOfMem
     const counted: u32 = @intCast(@min(paths.len, FILES_MAX));
     var names: std.StringArrayHashMapUnmanaged(u32) = .empty;
     for (paths[0..counted]) |path| {
-        const extension = grammars.extension_of(path);
-        if (extension.len == 0 or extension.len > grammars.EXTENSION_BYTES_MAX) continue;
         var buffer: [grammars.EXTENSION_BYTES_MAX]u8 = undefined;
-        const lower = std.ascii.lowerString(&buffer, extension);
-        const known_grammar = grammars.known_of_extension(lower);
-        const name = if (known_grammar) |known| grammars.id_of(known) else lower;
+        const name = if (grammars.known_of_path(path)) |known| grammars.id_of(known) else name: {
+            const extension = grammars.extension_of(path);
+            if (extension.len == 0 or extension.len > grammars.EXTENSION_BYTES_MAX) continue;
+            break :name std.ascii.lowerString(&buffer, extension);
+        };
         const entry = try names.getOrPut(arena, name);
         if (!entry.found_existing) {
             entry.key_ptr.* = try arena.dupe(u8, name);
@@ -214,21 +214,42 @@ test "census: a fixture tree of Zig, Lua, Python and an unknown extension, with 
     try testing.expectEqual(@as(?Language, null), find(census, "README"));
 }
 
-test "census: a project with a toml file gets the grammar offer; built-in languages get none" {
+test "census: a project with a swift file gets the grammar offer; built-in languages get none" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const offered = try count(arena, &.{ "src/main.zig", "Cargo.toml" });
-    const toml = find(offered, "toml") orelse return error.TestExpectedLanguage;
-    try testing.expectEqual(Status.missing, toml.status);
-    try testing.expectEqual(@as(u32, 1), toml.files);
-    try testing.expectEqualStrings(grammars.DOWNLOADS.get(.toml).rev, toml.version);
-    try testing.expectEqual(grammars.DOWNLOADS.get(.toml).bytes, toml.bytes);
+    const offered = try count(arena, &.{ "src/main.zig", "Package.swift" });
+    const swift = find(offered, "swift") orelse return error.TestExpectedLanguage;
+    try testing.expectEqual(Status.missing, swift.status);
+    try testing.expectEqual(@as(u32, 1), swift.files);
+    try testing.expectEqualStrings(grammars.DOWNLOADS.get(.swift).rev, swift.version);
+    try testing.expectEqual(grammars.DOWNLOADS.get(.swift).bytes, swift.bytes);
     try testing.expect(has_missing(offered.languages));
     // Only built-in languages: no grammar to offer.
     const built_in = try count(arena, &.{ "src/main.zig", "a.py", "b.c", "c.json", "d.md" });
     try testing.expectEqual(@as(usize, 5), built_in.languages.len);
     for (built_in.languages) |language| try testing.expectEqual(Status.builtin, language.status);
+    try testing.expect(!has_missing(built_in.languages));
+}
+
+test "census: the grammars built into the binary get no install offer" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const paths = [_][]const u8{
+        "a.tsx",    "Cargo.toml", "b.html",         "c.css",      "Dockerfile",
+        "Makefile", ".gitignore", ".gitattributes", ".gitconfig",
+    };
+    const names = [_][]const u8{
+        "tsx",  "toml",      "html",          "css",       "dockerfile",
+        "make", "gitignore", "gitattributes", "gitconfig",
+    };
+    const built_in = try count(arena, &paths);
+    try testing.expectEqual(names.len, built_in.languages.len);
+    for (names) |name| {
+        const language = find(built_in, name) orelse return error.TestExpectedLanguage;
+        try testing.expectEqual(Status.builtin, language.status);
+    }
     try testing.expect(!has_missing(built_in.languages));
 }
 
