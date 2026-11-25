@@ -814,7 +814,7 @@ const ForwardArgs = union(enum) {
         uses: ?std.json.Value,
         accept: ?std.json.Value,
         notes: ?std.json.Value,
-        skills: ?std.json.Value,
+        skills: ?[]const []const u8,
     },
     plan_show: struct { plan: i64 },
     close: struct { step: u32, checks: []const CheckOut },
@@ -1313,13 +1313,34 @@ fn skill_names_problem(
     }
     for (skills.array.items) |item| {
         if (item != .string) return shape;
-        const session = coordination.coordinator.skills orelse return try arena.print(
-            "no skill {f}. Close names: none installed",
-            .{std.json.fmt(item.string, .{})},
-        );
-        if (try session.name_problem(arena, item.string)) |problem| return problem;
+        const problem = try coordination.coordinator.skill_name_problem(arena, item.string);
+        if (problem) |text| return text;
     }
     return null;
+}
+
+/// The names of a skills field that `skill_names_problem` took; the plan tool trims them.
+fn skill_list(arena: Allocator, skills: std.json.Value) Allocator.Error![]const []const u8 {
+    std.debug.assert(skills == .array);
+    std.debug.assert(skills.array.items.len <= planner.STEP_SKILLS_MAX);
+    const names = try arena.alloc([]const u8, skills.array.items.len);
+    for (skills.array.items, names) |item, *name| name.* = item.string;
+    return names;
+}
+
+/// A step's skills field: null when it gives none, else the names or why they are refused.
+fn step_skills(
+    coordination: *Coordination,
+    arena: Allocator,
+    skills: ?std.json.Value,
+) Allocator.Error!?union(enum) { names: []const []const u8, refused: catalog_module.Result } {
+    const given = skills orelse return null;
+    if (given == .null) return null;
+    if (try skill_names_problem(coordination, arena, given)) |problem| return .{ .refused = .{
+        .text = try arena.print("plan: {s}", .{problem}),
+        .failed = true,
+    } };
+    return .{ .names = try skill_list(arena, given) };
 }
 
 /// The worker argument reader reports the token's position in the compact tool arguments.
@@ -1377,6 +1398,7 @@ const StepIn = struct {
     effort: ?std.json.Value = null,
     scout: ?std.json.Value = null,
     scout_skip: ?[]const u8 = null,
+    skills: ?std.json.Value = null,
 };
 const StepOut =
     struct {
@@ -1390,6 +1412,7 @@ const StepOut =
         effort: ?std.json.Value,
         scout: ?std.json.Value,
         scout_skip: ?[]const u8,
+        skills: []const []const u8,
     };
 const PlanArgs = struct {
     title: ?std.json.Value = null,
@@ -1494,6 +1517,11 @@ fn plan(
                 .effort = in.effort,
                 .scout = in.scout,
                 .scout_skip = in.scout_skip,
+                .skills = &.{},
+            };
+            if (try coordination.step_skills(arena, in.skills)) |skills| switch (skills) {
+                .names => |names| out.skills = names,
+                .refused => |refusal| return refusal,
             };
             const accept = in.accept orelse continue;
             out.accept = switch (accept) {
@@ -1551,6 +1579,11 @@ fn plan(
                 .failed = true,
             };
         if (id == 0) return NO_OPEN_PLAN;
+        var skills: ?[]const []const u8 = null;
+        if (try coordination.step_skills(arena, args.skills)) |given| switch (given) {
+            .names => |names| skills = names,
+            .refused => |refusal| return refusal,
+        };
         const result = try coordination.forward(arena, .{ .plan_step = .{
             .step = args.step,
             .state = args.state,
@@ -1560,7 +1593,7 @@ fn plan(
             .uses = args.uses,
             .accept = args.accept,
             .notes = args.notes,
-            .skills = args.skills,
+            .skills = skills,
         } });
         if (result.failed) return result;
         return with_text(arena, result, .{ .text = .{ .text = result.text } });
@@ -6168,7 +6201,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expectEqual(.worker_start, stored.thinking_from);
 }
 
-test "runner coordination: worker start names only selected skills; the worker inherits them" {
+test "runner coordination: worker start and plan steps name only selected skills" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -6250,8 +6283,12 @@ test "runner coordination: worker start names only selected skills; the worker i
     const result = try codemode.run(gpa, arena.allocator(), tools_catalog,
         \\local function e(s) local _, err = pcall(tools.worker, {action='start', task='t',
         \\  scout_skip='p', skills=s}) return tostring(err) end
+        \\local function p(a) local _, err = pcall(plan, a) return tostring(err) end
         \\local r = {e({'simple'}), e({'other'}), e({'a', 'b', 'c', 'd', 'e'}), e({1}), e('x')}
-        \\r[6] = tools.worker{action='start', task='t', name='w', scout_skip='p',
+        \\r[6] = p({title='t', steps={{title='s', skills={'other'}}}})
+        \\plan{title='t', steps={{title='s', skills={' sample', 'sample'}}}}
+        \\r[7] = p({step=1, skills={'other'}})
+        \\r[8] = tools.worker{action='start', task='t', name='w', scout_skip='p',
         \\  skills={' sample', 'sample'}}
         \\return table.concat(r, '\n')
     , .{ .stop = &stop });
@@ -6265,9 +6302,31 @@ test "runner coordination: worker start names only selected skills; the worker i
             "metadata cannot select it\n" ++
             "worker start: skills: at most 4 names\n" ++
             "worker start: skills must be an array of skill names\n" ++
-            "worker start: skills must be an array of skill names\n",
+            "worker start: skills must be an array of skill names\n" ++
+            "plan: skill other is not selected by the user; plan and worker " ++
+            "metadata cannot select it\n" ++
+            "plan: skill other is not selected by the user; plan and worker " ++
+            "metadata cannot select it\n",
         result.text[0 .. std.mem.findLast(u8, result.text, "\n").? + 1],
     );
+    // The refused create made no plan; the one plan's step keeps the selected name once.
+    try testing.expectEqual(@as(i64, 1), coordination.coordinator.caller.plan);
+    const loaded = (try planner.load(coordination.planner_db, arena.allocator(), 1)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("sample", loaded.steps[0].skills);
+    // The plan helper checks the shape first, then the same names.
+    const helper = try codemode.run(gpa, arena.allocator(), tools_catalog,
+        \\local function p(a) local _, err = pcall(plan, a) return tostring(err) end
+        \\return p({step=1, skills={'other'}}) .. '\n' .. p({title='u', steps={{title='s',
+        \\  skills={1}}}}) .. '\n' .. p({step=1, skills={'sample', 'a', 'b', 'c', 'd'}})
+    , .{ .stop = &stop, .coordination = coordination.helpers() });
+    try testing.expectEqualStrings(
+        "plan: skill other is not selected by the user; plan and worker metadata cannot " ++
+            "select it\nplan: skills must be an array of skill names\n" ++
+            "plan: skills: at most 4 names",
+        helper.text[0 .. std.mem.findLast(u8, helper.text, "names").? + "names".len],
+    );
+    try testing.expectEqual(@as(i64, 1), coordination.coordinator.caller.plan);
     // Only the started worker reaches the scheduler: it inherits the selected skill, dormant.
     try testing.expectEqual(@as(usize, 1), host.scheduler.actor.entries.items.len);
     const run = host.scheduler.actor.get(0);

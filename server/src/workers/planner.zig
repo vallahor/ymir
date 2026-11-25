@@ -48,6 +48,8 @@ pub const StepIn = struct {
     accept: []const []const u8 = &.{},
     /// Steps (1-based) this one needs ended first.
     needs: []const u32 = &.{},
+    /// The skill names its owner works with, one per line.
+    skills: []const u8 = "",
 };
 
 pub const Criterion = struct {
@@ -166,7 +168,7 @@ pub fn create(
     try exec_plan(db, "INSERT INTO plan_seq (k, last) VALUES (0, ?1) ON CONFLICT(k) DO UPDATE " ++
         "SET last = excluded.last", id);
     var step_insert = try db.prepare("INSERT INTO step (plan, n, title, summary, state, who, " ++
-        "updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)");
+        "updated, skills) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)");
     defer step_insert.finalize();
     var criterion_insert = try db.prepare(
         "INSERT INTO criterion (plan, n, k, text) VALUES (?1, ?2, ?3, ?4)",
@@ -185,6 +187,7 @@ pub fn create(
         try step_insert.bind_int(5, @backingInt(if (first) StepState.active else StepState.todo));
         try step_insert.bind_text(6, step.who);
         try step_insert.bind_int(7, now_ms);
+        try step_insert.bind_text(8, step.skills);
         _ = try step_insert.step();
         step_insert.reset();
         for (step.accept, 1..) |text, k| {

@@ -1341,6 +1341,7 @@ const StepArg = struct {
     scout: ?std.json.Value = null,
     scout_skip: ?[]const u8 = null,
     policy: ?std.json.Value = null,
+    skills: []const []const u8 = &.{},
 };
 
 pub const PlanStart = struct {
@@ -1376,6 +1377,43 @@ const PlanArgs = struct {
     result: []const u8 = "",
 };
 
+/// Why a skills field cannot name `raw`: no skill has the name, or the user did not select it.
+/// Plan and worker metadata never select a skill.
+pub fn skill_name_problem(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    raw: []const u8,
+) Allocator.Error!?[]const u8 {
+    const session = coordinator.skills orelse return try arena.print(
+        "no skill {f}. Close names: none installed",
+        .{std.json.fmt(raw, .{})},
+    );
+    return session.name_problem(arena, raw);
+}
+
+/// A step's skills: at most STEP_SKILLS_MAX names the user selected; trimmed, repeats dropped.
+fn step_skills(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    names: []const []const u8,
+) CallError![]const []const u8 {
+    if (names.len > planner.STEP_SKILLS_MAX) return coordinator.refuse(
+        arena,
+        "plan: skills: at most {d} names",
+        .{planner.STEP_SKILLS_MAX},
+    );
+    var kept: std.ArrayList([]const u8) = .empty;
+    next: for (names) |raw| {
+        if (try coordinator.skill_name_problem(arena, raw)) |problem| {
+            return coordinator.refuse(arena, "plan: {s}", .{problem});
+        }
+        const name = std.mem.trim(u8, raw, " \t\r\n\x0b\x0c");
+        for (kept.items) |known| if (std.mem.eql(u8, known, name)) continue :next;
+        try kept.append(arena, name);
+    }
+    return kept.items;
+}
+
 fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
     if (args.action == .create and args.steps.len == 0) {
         return coordinator.refuse(
@@ -1405,6 +1443,10 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
                 .summary = in.summary,
                 .accept = in.accept,
                 .needs = in.needs,
+                .skills = try std.mem.join(arena, "\n", try coordinator.step_skills(
+                    arena,
+                    in.skills,
+                )),
             };
         }
         const id = switch (try planner.create(
@@ -1484,7 +1526,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .uses = args.uses,
             .accept = args.accept,
             .notes = args.notes,
-            .skills = args.skills,
+            .skills = if (args.skills) |names| try coordinator.step_skills(arena, names) else null,
             .checker = coordinator.caller.id,
             .owner = true,
         }, now);
