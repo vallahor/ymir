@@ -93,6 +93,19 @@ const Fixture = struct {
         return fixture.procs.take(id, fixture.arena_state.allocator());
     }
 
+    fn ready_pid(fixture: *Fixture, profile: u8) !i32 {
+        for (0..500) |_| {
+            fixture.procs.mutex.lockUncancelable(testing.io);
+            const pid = for (&fixture.procs.slots) |*slot| {
+                if (slot.phase == .warm and slot.profile == profile) break slot.pid.load(.acquire);
+            } else 0;
+            fixture.procs.mutex.unlock(testing.io);
+            if (pid > 1) return pid;
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.TestUnexpectedResult;
+    }
+
     /// Waits until the thread keeps `count` warm shells.
     fn wait_warm(fixture: *Fixture, count: u32) !void {
         for (0..500) |_| {
@@ -226,15 +239,7 @@ test "harness procs: a profile switch retires the previous idle shell" {
     fixture.no_stop = .init(false);
     const first = try fixture.run(.{ .profile = 1, .command = "export PREVIOUS=old; echo $$" });
     try testing.expect(first.end.success());
-    const spare = wait: for (0..500) |_| {
-        fixture.procs.mutex.lockUncancelable(testing.io);
-        const pid = for (&fixture.procs.slots) |*slot| {
-            if (slot.phase == .warm and slot.profile == 1) break slot.pid.load(.acquire);
-        } else 0;
-        fixture.procs.mutex.unlock(testing.io);
-        if (pid > 1) break :wait pid;
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
-    } else return error.TestUnexpectedResult;
+    const spare = try fixture.ready_pid(1);
     try testing.expect((try fixture.run(.{ .profile = 0, .command = ":" })).end.success());
     for (0..100) |_| {
         if (std.c.errno(std.c.kill(spare, @fromBackingInt(0))) == .SRCH) break;
@@ -259,9 +264,16 @@ test "harness procs: a warm shell cannot grant another profile its write access"
         .{ .write_roots = &.{fixture.home} },
     }, null);
     defer fixture.procs.deinit();
+    var retired = try fixture.ready_pid(0);
     for ([_]u8{ 1, 0, 1 }) |profile| {
-        try fixture.wait_warm(1);
         const call = try fixture.run(.{ .profile = profile, .command = "echo ok > probe" });
+        const ready = try fixture.ready_pid(profile);
+        try testing.expect(ready != retired);
+        for (0..500) |_| {
+            if (std.c.errno(std.c.kill(retired, @fromBackingInt(0))) == .SRCH) break;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.TestUnexpectedResult;
+        retired = ready;
         if (profile == 0) {
             try testing.expect(call.end.success());
             var bytes: [8]u8 = undefined;

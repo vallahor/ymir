@@ -148,24 +148,26 @@ test "harness bash tool status: a writer that outlives its call cannot restore t
     try fixture.init();
     defer fixture.deinit();
     const io = testing.io;
-    // A plain background child stays in the command's group. Its marker follows its write.
-    const command = "(sleep 0.3; printf late >\"$YMIR_TOOL_STATUS\"; : >done) " ++
-        ">/dev/null 2>&1 & printf '%s' \"$YMIR_TOOL_STATUS\"";
+    // The writer stays in the command's group. It waits until the receiver has the finished result.
+    const command = "(for ((i=0;i<500;i++)); do test -f go && break; sleep .01; done; " ++
+        "printf late >\"$YMIR_TOOL_STATUS\"; echo $? >done) >/dev/null 2>&1 & " ++
+        "printf '%s' \"$YMIR_TOOL_STATUS\"";
     const args = try std.json.Stringify.valueAlloc(fixture.arena_state.allocator(), .{
         .command = command,
     }, .{});
     const result = fixture.bash(args);
     try testing.expect(!result.failed);
     try testing.expect(std.fs.path.isAbsolute(result.text));
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/go", .data = "" });
+    var buffer: [16]u8 = undefined;
     for (0..500) |_| {
-        fixture.tmp.dir.access(io, "root/done", .{}) catch |err| switch (err) {
-            error.FileNotFound => {
-                try io.sleep(.fromMilliseconds(10), .awake);
-                continue;
-            },
-            else => return err,
-        };
-        break;
+        if (fixture.tmp.dir.readFile(io, "root/done", &buffer)) |data| {
+            if (data.len > 0) {
+                try testing.expectEqualStrings("1\n", data);
+                break;
+            }
+        } else |err| if (err != error.FileNotFound) return err;
+        try io.sleep(.fromMilliseconds(10), .awake);
     } else return error.TestUnexpectedResult;
     const dir = std.fs.path.dirname(result.text).?;
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, dir, .{}));
