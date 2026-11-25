@@ -3445,6 +3445,7 @@ test "codemode helpers: git blame gives runs of one commit for lines and symbols
     const run = try arena.print("{s} 2000-01-01 ymir: init", .{hash});
     var stop: std.atomic.Value(bool) = .init(false);
     var fake: Fake = .{ .arena = arena, .git_root = root };
+    const options = try git_options(arena, root, &stop);
     const missing = "%!(MISSING ARGUMENT)%!(MISSING CLOSE BRACE)";
     const committed = [_]Case{
         .{
@@ -3554,7 +3555,7 @@ test "codemode helpers: git blame gives runs of one commit for lines and symbols
             arena,
             fake.catalog(),
             case.source,
-            .{ .stop = &stop },
+            options,
         );
         errdefer std.debug.print("Blame case: {s}\n", .{case.source});
         try testing.expectEqualStrings(case.text, result.text);
@@ -3584,7 +3585,7 @@ test "codemode helpers: git blame gives runs of one commit for lines and symbols
             arena,
             fake.catalog(),
             case.source,
-            .{ .stop = &stop },
+            options,
         );
         errdefer std.debug.print("Blame case: {s}\n", .{case.source});
         try testing.expectEqualStrings(case.text, result.text);

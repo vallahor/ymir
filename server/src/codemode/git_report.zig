@@ -287,6 +287,8 @@ pub const DirectGit = struct {
     io: std.Io,
     env: ?*const std.process.Environ.Map,
     dir: []const u8,
+    /// Bytes of stdout one git keeps.
+    cap: usize = STATE_OUTPUT_MAX,
 
     pub const Handle = git_run.Started;
 
@@ -295,7 +297,7 @@ pub const DirectGit = struct {
     }
 
     pub fn wait(git: *DirectGit, arena: Allocator, handle: *Handle) Allocator.Error!git_run.Result {
-        return git_run.wait(arena, git.io, handle, STATE_OUTPUT_MAX);
+        return git_run.wait(arena, git.io, handle, git.cap);
     }
 };
 
@@ -826,6 +828,93 @@ pub fn state(
     return .{ .report = .{ .json = b.items, .text = text } };
 }
 
+/// Lines one show gives.
+pub const SHOW_LINES = 400;
+/// Bytes of a file that show reads.
+pub const SHOW_BYTES = 8 << 20;
+/// The first bytes of a shown file where a NUL makes it binary.
+const SHOW_BINARY_PROBE = 8000;
+
+/// The two parts of a show spec "REV:PATH"; an empty REV is HEAD.
+pub const ShowSpec = struct { rev: []const u8, path: []const u8 };
+
+pub const ShowParse = union(enum) { spec: ShowSpec, refused: []const u8 };
+
+/// The parts of `spec`, or why show refuses it before git runs: no ":PATH", or a ref that git
+/// reads as an option.
+pub fn show_spec(arena: Allocator, spec: []const u8) Allocator.Error!ShowParse {
+    const rev, const path = std.mem.cutScalar(u8, spec, ':') orelse .{ spec, "" };
+    if (path.len == 0) return .{ .refused = try arena.print(
+        "show {f}: give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
+        .{std.json.fmt(spec, .{})},
+    ) };
+    const ref = if (rev.len == 0) "HEAD" else rev;
+    if (!safe_ref(ref)) {
+        return .{ .refused = try arena.print("bad ref {f}", .{std.json.fmt(ref, .{})}) };
+    }
+    return .{ .spec = .{ .rev = ref, .path = path } };
+}
+
+/// git{show="REV:PATH", from=N}: the file at a commit with line numbers, at most SHOW_LINES lines
+/// from line `from` (1 when 0). One `git show`; a failure asks rev-parse whether the commit is
+/// known. JSON {show{rev, path, line, last, total}, text}.
+pub fn show(
+    comptime Git: type,
+    git: *Git,
+    arena: Allocator,
+    spec: []const u8,
+    s: ShowSpec,
+    from: i64,
+) Allocator.Error!StateAnswer {
+    const q = std.json.fmt;
+    const object = try std.mem.concat(arena, u8, &.{ s.rev, ":", s.path });
+    const r = try run_git(Git, git, arena, &.{ "show", "--no-color", "--no-textconv", object });
+    if (!r.success) {
+        const commit = try std.mem.concat(arena, u8, &.{ s.rev, "^{commit}" });
+        const known = try run_git(Git, git, arena, &.{ "rev-parse", "--verify", "--quiet", commit });
+        if (!known.success) {
+            return .{ .refused = try arena.print("unknown commit {f}", .{q(s.rev, .{})}) };
+        }
+        return .{ .refused = try arena.print(
+            "{s} is not in {s} (paths are from the repo root; git{{rev={f}, files=true}} lists " ++
+                "its changes)",
+            .{ s.path, s.rev, q(s.rev, .{}) },
+        ) };
+    }
+    const body = r.output;
+    if (std.mem.findScalar(u8, body[0..@min(body.len, SHOW_BINARY_PROBE)], 0) != null) {
+        return .{ .refused = try arena.print("{s}:{s} is a binary file ({d} bytes)", .{
+            s.rev, s.path, body.len,
+        }) };
+    }
+    const content = if (std.mem.endsWith(u8, body, "\n")) body[0 .. body.len - 1] else body;
+    const total: i64 = @intCast(std.mem.count(u8, content, "\n") + 1);
+    const first = std.math.clamp(if (from > 0) from else 1, 1, total);
+    const last = @min(total, first + SHOW_LINES - 1);
+    var t: List = .empty;
+    try t.print(arena, "{s}:{s} lines {d}-{d} of {d}\n", .{ s.rev, s.path, first, last, total });
+    var rows = std.mem.splitScalar(u8, content, '\n');
+    var n: i64 = 0;
+    // At most SHOW_BYTES of lines: the loop ends at the last shown line.
+    while (rows.next()) |row| {
+        n += 1;
+        if (n < first) continue;
+        if (n > last) break;
+        const line = if (std.mem.endsWith(u8, row, "\r")) row[0 .. row.len - 1] else row;
+        try t.print(arena, "{d:>6}\t{s}\n", .{ @as(u64, @intCast(n)), line });
+    }
+    if (last < total) {
+        try t.print(arena, "… git{{show={f}, from={d}}} reads on", .{ q(spec, .{}), last + 1 });
+    }
+    const text = std.mem.trimEnd(u8, t.items, "\n");
+    const json = try arena.print(
+        "{{\"show\":{{\"rev\":{f},\"path\":{f},\"line\":{d},\"last\":{d},\"total\":{d}}}," ++
+            "\"text\":{f}}}",
+        .{ q(s.rev, .{}), q(s.path, .{}), first, last, total, q(text, .{}) },
+    );
+    return .{ .report = .{ .json = json, .text = text } };
+}
+
 fn run_git(comptime Git: type, git: *Git, arena: Allocator, args: []const []const u8) Allocator.Error!git_run.Result {
     var h: ?Git.Handle = try git.start(arena, args);
     return wait_git(Git, git, arena, &h);
@@ -943,6 +1032,7 @@ const FakeGit = struct {
     log: []const u8 = "",
     numstat: []const u8 = "",
     check: []const u8 = "",
+    show: []const u8 = "",
     launches: std.ArrayList(u8) = .empty,
     count: u32 = 0,
 
@@ -955,11 +1045,12 @@ const FakeGit = struct {
             try git.launches.appendSlice(arena, arg);
         }
         try git.launches.append(arena, '\n');
-        const Sub = enum { status, log, diff };
+        const Sub = enum { status, log, diff, show };
         const sub = std.meta.stringToEnum(Sub, args[0]) orelse return .{ .output = "" };
         return .{ .output = switch (sub) {
             .status => git.status,
             .log => git.log,
+            .show => git.show,
             .diff => for (args) |arg| {
                 if (std.mem.eql(u8, arg, "--check")) break git.check;
             } else git.numstat,
@@ -972,6 +1063,42 @@ const FakeGit = struct {
         return .{ .output = h.output, .success = true, .code = 0 };
     }
 };
+
+test "git state: show starts one git show with no textconv and numbers the lines from `from`" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var git: FakeGit = .{ .show = "a\r\nb\nc\n" };
+    const spec = (try show_spec(arena, ":src/a.txt")).spec;
+    const answer = try show(FakeGit, &git, arena, ":src/a.txt", spec, 2);
+    try std.testing.expectEqualStrings(
+        "show --no-color --no-textconv HEAD:src/a.txt\n",
+        git.launches.items,
+    );
+    try std.testing.expectEqual(@as(u32, 1), git.count);
+    const text = "HEAD:src/a.txt lines 2-3 of 3\n     2\tb\n     3\tc";
+    try std.testing.expectEqualStrings(text, answer.report.text);
+    try std.testing.expectEqualStrings(
+        "{\"show\":{\"rev\":\"HEAD\",\"path\":\"src/a.txt\",\"line\":2,\"last\":3,\"total\":3}," ++
+            "\"text\":\"HEAD:src/a.txt lines 2-3 of 3\\n     2\\tb\\n     3\\tc\"}",
+        answer.report.json,
+    );
+}
+
+test "git state: a show spec with no path or an option-like ref is refused before git runs" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "show \"HEAD\": give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
+        (try show_spec(arena, "HEAD")).refused,
+    );
+    try std.testing.expectEqualStrings(
+        "show \"HEAD:\": give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
+        (try show_spec(arena, "HEAD:")).refused,
+    );
+    try std.testing.expectEqualStrings("bad ref \"-x\"", (try show_spec(arena, "-x:a")).refused);
+}
 
 test "git state: the plain form starts log, numstat and check, then status; HEAD from the log" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);

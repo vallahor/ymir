@@ -1562,28 +1562,27 @@ fn runner_of(ev: *Eval) *Runner {
     return @ptrCast(@alignCast(ev.lib_ctx.?));
 }
 
-/// git{} and git_data{}: one gate check of tool git_state with the call's fields, then git itself
-/// in the session's folder, or in `dir` (absolute, or under the session's folder).
-pub fn git_state(
-    ev: *Eval,
-    args_json: []const u8,
-    dir: []const u8,
-    o: git_report.StateOptions,
-) LuaFailure!git_report.StateAnswer {
+/// git{} and git_data{}: one gate check of tool git_state with the call's fields; the refusal
+/// text, or null when the call may go on.
+pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     const runner = runner_of(ev);
     try eval.check_stop(ev, 0);
-    if (runner.options.gate) |gate| {
-        // Time spent waiting for permission is not script execution time.
-        const before = runner.clock.mark();
-        const refused = try gate.check(gate.context, ev.arena, "git_state", args_json, 0);
-        runner.clock.add_gate_wait(before);
-        if (refused.len > 0) {
-            runner.gate_refused = true;
-            return .{ .refused = refused };
-        }
-    }
-    // As the reference's state: the arguments are refused before anything else is needed.
-    if (try git_report.refusal(ev.arena, o)) |why| return .{ .refused = why };
+    const gate = runner.options.gate orelse return null;
+    // Time spent waiting for permission is not script execution time.
+    const before = runner.clock.mark();
+    const refused = try gate.check(gate.context, ev.arena, "git_state", args_json, 0);
+    runner.clock.add_gate_wait(before);
+    if (refused.len == 0) return null;
+    runner.gate_refused = true;
+    return refused;
+}
+
+pub const GitPlace = union(enum) { git: git_report.DirectGit, refused: []const u8 };
+
+/// Direct git launches in the session's folder, or in `dir` (absolute, or under the session's
+/// folder), with the run's environment cleaned for git.
+pub fn git_direct(ev: *Eval, dir: []const u8) LuaFailure!GitPlace {
+    const runner = runner_of(ev);
     const io = runner.options.io orelse return .{ .refused = "git: not available in this run" };
     const parent = if (runner.options.env) |*env| env else {
         return .{ .refused = "git: not available in this run" };
@@ -1598,9 +1597,26 @@ pub fn git_state(
         dir
     else
         try std.mem.concat(ev.arena, u8, &.{ cwd, "/", dir });
-    var env = try git_run.environment(ev.arena, parent);
-    var git: git_report.DirectGit = .{ .io = io, .env = &env, .dir = folder };
-    return git_report.state(git_report.DirectGit, &git, ev.arena, folder, o);
+    const env = try ev.arena.create(std.process.Environ.Map);
+    env.* = try git_run.environment(ev.arena, parent);
+    return .{ .git = .{ .io = io, .env = env, .dir = folder } };
+}
+
+/// The state forms of git{} and git_data{}: the gate, the argument checks, then git itself.
+pub fn git_state(
+    ev: *Eval,
+    args_json: []const u8,
+    dir: []const u8,
+    o: git_report.StateOptions,
+) LuaFailure!git_report.StateAnswer {
+    if (try git_gate(ev, args_json)) |why| return .{ .refused = why };
+    // As the reference's state: the arguments are refused before anything else is needed.
+    if (try git_report.refusal(ev.arena, o)) |why| return .{ .refused = why };
+    var git = switch (try git_direct(ev, dir)) {
+        .git => |git| git,
+        .refused => |why| return .{ .refused = why },
+    };
+    return git_report.state(git_report.DirectGit, &git, ev.arena, git.dir, o);
 }
 
 // ---- the tools table

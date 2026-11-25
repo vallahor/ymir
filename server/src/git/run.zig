@@ -60,15 +60,8 @@ pub fn start(
     dir: []const u8,
     args: []const []const u8,
 ) error{OutOfMemory}!Started {
-    assert(dir.len > 0);
-    const argv = try arena.alloc([]const u8, HEAD_WORDS + args.len);
-    const head = [HEAD_WORDS][]const u8{
-        "git", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "-C", dir,
-    };
-    @memcpy(argv[0..HEAD_WORDS], &head);
-    @memcpy(argv[HEAD_WORDS..], args);
     const child = std.process.spawn(io, .{
-        .argv = argv,
+        .argv = try argv_of(arena, dir, args),
         .environ_map = env,
         .stdin = .ignore,
         .stdout = .pipe,
@@ -78,6 +71,62 @@ pub fn start(
         else => return .{},
     };
     return .{ .child = child };
+}
+
+fn argv_of(
+    arena: Allocator,
+    dir: []const u8,
+    args: []const []const u8,
+) error{OutOfMemory}![]const []const u8 {
+    assert(dir.len > 0);
+    const argv = try arena.alloc([]const u8, HEAD_WORDS + args.len);
+    const head = [HEAD_WORDS][]const u8{
+        "git", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "-C", dir,
+    };
+    @memcpy(argv[0..HEAD_WORDS], &head);
+    @memcpy(argv[HEAD_WORDS..], args);
+    return argv;
+}
+
+/// Runs git once more with stderr kept: stdout, then stderr, at most `cap` bytes in all. A
+/// caller runs it after a failure only, for the words git gives about it. "": git did not run.
+pub fn run_with_errors(
+    arena: Allocator,
+    io: Io,
+    env: ?*const std.process.Environ.Map,
+    dir: []const u8,
+    args: []const []const u8,
+    cap: usize,
+) error{OutOfMemory}![]const u8 {
+    var child = std.process.spawn(io, .{
+        .argv = try argv_of(arena, dir, args),
+        .environ_map = env,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    defer child.kill(io);
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(
+        TIMEOUT_MS,
+    ), .clock = .awake } };
+    var storage: Io.File.MultiReader.Buffer(2) = undefined;
+    var multi: Io.File.MultiReader = undefined;
+    multi.init(arena, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi.deinit();
+    const deadline = timeout.toDeadline(io);
+    while (multi.fill(1, deadline)) |_| {
+        if (multi.reader(0).buffered().len + multi.reader(1).buffered().len > cap) break;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        error.Canceled, error.ConcurrencyUnavailable, error.Timeout => return "",
+    }
+    const out = try std.mem.concat(arena, u8, &.{
+        multi.reader(0).buffered(), multi.reader(1).buffered(),
+    });
+    return out[0..@min(out.len, cap)];
 }
 
 /// Reads the started git's stdout, up to `cap` bytes, and waits for its end.
