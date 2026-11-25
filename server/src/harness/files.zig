@@ -2024,7 +2024,7 @@ const GrepRun = struct {
         scratch: std.mem.Allocator,
         file: GrepFile,
     ) error{OutOfMemory}!?read_defs.FileDefs {
-        const use_tree = !file.grammar or run.trees < TREE_FILES_MAX;
+        const use_tree = file.grammar and run.trees < TREE_FILES_MAX;
         if (file.grammar and use_tree) run.trees += 1;
         return read_defs.file_defs(scratch, if (use_tree)
             run.finder
@@ -2099,7 +2099,7 @@ const GrepRun = struct {
                 if (!context and run.form == .definition) {
                     if (!defs_read) {
                         defs_read = true;
-                        defs = try read_defs.file_defs(scratch, run.finder, file.full, file.data);
+                        defs = try run.defs_of(scratch, file);
                     }
                     if (defs) |found| {
                         if (try read_defs.enclosing(run.arena, found, line)) |expanded| {
@@ -2171,6 +2171,10 @@ const GrepRun = struct {
                 if (run.form == .definition and definition == null) {
                     try run.add_outside(file.shown, line, text);
                     continue;
+                }
+                if (!defs_read and run.structured) {
+                    defs_read = true;
+                    defs = try run.defs_of(scratch, file);
                 }
                 const column = matched_column(file.matches, index);
                 const entries: []const read_defs.Entry = if (defs) |found| found.entries else &.{};
@@ -2652,7 +2656,7 @@ pub fn grep(
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
     if (nav) form = .plain;
-    var lines_state: line_finder.LineFinder = .{};
+    var lines_state: line_finder.LineFinder = .{ .guess_unknown = structured };
     const finder = context.finder orelse lines_state.finder();
     var matcher: Matcher = .{ .literal = null, .ignore_case = args.boolean("ignoreCase") };
     const full = try resolve(arena, context, args.string("path") orelse ".");
@@ -4403,6 +4407,21 @@ test "harness files: searches omit a refused descendant and keep the admitted si
         const outline = try fixture.call(read, "{\"path\":\".docs\",\"outline\":true}", false);
         try testing.expect(std.mem.find(u8, outline.text, "omitted") == null);
         try testing.expect(std.mem.find(u8, outline.text, "visible") != null);
+    }
+}
+
+test "harness files: structured plain hits have an enclosing end without expansion" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_][]const u8{ "sample.zig", "sample.unknown" }) |path| {
+        try fixture.put(path, "fn example() void {\n    hit();\n}\n");
+        const args = try json(fixture.arena_state.allocator(), .{ .pattern = "hit", .path = path, .expand = "none" });
+        const result = try fixture.search(grep, args, true);
+        try testing.expect(!result.failed);
+        try testing.expect(std.mem.find(u8, result.details_json, "\"symbol\":\"example\"") != null);
+        try testing.expect(std.mem.find(u8, result.details_json, "\"last\":3") != null);
+        try testing.expect(std.mem.find(u8, result.details_json, "\"def\":") == null);
     }
 }
 

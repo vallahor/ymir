@@ -110,6 +110,7 @@ fn ending_of(syntax: Syntax) Ending {
 }
 
 pub const LineFinder = struct {
+    guess_unknown: bool = false,
     const VTABLE: Finder.VTable = .{ .defs = defs_entry, .refs = refs_entry, .knows = knows_entry };
 
     pub fn finder(line_finder: *LineFinder) Finder {
@@ -122,8 +123,9 @@ pub const LineFinder = struct {
         path: []const u8,
         data: []const u8,
     ) Allocator.Error!?[]const Def {
-        _ = context;
-        const syntax = syntax_of(path) orelse return null;
+        const reader: *LineFinder = @ptrCast(@alignCast(context));
+        const syntax = syntax_of(path) orelse
+            return if (reader.guess_unknown) try guess_defs(arena, data) else null;
         return try defs(arena, syntax, data);
     }
 
