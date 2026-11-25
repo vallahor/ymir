@@ -19,6 +19,7 @@ const Profile = @import("../sandbox/profile.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const paths = @import("../platform/paths.zig");
 const languages = @import("../settings/languages.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -1342,7 +1343,6 @@ const NAV_PY = "class Box:\n    def get(self):\n        return 1\n\ndef top(a):\
 const GrepCase = struct { args: []const u8, want: []const []const u8, not: []const []const u8 };
 
 test "harness: grep with no expand names each hit's definition; expand turns it on or off" {
-    const TreeFinder = @import("../syntax/tree_finder.zig");
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1687,7 +1687,7 @@ test "harness: grep and find keep a spaced scope; a missing root or a file stays
     }
 }
 
-test "harness: grep and find fail on a file or folder they cannot read; a link stays skipped" {
+test "harness: grep, find and read recovery fail on a file or folder they cannot read" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1771,6 +1771,31 @@ test "harness: grep and find fail on a file or folder they cannot read; a link s
                 errdefer std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ args, got.text });
                 try testing.expect(got.failed);
                 try testing.expectEqualStrings(want, got.text);
+                // A missing file's recovery search fails the same way, with no partial answer.
+                const read_args = try arena.print(
+                    "{{\"path\":\"local/missing.odin\",\"symbol\":\"{s}\"}}",
+                    .{pattern},
+                );
+                const recovered = fixture.harness.run(
+                    arena,
+                    .read,
+                    read_args,
+                    false,
+                    &fixture.no_stop,
+                    .direct,
+                );
+                errdefer std.debug.print("CASE {s}\n---\n{s}\n===\n", .{
+                    read_args,
+                    recovered.text,
+                });
+                try testing.expect(recovered.failed);
+                try testing.expectEqualStrings(
+                    try arena.print(
+                        "local/missing.odin does not exist; recovery search failed: {s}",
+                        .{want},
+                    ),
+                    recovered.text,
+                );
             }
             if (directory) {
                 for ([_][]const u8{ "*.none", "*.odin" }) |pattern| {
@@ -1815,6 +1840,19 @@ test "harness: grep and find fail on a file or folder they cannot read; a link s
     );
     try testing.expect(!back.failed);
     try testing.expectEqualStrings("local/hit.odin:2:Target :: 1\n", back.text);
+    const found = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"local/missing.odin\",\"symbol\":\"Target\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    errdefer std.debug.print("FOUND\n---\n{s}\n===\n", .{found.text});
+    // The folder opens again: the search reaches the file. Without a parser here its answer
+    // rests on line-based guesses, which name the file and establish no absence.
+    try testing.expect(std.mem.find(u8, found.text, "cannot list") == null);
+    try testing.expect(std.mem.find(u8, found.text, "local/hit.odin") != null);
 }
 
 test "harness: a path inside the root shows relative, a path outside stays absolute" {
@@ -1941,6 +1979,10 @@ test "harness: grep expand=definition names the definition of a match; body=true
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
+    // A session reads definitions with the grammars, as the session catalog sets its finder.
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+    fixture.harness.context.finder = trees.finder();
     try put_file(fixture.root, "a.odin", "package p\n\n// Doc of helper.\n" ++
         "helper :: proc(n: int) -> int {\n\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
     try put_file(fixture.root, "lib/m.py", "import os\n\n# Doc of top.\ndef top(a):\n" ++
@@ -1954,6 +1996,7 @@ test "harness: grep expand=definition names the definition of a match; body=true
         "int sum(int a, int b) {\n\treturn a + b;\n}\n\nstruct point {\n\tint x;\n};\n\n" ++
         "static void helper(void) {}\n");
     const Case = struct { args: []const u8, failed: bool, want: []const u8 };
+    var failures: u32 = 0;
     for ([_]Case{
         .{
             .args = "{\"pattern\":\"return n\",\"path\":\"a.odin\",\"expand\":\"definition\"}",
@@ -1980,11 +2023,40 @@ test "harness: grep expand=definition names the definition of a match; body=true
             .failed = false,
             .want = "lib/m.c:5:\treturn a + b;\n",
         },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "lib/m.c:5:\treturn a + b;  [in sum 4-6: int sum(int a, int b)]\n",
+        },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "lib/m.py:5:    return a  [in top 4-5: def top(a):]\n" ++
+                "lib/m.py:12:        return 1  [in Box.get 11-12: def get(self):]\n",
+        },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "lib/m.ts:3:  return a + b;  [in add 2-4: function add(a: number, b: " ++
+                "number): number]\nlib/m.ts:8:    return 0;  [in Shape.area 7-9: area(): number]\n",
+        },
+        .{
+            .args = "{\"pattern\":\"Doc of\",\"path\":\"lib\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "lib/m.c:3:// Doc of sum.  [in sum 4-6: int sum(int a, int b)]\n",
+        },
+        .{
+            .args = "{\"pattern\":\"x\",\"path\":\"lib/m.c\",\"expand\":\"definition\"," ++
+                "\"body\":true}",
+            .failed = false,
+            .want = "point.x · lib/m.c:9-9 · 1 line\n     9\t\tint x;\n",
+        },
     }) |case| {
         const got = fixture.harness.run(arena, .grep, case.args, false, &fixture.no_stop, .direct);
-        errdefer std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ case.args, got.text });
-        try testing.expectEqual(case.failed, got.failed);
-        try testing.expect(std.mem.find(u8, got.text, case.want) != null);
+        if (case.failed != got.failed or std.mem.find(u8, got.text, case.want) == null) {
+            std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ case.args, got.text });
+            failures += 1;
+        }
     }
     const once = fixture.harness.run(
         arena,
@@ -1995,6 +2067,49 @@ test "harness: grep expand=definition names the definition of a match; body=true
         .direct,
     );
     try testing.expectEqual(1, std.mem.count(u8, once.text, "add · lib/m.ts:2-4"));
+    // The cases whose texts hold several parts in order.
+    const Ordered = struct { args: []const u8, want: []const []const u8 };
+    for ([_]Ordered{
+        .{
+            .args = "{\"pattern\":\"return|import\",\"path\":\"lib\",\"expand\":\"definition\"," ++
+                "\"body\":true}",
+            .want = &.{
+                "sum · lib/m.c:4-6 · 3 lines + 1 doc line\n     3\t// Doc of sum.\n",
+                "top · lib/m.py:4-5",
+                "Box.get · lib/m.py:11-12",
+                "add · lib/m.ts:2-4",
+                "Shape.area · lib/m.ts:7-9",
+                "[1 matches outside every definition]\nlib/m.py:1:import os\n",
+            },
+        },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib/m.py\",\"expand\":\"definition\"," ++
+                "\"body\":true,\"json\":true}",
+            .want = &.{
+                "{\"items\":[{\"path\":\"lib/m.py\",\"name\":\"top\"",
+                "\"text\":\"# Doc of top.\\ndef top(a):\\n    return a\"",
+                "\"name\":\"get\"",
+                "\"outside\":[]}",
+            },
+        },
+    }) |case| {
+        const got = fixture.harness.run(arena, .grep, case.args, false, &fixture.no_stop, .direct);
+        var at: usize = 0;
+        var holds = !got.failed;
+        for (case.want) |want| {
+            if (!holds) break;
+            const found = std.mem.find(u8, got.text[at..], want) orelse {
+                holds = false;
+                break;
+            };
+            at += found + want.len;
+        }
+        if (!holds) {
+            std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ case.args, got.text });
+            failures += 1;
+        }
+    }
+    try testing.expectEqual(0, failures);
 }
 
 test "harness: a missing path names the nearest folder and its close names" {
@@ -2140,6 +2255,127 @@ test "harness: a missing read shows the path relative in each read mode" {
         }
     }
     try testing.expectEqual(0, failed);
+}
+
+test "harness: a moved path lists its candidates, reads its one match and edit names it" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    // The fixture's own repository: the guess lists its files, not the checkout's around it.
+    const init = fixture.bash(
+        \\{"command":"git init -q"}
+    );
+    if (init.failed) return error.SkipZigTest;
+    try put_file(root, "src/one/moved.odin", "package one\n");
+    try put_file(root, "src/two/moved.odin", "package two\n");
+    try put_file(root, "src/three/only.odin", "package three\n");
+    const absolute = try arena.print("{s}/src/gui/moved.odin", .{root});
+    const Case = struct { tool: catalog.Kind, args: []const u8, text: []const u8, failed: bool };
+    for ([_]Case{
+        .{
+            .tool = .read,
+            .args = "{\"path\":\"src/gui/moved.odin\"}",
+            .text = "cannot read src/gui/moved.odin: no such file\nno file src/gui/moved.odin; " ++
+                "it may be one of: src/one/moved.odin, src/two/moved.odin (give the full path)",
+            .failed = true,
+        },
+        .{
+            .tool = .read,
+            .args = try arena.print("{{\"path\":\"{s}\"}}", .{absolute}),
+            .text = try arena.print("cannot read src/gui/moved.odin: no such file\nno file {s}; " ++
+                "it may be one of: src/one/moved.odin, src/two/moved.odin (give the full path)", .{
+                absolute,
+            }),
+            .failed = true,
+        },
+        .{
+            .tool = .read,
+            .args = "{\"path\":\"only.odin\"}",
+            .text = "[src/three/only.odin resolved from only.odin]\npath: src/three/only.odin\n" ++
+                "lines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1\tpackage three\n",
+            .failed = false,
+        },
+        .{
+            .tool = .grep,
+            .args = "{\"pattern\":\"package\",\"path\":\"only.odin\"}",
+            .text = "[src/three/only.odin resolved from only.odin]\n" ++
+                "summary: 1 occurrence of package in 1 file\nshown: all\n" ++
+                "\"src/three/only.odin\"[1]{line,role,text:raw}:\n  1,ref,package three\n",
+            .failed = false,
+        },
+        .{
+            .tool = .edit,
+            .args = "{\"path\":\"only.odin\",\"oldText\":\"three\",\"newText\":\"four\"}",
+            .text = "cannot read only.odin: no such file; did you mean " ++
+                "path=\"src/three/only.odin\"? Resend the edit with that path.",
+            .failed = true,
+        },
+    }) |case| {
+        const got =
+            fixture.harness.run(arena, case.tool, case.args, false, &fixture.no_stop, .direct);
+        errdefer std.debug.print("CASE {t} {s}\n---\n{s}\n===\n", .{
+            case.tool,
+            case.args,
+            got.text,
+        });
+        try testing.expectEqual(case.failed, got.failed);
+        try testing.expectEqualStrings(case.text, got.text);
+    }
+    // A name with folders and one match by its name alone is not taken: it is listed.
+    const nested = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"gui/only.odin\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(nested.failed);
+    try testing.expectEqualStrings("cannot read gui/only.odin: no such file\nno file " ++
+        "gui/only.odin; it may be one of: src/three/only.odin (give the full path)", nested.text);
+}
+
+test "harness: a read of an image names its type and size; the details name the file" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    try put_file(root, "image.png", "\x89PNG\r\n\x1a\n");
+    const want = "image.png is an image (image/png, 8 bytes), not text. Look at a headless " ++
+        "frame as text with dump and expect; crop a shot with shot F x y w h (scale <= 1) and " ++
+        "compare files with cmp; or ask the user to look.";
+    const details = try arena.print("{{\"image\":\"{s}/image.png\",\"mime\":\"image/png\"," ++
+        "\"bytes\":8}}", .{root});
+    for ([_][]const u8{ "./image.png", try arena.print("{s}/image.png", .{root}) }) |path| {
+        const modes =
+            [_][]const u8{ "", ",\"raw\":true", ",\"raw\":true,\"offset\":1", ",\"whole\":true" };
+        for (modes) |mode| {
+            const args = try arena.print("{{\"path\":\"{s}\"{s}}}", .{ path, mode });
+            const got = fixture.harness.run(arena, .read, args, false, &fixture.no_stop, .direct);
+            errdefer std.debug.print("CASE {s}\n---\n{s}\n{s}\n===\n", .{
+                args,
+                got.text,
+                got.details_json,
+            });
+            try testing.expect(got.failed);
+            try testing.expectEqualStrings(want, got.text);
+            try testing.expectEqualStrings(details, got.details_json);
+        }
+    }
+    // read_all's form takes the bytes of any file.
+    const whole = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"image.png\",\"whole\":true,\"byte\":0}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(std.mem.find(u8, whole.text, "is an image") == null);
 }
 
 test "harness: the scratch folder and ymir's state stay out of find and grep" {

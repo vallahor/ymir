@@ -13,6 +13,7 @@ const tree_module = @import("tree.zig");
 const Finder = @import("finder.zig");
 const line_finder = @import("line_finder.zig");
 const Store = @import("store.zig");
+const Ignore = @import("../search/ignore.zig");
 
 const Op = packet_module.Op;
 const Packet = packet_module.Packet;
@@ -594,37 +595,185 @@ fn entry_less(_: void, a: tree_module.Entry, b: tree_module.Entry) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
 }
 
-/// The files and folders under `root`, names sorted in each folder; hidden names (a leading
-/// `.`) are left out.
+/// Folders a scan never enters or lists: dependencies and build output, the reference scan's
+/// dependency and generated folder kinds (a0301b53d:src/harness/scout_scan.odin:130-136).
+const UNENTERED_FOLDERS = [_][]const u8{
+    "vendor", "vendored", "node_modules", "third_party", "third-party", "external",
+    "dist",   "build",    "target",       "__pycache__", "coverage",    "generated",
+};
+
+fn unentered(name: []const u8) bool {
+    for (UNENTERED_FOLDERS) |folder| {
+        if (std.mem.eql(u8, name, folder)) return true;
+    }
+    return false;
+}
+
+/// The ignore rules of a scan: the `.rgignore`, `.ignore` and `.gitignore` of each folder from
+/// the project root down, and the `.git/info/exclude` of the project root. The files are read
+/// through the tree, after the read scope admits them, and draw on the source bound; a file
+/// that does not fit makes the scan partial (a0301b53d:src/harness/scout_query.odin:171-178,
+/// scout_scan_io.odin:61-82). The git kinds apply only when the project root holds `.git`.
+const Rules = struct {
+    ignore: Ignore = .{},
+    const Scope = struct { levels: Ignore.Levels = Ignore.LEVELS_NONE, git: bool = false };
+
+    fn control_path(scan: *Scan, folder: []const u8, name: []const u8) Allocator.Error![]const u8 {
+        const path = try std.fs.path.resolve(scan.arena, &.{ scan.tree.checkout, folder, name });
+        const slash = try tree_module.slash_path(scan.arena, path);
+        if (scan.tree.checkout.len == 0) return slash;
+        const base = try tree_module.slash_path(scan.arena, scan.tree.checkout);
+        return tree_module.relative(base, slash) orelse slash;
+    }
+
+    fn exclude_file(
+        rules: *Rules,
+        scan: *Scan,
+        folder: []const u8,
+        marker: []const u8,
+        kind: tree_module.Kind,
+    ) Allocator.Error!?[]const u8 {
+        if (kind == .directory) return try join(scan.arena, marker, "info/exclude");
+        const data = try rules.read_input(scan, marker) orelse return null;
+        const line = data[0 .. std.mem.findScalar(u8, data, '\n') orelse data.len];
+        const prefix = "gitdir:";
+        if (!std.mem.startsWith(u8, line, prefix)) return null;
+        const name = std.mem.trim(u8, line[prefix.len..], " \t\r");
+        if (name.len == 0) return null;
+        const control = try control_path(scan, folder, name);
+        const path = try join(scan.arena, control, "commondir");
+        const common = if (try rules.read_input(scan, path)) |bytes|
+            try control_path(scan, control, std.mem.trim(u8, bytes, " \t\r\n"))
+        else
+            control;
+        return try join(scan.arena, common, "info/exclude");
+    }
+
+    /// The levels of `root` (a folder) before its own files.
+    fn above(rules: *Rules, scan: *Scan, root: []const u8) Allocator.Error!Scope {
+        var levels: Scope = .{};
+        if (std.mem.eql(u8, root, ".")) return levels;
+        levels = try rules.enter(scan, ".", levels);
+        var from: usize = 0;
+        while (std.mem.findScalarPos(u8, root, from, '/')) |slash| {
+            levels = try rules.enter(scan, root[0..slash], levels);
+            from = slash + 1;
+        }
+        return levels;
+    }
+
+    /// The levels inside `folder`: its own ignore files over `levels`.
+    fn enter(
+        rules: *Rules,
+        scan: *Scan,
+        folder: []const u8,
+        levels: Scope,
+    ) Allocator.Error!Scope {
+        const base = if (std.mem.eql(u8, folder, ".")) "" else folder;
+        var here = levels;
+        const marker = try join(scan.arena, folder, ".git");
+        if (try scan.admit(marker)) {
+            if (scan.tree.kind(marker)) |kind| {
+                here.git = true;
+                here.levels.set(.git, .none);
+                if (try rules.exclude_file(scan, folder, marker, kind)) |file| {
+                    here.levels.set(.git, try rules.level(scan, file, base, .none));
+                }
+            }
+        }
+        for (std.enums.values(Ignore.Kind)) |kind| {
+            if (kind == .git and !here.git) continue;
+            const path = try join(scan.arena, folder, Ignore.FILE_NAMES.get(kind));
+            here.levels.set(kind, try rules.level(scan, path, base, here.levels.get(kind)));
+        }
+        return here;
+    }
+
+    fn read_input(rules: *Rules, scan: *Scan, path: []const u8) Allocator.Error!?[]const u8 {
+        if (!try scan.admit(path)) return null;
+        if (!rules.ignore.reserve()) {
+            scan.partial = true;
+            return null;
+        }
+        // The file and one more byte fit, as the reference reads it.
+        const room = @min(scan.bounds.file_bytes_max, scan.source_left -| 1);
+        const read = try scan.tree.read(scan.arena, path, room);
+        if (read.missing) {
+            if (read.refused) scan.partial = true;
+            rules.ignore.release();
+            return null;
+        }
+        if (read.too_big or scan.source_left == 0) {
+            scan.partial = true;
+            return null;
+        }
+        scan.source_left -= @intCast(read.data.len);
+        return read.data;
+    }
+
+    fn level(
+        rules: *Rules,
+        scan: *Scan,
+        path: []const u8,
+        base: []const u8,
+        parent: Ignore.Level,
+    ) Allocator.Error!Ignore.Level {
+        const data = try rules.read_input(scan, path) orelse return parent;
+        const entered = rules.ignore.enter_text(scan.arena, data, base, parent, null) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // No stop is given: the parse never ends early.
+                error.Canceled, error.Timeout => unreachable,
+            };
+        if (entered) |result| return result;
+        scan.partial = true;
+        return parent;
+    }
+
+    fn ignored(rules: *const Rules, levels: Ignore.Levels, path: []const u8, folder: bool) bool {
+        if (Ignore.levels_empty(levels)) return false;
+        return rules.ignore.ignored_by(levels, path, folder);
+    }
+};
+
+const Pending = struct { path: []const u8, kind: tree_module.Kind, levels: Rules.Scope };
+
+/// `root` and the files and folders under it, depth first with names sorted in each folder,
+/// as the reference scan orders them. Hidden names (a leading `.`), ignored paths and the
+/// UNENTERED_FOLDERS are left out.
 fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
+    var rules: Rules = .{};
     var nodes: std.ArrayList(Node) = .empty;
-    var stack: std.ArrayList([]const u8) = .empty;
-    try stack.append(scan.arena, root);
+    var stack: std.ArrayList(Pending) = .empty;
+    try stack.append(scan.arena, .{
+        .path = root,
+        .kind = .directory,
+        .levels = try rules.above(scan, root),
+    });
     // Each folder is listed once, and every listed entry is charged to the entry bound.
-    while (stack.pop()) |dir| {
-        const listing = try scan.tree.list(scan.arena, dir, scan.entries_left);
-        std.debug.assert(listing.examined <= scan.entries_left);
+    while (stack.pop()) |pending| {
+        try nodes.append(scan.arena, .{ .path = pending.path, .kind = pending.kind });
+        if (pending.kind != .directory) continue;
+        const listing = try scan.tree.list(scan.arena, pending.path, scan.entries_left);
+        assert(listing.examined <= scan.entries_left);
         scan.entries_left -= listing.examined;
         if (listing.cut) {
             scan.partial = true;
             scan.entries_out = true;
         }
+        const here = try rules.enter(scan, pending.path, pending.levels);
         const sorted = try scan.arena.dupe(tree_module.Entry, listing.entries);
         std.mem.sort(tree_module.Entry, sorted, {}, entry_less);
-        const start = nodes.items.len;
+        const start = stack.items.len;
         for (sorted) |entry| {
-            const path = try join(scan.arena, dir, entry.name);
+            const folder = entry.kind == .directory;
+            if (folder and unentered(entry.name)) continue;
+            const path = try join(scan.arena, pending.path, entry.name);
             if (!try scan.admit(path)) continue;
-            try nodes.append(scan.arena, .{ .path = path, .kind = entry.kind });
+            if (rules.ignored(here.levels, path, folder)) continue;
+            try stack.append(scan.arena, .{ .path = path, .kind = entry.kind, .levels = here });
         }
-        var index = nodes.items.len;
-        while (index > start) {
-            index -= 1;
-            if (nodes.items[index].kind == .directory) try stack.append(
-                scan.arena,
-                nodes.items[index].path,
-            );
-        }
+        std.mem.reverse(Pending, stack.items[start..]);
     }
     return nodes.items;
 }
@@ -864,8 +1013,7 @@ fn excerpt(
         number += 1;
         if (number < first) continue;
         if (number > last or out.items.len > bytes_max) break;
-        // The empty piece after a last line end is not a line.
-        if (raw.len == 0 and it.peek() == null) break;
+        // Keep the final empty split line in the cited range when it fits.
         if (number > first) try out.append(arena, '\n');
         try out.appendSlice(arena, std.mem.trimEnd(u8, raw, "\r"));
         kept = number;
@@ -1034,7 +1182,8 @@ fn run_query(
                 var number: u32 = 0;
                 while (it.next()) |raw| {
                     number += 1;
-                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    // One CR before the LF ends the line; another CR is line text.
+                    const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
                     if (std.mem.find(u8, line, pattern) == null) continue;
                     file_hits += 1;
                     if (hidden) continue;

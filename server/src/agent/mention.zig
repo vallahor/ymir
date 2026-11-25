@@ -1316,6 +1316,24 @@ test "agent mention: a lookup that is not exact and whole fails with no body" {
     try expect_lacks(out, "FIRST_BODY");
 }
 
+test "agent mention: a missing path fails with the read's own error and is never searched" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/other.zig", A_ZIG);
+    const prompt = "Read @absent.zig:first@";
+    const out = try fixture.expand_text(prompt);
+    try expect_expanded(out, prompt);
+    try expect_has(out, "{\"mention\":\"@absent.zig:first@\",\"status\":\"failed\"," ++
+        "\"error\":\"cannot read absent.zig: Not_Exist\\nNearest folder that exists: .");
+    try expect_has(out, "\"note\":\"Lookup failed. Original prompt retained; source not " ++
+        "supplied for this mention.\"");
+    try expect_lacks(out, "FIRST_BODY");
+    try expect_lacks(out, "recover");
+    try expect_lacks(out, "src/other.zig");
+    try testing.expectEqual(1, fixture.reads);
+}
+
 test "agent mention: the gate's refusal of the read fails the mention with its text" {
     var fixture: Fixture = undefined;
     try fixture.init();

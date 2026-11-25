@@ -28,6 +28,7 @@ io: Io,
 root: []const u8,
 /// Set from another thread when the settings change.
 order: std.atomic.Value(Order) = .init(.builtin),
+environment_order: ?Order = null,
 /// The strings of `configure`.
 setup_arena: std.heap.ArenaAllocator,
 rg: ?[]const u8 = null,
@@ -44,6 +45,9 @@ covers: [COVERS_MAX]Cover = @splat(.{}),
 /// The entry the next new folder takes when none is free.
 cover_next: u8 = 0,
 
+// The input word for the builtin walk in the reference environment.
+pub const ENV_WALK = "odin";
+
 pub const Backend = enum(u8) { fff, rg, builtin };
 
 /// The `search` setting: the first backend; each one falls back to the ones after it.
@@ -55,8 +59,8 @@ pub const Order = enum(u8) {
     pub fn backends(order: Order) []const Backend {
         return switch (order) {
             .fff => &.{ .fff, .rg, .builtin },
-            .rg => &.{ .rg, .builtin },
-            .builtin => &.{.builtin},
+            .rg => &.{ .rg, .fff, .builtin },
+            .builtin => &.{ .builtin, .fff, .rg },
         };
     }
 };
@@ -89,7 +93,17 @@ const RG_READ_MS: u64 = 50;
 /// The most reads of rg's output: the deadline or the output limit normally ends it first.
 const RG_READS_MAX: u32 = 1_000_000;
 /// The most arguments of one rg call.
-const RG_ARGS_MAX = 24;
+const RG_ARGS_MAX = 32;
+
+// Exclude the complement of the four sample suffixes. Unlike positive globs, these
+// cannot add hidden files that the original pattern did not select.
+const ENV_FLOOR = [_][]const u8{
+    "-g", "!.env", "-g", "!.env.", "-g",
+    "!.env.{*[^et],e,*[^lt]e,le,*[^p]le,ple,*[^m]ple,mple,*[^a]mple,ample," ++
+        "*[^sx]ample,*[^.]sample,xample,*[^e]xample,*[^.]example,te,*[^a]te,ate," ++
+        "*[^l]ate,late,*[^p]late,plate,*[^m]plate,mplate,*[^e]mplate,emplate," ++
+        "*[^t]emplate,*[^.]template,t,*[^s]t,st,*[^i]st,ist,*[^d]ist,*[^.]dist}",
+};
 /// The most folders between the root and a scoped rg search; a deeper scope goes to the walk.
 const RG_SCOPE_DEPTH_MAX = 256;
 /// The most search folders whose fff coverage verdict is kept.
@@ -100,6 +114,7 @@ pub const COVER_MS_MAX: u64 = 10_000;
 
 pub const Setup = struct {
     order: Order = .fff,
+    environment_order: ?[]const u8 = null,
     /// rg: a path, or a name looked for in `path_env`.
     rg: []const u8 = RG_NAME,
     path_env: []const u8 = "",
@@ -173,11 +188,16 @@ pub fn configure(searcher: *Searcher, setup: Setup) Allocator.Error!void {
         .installed = if (setup.fff.installed) |path| try arena.dupe(u8, path) else null,
         .program = if (setup.fff.program) |path| try arena.dupe(u8, path) else null,
     };
+    // An explicit process setting takes precedence over a live settings reload.
+    const orders = std.StaticStringMap(Order).initComptime(.{
+        .{ "fff", .fff }, .{ "rg", .rg }, .{ ENV_WALK, .builtin }, .{ "builtin", .builtin },
+    });
+    if (setup.environment_order) |value| searcher.environment_order = orders.get(value);
     searcher.set_order(setup.order);
 }
 
 pub fn set_order(searcher: *Searcher, order: Order) void {
-    searcher.order.store(order, .release);
+    searcher.order.store(searcher.environment_order orelse order, .release);
 }
 
 /// A tool wrote files (write, edit, a shell): fff rescans before its next search.
@@ -360,7 +380,7 @@ pub fn fff_indexed(
     return indexed;
 }
 
-fn by_fff(
+pub fn by_fff(
     searcher: *Searcher,
     arena: Allocator,
     start: []const u8,
@@ -502,6 +522,148 @@ fn fff_open(searcher: *Searcher, arena: Allocator, stop: Stop) Error!?*Open {
 
 // rg ---------------------------------------------------------------------------------------
 
+const Output = union(enum) { bytes: []const u8, failure: []const u8 };
+
+// Pipe EOF does not imply process exit. Leave the child owned by the caller until
+// exit, so its deferred kill reaps a process that exceeds the deadline.
+fn wait_rg(child: *std.process.Child, stop: Stop) Stop.Error!?std.process.Child.Term {
+    const id = child.id.?;
+    for (0..RG_READS_MAX) |_| {
+        try stop.check();
+        if (builtin.os.tag == .windows) {
+            const windows = std.os.windows;
+            const immediate: i64 = 0;
+            switch (windows.ntdll.NtWaitForSingleObject(id, .FALSE, &immediate)) {
+                .WAIT_0 => return child.wait(stop.io) catch null,
+                .TIMEOUT => {},
+                else => return null,
+            }
+        } else {
+            var status: c_int = 0;
+            const pid = std.c.waitpid(id, &status, std.c.W.NOHANG);
+            if (pid == id) {
+                if (child.stdout) |file| file.close(stop.io);
+                if (child.stderr) |file| file.close(stop.io);
+                child.stdout = null;
+                child.stderr = null;
+                child.id = null;
+                const raw: u32 = @bitCast(status);
+                return if (std.c.W.IFEXITED(raw))
+                    .{ .exited = std.c.W.EXITSTATUS(raw) }
+                else
+                    .{ .unknown = raw };
+            }
+            if (pid < 0 and std.c.errno(pid) != .INTR) return null;
+        }
+        try stop.io.sleep(.fromMilliseconds(@intCast(stop.left_ms(RG_READ_MS))), .awake);
+    }
+    return error.Timeout;
+}
+
+/// Null means that rg did not start. A search error is an answer, not a fallback.
+fn rg_output(
+    searcher: *Searcher,
+    arena: Allocator,
+    cwd: []const u8,
+    argv: []const []const u8,
+    stop: Stop,
+) Error!?Output {
+    try stop.check();
+    const io = searcher.io;
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch return null;
+    defer child.kill(io);
+    var buffer: Io.File.MultiReader.Buffer(2) = undefined;
+    var multi: Io.File.MultiReader = undefined;
+    multi.init(arena, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi.deinit();
+    for (0..RG_READS_MAX) |_| {
+        try stop.check();
+        const ms: i64 = @intCast(stop.left_ms(RG_READ_MS));
+        multi.fill(4096, .{ .duration = .{
+            .raw = .fromMilliseconds(ms),
+            .clock = .awake,
+        } }) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.Timeout => continue,
+            error.Canceled => return error.Canceled,
+            else => return .{ .failure = "search failed: could not read rg output" },
+        };
+        if (multi.reader(0).buffered().len + multi.reader(1).buffered().len > RG_OUTPUT_BYTES_MAX)
+            return .{ .failure = "search failed: rg output exceeded the byte limit" };
+    } else return error.Timeout;
+    multi.checkAnyError() catch return .{ .failure = "search failed: could not read rg output" };
+    const term = try wait_rg(&child, stop) orelse
+        return .{ .failure = "search failed: rg did not finish" };
+    if (term != .exited) return .{ .failure = "search failed: rg did not finish" };
+    if (term.exited <= 1) return .{ .bytes = try multi.toOwnedSlice(0) };
+    const errors = std.mem.trim(u8, multi.reader(1).buffered(), " \r\n\t");
+    const prefix = try arena.print("{s}: ", .{std.fs.path.basename(argv[0])});
+    var message: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, errors, '\n');
+    while (lines.next()) |line| {
+        if (message.items.len > 0) try message.append(arena, '\n');
+        const part = if (std.mem.startsWith(u8, line, prefix)) line[prefix.len..] else line;
+        try message.appendSlice(arena, part[0..@min(part.len, 2048 - message.items.len)]);
+        if (message.items.len >= 2048) break;
+    }
+    return .{ .failure = try arena.print("search failed (exit {d}): {s}", .{
+        term.exited, message.items,
+    }) };
+}
+
+pub const GrepRequest = struct {
+    pattern: []const u8,
+    glob: []const u8,
+    literal: bool,
+    ignore_case: bool,
+    context: u32,
+    one: bool,
+};
+
+pub fn rg_lines(
+    searcher: *Searcher,
+    arena: Allocator,
+    full: []const u8,
+    request: GrepRequest,
+    stop: Stop,
+) Error!?Output {
+    if (searcher.order.load(.acquire) == .builtin) return null;
+    const program = searcher.rg orelse return null;
+    var buffer: [RG_ARGS_MAX][]const u8 = undefined;
+    var argv: std.ArrayList([]const u8) = .initBuffer(&buffer);
+    argv.appendSliceAssumeCapacity(&.{ program, "--no-config", "--line-number", "--with-filename", "--no-heading", "--color", "never", "--null" });
+    if (request.ignore_case) argv.appendAssumeCapacity("-i");
+    if (request.literal) argv.appendAssumeCapacity("-F");
+    if (request.context > 0) argv.appendSliceAssumeCapacity(&.{
+        "-C", try arena.print("{d}", .{request.context}),
+    });
+    if (!request.one and request.glob.len > 0)
+        argv.appendSliceAssumeCapacity(&.{ "-g", request.glob, "-g", "!.git" });
+    if (!request.one) argv.appendSliceAssumeCapacity(&ENV_FLOOR);
+    argv.appendSliceAssumeCapacity(&.{ "-e", request.pattern, if (request.one) full else "." });
+    const cwd = if (request.one) std.fs.path.dirname(full) orelse full else full;
+    return searcher.rg_output(arena, cwd, argv.items, stop);
+}
+
+pub fn rg_paths(
+    searcher: *Searcher,
+    arena: Allocator,
+    cwd: []const u8,
+    pattern: []const u8,
+    stop: Stop,
+) Error!?Output {
+    if (searcher.order.load(.acquire) == .builtin) return null;
+    const program = searcher.rg orelse return null;
+    const argv = [_][]const u8{ program, "--no-config", "--files", "--null", "--color", "never", "-g", pattern, "-g", "!.git", "-g", "!.ymir/local" } ++ ENV_FLOOR ++ .{"."};
+    return searcher.rg_output(arena, cwd, &argv, stop);
+}
+
 fn by_rg(
     searcher: *Searcher,
     arena: Allocator,
@@ -573,6 +735,7 @@ fn by_rg(
         },
         .list => argv.appendAssumeCapacity("--files"),
     }
+    argv.appendSliceAssumeCapacity(&ENV_FLOOR);
     argv.appendSliceAssumeCapacity(&.{ "--", path });
     var child = std.process.spawn(io, .{
         .argv = argv.items,
@@ -614,7 +777,7 @@ fn by_rg(
     const output = try multi.toOwnedSlice(0);
     if (!cut) {
         multi.checkAnyError() catch return null;
-        const term = child.wait(io) catch return null;
+        const term = try wait_rg(&child, stop) orelse return null;
         switch (term) {
             // 1: no file matched.
             .exited => |code| if (code > 1) return null,
@@ -691,7 +854,7 @@ fn fff_scope(scope: []const u8) bool {
 
 /// A pattern fff searches as the same text as the line matcher: letters, digits and `_`, and
 /// `.` when literal. Other bytes can be fff's query grammar.
-fn fff_word(pattern: []const u8, literal: bool) bool {
+pub fn fff_word(pattern: []const u8, literal: bool) bool {
     if (pattern.len == 0) return false;
     for (pattern) |byte| {
         if (std.ascii.isAlphanumeric(byte) or byte == '_') continue;
@@ -714,10 +877,29 @@ fn normal_separators(arena: Allocator, path: []const u8) Allocator.Error![]const
 const testing = std.testing;
 const test_options = @import("test_options");
 
+test "search backends: the environment selects the first backend across setting changes" {
+    const cases = [_]struct { word: ?[]const u8, first: Order, after: Order }{
+        .{ .word = "rg", .first = .rg, .after = .rg },
+        .{ .word = ENV_WALK, .first = .builtin, .after = .builtin },
+        .{ .word = "builtin", .first = .builtin, .after = .builtin },
+        .{ .word = "fff", .first = .fff, .after = .fff },
+        .{ .word = "other", .first = .rg, .after = .builtin },
+        .{ .word = null, .first = .rg, .after = .builtin },
+    };
+    for (cases) |case| {
+        var searcher = init(testing.allocator, testing.io, ".");
+        defer searcher.deinit();
+        try searcher.configure(.{ .rg = "", .order = .rg, .environment_order = case.word });
+        try testing.expectEqual(case.first, searcher.order.load(.acquire));
+        searcher.set_order(.builtin);
+        try testing.expectEqual(case.after, searcher.order.load(.acquire));
+    }
+}
+
 test "search backends: the order, the scope and what fff takes" {
     try testing.expectEqualSlices(Backend, &.{ .fff, .rg, .builtin }, Order.fff.backends());
-    try testing.expectEqualSlices(Backend, &.{ .rg, .builtin }, Order.rg.backends());
-    try testing.expectEqualSlices(Backend, &.{.builtin}, Order.builtin.backends());
+    try testing.expectEqualSlices(Backend, &.{ .rg, .fff, .builtin }, Order.rg.backends());
+    try testing.expectEqualSlices(Backend, &.{ .builtin, .fff, .rg }, Order.builtin.backends());
     try testing.expectEqualStrings("", scope_of("/a/b", "/a/b").?);
     try testing.expectEqualStrings("c/d", scope_of("/a/b", "/a/b/c/d").?);
     try testing.expectEqual(null, scope_of("/a/b", "/a/bc"));

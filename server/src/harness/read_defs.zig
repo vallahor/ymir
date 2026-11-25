@@ -14,6 +14,7 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const catalog = @import("catalog.zig");
 const files = @import("files.zig");
+const missing_path = @import("missing.zig");
 const model_text = @import("model_text.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
@@ -40,8 +41,6 @@ pub const NAMES_MAX: u32 = 64;
 const NEAREST_MAX: u32 = 8;
 /// Nesting levels the parent names track; a deeper definition gets the deepest tracked parent.
 const DEPTH_MAX: u32 = 32;
-/// Indent levels an outline row shows.
-const INDENT_MAX: u32 = 8;
 /// Bytes of one signature.
 const SIGNATURE_BYTES_MAX: usize = 160;
 
@@ -211,14 +210,23 @@ fn source_of(
         try finder.defs_with_metadata(arena, full, data)
     else
         try finder.defs(arena, full, data);
-    const defs = parsed orelse try line_finder.guess_defs(arena, data);
+    const language = finder.language(full);
+    // A finder that names languages: a file with none gets the line-based guesses, with the
+    // comment lines above each as its doc, and not a per-syntax line finder.
+    const guess = language == null and finder.vtable.language != null;
+    const defs = if (guess) null else parsed;
     return .{
         .full = full,
         .shown = shown,
         .data = data,
         .lines = try line_finder.split_lines(arena, data),
-        .entries = try entries_of(arena, shown, defs, index),
-        .language = finder.language(full),
+        .entries = try entries_of(
+            arena,
+            shown,
+            defs orelse try line_finder.guess_defs(arena, data),
+            index,
+        ),
+        .language = language,
     };
 }
 
@@ -452,12 +460,7 @@ fn read_json(
     args: Args,
     source_left: ?*u32,
 ) Allocator.Error!Result {
-    var result = try read_form(arena, context, args, true, true, source_left);
-    if (result.details_json.len > 0) {
-        result.text = result.details_json;
-        result.details_json = "";
-    }
-    return result;
+    return read_form(arena, context, args, true, true, source_left);
 }
 
 /// `bare`: json=true, where a list of definitions is the details JSON itself.
@@ -468,6 +471,26 @@ fn read_form(
     structured: bool,
     bare: bool,
     source_left: ?*u32,
+) Allocator.Error!Result {
+    var support: ?OutlineSupport = null;
+    var result = try read_answer(arena, context, args, structured, bare, source_left, &support);
+    if (bare and result.details_json.len > 0) {
+        result.text = result.details_json;
+        result.details_json = "";
+    }
+    const found = support orelse return result;
+    return with_support(arena, result, found, structured, bare);
+}
+
+/// `support`: set when the answer comes from a file's line-based guesses.
+fn read_answer(
+    arena: Allocator,
+    context: *const files.Context,
+    args: Args,
+    structured: bool,
+    bare: bool,
+    source_left: ?*u32,
+    support: *?OutlineSupport,
 ) Allocator.Error!Result {
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
@@ -533,6 +556,7 @@ fn read_form(
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
     const metadata = source_left != null or structured;
     const source = try source_of(arena, finder, full, shown, data, 0, metadata);
+    if (source.language == null) support.* = try outline_support(arena, full);
     if (names.len > 0 or body) {
         const sources = try arena.dupe(Source, &.{source});
         const all_bodies = body and bodies.count == 0 and names.len == 0 and source_left == null;
@@ -573,6 +597,7 @@ fn shape_of(args: Args, structured: bool, bare: bool) Shape {
         .skeleton = single_symbol and args.boolean("skeleton"),
         .structured = structured,
         .bare_symbol = bare and single_symbol and !args.boolean("body"),
+        .single_symbol = single_symbol,
     };
 }
 
@@ -691,10 +716,11 @@ fn keep_kinds(
     return kept.items;
 }
 
+/// One row per definition in line order, each at the same indent: the parent of a nested one
+/// is not shown.
 fn write_rows(w: *Writer, entries: []const Entry) Writer.Error!void {
     for (entries) |entry| {
         try w.writeAll("  ");
-        for (0..@min(entry.depth, INDENT_MAX)) |_| try w.writeAll("  ");
         try w.print("{d}-{d},{t},", .{ entry.first, entry.last, entry.kind });
         try model_text.cell(w, entry.name);
         try w.writeByte('\n');
@@ -765,7 +791,9 @@ fn folder_outline(
     structured: bool,
     bare: bool,
 ) Allocator.Error!Result {
-    const walked = try files.walk_for(arena, context, full);
+    const walked = try files.walk_matching(arena, context, full, "**/*");
+    if (walked.failure) |failure| return failure;
+    if (walked.unlisted) |unlisted| return files.unlisted_failure(arena, unlisted);
     const prefix = try files.walk_prefix(arena, context, full);
     var shown_files: std.ArrayList([]const Entry) = .empty;
     var all: std.ArrayList(Entry) = .empty;
@@ -773,10 +801,13 @@ fn folder_outline(
     // The code files read, and all the code files under the folder (more when a cap cut the list).
     var read_count: usize = 0;
     var code_total: usize = 0;
-    for (walked.files.items, 0..) |relative, index| {
+    // Find shows at most 5000 candidates. Sort those paths before the outline caps.
+    const candidates = walked.files.items[0..@min(5000, walked.files.items.len)];
+    std.mem.sort([]const u8, candidates, {}, less_path);
+    for (candidates, 0..) |relative, index| {
         if (read_count >= OUTLINE_FILES_MAX or bytes > files.READ_TEXT_MAX) {
             code_total = read_count;
-            for (walked.files.items[index..]) |rest| {
+            for (candidates[index..]) |rest| {
                 if (finder.knows(rest)) code_total += 1;
             }
             break;
@@ -1166,6 +1197,9 @@ const HintLanguage = struct {
 };
 
 const HINT_LANGUAGES = [_]HintLanguage{
+    .{ .id = "bash", .outline = false, .extensions = &.{
+        "sh", "bash", "zsh", "bashrc", "zshrc", "bats", "envrc", "profile",
+    }, .names = &.{ "PKGBUILD", "APKBUILD" } },
     .{ .id = "toml", .outline = false, .extensions = &.{"toml"}, .names = &.{
         "Cargo.lock", "Pipfile", "uv.lock", "poetry.lock",
     } },
@@ -1227,20 +1261,55 @@ fn hint_language(path: []const u8) ?HintLanguage {
     return null;
 }
 
-/// Why no grammar gives the definitions of a file.
-fn kind_scope_hint(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    const language = hint_language(path) orelse return "no usable outline for this file; " ++
-        "use LSP or text search; line-based guesses do not establish symbol absence";
-    if (language.outline) return arena.print(
+/// Why no grammar gives the definitions of a file: a pinned grammar with an outline that is not
+/// installed, a pinned grammar with no outline, or no pinned grammar.
+const OutlineState = enum { missing_install, no_upstream_outline, unavailable };
+
+const OutlineSupport = struct { state: OutlineState, hint: []const u8 };
+
+fn outline_support(arena: Allocator, path: []const u8) Allocator.Error!OutlineSupport {
+    const language = hint_language(path) orelse return .{
+        .state = .unavailable,
+        .hint = "no usable outline for this file; use LSP or text search; line-based guesses " ++
+            "do not establish symbol absence",
+    };
+    if (language.outline) return .{ .state = .missing_install, .hint = try arena.print(
         "{s} grammar is not installed; fix: ask the user to press Install for {s} on the " ++
             "grammar notice above the composer; line-based guesses do not establish symbol absence",
         .{ language.id, language.id },
-    );
-    return arena.print(
+    ) };
+    return .{ .state = .no_upstream_outline, .hint = try arena.print(
         "{s} has no pinned upstream outline; use LSP or text search; line-based guesses do not " ++
             "establish symbol absence",
         .{language.id},
-    );
+    ) };
+}
+
+fn kind_scope_hint(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    return (try outline_support(arena, path)).hint;
+}
+
+/// A file read over line-based guesses: a hint line after the text (json=true keeps its
+/// list), and the outline state as the details. A structured read keeps its data shape.
+fn with_support(
+    arena: Allocator,
+    result: Result,
+    support: OutlineSupport,
+    structured: bool,
+    bare: bool,
+) Allocator.Error!Result {
+    var out = result;
+    if (!bare) out.text = try arena.print("{s}\nhint: {s}\n", .{ result.text, support.hint });
+    if (structured and !bare) return out;
+    const Details = struct {
+        outline: struct { state: OutlineState, fallback: bool, hint: []const u8 },
+    };
+    out.details_json = try to_json(arena, Details{ .outline = .{
+        .state = support.state,
+        .fallback = false,
+        .hint = support.hint,
+    } });
+    return out;
 }
 
 /// The files under `full` that hold one of `names`, appended to `sources` and their definitions
@@ -1259,6 +1328,8 @@ fn collect(
     guessed: ?*?[]const u8,
 ) Allocator.Error!?[]const u8 {
     const walked = try files.walk_for(arena, context, full);
+    // A folder the walk cannot open, or a file it cannot read, would hide its definitions.
+    if (walked.unlisted) |unlisted| return (try files.unlisted_failure(arena, unlisted)).text;
     const prefix = try files.walk_prefix(arena, context, full);
     // Discovery first, as a grep for each name: the files with a line that holds a name, in
     // any case. The match count is checked before the candidate count.
@@ -1273,8 +1344,18 @@ fn collect(
         const scratch = scratch_state.allocator();
         const file_full = try std.fs.path.join(arena, &.{ full, relative });
         // Discovery nominates paths only. The bounded read supplies the eager snapshot.
-        const probe = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch
-            continue;
+        const loaded = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX);
+        const probe = loaded catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => continue,
+            else => |cause| {
+                if (context.library_root != null or files.is_link(context.io, file_full)) continue;
+                return try arena.print(
+                    "cannot read {s}: {s}",
+                    .{ file_full, missing_path.word(cause) },
+                );
+            },
+        };
         if (source_left == null and
             (probe.len > files.GREP_FILE_BYTES_MAX or files.has_nul(probe))) continue;
         if (!holds_any(probe, names)) continue;
@@ -1653,6 +1734,8 @@ const Shape = struct {
     structured: bool,
     /// json=true with one symbol: its matches as a bare list, or the text failure.
     bare_symbol: bool = false,
+    /// symbol= with no symbols=: a miss in a file guessed by lines is one line.
+    single_symbol: bool = false,
     /// The sources are a folder's candidates: a missing name never reads as a guess miss.
     tree: bool = false,
 };
@@ -1731,6 +1814,11 @@ fn answer(
         null;
     if (caller_list != null) assert(picks.items.len == 1);
     assert(named + many.items.len + missing.items.len <= names.len);
+    const guessed = !shape.tree and guessed_only(sources);
+    if (shape.single_symbol and guessed and missing.items.len == 1 and names.len == 1) {
+        return files.fail(arena, "symbol \"{s}\" not resolved by line-based guesses in {s}; " ++
+            "absence is not established; use LSP or text search", .{ names[0], where });
+    }
     if (shape.bare_symbol and names.len == 1) {
         const found = try find(arena, all, names[0]);
         if (found.at.len > 0) return .{
@@ -1761,7 +1849,7 @@ fn answer(
             many.items,
             missing.items,
             where,
-            !shape.tree and guessed_only(sources),
+            guessed,
         ) catch return error.OutOfMemory;
     }
     if (shape.callees and names.len == 1 and picks.items.len == 1) {
@@ -2606,7 +2694,7 @@ const Fixture = struct {
     }
 };
 
-test "read defs: outline=true lists a file's definitions, nested by depth" {
+test "read defs: outline=true lists a file's definitions, a nested one at the same indent" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2618,7 +2706,7 @@ test "read defs: outline=true lists a file's definitions, nested by depth" {
         \\  1-1,variable,std
         \\  3-5,function,run
         \\  7-11,struct,S
-        \\    8-10,method,go
+        \\  8-10,method,go
         \\
     , result.text);
 }
@@ -2669,7 +2757,7 @@ test "read defs: outline=true on a folder groups the definitions per file" {
         \\  1-1,variable,std
         \\  3-5,function,run
         \\  7-11,struct,S
-        \\    8-10,method,go
+        \\  8-10,method,go
         \\"src/b.zig"[1]:
         \\  1-3,function,caller
         \\
@@ -2697,6 +2785,22 @@ test "read defs: outline=true on a folder groups the definitions per file" {
         "under src\nshown: 20 of 25 code files (path= a subfolder or a file narrows)\n\"src/a." ++
         "zig\"[4]{lines,kind,name}:\n"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, capped.text, "{lines,kind,name}"));
+    // Files come in path order, not walk order: a file after a subfolder's files.
+    try fixture.put("order/z.zig", "fn z() void {}\n");
+    try fixture.put("order/lib/m.zig", "fn m() void {}\n");
+    try fixture.put("order/a.zig", "fn a() void {}\n");
+    const ordered = try fixture.call(files.read, "{\"path\":\"order\",\"outline\":true}", false);
+    try testing.expectEqualStrings(
+        \\summary: 3 definitions in 3 files under order
+        \\shown: all
+        \\"order/a.zig"[1]{lines,kind,name}:
+        \\  1-1,function,a
+        \\"order/lib/m.zig"[1]:
+        \\  1-1,function,m
+        \\"order/z.zig"[1]:
+        \\  1-1,function,z
+        \\
+    , ordered.text);
 }
 
 test "read defs: symbol= shows the definition's numbered lines" {
@@ -3350,6 +3454,100 @@ test "read defs: a missing file's project search and its callers search pass the
     );
 }
 
+test "read defs: a file read over line-based guesses names its outline state" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const HINT_BASH = "bash has no pinned upstream outline; use LSP or text search; " ++
+        "line-based guesses do not establish symbol absence";
+    const DETAILS_BASH = "{\"outline\":{\"state\":\"no_upstream_outline\",\"fallback\":false," ++
+        "\"hint\":\"" ++ HINT_BASH ++ "\"}}";
+    try fixture.put("run.sh", "#!/bin/sh\n\n# Build it.\nbuild() {\n  make all\n}\n\n" ++
+        "function clean {\n  rm -rf out\n}\n");
+    try fixture.put("b.kt", "fun known() {}\n");
+    try fixture.put("notes.txt", "fn known() {}\n");
+    try fixture.put("conf.toml", "[server]\nport = 8080\n");
+    // The outline, then the hint; the comment above a guess is its doc.
+    const outline = try fixture.call(files.read, "{\"path\":\"run.sh\",\"outline\":true}", false);
+    try testing.expectEqualStrings(
+        "summary: 2 definitions in run.sh (10 lines, no grammar: line-based guesses)\n" ++
+            "shown: all\nsymbols[2]{lines,kind,name}:\n  4-6,function,build\n" ++
+            "  8-10,function,clean\n\nhint: " ++ HINT_BASH ++ "\n",
+        outline.text,
+    );
+    try testing.expectEqualStrings(DETAILS_BASH, outline.details_json);
+    const bodies = try fixture.call(
+        files.read,
+        "{\"path\":\"run.sh\",\"kinds\":[\"function\"],\"body\":true}",
+        false,
+    );
+    try testing.expectEqualStrings(
+        "build · run.sh:4-6 · 3 lines + 1 doc line  [no grammar: a line-based guess]\n" ++
+            "     3\t# Build it.\n     4\tbuild() {\n     5\t  make all\n     6\t}\n\n" ++
+            "clean · run.sh:8-10 · 3 lines  [no grammar: a line-based guess]\n" ++
+            "     8\tfunction clean {\n     9\t  rm -rf out\n    10\t}\n\nhint: " ++
+            HINT_BASH ++ "\n",
+        bodies.text,
+    );
+    // json=true keeps the list as the text; the details carry the state.
+    const listed = try fixture.call(
+        files.read,
+        "{\"path\":\"run.sh\",\"outline\":true,\"json\":true}",
+        false,
+    );
+    try testing.expect(!listed.failed);
+    try testing.expect(std.mem.startsWith(u8, listed.text, "["));
+    try testing.expectEqualStrings(DETAILS_BASH, listed.details_json);
+    // A pinned grammar with an outline that is not installed: a miss is not an absence.
+    const missed = try fixture.call(files.read, "{\"path\":\"b.kt\",\"symbol\":\"absent\"}", false);
+    try testing.expect(missed.failed);
+    try testing.expect(std.mem.find(u8, missed.text, "absence is not established") != null);
+    try testing.expect(std.mem.endsWith(u8, missed.text, "\nhint: kotlin grammar is not " ++
+        "installed; fix: ask the user to press Install for kotlin on the grammar notice above " ++
+        "the composer; line-based guesses do not establish symbol absence\n"));
+    try testing.expect(
+        std.mem.find(u8, missed.details_json, "\"state\":\"missing_install\"") != null,
+    );
+    // symbol= that no guess resolves: one line, then the hint; symbols= lists the misses.
+    const toml = try fixture.call(
+        files.read,
+        "{\"path\":\"conf.toml\",\"symbol\":\"server\"}",
+        false,
+    );
+    try testing.expect(toml.failed);
+    try testing.expectEqualStrings(
+        "symbol \"server\" not resolved by line-based guesses in conf.toml; absence is not " ++
+            "established; use LSP or text search\nhint: toml has no pinned upstream outline; " ++
+            "use LSP or text search; line-based guesses do not establish symbol absence\n",
+        toml.text,
+    );
+    const tomls = try fixture.call(
+        files.read,
+        "{\"path\":\"conf.toml\",\"symbols\":[\"server\"]}",
+        false,
+    );
+    try testing.expect(std.mem.startsWith(u8, tomls.text, "symbol \"server\" not resolved by " ++
+        "line-based guesses in conf.toml (0 guesses; absence is not established)"));
+    // No pinned grammar at all.
+    const plain = try fixture.call(files.read, "{\"path\":\"notes.txt\",\"outline\":true}", false);
+    try testing.expect(std.mem.endsWith(u8, plain.text, "\nhint: no usable outline for this " ++
+        "file; use LSP or text search; line-based guesses do not establish symbol absence\n"));
+    try testing.expect(std.mem.find(u8, plain.details_json, "\"state\":\"unavailable\"") != null);
+    // A file a grammar reads: a real miss, with no outline state.
+    const real = try fixture.call(
+        files.read,
+        "{\"path\":\"src/a.zig\",\"symbol\":\"absent\"}",
+        false,
+    );
+    try testing.expect(real.failed);
+    try testing.expect(std.mem.startsWith(u8, real.text, "no definition"));
+    try testing.expectEqualStrings("", real.details_json);
+    // A structured read keeps its data shape; the text still has the hint.
+    const shaped = try fixture.call(files.read, "{\"path\":\"run.sh\",\"outline\":true}", true);
+    try testing.expect(std.mem.endsWith(u8, shaped.text, "\nhint: " ++ HINT_BASH ++ "\n"));
+    try testing.expect(std.mem.startsWith(u8, shaped.details_json, "{\"path\":"));
+}
+
 test "read defs: kinds with no match in a file, and a kind union over line-based guesses" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -3372,7 +3570,10 @@ test "read defs: kinds with no match in a file, and a kind union over line-based
     );
     try testing.expect(!guessed.failed);
     try testing.expectEqualStrings(
-        "lib/m.swift: no line-based guess of kind class; absence is not established",
+        "lib/m.swift: no line-based guess of kind class; absence is not established\nhint: " ++
+            "swift grammar is not installed; fix: ask the user to press Install for swift on " ++
+            "the grammar notice above the composer; line-based guesses do not establish " ++
+            "symbol absence\n",
         guessed.text,
     );
     // An eager mention is a kind union: a file with no grammar fails it with the hint.

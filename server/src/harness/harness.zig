@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const catalog = @import("catalog.zig");
 const files = @import("files.zig");
+const path_guess = @import("path_guess.zig");
 const confine = @import("../search/confine.zig");
 const LibraryRoots = @import("library_roots.zig");
 const bash = @import("bash.zig");
@@ -228,7 +229,21 @@ fn run_prepared(
         }
     }
     scoped.spill = &harness.spill;
+    scoped.searcher = if (scoped.library_root == null) &harness.search else null;
     const context = &scoped;
+    // A path that is not there: the project file it most likely names. A read-only tool takes
+    // the one match and says so; edit fails with it; several matches are listed.
+    var guessed: []const u8 = "";
+    if (scoped.library_root == null and guesses(kind, args)) if (args.string("path")) |path| {
+        switch (try guess_missing(arena, context, kind, path)) {
+            .keep => {},
+            .failed => |result| return result,
+            .moved => |found| {
+                try args.object.?.put(arena, "path", .{ .string = found });
+                guessed = try path_guess.note(arena, context.root, path, found);
+            },
+        }
+    };
     const search: files.Search = .{
         .searcher = if (scoped.library_root == null) &harness.search else null,
         .stop = .after_ms(context.io, stop, files.SEARCH_MS_MAX),
@@ -286,6 +301,7 @@ fn run_prepared(
         },
         .read, .write, .edit, .bash => {},
     }
+    if (guessed.len > 0) result.text = try std.mem.concat(arena, u8, &.{ guessed, result.text });
     return dispatch.with_problems(arena, result);
 }
 
@@ -297,6 +313,57 @@ fn head_cut(arena: std.mem.Allocator, text: []const u8, spill: []const u8) error
     const kept = (try cap.cut(arena, .of_text(text), cap.CAP, cap.CAP, cap.OUT_LINES, spill, 0)).?;
     assert(kept.tail.len == 0);
     return std.mem.concat(arena, u8, &.{ kept.head, kept.note });
+}
+
+/// The tools whose missing path is guessed. A read with symbols searches for them instead.
+fn guesses(kind: catalog.Kind, args: files.Args) bool {
+    return switch (kind) {
+        .grep, .find, .edit => true,
+        .read => recovers: {
+            if (args.string("symbol")) |symbol| {
+                if (std.mem.trim(u8, symbol, " \t\r\n").len > 0) break :recovers false;
+            }
+            if (args.get("symbols")) |symbols| switch (symbols) {
+                .array => |items| if (items.items.len > 0) break :recovers false,
+                else => {},
+            };
+            break :recovers true;
+        },
+        .write, .ls, .bash => false,
+    };
+}
+
+const Guessed = union(enum) {
+    keep,
+    failed: Result,
+    /// The absolute path the call uses in place of the missing one.
+    moved: []const u8,
+};
+
+fn guess_missing(
+    arena: std.mem.Allocator,
+    context: *const files.Context,
+    kind: catalog.Kind,
+    path: []const u8,
+) std.mem.Allocator.Error!Guessed {
+    if (path.len == 0) return .keep;
+    const full = try files.resolve(arena, context, path);
+    if (Io.Dir.cwd().statFile(context.io, full, .{})) |_| return .keep else |_| {}
+    const shown = files.display(context, full);
+    return switch (try path_guess.guess(arena, context.io, context.root, path)) {
+        .none => .keep,
+        .several => |several| .{ .failed = try files.fail(
+            arena,
+            "cannot read {s}: no such file{s}",
+            .{ shown, try path_guess.list(arena, path, several) },
+        ) },
+        .found => |found| if (kind == .edit) .{ .failed = try files.fail(
+            arena,
+            "cannot read {s}: no such file; did you mean path={f}? " ++
+                "Resend the edit with that path.",
+            .{ shown, std.json.fmt(files.display(context, found), .{}) },
+        ) } else .{ .moved = found },
+    };
 }
 
 /// The hint lines of a bash command's result. A command that writes to the spill folder is

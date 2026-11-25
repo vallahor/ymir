@@ -362,14 +362,14 @@ pub fn release(ignore: *Ignore) void {
 /// The level of the folder `base` from the whole `text` of its ignore file, which the caller
 /// read from a folder handle in a slot from `reserve`. null: the text has more than
 /// LINES_MAX lines, so its rules are not used (a part of them would keep a path that a
-/// later line hides). `stop` is checked every STOP_CHECK_ITEMS lines.
+/// later line hides). `stop` is checked every STOP_CHECK_ITEMS lines; null: no stop.
 pub fn enter_text(
     ignore: *Ignore,
     arena: Allocator,
     text: []const u8,
     base: []const u8,
     parent: Level,
-    stop: Stop,
+    stop: ?Stop,
 ) (Allocator.Error || Stop.Error)!?Level {
     assert(ignore.files_read > 0);
     // n lines hold n - 1 separators past a last newline.

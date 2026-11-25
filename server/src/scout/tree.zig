@@ -25,6 +25,8 @@ pub const Read = struct {
     too_big: bool = false,
     /// The file could not be read; data is empty.
     missing: bool = false,
+    /// The path did not open as a regular file. This is not a missing ignore file.
+    refused: bool = false,
 };
 
 /// An empty reason admits a canonical path. A denial is not a grant to reveal the path.
@@ -216,8 +218,10 @@ pub const DiskTree = struct {
     ) Allocator.Error!Read {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
         const location = disk.locate(path) orelse return .{ .missing = true };
-        const file = confine.open_file(disk.io, location.dir, location.path) catch
-            return .{ .missing = true };
+        const file = confine.open_file(disk.io, location.dir, location.path) catch |err| return .{
+            .missing = true,
+            .refused = err != error.Missing,
+        };
         defer file.close(disk.io);
         var reader = file.reader(disk.io, &.{});
         const data = reader.interface.allocRemaining(
@@ -226,7 +230,7 @@ pub const DiskTree = struct {
         ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => return .{ .too_big = true },
-            else => return .{ .missing = true },
+            else => return .{ .missing = true, .refused = true },
         };
         if (data.len > bytes_max) return .{ .too_big = true };
         return .{ .data = data };

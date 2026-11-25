@@ -997,6 +997,8 @@ const BuiltinGrammar = struct {
     scanner: bool,
     local_highlights: ?[]const u8 = null,
     local_root: ?[]const u8 = null,
+    /// The highlight query's path in the package.
+    highlights: []const u8 = HIGHLIGHTS_PATH,
 };
 
 /// The default highlight query: `queries/highlights.scm` of its package,
@@ -1028,6 +1030,13 @@ const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
     },
     .{ .dependency = "grammar_python", .src = "src", .scanner = true },
     .{ .dependency = "grammar_json", .src = "src", .scanner = false },
+    .{
+        .dependency = "grammar_markdown",
+        .src = "tree-sitter-markdown/src",
+        .scanner = true,
+        .highlights = "tree-sitter-markdown/queries/highlights.scm",
+    },
+    .{ .dependency = "grammar_bash", .src = "src", .scanner = true },
     .{
         .dependency = "grammar_javascript",
         .src = "src",
@@ -1078,7 +1087,7 @@ fn link_tree_sitter(
         const highlights = if (grammar.local_highlights) |path|
             b.path(path)
         else
-            source.path(b, HIGHLIGHTS_PATH);
+            source.path(b, grammar.highlights);
         for (modules) |module| {
             module.linkLibrary(grammar_library);
             module.addAnonymousImport(b.fmt("{s}_highlights", .{grammar.dependency}), .{

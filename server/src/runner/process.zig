@@ -860,6 +860,7 @@ pub fn run(
     };
     try session_tools.harness.search.configure(.{
         .order = try settings_layers.search_order(arena, &loaded.stack),
+        .environment_order = init.environ_map.get("YMIR_SEARCH"),
         .path_env = init.environ_map.get("PATH") orelse "",
         .fff = .{
             .override = init.environ_map.get("YMIR_FFF_LIB"),

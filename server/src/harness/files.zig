@@ -107,10 +107,13 @@ pub const Context = struct {
     /// The hard read lock for a missing file's recovery search; null: no lock. An empty reason
     /// admits the folder.
     read_scope: ?LibraryRoots.ReadScope = null,
+    // The full read policy. A search must not ask for a grant for a descendant.
+    search_scope: ?LibraryRoots.ReadScope = null,
     /// Set by another thread to cancel the call; null: no cancel.
     stop: ?*const std.atomic.Value(bool) = null,
     /// grep's model rows show the match column (`YMIR_GREP_COL=1`, a bench control arm).
     grep_column: bool = false,
+    searcher: ?*Searcher = null,
     /// The outcome pieces on (`YMIR_OUTCOME`): edit takes near=LINE with `near` and applies an
     /// item written against the original file with `staged`.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
@@ -458,6 +461,70 @@ pub fn open_error(
     );
 }
 
+const ImageType = enum {
+    png,
+    jpeg,
+    gif,
+    webp,
+
+    /// The type of the file that starts with `head`; null: no image.
+    fn of(head: []const u8) ?ImageType {
+        if (std.mem.startsWith(u8, head, "\x89PNG\r\n\x1a\n")) return .png;
+        if (std.mem.startsWith(u8, head, "\xff\xd8\xff")) return .jpeg;
+        if (std.mem.startsWith(u8, head, "GIF87a") or std.mem.startsWith(u8, head, "GIF89a"))
+            return .gif;
+        if (head.len >= 12 and std.mem.eql(u8, head[0..4], "RIFF") and
+            std.mem.eql(u8, head[8..12], "WEBP")) return .webp;
+        return null;
+    }
+
+    fn mime(image: ImageType) []const u8 {
+        return switch (image) {
+            .png => "image/png",
+            .jpeg => "image/jpeg",
+            .gif => "image/gif",
+            .webp => "image/webp",
+        };
+    }
+};
+
+/// A read of an image fails with its type and size and names the text ways to look at it. The
+/// details name the file, so the agent can give the image to a model that takes one. Null: no
+/// image, or a file that does not open (the read names that failure).
+fn image_refusal(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    shown_path: []const u8,
+) error{OutOfMemory}!?Result {
+    const file = open_read(arena, context, full) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer file.close(context.io);
+    var head: [16]u8 = undefined;
+    var buffer: [64]u8 = undefined;
+    var reader = file.reader(context.io, &buffer);
+    const count = reader.interface.readSliceShort(&head) catch return null;
+    const image = ImageType.of(head[0..count]) orelse return null;
+    const size: u64 = if (file.stat(context.io)) |stat| stat.size else |_| 0;
+    return .{
+        .text = try arena.print("{s} is an image ({s}, {d} bytes), not text. Look at a headless " ++
+            "frame as text with dump and expect; crop a shot with shot F x y w h (scale <= 1) " ++
+            "and compare files with cmp; or ask the user to look.", .{
+            shown_path,
+            image.mime(),
+            size,
+        }),
+        .failed = true,
+        .details_json = try arena.print("{{\"image\":{f},\"mime\":\"{s}\",\"bytes\":{d}}}", .{
+            std.json.fmt(full, .{}),
+            image.mime(),
+            size,
+        }),
+    };
+}
+
 pub fn load(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -621,6 +688,35 @@ fn change_patch(
 
 // read ---------------------------------------------------------------------------------------
 
+// A byte piece reports the size from the same file that supplies the bytes.
+fn read_piece(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    shown: []const u8,
+    at: u64,
+    binary: bool,
+) error{OutOfMemory}!Result {
+    const file = open_read(arena, context, full) catch |err|
+        return open_error(arena, context, "read", full, err);
+    defer file.close(context.io);
+    const stat = file.stat(context.io) catch |err| return file_error(arena, shown, err);
+    if (stat.kind != .file) return file_error(arena, shown, error.IsDir);
+    if (stat.size > RAW_BYTES_MAX) return raw_too_big(arena, context, full, shown);
+    const count: usize = @intCast(@min(stat.size -| at, RAW_PAGE_BYTES_MAX));
+    const header = try arena.print("{d}\n", .{stat.size});
+    const page = try arena.alloc(u8, header.len + count);
+    @memcpy(page[0..header.len], header);
+    const n = if (count == 0) 0 else file.readPositionalAll(context.io, page[header.len..], at) catch |err|
+        switch (err) {
+            error.Unseekable => return file_error(arena, shown, error.InputOutput),
+            else => |rest| return file_error(arena, shown, rest),
+        };
+    if (!binary and at == 0 and has_nul(page[header.len..][0..n]))
+        return fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, stat.size });
+    return .{ .text = page[0 .. header.len + n] };
+}
+
 pub fn read(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -631,6 +727,10 @@ pub fn read(
     if (read_defs.wanted(args)) return read_defs.read(arena, context, args, structured);
     const full = try resolve(arena, context, path);
     const shown_path = try display_read(arena, context, full);
+    // read_all and its kin (whole with byte) take the bytes of any file, an image too.
+    if (!(args.boolean("whole") and args.get("byte") != null)) {
+        if (try image_refusal(arena, context, full, shown_path)) |refusal| return refusal;
+    }
     const raw = args.boolean("raw");
     if (raw) {
         if (args.int("offset")) |offset| {
@@ -646,6 +746,10 @@ pub fn read(
                 structured,
             );
         }
+    }
+    if (!raw and args.boolean("whole") and args.get("byte") != null) {
+        const at: u64 = @intCast(@max(0, args.int("byte") orelse 0));
+        return read_piece(arena, context, full, shown_path, at, args.boolean("bytes"));
     }
     const bytes = load(arena, context, full, if (raw)
         RAW_BYTES_MAX
@@ -1068,6 +1172,8 @@ fn edit_batch(
 // walks --------------------------------------------------------------------------------------
 
 pub const Walk = struct {
+    dropped: u32 = 0,
+    failure: ?Result = null,
     /// Paths relative to the walk's start, in name order (depth first).
     files: std.ArrayList([]const u8) = .empty,
     truncated: bool = false,
@@ -1080,7 +1186,10 @@ pub const Walk = struct {
     pub const Unlisted = struct { path: []const u8, cause: Io.Dir.OpenError };
 };
 
-fn unlisted_failure(arena: std.mem.Allocator, unlisted: Walk.Unlisted) error{OutOfMemory}!Result {
+pub fn unlisted_failure(
+    arena: std.mem.Allocator,
+    unlisted: Walk.Unlisted,
+) error{OutOfMemory}!Result {
     return fail(arena, "cannot list {s}: {s}", .{
         unlisted.path,
         missing_path.word(unlisted.cause),
@@ -1088,7 +1197,7 @@ fn unlisted_failure(arena: std.mem.Allocator, unlisted: Walk.Unlisted) error{Out
 }
 
 /// A link in a walk: its target can be gone or a folder, and grep skips it.
-fn is_link(io: Io, full: []const u8) bool {
+pub fn is_link(io: Io, full: []const u8) bool {
     const stat = Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch return false;
     return stat.kind == .sym_link;
 }
@@ -1109,7 +1218,7 @@ fn less_than(_: void, a: []const u8, b: []const u8) bool {
 /// pending folders are a stack. The `.rgignore`, `.ignore` and `.gitignore` files from `start`
 /// down and the `.git/info/exclude` of `start` apply (search/ignore.zig).
 pub fn walk(arena: std.mem.Allocator, io: Io, start: []const u8) error{OutOfMemory}!Walk {
-    return walk_until(arena, io, start, start, .{ .io = io }, null) catch |err| switch (err) {
+    return walk_until(arena, io, start, start, .{ .io = io }, null, null) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         // A stop with no flag and no deadline never ends a walk.
         error.Canceled, error.Timeout => unreachable,
@@ -1122,11 +1231,131 @@ pub fn walk_for(
     start: []const u8,
 ) std.mem.Allocator.Error!Walk {
     if (context.library_root == null) return walk(arena, context.io, start);
-    return walk_until(arena, context.io, start, start, .{ .io = context.io }, context) catch |err|
+    const stop: Stop = .{ .io = context.io };
+    return walk_until(arena, context.io, start, start, stop, context, null) catch |err|
         switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled, error.Timeout => unreachable,
         };
+}
+
+/// The files find lists under `start` (a folder) for `pattern`: the walk with the pattern as an
+/// override. Both routes omit `.git`; only rg omits `.ymir/local`.
+pub fn walk_matching(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    start: []const u8,
+    pattern: []const u8,
+) std.mem.Allocator.Error!Walk {
+    const library: ?*const Context = if (context.library_root == null) null else context;
+    const top = if (library == null) context.root else start;
+    const stop: Stop = .after_ms(context.io, context.stop, SEARCH_MS_MAX);
+    if (library == null) if (context.searcher) |searcher| {
+        const output = searcher.rg_paths(arena, start, pattern, stop) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled, error.Timeout => |cause| return .{ .failure = try stopped(arena, "find", cause) },
+        };
+        if (output) |answer| switch (answer) {
+            .failure => |note| return .{ .failure = .{ .failed = true, .text = note } },
+            .bytes => |bytes| {
+                var result: Walk = .{ .backend = .rg };
+                var paths = std.mem.splitScalar(u8, bytes, 0);
+                while (paths.next()) |path| {
+                    const name = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
+                    if (!safe_search_path(name)) continue;
+                    if (result.files.items.len >= WALK_FILES_MAX) {
+                        result.truncated = true;
+                        break;
+                    }
+                    try result.files.append(arena, name);
+                }
+                try filter_candidates(arena, context, start, &result);
+                std.mem.sort([]const u8, result.files.items, {}, path_less);
+                return result;
+            },
+        };
+    };
+    const override = override_of(pattern, .grep);
+    var result = walk_until(arena, context.io, top, start, stop, library, override) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled, error.Timeout => |cause| return .{ .failure = try stopped(arena, "find", cause) },
+        };
+    try filter_candidates(arena, context, start, &result);
+    return result;
+}
+
+fn search_admits(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+) error{OutOfMemory}!bool {
+    if (rules.env_file(full)) return false;
+    const real = Io.Dir.cwd().realPathFileAlloc(context.io, full, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (rules.env_file(real) or is_link(context.io, full)) return false;
+    const scope = context.search_scope orelse context.library_scope orelse return true;
+    return (try scope.check(scope.context, arena, real)).len == 0;
+}
+
+fn filter_candidates(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    start: []const u8,
+    result: *Walk,
+) error{OutOfMemory}!void {
+    var kept: usize = 0;
+    for (result.files.items) |name| {
+        const full = try std.fs.path.join(arena, &.{ start, name });
+        if (!try search_admits(arena, context, full)) {
+            result.dropped += 1;
+            continue;
+        }
+        result.files.items[kept] = name;
+        kept += 1;
+    }
+    result.files.shrinkRetainingCapacity(kept);
+}
+
+fn safe_search_path(path: []const u8) bool {
+    if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
+    var parts = std.fs.path.componentIterator(path);
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part.name, "..")) return false;
+    }
+    return true;
+}
+
+/// A find pattern or a grep glob that is not negated works as an rg `-g` override: a file it
+/// matches is kept even when an ignore rule leaves it out, and a folder it matches is entered
+/// even when hidden, skipped or ignored. `.git` stays out, and for find also `.ymir/local`
+/// under the start (ymir's own state). The reference chooses rg for both when rg is on PATH:
+/// a0301b53d:src/harness/search.odin:26-44 (fff first), fff declines a find (270-272) and a
+/// grep with a glob (fff_search.odin:95); rg runs them at search.odin:343-344 and 357-358.
+const Override = struct {
+    glob: []const u8,
+    tool: OverrideTool,
+
+    /// The path (from the start, `/` separators) is never listed or entered.
+    fn excluded(override: Override, relative: []const u8) bool {
+        const slash = std.mem.findScalarLast(u8, relative, '/');
+        const name = if (slash) |at| relative[at + 1 ..] else relative;
+        if (std.mem.eql(u8, name, ".git")) return true;
+        return switch (override.tool) {
+            .find => std.mem.eql(u8, relative, ".ymir/local"),
+            .grep => false,
+        };
+    }
+};
+
+const OverrideTool = enum { find, grep };
+
+fn override_of(glob: ?[]const u8, tool: OverrideTool) ?Override {
+    const pattern = glob orelse return null;
+    if (pattern.len == 0 or pattern[0] == '!') return null;
+    return .{ .glob = pattern, .tool = tool };
 }
 
 /// A folder the walk will open: its path from the start and the ignore rules of its entries.
@@ -1153,6 +1382,7 @@ fn walk_until(
     start: []const u8,
     stop: Stop,
     library: ?*const Context,
+    override: ?Override,
 ) Searcher.Error!Walk {
     const under = Searcher.scope_of(top, start);
     const ignore_top = if (under != null) top else start;
@@ -1209,7 +1439,7 @@ fn walk_until(
             if (library != null and entry.kind != .directory and entry.kind != .file) continue;
             const name = try arena.dupe(u8, entry.name);
             if (entry.kind == .directory) {
-                if (!skipped_folder(name)) try folders.append(arena, name);
+                if (override != null or !skipped_folder(name)) try folders.append(arena, name);
             } else {
                 if (Ignore.kind_of_name(name)) |kind| ignore_files.insert(kind);
                 try names.append(arena, name);
@@ -1232,7 +1462,15 @@ fn walk_until(
         std.mem.sort([]const u8, names.items, {}, less_than);
         std.mem.sort([]const u8, folders.items, {}, less_than);
         for (names.items) |name| {
-            if (ruled and ignore.ignored_by(
+            if (rules.env_file(name)) continue;
+            var forced = false;
+            if (override) |kept| {
+                const path = try join_relative(arena, relative, name);
+                if (kept.excluded(path)) continue;
+                forced = glob_matches(kept.glob, path);
+            }
+            if (!forced and is_hidden(name)) continue;
+            if (!forced and ruled and ignore.ignored_by(
                 here,
                 try join_relative(arena, from_top, name),
                 false,
@@ -1258,7 +1496,14 @@ fn walk_until(
         while (index > 0) {
             index -= 1;
             const name = folders.items[index];
-            if (ruled and ignore.ignored_by(
+            const path = try join_relative(arena, relative, name);
+            var forced = false;
+            if (override) |kept| {
+                if (kept.excluded(path)) continue;
+                forced = glob_matches(kept.glob, path);
+                if (!forced and skipped_folder(name)) continue;
+            }
+            if (!forced and ruled and ignore.ignored_by(
                 here,
                 try join_relative(arena, from_top, name),
                 true,
@@ -1285,9 +1530,9 @@ fn search_files(
     query: Searcher.Query,
 ) Searcher.Error!Walk {
     const searcher = search.searcher orelse
-        return walk_until(arena, io, top, start, search.stop, null);
+        return walk_until(arena, io, top, start, search.stop, null, null);
     var found = try searcher.files(arena, start, query, WALK_FILES_MAX, search.stop) orelse
-        return walk_until(arena, io, top, start, search.stop, null);
+        return walk_until(arena, io, top, start, search.stop, null, null);
     if (found.backend == .fff) {
         if (!try fff_covers(arena, io, searcher, top, start, search.stop)) {
             found = try searcher.files_after_fff(
@@ -1297,13 +1542,13 @@ fn search_files(
                 WALK_FILES_MAX,
                 search.stop,
             ) orelse
-                return walk_until(arena, io, top, start, search.stop, null);
+                return walk_until(arena, io, top, start, search.stop, null, null);
         }
     }
     var result: Walk = .{ .truncated = found.truncated, .backend = found.backend };
     try result.files.ensureTotalCapacity(arena, found.paths.len);
     for (found.paths) |path| {
-        if (in_skipped_folder(path)) continue;
+        if (walk_leaves_out(path)) continue;
         result.files.appendAssumeCapacity(path);
     }
     std.mem.sort([]const u8, result.files.items, {}, walk_order);
@@ -1329,7 +1574,7 @@ fn fff_covers(
         .check => |rescans| rescans,
     };
     const covered = covered: {
-        const walked = try walk_until(arena, io, top, start, stop, null);
+        const walked = try walk_until(arena, io, top, start, stop, null, null);
         if (walked.truncated) break :covered false;
         const indexed = try searcher.fff_indexed(
             arena,
@@ -1359,7 +1604,7 @@ fn fff_covered(
     // The index holds each path once: a count equal to the walk's means the same set.
     var kept: usize = 0;
     for (indexed) |file| {
-        if (in_skipped_folder(file.path)) continue;
+        if (walk_leaves_out(file.path)) continue;
         if (!walked.contains(file.path)) return false;
         kept += 1;
         if (file.binary and !grep_skips(io, try std.fs.path.join(arena, &.{ start, file.path })))
@@ -1414,7 +1659,7 @@ pub fn ranked_files(
             if (!try fff_covers(arena, io, searcher, root, root, search.stop)) break :covered;
             var kept: std.ArrayList([]const u8) = try .initCapacity(arena, paths.len);
             for (paths) |path| {
-                if (!in_skipped_folder(path)) kept.appendAssumeCapacity(path);
+                if (!walk_leaves_out(path)) kept.appendAssumeCapacity(path);
             }
             return .{
                 .paths = try plain_files(arena, io, root, kept.items, search.stop),
@@ -1456,15 +1701,35 @@ fn plain_files(
     return kept.items;
 }
 
-/// A folder of `relative` (a file path with `/` separators) is one a walk never enters.
-fn in_skipped_folder(relative: []const u8) bool {
+/// A walk never lists `relative` (a file path with `/` separators): its name is hidden, or a
+/// folder on its path is one a walk never enters.
+fn walk_leaves_out(relative: []const u8) bool {
     var parts = std.mem.splitScalar(u8, relative, '/');
     while (parts.next()) |part| {
         // The last part is the file.
-        if (parts.index == null) return false;
+        if (parts.index == null) return is_hidden(part);
         if (skipped_folder(part)) return true;
     }
     return false;
+}
+
+/// A name with a leading dot. A walk leaves such files out, as rg does without `--hidden`; the
+/// reference walk does the same (a0301b53d:src/harness/search_walk.odin:24, 319).
+fn is_hidden(name: []const u8) bool {
+    return name.len > 0 and name[0] == '.';
+}
+
+/// The order of grep's files and find's paths: by part, so `a/b` comes before `a-b` (`/` sorts
+/// before every other byte), then byte order; as rg --sort path. The reference sorts hits and
+/// paths this way (a0301b53d:src/harness/search.odin:420, grep_format, find_format).
+fn path_less(_: void, a: []const u8, b: []const u8) bool {
+    for (a[0..@min(a.len, b.len)], b[0..@min(a.len, b.len)]) |x, y| {
+        if (x == y) continue;
+        if (x == '/') return true;
+        if (y == '/') return false;
+        return x < y;
+    }
+    return a.len < b.len;
 }
 
 /// The walk's order: at each level the files in name order, then each folder's files.
@@ -1566,9 +1831,11 @@ const Matcher = struct {
     program: pike.Program = undefined,
     machine: pike.Machine = undefined,
     unicode: bool = true,
+    disabled: bool = false,
 
     /// The 0-based byte column of the first match in `line`, or null.
     fn find(matcher: *Matcher, arena: std.mem.Allocator, line: []const u8) ?usize {
+        if (matcher.disabled) return null;
         if (matcher.literal) |needle| {
             if (!matcher.ignore_case) return std.mem.find(u8, line, needle);
             return std.ascii.findIgnoreCase(line, needle);
@@ -1638,6 +1905,7 @@ const GrepItem = struct {
     text: []const u8,
     symbol: ?[]const u8 = null,
     kind: ?HitKind = null,
+    last: ?u32 = null,
     def: ?read_defs.Enclosing = null,
 };
 
@@ -1671,6 +1939,8 @@ const GrepFile = struct {
     data: []const u8,
     lines: []const []const u8,
     matches: []const Match,
+    records: ?[]const Record = null,
+    source_lines: []const []const u8 = &.{},
     /// A grammar reads the file.
     grammar: bool,
 };
@@ -1755,10 +2025,11 @@ const GrepRun = struct {
         for (file.matches, 0..) |match, index| {
             if (run.rows.items.len >= run.limit) return;
             if (index == 0) defs = try run.defs_of(scratch, file);
-            const line = match.index + 1;
+            const line = if (file.records) |records| records[match.index].line else match.index + 1;
             const text = std.mem.trimEnd(u8, file.lines[match.index], "\r");
             const entries: []const read_defs.Entry = if (defs) |found| found.entries else &.{};
-            const enclosing = if (read_defs.innermost(entries, line, false)) |entry|
+            const owner = read_defs.innermost(entries, line, false);
+            const enclosing = if (owner) |entry|
                 entry.name
             else
                 "";
@@ -1779,6 +2050,7 @@ const GrepRun = struct {
                 .col = match.column + 1,
                 .text = shown_text,
                 .symbol = if (symbol.len > 0) symbol else null,
+                .last = if (owner) |entry| entry.last else null,
                 .kind = .of(role),
             });
             if (file.grammar) run.code_hits += 1;
@@ -1801,12 +2073,13 @@ const GrepRun = struct {
         var picks: std.ArrayList(read_defs.Entry) = .empty;
         var next: usize = 0;
         for (file.matches) |match| {
-            const start = @max(next, match.index -| run.context_lines);
-            const end = @min(file.lines.len, @as(usize, match.index) + run.context_lines + 1);
+            // rg already selected the context. Its rows need no second window.
+            const start = if (file.records != null) next else @max(next, match.index -| run.context_lines);
+            const end = if (file.records != null) file.lines.len else @min(file.lines.len, @as(usize, match.index) + run.context_lines + 1);
             for (start..end) |index| {
                 run.line_total += 1;
                 if (run.plain.items.len >= run.limit) continue;
-                const line: u32 = @intCast(index + 1);
+                const line: u32 = if (file.records) |records| records[index].line else @intCast(index + 1);
                 const context = !matched[index];
                 var suffix: []const u8 = "";
                 var definition: ?read_defs.Enclosing = null;
@@ -1888,7 +2161,8 @@ const GrepRun = struct {
                 }
                 const column = matched_column(file.matches, index);
                 const entries: []const read_defs.Entry = if (defs) |found| found.entries else &.{};
-                const symbol = if (read_defs.innermost(entries, line, false)) |entry|
+                const owner = read_defs.innermost(entries, line, false);
+                const symbol = if (owner) |entry|
                     try run.arena.dupe(u8, entry.name)
                 else
                     null;
@@ -1899,6 +2173,7 @@ const GrepRun = struct {
                     .col = column + 1,
                     .text = text,
                     .symbol = symbol,
+                    .last = if (owner) |entry| entry.last else null,
                     .kind = .of(role),
                     .def = definition,
                 });
@@ -1906,7 +2181,7 @@ const GrepRun = struct {
             next = end;
         }
         if (run.bodies) |*bodies| {
-            try bodies.add(run.arena, scratch, file.shown, file.lines, picks.items, run.structured);
+            try bodies.add(run.arena, scratch, file.shown, file.source_lines, picks.items, run.structured);
         }
     }
 
@@ -2245,11 +2520,86 @@ fn compile_failure_text(
     );
 }
 
+fn with_dropped(arena: std.mem.Allocator, details: []const u8, count: u32) error{OutOfMemory}![]const u8 {
+    if (count == 0) return details;
+    if (details.len == 0) return json(arena, .{ .dropped = count });
+    assert(details[details.len - 1] == '}');
+    return arena.print("{s},\"dropped\":{d}}}", .{ details[0 .. details.len - 1], count });
+}
+
+fn search_details(arena: std.mem.Allocator, used: Searcher.Backend, wanted: Searcher.Backend) error{OutOfMemory}![]const u8 {
+    const names = std.enums.EnumArray(Searcher.Backend, []const u8).init(.{
+        .fff = "fff",
+        .rg = "rg",
+        .builtin = Searcher.ENV_WALK,
+    });
+    if (used == wanted) return json(arena, .{ .search = names.get(used) });
+    return json(arena, .{ .search = names.get(used), .wanted = names.get(wanted) });
+}
+
+const Record = struct { line: u32, value: []const u8, matched: bool };
+const LineHits = std.ArrayList(Record);
+const PathHits = std.StringHashMapUnmanaged(LineHits);
+const GrepRoute = union(enum) { walk, fff: Searcher.Found, rg: PathHits, failure: []const u8 };
+
+fn grep_route(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    search: Search,
+    full: []const u8,
+    request: Searcher.GrepRequest,
+) Searcher.Error!GrepRoute {
+    const searcher = search.searcher orelse return .walk;
+    if (context.library_root != null) return .walk;
+    const order = searcher.order.load(.acquire);
+    if (request.one and order == .fff) return .walk;
+    const output = for (order.backends()) |backend| switch (backend) {
+        .builtin => return .walk,
+        .rg => if (try searcher.rg_lines(arena, full, request, search.stop)) |value| break value,
+        .fff => if (!request.one and request.glob.len == 0 and request.context == 0) {
+            const query: Searcher.Query = .{ .grep = .{
+                .pattern = request.pattern,
+                .literal = request.literal,
+                .ignore_case = request.ignore_case,
+            } };
+            if (try searcher.by_fff(arena, full, query, WALK_FILES_MAX, search.stop)) |found| {
+                if (!found.truncated and
+                    try fff_covers(arena, context.io, searcher, context.root, full, search.stop))
+                    return .{ .fff = found };
+            }
+        },
+    } else return .walk;
+    const bytes = switch (output) {
+        .failure => |message| return .{ .failure = message },
+        .bytes => |data| data,
+    };
+    var paths: PathHits = .empty;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const path, const row = std.mem.cutScalar(u8, line, 0) orelse continue;
+        const name = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
+        if (request.one) {
+            if (!std.mem.eql(u8, path, full)) continue;
+        } else if (!safe_search_path(name)) continue;
+        const split = std.mem.findAny(u8, row, ":-") orelse continue;
+        const n = std.fmt.parseUnsigned(u32, row[0..split], 10) catch continue;
+        if (n == 0) continue;
+        const file = try paths.getOrPut(arena, name);
+        if (!file.found_existing) file.value_ptr.* = .empty;
+        try file.value_ptr.append(arena, .{
+            .line = n,
+            .value = row[split + 1 ..],
+            .matched = row[split] == ':',
+        });
+    }
+    return .{ .rg = paths };
+}
+
 pub fn grep(
     arena: std.mem.Allocator,
     context: *const Context,
     args: Args,
-    structured: bool,
+    structured_asked: bool,
     search: Search,
 ) error{OutOfMemory}!Result {
     if (try nul_failure(arena, args, &.{ "pattern", "path", "glob" })) |failed| return failed;
@@ -2280,6 +2630,9 @@ pub fn grep(
     }
     const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
     if (form != .plain and args.boolean("body")) form = .body;
+    // json=true with the bodies: the text is the structured result's JSON.
+    const json_text = !structured_asked and form == .body and args.boolean("json");
+    const structured = structured_asked or json_text;
     const default_limit = if (structured and form == .body) SHOWN_MAX else GREP_SHOWN_DEFAULT;
     const limit = search_limit(args, default_limit, SHOWN_MAX) orelse
         return fail(arena, LIMIT_INVALID, .{});
@@ -2298,9 +2651,48 @@ pub fn grep(
         .kind => |kind| kind,
         .failed => |failed| return failed,
     };
+    if (kind != .directory) {
+        if (!try search_admits(arena, context, full)) return .{ .text = NO_MATCHES };
+        if (open_read(arena, context, full)) |file| {
+            defer file.close(context.io);
+            var probe: [64 << 10]u8 = undefined;
+            const bytes = file.readPositionalAll(context.io, &probe, 0) catch 0;
+            if (std.mem.findScalar(u8, probe[0..bytes], 0) != null)
+                return .{ .text = "Binary file (NUL bytes): not searched" };
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {}, // The selected backend reports the read error.
+        }
+    }
     // The pattern is checked after the path, as the search reads it there.
     const literal = args.boolean("literal");
-    const refusal = grep_syntax.check(pattern, literal, matcher.ignore_case);
+    const route = grep_route(arena, context, search, full, .{
+        .one = kind != .directory,
+        .pattern = pattern,
+        .glob = glob orelse "",
+        .literal = literal,
+        .ignore_case = matcher.ignore_case,
+        .context = @intCast(context_given),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
+    };
+    const used: Searcher.Backend = switch (route) {
+        .rg, .failure => .rg,
+        .fff => .fff,
+        .walk => .builtin,
+    };
+    const first = if (search.searcher) |searcher| searcher.order.load(.acquire) else .builtin;
+    const capable = first != .fff or (kind == .directory and (glob == null or glob.?.len == 0) and
+        context_lines == 0 and !matcher.ignore_case and Searcher.fff_word(pattern, literal));
+    const wanted = if (capable) first.backends()[0] else used;
+    const backend_details = try search_details(arena, used, wanted);
+    if (route == .failure) return .{
+        .text = route.failure,
+        .failed = true,
+        .details_json = backend_details,
+    };
+    const refusal = if (route == .rg) null else grep_syntax.check(pattern, literal, matcher.ignore_case);
     if (refusal) |refused| if (!refused.kind.after_parse()) {
         return fail(arena, "{s}", .{try refusal_text(arena, pattern, refused)});
     };
@@ -2316,9 +2708,12 @@ pub fn grep(
         var diagnostic: pike.Diagnostic = .{};
         if (pike.create_diagnosed(arena, source, flags, &diagnostic)) |program| {
             matcher.program = program;
+            matcher.machine = try pike.Machine.init(arena, &matcher.program, REGEX_BYTES_MAX);
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.BadRegex, error.ProgramTooBig => return fail(
+            error.BadRegex, error.ProgramTooBig => if (route == .rg) {
+                matcher.disabled = true;
+            } else return fail(
                 arena,
                 "{s}",
                 .{try compile_failure_text(arena, pattern, diagnostic.reason, refusal)},
@@ -2328,16 +2723,27 @@ pub fn grep(
             return fail(arena, "{s}", .{try refusal_text(arena, pattern, refused)});
         }
         matcher.unicode = flags.unicode;
-        matcher.machine = try pike.Machine.init(arena, &matcher.program, REGEX_BYTES_MAX);
     }
-    if (kind == .directory) {
+    if (route == .rg or route == .fff) {
+        var selected: std.ArrayList([]const u8) = .empty;
+        if (route == .rg) {
+            var keys = route.rg.keyIterator();
+            while (keys.next()) |key| try selected.append(arena, key.*);
+        } else try selected.appendSlice(arena, route.fff.paths);
+        std.mem.sort([]const u8, selected.items, {}, path_less);
+        files = selected.items;
+        if (kind == .directory) prefix = try walk_prefix(arena, context, full);
+    } else if (kind == .directory) {
         const query: Searcher.Query = .{ .grep = .{
             .pattern = pattern,
             .literal = args.boolean("literal"),
             .ignore_case = matcher.ignore_case,
         } };
+        const override = override_of(glob, .grep);
         const walked = (if (context.library_root != null)
-            walk_until(arena, context.io, full, full, search.stop, context)
+            walk_until(arena, context.io, full, full, search.stop, context, override)
+        else if (override != null)
+            walk_until(arena, context.io, context.root, full, search.stop, null, override)
         else
             search_files(
                 arena,
@@ -2351,6 +2757,8 @@ pub fn grep(
             error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
         };
         if (walked.unlisted) |unlisted| return unlisted_failure(arena, unlisted);
+        // Rows, the limit cut and the spill file follow the file order.
+        std.mem.sort([]const u8, walked.files.items, {}, path_less);
         files = walked.files.items;
         truncated = walked.truncated;
         prefix = try walk_prefix(arena, context, full);
@@ -2374,11 +2782,12 @@ pub fn grep(
             !args.boolean("list") and context_lines == 0 and
             (form == .model or form == .plain) and grep_alternatives(pattern) >= GREP_MAP_ALTS,
     };
+    var dropped: u32 = 0;
     for (files) |file| {
         search.stop.check() catch |err| return stopped(arena, "grep", err);
-        if (glob) |g| {
-            if (!glob_matches(g, file)) continue;
-        }
+        if (route != .rg and kind == .directory) if (glob) |g| {
+            if (!glob_keeps(g, file)) continue;
+        };
         const file_full = if (kind == .directory)
             try std.fs.path.join(arena, &.{ full, file })
         else
@@ -2386,35 +2795,47 @@ pub fn grep(
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
+        if (!try search_admits(scratch, context, file_full)) {
+            dropped += 1;
+            continue;
+        }
         const loaded = load(scratch, context, file_full, GREP_FILE_BYTES_MAX);
-        const bytes = loaded catch |err| switch (err) {
+        const records = if (route == .rg) route.rg.get(file).?.items else null;
+        const data = loaded catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => continue,
-            // A file it cannot read fails the search: its matches would be missing.
-            else => |cause| {
+            error.StreamTooLong => if (records != null) "" else continue,
+            else => |cause| if (records != null) "" else {
                 if (context.library_root != null or is_link(context.io, file_full)) continue;
-                return fail(arena, "cannot read {s}: {s}", .{
-                    file_full,
-                    missing_path.word(cause),
-                });
+                return fail(arena, "cannot read {s}: {s}", .{ file_full, missing_path.word(cause) });
             },
         };
-        if (bytes.len > GREP_FILE_BYTES_MAX) continue;
-        if (std.mem.findScalar(u8, bytes[0..@min(bytes.len, BINARY_PROBE)], 0) != null) continue;
+        const bytes = if (data.len <= GREP_FILE_BYTES_MAX) data else if (records != null) "" else continue;
+        if (records == null and has_nul(bytes)) {
+            if (kind != .directory) return .{ .text = "Binary file (NUL bytes): not searched" };
+            continue;
+        }
+        var source: std.ArrayList([]const u8) = .empty;
         var lines: std.ArrayList([]const u8) = .empty;
         var matches: std.ArrayList(Match) = .empty;
-        var rest: []const u8 = bytes;
-        while (rest.len > 0 and lines.items.len < LINES_MAX) {
-            const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
-            const line = rest[0..end];
-            rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
-            // The machine keeps the lists it grows: they take the call's arena, not the file's.
-            if (matcher.find(arena, line)) |column| {
-                try matches.append(scratch, .{ .index = @intCast(
-                    lines.items.len,
-                ), .column = @intCast(@min(column, std.math.maxInt(u32))) });
+        if (records) |rows| {
+            for (rows, 0..) |row, index| {
+                try lines.append(scratch, row.value);
+                if (!row.matched) continue;
+                try matches.append(scratch, .{ .index = @intCast(index), .column = @intCast(matcher.find(arena, row.value) orelse 0) });
             }
-            try lines.append(scratch, line);
+        }
+        if (records == null or form == .body) {
+            var rest = bytes;
+            while (rest.len > 0 and source.items.len < LINES_MAX) {
+                const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+                const line = rest[0..end];
+                rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
+                if (records == null) if (matcher.find(arena, line)) |column| {
+                    try matches.append(scratch, .{ .index = @intCast(source.items.len), .column = @intCast(column) });
+                };
+                try source.append(scratch, line);
+            }
+            if (records == null) lines = source;
         }
         if (matches.items.len == 0) continue;
         run.total += matches.items.len;
@@ -2422,7 +2843,7 @@ pub fn grep(
         const shown_path = if (kind == .directory)
             try std.mem.concat(arena, u8, &.{ prefix, file })
         else
-            file;
+            try display_read(arena, context, full);
         if (form == .definition) {
             if (try read_defs.refs_skip(scratch, context, finder, file_full) != null)
                 try run.unparsed.append(arena, shown_path);
@@ -2433,6 +2854,8 @@ pub fn grep(
             .data = bytes,
             .lines = lines.items,
             .matches = matches.items,
+            .records = records,
+            .source_lines = source.items,
             .grammar = finder.language(file_full) != null,
         };
         switch (form) {
@@ -2454,11 +2877,11 @@ pub fn grep(
                 text = try arena.print(NO_MATCHES ++ ". {s}", .{hint});
             }
         }
-        const details = if (structured)
+        const details = if (structured_asked)
             try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated })
         else
-            "";
-        return .{ .text = text, .details_json = details };
+            backend_details;
+        return .{ .text = text, .details_json = try with_dropped(arena, details, dropped) };
     }
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -2498,7 +2921,7 @@ pub fn grep(
         "{s}note: the search stopped at {d} files\n",
         .{ text, WALK_FILES_MAX },
     );
-    var details: []const u8 = "";
+    var details = backend_details;
     if (structured) {
         const shown_all = switch (form) {
             .model => run.rows.items.len >= run.total,
@@ -2520,9 +2943,10 @@ pub fn grep(
                 .{ .emit_null_optional_fields = false },
             ) catch return error.OutOfMemory;
     }
+    if (json_text) return .{ .text = details };
     return .{
         .text = text,
-        .details_json = details,
+        .details_json = try with_dropped(arena, details, dropped),
         .outline_read = structured and form != .body and run.items.items.len > 0,
     };
 }
@@ -2584,20 +3008,23 @@ fn empty_glob_hint(
     if (pattern.len == 0) return NO_MATCHES;
     var scratch_state: std.heap.ArenaAllocator = .init(arena);
     defer scratch_state.deinit();
-    const files = search_files(
-        scratch_state.allocator(),
-        context.io,
-        search,
-        context.root,
-        full,
-        .list,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled, error.Timeout => return NO_MATCHES,
-    };
+    const scratch = scratch_state.allocator();
+    const override = override_of(pattern, .grep);
+    const files = (if (override != null)
+        walk_until(scratch, context.io, context.root, full, search.stop, null, override)
+    else
+        search_files(scratch, context.io, search, context.root, full, .list)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled, error.Timeout => return NO_MATCHES,
+        };
     if (files.truncated) return NO_MATCHES;
     for (files.files.items) |file| {
-        if (glob_matches(pattern, file)) return NO_MATCHES;
+        if (glob_keeps(pattern, file) and try search_admits(
+            scratch,
+            context,
+            try std.fs.path.join(scratch, &.{ full, file }),
+        )) return NO_MATCHES;
     }
     return arena.print(NO_MATCHES ++
         ". No file under {s} matches glob {q}: widen the glob or drop it.", .{
@@ -2612,6 +3039,18 @@ fn glob_matches(glob: []const u8, relative: []const u8) bool {
     const slash = std.mem.findScalarLast(u8, relative, '/');
     const name = if (slash) |at| relative[at + 1 ..] else relative;
     return rules.glob_match(glob, name);
+}
+
+/// A find pattern or a grep glob keeps the file at `relative`: a plain glob when it matches, a
+/// negated one (`!glob`, as rg's `-g`) when neither the file nor a folder on its path matches.
+fn glob_keeps(glob: []const u8, relative: []const u8) bool {
+    if (glob.len == 0 or glob[0] != '!') return glob_matches(glob, relative);
+    const left_out = glob[1..];
+    var start: usize = 0;
+    while (std.mem.findScalarPos(u8, relative, start, '/')) |slash| : (start = slash + 1) {
+        if (glob_matches(left_out, relative[0..slash])) return false;
+    }
+    return !glob_matches(left_out, relative);
 }
 
 // find and ls --------------------------------------------------------------------------------
@@ -2632,8 +3071,11 @@ pub fn find(
         .kind => {},
         .failed => |failed| return failed,
     }
-    const walked = (if (context.library_root != null)
-        walk_until(arena, context.io, full, full, search.stop, context)
+    const override = override_of(pattern, .find);
+    var walked = (if (context.library_root != null)
+        walk_until(arena, context.io, full, full, search.stop, context, override)
+    else if (override != null)
+        walk_until(arena, context.io, context.root, full, search.stop, null, override)
     else
         search_files(
             arena,
@@ -2648,10 +3090,13 @@ pub fn find(
     };
     if (walked.unlisted) |unlisted| return unlisted_failure(arena, unlisted);
     const prefix = try walk_prefix(arena, context, full);
+    try filter_candidates(arena, context, full, &walked);
+    // Sorted before the limit: the cut keeps the first paths in this order.
+    std.mem.sort([]const u8, walked.files.items, {}, path_less);
     var paths: std.ArrayList([]const u8) = .empty;
     var total: u64 = 0;
     for (walked.files.items) |file| {
-        if (!glob_matches(pattern, file)) continue;
+        if (!glob_keeps(pattern, file)) continue;
         total += 1;
         if (paths.items.len < limit)
             try paths.append(arena, try std.mem.concat(arena, u8, &.{ prefix, file }));
@@ -2678,7 +3123,7 @@ pub fn find(
         .{ .paths = paths.items, .total = total, .truncated = walked.truncated or
             paths.items.len < total },
     ) else "";
-    return .{ .text = out.written(), .details_json = details };
+    return .{ .text = out.written(), .details_json = try with_dropped(arena, details, walked.dropped) };
 }
 
 /// Skipped folders an empty find names at most.
@@ -3862,6 +4307,254 @@ test "harness edit: the edit tool takes near at the top and in each edits item" 
         "when it overlaps no earlier item."));
 }
 
+test "harness files: grep falls back to the walk when the selected rg cannot start" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("Case Space/Keep.txt", "one\ntwo\nhit\n");
+    try fixture.put("Case Space/skip.py", "hit\n");
+    try fixture.put("Outside.txt", "hit\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .order = .rg, .rg = "absent-rg", .path_env = fixture.context.root });
+    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) };
+    const result = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"hit","path":"Case Space","glob":"*.txt","expand":"none"}
+    ), false, search);
+    try testing.expect(!result.failed);
+    try testing.expectEqualStrings("Case Space/Keep.txt:3:hit\n", result.text);
+    try testing.expectEqualStrings("{\"search\":\"odin\",\"wanted\":\"rg\"}", result.details_json);
+}
+
+test "harness files: searches omit a refused descendant and keep the admitted sibling" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    try fixture.put(".docs/visible.zig", "const visible = 123;\n");
+    try fixture.put(".docs/private.zig", "const omitted = 123;\n");
+    try fixture.put(".docs/.env.sample", "sample = 123\n");
+    try fixture.put(".docs/.env", "config = 123\n");
+    const policy_check = @import("../policy/check.zig");
+    try fixture.put("repo/own", "project\n");
+    try fixture.put(".docs/token.zig", "const credential = 123;\n");
+    try fixture.put("external.zig", "const external = 123;\n");
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try fixture.tmp.dir.setFilePermissions(io, ".docs", .fromMode(0o755), .{});
+    try fixture.tmp.dir.setFilePermissions(io, ".docs/token.zig", .fromMode(0o600), .{});
+    for ([_][]const u8{ "visible.zig", ".env.sample" }) |name| {
+        const path = try arena.print(".docs/{s}", .{name});
+        try fixture.tmp.dir.setFilePermissions(io, path, .fromMode(0o644), .{});
+    }
+    try fixture.tmp.dir.symLink(io, "../external.zig", ".docs/link.zig", .{});
+    const repo = try fixture.tmp.dir.realPathFileAlloc(io, "repo", arena);
+    var policy = try policy_check.Policy.load(testing.allocator, &.{
+        null,
+        \\{"rules":[{"deny":"file.read ~/.docs/private.zig"},{"allow":"file.read **"}]}
+    }, .{ .project = repo, .workspace = repo, .home = fixture.context.root });
+    defer policy.deinit();
+    const admission = struct {
+        fn check(ptr: *anyopaque, scratch: std.mem.Allocator, path: []const u8) error{OutOfMemory}![]const u8 {
+            const current: *policy_check.Policy = @ptrCast(@alignCast(ptr));
+            const ok = try policy_check.allows_canonical_read(
+                scratch,
+                current,
+                path,
+                .{ .io = testing.io },
+                .{},
+            );
+            return if (ok) "" else "read refused";
+        }
+    };
+    for ([_][]const u8{ ".env", "private.zig", "token.zig" }) |name| {
+        const path = try arena.print("{s}/.docs/{s}", .{ fixture.context.root, name });
+        const args = try json(arena, .{ .path = path });
+        const result = try policy_check.check(arena, &policy, .{ .tool = "read", .args = args }, .main, .{ .io = io }, .{});
+        try testing.expect(result.verdict.decision == .deny);
+    }
+    fixture.context.search_scope = .{ .context = &policy, .check = admission.check };
+    var searcher: Searcher = .init(testing.allocator, io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .path_env = try testing.environ.getAlloc(arena, "PATH") });
+    for ([_]Searcher.Order{ .builtin, .rg }) |order| {
+        if (order == .rg and searcher.rg == null) return error.SkipZigTest;
+        searcher.set_order(order);
+        fixture.context.searcher = &searcher;
+        const search: Search = .{ .searcher = &searcher, .stop = .after_ms(io, null, 5000) };
+        const result = try grep(arena, &fixture.context, Args.parse(arena,
+            \\{"pattern":"123","path":".docs","glob":"*","expand":"none"}
+        ), true, search);
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings(".docs/.env.sample:1:sample = 123\n" ++
+            ".docs/visible.zig:1:const visible = 123;\n", result.text);
+        try testing.expect(std.mem.find(u8, result.details_json, "omitted") == null);
+        const paths = try find(arena, &fixture.context, Args.parse(arena,
+            \\{"pattern":"*","path":".docs"}
+        ), true, search);
+        try testing.expect(std.mem.find(u8, paths.details_json, "private.zig") == null);
+        try testing.expect(std.mem.find(u8, paths.details_json, "visible.zig") != null);
+        const outline = try fixture.call(read, "{\"path\":\".docs\",\"outline\":true}", false);
+        try testing.expect(std.mem.find(u8, outline.text, "omitted") == null);
+        try testing.expect(std.mem.find(u8, outline.text, "visible") != null);
+    }
+}
+
+test "harness files: internal byte reads return bounded pieces and the file size" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const data = try arena.alloc(u8, RAW_PAGE_BYTES_MAX + 1);
+    for (data, 0..) |*byte, i| byte.* = @truncate(i);
+    for ([_]usize{ 3, RAW_PAGE_BYTES_MAX, RAW_PAGE_BYTES_MAX + 1 }) |size| {
+        try fixture.put("piece.bin", data[0..size]);
+        for ([_]usize{ 0, RAW_PAGE_BYTES_MAX, size, size + 1 }) |byte| {
+            const args = try json(arena, .{ .path = "piece.bin", .whole = true, .byte = byte, .bytes = true });
+            const result = try fixture.call(read, args, false);
+            try testing.expect(!result.failed);
+            const head, const part = std.mem.cutScalar(u8, result.text, '\n') orelse
+                return error.TestUnexpectedResult;
+            try testing.expectEqual(size, try std.fmt.parseUnsigned(usize, head, 10));
+            const start = @min(byte, size);
+            try testing.expectEqualSlices(u8, data[start..@min(start + RAW_PAGE_BYTES_MAX, size)], part);
+        }
+    }
+    const raw = try fixture.call(read, "{\"path\":\"piece.bin\",\"whole\":true,\"byte\":0}", false);
+    try testing.expect(raw.failed);
+    try testing.expect(std.mem.find(u8, raw.text, "binary file") != null);
+    const large = try fixture.tmp.dir.createFile(testing.io, "large.bin", .{});
+    defer large.close(testing.io);
+    try large.setLength(testing.io, RAW_BYTES_MAX + 1);
+    const refused = try fixture.call(read,
+        \\{"path":"large.bin","whole":true,"byte":0,"bytes":true}
+    , false);
+    try testing.expect(refused.failed);
+    try testing.expect(std.mem.find(u8, refused.text, "nothing read") != null);
+    try fixture.put(".env", "refused bytes");
+    fixture.context.library_root = fixture.context.root;
+    fixture.context.library_name = "lib";
+    fixture.context.library_scope = .{ .context = &fixture, .check = struct {
+        fn refuse(_: *anyopaque, _: std.mem.Allocator, _: []const u8) error{OutOfMemory}![]const u8 {
+            return "denied";
+        }
+    }.refuse };
+    const hidden = try fixture.call(read,
+        \\{"path":".env","whole":true,"byte":0,"bytes":true}
+    , false);
+    try testing.expect(hidden.failed);
+}
+
+test "harness files: rg deadline after EOF and folder listing failures reach the caller" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = "rg",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data = "#!/bin/sh\ncase $2 in --files) echo 'rg: listing error' >&2; exit 2;; esac\n" ++
+            "exec 1>&- 2>&-; exec sleep 3\n",
+    });
+    var searcher: Searcher = .init(testing.allocator, io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .path_env = fixture.context.root, .order = .rg });
+    fixture.context.searcher = &searcher;
+    const start = Io.Clock.Timestamp.now(io, .awake);
+    const rows = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"hit"}
+    ), false, .{ .searcher = &searcher, .stop = .after_ms(io, null, 200) });
+    try testing.expect(rows.failed);
+    try testing.expectEqualStrings("grep stopped at its 120 s limit: narrow the path or the pattern", rows.text);
+    try testing.expect(start.untilNow(io).raw.toMilliseconds() < 2000);
+    const args = "{\"path\":\".\",\"outline\":true}";
+    const outline = try fixture.call(read, args, false);
+    try testing.expect(outline.failed);
+    try testing.expectEqualStrings("search failed (exit 2): listing error", outline.text);
+    var stop: std.atomic.Value(bool) = .init(true);
+    fixture.context.stop = &stop;
+    searcher.set_order(.builtin);
+    const canceled = try fixture.call(read, args, false);
+    try testing.expect(canceled.failed);
+    try testing.expectEqualStrings(catalog.INTERRUPTED, canceled.text);
+}
+
+test "harness files: rg records survive the enrichment limit with their context" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const contents = try arena.alloc(u8, GREP_FILE_BYTES_MAX + 1);
+    @memset(contents, 'x');
+    try fixture.put("big.txt", contents);
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "rg",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data = "#!/bin/sh\nprintf './big.txt\\0004000000-before\\n" ++
+            "./big.txt\\0004000001:hit\\n./big.txt\\0004000002-after\\n'\n",
+    });
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .path_env = fixture.context.root, .order = .rg });
+    const result = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"hit","context":1001,"expand":"none"}
+    ), false, .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) });
+    try testing.expectEqualStrings("big.txt-4000000-before\nbig.txt:4000001:hit\n" ++
+        "big.txt-4000002-after\n", result.text);
+}
+
+test "harness files: rg supplies the matched lines and its errors" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "rg",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data =
+        \\#!/bin/sh
+        \\printf '%s\n' "$@" > arguments
+        \\for arg do case "$arg" in
+        \\    '[') printf 'regex parse error:\n    (?:[)\n       ^\nerror: unclosed character class\n' >&2; exit 2;;
+        \\    '000') exit 1;;
+        \\esac; done
+        \\printf './a.txt\0002:backend row\n'
+        \\
+        ,
+    });
+    try fixture.put("a.txt", "not matched\nsource row\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .path_env = fixture.context.root, .environment_order = "rg" });
+    searcher.set_order(.builtin);
+    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) };
+    const hit = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"a.b","literal":true,"ignoreCase":true,"glob":"*.txt","expand":"none"}
+    ), false, search);
+    try testing.expectEqualStrings("a.txt:2:backend row\n", hit.text);
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", hit.details_json);
+    const arguments = try disk(&fixture, "arguments");
+    try testing.expect(std.mem.startsWith(u8, arguments, "--no-config\n--line-number\n" ++
+        "--with-filename\n--no-heading\n--color\nnever\n--null\n-i\n-F\n-g\n*.txt\n" ++
+        "-g\n!.git\n-g\n!.env\n-g\n!.env.\n-g\n!.env.{"));
+    try testing.expect(std.mem.endsWith(u8, arguments, "}\n-e\na.b\n.\n"));
+    const missed = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"000"}
+    ), false, search);
+    try testing.expectEqualStrings("No matches", missed.text);
+    const invalid = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"["}
+    ), false, search);
+    try testing.expect(invalid.failed);
+    try testing.expectEqualStrings("search failed (exit 2): regex parse error:\n" ++
+        "    (?:[)\n       ^\nerror: unclosed character class", invalid.text);
+}
+
 test "harness files: grep and find give the walk's answer from fff and from rg" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -3871,6 +4564,8 @@ test "harness files: grep and find give the walk's answer from fff and from rg" 
     try fixture.put("src/deep/d.zig", "pub fn main() void {}\n");
     try fixture.put("src/.dot", "main\n");
     try fixture.put(".hidden/c.zig", "fn main() void {}\n");
+    // Both routes skip this folder when it is explicitly ignored.
+    try fixture.put(".ignore", "node_modules/\n");
     try fixture.put("node_modules/m.zig", "fn main() void {}\n");
     try fixture.put("README.md", "no main here\n");
     const calls = [_]ParityCall{
@@ -3898,7 +4593,8 @@ test "harness files: grep and find give the walk's answer from fff and from rg" 
         ) else try fixture.search(grep, call.args, false);
         walk_text.* = result.text;
     }
-    try testing.expectEqualStrings("README.md:1:no main here\nsrc/.dot:1:main\nsrc/a.zig:1:fn " ++
+    // src/.dot is hidden: no walk lists it.
+    try testing.expectEqualStrings("README.md:1:no main here\nsrc/a.zig:1:fn " ++
         "main() void {}\nsrc/a.zig:2:const x = main;\nsrc/b.txt:1:main here\nsrc/deep/d.zig:1:" ++
         "pub fn main() void {}\n", walk_texts[0]);
     // Neither rg nor fff here: the walk's answer above is all this test checks.
@@ -4010,10 +4706,10 @@ test "harness files: grep and find skip the .gitignore'd files on every backend;
         ) else try fixture.search(grep, call.args, false);
         walk_text.* = result.text;
     }
-    try testing.expectEqualStrings("secret10.txt:1:word\ndocs/a/gen.txt:1:word\nsrc/keep.log:1:w" ++
-        "ord\nsrc/main.zig:1:word\nsrc/build/out.txt:1:word\n", walk_texts[0]);
+    try testing.expectEqualStrings("docs/a/gen.txt:1:word\nsecret10.txt:1:word\nsrc/build/out" ++
+        ".txt:1:word\nsrc/keep.log:1:word\nsrc/main.zig:1:word\n", walk_texts[0]);
     try testing.expectEqualStrings(
-        "src/keep.log:1:word\nsrc/main.zig:1:word\nsrc/build/out.txt:1:word\n",
+        "src/build/out.txt:1:word\nsrc/keep.log:1:word\nsrc/main.zig:1:word\n",
         walk_texts[1],
     );
     const grep_lines = try std.mem.concat(
@@ -4458,10 +5154,11 @@ test "harness files: a backend's files get the walk's order and folder rules" {
     try testing.expectEqualStrings("src/c.zig", files[3]);
     try testing.expectEqualStrings("src/b/c.zig", files[4]);
     try testing.expectEqualStrings("src/deep/d.zig", files[5]);
-    try testing.expect(in_skipped_folder(".git/config"));
-    try testing.expect(in_skipped_folder("src/node_modules/x.js"));
-    try testing.expect(!in_skipped_folder(".env"));
-    try testing.expect(!in_skipped_folder("src/a.zig"));
+    try testing.expect(walk_leaves_out(".git/config"));
+    try testing.expect(walk_leaves_out("src/node_modules/x.js"));
+    try testing.expect(walk_leaves_out(".env"));
+    try testing.expect(walk_leaves_out("src/.env"));
+    try testing.expect(!walk_leaves_out("src/a.zig"));
 }
 
 test "harness files: grep rows carry a role and an enclosing definition, find and ls group their names" {
@@ -4483,9 +5180,9 @@ test "harness files: grep rows carry a role and an enclosing definition, find an
         \\
     , hits.text);
     try testing.expectEqualStrings("{\"items\":[{\"path\":\"src/a.zig\",\"line\":1,\"col\":4," ++
-        "\"text\":\"fn main() void {}\",\"symbol\":\"main\",\"kind\":\"definition\"}," ++
+        "\"text\":\"fn main() void {}\",\"symbol\":\"main\",\"kind\":\"definition\",\"last\":1}," ++
         "{\"path\":\"src/a.zig\",\"line\":2,\"col\":11,\"text\":\"const x = main;\"," ++
-        "\"symbol\":\"x\",\"kind\":\"use\"}],\"truncated\":false}", hits.details_json);
+        "\"symbol\":\"x\",\"kind\":\"use\",\"last\":2}],\"truncated\":false}", hits.details_json);
     // The bench's control arm (YMIR_GREP_COL=1): the rows show the column again.
     fixture.context.grep_column = true;
     const columns = try fixture.search(
@@ -4733,6 +5430,142 @@ test "harness files: an empty find names the hidden and ignored folders it skipp
         const result = try fixture.search(find, case.args, false);
         try testing.expectEqualStrings(case.text, result.text);
         try testing.expect(!result.failed);
+    }
+}
+
+test "harness files: a find pattern and a grep glob keep hidden and ignored matches" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put(".gitignore", "*.log\nbuild/\n");
+    for ([_][]const u8{
+        ".git/HEAD",                ".git/x.log", "a.log",        "build/b.txt",
+        ".hidden/c.txt",            "src/.env",   "src/main.zig", ".ymir/settings.json",
+        ".ymir/local/project.json",
+    }) |path| try fixture.put(path, "word\n");
+    const Case = struct { find: bool, args: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        // An ignored file the pattern matches; `.git` stays out.
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"*.log\"}",
+            .text = "summary: 1 file in 1 folder\n\"./\"[1]: a.log\n",
+        },
+        // A pattern that matches every folder enters hidden and ignored ones, not .git or
+        // .ymir/local.
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"**/*\"}",
+            .text = "summary: 6 files in 5 folders\n\"./\"[2]: .gitignore,a.log\n" ++
+                "\".hidden/\"[1]: c.txt\n\".ymir/\"[1]: settings.json\n\"build/\"[1]: b.txt\n" ++
+                "\"src/\"[1]: main.zig\n",
+        },
+        // A folder the pattern does not match keeps the walk's rules.
+        .{ .find = true, .args = "{\"pattern\":\"*.txt\"}", .text = "No files. find skips " ++
+            "hidden and ignored folders; here it skipped .hidden/, .ymir/, build/. List one " ++
+            "with tools.ls{path=\".hidden\"} or read a direct path." },
+        // A negated pattern is no override: it leaves out what it matches from the walk's files.
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"!*.log\"}",
+            .text = "summary: 1 file in 1 folder\n\"src/\"[1]: main.zig\n",
+        },
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"!src\"}",
+            .text = "No files. find skips hidden and ignored folders; here it skipped .hidden/, " ++
+                ".ymir/, build/. List one with tools.ls{path=\".hidden\"} or read a direct path.",
+        },
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"glob\":\"*.log\",\"expand\":\"none\"}",
+            .text = "a.log:1:word\n",
+        },
+        // grep keeps only .git out: ymir's state is searched as rg does.
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"glob\":\"*\",\"expand\":\"none\"}",
+            .text = ".hidden/c.txt:1:word\n.ymir/local/project.json:1:word\n" ++
+                ".ymir/settings.json:1:word\na.log:1:word\nbuild/b.txt:1:word\n" ++
+                "src/main.zig:1:word\n",
+        },
+        // No glob: the walk's rules alone.
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"expand\":\"none\"}",
+            .text = "src/main.zig:1:word\n",
+        },
+        // A hidden start folder or file is searched; a hidden name under it stays out.
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"path\":\".ymir\",\"expand\":\"none\"}",
+            .text = ".ymir/local/project.json:1:word\n.ymir/settings.json:1:word\n",
+        },
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"path\":\"src/.env\",\"expand\":\"none\"}",
+            .text = NO_MATCHES,
+        },
+    };
+    for (cases) |case| {
+        const result = if (case.find)
+            try fixture.search(find, case.args, false)
+        else
+            try fixture.search(grep, case.args, false);
+        testing.expectEqualStrings(case.text, result.text) catch |err| {
+            std.debug.print("args {s}\n", .{case.args});
+            return err;
+        };
+    }
+    const matched = try walk_matching(arena, &fixture.context, fixture.context.root, "**/*");
+    var listed: std.ArrayList(u8) = .empty;
+    for (matched.files.items) |file| try listed.print(arena, "{s};", .{file});
+    try testing.expectEqualStrings(".gitignore;a.log;.hidden/c.txt;.ymir/settings.json;" ++
+        ".ymir/local/project.json;build/b.txt;src/main.zig;", listed.items);
+}
+
+test "harness files: grep rows and find paths sort by part, before the limit cuts them" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_][]const u8{ "z.txt", "a-b.txt", "a/c/d.txt", "a/b.txt" }) |path|
+        try fixture.put(path, "word\n");
+    const cases = [_]struct { find: bool, args: []const u8, text: []const u8 }{
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"expand\":\"none\"}",
+            .text = "a/b.txt:1:word\na/c/d.txt:1:word\na-b.txt:1:word\nz.txt:1:word\n",
+        },
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"expand\":\"none\",\"limit\":2}",
+            .text = "[cut: 2 of 4 lines shown; the last line says more]\na/b.txt:1:word\n" ++
+                "a/c/d.txt:1:word\n[2 more lines: 2 of 4 lines shown (4 matching lines in 4 " ++
+                "files); narrow the pattern or the path, or raise limit]\n",
+        },
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"*.txt\"}",
+            .text = "summary: 4 files in 3 folders\n\"a/\"[1]: b.txt\n\"a/c/\"[1]: d.txt\n" ++
+                "\"./\"[2]: a-b.txt,z.txt\n",
+        },
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"*.txt\",\"limit\":3}",
+            .text = "summary: 4 files in 3 folders\nshown: 3 of 4 files (limit=4 shows all)\n" ++
+                "\"a/\"[1]: b.txt\n\"a/c/\"[1]: d.txt\n\"./\"[1]: a-b.txt\n",
+        },
+    };
+    for (cases) |case| {
+        const result = if (case.find)
+            try fixture.search(find, case.args, false)
+        else
+            try fixture.search(grep, case.args, false);
+        testing.expectEqualStrings(case.text, result.text) catch |err| {
+            std.debug.print("args {s}\n", .{case.args});
+            return err;
+        };
     }
 }
 

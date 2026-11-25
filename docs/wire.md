@@ -286,7 +286,7 @@ Notes on the served methods:
   `status` (`builtin`: compiled into the server; `installed`: in the global grammar store
   `~/.ymir/grammars/<id>/`, a pinned grammar or the user's `local/` one; `missing`: pinned, not installed;
   `unknown`: no grammar), `files`, and for a pinned grammar `version` and `bytes` (the download size). No
-  grammar is pinned now: C, Python and JSON are built in, so `missing` does not occur. A
+  grammar is pinned now: C, Python, JSON, Markdown and bash are built in, so `missing` does not occur. A
   request before the census ends waits for it; more than 8 waiting get `overloaded`. Test:
   `server/src/syntax/syntax_test.zig` "syntax census: the status of each language: built in, a user grammar, unknown".
 - `x-ymir/grammars/install` installs pinned grammars (`ids`, each at most once) into the global store, with their

@@ -308,7 +308,8 @@ pub fn grammar_refs_many(
     return out;
 }
 
-/// The grammar of a path, or null: the line finder answers.
+/// The grammar of a path, or null: the line finder answers. A built-in grammar with no outline
+/// query (bash) only highlights.
 pub fn grammar_of(tree_finder: *TreeFinder, path: []const u8) ?Grammar {
     const extension = grammars.extension_of(path);
     if (tree_finder.store) |store| {
@@ -316,7 +317,10 @@ pub fn grammar_of(tree_finder: *TreeFinder, path: []const u8) ?Grammar {
     }
     const known = grammars.known_of_extension(extension) orelse return null;
     return switch (known) {
-        .builtin => |builtin| grammars.builtin_grammar(builtin),
+        .builtin => |builtin| if (grammars.BUILTINS.get(builtin).outline.len > 0)
+            grammars.builtin_grammar(builtin)
+        else
+            null,
         .download => |download| if (tree_finder.store) |store| store.download_grammar(
             download,
         ) else null,
