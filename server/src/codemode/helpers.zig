@@ -6589,9 +6589,13 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
     const hunks = git_flag(ev, t, "hunks") or filtered;
     const show = get(ev, t, "show");
     if (show.kind == .string) {
-        if (std.mem.cutScalar(u8, value.as_str(&ev.o, show), ':')) |parts| {
-            try git_option_ref(c, parts[0]);
-        }
+        const show_spec = value.as_str(&ev.o, show);
+        const rev, const path = std.mem.cutScalar(u8, show_spec, ':') orelse .{ show_spec, "" };
+        if (path.len == 0) return c.failf(
+            "show {f}: give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
+            .{std.json.fmt(show_spec, .{})},
+        );
+        try git_option_ref(c, rev);
         if (symbols) return git_show_symbols_command(c, g, value.as_str(&ev.o, show));
         const from = try git_count(c, t, "from", 1);
         if (c.helper == .git_data) {

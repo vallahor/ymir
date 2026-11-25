@@ -3627,6 +3627,11 @@ test "codemode helpers: a Git ref that looks like an option is refused before gi
             .calls = "",
         },
         .{
+            .source = "return select(2, pcall(git, {show='HEAD:'}))",
+            .text = "show \"HEAD:\": give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
+            .calls = "",
+        },
+        .{
             .source = "return select(2, pcall(git, {rev='-x\\n--output=y'}))",
             .text = "bad ref \"-x\\n--output=y\"",
             .calls = "",
