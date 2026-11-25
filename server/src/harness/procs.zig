@@ -1147,6 +1147,8 @@ pub const Stream = struct {
 pub const Finished = struct {
     group_full: bool = false,
     fresh: bool = false,
+    /// The command ran in a pooled shell (a model slot below `MODEL_POOL_MAX`).
+    pooled: bool = false,
     end: End,
     stop: outcome.Stop,
     machine: outcome.Machine,
@@ -1668,6 +1670,7 @@ pub fn result_with_notice(
         .end = slot.end_of(),
         .group_full = slot.group_full,
         .fresh = slot.fresh,
+        .pooled = slot.pooled,
         .stop = slot.stop,
         .machine = if (output.machine != .none) output.machine else slot.err_output.machine,
         .missing = slot.missing,

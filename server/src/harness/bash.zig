@@ -541,8 +541,13 @@ fn facts_of(
         return facts;
     }
     if (stop != .none) {
-        // A shell that wrote no markers within the grace after the kill was replaced (or it
-        // died): the command's exit is unknown.
+        // A warm shell outside the pool runs only this command: the kill ended it.
+        if (!finished.pooled) {
+            facts.code = bash_facts.EXIT_KILLED;
+            return facts;
+        }
+        // A pooled shell that wrote no markers within the grace after the kill was replaced
+        // (or it died): the command's exit is unknown.
         facts.code = switch (finished.end) {
             .signaled, .crashed => bash_facts.EXIT_UNKNOWN,
             .exited, .failed_start => bash_facts.EXIT_KILLED,
@@ -1429,6 +1434,7 @@ test "harness bash: a stopped command whose shell was replaced has an unknown ex
     const testing = std.testing;
     const limit: Limit = .{ .seconds = 1 };
     var finished = split_finished("", "", "");
+    finished.pooled = true;
     finished.stop = .timeout;
     // The shell wrote its markers after the kill: the job's exit.
     finished.end = .{ .exited = 137 };
@@ -1438,6 +1444,11 @@ test "harness bash: a stopped command whose shell was replaced has an unknown ex
     try testing.expectEqual(bash_facts.EXIT_UNKNOWN, facts_of(finished, limit, "/r", true).code);
     finished.stop = .interrupt;
     try testing.expectEqual(bash_facts.EXIT_UNKNOWN, facts_of(finished, limit, "/r", true).code);
+    // A warm shell outside the pool is the command's own process: its kill is the exit.
+    finished.pooled = false;
+    try testing.expectEqual(bash_facts.EXIT_KILLED, facts_of(finished, limit, "/r", true).code);
+    finished.stop = .timeout;
+    try testing.expectEqual(bash_facts.EXIT_KILLED, facts_of(finished, limit, "/r", true).code);
 }
 
 test "harness bash: stderr keeps up to a quarter of the cap; a stream's unused share goes to the other" {
