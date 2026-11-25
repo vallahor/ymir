@@ -1724,6 +1724,7 @@ const GrepItem = struct {
     text: []const u8,
     symbol: ?[]const u8 = null,
     kind: ?HitKind = null,
+    last: ?u32 = null,
     def: ?read_defs.Enclosing = null,
 };
 
@@ -1844,7 +1845,8 @@ const GrepRun = struct {
             const line = match.index + 1;
             const text = std.mem.trimEnd(u8, file.lines[match.index], "\r");
             const entries: []const read_defs.Entry = if (defs) |found| found.entries else &.{};
-            const enclosing = if (read_defs.innermost(entries, line, false)) |entry|
+            const owner = read_defs.innermost(entries, line, false);
+            const enclosing = if (owner) |entry|
                 entry.name
             else
                 "";
@@ -1865,6 +1867,7 @@ const GrepRun = struct {
                 .col = match.column + 1,
                 .text = shown_text,
                 .symbol = if (symbol.len > 0) symbol else null,
+                .last = if (owner) |entry| entry.last else null,
                 .kind = .of(role),
             });
             if (file.grammar) run.code_hits += 1;
@@ -1974,7 +1977,8 @@ const GrepRun = struct {
                 }
                 const column = matched_column(file.matches, index);
                 const entries: []const read_defs.Entry = if (defs) |found| found.entries else &.{};
-                const symbol = if (read_defs.innermost(entries, line, false)) |entry|
+                const owner = read_defs.innermost(entries, line, false);
+                const symbol = if (owner) |entry|
                     try run.arena.dupe(u8, entry.name)
                 else
                     null;
@@ -1985,6 +1989,7 @@ const GrepRun = struct {
                     .col = column + 1,
                     .text = text,
                     .symbol = symbol,
+                    .last = if (owner) |entry| entry.last else null,
                     .kind = .of(role),
                     .def = definition,
                 });
@@ -4592,9 +4597,9 @@ test "harness files: grep rows carry a role and an enclosing definition, find an
         \\
     , hits.text);
     try testing.expectEqualStrings("{\"items\":[{\"path\":\"src/a.zig\",\"line\":1,\"col\":4," ++
-        "\"text\":\"fn main() void {}\",\"symbol\":\"main\",\"kind\":\"definition\"}," ++
+        "\"text\":\"fn main() void {}\",\"symbol\":\"main\",\"kind\":\"definition\",\"last\":1}," ++
         "{\"path\":\"src/a.zig\",\"line\":2,\"col\":11,\"text\":\"const x = main;\"," ++
-        "\"symbol\":\"x\",\"kind\":\"use\"}],\"truncated\":false}", hits.details_json);
+        "\"symbol\":\"x\",\"kind\":\"use\",\"last\":2}],\"truncated\":false}", hits.details_json);
     // The bench's control arm (YMIR_GREP_COL=1): the rows show the column again.
     fixture.context.grep_column = true;
     const columns = try fixture.search(
