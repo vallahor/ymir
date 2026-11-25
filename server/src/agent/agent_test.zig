@@ -6123,7 +6123,6 @@ fn foreground_status(route: StatusRoute) !void {
         .env = env,
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
         .session = "s_test",
         .stream_mode = if (route == .held) .on else .off,
     });
