@@ -6144,17 +6144,19 @@ const RetainedFixture = struct {
             break;
         } else return error.NoRetainedRow;
         const stop_flag: std.atomic.Value(bool) = .init(false);
-        const result = try codemode.run(gpa, arena, .{
+        const catalog_under_test = try fixture.runner.catalog(.{
             .context = fixture,
             .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
-        }, try arena.print(
+        });
+        const result = try codemode.run(gpa, arena, catalog_under_test, try arena.print(
             \\local id = '{s}'
             \\local got = worker{{id=id}}
             \\assert(type(got) == 'table' and got.id == nil and got.state == nil)
             \\return got.text
         , .{original.id}), .{ .stop = &stop_flag, .coordination = fixture.runner.helpers() });
         try testing.expect(!result.failed);
-        try testing.expect(std.mem.startsWith(u8, result.text, original.id));
+        const prefix = try arena.print("{s} · worker · done · ", .{original.id});
+        try testing.expect(std.mem.startsWith(u8, result.text, prefix));
         const cleanup_line = try arena.print("\ncleanup approved, waiting: {s}\n", .{expected});
         try testing.expect(std.mem.find(u8, result.text, cleanup_line) != null);
         // An ended run's status ends with its whole answer.
