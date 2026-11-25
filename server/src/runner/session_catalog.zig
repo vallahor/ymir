@@ -1615,7 +1615,9 @@ test "scout watch: replay admits each current directory member" {
         });
     }
     const paths: @import("../policy/layers.zig").Roots = .{
-        .workspace = root, .project = root, .home = home,
+        .workspace = root,
+        .project = root,
+        .home = home,
     };
     var clock: FakeClock = .{ .wall = 5 };
     var gate: PolicyGate = .init(gpa, io, try Policy.load(gpa, &.{}, paths), .main, clock.clock());
@@ -1629,8 +1631,12 @@ test "scout watch: replay admits each current directory member" {
     var watches: scout_tool.Watches = .{ .gpa = gpa, .io = io };
     defer watches.clear();
     var receiver: scout_tool.Scout = .{
-        .io = io, .tree = tree, .finder = lines.finder(), .watches = &watches,
-        .store = null, .session = "receiver",
+        .io = io,
+        .tree = tree,
+        .finder = lines.finder(),
+        .watches = &watches,
+        .store = null,
+        .session = "receiver",
         .watch_scope = .{ .context = &gate, .check = watch_read_refusal },
         .read_scope = .{ .context = &gate, .check = scout_read_refusal },
     };
@@ -1639,7 +1645,8 @@ test "scout watch: replay admits each current directory member" {
     try testing.expect(!first.failed);
     try testing.expect(std.mem.find(u8, first.text, "revoked.md") != null);
     var stop: std.atomic.Value(bool) = .init(false);
-    gate.put(try Policy.load(gpa, &.{ null,
+    gate.put(try Policy.load(gpa, &.{
+        null,
         \\{"rules":[{"deny":"file.read ~/repo/src/revoked.md"}]}
     }, paths), false);
     watches.folded();
@@ -1649,7 +1656,8 @@ test "scout watch: replay admits each current directory member" {
     try testing.expect(std.mem.find(u8, changed[0], "revoked.md") == null);
     try testing.expect(std.mem.find(u8, changed[0], ".env") == null);
     watches.folded();
-    gate.put(try Policy.load(gpa, &.{ null,
+    gate.put(try Policy.load(gpa, &.{
+        null,
         \\{"rules":[{"deny":"file.read ~/repo/src"}]}
     }, paths), false);
     try testing.expectEqual(0, (try receiver.refresh(arena, .none, &stop)).len);

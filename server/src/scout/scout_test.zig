@@ -1021,6 +1021,18 @@ test "scout watch: do not capture omitted worker output" {
     const accepted = try worker.receive_bounded(arena, receiver, seed.text, "", 0);
     try testing.expect(std.mem.find(u8, accepted, "orientation-evidence-file-0.md") != null);
     try testing.expectEqual(1, watches.count);
+    files[0].path = "src/000-delivered.md";
+    var stop: std.atomic.Value(bool) = .init(false);
+    const notices = try fixture.scout.refresh(arena, .none, &stop);
+    try testing.expectEqual(1, notices.len);
+    const direct = try fixture.scout.call(arena, "{\"path\":\"src\",\"mode\":\"tree\",\"watch\":true}", false);
+    try testing.expect(!direct.failed);
+    try testing.expect(std.mem.find(u8, direct.text, "000-delivered.md") != null);
+    try testing.expectEqualStrings(try arena.print(
+        "[scout watch result]\nQuery: {s}\n{s}\n[/scout watch result]",
+        .{ watches.items[0].key, direct.text },
+    ), notices[0]);
+    try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
 }
 
 test "scout watch: mask the delivered baseline and the changed notice" {
@@ -1084,6 +1096,39 @@ test "scout watch: refresh ignores CR and navigation changes but keeps delivered
     try testing.expectEqual(1, current.len);
     try testing.expect(std.mem.find(u8, current[0], "no configured language server") != null);
     try testing.expect(std.mem.find(u8, baseline.text, "no native LSP callback") != null);
+}
+
+test "scout watch: deliver a notice at the inclusive recipe limit" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files = [_]File{.{ .path = "first.md", .data = "# First\n" }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watches.clear();
+    fixture.scout.watches = &watches;
+    const start = "{\"watch\":true,\"mode\":\"tree\"";
+    const args = try arena.alloc(u8, tool.Watches.QUERY_MAX);
+    @memset(args, ' ');
+    @memcpy(args[0..start.len], start);
+    args[args.len - 1] = '}';
+    const baseline = try fixture.scout.call(arena, args, false);
+    try testing.expect(!baseline.failed);
+    try testing.expectEqual(1, watches.count);
+    var stop: std.atomic.Value(bool) = .init(false);
+    files[0].path = "second.md";
+    const notices = try fixture.scout.refresh(arena, .none, &stop);
+    try testing.expectEqual(1, notices.len);
+    const direct = try fixture.scout.call(arena, args, false);
+    try testing.expect(!direct.failed);
+    try testing.expect(std.mem.find(u8, direct.text, "second.md") != null);
+    try testing.expectEqualStrings(try arena.print(
+        "[scout watch result]\nQuery: {s}\n{s}\n[/scout watch result]",
+        .{ watches.items[0].key, direct.text },
+    ), notices[0]);
+    try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
 }
 
 test "scout watch: bound the recipes and ignore navigation changes" {
