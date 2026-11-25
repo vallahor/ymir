@@ -1381,6 +1381,7 @@ fn worker_start(
     for ([_][]const u8{
         "task",     "name",  "step",  "of",         "model",   "effort",
         "worktree", "group", "scout", "scout_skip", "lessons", "metadata",
+        "policy",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
@@ -6569,6 +6570,7 @@ test "runner coordination: worker start and plan steps name only selected skills
     var session: @import("skill_session.zig") = .init(gpa, io, &entries);
     defer session.deinit();
     coordination.coordinator.skills = &session;
+    coordination.coordinator.caller.policy = "{}";
     // The user selects sample; other stays unselected.
     try testing.expect(!(try session.call(arena.allocator(), "{\"select\":\"sample\"}")).failed);
     var empty: u8 = 0;
@@ -6592,7 +6594,7 @@ test "runner coordination: worker start and plan steps name only selected skills
         \\plan{title='t', steps={{title='s', skills={' sample', 'sample'}}}}
         \\r[7] = p({step=1, skills={'other'}})
         \\r[8] = tools.worker{action='start', task='t', name='w', scout_skip='p',
-        \\  skills={' sample', 'sample'}}
+        \\  skills={' sample', 'sample'}, worktree=true, policy={rules={{deny='exec git push *'}}}}
         \\return table.concat(r, '\n')
     , .{ .stop = &stop });
     host.stop.store(true, .release);
@@ -6638,6 +6640,8 @@ test "runner coordination: worker start and plan steps name only selected skills
     const run = host.scheduler.actor.get(0);
     try testing.expectEqualStrings("w", run.name);
     try testing.expectEqualStrings("sample", run.skills);
+    try testing.expectEqual(.queued, run.state);
+    try testing.expectEqualStrings("{\"rules\":[{\"deny\":\"exec git push *\"}]}", run.policy);
 }
 
 test "runner coordination: read_link and decisions calls are trace rows, also when they fail" {
