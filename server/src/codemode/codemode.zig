@@ -1447,6 +1447,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_stmt_error = recover_statement;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
+    var worker_wait: ?Value = null;
     const handle_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "async", value.table_value(handle_tools));
     try lib.set_fn(ev, ev.globals, "parallel", lua_parallel);
@@ -1461,10 +1462,13 @@ fn setup(ev: *Eval) LuaFailure!void {
         const begin = try lib.builtin(ev, tool.name, lua_begin_tool);
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(begin.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, handle_tools, tool.name, begin);
-        // Client prefixes name the catalog tool. Only the plain wait name is the helper.
+        // Client prefixes name the catalog tool, regardless of the plain wait binding.
         if (std.mem.eql(u8, tool.name, "wait")) {
             try value.raw_set_str(&ev.o, ev.arena, table, "mcp__ymir__wait", f);
             try value.raw_set_str(&ev.o, ev.arena, table, "ymir__wait", f);
+            if (runner.options.coordination) |link| {
+                if (link.worker_wait) worker_wait = f;
+            }
         } else {
             try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
         }
@@ -1511,12 +1515,12 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.stop,
     );
     try entry_helpers(ev, table);
-    // tools.wait and tools.read_mail route a call by its fields (lua_wait_any).
+    // Only the worker binds tools.wait to its turn-ending tool. Mail stays on the helper.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
     const wait_vals = try ev.arena.alloc(Value, 1);
     wait_vals[0] = mail_wait;
     ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_vals;
-    try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait_any);
+    try value.raw_set_str(&ev.o, ev.arena, table, "wait", worker_wait orelse wait_any);
     try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
