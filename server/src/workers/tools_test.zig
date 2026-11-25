@@ -1215,6 +1215,25 @@ test "workers tools: approval: msg refuses the wake prefix and a reply to a wake
     try testing.expect(std.mem.find(u8, replied.text, Coordinator.MSG_APPROVAL_REFUSED) != null);
 }
 
+test "workers tools: msg reads null string fields as empty strings" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    for ([_][]const u8{
+        "{\"action\":\"read\",\"text\":null}",
+        "{\"action\":\"read\",\"to\":null}",
+    }) |args| {
+        const result = try rig.coordinator.call(arena, .msg, args);
+        try testing.expectEqualStrings("No unread messages.", result.text);
+        try testing.expect(!result.failed);
+    }
+    const result = try rig.coordinator.call(arena, .msg, "{\"action\":null}");
+    try testing.expectEqualStrings("msg: unknown action \"\". Actions: " ++
+        "progress, send, call, reply, read, forward, sent.", result.text);
+    try testing.expect(result.failed);
+}
+
 test "workers tools: the msg tool reads its arguments as the reference does" {
     var rig: Rig = undefined;
     try rig.init();

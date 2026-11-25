@@ -2117,19 +2117,22 @@ pub fn helper_msg(
 
 /// A direct msg call: its arguments read in the order of the reference msg tool.
 fn msg_action(coordinator: *Coordinator, arena: Allocator, input: std.json.Value) CallError!Result {
+    if (input != .object) return coordinator.refuse(arena, "msg: the arguments are not JSON", .{});
+    // Keep the same string values in the checked arguments and in the forwarded call.
+    for ([_][]const u8{ "action", "to", "text" }) |key| {
+        const field = input.object.getPtr(key) orelse continue;
+        switch (field.*) {
+            .null => field.* = .{ .string = "" },
+            .string => {},
+            else => return coordinator.refuse(arena, "msg: the arguments are not JSON", .{}),
+        }
+    }
     const args = std.json.parseFromValueLeaky(MsgToolArgs, arena, input, .{
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return coordinator.refuse(arena, "msg: the arguments are not JSON", .{}),
     };
-    // A list of numbers reads as text: only a string is one.
-    for ([_][]const u8{ "action", "to", "text" }) |key| {
-        const field = input.object.get(key) orelse continue;
-        if (field != .string) {
-            return coordinator.refuse(arena, "msg: the arguments are not JSON", .{});
-        }
-    }
     const action = std.meta.stringToEnum(MsgAction, args.action);
     const head = std.mem.trimStart(u8, args.text, MSG_SPACE);
     if (action != .read and std.mem.startsWith(u8, head, MAIL_APPROVAL_PREFIX)) {
