@@ -80,6 +80,8 @@ allow_inherited_sandbox: bool,
 /// null: none yet.
 sandbox_last: ?bool = null,
 warm_failures: u32 = 0,
+warm_profile: u8 = 0,
+warm_plain: bool = false,
 job_counter: u32 = 0,
 /// The ended jobs a call read, so a later read of the same job still answers; a ring.
 records: [RECORDS_MAX]JobRecord = @splat(.{}),
@@ -927,7 +929,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     var chosen: ?usize = null;
     // A warm shell has the old environment while a new one waits.
     for (procs.slots, 0..) |slot, index| {
-        if (plain) break;
+        if (slot.plain != plain) continue;
         if (procs.env_next == null and procs.secrets_seen() and
             slot.phase == .warm and slot.profile == request.profile)
         {
@@ -949,6 +951,12 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     slot.command.clearRetainingCapacity();
     try slot.command.appendSlice(procs.gpa, request.status_export);
     try slot.command.appendSlice(procs.gpa, request.command);
+    procs.warm_profile = request.profile;
+    procs.warm_plain = plain;
+    for (&procs.slots) |*idle| {
+        if (idle.phase == .warm and (idle.profile != request.profile or idle.plain != plain))
+            idle.phase = .releasing;
+    }
     slot.profile = request.profile;
     slot.timeout_ns = request.timeout_ns;
     slot.job = request.job;
@@ -1542,7 +1550,7 @@ fn set_phase(procs: *Procs, index: usize, phase: Phase) void {
     procs.mutex.unlock(procs.io);
 }
 
-/// Starts a warm shell for each profile that has none, while half the slots stay free.
+/// Keep a spare for the active profile only. Leave half the slots free.
 fn refill(procs: *Procs) void {
     if (!procs.warm or procs.warm_failures >= WARM_FAILURES_MAX or procs.quit.load(
         .acquire,
@@ -1551,6 +1559,7 @@ fn refill(procs: *Procs) void {
         const chosen = blk: {
             procs.mutex.lockUncancelable(procs.io);
             defer procs.mutex.unlock(procs.io);
+            if (profile != procs.warm_profile) break :blk null;
             var free: u32 = 0;
             var first_free: ?usize = null;
             for (procs.slots, 0..) |slot, index| {
@@ -1566,7 +1575,7 @@ fn refill(procs: *Procs) void {
             procs.slots[index].phase = .warming;
             procs.slots[index].profile = @intCast(profile);
             procs.slots[index].job = false;
-            procs.slots[index].plain = false;
+            procs.slots[index].plain = procs.warm_plain;
             procs.slots[index].cancel = .none;
             break :blk index;
         };
@@ -1575,7 +1584,11 @@ fn refill(procs: *Procs) void {
         const slot = &procs.slots[index];
         if (slot.child_live and slot.child.end == null) {
             procs.warm_failures = 0;
-            procs.set_phase(index, .warm);
+            procs.mutex.lockUncancelable(procs.io);
+            const current = slot.profile == procs.warm_profile and slot.plain == procs.warm_plain;
+            slot.phase = if (current) .warm else .releasing;
+            procs.mutex.unlock(procs.io);
+            if (!current) procs.wake();
         } else {
             procs.warm_failures += 1;
             procs.release(index);

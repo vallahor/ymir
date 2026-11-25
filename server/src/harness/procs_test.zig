@@ -217,6 +217,34 @@ test "harness procs: a plain slot refills with a profiled warm shell" {
     try testing.expect(std.mem.find(u8, confined.output, "Operation not permitted") != null);
 }
 
+test "harness procs: a profile switch retires the previous idle shell" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{ null, null }, null);
+    defer fixture.deinit();
+    fixture.no_stop = .init(false);
+    const first = try fixture.run(.{ .profile = 1, .command = "export PREVIOUS=old; echo $$" });
+    try testing.expect(first.end.success());
+    const spare = wait: for (0..500) |_| {
+        fixture.procs.mutex.lockUncancelable(testing.io);
+        const pid = for (&fixture.procs.slots) |*slot| {
+            if (slot.phase == .warm and slot.profile == 1) break slot.pid.load(.acquire);
+        } else 0;
+        fixture.procs.mutex.unlock(testing.io);
+        if (pid > 1) break :wait pid;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+    try testing.expect((try fixture.run(.{ .profile = 0, .command = ":" })).end.success());
+    for (0..100) |_| {
+        if (std.c.errno(std.c.kill(spare, @fromBackingInt(0))) == .SRCH) break;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+    const back = try fixture.run(.{ .profile = 1, .command = "test -z \"$PREVIOUS\" && echo $$" });
+    try testing.expect(back.end.success());
+    try testing.expect(!std.mem.eql(u8, first.output, back.output));
+}
+
 test "harness procs: a warm shell cannot grant another profile its write access" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
@@ -232,7 +260,7 @@ test "harness procs: a warm shell cannot grant another profile its write access"
     }, null);
     defer fixture.procs.deinit();
     for ([_]u8{ 1, 0, 1 }) |profile| {
-        try fixture.wait_warm(2);
+        try fixture.wait_warm(1);
         const call = try fixture.run(.{ .profile = profile, .command = "echo ok > probe" });
         if (profile == 0) {
             try testing.expect(call.end.success());
