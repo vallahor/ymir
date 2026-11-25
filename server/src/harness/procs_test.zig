@@ -728,6 +728,28 @@ fn left_sleep(fixture: *Fixture, hold_pipe: bool) !u32 {
     return pid;
 }
 
+test "harness procs: a child can write after the foreground result" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try start_plain(&fixture, true);
+    defer fixture.deinit();
+    fixture.no_stop = .init(false);
+    const first = try fixture.run(.{
+        .command = "(while ! test -f go; do sleep .01; done; " ++
+            "printf late >&2 && touch ack) & echo first",
+        .keep_group = true,
+        .streams = .split,
+    });
+    try testing.expectEqualStrings("first\n", first.output);
+    const second = try fixture.run(.{
+        .command = "touch go; for ((i=0;i<100;i++)); do " ++
+            "if test -f ack; then echo second; exit 0; fi; sleep .01; done; exit 1",
+    });
+    try testing.expect(second.end.success());
+    try testing.expectEqualStrings("second\n", second.output);
+}
+
 test "harness procs: a foreground group survives its shell but not its run" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var first: Fixture = undefined;

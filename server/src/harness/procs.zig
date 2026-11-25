@@ -86,6 +86,7 @@ records_next: u32 = 0,
 loop: Loop = undefined,
 // Only the loop thread can transfer or release a group.
 groups: [GROUPS_MAX]?Child.Group = @splat(null),
+retired: [GROUPS_MAX]std.EnumArray(Channel, Fd) = @splat(.initFill(-1)),
 thread: ?std.Thread = null,
 ready: Io.Event = .unset,
 start_failed: bool = false,
@@ -1302,7 +1303,10 @@ fn thread_main(procs: *Procs) void {
     }
     for (0..SLOTS_MAX) |index| procs.release(index);
     if (!IS_WINDOWS) {
-        for (procs.groups) |entry| if (entry) |group| group.end();
+        for (procs.groups, 0..) |entry, i| {
+            if (entry) |group| group.end();
+            procs.close_retired(i);
+        }
     }
     // A caller still waiting would never wake: release its wait (the contract says none).
     for (&procs.slots) |*slot| slot.done.set(procs.io);
@@ -1328,6 +1332,12 @@ fn token(index: usize, part: Token) Token {
 
 fn dispatch(procs: *Procs, ev: Event) void {
     if (ev.token == TOKEN_WAKE) return;
+    if (!IS_WINDOWS and ev.token > TOKEN_WAKE) {
+        const n = ev.token - TOKEN_WAKE - 1;
+        const channel_count = std.enums.values(Channel).len;
+        procs.discard(@intCast(n / channel_count), @fromBackingInt(@intCast(n % channel_count)));
+        return;
+    }
     const index: usize = @intCast(ev.token / PARTS);
     const part = ev.token % PARTS;
     if (index >= SLOTS_MAX) return;
@@ -1341,9 +1351,8 @@ fn dispatch(procs: *Procs, ev: Event) void {
                 procs.mutex.unlock(procs.io);
                 if (slot.stop != .none) slot.child.kill();
                 if (slot.child.take_group()) |group| {
-                    procs.keep_group(group);
-                    // Read the queued bytes, not the next write of a surviving child.
                     for (std.enums.values(Channel)) |channel| procs.read_channel(index, channel);
+                    if (procs.keep_group(group)) |i| procs.retire_channels(slot, i);
                     procs.close_channels(index);
                 }
             }
@@ -1382,18 +1391,65 @@ fn dispatch(procs: *Procs, ev: Event) void {
 }
 
 /// If no entry is free, end the new group before its identity can be lost.
-fn keep_group(procs: *Procs, group: Child.Group) void {
+fn keep_group(procs: *Procs, group: Child.Group) ?usize {
     if (!group.empty()) {
-        for (&procs.groups) |*entry| {
+        for (&procs.groups, 0..) |*entry, i| {
             if (entry.*) |old| {
                 if (!old.empty()) continue;
                 old.end();
+                procs.close_retired(i);
             }
             entry.* = group;
-            return;
+            return i;
         }
     }
     group.end();
+    return null;
+}
+
+/// A surviving child can still write. Give its read ends to the run, not the next call.
+fn retire_channels(procs: *Procs, slot: *Slot, i: usize) void {
+    for (std.enums.values(Channel)) |channel| {
+        const fd = slot.fds.get(channel);
+        if (fd < 0) continue;
+        procs.loop.unwatch_fd(fd) catch unreachable;
+        slot.fds.set(channel, -1);
+        const n: Token = @intCast(i * std.enums.values(Channel).len + @backingInt(channel));
+        procs.loop.watch_fd(fd, .{ .read = true }, TOKEN_WAKE + 1 + n) catch {
+            fd_module.close(fd);
+            continue;
+        };
+        procs.retired[i].set(channel, fd);
+    }
+}
+
+fn discard(procs: *Procs, i: usize, channel: Channel) void {
+    const fd = procs.retired[i].get(channel);
+    if (fd < 0) return;
+    var buf: [READ_CHUNK]u8 = undefined;
+    for (0..4) |_| {
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n > 0) continue;
+        if (n < 0) switch (std.c.errno(n)) {
+            .INTR => continue,
+            .AGAIN => return,
+            else => {},
+        };
+        procs.close_retired_fd(i, channel);
+        break;
+    }
+}
+
+fn close_retired_fd(procs: *Procs, i: usize, channel: Channel) void {
+    const fd = procs.retired[i].get(channel);
+    if (fd < 0) return;
+    procs.loop.unwatch_fd(fd) catch unreachable;
+    fd_module.close(fd);
+    procs.retired[i].set(channel, -1);
+}
+
+fn close_retired(procs: *Procs, i: usize) void {
+    for (std.enums.values(Channel)) |channel| procs.close_retired_fd(i, channel);
 }
 
 /// Acts on what callers asked: starts, sends, cancels, releases, and keeps warm shells.
