@@ -3,7 +3,7 @@
 //! top-level statements (s1, s2, ...) and ends with a resume line. The next call can be the one
 //! statement `resume{run="rN", code=[[...]], replace="s4"}`: the kept script with the code in
 //! place of the replaced statements is parsed again, the statements before them keep their
-//! state and do not run again, and the run goes on from there. Any other codemode call, a fold,
+//! state and do not run again, and the run goes on from there. A later effect, a fold,
 //! the session's end or KEEP_TTL_MS drop the kept run.
 const std = @import("std");
 const assert = std.debug.assert;
@@ -16,6 +16,7 @@ const Parser = @import("../lua/parser.zig");
 const engine = @import("../lua/engine.zig");
 const eval = @import("../lua/eval.zig");
 const value = @import("../lua/value.zig");
+const Effect = @import("catalog.zig").Effect;
 const Eval = eval.Eval;
 const Value = value.Value;
 
@@ -132,6 +133,13 @@ pub const Slot = struct {
         k.destroy();
         slot.kept = null;
         slot.why = why;
+    }
+
+    pub fn on_call(slot: *Slot, effect: Effect) void {
+        switch (effect) {
+            .read => {},
+            .write, .process, .agents => slot.drop(.call),
+        }
     }
 
     pub fn put(slot: *Slot, k: *Kept) void {
@@ -640,6 +648,25 @@ fn level(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
 }
 
 const testing = std.testing;
+
+test "codemode resume keeps a read detour and drops each effect class" {
+    var slot: Slot = .{};
+    defer slot.deinit();
+    const kinds_max = [_]Effect{ .read, .write, .process, .agents };
+    for (kinds_max) |effect| {
+        const k = try Kept.create(testing.allocator, 1 << 20);
+        k.id = slot.next_id();
+        slot.put(k);
+        slot.on_call(effect);
+        if (effect == .read) {
+            try testing.expect(slot.kept == k);
+            slot.drop(.end);
+        } else {
+            try testing.expectEqual(null, slot.kept);
+            try testing.expectEqual(Why.call, slot.why);
+        }
+    }
+}
 
 test "codemode resume: the call forms, the usage errors and resume inside a longer script" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
