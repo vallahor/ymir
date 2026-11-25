@@ -24,6 +24,14 @@ const Stop = @import("stop.zig");
 rules: std.ArrayList(Rule) = .empty,
 levels: std.ArrayList(LevelData) = .empty,
 files_read: u32 = 0,
+scope: ?ReadScope = null,
+
+const ReadScope = @import("../scout/tree.zig").ReadScope;
+
+fn admits(ignore: *const Ignore, arena: Allocator, path: []const u8) Allocator.Error!bool {
+    const scope = ignore.scope orelse return true;
+    return (try scope.check(scope.context, arena, path)).len == 0;
+}
 
 /// The ignore files one walk reads at most.
 pub const IGNORE_FILES_MAX: u32 = 1_000;
@@ -264,7 +272,7 @@ const LevelData = struct {
 /// The level of `.git/info/exclude` of `top` (a worktree's `.git` file leads to its common
 /// folder): the level under the top's `.gitignore`. `.none`: no such file or no rule.
 pub fn exclude(ignore: *Ignore, arena: Allocator, io: Io, top: []const u8) Allocator.Error!Level {
-    const path = try exclude_path(arena, io, top) orelse return .none;
+    const path = try ignore.locate_exclude(arena, io, top) orelse return .none;
     return ignore.enter(arena, io, path, "", .none);
 }
 
@@ -328,6 +336,7 @@ pub fn enter(
     parent: Level,
 ) Allocator.Error!Level {
     if (ignore.files_read >= IGNORE_FILES_MAX) return parent;
+    if (!try ignore.admits(arena, file)) return parent;
     ignore.files_read += 1;
     const text = Io.Dir.cwd().readFileAlloc(
         io,
@@ -490,6 +499,16 @@ fn matched(
 /// `<top>/.git/info/exclude`, or for a `.git` file (a worktree, a submodule) the `info/exclude`
 /// of the folder it names, or of that folder's `commondir`; null: no git folder.
 pub fn exclude_path(arena: Allocator, io: Io, top: []const u8) Allocator.Error!?[]const u8 {
+    const ignore: Ignore = .{};
+    return ignore.locate_exclude(arena, io, top);
+}
+
+fn locate_exclude(
+    ignore: *const Ignore,
+    arena: Allocator,
+    io: Io,
+    top: []const u8,
+) Allocator.Error!?[]const u8 {
     const dot_git = try std.fs.path.join(arena, &.{ top, ".git" });
     const stat = Io.Dir.cwd().statFile(io, dot_git, .{}) catch return null;
     switch (stat.kind) {
@@ -497,6 +516,7 @@ pub fn exclude_path(arena: Allocator, io: Io, top: []const u8) Allocator.Error!?
         .file => {},
         else => return null,
     }
+    if (!try ignore.admits(arena, dot_git)) return null;
     const link = try read_small(arena, io, dot_git) orelse return null;
     const named = std.mem.trim(u8, link, " \t\r\n");
     if (!std.mem.startsWith(u8, named, "gitdir:")) return null;
@@ -507,6 +527,7 @@ pub fn exclude_path(arena: Allocator, io: Io, top: []const u8) Allocator.Error!?
         &.{ top, folder_text },
     );
     const common_file = try std.fs.path.join(arena, &.{ folder, "commondir" });
+    if (!try ignore.admits(arena, common_file)) return null;
     const common_text = try read_small(arena, io, common_file) orelse return try std.fs.path.join(
         arena,
         &.{ folder, "info", "exclude" },

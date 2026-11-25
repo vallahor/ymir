@@ -94,6 +94,8 @@ const RG_READ_MS: u64 = 50;
 const RG_READS_MAX: u32 = 1_000_000;
 /// The most arguments of one rg call.
 const RG_ARGS_MAX = 32;
+/// Confine each batch of explicit paths to the process argument budget.
+const RG_BATCH_FILES_MAX = 32;
 
 // Exclude the complement of the four sample suffixes. Unlike positive globs, these
 // cannot add hidden files that the original pattern did not select.
@@ -522,7 +524,7 @@ fn fff_open(searcher: *Searcher, arena: Allocator, stop: Stop) Error!?*Open {
 
 // rg ---------------------------------------------------------------------------------------
 
-const Output = union(enum) { bytes: []const u8, failure: []const u8 };
+pub const Output = union(enum) { bytes: []const u8, failure: []const u8 };
 
 // Pipe EOF does not imply process exit. Leave the child owned by the caller until
 // exit, so its deferred kill reaps a process that exceeds the deadline.
@@ -658,6 +660,62 @@ pub fn rg_lines(
     argv.appendSliceAssumeCapacity(&.{ "-e", request.pattern, if (request.one) full else "." });
     const cwd = if (request.one) std.fs.path.dirname(full) orelse full else full;
     return searcher.rg_output(arena, cwd, argv.items, stop);
+}
+
+/// Explicit file arguments confine the subprocess. Disable its separate ignore-file reads.
+pub fn rg_admitted(
+    searcher: *Searcher,
+    arena: Allocator,
+    cwd: []const u8,
+    paths: []const []const u8,
+    request: union(enum) { grep: GrepRequest, find: []const u8 },
+    stop: Stop,
+) Error!?Output {
+    const program = searcher.rg orelse return null;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ program, "--no-config", "--no-ignore", "--color", "never" });
+    switch (request) {
+        .find => |pattern| try argv.appendSlice(arena, &.{ "--files", "--null", "-g", pattern }),
+        .grep => |g| {
+            try argv.appendSlice(arena, &.{
+                "--line-number",
+                "--with-filename",
+                "--no-heading",
+                "--null",
+            });
+            if (g.ignore_case) try argv.append(arena, "-i");
+            if (g.literal) try argv.append(arena, "-F");
+            if (g.context > 0) try argv.appendSlice(arena, &.{
+                "-C", try arena.print("{d}", .{g.context}),
+            });
+            if (g.glob.len > 0) try argv.appendSlice(arena, &.{ "-g", g.glob });
+            try argv.appendSlice(arena, &.{ "-e", g.pattern });
+        },
+    }
+    if (paths.len == 0) try argv.appendSlice(arena, &.{ "--max-depth", "0" });
+    try argv.append(arena, "--");
+    const fixed = argv.items.len;
+    var bytes: std.ArrayList(u8) = .empty;
+    var first: usize = 0;
+    while (true) {
+        try stop.check();
+        argv.shrinkRetainingCapacity(fixed);
+        const end = @min(paths.len, first + RG_BATCH_FILES_MAX);
+        for (paths[first..end]) |file| try argv.append(arena, try arena.print("./{s}", .{file}));
+        if (paths.len == 0) try argv.append(arena, ".");
+        const result = try searcher.rg_output(arena, cwd, argv.items, stop) orelse return null;
+        switch (result) {
+            .failure => return result,
+            .bytes => |part| {
+                if (part.len > RG_OUTPUT_BYTES_MAX - bytes.items.len)
+                    return .{ .failure = "search failed: rg output exceeded the byte limit" };
+                try bytes.appendSlice(arena, part);
+            },
+        }
+        if (end == paths.len) break;
+        first = end;
+    }
+    return .{ .bytes = bytes.items };
 }
 
 pub fn rg_paths(

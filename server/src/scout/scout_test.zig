@@ -605,7 +605,8 @@ test "scout query: hidden file roots follow the folder visibility rules" {
         };
         for ([_][]const u8{ "src", "src/.hidden.py" }) |root| {
             const request = try state.allocator().print(
-                "{{\"path\":{f},\"queries\":[{{\"id\":\"q\",\"op\":\"occurrences\",\"pattern\":\"hit\"}}]}}",
+                "{{\"path\":{f},\"queries\":[{{\"id\":\"q\"," ++
+                    "\"op\":\"occurrences\",\"pattern\":\"hit\"}}]}}",
                 .{std.json.fmt(root, .{})},
             );
             const result = try run(state.allocator(), &files, request, .{});

@@ -89,10 +89,7 @@ pub const Search = struct {
     stop: Stop,
 };
 
-pub const GuessScope = struct {
-    context: *anyopaque,
-    allows: *const fn (*anyopaque, catalog.Kind, []const u8) bool,
-};
+const GuessScope = @import("../runner/agent.zig").Gate;
 
 pub const Context = struct {
     io: Io,
@@ -1195,7 +1192,6 @@ fn edit_batch(
 // walks --------------------------------------------------------------------------------------
 
 pub const Walk = struct {
-    dropped: u32 = 0,
     failure: ?Result = null,
     /// Paths relative to the walk's start, in name order (depth first).
     files: std.ArrayList([]const u8) = .empty,
@@ -1287,7 +1283,12 @@ fn list_matching(
     const top = if (library == null) context.root else start;
     const stop = search.stop;
     if (library == null) if (search.searcher) |searcher| {
-        const output = searcher.rg_paths(arena, start, pattern, stop) catch |err| switch (err) {
+        const order = searcher.order.load(.acquire);
+        const use_scope = context.search_scope != null and order != .builtin;
+        const output = (if (use_scope)
+            scoped_rg(arena, context, searcher, start, pattern, null, stop)
+        else
+            searcher.rg_paths(arena, start, pattern, stop)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => |cause| return .{
                 .backend = .rg,
@@ -1305,28 +1306,31 @@ fn list_matching(
                 while (paths.next()) |path| {
                     const name = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
                     if (!safe_search_path(name)) continue;
+                    stop.check() catch |err| return .{
+                        .backend = .rg,
+                        .failure = try listing_stopped(arena, .rg, err),
+                    };
+                    const path_full = try std.fs.path.join(arena, &.{ start, name });
+                    if (!try search_admits(arena, context, path_full)) continue;
                     if (result.files.items.len >= WALK_FILES_MAX) {
                         result.truncated = true;
                         break;
                     }
                     try result.files.append(arena, name);
                 }
-                try filter_candidates(arena, context, start, &result, stop);
                 std.mem.sort([]const u8, result.files.items, {}, path_less);
                 return result;
             },
         };
     };
     const override = override_of(pattern, .grep);
-    var result = walk_until(arena, context.io, top, start, stop, library, override) catch |err|
+    return walk_until(arena, context.io, top, start, stop, context, override) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => |cause| return .{
                 .failure = try stopped(arena, "find", cause),
             },
         };
-    try filter_candidates(arena, context, start, &result, stop);
-    return result;
 }
 
 fn search_admits(
@@ -1362,31 +1366,21 @@ pub fn guess_admits(
     if (!try search_admits(arena, context, path)) return false;
     const scope = context.guess_scope orelse return true;
     const request = try json(arena, .{ .path = path });
-    return scope.allows(scope.context, context.guess_kind, request);
+    return scope.allows_early(.{ .id = "", .name = @tagName(context.guess_kind), .args = request });
 }
 
-fn filter_candidates(
+fn ignore_for(context: ?*const Context) Ignore {
+    const access = context orelse return .{};
+    return .{ .scope = .{ .context = @constCast(access), .check = ignore_refusal } };
+}
+
+fn ignore_refusal(
+    ptr: *anyopaque,
     arena: std.mem.Allocator,
-    context: *const Context,
-    start: []const u8,
-    result: *Walk,
-    stop: Stop,
-) error{OutOfMemory}!void {
-    var kept: usize = 0;
-    for (result.files.items) |name| {
-        stop.check() catch |err| {
-            result.failure = try listing_stopped(arena, result.backend, err);
-            return;
-        };
-        const full = try std.fs.path.join(arena, &.{ start, name });
-        if (!try search_admits(arena, context, full)) {
-            result.dropped += 1;
-            continue;
-        }
-        result.files.items[kept] = name;
-        kept += 1;
-    }
-    result.files.shrinkRetainingCapacity(kept);
+    path: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const context: *const Context = @ptrCast(@alignCast(ptr));
+    return if (try search_admits(arena, context, path)) "" else "denied";
 }
 
 fn safe_search_path(path: []const u8) bool {
@@ -1451,9 +1445,10 @@ fn walk_until(
     top: []const u8,
     start: []const u8,
     stop: Stop,
-    library: ?*const Context,
+    access: ?*const Context,
     override: ?Override,
 ) Searcher.Error!Walk {
+    const library = if (access != null and access.?.library_root != null) access else null;
     const under = Searcher.scope_of(top, start);
     const ignore_top = if (under != null) top else start;
     // The rules read paths with `/` separators.
@@ -1461,7 +1456,7 @@ fn walk_until(
         under orelse ""
     else
         try std.mem.replaceOwned(u8, arena, under.?, "\\", "/");
-    var ignore: Ignore = .{};
+    var ignore = ignore_for(access);
     const levels = if (library == null)
         try ignore.above_levels(arena, io, ignore_top, scope)
     else
@@ -1500,9 +1495,14 @@ fn walk_until(
         folders.clearRetainingCapacity();
         var ignore_files: std.EnumSet(Ignore.Kind) = .empty;
         var iterator = dir.iterate();
-        var entries: u32 = 0;
-        while (iterator.next(io) catch |err| walk_end(err)) |entry| : (entries += 1) {
-            if (entries >= WALK_FILES_MAX) {
+        while (iterator.next(io) catch |err| walk_end(err)) |entry| {
+            try stop.check();
+            if (rules.env_file(entry.name)) continue;
+            if (access) |context| {
+                const candidate = try std.fs.path.join(arena, &.{ full, entry.name });
+                if (!try search_admits(arena, context, candidate)) continue;
+            }
+            if (names.items.len + folders.items.len >= WALK_FILES_MAX) {
                 result.truncated = true;
                 break;
             }
@@ -2604,17 +2604,6 @@ fn compile_failure_text(
     );
 }
 
-fn with_dropped(
-    arena: std.mem.Allocator,
-    details: []const u8,
-    count: u32,
-) error{OutOfMemory}![]const u8 {
-    if (count == 0) return details;
-    if (details.len == 0) return json(arena, .{ .dropped = count });
-    assert(details[details.len - 1] == '}');
-    return arena.print("{s},\"dropped\":{d}}}", .{ details[0 .. details.len - 1], count });
-}
-
 fn search_details(
     arena: std.mem.Allocator,
     used: Searcher.Backend,
@@ -2632,7 +2621,38 @@ fn search_details(
 const Record = struct { line: u32, value: []const u8, matched: bool };
 const LineHits = std.ArrayList(Record);
 const PathHits = std.StringHashMapUnmanaged(LineHits);
-const GrepRoute = union(enum) { walk, fff: Searcher.Found, rg: PathHits, failure: []const u8 };
+const GrepRoute = union(enum) { walk, rg: PathHits, failure: []const u8 };
+
+// An index cannot enforce the read floor before searching. For a scoped directory, enumerate
+// once with the same admission check as the walk. rg receives only the retained file names.
+fn scoped_rg(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    searcher: *Searcher,
+    full: []const u8,
+    pattern: []const u8,
+    request: ?Searcher.GrepRequest,
+    stop: Stop,
+) Searcher.Error!?Searcher.Output {
+    if (searcher.rg == null) return null;
+    const override = override_of(pattern, if (request == null) .find else .grep);
+    const walked = try walk_until(arena, context.io, context.root, full, stop, context, override);
+    if (walked.unlisted) |failure| {
+        const note = try unlisted_failure(arena, failure);
+        return .{ .failure = note.text };
+    }
+    // Let the walk format its normal incomplete result at the file limit.
+    if (walked.truncated) return null;
+    var allowed: std.ArrayList([]const u8) = .empty;
+    for (walked.files.items) |file| {
+        try stop.check();
+        if (pattern.len == 0 or glob_keeps(pattern, file)) try allowed.append(arena, file);
+    }
+    return searcher.rg_admitted(arena, full, allowed.items, if (request) |g|
+        .{ .grep = g }
+    else
+        .{ .find = pattern }, stop);
+}
 
 fn grep_route(
     arena: std.mem.Allocator,
@@ -2645,22 +2665,11 @@ fn grep_route(
     if (context.library_root != null) return .walk;
     const order = searcher.order.load(.acquire);
     if (request.one and order == .fff) return .walk;
-    const output = for (order.backends()) |backend| switch (backend) {
-        .builtin => return .walk,
-        .rg => if (try searcher.rg_lines(arena, full, request, search.stop)) |value| break value,
-        .fff => if (!request.one and request.glob.len == 0 and request.context == 0) {
-            const query: Searcher.Query = .{ .grep = .{
-                .pattern = request.pattern,
-                .literal = request.literal,
-                .ignore_case = request.ignore_case,
-            } };
-            if (try searcher.by_fff(arena, full, query, WALK_FILES_MAX, search.stop)) |found| {
-                if (!found.truncated and
-                    try fff_covers(arena, context.io, searcher, context.root, full, search.stop))
-                    return .{ .fff = found };
-            }
-        },
-    } else return .walk;
+    if (order == .builtin) return .walk;
+    const output = (if (context.search_scope != null and !request.one)
+        try scoped_rg(arena, context, searcher, full, request.glob, request, search.stop)
+    else
+        try searcher.rg_lines(arena, full, request, search.stop)) orelse return .walk;
     const bytes = switch (output) {
         .failure => |message| return .{ .failure = message },
         .bytes => |data| data,
@@ -2772,7 +2781,6 @@ pub fn grep(
     };
     const used: Searcher.Backend = switch (route) {
         .rg, .failure => .rg,
-        .fff => .fff,
         .walk => .builtin,
     };
     const first = if (search.searcher) |searcher| searcher.order.load(.acquire) else .builtin;
@@ -2821,35 +2829,25 @@ pub fn grep(
         }
         matcher.unicode = flags.unicode;
     }
-    if (route == .rg or route == .fff) {
+    if (route == .rg) {
         var selected: std.ArrayList([]const u8) = .empty;
-        if (route == .rg) {
-            var keys = route.rg.keyIterator();
-            while (keys.next()) |key| try selected.append(arena, key.*);
-        } else try selected.appendSlice(arena, route.fff.paths);
+        var keys = route.rg.keyIterator();
+        while (keys.next()) |key| try selected.append(arena, key.*);
         std.mem.sort([]const u8, selected.items, {}, path_less);
         files = selected.items;
         if (kind == .directory) prefix = try walk_prefix(arena, context, full);
     } else if (kind == .directory) {
-        const query: Searcher.Query = .{ .grep = .{
-            .pattern = pattern,
-            .literal = args.boolean("literal"),
-            .ignore_case = matcher.ignore_case,
-        } };
+        const top = if (context.library_root != null) full else context.root;
         const override = override_of(glob, .grep);
-        const walked = (if (context.library_root != null)
-            walk_until(arena, context.io, full, full, search.stop, context, override)
-        else if (override != null)
-            walk_until(arena, context.io, context.root, full, search.stop, null, override)
-        else
-            search_files(
-                arena,
-                context.io,
-                search,
-                context.root,
-                full,
-                query,
-            )) catch |err| switch (err) {
+        const walked = walk_until(
+            arena,
+            context.io,
+            top,
+            full,
+            search.stop,
+            context,
+            override,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
         };
@@ -2879,7 +2877,6 @@ pub fn grep(
             !args.boolean("list") and context_lines == 0 and
             (form == .model or form == .plain) and grep_alternatives(pattern) >= GREP_MAP_ALTS,
     };
-    var dropped: u32 = 0;
     for (files) |file| {
         search.stop.check() catch |err| return stopped(arena, "grep", err);
         if (route != .rg and kind == .directory) if (glob) |g| {
@@ -2892,10 +2889,7 @@ pub fn grep(
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
-        if (!try search_admits(scratch, context, file_full)) {
-            dropped += 1;
-            continue;
-        }
+        if (!try search_admits(scratch, context, file_full)) continue;
         const loaded = load(scratch, context, file_full, GREP_FILE_BYTES_MAX);
         const records = if (route == .rg) route.rg.get(file).?.items else null;
         const data = loaded catch |err| switch (err) {
@@ -2988,7 +2982,7 @@ pub fn grep(
             try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated })
         else
             backend_details;
-        return .{ .text = text, .details_json = try with_dropped(arena, details, dropped) };
+        return .{ .text = text, .details_json = details };
     }
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -3053,7 +3047,7 @@ pub fn grep(
     if (json_text) return .{ .text = details };
     return .{
         .text = text,
-        .details_json = try with_dropped(arena, details, dropped),
+        .details_json = details,
         .outline_read = structured and form != .body and run.items.items.len > 0,
     };
 }
@@ -3117,10 +3111,15 @@ fn empty_glob_hint(
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
     const override = override_of(pattern, .grep);
-    const files = (if (override != null)
-        walk_until(scratch, context.io, context.root, full, search.stop, null, override)
-    else
-        search_files(scratch, context.io, search, context.root, full, .list)) catch |err|
+    const files = walk_until(
+        scratch,
+        context.io,
+        context.root,
+        full,
+        search.stop,
+        context,
+        override,
+    ) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => return NO_MATCHES,
@@ -3207,7 +3206,7 @@ pub fn find(
     var out: Io.Writer.Allocating = .init(arena);
     if (total == 0) {
         const skipped: Skipped = if (context.library_root == null)
-            try skipped_folders(arena, context.io, context.root, full)
+            try skipped_folders(arena, context, context.root, full)
         else
             .{};
         out.writer.writeAll(try find_skip_text(arena, prefix, skipped)) catch
@@ -3228,7 +3227,7 @@ pub fn find(
     ) else backend_details;
     return .{
         .text = out.written(),
-        .details_json = try with_dropped(arena, details, walked.dropped),
+        .details_json = details,
     };
 }
 
@@ -3274,17 +3273,18 @@ fn find_skip_text(
 /// them. It reads FIND_SKIP_VISITS entries at most.
 fn skipped_folders(
     arena: std.mem.Allocator,
-    io: Io,
+    context: *const Context,
     top: []const u8,
     start: []const u8,
 ) error{OutOfMemory}!Skipped {
+    const io = context.io;
     const under = Searcher.scope_of(top, start);
     const ignore_top = if (under != null) top else start;
     const scope = if (std.fs.path.sep == '/' or under == null)
         under orelse ""
     else
         try std.mem.replaceOwned(u8, arena, under.?, "\\", "/");
-    var ignore: Ignore = .{};
+    var ignore = ignore_for(context);
     var queue: std.ArrayList(Pending) = .empty;
     try queue.append(arena, .{
         .relative = "",
@@ -3306,8 +3306,11 @@ fn skipped_folders(
         folders.clearRetainingCapacity();
         var ignore_files: std.EnumSet(Ignore.Kind) = .empty;
         var iterator = dir.iterate();
-        while (left > 0) : (left -= 1) {
+        while (left > 0) {
             const entry = (iterator.next(io) catch |err| walk_end(err)) orelse break;
+            const candidate = try std.fs.path.join(arena, &.{ full, entry.name });
+            if (!try search_admits(arena, context, candidate)) continue;
+            left -= 1;
             if (entry.kind == .directory) {
                 if (!std.mem.eql(u8, entry.name, ".git"))
                     try folders.append(arena, try arena.dupe(u8, entry.name));
@@ -4515,6 +4518,38 @@ test "harness files: searches omit a refused descendant and keep the admitted si
         const outline = try fixture.call(read, "{\"path\":\".docs\",\"outline\":true}", false);
         try testing.expect(std.mem.find(u8, outline.text, "omitted") == null);
         try testing.expect(std.mem.find(u8, outline.text, "visible") != null);
+        // Two visible matches: check both a cut and a result exactly at the limit.
+        for ([_]u32{ 1, 2 }) |limit| {
+            const limited = Args.parse(arena, try json(arena, .{
+                .pattern = "123",
+                .path = ".docs",
+                .glob = "*",
+                .expand = "none",
+                .limit = limit,
+            }));
+            const limited_find = Args.parse(arena, try json(arena, .{
+                .pattern = "*",
+                .path = ".docs",
+                .limit = limit,
+            }));
+            const outline_args = "{\"path\":\".docs\",\"outline\":true}";
+            for ([_]bool{ false, true }) |structured| {
+                const before = try grep(arena, &fixture.context, limited, structured, search);
+                const listed = try find(arena, &fixture.context, limited_find, structured, search);
+                const defs = try fixture.call(read, outline_args, structured);
+                try fixture.tmp.dir.deleteFile(io, ".docs/private.zig");
+                const after = try grep(arena, &fixture.context, limited, structured, search);
+                const clean = try find(arena, &fixture.context, limited_find, structured, search);
+                const visible = try fixture.call(read, outline_args, structured);
+                const original = [_]Result{ before, listed, defs };
+                for (original, [_]Result{ after, clean, visible }) |left, right| {
+                    try testing.expectEqualStrings(right.text, left.text);
+                    try testing.expectEqualStrings(right.details_json, left.details_json);
+                    try testing.expect(std.mem.find(u8, left.details_json, "dropped") == null);
+                }
+                try fixture.put(".docs/private.zig", "const omitted = 123;\n");
+            }
+        }
     }
 }
 
