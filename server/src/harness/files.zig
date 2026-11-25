@@ -1499,6 +1499,7 @@ fn walk_until(
     var stack: std.ArrayList(Pending) = .empty;
     try stack.append(arena, .{ .relative = "", .levels = levels });
     var opened: u32 = 0;
+    var visited: u32 = 0;
     var names: std.ArrayList([]const u8) = .empty;
     var folders: std.ArrayList([]const u8) = .empty;
     while (stack.pop()) |pending| {
@@ -1531,14 +1532,15 @@ fn walk_until(
         var iterator = dir.iterate();
         while (iterator.next(io) catch |err| walk_end(err)) |entry| {
             try stop.check();
+            if (visited == WALK_FILES_MAX) {
+                result.truncated = true;
+                return result;
+            }
+            visited += 1;
             if (rules.env_file(entry.name)) continue;
             if (access) |context| {
                 const candidate = try std.fs.path.join(arena, &.{ full, entry.name });
                 if (!try search_admits(arena, context, candidate)) continue;
-            }
-            if (names.items.len + folders.items.len >= WALK_FILES_MAX) {
-                result.truncated = true;
-                break;
             }
             if (library != null and entry.kind != .directory and entry.kind != .file) continue;
             const name = try arena.dupe(u8, entry.name);
@@ -3054,6 +3056,13 @@ pub fn grep(
         }
     }
     if (run.total == 0) {
+        if (truncated) return .{
+            .text = try arena.print("note: the search stopped at {d} files\n", .{WALK_FILES_MAX}),
+            .details_json = if (structured_asked)
+                try json(arena, .{ .items = [_]GrepItem{}, .truncated = true })
+            else
+                backend_details,
+        };
         const literal_hint = args.boolean("literal") and
             std.mem.findAny(u8, pattern, "|*+?()[]\\") != null;
         var text: []const u8 = if (literal_hint)
@@ -3277,14 +3286,14 @@ pub fn find(
             try paths.append(arena, try std.mem.concat(arena, u8, &.{ prefix, file }));
     }
     var out: Io.Writer.Allocating = .init(arena);
-    if (total == 0) {
+    if (total == 0 and !walked.truncated) {
         const skipped: Skipped = if (context.library_root == null)
             try skipped_folders(arena, context, context.root, full)
         else
             .{};
         out.writer.writeAll(try find_skip_text(arena, prefix, skipped)) catch
             return error.OutOfMemory;
-    } else {
+    } else if (total != 0) {
         const root_bytes = if (context.library_root != null) context.library_name.len + 1 else 0;
         model_text.find(&out.writer, arena, paths.items, total, root_bytes) catch
             return error.OutOfMemory;
@@ -3379,11 +3388,10 @@ fn skipped_folders(
         folders.clearRetainingCapacity();
         var ignore_files: std.EnumSet(Ignore.Kind) = .empty;
         var iterator = dir.iterate();
-        while (left > 0) {
+        while (left > 0) : (left -= 1) {
             const entry = (iterator.next(io) catch |err| walk_end(err)) orelse break;
             const candidate = try std.fs.path.join(arena, &.{ full, entry.name });
             if (!try search_admits(arena, context, candidate)) continue;
-            left -= 1;
             if (entry.kind == .directory) {
                 if (!std.mem.eql(u8, entry.name, ".git"))
                     try folders.append(arena, try arena.dupe(u8, entry.name));
@@ -3416,6 +3424,7 @@ fn skipped_folders(
             }
         }
     }
+    if (left == 0) return .{};
     std.mem.sort([]const u8, names.items, {}, less_than);
     return .{ .names = names.items, .more = more };
 }
@@ -4972,6 +4981,36 @@ test "harness files: internal byte reads return bounded pieces and the file size
     const ordinary = try fixture.call(read, "{\"path\":\".env\"}", false);
     try testing.expect(ordinary.failed);
     try testing.expectEqualStrings(ordinary.text, hidden.text);
+}
+
+test "harness files: refused directory entries consume the visit budget" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var visits: u32 = 0;
+    fixture.context.search_scope = .{ .context = &visits, .check = struct {
+        fn refuse(
+            ptr: *anyopaque,
+            _: std.mem.Allocator,
+            path: []const u8,
+        ) error{OutOfMemory}![]const u8 {
+            if (!std.mem.startsWith(u8, std.fs.path.basename(path), "refused")) return "";
+            const count: *u32 = @ptrCast(@alignCast(ptr));
+            count.* += 1;
+            return "denied";
+        }
+    }.refuse };
+    for (0..WALK_FILES_MAX + 1) |i| try fixture.put(try arena.print("refused{d}", .{i}), "");
+    const found = try fixture.search(find, "{\"pattern\":\"*\"}", false);
+    const walk_visits = visits;
+    visits = 0;
+    const root = fixture.context.root;
+    const skipped = try skipped_folders(arena, &fixture.context, root, root);
+    try testing.expectEqual(WALK_FILES_MAX, walk_visits);
+    try testing.expectEqual(FIND_SKIP_VISITS, visits);
+    try testing.expectEqual(0, skipped.names.len);
+    try testing.expectEqualStrings("note: the search stopped at 50000 files\n", found.text);
 }
 
 test "harness files: scoped find reports failures from its admission walk" {
