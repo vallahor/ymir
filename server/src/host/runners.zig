@@ -372,59 +372,55 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         return;
     };
     var params_buffer: [host.MEMBERS_MAX]Member = undefined;
-    // Null: a request for the clients.
-    const note = std.meta.stringToEnum(RunnerNote, method);
-    if (note == .@"runner/ready") {
-        if (!entry.ready) {
+    const note = std.meta.stringToEnum(RunnerNote, method) orelse {
+        // Not a runner note: a request for the clients.
+        const id_member = members_module.find(list, "id") orelse return;
+        const params = members_module.find(list, "params");
+        ask(h, slot, id_member.value, method, if (params) |found| found.value else "null");
+        return;
+    };
+    switch (note) {
+        .@"runner/ready" => {
+            if (entry.ready) return;
             const params = host.object_members(list, "params", &params_buffer);
-            if (members_module.find(
-                params,
-                "trusted",
-            )) |bit| entry.workspace_trusted = bit.kind == .true;
+            if (members_module.find(params, "trusted")) |bit| {
+                entry.workspace_trusted = bit.kind == .true;
+            }
             keep_hosts(h, entry, params);
             runner_ready(h, slot);
-        }
-        return;
-    }
-    if (note == .@"runner/trusted") {
-        if (entry.ready) {
+        },
+        .@"runner/trusted" => {
+            if (!entry.ready) return;
             entry.workspace_trusted = true;
             keep_hosts(h, entry, host.object_members(list, "params", &params_buffer));
-        }
-        return;
+        },
+        .@"runner/failed" => {
+            if (entry.ready) return;
+            // The open failed (another process writes the session): the waiting requests and
+            // the subscribers get this message when the runner ends.
+            const params = host.object_members(list, "params", &params_buffer);
+            if (host.string_member(h, params, "message")) |message| {
+                if (entry.failed.len == 0) entry.failed = h.gpa.dupe(u8, message) catch &.{};
+            }
+        },
+        .@"runner/oracle" => {
+            oracle_note(h, slot, host.object_members(list, "params", &params_buffer));
+        },
+        .event => {
+            const params = host.object_members(list, "params", &params_buffer);
+            // A negative seq is no seq: the event is not durable.
+            const seq: ?i64 = if (host.int_member(params, "seq")) |n| (if (n >= 0)
+                n
+            else
+                null) else null;
+            const kind = event_type(h, params);
+            if (kind == .@"request.resolved") ask_resolved(h, entry.session, line);
+            if (kind == .@"x-ymir/oracle") oracle_event(h, slot, line);
+            if (seq) |durable| entry.observed = @max(entry.observed, durable);
+            host.fan_out(h, entry.session, line, seq);
+            if (kind) |known| host.session_index.on_event(h, slot, known, line);
+        },
     }
-    if (note == .@"runner/failed") {
-        if (entry.ready) return;
-        // The open failed (another process writes the session): the waiting requests and
-        // the subscribers get this message when the runner ends.
-        const params = host.object_members(list, "params", &params_buffer);
-        if (host.string_member(h, params, "message")) |message| {
-            if (entry.failed.len == 0) entry.failed = h.gpa.dupe(u8, message) catch &.{};
-        }
-        return;
-    }
-    if (note == .@"runner/oracle") {
-        oracle_note(h, slot, host.object_members(list, "params", &params_buffer));
-        return;
-    }
-    if (note == .event) {
-        const params = host.object_members(list, "params", &params_buffer);
-        // A negative seq is no seq: the event is not durable.
-        const seq: ?i64 = if (host.int_member(params, "seq")) |n| (if (n >= 0)
-            n
-        else
-            null) else null;
-        const kind = event_type(h, params);
-        if (kind == .@"request.resolved") ask_resolved(h, entry.session, line);
-        if (kind == .@"x-ymir/oracle") oracle_event(h, slot, line);
-        if (seq) |durable| entry.observed = @max(entry.observed, durable);
-        host.fan_out(h, entry.session, line, seq);
-        if (kind) |known| host.session_index.on_event(h, slot, known, line);
-        return;
-    }
-    const id_member = members_module.find(list, "id") orelse return;
-    const params_value = if (members_module.find(list, "params")) |params| params.value else "null";
-    ask(h, slot, id_member.value, method, params_value);
 }
 
 /// Keeps the `hosts` member of a runner's trust note for its workers: a JSON list or null.
