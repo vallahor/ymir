@@ -72,6 +72,34 @@ const Rule = struct {
     failed: bool = false,
 };
 
+test "codemode os: a signed exit keeps the failure on the outer call" {
+    const expressions = [_][]const u8{
+        "os.execute('signed-exit')",
+        "assert(io.popen('signed-exit')):close()",
+    };
+    for (expressions) |expression| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fake: Fake = .{ .arena = arena };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const code = try arena.print(
+            "local ok, why, code = {s}\n" ++
+                "assert(ok == nil and why == 'exit' and code == -1); text('signed tuple')\n" ++
+                "tools.bash{{command='after'}}",
+            .{expression},
+        );
+        const received = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+            .stop = &stop,
+        });
+        errdefer std.debug.print("{s}\n", .{received.text});
+        try testing.expect(received.failed);
+        try testing.expect(std.mem.find(u8, received.text, "signed tuple") != null);
+        try testing.expect(std.mem.find(u8, received.text, "bash failed (expected ok)") != null);
+        try testing.expectEqual(1, fake.results.items.len);
+    }
+}
+
 test "codemode os: completed commands return exit tuples and file errors" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -91,7 +119,7 @@ test "codemode os: completed commands return exit tuples and file errors" {
         \\assert(s == nil and why == 'cannot move object' and n == 13)
         \\assert(not pcall(os.execute, "'no-access'"))
         \\return 'end of checks'
-    , .{ .stop = &stop });
+    , .{ .stop = &stop, .outcome = .{} });
     errdefer std.debug.print("receiver: {s}\n", .{received.text});
     try testing.expect(!received.failed);
     try testing.expect(std.mem.find(u8, received.text, "end of checks") != null);
@@ -442,6 +470,13 @@ const RULES = [_]Rule{
         .has = "'cut-preview'",
         .text = "preview",
         .details = "{\"exit\":0,\"spill\":\"/tmp/cut.log\"}",
+    },
+    .{
+        .name = "bash",
+        .has = "signed-exit",
+        .text = "no exit status",
+        .details = "{\"exit\":-1}",
+        .failed = true,
     },
     .{ .name = "bash", .has = "'no-access'", .text = "access denied", .failed = true },
     .{

@@ -1632,21 +1632,14 @@ fn effects_process(
     const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
     const effect = link.effect_of(.bash);
     const result = try nested_call(ev, link.runner, .{ .builtin = .bash }, args, true, effect, .ok);
-    const Details = struct { exit: ?u32 = null };
-    const details = std.json.parseFromSliceLeaky(
-        Details,
-        arena,
-        result.details_json,
-        .{ .ignore_unknown_fields = true },
-    ) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => Details{},
+    const values = try give_result(ev, link.runner, "bash", result, .{ .structured = true });
+    const completed = values[0].u.t;
+    const status = value.raw_get_str(&ev.o, completed, "exit");
+    const output = value.raw_get_str(&ev.o, completed, "text");
+    return .{
+        .text = if (output.kind == .string) value.as_str(&ev.o, output) else "",
+        .code = if (status.kind == .int) status.u.i else 0,
     };
-    const code = details.exit orelse return eval.throw_at_caller(ev, if (result.failed)
-        result.text
-    else
-        "bash: the result has no exit code");
-    return .{ .text = result.text, .code = code };
 }
 
 /// `text` in single quotes for bash.
