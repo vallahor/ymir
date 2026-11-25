@@ -683,6 +683,24 @@ test "codemode: a failed structured call raises its tool error; a structured bas
     for (r.result.nested) |call| try testing.expect(call.structured);
 }
 
+test "codemode: structured bash serializes the run and its metadata" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local b = tools.bash({command="bad", fail=true}, {structured=true, expect="any"})
+        \\assert(tostring(b) == b.text)
+        \\local data = json.decode(json.encode(b))
+        \\assert(data.ok == false and data.exit == 1 and data.metadata.exit == 1)
+        \\assert(data.timed_out == false and data.tail == "")
+        \\assert(data.text == 'bash {"command":"bad","fail":true}')
+        \\local count = 0; for k in pairs(data) do count = count + 1 end; assert(count == 6)
+        \\text("bash envelope")
+    , r.opts());
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "bash envelope");
+}
+
 test "codemode: failed calls include the note for an ignored field" {
     var r: Run = .init();
     defer r.deinit();

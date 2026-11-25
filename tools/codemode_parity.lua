@@ -223,7 +223,26 @@ local function lines_code(n, fmt_line)
   for i = 1, n do out[i] = fmt_line:format(i) end
   return table.concat(out, "\n")
 end
+-- Serialize before inspecting fields. Preserve the keys; only duration is run-specific.
+local function bash_data(command, limit)
+  return ('local r = tools.bash({command=%q, timeout=%d, expect="any"}, {structured=true})\n')
+    :format(command, limit) .. 'assert(type(r.ms)=="number" and r.ms == r.metadata.ms); ' ..
+    'r.ms=0; r.metadata.ms=0; ' ..
+    'if r.timed_out then assert(r.text:find("timed out after 1 s",1,true)); ' ..
+    'assert(r.text:find("stack of sleep",1,true)); r.text="sampled timeout" end; ' ..
+    'text(json.encode(r))'
+end
 local RESULTS = {
+  { "bash_data_job", 'local opt={structured=true}; ' ..
+    'local b=tools.bash({command="printf yes",background=true},opt); ' ..
+    'assert(b.job==b.metadata.job and b.exit==-1 and b.state=="running"); ' ..
+    'local j=tools.bash({job=b.job,wait=10,status_only=true},opt); ' ..
+    'local d=json.decode(json.encode(j)); assert(d.job==b.job and d.state==d.metadata.state); ' ..
+    'assert(d.exit==0 and d.tail==nil and d.metadata.tail==nil); text("job and status")',
+    { want = { "job and status" } } },
+  { "bash_data_ok", bash_data("printf yes", 10), { want = { '"ok":true', '"exit":0' } } },
+  { "bash_data_bad", bash_data("exit 7", 10), { want = { '"ok":false', '"exit":7' } } },
+  { "bash_data_timeout", bash_data("sleep 3", 1), { want = { '"timed_out":true' } } },
   { "io_open_read", 'local f = assert(io.open("f", "rb")); text(f:read("*a")); f:close()',
     { tree = { f = "read fixture" }, want = { "read fixture" } } },
   { "io_write_close", 'local f = assert(io.open("f", "w")); f:write("changed"); ' ..

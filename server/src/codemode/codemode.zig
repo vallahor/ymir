@@ -2241,6 +2241,7 @@ const CallForm = struct {
     expect: Expect = .ok,
     explicit: bool = false,
     structured: bool = false,
+    status_only: bool = false,
     /// What the field check of a strict tool took or ignored ("": none); after the text.
     note: []const u8 = "",
 };
@@ -2312,6 +2313,9 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
         );
         form.note = fixed.note;
         dropped = fixed.dropped;
+    }
+    if (fields.kind == .table) {
+        form.status_only = value.truthy(value.raw_get_str(&ev.o, fields.u.t, "status_only"));
     }
     const args_json = try call_args(ev, tool.name, fields, &form, dropped);
     if (tool.nested_refusal) |why| {
@@ -4153,12 +4157,13 @@ fn give_result(
         .{ result.text, form.note },
     ) else result.text;
     const kept = std.meta.stringToEnum(recent_text.Tool, name);
-    const v = if (form.structured) try structured_value(ev, kept, result) else try value.str_copy(
-        &ev.o,
-        ev.arena,
-        text,
-    );
-    if (form.structured and form.note.len > 0) try value.raw_set_str(
+    const v = if (form.structured)
+        try structured_value(ev, kept, result, text, form)
+    else
+        try value.str_copy(&ev.o, ev.arena, text);
+    const exit_field = form.structured and kept == .bash and
+        value.raw_get_str(&ev.o, v.u.t, "exit").kind != .nil;
+    if (form.structured and !exit_field and form.note.len > 0) try value.raw_set_str(
         &ev.o,
         ev.arena,
         v.u.t,
@@ -4167,7 +4172,6 @@ fn give_result(
     );
     // A failed call raises, as data too; only a structured bash run gives a failed exit as
     // its exit field.
-    const exit_field = form.structured and std.mem.eql(u8, name, "bash") and has_exit(ev, v);
     if (result.failed and form.expect == .ok and !exit_field) {
         return tool_error(ev, name, text);
     }
@@ -4191,24 +4195,77 @@ fn give_result(
             .implicit = !form.explicit,
             .watch = if (v.kind == .table) v.u.t else .none,
         };
+        if (exit_field) ev.watch = v.u.t;
     }
     return lib.ret1(ev, v);
 }
 
-/// A structured result whose outcome fields hold the run's exit.
-fn has_exit(ev: *Eval, v: Value) bool {
-    if (v.kind != .table) return false;
-    const mt = ev.o.tables.items(.mt)[@backingInt(v.u.t)];
-    const outcome = value.raw_get_str(&ev.o, mt, "__outcome");
-    if (outcome.kind != .table) return false;
-    return value.raw_get_str(&ev.o, outcome.u.t, "exit").kind != .nil;
+/// Build the script result from the public fields of the completion, not its wire details.
+fn bash_run(
+    ev: *Eval,
+    details: TableId,
+    text: []const u8,
+    ok: bool,
+    status_only: bool,
+) LuaFailure!Value {
+    const store = &ev.o;
+    const arena = ev.arena;
+    const out = try value.new_table(store, arena, 0, .object);
+    const metadata = try value.new_table(store, arena, 0, .object);
+    inline for (.{ "exit", "ms", "lines", "bytes" }) |key| {
+        const v = value.raw_get_str(store, details, key);
+        const signed = comptime std.mem.eql(u8, key, "exit");
+        if (v.kind == .int and (signed or v.u.i >= 0)) {
+            try value.raw_set_str(store, arena, metadata, key, v);
+        }
+    }
+    const unlimited = std.math.maxInt(usize);
+    const limits = .{ 128, unlimited, unlimited, unlimited, 1024, 4096 };
+    const keys = .{ "state", "job", "killed", "shell_ended", "spill", "tail" };
+    inline for (keys, limits) |key, limit| {
+        const v = value.raw_get_str(store, details, key);
+        if (v.kind == .string and value.as_str(store, v).len <= limit) {
+            try value.raw_set_str(store, arena, metadata, key, v);
+        }
+    }
+    const job = value.raw_get_str(store, metadata, "job");
+    const killed = value.raw_get_str(store, metadata, "killed");
+    const Kill = enum { timeout, cancelled };
+    const reason = if (killed.kind == .string)
+        std.meta.stringToEnum(Kill, value.as_str(store, killed))
+    else
+        null;
+    const timed_out = reason == .timeout;
+    inline for (.{ "exit", "ms", "killed", "spill", "lines", "bytes", "job" }) |key| {
+        try value.raw_set_str(store, arena, out, key, value.raw_get_str(store, metadata, key));
+    }
+    if (value.truthy(job)) {
+        const state = value.raw_get_str(store, metadata, "state");
+        try value.raw_set_str(store, arena, out, "state", state);
+    }
+    var tail = value.raw_get_str(store, metadata, "tail");
+    if (tail.kind == .nil and !(value.truthy(job) and status_only)) {
+        tail = try value.str_copy(store, arena, "");
+    }
+    try value.raw_set_str(store, arena, out, "tail", tail);
+    try value.raw_set_str(store, arena, out, "text", try value.str_copy(store, arena, text));
+    try value.raw_set_str(store, arena, out, "ok", value.bool_value(ok));
+    try value.raw_set_str(store, arena, out, "timed_out", value.bool_value(timed_out));
+    try value.raw_set_str(store, arena, out, "metadata", value.table_value(metadata));
+    return helpers.text_result(ev, out);
 }
 
 /// A structured result: the details as a table, with `text`; its outcome fields (ok and the
 /// others) are read through a metatable, so a read of one marks the outcome read. A symbol,
 /// outline or region read is its items, with no top-level text. A find or ls result also has
 /// the paths its text shows (`items`), their count (`shown`), `total` and `truncated`.
-fn structured_value(ev: *Eval, kept: ?recent_text.Tool, result: Result) LuaFailure!Value {
+fn structured_value(
+    ev: *Eval,
+    kept: ?recent_text.Tool,
+    result: Result,
+    text: []const u8,
+    form: CallForm,
+) LuaFailure!Value {
     var t: TableId = undefined;
     const decoded = if (result.details_json.len > 0) try json.decode(
         ev,
@@ -4216,6 +4273,9 @@ fn structured_value(ev: *Eval, kept: ?recent_text.Tool, result: Result) LuaFailu
     ) else NIL;
     if (decoded.kind == .table) {
         t = decoded.u.t;
+        if (kept == .bash and value.raw_get_str(&ev.o, t, "exit").kind != .nil) {
+            return bash_run(ev, t, text, !result.failed, form.status_only);
+        }
     } else {
         t = try value.new_table(&ev.o, ev.arena, 0, .object);
     }
