@@ -4398,7 +4398,6 @@ test "read defs: fractional and text offsets read as the defaults, a cancel flag
     try testing.expect(std.mem.startsWith(u8, absent.text, "cannot read absent: Not_Exist"));
 }
 
-
 test "read defs: a C struct field is a variable in the outline, a nested struct a struct" {
     var fixture: Fixture = undefined;
     try fixture.init();
