@@ -511,8 +511,9 @@ fn exec_input(check: *const Check, arena: Allocator, argv: []const []const u8, d
         .options = .{ .argv = argv, .cwd = dir, .env = check.env, .stdin = stdin, .capture_max = OUTPUT_BYTES_MAX },
     }, &missing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.CapabilityMissing, error.PathUnresolved =>
-            return .{ .failure = "the sandbox cannot start the checker" },
+        error.CapabilityMissing, error.PathUnresolved => {
+            return .{ .failure = "the sandbox cannot start the checker" };
+        },
     };
     const output = Child.run_controlled(arena, check.io, check.clock, options, timeout_ns, stop) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

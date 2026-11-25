@@ -1143,10 +1143,6 @@ pub fn run(
         folders.home,
         init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "",
     );
-    var claude_profile: ?Profile = if (session_tools.start_profile()) |profile|
-        claude_settings.sandbox_profile(profile, claude_own)
-    else
-        null;
     const effects = safe_root.check_account_effect(init.environ_map);
     const claude_refusal = if (effects) |_| null else |err| safe_root.describe(err);
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
@@ -1158,10 +1154,12 @@ pub fn run(
             arena,
             &.{ session_folder, claude_module.SETTINGS_FILE },
         ),
-        .sandbox = .{
-            .guard = &session_tools.guard,
-            .profile = if (claude_profile) |*profile| profile else null,
-        },
+        .sandbox = .init(
+            &session_tools.guard,
+            &session_tools.profiles[0],
+            claude_own,
+            session_tools.sandbox.procs_switch(),
+        ),
         .secrets = &secrets.known,
         .secrets_refresh = secrets.refresher(),
         .default_model = init.environ_map.get("YMIR_MODEL") orelse "",

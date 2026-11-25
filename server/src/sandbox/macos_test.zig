@@ -127,7 +127,8 @@ test "sandbox macos: resolve the agent link before the listener starts" {
         .sockets_deny = &.{try std.fs.path.join(arena, &.{ f.root, "link" })},
         .net = .{ .mode = .on },
     });
-    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ f.root, "agent" }), p.sockets_deny[0]);
+    const target = try std.fs.path.join(arena, &.{ f.root, "agent" });
+    try testing.expectEqualStrings(target, p.sockets_deny[0]);
     const unix = @import("../loop/unix_socket.zig");
     const fd = try unix.listen(try arena.print(".zig-cache/tmp/{s}/root/agent", .{f.tmp.sub_path}));
     defer @import("../loop/fd.zig").close(fd);
