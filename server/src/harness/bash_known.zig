@@ -1011,7 +1011,12 @@ pub const DiagnosticLines = struct {
     errors: u32 = 0,
     warnings: u32 = 0,
 
-    pub fn feed(d: *DiagnosticLines, gpa: Allocator, bytes: []const u8, final: bool) !void {
+    pub fn feed(
+        d: *DiagnosticLines,
+        gpa: Allocator,
+        bytes: []const u8,
+        final: bool,
+    ) Allocator.Error!void {
         if (d.errors >= ERRORS_MAX) return;
         var rest = bytes;
         while (rest.len != 0) {
@@ -1026,7 +1031,7 @@ pub const DiagnosticLines = struct {
         if (final) try d.finish(gpa);
     }
 
-    fn finish(d: *DiagnosticLines, gpa: Allocator) !void {
+    fn finish(d: *DiagnosticLines, gpa: Allocator) Allocator.Error!void {
         const line = d.line.items;
         defer d.line.clearRetainingCapacity();
         if (std.mem.startsWith(u8, line, "error") or std.mem.startsWith(u8, line, "warning")) {

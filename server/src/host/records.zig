@@ -73,22 +73,29 @@ pub fn finish(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) void {
     groups.sweep(io, dir);
 }
 
-/// At most one scan runs. A reap during a scan requests another pass. Only the host
-/// thread calls `soon` and `join`; the state and the immutable arguments cross threads.
+/// One bounded scan per job. Only the host thread writes pending or owns the thread handle.
 pub const Reaper = struct {
-    const State = enum(u8) { idle, busy, again };
-    state: std.atomic.Value(State) = .init(.idle),
+    busy: std.atomic.Value(bool) = .init(false),
+    pending: bool = false,
     thread: ?std.Thread = null,
 
     pub fn soon(r: *Reaper, io: std.Io, dir: []const u8) void {
         if (dir.len == 0) return;
-        if (r.state.swap(.again, .acq_rel) != .idle) return;
+        r.pending = true;
+        r.schedule(io, dir);
+    }
+
+    /// Called between host dispatches, including the periodic idle check.
+    pub fn schedule(r: *Reaper, io: std.Io, dir: []const u8) void {
+        if (!r.pending or r.busy.load(.acquire)) return;
         r.join();
+        r.busy.store(true, .release);
         r.thread = std.Thread.spawn(.{}, run, .{ r, io, dir }) catch |err| {
-            r.state.store(.idle, .release);
+            r.busy.store(false, .release);
             std.log.warn("host: cannot start the orphan sweep: {t}", .{err});
             return;
         };
+        r.pending = false;
     }
 
     pub fn join(r: *Reaper) void {
@@ -97,10 +104,32 @@ pub const Reaper = struct {
     }
 
     fn run(r: *Reaper, io: std.Io, dir: []const u8) void {
-        while (true) {
-            r.state.store(.busy, .release);
-            groups.sweep(io, dir);
-            if (r.state.cmpxchgStrong(.busy, .idle, .acq_rel, .acquire) == null) return;
-        }
+        defer r.busy.store(false, .release);
+        groups.sweep(io, dir);
     }
 };
+
+test "host records: a pending reap starts a separate scan" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    var r: Reaper = .{};
+    defer r.join();
+    // Model a pass that has not returned yet. Reap requests cannot start another thread.
+    r.busy.store(true, .release);
+    r.soon(io, dir);
+    r.soon(io, dir);
+    try testing.expect(r.thread == null);
+    try testing.expect(r.pending);
+    r.busy.store(false, .release);
+    r.schedule(io, dir);
+    try testing.expect(r.thread != null);
+    try testing.expect(!r.pending);
+    r.join();
+    try testing.expect(!r.busy.load(.acquire));
+    r.schedule(io, dir);
+    try testing.expect(r.thread == null);
+}

@@ -484,6 +484,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         }
         flush_all(&h);
         if (h.stopping) break;
+        h.reaper.schedule(h.io, h.config.records_dir);
     }
 
     // Shutdown: no new client; the clients close; the runners read EOF and exit; a runner
