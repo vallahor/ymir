@@ -87,6 +87,7 @@ pub const Writer = struct {
     gpa: std.mem.Allocator,
     db: Db,
     writer_lock: lock.WriterLock,
+    statements: std.EnumArray(AppendStatement, ?sqlite.Statement) = .initFill(null),
     /// The last stored seq: the next durable event gets `last_seq + 1`.
     last_seq: i64,
     /// `meta.created` (unix ms) and `meta.title` (owned).
@@ -95,6 +96,23 @@ pub const Writer = struct {
     /// The params object of the last appended event (see `params_json`).
     params: std.Io.Writer.Allocating,
     scratch: std.Io.Writer.Allocating,
+
+    const AppendStatement = enum { top, event, item };
+
+    fn prepare(
+        writer: *Writer,
+        which: AppendStatement,
+        sql: [:0]const u8,
+    ) sqlite.Error!sqlite.Statement {
+        const slot = writer.statements.getPtr(which);
+        if (slot.* == null) slot.* = try writer.db.prepare(sql);
+        return slot.*.?;
+    }
+
+    fn release(statement: sqlite.Statement) void {
+        statement.reset();
+        statement.clear_bindings();
+    }
 
     /// Opens the session at `path` for writing: makes its folder, takes the writer lock
     /// (no wait: `error.Busy`), opens or creates the file, writes the meta row of a new
@@ -160,6 +178,9 @@ pub const Writer = struct {
 
     /// Writes the last appends, releases the writer lock and frees everything.
     pub fn close(writer: *Writer) void {
+        for (&writer.statements.values) |*slot| {
+            if (slot.*) |*statement| statement.finalize();
+        }
         writer.db.close();
         writer.writer_lock.release();
         writer.gpa.free(writer.title);
@@ -186,7 +207,14 @@ pub const Writer = struct {
         errdefer writer.db.rollback();
         // Another writer cannot hold the lock, but a seq past `last_seq` (a file changed
         // while no runner held it) must not break the insert.
-        const top = seq_max(writer.db) catch return error.Store;
+        const top = top: {
+            const query = writer.prepare(.top, "SELECT COALESCE(MAX(seq), 0) FROM event") catch
+                return error.Store;
+            defer release(query);
+            const has_row = query.step() catch return error.Store;
+            assert(has_row);
+            break :top query.column_int(0);
+        };
         const seq = @max(writer.last_seq, top) + 1;
         event.seq = seq;
         writer.params.clearRetainingCapacity();
@@ -217,9 +245,9 @@ pub const Writer = struct {
     fn insert_event(writer: *Writer, seq: i64, at_ms: i64, event: EventFields) !void {
         writer.scratch.clearRetainingCapacity();
         if (event.author) |author| try codec.encode(&writer.scratch.writer, author);
-        var statement = try writer.db.prepare("INSERT INTO event (seq, type, turn, item, " ++
+        const statement = try writer.prepare(.event, "INSERT INTO event (seq, type, turn, item, " ++
             "author, at, data) VALUES (?, ?, ?, ?, ?, ?, ?)");
-        defer statement.finalize();
+        defer release(statement);
         try statement.bind_int(1, seq);
         try statement.bind_text(2, @tagName(event.type));
         try statement.bind_text(3, event.turn orelse "");
@@ -231,10 +259,11 @@ pub const Writer = struct {
     }
 
     fn insert_item(writer: *Writer, seq: i64, id: []const u8, kind: protocol.ItemKind) !void {
-        var statement = try writer.db.prepare(
+        const statement = try writer.prepare(
+            .item,
             "INSERT OR REPLACE INTO item (id, seq, kind, data) VALUES (?, ?, ?, ?)",
         );
-        defer statement.finalize();
+        defer release(statement);
         try statement.bind_text(1, id);
         try statement.bind_int(2, seq);
         try statement.bind_text(3, @tagName(kind));
