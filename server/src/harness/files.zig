@@ -1507,7 +1507,7 @@ fn walk_until(
     while (stack.pop()) |pending| {
         try stop.check();
         opened += 1;
-        if (opened > WALK_FOLDERS_MAX) {
+        if (opened > WALK_FOLDERS_MAX or visited == WALK_FILES_MAX) {
             result.truncated = true;
             break;
         }
@@ -1536,7 +1536,7 @@ fn walk_until(
             try stop.check();
             if (visited == WALK_FILES_MAX) {
                 result.truncated = true;
-                return result;
+                break;
             }
             visited += 1;
             if (rules.env_file(entry.name)) continue;
@@ -1599,6 +1599,7 @@ fn walk_until(
             }
             try result.files.append(arena, try join_relative(arena, relative, name));
         }
+        if (result.truncated) break;
         // Reverse order on the stack: the first name comes out first.
         var index = folders.items.len;
         while (index > 0) {
@@ -5055,6 +5056,21 @@ test "harness files: the folded miss hint uses the answering line search once" {
         try testing.expect(calls.next() == null);
         try fixture.tmp.dir.deleteFile(io, "calls");
     }
+}
+
+test "harness files: find lists admitted files at the visit limit" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    for (0..WALK_FILES_MAX + 1) |i| try fixture.put(try arena.print("file{d:0>5}", .{i}), "");
+    const found = try fixture.search(find, "{\"pattern\":\"*\",\"limit\":1}", false);
+    const header = "summary: 50000 files in 1 folder\n" ++
+        "shown: 1 of 50000 files (limit=50000 shows all)\n\"./\"[1]: ";
+    const note = "\nnote: the search stopped at 50000 files\n";
+    // Directory order is unspecified. Only one file can be outside the visit limit.
+    if (!std.mem.eql(u8, header ++ "file00000" ++ note, found.text))
+        try testing.expectEqualStrings(header ++ "file00001" ++ note, found.text);
 }
 
 test "harness files: refused directory entries consume the visit budget" {
