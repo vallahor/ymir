@@ -3748,8 +3748,10 @@ fn decisions(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
-    const args = parse_args(DecisionsArgs, arena, args_json) catch |err|
-        return bad_args(arena, .decisions, err);
+    const args = decisions_args(arena, args_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotJson => return .{ .text = "Invalid decisions arguments.", .failed = true },
+    };
     if (args.query.len > ymir_db_module.MEMORY_QUERY_BYTES_MAX)
         return .{ .text = "Query exceeds 256 bytes.", .failed = true };
     const cwd = coordination.coordinator.caller.cwd;
@@ -3802,6 +3804,51 @@ fn decisions(
         writer.writeAll(row) catch return error.OutOfMemory;
     }
     return .{ .text = output.written() };
+}
+
+/// The decisions fields, read as the reference reads them (ask.odin `decisions`, with its
+/// `jstr` and `jint`): a string field of another JSON type is "" (query: all answers; id: no
+/// id), an integer field of another type is 0 (limit: the default), a number with a fraction is
+/// cut to its integer part. Unknown fields and input that is not an object give the defaults.
+fn decisions_args(
+    arena: Allocator,
+    args_json: []const u8,
+) error{ OutOfMemory, NotJson }!DecisionsArgs {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NotJson,
+        };
+    const object = switch (value) {
+        .object => |object| object,
+        else => return .{},
+    };
+    return .{
+        .query = text_field(object, "query"),
+        .limit = integer_field(object, "limit"),
+        .id = text_field(object, "id"),
+        .offset = integer_field(object, "offset"),
+    };
+}
+
+/// A string field; "" for a missing field or another JSON type.
+fn text_field(object: std.json.ObjectMap, name: []const u8) []const u8 {
+    const value = object.get(name) orelse return "";
+    return switch (value) {
+        .string => |text| text,
+        .null, .bool, .integer, .float, .number_string, .array, .object => "",
+    };
+}
+
+/// An integer field; a fraction is cut, a number past the i64 range is clamped; 0 for a
+/// missing field or another JSON type.
+fn integer_field(object: std.json.ObjectMap, name: []const u8) i64 {
+    const value = object.get(name) orelse return 0;
+    return switch (value) {
+        .integer => |number| number,
+        .float => |number| std.math.lossyCast(i64, number),
+        .null, .bool, .number_string, .string, .array, .object => 0,
+    };
 }
 
 fn decision_original(
@@ -6408,6 +6455,90 @@ test "runner coordination: read_link and decisions calls are trace rows, also wh
             "net: no file changed\nverified: none in this run",
         decided.text,
     );
+}
+
+test "runner coordination: decisions reads a field of another JSON type as the reference does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][256]u8 = undefined;
+    var files: [3][:0]const u8 = undefined;
+    for (&buffers, &files, [_][]const u8{ "project", "planner", "ymir" }) |*buffer, *path, name| {
+        path.* = try std.mem.printSentinel(
+            buffer,
+            ".zig-cache/tmp/{s}/{s}.db",
+            .{ &tmp.sub_path, name },
+            0,
+        );
+    }
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, files[0], .read_write, &refusal);
+    defer db.close();
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, system_clock.clock(), .{
+        .project_db = files[0],
+        .planner_db = files[1],
+        .ymir_db = files[2],
+        .caller = .{ .id = "yw_1", .session = "s_1", .cwd = "/p" },
+        .reply_timeout_ms = 100,
+    });
+    defer coordination.deinit();
+    const now = coordination.clock.wall_ms();
+    for ([_][]const u8{ "sqlite", "postgres" }, 0..) |answer, n| {
+        try ymir_db_module.ask_log_put(coordination.ymir_db.?, .{
+            .at = now - @as(i64, @intCast(n)),
+            .cwd = "/p",
+            .key = answer,
+            .question = "Which db?",
+            .answer = answer,
+        }, "s_seed");
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all = (try decisions(&coordination, arena, "{}")).text;
+    try testing.expect(std.mem.find(u8, all, "returned=2;") != null);
+    const one = (try decisions(&coordination, arena, "{\"limit\":1}")).text;
+    const Case = struct { input: []const u8, want: []const u8 };
+    for ([_]Case{
+        // query: a number or null is no query, so every answer matches.
+        .{ .input = "{\"query\":5}", .want = all },
+        .{ .input = "{\"query\":null}", .want = all },
+        // limit: a string is the default; a fraction is cut.
+        .{ .input = "{\"limit\":\"x\"}", .want = all },
+        .{ .input = "{\"limit\":1.9}", .want = one },
+        // id: a number is no id, so the call searches.
+        .{ .input = "{\"id\":5}", .want = all },
+    }) |case| {
+        errdefer std.debug.print("input: {s}\n", .{case.input});
+        const result = try decisions(&coordination, arena, case.input);
+        try testing.expectEqualStrings(case.want, result.text);
+    }
+    // An unknown field changes nothing; a filter still filters.
+    const postgres = (try decisions(&coordination, arena, "{\"query\":\"postgres\"}")).text;
+    try testing.expect(std.mem.find(u8, postgres, "returned=1;") != null);
+    try testing.expectEqualStrings(
+        postgres,
+        (try decisions(&coordination, arena, "{\"query\":\"postgres\",\"extra\":[1]}")).text,
+    );
+    // offset: a string is 0, the first page.
+    const found = try ymir_db_module.memory_find(coordination.ymir_db.?, arena, "/p", "", 1);
+    const id = found.entries[0].id;
+    const page = (try decisions(&coordination, arena, try arena.print(
+        "{{\"id\":\"{s}\"}}",
+        .{id},
+    ))).text;
+    try testing.expect(std.mem.find(u8, page, "next=") != null);
+    try testing.expectEqualStrings(page, (try decisions(&coordination, arena, try arena.print(
+        "{{\"id\":\"{s}\",\"offset\":\"x\"}}",
+        .{id},
+    ))).text);
+    // Input that is not JSON: the reference text.
+    const bad = try decisions(&coordination, arena, "{");
+    try testing.expectEqualStrings("Invalid decisions arguments.", bad.text);
+    try testing.expect(bad.failed);
 }
 
 test "runner coordination: done{} gives git facts and red-green evidence to the model" {
