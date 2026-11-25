@@ -240,7 +240,9 @@ fn refusal_text(
     var text: std.Io.Writer.Allocating = .init(arena);
     const w = &text.writer;
     w.print("{s}: ", .{path}) catch return error.OutOfMemory;
-    layers.write_refusal(w, layer, key, check) catch return error.OutOfMemory;
+    if (check == .bad_value and table.is_own_key(key)) {
+        w.print("{s}: not stored (Bad_Value)", .{key}) catch return error.OutOfMemory;
+    } else layers.write_refusal(w, layer, key, check) catch return error.OutOfMemory;
     return text.written();
 }
 
@@ -411,15 +413,17 @@ pub fn write(
     pairs: []const Pair,
 ) Error!?[]const u8 {
     for (pairs) |pair| {
-        const check = try layers.write_check(arena, layer, pair.key, pair.value);
+        const check: layers.WriteCheck = if (table.is_own_key(pair.key))
+            .bad_value
+        else
+            try layers.write_check(arena, layer, pair.key, pair.value);
         if (check != .ok) return try refusal_text(arena, path, layer, pair.key, check);
     }
     var compact_pairs: std.ArrayList(Pair) = .empty;
     for (pairs) |pair| {
-        // write_check proved the text is JSON.
         const value = if (pair.value) |text| compact(arena, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => unreachable,
+            else => return try refusal_text(arena, path, layer, pair.key, .bad_value),
         } else null;
         try compact_pairs.append(arena, .{ .key = pair.key, .value = value });
     }
@@ -665,6 +669,30 @@ test "settings files: layers and precedence" {
     try testing.expectEqualStrings("{\"k\":[1,2]}", loaded.stack.get(.global).get("x").?);
     try testing.expectEqual(@as(usize, 0), loaded.stack.get(.session).members.len);
     try testing.expectEqual(@as(u64, 0), loaded.stamps.get(.session).size);
+}
+
+test "settings files: worker context survives reopen without setting the global scope" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    const session_file = ".ymir/local/runs/yw_worker/settings.json";
+    const global_file = "global/settings.json";
+    const worker: Files = .{ .global = global_file, .session = session_file };
+    const setting: Pair = .{ .key = "context", .value = "{\"at\":190000,\"keep\":120000}" };
+    const refusal = try write(arena, io, tmp.dir, session_file, .session, &.{setting});
+    try testing.expectEqual(null, refusal);
+    _ = memory.reset(.free_all);
+    const loaded = try load(arena, io, tmp.dir, worker, .{ .trusted = null });
+    try testing.expectEqual(0, loaded.bad.len);
+    try testing.expectEqual(190_000, try layers.context_at(arena, &loaded.stack));
+    try testing.expectEqual(120_000, try layers.context_keep(arena, &loaded.stack));
+    const global = try load(arena, io, tmp.dir, .{ .global = global_file }, .untrusted);
+    try testing.expectEqual(0, try layers.context_at(arena, &global.stack));
+    try testing.expectEqual(0, try layers.context_keep(arena, &global.stack));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, global_file, .{}));
 }
 
 test "settings files: write keeps the other keys" {

@@ -526,7 +526,10 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     // A worker's result: the same call as done{}, under the name the report nudge gives.
     .report = .{
-        .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green" },
+        .fields = &.{
+            "status",           "summary", "text", "checks", "issues", "not_checked", "red_green",
+            "red_green_verify",
+        },
         .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
@@ -1117,7 +1120,7 @@ fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
         .review => &.{.{ .field = "verdict" }},
         .msg => &.{.{ .field = "text" }},
         .query => &.{.{ .field = "from" }},
-        .done => &.{.{ .field = "status" }},
+        .done, .report => &.{.{ .field = "status" }},
         // schema=true lists the tables and needs no query.
         .db => if (value.truthy(get(ev, t, "schema")))
             &.{}
@@ -1156,13 +1159,23 @@ fn fail_at(
     args: anytype,
 ) LuaFailure {
     const problem = try ev.arena.print(format, args);
-    // done{}'s field errors end with its whole form, as the reference's report_as gives them.
-    const msg = if (helper == .done)
-        try std.mem.concat(ev.arena, u8, &.{ problem, "\nform: ", DONE_FORM })
+    // done{}'s and report{}'s field errors end with the whole form, as the reference's
+    // report_as gives them.
+    const form: ?[]const u8 = switch (helper) {
+        .done => DONE_FORM,
+        .report => REPORT_FORM,
+        else => null,
+    };
+    const msg = if (form) |whole|
+        try std.mem.concat(ev.arena, u8, &.{ problem, "\nform: ", whole })
     else
         problem;
     return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
 }
+
+const REPORT_FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+    "checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, " ++
+    "issues={\"...\"}, not_checked={\"...\"}}";
 
 const DONE_FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
     "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
@@ -1301,7 +1314,15 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         .brief_of, .worker_activity, .plan_create, .worker_start, .decision, .step_done => return reference_coordination_fields(ev, helper, given),
         else => {},
     }
-    if (given.kind == .nil and helper == .db) return eval.throw(ev, DB_NEEDS_SQL);
+    if (helper == .db) switch (given.kind) {
+        .nil => return eval.throw(ev, DB_NEEDS_SQL),
+        .bool => return eval.throw(ev, if (value.truthy(given))
+            "attempt to index a boolean value (local 'a')"
+        else
+            DB_NEEDS_SQL),
+        .int, .float => return eval.throw(ev, "attempt to index a number value (local 'a')"),
+        else => {},
+    };
     if (!is_table(ev, given)) return given;
     if (helper == .claim and at(ev, given.u.t, 1).kind != .nil) return given;
     const copy = try new_table(ev);
@@ -1318,6 +1339,7 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
+    if (helper == .db) try db_aliases(ev, copy);
     const input = value.table_value(copy);
     if (helper == .worker and get(ev, copy, "action").kind == .nil and
         get(ev, copy, "steer").kind == .nil) return value.table_value((try check_named_form(
@@ -1328,6 +1350,7 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         .{
             .fields = &WORKER_FIELDS,
             .field_text = "id, cancel, model, effort, brief",
+            .required = &.{.{ .field = "id" }},
             .custom_fields = true,
         },
     )).table);
@@ -1337,11 +1360,48 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         }
     }
     const named = try check_named(ev, helper, input, ev.builtin_lua);
+    if (helper == .transcript) try transcript_limit(ev, named);
     return value.table_value(named);
+}
+
+/// transcript's row count is `last or limit`: a number or a numeric string, else the arithmetic
+/// error that `limit + 1` gives. A false last or limit is no value.
+fn transcript_limit(ev: *Eval, t: TableId) LuaFailure!void {
+    if (!value.truthy(get(ev, t, "last"))) try put(ev, t, "last", NIL);
+    if (!value.truthy(get(ev, t, "limit"))) try put(ev, t, "limit", NIL);
+    const key = if (get(ev, t, "last").kind == .nil) "limit" else "last";
+    const given = get(ev, t, key);
+    if (given.kind == .nil) return;
+    const number = value.to_number(&ev.o, given) orelse return eval.throw(ev, try ev.arena.print(
+        "attempt to perform arithmetic on a {s} value (local 'limit')",
+        .{value.type_name(given)},
+    ));
+    try put(ev, t, key, if (number.kind == .float) num_value(number.u.f) else number);
 }
 
 const DB_NEEDS_SQL = "db: sql is required (one SELECT, or schema=true); " ++
     "fields: name, sql, args, limit, schema";
+
+/// db{"SELECT ..."} gives sql; query= and q= are sql, db= is name, params= is args.
+fn db_aliases(ev: *Eval, t: TableId) LuaFailure!void {
+    if (at(ev, t, 1).kind != .nil and get(ev, t, "sql").kind == .nil) {
+        try put(ev, t, "sql", at(ev, t, 1));
+        try set_at(ev, t, 1, NIL);
+    }
+    const aliases = [_]struct { field: []const u8, names: []const []const u8 }{
+        .{ .field = "sql", .names = &.{ "query", "q" } },
+        .{ .field = "name", .names = &.{"db"} },
+        .{ .field = "args", .names = &.{"params"} },
+    };
+    for (aliases) |alias| {
+        for (alias.names) |name| {
+            const given = get(ev, t, name);
+            if (given.kind == .nil) continue;
+            if (get(ev, t, alias.field).kind == .nil) try put(ev, t, alias.field, given);
+            try put(ev, t, name, NIL);
+        }
+    }
+}
 
 /// One call of a native helper.
 const Call = struct {
@@ -2754,7 +2814,12 @@ const WhereDef = struct {
 /// outside every definition. max: the definitions listed (20 by default).
 fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const t = try structure_args(c, lib.arg(args, 0));
+    // where("text") is where{text="text"}.
+    const given = lib.arg(args, 0);
+    const t = try structure_args(
+        c,
+        if (given.kind == .string) try wrapped(ev, given, "text", null) else given,
+    );
     const needle = try c.required(t, "text");
     if (needle.kind != .string or needle.n == 0) return c.fail(WHERE_TEXT_ERROR);
     const max_value = get(ev, t, "max");
@@ -3494,11 +3559,11 @@ fn lua_runner(
         try strings_into(ev, &items, if (list.kind == .nil) a else list);
         try strings_into(ev, &names, get(ev, checked, "names"));
         seconds = get(ev, checked, "seconds");
-    } else if (a.kind != .nil) {
-        return c.failf(
-            "{s}: a {s} name or a table of fields; fields: {s}",
-            .{ c.name(), list_key, FIELD_TEXT.get(c.helper) },
-        );
+    } else if (value.truthy(a)) {
+        return eval.throw(ev, try ev.arena.print(
+            "attempt to index a {s} value (local 'a')",
+            .{value.type_name(a)},
+        ));
     }
     const result = try run_runner(c, kind, items.items, names.items, seconds);
     return lib.ret1(ev, text_result(ev, result));
@@ -4048,17 +4113,23 @@ fn lua_gate(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const c: Call = .of(ev, f);
     const given = lib.arg(args, 0);
     const t = if (given.kind == .nil) try new_table(ev) else try c.named(given);
-    const seconds = get(ev, t, "seconds");
-    if (seconds.kind != .nil and number_of(seconds) == null) return c.fail(
-        "gate: seconds is a number of seconds",
-    );
+    // A false seconds or wait is no value, as `a.seconds or 600` takes it.
+    const seconds = truthy_or_nil(get(ev, t, "seconds"));
     c.context.checks = try c.context.checks.reread(ev.arena);
-    const wait = number_of(either(get(ev, t, "wait"), value.int_value(GATE_WAIT_SECONDS))) orelse
-        return c.fail("gate: wait is a number of seconds (150)");
+    const wait_given = either(get(ev, t, "wait"), value.int_value(GATE_WAIT_SECONDS));
+    const wait: ?f64 = if (value.to_number(&ev.o, wait_given)) |n| number_of(n) else null;
     const list = try gate_list(c, seconds);
     if (list.len == 0) return c.fail(NO_GATE);
     const job = get(ev, t, "job");
-    if (value.truthy(job)) return gate_job(c, job, wait, list, 0);
+    if (value.truthy(job)) return gate_job(c, job, wait orelse
+        return wait_error(c, wait_given), list, 0);
+    // A command step adds its seconds to the job's limit: they must be a number.
+    if (seconds.kind != .nil and value.to_number(&ev.o, seconds) == null) {
+        for (list) |s| if (s.runner == null) return eval.throw(
+            ev,
+            "attempt to perform arithmetic on a non-number value (field 'seconds')",
+        );
+    }
     var limit: i64 = 0;
     for (list) |s| limit +|= s.seconds;
     if (c.context.log_dir.len == 0) {
@@ -4074,7 +4145,20 @@ fn lua_gate(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         "gate: the background job did not start: {s}",
         .{try text_of(ev, try get_field(ev, b, "text"))},
     );
-    return gate_job(c, id, wait, list, 1);
+    return gate_job(c, id, wait orelse return wait_error(c, wait_given), list, 1);
+}
+
+/// gate's error when wait is no number: the job polls with math.min(wait, 120).
+fn wait_error(c: Call, wait: Value) LuaFailure![]const Value {
+    return eval.throw(c.ev, try c.ev.arena.print(
+        "bad argument #1 to 'min' (number expected, got {s})",
+        .{value.type_name(wait)},
+    ));
+}
+
+/// The value, or nil when it is false.
+fn truthy_or_nil(v: Value) Value {
+    return if (value.truthy(v)) v else NIL;
 }
 
 /// A gate command that is not a runner (a build): longer than bash's default.
@@ -4122,7 +4206,14 @@ fn num_value(x: f64) Value {
 /// a shell command named by its program (or a shell's script).
 fn gate_list(c: Call, seconds: Value) LuaFailure![]const GateStep {
     const ev = c.ev;
-    const given: ?i64 = if (number_of(seconds)) |s| @intFromFloat(@ceil(@max(s, 0))) else null;
+    // A command takes seconds as tonumber does; a runner takes a number's whole part when it is
+    // positive, else its own timeout.
+    const number = value.to_number(&ev.o, seconds) orelse NIL;
+    const given: ?i64 = if (number_of(number)) |s| @intFromFloat(@ceil(@max(s, 0))) else null;
+    const runner_given: ?i64 = if (number_of(seconds)) |s|
+        (if (s >= 1) @as(i64, @intFromFloat(@trunc(s))) else null)
+    else
+        null;
     var list: std.ArrayList(GateStep) = .empty;
     for (c.context.checks.gate) |g| {
         if (std.meta.stringToEnum(checks_config.Kind, g)) |kind| {
@@ -4142,7 +4233,7 @@ fn gate_list(c: Call, seconds: Value) LuaFailure![]const GateStep {
                     .name = g,
                     .command = try checks_config.words(ev.arena, r, &.{}, &.{}),
                     .runner = kind,
-                    .seconds = given orelse default_s,
+                    .seconds = runner_given orelse default_s,
                 },
             );
             continue;
@@ -4624,7 +4715,7 @@ fn first_word(s: []const u8) ?[]const u8 {
 
 const Step = struct { name: []const u8, command: []const u8, seconds: Value };
 
-/// One step of steps: "command", {name, command}, {command} or {name=, run= or command=}.
+/// One step of steps: "command", {name, command}, {command} or {name=, command=, run= or cmd=}.
 fn step_of(ev: *Eval, s: Value) Allocator.Error!?Step {
     if (s.kind == .string) {
         const command = try text_of(ev, s);
@@ -4637,7 +4728,9 @@ fn step_of(ev: *Eval, s: Value) Allocator.Error!?Step {
     if (!is_table(ev, s)) return null;
     const t = s.u.t;
     var name = either(get(ev, t, "name"), at(ev, t, 1));
-    var command = either(either(get(ev, t, "run"), get(ev, t, "command")), at(ev, t, 2));
+    // The reference order: command, run, cmd, then the second value.
+    const named = either(either(get(ev, t, "command"), get(ev, t, "run")), get(ev, t, "cmd"));
+    var command = either(named, at(ev, t, 2));
     var command_text = try text_of(ev, command);
     var name_text = try text_of(ev, name);
     if (command.kind == .nil and at(ev, t, 2).kind == .nil and at(ev, t, 1).kind == .string) {

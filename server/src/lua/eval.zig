@@ -237,6 +237,9 @@ pub const Eval = struct {
     outputs: u32 = 0,
     /// json.null (json.zig): json.encode writes it as null.
     json_null: TableId = .none,
+    /// The longest string, key and JSON text of json.encode and json.decode. An embedder
+    /// raises it for one run (a plugin's provider request, which holds a request body).
+    json_text_max_mib: u32 = json.TEXT_MAX_MIB,
     /// json.encode's text and the keys of the objects it writes, reused by every call
     ///.
     json_buf: std.ArrayList(u8) = .empty,

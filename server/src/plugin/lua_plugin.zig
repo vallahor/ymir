@@ -49,6 +49,9 @@ calls_max: u32 = CALLS_MAX,
 
 /// The live memory of one invoke.
 pub const MEM_LIMIT: usize = 64 << 20;
+/// The live memory that a provider request invoke adds to `mem_limit`: the input, the output
+/// and the request body's copies in between.
+pub const MEM_PROVIDER_CALL_BYTES: usize = 2 * Plugin.PROVIDER_CALL_BYTES_MAX;
 /// The harness calls of one invoke.
 pub const CALLS_MAX: u32 = 256;
 /// The most bytes of an entry chunk.
@@ -149,27 +152,46 @@ fn invoke_erased(
     arena: Allocator,
     operation: []const u8,
     input: []const u8,
+    payload: Plugin.Payload,
 ) Allocator.Error!Outcome {
     const lua: *LuaPlugin = @ptrCast(@alignCast(context));
-    return lua.invoke(arena, operation, input);
+    return lua.invoke_payload(arena, operation, input, payload);
 }
 
-/// One call: the entry runs, then its dispatch function with the operation, the input and
-/// the configuration. Texts live in `arena`.
+/// One call with the standard limit.
 pub fn invoke(
     lua: *LuaPlugin,
     arena: Allocator,
     operation: []const u8,
     input: []const u8,
 ) Allocator.Error!Outcome {
+    return lua.invoke_payload(arena, operation, input, .standard);
+}
+
+/// One call: the entry runs, then its dispatch function with the operation, the input and
+/// the configuration. The output is at most the limit of `payload`. Texts live in `arena`.
+pub fn invoke_payload(
+    lua: *LuaPlugin,
+    arena: Allocator,
+    operation: []const u8,
+    input: []const u8,
+    payload: Plugin.Payload,
+) Allocator.Error!Outcome {
     var call: Invocation = .{
         .plugin = lua,
         .arena = arena,
         .operation = operation,
         .input = input,
+        .payload = payload,
     };
     const host: lua_host.Host = .{ .ctx = &call, .vtable = &HOST_VTABLE };
-    const end = lua.kept.run(host, &call, lua.mem_limit, dispatch) catch |err| switch (err) {
+    // A provider request holds the request body several times: as the input, decoded, mapped
+    // and encoded. The limit is a bound on the run arena, not a reserve.
+    const mem_limit = switch (payload) {
+        .standard => lua.mem_limit,
+        .provider_call => lua.mem_limit + MEM_PROVIDER_CALL_BYTES,
+    };
+    const end = lua.kept.run(host, &call, mem_limit, dispatch) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         // The engine reports a Lua error as an error output.
         error.LuaError => unreachable,
@@ -289,6 +311,7 @@ const Invocation = struct {
     arena: Allocator,
     operation: []const u8,
     input: []const u8,
+    payload: Plugin.Payload,
     result: ?[]const u8 = null,
     err: []const u8 = "",
     log: std.ArrayList(u8) = .empty,
@@ -365,6 +388,7 @@ fn setup(ev: *Eval) LuaFailure!void {
 fn dispatch(ev: *Eval, results: []const Value) LuaFailure!void {
     const call = invocation_of(ev);
     const entry = if (results.len > 0) results[0] else NIL;
+    ev.json_text_max_mib = call.payload.bytes_max() >> 20;
     if (entry.kind != .function)
         return eval.throw(ev, "the plugin's entry returns no function(operation, input, config)");
     const args = [_]Value{
@@ -376,8 +400,9 @@ fn dispatch(ev: *Eval, results: []const Value) LuaFailure!void {
     if (returned.kind != .string)
         return eval.throw(ev, "the plugin's dispatch function returns no JSON text");
     const text = value.as_str(&ev.o, returned);
-    if (text.len > Plugin.PAYLOAD_BYTES_MAX)
-        return eval.throw(ev, "the plugin's output is over 1 MiB");
+    if (text.len > call.payload.bytes_max()) return eval.throw(ev, switch (call.payload) {
+        inline else => |tag| "the plugin's output is over " ++ comptime tag.limit_text(),
+    });
     call.result = try call.arena.dupe(u8, text);
 }
 
@@ -675,6 +700,50 @@ test "lua plugin: the dispatch function gets the operation, the input and the co
         "return function(op, input, config) return op .. '|' .. input .. '|' .. config end";
     const outcome = try invoke_test(arena.allocator(), source, "{\"a\":1}", null, "register", "{}");
     try testing.expectEqualStrings("register|{}|{\"a\":1}", outcome.text);
+}
+
+test "lua plugin: a provider request hook maps a request body of 16 MiB" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\return function(op, input, config)
+        \\  local built = ymir.json.decode(input).built
+        \\  local body = ymir.json.decode(built.body)
+        \\  body.mapped = true
+        \\  return ymir.json.encode({url = built.url, headers = ymir.json.array({}),
+        \\    body = ymir.json.encode(body)})
+        \\end
+    ;
+    // 8 MiB of quotes: a body of 16 MiB, and an input of 32 MiB, as JSON escapes them.
+    const text = try arena.allocator().alloc(u8, 8 << 20);
+    @memset(text, '"');
+    const Body = struct { text: []const u8, mapped: bool = false };
+    const body = try std.json.Stringify.valueAlloc(arena.allocator(), .{ .text = text }, .{});
+    try testing.expect(body.len > 16 << 20);
+    const Built = struct { url: []const u8, body: []const u8 };
+    const input = try std.json.Stringify.valueAlloc(arena.allocator(), .{
+        .built = Built{ .url = "https://x/v1/messages", .body = body },
+    }, .{});
+    var plugin: LuaPlugin = undefined;
+    try plugin.load(testing.allocator, arena.allocator(), "plugin.lua", source, "{}", null, null);
+    defer plugin.deinit();
+    const operation = "provider.x.request";
+    const refused = try plugin.as_plugin().invoke(arena.allocator(), operation, input);
+    try testing.expectEqualStrings("the input is over 1 MiB", refused.text);
+    const outcome = try plugin.as_plugin().invoke_payload(
+        arena.allocator(),
+        operation,
+        input,
+        .provider_call,
+    );
+    try testing.expectEqualStrings("", if (outcome.is_error) outcome.text else "");
+    const Mapped = struct { body: []const u8 };
+    const mapped = try std.json.parseFromSliceLeaky(Mapped, arena.allocator(), outcome.text, .{
+        .ignore_unknown_fields = true,
+    });
+    const mapped_body = try std.json.parseFromSliceLeaky(Body, arena.allocator(), mapped.body, .{});
+    try testing.expect(mapped_body.mapped);
+    try testing.expect(std.mem.eql(u8, text, mapped_body.text));
 }
 
 test "lua plugin: an entry that returns no function fails the call" {

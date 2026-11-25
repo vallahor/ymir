@@ -106,6 +106,8 @@ pub const Project = struct {
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
     exe_len: u32 = 0,
+    /// Captured at open, consumed at first worker start, or closed at project shutdown.
+    source: ?pin_module.Source = null,
     /// The trusted and enabled plugins of the project root; their `limit` descriptors decide
     /// on the starts and usage of its runs. Open only with a state folder.
     plugins: plugin_host = undefined,
@@ -122,6 +124,12 @@ pub const Project = struct {
 };
 
 const RUNNERS: Scheduler.Runners.VTable = .{ .spawn = spawn, .kill = kill };
+
+/// Marks each slot of `table` closed. Only the `open` flag is written: `open` sets the other
+/// fields, so a slot that never opens keeps its pages untouched and out of the host's memory.
+pub fn init_table(table: []Project) void {
+    for (table) |*entry| entry.open = false;
+}
 
 /// Opens the bell and arms the slice timer. Without a bell, the slice alone reads the rows.
 pub fn start(h: *Host) void {
@@ -206,6 +214,11 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
         .cleaner = cleaner,
         .heads = heads,
     };
+    const exe = h.config.worker_exe;
+    if (exe.len != 0) project.source = pin_module.Source.open(h.io, exe) catch failed: {
+        pin_failed(exe);
+        break :failed null;
+    };
     open_plugins(h, project, root);
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
         .runners = .{ .context = project, .vtable = &RUNNERS },
@@ -226,7 +239,6 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
     ) catch |err| {
         std.log.warn("workers: the host bell row was not written: {t}", .{err});
     };
-    pin_exe(h, project, root);
     // Keep all recorded roots until startup has tried each one.
     if (mode != .recover) record_open_roots(h);
     if (project.scheduler.recover()) |_| {} else |err| std.log.warn(
@@ -288,10 +300,12 @@ fn pin_exe(h: *Host, project: *Project, root: []const u8) void {
         .state,
     ) catch return pin_failed(exe);
     defer h.gpa.free(workers_dir);
-    const stat = std.Io.Dir.cwd().statFile(h.io, exe, .{}) catch return pin_failed(exe);
+    const source = project.source.?;
+    const stat = source.image.stat;
     var id_buffer: [128]u8 = undefined;
     const id = pin_module.build_id(&id_buffer, h.config.build, stat) catch return pin_failed(exe);
     const pinned = pin_module.pin(
+        source,
         h.io,
         &project.exe,
         workers_dir,
@@ -330,6 +344,7 @@ fn close(h: *Host, project: *Project) void {
     if (h.bell) |*bell| db_module.bell_drop(project.db, bell.port()) catch |err| {
         std.log.warn("workers: the host bell row was not removed: {t}", .{err});
     };
+    if (project.source) |source| source.close(h.io);
     if (project.delete_job) |*job| job.memory.deinit();
     project.scheduler.deinit();
     if (project.plugins_open) project.plugins.deinit();
@@ -928,6 +943,11 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
         return;
     };
     const run = project.scheduler.actor.get(index);
+    if (project.source) |source| {
+        pin_exe(h, project, h.projects.items[project.index].root);
+        source.close(h.io);
+        project.source = null;
+    }
     if (project.runner_exe().len == 0) {
         proc.start_failure = .no_binary;
         proc.state = .ended;
@@ -1197,6 +1217,67 @@ fn clip(text: []const u8) []const u8 {
 }
 
 const testing = std.testing;
+
+test "workers table: every slot opens and closes again, and an index past the table does not" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var loop = try host.Loop.init(gpa, io, clock.clock(), .{});
+    defer loop.deinit();
+    var pool = try host.Pool.init(gpa, io, &loop, host.token(.pool_signal, 0, 0, 0), .{
+        .threads = 1,
+        .jobs_max = 4,
+    });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const table = try gpa.alloc(Project, host.PROJECTS_MAX);
+    defer gpa.free(table);
+    init_table(table);
+    var h: Host = undefined;
+    h = .{
+        .gpa = gpa,
+        .io = io,
+        .loop = &loop,
+        .pool = &pool,
+        .config = .{
+            .listen_dir = "",
+            .starter = .{ .context = &h, .vtable = &.{ .start = DeleteReceiver.no_start } },
+            .build = "",
+            .clock = clock.clock(),
+        },
+        .workers = table,
+        .out = .init(gpa),
+        .arena = .init(gpa),
+    };
+    defer h.arena.deinit();
+    defer h.out.deinit();
+    defer h.projects.deinit(gpa);
+    // The pool ends first: no preparation job is left when the projects close.
+    defer stop(&h);
+    defer pool.deinit();
+    for (0..host.PROJECTS_MAX + 1) |index| {
+        const root = try std.fs.path.join(arena, &.{ base, try arena.print("p{d}", .{index}) });
+        try std.Io.Dir.cwd().createDirPath(io, root);
+        try h.projects.append(gpa, .{ .root = root, .id = try arena.print("id{d}", .{index}) });
+    }
+    for (table) |*slot| try testing.expect(!slot.open);
+    // Each slot opens, closes and opens again, up to the table's limit.
+    for (0..host.PROJECTS_MAX) |index| {
+        try testing.expect(open(&h, @intCast(index), .create));
+        try testing.expect(table[index].open);
+        try testing.expectEqual(@as(u32, @intCast(index)), table[index].index);
+        close(&h, &table[index]);
+        try testing.expect(!table[index].open);
+        try testing.expect(open(&h, @intCast(index), .existing));
+    }
+    // A project past the table has no workers.
+    try testing.expect(!open(&h, host.PROJECTS_MAX, .create));
+}
+
 const DeleteReceiver = struct {
     const gpa = testing.allocator;
     const io = testing.io;

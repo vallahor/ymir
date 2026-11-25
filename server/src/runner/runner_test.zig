@@ -1281,6 +1281,65 @@ fn start_turn(runner: *Runner, id: u32) !void {
     try run_turn(runner);
 }
 
+test "runner: a policy card's Deny asks for a note, and the refusal carries the note" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"ask\":\"exec npm publish *\"}]}"},
+        .{ .project = fixture.root, .workspace = fixture.root },
+    );
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
+    defer gate.deinit();
+    fixture.fake.gate = gate.agent_gate();
+    fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"npm publish\"}" };
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+    gate.db = runner.writer.db;
+
+    // The rule's card offers Deny; the Deny opens an input for the note, and the call waits.
+    try start_turn(&runner, 1);
+    try respond_json(&runner, 2, "{\"value\":\"Deny\"}");
+    const denied = try fixture.take();
+    defer testing.allocator.free(denied);
+    try testing.expectEqual(@as(usize, 2), count(denied, "\"options\":[\"Allow once\",\"Allow" ++
+        " for this session\",\"Always in this project\",\"Deny\"]}}"));
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"decision\":{\"value\":\"Deny\"}"));
+    try testing.expectEqual(@as(usize, 2), count(denied, "\"kind\":\"input\",\"title\":\"Why" ++
+        " not? (optional: the model sees this note)\""));
+    try testing.expectEqual(@as(usize, 2), count(denied, "\"method\":\"request/dialog\""));
+    try testing.expectEqual(@as(usize, 0), count(denied, "fake tool refused"));
+    try testing.expect(runner.open_request().len > 0);
+
+    // The client's note resolves the input; the model's refusal ends with the note.
+    try respond_json(&runner, 3, "{\"value\":\" use the staging registry \"}");
+    try run_turn(&runner);
+    const noted = try fixture.take();
+    defer testing.allocator.free(noted);
+    try testing.expectEqual(@as(usize, 1), count(
+        noted,
+        "\"decision\":{\"value\":\" use the staging registry \"}",
+    ));
+    try testing.expectEqual(@as(usize, 1), count(noted, "\"id\":3,\"result\":{\"seq\":"));
+    try testing.expect(count(
+        noted,
+        "fake tool refused: the user denied it: use the staging registry\"",
+    ) >= 1);
+    try testing.expectEqual(@as(usize, 0), count(noted, "\"type\":\"request.opened\""));
+    try testing.expectEqualStrings("", runner.open_request());
+}
+
 test "runner: an allow_session answer leaves that action out of the next refusal and the next card" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -1371,6 +1430,12 @@ test "runner: an allow_session answer leaves that action out of the next refusal
         "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":\"Deny\"}}}}",
         .{runner.approval_rpc},
     ));
+    // The Deny's note input: the host cancels it, so the refusal has no note.
+    try runner.handle_line(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"cancelled\":true}}}}",
+        .{runner.approval_rpc},
+    ));
     try run_turn(&runner);
     const refused_card = try fixture.take();
     defer testing.allocator.free(refused_card);
@@ -1378,7 +1443,11 @@ test "runner: an allow_session answer leaves that action out of the next refusal
         refused_card,
         "\"decision\":{\"value\":\"Deny\"}",
     ));
-    try testing.expect(count(refused_card, "fake tool refused: the user denied it") >= 1);
+    try testing.expectEqual(@as(usize, 1), count(
+        refused_card,
+        "\"decision\":{\"cancelled\":true}",
+    ));
+    try testing.expect(count(refused_card, "fake tool refused: the user denied it\"") >= 1);
 
     // The next refusal names the deny rule and leaves the granted action out.
     fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"rm a; git push\"}" };
@@ -1886,6 +1955,111 @@ test "runner: /reload_settings reloads the settings, starts no turn and shows th
     try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":4,\"error\":"));
     const warned = "\"x-ymir/status_key\":\"settings\",\"x-ymir/level\":\"warning\"";
     try testing.expectEqual(@as(usize, 1), count(bad, warned));
+    try testing.expectEqualStrings("\"full\"", layer_value(&runner, .project, "mode").?);
+}
+
+/// The runner's side of one reload_settings{} call: the summary the call returns.
+fn reload_tool(runner: *Runner, slot: *ReloadSlot) ![]const u8 {
+    runner.reload_slot = slot;
+    slot.state = .posted;
+    try runner.reload_poll();
+    try testing.expectEqual(@import("reload_slot.zig").State.done, slot.state);
+    return slot.text.items;
+}
+
+const ReloadSlot = @import("reload_slot.zig").Slot;
+
+/// Counts the reload calls; the skills go from 1 to 2.
+const ReloadCounts = struct {
+    skills: u32 = 0,
+    mcp: u32 = 0,
+
+    fn sink(counts: *ReloadCounts) @import("agent.zig").ReloadSink {
+        return .{ .context = counts, .skills_fn = skills_again, .mcp_fn = mcp_again };
+    }
+
+    fn skills_again(
+        context: ?*anyopaque,
+        _: []const u8,
+    ) error{OutOfMemory}!@import("agent.zig").ReloadSink.SkillCounts {
+        const counts: *ReloadCounts = @ptrCast(@alignCast(context.?));
+        counts.skills += 1;
+        return .{ .before = 1, .after = 2 };
+    }
+
+    fn mcp_again(context: ?*anyopaque) error{OutOfMemory}!void {
+        const counts: *ReloadCounts = @ptrCast(@alignCast(context.?));
+        counts.mcp += 1;
+    }
+};
+
+test "runner: reload_settings reads the settings files now and names the keys that changed" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    const languages = "{\"languages\":[{\"id\":\"lang_a\",\"extensions\":[\".ax\"]}]}";
+    try put(fixture, "session.json", languages);
+    var counts: ReloadCounts = .{};
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .local = names[0], .session = names[1] };
+    options.reload = counts.sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    var slot: ReloadSlot = .init(testing.allocator, testing.io);
+    defer slot.deinit();
+    try testing.expect(runner.languages.find("lang_a") != null);
+
+    // The same size as before: a stamp would not move.
+    const other = "{\"languages\":[{\"id\":\"lang_b\",\"extensions\":[\".bx\"]}]}";
+    try testing.expectEqual(languages.len, other.len);
+    try put(fixture, "session.json", other);
+    try testing.expectEqualStrings(
+        "settings: 1 changed: session languages\nskills: 2 (before: 1)\nplugins: off\n" ++
+            "MCP servers: reload at the start of the next turn",
+        try reload_tool(&runner, &slot),
+    );
+    try testing.expect(runner.languages.find("lang_b") != null);
+    try testing.expect(runner.languages.find("lang_a") == null);
+    try testing.expectEqual(@as(u32, 1), counts.skills);
+
+    // The MCP servers start again at the next turn's start, once.
+    try testing.expectEqual(@as(u32, 0), counts.mcp);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try testing.expectEqual(@as(u32, 1), counts.mcp);
+    try testing.expect(!runner.mcp_reload);
+}
+
+test "runner: reload_settings with a bad layer names the file and keeps every layer" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    try put(fixture, "local.json", "{\"mode\":\"ask\"}");
+    try put(fixture, "session.json", "{\"model\":\"a/b\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+    var slot: ReloadSlot = .init(testing.allocator, testing.io);
+    defer slot.deinit();
+
+    try put(fixture, "local.json", "{\"mode\":\"full\"}");
+    try put(fixture, "session.json", "{\"model\":\n");
+    const text = try reload_tool(&runner, &slot);
+    const refused = "settings not reloaded, the settings in force stay: ";
+    try testing.expect(std.mem.startsWith(u8, text, refused));
+    try testing.expectEqual(@as(usize, 1), count(text, "session.json:2: "));
+    try testing.expectEqual(@as(usize, 1), count(text, "\nskills: 0 (before: 0)\nplugins: off\n"));
+    try testing.expectEqualStrings("\"ask\"", layer_value(&runner, .project, "mode").?);
+    try testing.expectEqualStrings("\"a/b\"", layer_value(&runner, .session, "model").?);
+    try testing.expectEqual(@as(i64, 0), runner.settings_rev);
+
+    try put(fixture, "session.json", "{\"model\":\"c/d\"}");
+    try testing.expectEqualStrings(
+        "settings: 2 changed: project mode, session model\nskills: 0 (before: 0)\n" ++
+            "plugins: off\nMCP servers: reload at the start of the next turn",
+        try reload_tool(&runner, &slot),
+    );
     try testing.expectEqualStrings("\"full\"", layer_value(&runner, .project, "mode").?);
 }
 
@@ -2971,6 +3145,48 @@ test "runner: a settings/write of model changes the model of the next turn" {
     testing.allocator.free(third);
     try run_turn(&runner);
     try testing.expectEqualStrings("c/d", fixture.fake.model.items);
+}
+
+test "runner: model and start settings obey their wire contracts without changing refused files" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    try put(fixture, "local.json", "{\"model\":\"p/m\"}");
+    try put(fixture, "session.json", "{\"model\":\"b\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+    const layers = @import("../settings/layers.zig");
+    const value = try layers.merge(testing.allocator, &runner.settings.stack, "model");
+    try testing.expectEqualStrings("\"b\"", value.chain.get(.session) orelse return error.NoModel);
+    try testing.expect(value.refused.contains(.session));
+    try testing.expectEqualStrings("\"p/m\"", value.value orelse return error.NoModel);
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"settings/write\",\"params\":" ++
+        "{\"session\":\"s_1\",\"scope\":";
+    const model = try send(fixture, &runner, request ++
+        "\"project\",\"key\":\"model\",\"value\":\"b\"}}");
+    defer testing.allocator.free(model);
+    try testing.expectEqual(1, count(model, "\"code\":-32602"));
+    try testing.expectEqual(1, count(model, "\"message\":\"model: not a valid value: \\\"b\\\"\""));
+    const start = try send(fixture, &runner, request ++
+        "\"session\",\"key\":\"x-ymir/start\",\"value\":{}}}");
+    defer testing.allocator.free(start);
+    try testing.expectEqual(1, count(start, "\"id\":2,\"result\""));
+    const bad = try send(fixture, &runner, request ++
+        "\"session\",\"key\":\"x-ymir/start\",\"value\":\"x\"}}");
+    defer testing.allocator.free(bad);
+    try testing.expectEqual(1, count(bad, "\"code\":-32602"));
+    const expected = [_][]const u8{ "{\"model\":\"p/m\"}", "{\"model\":\"b\"}" };
+    for (names, expected) |path, bytes| {
+        const actual = try std.Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            path,
+            testing.allocator,
+            .limited(1 << 16),
+        );
+        defer testing.allocator.free(actual);
+        try testing.expectEqualStrings(bytes, actual);
+    }
 }
 
 /// The fake agent with a model list.
@@ -4781,6 +4997,55 @@ test "runner: session/policy_log merges the user_bypass rows with the policy row
     try testing.expectEqual(@as(i64, 0), statement.column_int(0));
 }
 
+test "runner: policy log accepts zero and merges both insertion sequences at equal times" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const db = runner.writer.db;
+    const audit = @import("../policy/audit.zig");
+    const store = @import("../store/store.zig");
+    for ([_][]const u8{ "c1", "c2", "c3" }, [_]i64{ 10, 1, 3 }) |id, at| {
+        _ = try audit.write(db, .{
+            .at_ms = at,
+            .call_id = id,
+            .tool = "bash",
+            .action = "exec x",
+            .decision = .deny,
+        });
+    }
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.user_bypass, &refusal);
+    for ([_][]const u8{ "b1", "b2" }, [_]i64{ 100, 3 }) |id, at| {
+        _ = try audit.write_bypass(db, .{
+            .at_ms = at,
+            .item = id,
+            .author = "user",
+            .client = "local",
+            .cwd = fixture.root,
+            .command = "echo x",
+        });
+    }
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/policy_log\",\"params\":" ++
+        "{\"session\":\"s_1\",\"limit\":";
+    for ([_][]const u8{ "0", "-1", "2" }, [_]usize{ 5, 5, 2 }) |limit, size| {
+        var buf: [256]u8 = undefined;
+        const line = try std.mem.print(&buf, "{s}{s}}}}}", .{ request, limit });
+        const reply = try send(fixture, &runner, line);
+        defer testing.allocator.free(reply);
+        const decoded = try std.json.parseFromSlice(struct {
+            result: protocol.PolicyLogResult,
+        }, testing.allocator, reply, .{ .ignore_unknown_fields = true });
+        defer decoded.deinit();
+        const events = decoded.value.result.events;
+        try testing.expectEqual(size, events.len);
+        const sequence = [_][]const u8{ "c3", "b2", "b1", "c2", "c1" };
+        for (events, sequence[0..size]) |event, id| {
+            try testing.expectEqualStrings(id, event.call_id);
+        }
+    }
+}
+
 /// Sends `line` and expects `needle` `times` in the output.
 fn send_free(
     fixture: *Fixture,
@@ -5185,6 +5450,23 @@ test "runner: plugin reload inside a turn is refused" {
     defer testing.allocator.free(reply);
     try testing.expect(count(reply, "a plugin reload waits for an idle point") == 1);
     try testing.expectEqual(@as(u32, 0), host.registry.generation);
+}
+
+test "runner: reload_settings loads the plugins at once and names them" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var host = try plugin_fixture(fixture, arena_state.allocator());
+    defer host.deinit();
+    var runner = try plugin_runner(fixture, &host);
+    defer runner.close();
+    var slot: ReloadSlot = .init(testing.allocator, testing.io);
+    defer slot.deinit();
+    const text = try reload_tool(&runner, &slot);
+    try testing.expectEqual(@as(usize, 1), count(text, "\nplugins: loaded demo; active: 1\n"));
+    try testing.expectEqual(@as(u32, 1), host.registry.generation);
 }
 
 test "runner: a plugin command returns its value" {
@@ -6092,6 +6374,8 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     var card: ask_card.Card = .init(testing.allocator, testing.io);
     defer card.deinit();
     runner.ask_card = &card;
+    // The card outlives the runner's close, as in a session.
+    defer runner.ask_card = null;
     const AskCall = struct {
         place: ask_card.Place,
         stop: std.atomic.Value(bool) = .init(false),
@@ -6181,6 +6465,104 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     try testing.expectEqual(@as(usize, 1), count(closed, "\"decision\":{\"cancelled\":true}"));
     try testing.expectEqual(@as(usize, 1), count(closed, "\"id\":8,\"error\":"));
     try testing.expectEqual(@as(usize, 1), count(closed, "conflict"));
+}
+
+test "runner: a close with an open question card stops the call and cancels the card once" {
+    const ask_card = @import("ask_card.zig");
+    const AskCall = struct {
+        place: ask_card.Place,
+        stop: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        arena: std.heap.ArenaAllocator,
+        text: []const u8 = "",
+        failed: bool = false,
+        fn run(call: *@This()) void {
+            const args = "{\"questions\":[{\"question\":\"Pending shutdown?\",\"options\":[" ++
+                "{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}";
+            defer call.done.store(true, .release);
+            const result = ask_card.ask_user(
+                call.arena.allocator(),
+                call.place,
+                args,
+                &call.stop,
+            ) catch return;
+            call.text = result.text;
+            call.failed = result.failed;
+        }
+        /// The call ended within 1 s; else the test stops it and fails.
+        fn ended_in_time(call: *@This()) !bool {
+            for (0..1000) |_| {
+                if (call.done.load(.acquire)) return true;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            call.stop.store(true, .release);
+            return false;
+        }
+    };
+    for ([_]bool{ false, true }) |abort_first| {
+        const fixture = try Fixture.init();
+        defer fixture.deinit();
+        var runner = try fixture.open();
+        var closed = false;
+        defer if (!closed) runner.close();
+        var card: ask_card.Card = .init(testing.allocator, testing.io);
+        defer card.deinit();
+        runner.ask_card = &card;
+        // The card outlives the runner's close, as in a session.
+        defer runner.ask_card = null;
+        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"ask\"}}}");
+        try testing.expect(runner.busy());
+        var call: AskCall = .{
+            .place = .{
+                .card = &card,
+                .answers = null,
+                .cwd = fixture.root,
+                .session = "s_1",
+                .clock = fixture.clock.clock(),
+            },
+            .arena = .init(testing.allocator),
+        };
+        defer call.arena.deinit();
+        const thread = try std.Thread.spawn(.{}, AskCall.run, .{&call});
+        defer thread.join();
+        var registered = false;
+        for (0..1000) |_| {
+            try runner.ask_poll();
+            registered = runner.ask_request.items.len > 0;
+            if (registered) break;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        if (!registered) call.stop.store(true, .release);
+        try testing.expect(registered);
+        if (abort_first) {
+            for ([_][]const u8{ "2", "3" }) |id| {
+                var line_buffer: [160]u8 = undefined;
+                const interrupt = try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\"," ++
+                    "\"id\":{s},\"method\":\"turn/interrupt\"," ++
+                    "\"params\":{{\"session\":\"s_1\"}}}}", .{id});
+                try runner.handle_line(interrupt);
+            }
+            // The abort stops the call as the agent's stop does in a session; the card stays
+            // open until the runner polls, and the session closes first.
+            call.stop.store(true, .release);
+            try testing.expect(try call.ended_in_time());
+        }
+        runner.close();
+        closed = true;
+        errdefer std.debug.print("abort first: {}\n{s}\n", .{ abort_first, fixture.out.written() });
+        try testing.expect(try call.ended_in_time());
+        try testing.expect(call.failed);
+        try testing.expectEqualStrings(ask_card.STOPPED, call.text);
+        // One request.opened, then exactly one request.resolved: cancelled.
+        const out = fixture.out.written();
+        try testing.expectEqual(@as(usize, 1), count(out, "\"type\":\"request.opened\""));
+        try testing.expectEqual(@as(usize, 1), count(out, "\"type\":\"request.resolved\""));
+        try testing.expectEqual(@as(usize, 1), count(out, "\"decision\":{\"cancelled\":true}"));
+        const opened_at = std.mem.find(u8, out, "\"type\":\"request.opened\"").?;
+        const resolved_at = std.mem.find(u8, out, "\"type\":\"request.resolved\"").?;
+        try testing.expect(opened_at < resolved_at);
+    }
 }
 
 test "runner: a new session can read the project backlog answer" {
@@ -6542,6 +6924,8 @@ test "runner: a grant card is a select; an Allow writes secret_grants to its lay
     var card: ask_card.Card = .init(testing.allocator, testing.io);
     defer card.deinit();
     runner.ask_card = &card;
+    // The card outlives the runner's close, as in a session.
+    defer runner.ask_card = null;
     const GrantCall = struct {
         card: *ask_card.Card,
         path: []const u8,

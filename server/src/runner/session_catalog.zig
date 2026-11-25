@@ -54,6 +54,8 @@ const platform_paths = @import("../platform/paths.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const prompt = @import("../agent/prompt.zig");
 const SkillSession = @import("skill_session.zig");
+const reload_slot = @import("reload_slot.zig");
+const ReloadSlot = reload_slot.Slot;
 
 const Tools = tools_module.Tools;
 const Catalog = catalog_module.Catalog;
@@ -95,6 +97,8 @@ pub const Inputs = struct {
     /// that codemode calls; it outlives the catalog. Null: none.
     coordination: ?*Coordination = null,
     skills: ?*SkillSession = null,
+    /// The slot of reload_settings{}; it outlives the catalog. Null: no such tool.
+    reload: ?*ReloadSlot = null,
     /// What a codemode call runs while its arguments stream (setting `codemode_stream`).
     stream_mode: Stream.Mode = .on,
     /// The policy of the pre-run check and of the stream's layer probe; null: neither.
@@ -249,7 +253,9 @@ pub const SessionCatalog = struct {
             inputs.plugins,
         );
         errdefer session.plugin_catalog.deinit();
-        try session.plugin_catalog.set_skills(inputs.skills);
+        session.plugin_catalog.mcp_set = inputs.mcp_set;
+        session.plugin_catalog.mcp_generation = inputs.mcp_set.generation;
+        try session.plugin_catalog.set_skills(inputs.skills, inputs.reload);
         const inner = session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination| top: {
@@ -481,8 +487,10 @@ const AgentTools = struct {
     gpa: Allocator,
     /// The harness tools, then the MCP tools.
     inner: Tools,
-    /// The count of MCP tools at the end of `inner`'s schemas.
-    mcp_count: u32,
+    /// The harness tools and the MCP tools; a new generation lists other MCP tools.
+    mcp_set: *const mcp.tools.Set,
+    /// The set generation `schemas` was made from.
+    mcp_generation: u32,
     codemode: *AgentTool,
     /// The session's plugins; null: no plugin tools.
     host: ?*Host,
@@ -522,11 +530,11 @@ const AgentTools = struct {
         host: ?*Host,
     ) Allocator.Error!AgentTools {
         assert(mcp_set.entries.len <= mcp.tools.TOTAL_TOOLS_MAX);
-        const mcp_count: u32 = @intCast(mcp_set.entries.len);
         var out: AgentTools = .{
             .gpa = gpa,
             .inner = mcp_set.tools(),
-            .mcp_count = mcp_count,
+            .mcp_set = mcp_set,
+            .mcp_generation = mcp_set.generation,
             .codemode = codemode,
             .host = host,
             .memory = .init(gpa),
@@ -625,8 +633,9 @@ const AgentTools = struct {
         errdefer next.deinit();
         const arena = next.allocator();
         const inner = agent_tools.inner.schemas();
-        assert(agent_tools.mcp_count <= inner.len);
-        const mcp_at = inner.len - agent_tools.mcp_count;
+        const mcp_count = agent_tools.mcp_set.entries.len;
+        assert(mcp_count <= inner.len);
+        const mcp_at = inner.len - mcp_count;
         const last = agent_tools.codemode.tools().schemas();
         const base_count = inner.len + last.len + std.enums.values(model_tools.Extra).len;
         const room = @as(usize, prompt.PIN_TOOLS_MAX) -| base_count;
@@ -674,6 +683,7 @@ const AgentTools = struct {
         agent_tools.memory.deinit();
         agent_tools.memory = next;
         agent_tools.schemas = out.items;
+        agent_tools.mcp_generation = agent_tools.mcp_set.generation;
     }
 
     fn can_alias(
@@ -705,10 +715,19 @@ const AgentTools = struct {
     fn schemas_of(context: *anyopaque) []const types.ToolSchema {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
         agent_tools.follow_settings();
-        const host = agent_tools.host orelse return agent_tools.schemas;
+        const mcp_same = agent_tools.mcp_generation == agent_tools.mcp_set.generation;
+        const host = agent_tools.host orelse {
+            if (mcp_same) return agent_tools.schemas;
+            // Out of memory keeps the old list: a call to a tool gone since is refused by name.
+            agent_tools.make_schemas(&.{}) catch return agent_tools.schemas;
+            return agent_tools.schemas;
+        };
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
-        if (agent_tools.generation == host.registry.generation) return agent_tools.schemas;
+        // The MCP set changes under this mutex (process.zig McpLive): read it again here.
+        const same = agent_tools.mcp_generation == agent_tools.mcp_set.generation;
+        if (same and agent_tools.generation == host.registry.generation)
+            return agent_tools.schemas;
         // Out of memory keeps the old list: a call to a tool gone since is refused by name.
         agent_tools.make_schemas(host.tool_entries()) catch return agent_tools.schemas;
         agent_tools.generation = host.registry.generation;
@@ -804,6 +823,8 @@ const McpCatalog = struct {
     inner: Catalog,
     set: *mcp.tools.Set,
     tools: []const Tool,
+    /// The set generation `tools` was made from.
+    generation: u32,
     slots: [PENDING_MAX]Slot,
 
     const Slot = struct {
@@ -815,6 +836,24 @@ const McpCatalog = struct {
     const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
 
     fn init(gpa: Allocator, inner: Catalog, set: *mcp.tools.Set) Allocator.Error!McpCatalog {
+        var out: McpCatalog = .{
+            .gpa = gpa,
+            .inner = inner,
+            .set = set,
+            .tools = try make_tools(gpa, inner, set),
+            .generation = set.generation,
+            .slots = undefined,
+        };
+        for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
+        return out;
+    }
+
+    /// The inner tools, then one per MCP entry of `set`. The caller frees it with `gpa`.
+    fn make_tools(
+        gpa: Allocator,
+        inner: Catalog,
+        set: *const mcp.tools.Set,
+    ) Allocator.Error![]Tool {
         const inner_tools = inner.list();
         // The set's schemas are its inner tools' and then one per MCP entry, in entry order.
         assert(set.schemas.len >= set.entries.len);
@@ -830,15 +869,7 @@ const McpCatalog = struct {
                 .effect = .process,
             };
         }
-        var out: McpCatalog = .{
-            .gpa = gpa,
-            .inner = inner,
-            .set = set,
-            .tools = out_tools,
-            .slots = undefined,
-        };
-        for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
-        return out;
+        return out_tools;
     }
 
     fn deinit(mcp_catalog: *McpCatalog) void {
@@ -851,8 +882,17 @@ const McpCatalog = struct {
         return .{ .context = mcp_catalog, .vtable = &VTABLE };
     }
 
+    /// A new set generation lists its tools; the caller holds the lock the set changes under
+    /// (the plugins host's mutex).
     fn list(context: *anyopaque) []const Tool {
         const mcp_catalog: *McpCatalog = @ptrCast(@alignCast(context));
+        if (mcp_catalog.generation == mcp_catalog.set.generation) return mcp_catalog.tools;
+        // Out of memory keeps the old list: a call to a tool gone since is refused by name.
+        const next = make_tools(mcp_catalog.gpa, mcp_catalog.inner, mcp_catalog.set) catch
+            return mcp_catalog.tools;
+        mcp_catalog.gpa.free(mcp_catalog.tools);
+        mcp_catalog.tools = next;
+        mcp_catalog.generation = mcp_catalog.set.generation;
         return mcp_catalog.tools;
     }
 
@@ -908,10 +948,16 @@ const PLUGIN_BIT: u32 = 1 << 28;
 const PluginCatalog = struct {
     gpa: Allocator,
     inner: Catalog,
-    /// The count of MCP tools at the end of `inner`'s list.
+    /// The count of MCP tools at the end of `inner`'s list when `mcp_set` is null.
     mcp_count: u32,
+    /// The session's MCP set: its entries are the MCP tools at the end of `inner`'s list, and
+    /// a new generation lists them again. Null: `mcp_count` holds.
+    mcp_set: ?*const mcp.tools.Set = null,
+    /// The set generation `tools` was made from.
+    mcp_generation: u32 = 0,
     host: ?*Host,
     skills: ?*SkillSession = null,
+    reload: ?*ReloadSlot = null,
     /// The inner harness tools, the plugin tools of `generation`, then the inner MCP tools.
     tools: []const Tool = &.{},
     /// Holds `tools` and the plugin tool names.
@@ -941,9 +987,19 @@ const PluginCatalog = struct {
         return out;
     }
 
-    fn set_skills(plugin_catalog: *PluginCatalog, skills: ?*SkillSession) Allocator.Error!void {
+    /// The Lua-only session tools: skill{} and reload_settings{}.
+    fn set_skills(
+        plugin_catalog: *PluginCatalog,
+        skills: ?*SkillSession,
+        reload: ?*ReloadSlot,
+    ) Allocator.Error!void {
         plugin_catalog.skills = skills;
-        if (skills != null) plugin_catalog.tools = try plugin_catalog.make_tools(&.{});
+        plugin_catalog.reload = reload;
+        if (plugin_catalog.own_tools()) plugin_catalog.tools = try plugin_catalog.make_tools(&.{});
+    }
+
+    fn own_tools(plugin_catalog: *const PluginCatalog) bool {
+        return plugin_catalog.skills != null or plugin_catalog.reload != null;
     }
 
     fn deinit(plugin_catalog: *PluginCatalog) void {
@@ -958,13 +1014,18 @@ const PluginCatalog = struct {
 
     fn list(context: *anyopaque) []const Tool {
         const plugin_catalog: *PluginCatalog = @ptrCast(@alignCast(context));
-        const host = plugin_catalog.host orelse return if (plugin_catalog.skills != null)
-            plugin_catalog.tools
-        else
-            plugin_catalog.inner.list();
+        const host = plugin_catalog.host orelse {
+            if (!plugin_catalog.own_tools()) return plugin_catalog.inner.list();
+            if (plugin_catalog.mcp_same()) return plugin_catalog.tools;
+            // Out of memory keeps the old list: a call to a tool gone since is refused by name.
+            plugin_catalog.tools = plugin_catalog.make_tools(&.{}) catch
+                return plugin_catalog.tools;
+            return plugin_catalog.tools;
+        };
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
-        if (plugin_catalog.generation == host.registry.generation) return plugin_catalog.tools;
+        if (plugin_catalog.mcp_same() and plugin_catalog.generation == host.registry.generation)
+            return plugin_catalog.tools;
         // Out of memory keeps the old list: a call to a tool gone since is refused by name.
         plugin_catalog.tools = plugin_catalog.make_tools(host.tool_entries()) catch
             return plugin_catalog.tools;
@@ -980,15 +1041,21 @@ const PluginCatalog = struct {
         errdefer next.deinit();
         const arena = next.allocator();
         const inner_tools = plugin_catalog.inner.list();
-        assert(plugin_catalog.mcp_count <= inner_tools.len);
-        const mcp_at = inner_tools.len - plugin_catalog.mcp_count;
-        const skill_count: usize = if (plugin_catalog.skills != null) 1 else 0;
+        const mcp_count = if (plugin_catalog.mcp_set) |set|
+            set.entries.len
+        else
+            plugin_catalog.mcp_count;
+        assert(mcp_count <= inner_tools.len);
+        const mcp_at = inner_tools.len - mcp_count;
+        const own_count: usize = @as(usize, @intFromBool(plugin_catalog.skills != null)) +
+            @intFromBool(plugin_catalog.reload != null);
         var out: std.ArrayList(Tool) = try .initCapacity(
             arena,
-            inner_tools.len + entries.len + skill_count,
+            inner_tools.len + entries.len + own_count,
         );
         out.appendSliceAssumeCapacity(inner_tools[0..mcp_at]);
-        if (skill_count != 0) out.appendAssumeCapacity(SkillSession.TOOL);
+        if (plugin_catalog.skills != null) out.appendAssumeCapacity(SkillSession.TOOL);
+        if (plugin_catalog.reload != null) out.appendAssumeCapacity(reload_slot.TOOL);
         for (entries) |entry| {
             if (entry.descriptor != .tool) continue;
             const tool = entry.descriptor.tool;
@@ -1007,7 +1074,14 @@ const PluginCatalog = struct {
         errdefer comptime unreachable;
         plugin_catalog.memory.deinit();
         plugin_catalog.memory = next;
+        if (plugin_catalog.mcp_set) |set| plugin_catalog.mcp_generation = set.generation;
         return out.items;
+    }
+
+    /// The MCP set did not change since `tools` was made.
+    fn mcp_same(plugin_catalog: *const PluginCatalog) bool {
+        const set = plugin_catalog.mcp_set orelse return true;
+        return plugin_catalog.mcp_generation == set.generation;
     }
 
     fn start(
@@ -1022,8 +1096,12 @@ const PluginCatalog = struct {
             plugin_catalog.skills
         else
             null;
+        const reload = if (std.mem.eql(u8, name, reload_slot.TOOL.name))
+            plugin_catalog.reload
+        else
+            null;
         const host = if (Registry.split_tool_name(name) != null) plugin_catalog.host else null;
-        if (skills == null and host == null) {
+        if (skills == null and reload == null and host == null) {
             const id = try plugin_catalog.inner.start_with(name, args_json, options, stop);
             assert(@backingInt(id) & PLUGIN_BIT == 0);
             return id;
@@ -1034,6 +1112,8 @@ const PluginCatalog = struct {
             const arena = slot.memory.allocator();
             if (skills) |skill_session| {
                 slot.result = try skill_session.call(arena, args_json);
+            } else if (reload) |reload_call| {
+                slot.result = try reload_call.call(arena, stop, reload_slot.WAIT_MS_MAX);
             } else {
                 const outcome = try host.?.call_tool(arena, name, args_json, .{ .stop = stop });
                 slot.result = .{ .text = outcome.text, .failed = outcome.is_error };
@@ -2264,7 +2344,7 @@ test "session catalog: skill runs in codemode but is not a provider tool" {
     defer skills.deinit();
     var plugins: PluginCatalog = .init(gpa, echo.catalog(), EchoCatalog.TOOLS.len, null);
     defer plugins.deinit();
-    try plugins.set_skills(&skills);
+    try plugins.set_skills(&skills, null);
     var codemode: AgentTool = .{ .gpa = gpa, .io = testing.io, .catalog = plugins.catalog() };
     defer codemode.deinit();
     var inner: mcp.tools.Set = .{
