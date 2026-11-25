@@ -1478,6 +1478,139 @@ test "providers transport: a refused login ends at once so its caller renews it"
     try testing.expectEqual(@as(usize, 0), count_of(collector.out.written(), "retry_"));
 }
 
+/// Several calls on one fake provider, one client and one `Lookups`, as one agent's requests:
+/// a refusal that a call remembers reaches the calls after it.
+const OneHost = struct {
+    server: fake.Server,
+    serving: ServeFuture,
+    client: std.http.Client,
+    detached: std.Io.Group = .init,
+    lookups: transport.Lookups = .{},
+    url_buffer: [64]u8 = undefined,
+    finished: bool = false,
+
+    fn start(host: *OneHost, replies: []const fake.Reply) !void {
+        const io = testing.io;
+        const gpa = testing.allocator;
+        host.* = .{
+            .server = try fake.Server.init(io, 0, replies),
+            .serving = undefined,
+            .client = .{ .allocator = gpa, .io = io },
+        };
+        errdefer host.server.deinit(io, gpa);
+        host.serving = try io.concurrent(fake.Server.serve, .{ &host.server, io, gpa });
+    }
+
+    /// One call of `model` with the tool loop fixture; its events are dropped.
+    fn call(host: *OneHost, entry: *const Descriptor, model: []const u8) !transport.Outcome {
+        var collector: Collector = .{ .out = .init(testing.allocator) };
+        defer collector.out.deinit();
+        var request = request_of(entry, FIXTURES[1]);
+        request.model = model;
+        return transport.call(
+            &host.client,
+            &host.detached,
+            &host.lookups,
+            testing.allocator,
+            &request,
+            entry,
+            .{ .secret = "test-key" },
+            &collector.abort,
+            collector.sink(),
+            .{ .base_url = host.server.url(&host.url_buffer) },
+        );
+    }
+
+    /// Closes the client so the server's last read ends, then waits for the server.
+    fn finish(host: *OneHost) !void {
+        const io = testing.io;
+        host.finished = true;
+        try host.detached.await(io);
+        host.client.deinit();
+        try host.serving.await(io);
+    }
+
+    fn close(host: *OneHost) void {
+        const io = testing.io;
+        if (!host.finished) {
+            host.finished = true;
+            host.detached.cancel(io);
+            host.client.deinit();
+            host.serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
+        }
+        host.server.deinit(io, testing.allocator);
+    }
+};
+
+/// Anthropic's 400 for strict tools whose schemas the grammar does not take.
+const STRICT_REFUSED: fake.Reply = .{ .status = .{
+    .code = 400,
+    .body = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":" ++
+        "\"Schemas contains too many parameters with union types (22 parameters with type " ++
+        "arrays or anyOf).\"}}",
+} };
+
+test "providers transport: a strict tools refusal goes again without them; the model keeps it" {
+    const answer: fake.Reply = .{ .recorded = STREAMS[2].bytes };
+    const replies = [_]fake.Reply{ STRICT_REFUSED, answer, answer, answer };
+    var host: OneHost = undefined;
+    try host.start(&replies);
+    defer host.close();
+    const entry = descriptor.find("anthropic").?;
+    const first = try host.call(entry, "claude-opus-4-7");
+    try testing.expectEqual(@as(u32, 2), first.attempts);
+    try testing.expect(!first.failed);
+    // The next request of the model goes without strict tools at once: one request.
+    const next = try host.call(entry, "claude-opus-4-7");
+    try testing.expectEqual(@as(u32, 1), next.attempts);
+    try testing.expect(!next.failed);
+    // Another model still gets them.
+    const other = try host.call(entry, "claude-sonnet-4-6");
+    try testing.expectEqual(@as(u32, 1), other.attempts);
+    try host.finish();
+    const bodies = host.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expectEqual(@as(usize, 2), count_of(bodies[0], "\"strict\":true"));
+    var request = request_of(entry, FIXTURES[1]);
+    request.model = "claude-opus-4-7";
+    const without = try adapter.body_alloc_refused(
+        testing.allocator,
+        &request,
+        entry,
+        .initOne(.strict_tools),
+    );
+    defer testing.allocator.free(without);
+    try testing.expect(!contains(without, "\"strict\""));
+    try testing.expectEqualStrings(without, bodies[1]);
+    try testing.expectEqualStrings(without, bodies[2]);
+    try testing.expectEqual(@as(usize, 2), count_of(bodies[3], "\"strict\":true"));
+}
+
+test "providers transport: another 400 is no refusal; a model's second refusal stands" {
+    const other: fake.Reply = .{
+        .status = .{ .code = 400, .body = "{\"error\":{\"message\":\"prompt is too long\"}}" },
+    };
+    const replies = [_]fake.Reply{ other, STRICT_REFUSED, STRICT_REFUSED };
+    var host: OneHost = undefined;
+    try host.start(&replies);
+    defer host.close();
+    const entry = descriptor.find("anthropic").?;
+    const first = try host.call(entry, "claude-opus-4-7");
+    try testing.expectEqual(@as(u32, 1), first.attempts);
+    try testing.expect(first.failed);
+    try testing.expectEqual(types.FailClass.permanent, first.end.?.class);
+    // The refusal goes again once without strict tools; the same refusal then stands.
+    const second = try host.call(entry, "claude-opus-4-7");
+    try testing.expectEqual(@as(u32, 2), second.attempts);
+    try testing.expect(second.failed);
+    try host.finish();
+    const bodies = host.server.bodies.items;
+    try testing.expectEqual(@as(usize, 3), bodies.len);
+    try testing.expectEqual(@as(usize, 2), count_of(bodies[0], "\"strict\":true"));
+    try testing.expectEqual(@as(usize, 2), count_of(bodies[1], "\"strict\":true"));
+    try testing.expect(!contains(bodies[2], "\"strict\""));
+}
+
 const REFUSED: fake.Reply = .{
     .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" },
 };

@@ -35,12 +35,14 @@ pub const CREDENTIAL_BYTES_MAX: u32 = 8192;
 pub const BuildError = anthropic.BuildError || chat.BuildError || responses.BuildError ||
     error{ CustomWire, UrlTooLong };
 
-/// Writes the request body for the descriptor's wire.
+/// Writes the request body for the descriptor's wire, without the features that the model
+/// refused.
 pub fn build_body(
     w: *std.Io.Writer,
     scratch: std.mem.Allocator,
     request: *const Request,
     descriptor: *const Descriptor,
+    refused: recover.Features,
 ) BuildError!void {
     switch (descriptor.wire) {
         .anthropic => try anthropic.build_body(
@@ -48,6 +50,7 @@ pub fn build_body(
             scratch,
             request,
             if (descriptor.quirks.claude_code) .claude_code else .api,
+            if (refused.contains(.strict_tools)) .refused else .offered,
         ),
         .responses => try responses.build_body(w, scratch, request, descriptor),
         .chat => try chat.build_body(w, scratch, request, descriptor),
@@ -61,11 +64,22 @@ pub fn body_alloc(
     request: *const Request,
     descriptor: *const Descriptor,
 ) BuildError![]u8 {
+    return body_alloc_refused(gpa, request, descriptor, .empty);
+}
+
+/// The body as one allocation of `gpa`, without the features that the model refused.
+pub fn body_alloc_refused(
+    gpa: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+    refused: recover.Features,
+) BuildError![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
-    build_body(&out.writer, scratch.allocator(), request, descriptor) catch |err| switch (err) {
+    const w = &out.writer;
+    build_body(w, scratch.allocator(), request, descriptor, refused) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => |other| return other,
     };

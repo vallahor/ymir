@@ -54,8 +54,9 @@ const Descriptor = descriptor_mod.Descriptor;
 const Request = types.Request;
 const Event = types.Event;
 
-/// The most requests of one call: the first and the retries of its series.
-pub const ATTEMPTS_MAX: u32 = recover.RETRY_MAX + 1;
+/// The most requests of one call: the first, one resend per refused feature
+/// (`recover.refused_feature`) and the retries of its series.
+pub const ATTEMPTS_MAX: u32 = recover.RETRY_MAX + 1 + std.enums.values(recover.Feature).len;
 comptime {
     assert(recover.AUTH_RETRIES <= recover.RETRY_MAX);
 }
@@ -146,11 +147,40 @@ fn system_lookup(
 /// The DNS lookups in flight, one per host (single flight). The host owns one next to the
 /// client and awaits the `detached` group before it goes, because a lookup task reads it.
 /// Slots are indices: a flight holds the host, a waiter holds one call's wait and result.
+/// It also keeps the features that the client's models refused (`refusals`): an agent's calls
+/// all go through its one `Lookups`, so a refusal lives as long as the agent.
 pub const Lookups = struct {
     resolver: Resolver = .system,
     mutex: std.Io.Mutex = .init,
     flights: [FLIGHTS_MAX]Flight = @splat(.{}),
     waiters: [WAITERS_MAX]Waiter = @splat(.{}),
+    /// Guarded by `mutex`: a ping and a request of one agent can run at once.
+    refusals: Refusals = .{},
+
+    /// The features that `provider/model` refused.
+    fn refused(
+        lookups: *Lookups,
+        io: std.Io,
+        provider: []const u8,
+        model: []const u8,
+    ) recover.Features {
+        lookups.mutex.lockUncancelable(io);
+        defer lookups.mutex.unlock(io);
+        return lookups.refusals.of(provider, model);
+    }
+
+    /// Remembers that `provider/model` refused `feature` (`Refusals.remember`).
+    fn refuse(
+        lookups: *Lookups,
+        io: std.Io,
+        provider: []const u8,
+        model: []const u8,
+        feature: recover.Feature,
+    ) bool {
+        lookups.mutex.lockUncancelable(io);
+        defer lookups.mutex.unlock(io);
+        return lookups.refusals.remember(provider, model, feature);
+    }
 
     const Flight = struct {
         active: bool = false,
@@ -404,6 +434,59 @@ pub const Sink = struct {
     }
 };
 
+/// The most bytes of the `provider/model` name that a refusal keeps.
+pub const REFUSAL_MODEL_BYTES_MAX: u32 = 256;
+
+/// The last model that refused each optional feature (`recover.Feature`): that model's requests
+/// go without the feature from then on. One model per feature: a refusal by another model takes
+/// its place.
+pub const Refusals = struct {
+    models: std.EnumArray(recover.Feature, Model) = .initFill(.{}),
+
+    const Model = struct {
+        len: u16 = 0,
+        bytes: [REFUSAL_MODEL_BYTES_MAX]u8 = undefined,
+
+        fn is(model: *const Model, provider: []const u8, name: []const u8) bool {
+            if (model.len != provider.len + 1 + name.len) return false;
+            const text = model.bytes[0..model.len];
+            if (!std.mem.startsWith(u8, text, provider)) return false;
+            if (text[provider.len] != '/') return false;
+            return std.mem.endsWith(u8, text, name);
+        }
+    };
+
+    /// The features that `provider/model` refused.
+    pub fn of(refusals: *const Refusals, provider: []const u8, name: []const u8) recover.Features {
+        var out: recover.Features = .empty;
+        for (std.enums.values(recover.Feature)) |feature| {
+            if (refusals.models.getPtrConst(feature).is(provider, name)) out.insert(feature);
+        }
+        return out;
+    }
+
+    /// Remembers that `provider/model` refused `feature`, in place of the model before. False
+    /// when it is remembered already (a model is sent again once a feature) or when the name is
+    /// over REFUSAL_MODEL_BYTES_MAX: the failure then stands.
+    pub fn remember(
+        refusals: *Refusals,
+        provider: []const u8,
+        name: []const u8,
+        feature: recover.Feature,
+    ) bool {
+        const model = refusals.models.getPtr(feature);
+        if (model.is(provider, name)) return false;
+        const len = provider.len + 1 + name.len;
+        if (len > REFUSAL_MODEL_BYTES_MAX) return false;
+        @memcpy(model.bytes[0..provider.len], provider);
+        model.bytes[provider.len] = '/';
+        @memcpy(model.bytes[provider.len + 1 ..][0..name.len], name);
+        model.len = @intCast(len);
+        assert(model.is(provider, name));
+        return true;
+    }
+};
+
 /// The HTTP client and its connect state, for a host exchange inside a call (a token renewal).
 pub const Link = struct {
     client: *std.http.Client,
@@ -561,7 +644,8 @@ pub fn call(
     const io = client.io;
     const entered = std.Io.Timestamp.now(io, .awake);
     const sent = try request_for(request, descriptor, options.mode);
-    const body = try adapter.body_alloc(gpa, &sent, descriptor);
+    var refused = lookups.refused(io, descriptor.id, sent.model);
+    var body = try adapter.body_alloc_refused(gpa, &sent, descriptor, refused);
     defer gpa.free(body);
     var target = descriptor.*;
     if (options.base_url) |base| target.base_url = base;
@@ -672,6 +756,26 @@ pub fn call(
                 break;
             },
             .failure => |failure| {
+                // A refused feature: this model's requests go without it from now on, and this
+                // one goes again at once without it, once a model and feature.
+                refusal: {
+                    const feature = refusal_of(options, sink, failure, refused) orelse
+                        break :refusal;
+                    if (!lookups.refuse(io, descriptor.id, sent.model, feature)) break :refusal;
+                    outcome.total_ns = elapsed(io, attempt_start);
+                    if (sink.attempt_failed) |failed| failed(sink.context, &outcome, failure);
+                    refused.insert(feature);
+                    const without =
+                        try adapter.body_alloc_refused(gpa, &sent, descriptor, refused);
+                    gpa.free(body);
+                    body = without;
+                    mapped_body = body;
+                    outcome.body_bytes = @intCast(@min(body.len, std.math.maxInt(u32)));
+                    if (options.mode != .ping) {
+                        telemetry.replace(io, .call_body, options.call_body, body);
+                    }
+                    continue;
+                }
                 // The caller renews a refused login once a request; this call sends it again
                 // only after that renewal. A user's own key has no login.
                 const may_retry = switch (failure.class) {
@@ -727,6 +831,24 @@ pub fn call(
     }
     outcome.total_ns = elapsed(io, attempt_start);
     return outcome;
+}
+
+/// The feature that `failure` refuses (`recover.refused_feature`), when the call can send its
+/// request again without it: not a hooked request (its body is the hook's), and the recipient
+/// has not started work from the answer.
+fn refusal_of(
+    options: Options,
+    sink: Sink,
+    failure: types.Failure,
+    refused: recover.Features,
+) ?recover.Feature {
+    if (options.provider != null) return null;
+    const feature = recover.refused_feature(failure.status, failure.message, refused) orelse
+        return null;
+    if (sink.can_retry) |can_retry| {
+        if (!can_retry(sink.context)) return null;
+    }
+    return feature;
 }
 
 /// The end of a failed call: the series' `retry_end` when it retried or hit a usage limit,

@@ -126,6 +126,27 @@ fn retryable(status: u16, lower: []const u8) bool {
     return has_any(lower, &TRANSIENT_TEXTS);
 }
 
+/// An optional request feature that a model can refuse with a 400: its requests then go without
+/// it (`refused_feature`).
+pub const Feature = enum { strict_tools };
+pub const Features = std.EnumSet(Feature);
+
+/// The words of a 400 that refuses strict tools: strict mode, its grammar or the union types of a
+/// schema, in any case.
+const STRICT_TEXTS = [_][]const u8{ "strict", "grammar", "union types" };
+
+/// The feature that a failure refuses, of those that the model did not refuse yet; null: none.
+/// Only a 400 refuses: strict tools when its text names strict mode, the grammar or union types.
+pub fn refused_feature(status: u16, text: []const u8, refused: Features) ?Feature {
+    if (status != 400) return null;
+    if (!refused.contains(.strict_tools)) {
+        for (STRICT_TEXTS) |needle| {
+            if (std.ascii.findIgnoreCase(text, needle) != null) return .strict_tools;
+        }
+    }
+    return null;
+}
+
 fn has_any(lower: []const u8, keys: []const []const u8) bool {
     for (keys) |key| {
         if (std.mem.find(u8, lower, key) != null) return true;
@@ -310,6 +331,21 @@ test "recover: retry-after-ms wins over retry-after; a long wait resets; a good 
     try testing.expectEqual(@as(u32, 0), limits_of_text(503, date, now).wait_ms);
     // A good answer's headers say nothing.
     try testing.expectEqual(@as(u32, 0), limits_of_text(200, both, now).wait_ms);
+}
+
+test "recover: a 400 that names strict mode, its grammar or union types refuses strict tools" {
+    const none: Features = .empty;
+    const unions = "HTTP 400: Schemas contains too many parameters with union types " ++
+        "(22 parameters with type arrays or anyOf).";
+    try testing.expectEqual(Feature.strict_tools, refused_feature(400, unions, none).?);
+    const mode = "HTTP 400: Strict mode is not supported for this model.";
+    try testing.expectEqual(Feature.strict_tools, refused_feature(400, mode, none).?);
+    const grammar = "HTTP 400: The compiled Grammar is too large.";
+    try testing.expectEqual(Feature.strict_tools, refused_feature(400, grammar, none).?);
+    // Another 400 text, another status, or a model that refused strict tools already.
+    try testing.expect(refused_feature(400, "HTTP 400: prompt is too long", none) == null);
+    try testing.expect(refused_feature(529, "HTTP 529: Overloaded: strict", none) == null);
+    try testing.expect(refused_feature(400, unions, .initOne(.strict_tools)) == null);
 }
 
 test "recover: the unified window rejected is a usage limit with its reset in seconds" {
