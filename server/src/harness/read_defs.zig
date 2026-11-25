@@ -4430,7 +4430,8 @@ test "read defs: a symbol matches its name in any case, a name with two definiti
         "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
     try fixture.put("sub/b.odin", "package p\n\nhelper_two :: proc() {\n\tinner :: proc() {}\n" ++
         "}\n\nThing :: struct {}\n");
-    const upper = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"HELPER\"}", false);
+    const upper =
+        try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"HELPER\"}", false);
     try testing.expect(!upper.failed);
     try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
         "     3\t// Doc of helper.\n     4\thelper :: proc(n: int) -> int {\n" ++
@@ -4486,7 +4487,8 @@ test "read defs: a decorated definition starts at its decorator, a doc comment s
     try fixture.put("b.py", "import functools\n\n@functools.cache\ndef cached(x):\n    return x\n");
     const odin = try fixture.call(files.read, "{\"path\":\"a.odin\",\"outline\":true}", false);
     try testing.expect(std.mem.find(u8, odin.text, "\n  4-6,function,hidden\n") != null);
-    const hidden = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"hidden\"}", false);
+    const hidden =
+        try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"hidden\"}", false);
     try testing.expect(std.mem.startsWith(u8, hidden.text, "hidden · a.odin:4-6 · 3 lines + " ++
         "1 doc line\n     3\t// Doc.\n"));
     const python = try fixture.call(files.read, "{\"path\":\"b.py\",\"outline\":true}", false);
@@ -4504,7 +4506,10 @@ test "read defs: a symbol read stops at the 50 KB cap after the line that crosse
     defer data.deinit(testing.allocator);
     try data.appendSlice(testing.allocator, "\n\ndef huge():\n");
     for (0..2000) |_|
-        try data.appendSlice(testing.allocator, "    x = 'padding padding padding padding padding'\n");
+        try data.appendSlice(
+            testing.allocator,
+            "    x = 'padding padding padding padding padding'\n",
+        );
     try fixture.put("big.py", data.items);
     const result = try fixture.call(files.read, "{\"path\":\"big.py\",\"symbol\":\"huge\"}", false);
     try testing.expect(std.mem.endsWith(u8, result.text, "\n   901\t    x = 'padding padding " ++
@@ -4513,7 +4518,10 @@ test "read defs: a symbol read stops at the 50 KB cap after the line that crosse
     data.clearRetainingCapacity();
     try data.appendSlice(testing.allocator, "package big\n\nhuge :: proc() {\n");
     for (0..2000) |_|
-        try data.appendSlice(testing.allocator, "\tx := \"padding padding padding padding padding\"\n");
+        try data.appendSlice(
+            testing.allocator,
+            "\tx := \"padding padding padding padding padding\"\n",
+        );
     try data.appendSlice(testing.allocator, "}\n");
     try fixture.put("big.odin", data.items);
     const odin = try fixture.call(files.read, "{\"path\":\"big.odin\",\"symbol\":\"huge\"}", false);
