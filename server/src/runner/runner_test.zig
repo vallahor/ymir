@@ -6984,3 +6984,53 @@ test "runner: a grant card is a select; an Allow writes secret_grants to its lay
     defer testing.allocator.free(denied);
     try testing.expectEqual(@as(usize, 0), count(denied, "\"type\":\"settings.updated\""));
 }
+
+/// The wire lines, then the event and item rows of a script of two nested reads.
+const NESTED_READ_CAPTURE = @embedFile("testdata/receiver_nested_read.txt");
+
+test "runner: nested reads: the wire lines and the stored rows match the capture" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const args = "{\"path\":\"a.lua\"}";
+    const output = "path: a.lua\n  1\tlocal n = 9\n";
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{ .call_id = "p", .name = "codemode", .args =
+            "{\"code\":\"for i=1,2 do tools.read{path='a.lua'} end\"}" } },
+        .{ .tool_start = .{ .call_id = "p/1", .parent = "p", .name = "read", .args = args } },
+        .{ .tool_end = .{ .call_id = "p/1", .output = output } },
+        .{ .tool_start = .{ .call_id = "p/2", .parent = "p", .name = "read", .args = args } },
+        .{ .tool_end = .{ .call_id = "p/2", .output = output } },
+        .{ .tool_end = .{ .call_id = "p", .output = "done" } },
+    };
+    var agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.agent = agent.agent();
+    options.highlighter = &highlighter;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+        "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const wire = fixture.out.written();
+    try testing.expectEqual(@as(usize, 2), count(wire, "\"field\":\"output\",\"spans\":"));
+    var capture: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer capture.deinit();
+    try capture.writer.writeAll(wire);
+    for ([_][:0]const u8{
+        "SELECT quote(seq)||'|'||quote(type)||'|'||quote(turn)||'|'||quote(item)||'|'||" ++
+            "quote(author)||'|'||quote(at)||'|'||quote(data) FROM event ORDER BY seq",
+        "SELECT quote(id)||'|'||quote(seq)||'|'||quote(kind)||'|'||quote(data) " ++
+            "FROM item ORDER BY seq,id",
+    }) |sql| {
+        var statement = try runner.writer.db.prepare(sql);
+        defer statement.finalize();
+        for (0..STEPS_MAX) |_| {
+            if (!try statement.step()) break;
+            try capture.writer.writeAll(statement.column_text(0));
+            try capture.writer.writeByte('\n');
+        } else return error.TooManyRows;
+    }
+    try testing.expectEqualStrings(NESTED_READ_CAPTURE, capture.written());
+}
