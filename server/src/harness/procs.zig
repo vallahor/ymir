@@ -1098,7 +1098,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     }
     slot.group_full = false;
     slot.add_stderr = request.add_stderr;
-    slot.direct = request.direct;
+    slot.direct = request.direct and !request.job;
     slot.profile = request.profile;
     slot.timeout_ns = request.timeout_ns;
     slot.job = request.job;

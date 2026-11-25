@@ -591,6 +591,23 @@ test "harness procs: the shell reports the folder the command ended in" {
     try testing.expectEqualStrings("", untrapped.cwd);
 }
 
+test "harness procs: a direct job keeps no relative capture" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    const result = try fixture.run(.{
+        .command = "printf '%0100000d' 0",
+        .job = true,
+        .direct = true,
+    });
+    try testing.expect(result.end.success());
+    try testing.expectEqual(100000, result.total);
+    const clean = result.clean orelse return error.MissingCleanCapture;
+    try testing.expect(clean.display == null);
+}
+
 test "harness procs: a background job runs in its own group and can be ended" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
