@@ -789,7 +789,7 @@ test "workers tools: plan with a create action shows the outline" {
     try rig.init();
     defer rig.deinit();
     const created = try rig.go(
-        "text(tools.plan{action='create', title='t', steps={{title='s'}}})",
+        "text(tools.plan{action='create', title='t', steps={{title='s',accept={}}}})",
     );
     try testing.expectEqualStrings("P1 \"t\" (open, 0/1 done)\n  [>] 1 s", created.text);
     try testing.expect(!created.failed);
@@ -832,7 +832,7 @@ test "workers tools: plan create keeps its guide data after streaming" {
         .{ .mode = .on },
     );
     defer stream.destroy();
-    const code = "text(tools.plan{action='create',title='t',steps={{title='s'}}})";
+    const code = "text(tools.plan{action='create',title='t',steps={{title='s',accept={}}}})";
     try stream.feed("{\"code\":\"" ++ code ++ "\"}");
     const result = (try stream.finish(rig.arena.allocator(), code, &rig.stop)).?;
     try testing.expectEqualStrings("P1 \"t\" (open, 0/1 done)\n  [>] 1 s", result.text);
