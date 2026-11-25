@@ -554,30 +554,40 @@ fn query_failure(
     err: Error,
 ) Error!Result {
     const failure = try sql_failure(connection, arena, err);
-    const hint = hint: {
-        var names = try names_connection(io, arena, failing.target);
-        defer names.close();
-        const notes = try failing.notes.of(io, arena, failing.name, failing.target);
-        break :hint try miss_hint(names, arena, failing.sql, failure.text, notes);
+    const message = connection.error_message();
+    const kind: Miss = if (std.mem.startsWith(u8, message, @as(Miss, .table).prefix()))
+        .table
+    else if (std.mem.startsWith(u8, message, @as(Miss, .column).prefix()))
+        .column
+    else
+        return failure;
+    const missing = message[kind.prefix().len..];
+    // SQLite owns message; preserve the name before another call on the same handle.
+    const name = arena.dupe(u8, missing) catch return failure;
+    var names = switch (failing.target) {
+        .session, .external => connection,
+        .project, .planner => names_connection(failing.target) catch return failure,
     };
+    defer if (failing.target == .project or failing.target == .planner) names.close();
+    // No user statement runs after this point. Only the fixed metadata queries need access.
+    if (failing.target == .session or failing.target == .external)
+        names.set_authorizer(null, null) catch return failure;
+    const notes = failing.notes.of(io, arena, failing.name, failing.target) catch return failure;
+    const hint = miss_hint(names, arena, failing.sql, kind, name, notes) catch return failure;
     if (hint.len > 0) return .{
-        .text = try arena.print("{s}; {s}", .{ failure.text, hint }),
+        .text = arena.print("{s}; {s}", .{ failure.text, hint }) catch return failure,
         .failed = true,
     };
-    if (std.mem.find(u8, failure.text, "no such table") == null) return failure;
-    return .{ .text = try arena.print(
+    if (kind == .column) return failure;
+    return .{ .text = arena.print(
         "{s}; the tables: SELECT name FROM sqlite_master WHERE type='table'",
         .{failure.text},
-    ), .failed = true };
+    ) catch return failure, .failed = true };
 }
 
-/// The database whose names a miss hint gives: the declared layout of project.db or
-/// planner.db (the snapshot holds only the caller's rows), else the file itself.
-fn names_connection(io: std.Io, arena: Allocator, target: Target) Error!sqlite.Db {
-    switch (target) {
-        .session, .external => |path| return open_file(io, arena, path),
-        .project, .planner => {},
-    }
+/// Build the declared layout for a project or planner miss; the snapshot has fewer names.
+fn names_connection(target: Target) Error!sqlite.Db {
+    assert(target == .project or target == .planner);
     var connection = try sqlite.Db.open_workspace();
     errdefer connection.close();
     const kind: schema.Kind = if (target == .project) .project else .planner;
@@ -589,7 +599,19 @@ fn names_connection(io: std.Io, arena: Allocator, target: Target) Error!sqlite.D
 const NEAR_PART = 3;
 const ALL_TABLES_MAX = 8;
 const HINT_NAMES_MAX = 500;
-const MISS_MARKS = [_][]const u8{ "no such table: ", "no such column: " };
+const HINT_BYTES_MAX = 64 * 1024;
+
+const Miss = enum {
+    table,
+    column,
+
+    fn prefix(kind: Miss) []const u8 {
+        return switch (kind) {
+            .table => "no such table: ",
+            .column => "no such column: ",
+        };
+    }
+};
 
 /// The names a failed query needs, after its message: for an unknown table the tables, for
 /// an unknown column the columns of the tables the query names (of every table when there
@@ -599,20 +621,15 @@ fn miss_hint(
     names: sqlite.Db,
     arena: Allocator,
     sql: []const u8,
-    message: []const u8,
+    kind: Miss,
+    raw_name: []const u8,
     notes: []const project_notes.DbNote,
 ) Error![]const u8 {
     const tables = try names_of(names, arena, null);
     if (tables.len == 0) return "";
-    const is_table = std.mem.find(u8, message, "no such table") != null;
-    if (!is_table and std.mem.find(u8, message, "no such column") == null) return "";
-    var missing: []const u8 = "";
-    for (MISS_MARKS) |mark| {
-        const at = std.mem.find(u8, message, mark) orelse continue;
-        missing = std.mem.trim(u8, message[at + mark.len ..], " \t\r\n");
-        if (std.mem.findAny(u8, missing, " ;\n")) |end| missing = missing[0..end];
-        if (std.mem.findScalarLast(u8, missing, '.')) |dot| missing = missing[dot + 1 ..];
-    }
+    var missing = std.mem.trim(u8, raw_name, " \t\r\n");
+    if (std.mem.findAny(u8, missing, " ;\n")) |end| missing = missing[0..end];
+    if (std.mem.findScalarLast(u8, missing, '.')) |dot| missing = missing[dot + 1 ..];
     const sql_lower = try std.ascii.allocLowerString(arena, sql);
     var named: std.ArrayList([]const u8) = .empty;
     for (tables) |table| {
@@ -620,11 +637,11 @@ fn miss_hint(
             try named.append(arena, table);
         }
     }
-    var text: std.Io.Writer.Allocating = .init(arena);
+    var text = std.Io.Writer.fixed(try arena.alloc(u8, HINT_BYTES_MAX));
     var near: []const u8 = "";
-    if (is_table) {
-        try text.writer.writeAll("tables: ");
-        try write_joined(&text.writer, tables, ", ");
+    if (kind == .table) {
+        try text.writeAll("tables: ");
+        try write_joined(&text, tables, ", ");
         near = try closest(arena, missing, tables);
     } else {
         const few = named.items.len == 0 and tables.len <= ALL_TABLES_MAX;
@@ -634,19 +651,19 @@ fn miss_hint(
             const columns = try names_of(names, arena, table);
             if (columns.len == 0) continue;
             try all.appendSlice(arena, columns);
-            if (text.written().len > 0) try text.writer.writeAll("; ");
-            try text.writer.print("columns of {s}: ", .{table});
-            try write_joined(&text.writer, columns, ", ");
+            if (text.buffered().len > 0) try text.writeAll("; ");
+            try text.print("columns of {s}: ", .{table});
+            try write_joined(&text, columns, ", ");
         }
         near = try closest(arena, missing, all.items);
     }
-    if (near.len > 0) try text.writer.print("; closest: {s}", .{near});
+    if (near.len > 0) try text.print("; closest: {s}", .{near});
     const missing_lower = try std.ascii.allocLowerString(arena, missing);
     for (notes) |note| {
         for (note.aliases) |alias| {
             const used = std.mem.eql(u8, missing_lower, alias.key) or
                 has_word(sql_lower, alias.key);
-            if (used) try text.writer.print(
+            if (used) try text.print(
                 "\nalias (project notes): {s} -> {s}",
                 .{ alias.key, alias.text },
             );
@@ -654,17 +671,17 @@ fn miss_hint(
         for (note.tables) |table| {
             for (named.items) |name| {
                 if (!std.mem.eql(u8, name, table.key)) continue;
-                try text.writer.print("\nnote on {s}: {s}", .{ table.key, table.text });
+                try text.print("\nnote on {s}: {s}", .{ table.key, table.text });
                 break;
             }
         }
         if (note.joins.len > 0) {
-            try text.writer.writeAll("\njoins: ");
-            try write_joined(&text.writer, note.joins, "; ");
+            try text.writeAll("\njoins: ");
+            try write_joined(&text, note.joins, "; ");
         }
-        if (note.note.len > 0) try text.writer.print("\nnote: {s}", .{note.note});
+        if (note.note.len > 0) try text.print("\nnote: {s}", .{note.note});
     }
-    return std.mem.trimStart(u8, text.written(), "\n");
+    return std.mem.trimStart(u8, text.buffered(), "\n");
 }
 
 /// The tables and views of the database, or the columns of `table`; at most HINT_NAMES_MAX.
@@ -677,9 +694,12 @@ fn names_of(names: sqlite.Db, arena: Allocator, table: ?[]const u8) Error![]cons
     defer statement.finalize();
     if (table) |name| try statement.bind_text(1, name);
     var out: std.ArrayList([]const u8) = .empty;
+    var bytes_left: usize = HINT_BYTES_MAX;
     while (try statement.step()) {
         assert(out.items.len < HINT_NAMES_MAX);
         const name = statement.column_text(0);
+        if (name.len > bytes_left) return error.SchemaTooLarge;
+        bytes_left -= name.len;
         if (name.len > 0) try out.append(arena, try arena.dupe(u8, name));
     }
     return out.items;
@@ -1332,6 +1352,84 @@ test "db read: the project db notes give the reference miss hints" {
         try testing.expect(result.failed);
         const head = std.mem.find(u8, result.text, case.head) orelse return error.TestNoHead;
         try testing.expect(std.mem.endsWith(u8, result.text[head..], case.tail));
+    }
+}
+
+const OpenCounts = struct {
+    threadlocal var identity_checks: usize = 0;
+    threadlocal var note_opens: usize = 0;
+
+    fn stat(
+        ctx: ?*anyopaque,
+        dir: std.Io.Dir,
+        path: []const u8,
+        options: std.Io.Dir.StatFileOptions,
+    ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+        if (std.mem.endsWith(u8, path, "items.db")) identity_checks += 1;
+        return testing.io.vtable.dirStatFile(ctx, dir, path, options);
+    }
+
+    fn open(
+        ctx: ?*anyopaque,
+        dir: std.Io.Dir,
+        path: []const u8,
+        options: std.Io.Dir.OpenFileOptions,
+    ) std.Io.File.OpenError!std.Io.File {
+        if (std.mem.endsWith(u8, path, "notes.json")) note_opens += 1;
+        return testing.io.vtable.dirOpenFile(ctx, dir, path, options);
+    }
+};
+
+test "db read: a syntax error needs no names or notes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var external = try fixture_db(tmp.dir, arena, "items.db");
+    defer external.close();
+    try external.exec("CREATE TABLE gadget(value)");
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const place: Query.Place = .{
+        .project = external,
+        .planner = external,
+        .session = "",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    var vtable = testing.io.vtable.*;
+    vtable.dirStatFile = OpenCounts.stat;
+    vtable.dirOpenFile = OpenCounts.open;
+    var io = testing.io;
+    io.vtable = &vtable;
+    OpenCounts.identity_checks = 0;
+    OpenCounts.note_opens = 0;
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try db(place, io, arena,
+        \\{"name":"items.db","sql":"SELEC 1"}
+    , &stop, .{ .root = root });
+    try testing.expectEqualStrings("db: near \"SELEC\": syntax error", result.text);
+    // Each checked open stats the path twice, on either side of the SQLite open.
+    try testing.expectEqual(2, OpenCounts.identity_checks);
+    try testing.expectEqual(0, OpenCounts.note_opens);
+
+    const head = "tables: gadget\nnote: ";
+    const note = try arena.alloc(u8, HINT_BYTES_MAX - head.len + 1);
+    @memset(note, 'x');
+    const base = "db: no such table: absent";
+    for ([_]usize{ note.len - 1, note.len }) |size| {
+        const json = try std.json.Stringify.valueAlloc(arena, .{
+            .db = .{.{ .name = "items.db", .note = note[0..size] }},
+        }, .{});
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = project_notes.FILE, .data = json });
+        const miss = try db(place, io, arena,
+            \\{"name":"items.db","sql":"SELECT * FROM absent"}
+        , &stop, .{ .root = root });
+        const expected = if (size == note.len) base else try arena.print(
+            base ++ "; " ++ head ++ "{s}",
+            .{note[0..size]},
+        );
+        try testing.expectEqualStrings(expected, miss.text);
     }
 }
 
