@@ -91,7 +91,20 @@ pub fn tree_root(
     }
     const top = (try git_path(arena, io, dir, "--show-toplevel")) orelse return error.NoTreeRoot;
     if (!std.fs.path.isAbsolute(top)) return error.NoTreeRoot;
-    return paths.real_path(arena, io, top) catch return error.NoTreeRoot;
+    const root = paths.real_path(arena, io, top) catch return error.NoTreeRoot;
+    // Git's toplevel can name another folder (`core.worktree`): that tree is not this one.
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = dir.realPath(io, &buffer) catch return error.NoTreeRoot;
+    const opened = paths.display_path(arena, .native, buffer[0..len]) catch return error.NoTreeRoot;
+    if (!holds(root, opened)) return error.NoTreeRoot;
+    return root;
+}
+
+/// Is `path` the folder `root` or a folder below it?
+fn holds(root: []const u8, path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    if (path.len == root.len) return true;
+    return std.mem.endsWith(u8, root, std.fs.path.sep_str) or std.fs.path.isSep(path[root.len]);
 }
 
 fn git_path(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, option: []const u8) TreeRootError!?[]const u8 {
@@ -672,6 +685,27 @@ test "workspace trust: an alias preserves delimiters and a bogus marker is not a
     const repo = try fixture.path(arena, "repo");
     try fixture.tmp.dir.symLink(testing.io, "repo/sub", "git-alias", .{ .is_directory = true });
     try testing.expectEqualStrings(repo, try tree_root(arena, testing.io, try fixture.path(arena, "git-alias")));
+}
+
+test "workspace trust: a Git toplevel that does not hold the opened folder is untrusted" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    const store_path = try fixture.path(arena, "state/" ++ STORE_FILE);
+    const other = try fixture.path(arena, "other");
+    _ = try trust(arena, testing.io, store_path, other, 1);
+    // The repository names another folder as its working tree.
+    try fixture_git(arena, fixture.base, &.{ "-C", "repo", "config", "core.worktree", other });
+    const answer = try check(arena, testing.io, store_path, try fixture.path(arena, "repo"), .{});
+    try testing.expect(!answer.trusted);
+    try testing.expectEqual(Failure.no_tree_root, answer.failure.?);
+    try testing.expectError(
+        error.NoTreeRoot,
+        trust(arena, testing.io, store_path, try fixture.path(arena, "repo/sub"), 2),
+    );
 }
 
 test "workspace trust: a linked worktree is its own root" {
