@@ -202,20 +202,19 @@ test "sandbox macos: the first sandboxed start uses the completed ps copy" {
         testing.io,
         fixture.home,
     );
-    try copy.start();
+    try copy.start(&fixture.seatbelt);
     defer copy.deinit();
-    fixture.seatbelt.ps = &copy;
     var first = try fixture.bash(&p, "command -v ps; ps -o pid= -p $$");
     defer first.deinit(testing.allocator);
     try testing.expect(first.end.success());
     try testing.expect(std.mem.find(u8, first.stdout, "sandbox-bin/ps\n") != null);
-    try testing.expect(copy.ready.isSet());
-    const made = copy.folder();
+    try testing.expect(fixture.seatbelt.ps_ready());
+    const made = fixture.seatbelt.ps_dir;
     // The next start uses the same copy.
     var second = try fixture.bash(&p, "command -v ps");
     defer second.deinit(testing.allocator);
     try testing.expect(second.end.success());
-    try testing.expectEqualStrings(made, copy.folder());
+    try testing.expectEqualStrings(made, fixture.seatbelt.ps_dir);
     try testing.expectEqualStrings(first.stdout[0..second.stdout.len], second.stdout);
 }
 

@@ -131,11 +131,13 @@ test "harness procs: cancel a sandboxed start while its ps setup is pending" {
     var fixture: Fixture = undefined;
     try fixture.init();
     // Hold publication from the external setup until after the interrupted command ends.
-    var copy: guard.PsCopy = .{ .io = testing.io, .gpa = testing.allocator };
-    const sb: guard.Guard = .{ .available = true, .kind = .seatbelt, .ps = &copy };
+    var pair: [2]i32 = undefined;
+    try testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer @import("../loop/fd.zig").close(pair[0]);
+    const sb: guard.Guard = .{ .available = true, .kind = .seatbelt, .ps_signal = pair[0] };
     try fixture.start(sb, &.{Profile{ .write_roots = &.{fixture.root} }}, null);
     defer fixture.deinit();
-    defer copy.ready.set(testing.io);
+    defer @import("../loop/fd.zig").close(pair[1]);
     const id = try fixture.procs.submit(.{ .command = "echo dispatched > marker" });
     fixture.procs.cancel(id, .interrupt);
     try testing.expect(fixture.procs.wait(id, &fixture.no_stop, std.time.ns_per_s, false));

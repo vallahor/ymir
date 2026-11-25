@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const process = @import("../process/root.zig");
 const Child = process.Child;
+const fd = @import("../loop/fd.zig");
 const Loop = @import("../loop/loop.zig");
 const Token = @import("../loop/loop.zig").Token;
 const Clock = @import("../clock.zig").Clock;
@@ -91,9 +92,8 @@ pub const Guard = struct {
     /// Seatbelt: the folder of the signed `ps` copy that goes first on PATH in the sandbox
     /// (`seatbelt.PS_FOLDER`); empty: none.
     ps_dir: []const u8 = "",
-    /// Seatbelt: the copy made at the first sandboxed start; it comes before `ps_dir`. The
-    /// owner keeps it alive while a copy of this guard is in use.
-    ps: ?*PsCopy = null,
+    /// Read end of the setup socket. The runner owns it until all tools stop.
+    ps_signal: ?i32 = null,
 
     /// The capabilities a profile gets here: the backend's when it works, else the
     /// pass-through's.
@@ -155,19 +155,35 @@ pub const Guard = struct {
         return null;
     }
 
-    /// The folder of the signed `ps` copy; empty: none.
-    pub fn ps_ready(guard: *const Guard) bool {
-        return if (guard.ps) |copy| copy.ready.isSet() else true;
+    const Publication = enum { pending, installed, failed };
+
+    /// Peek so that every guard observes the same result. EOF means setup failed.
+    fn publication(guard: *const Guard, wait: bool) Publication {
+        if (builtin.os.tag != .macos) return .installed;
+        const signal = guard.ps_signal orelse return .installed;
+        const flags: c_int = std.c.MSG.PEEK | @as(c_int, if (wait) 0 else std.c.MSG.DONTWAIT);
+        var byte: [1]u8 = undefined;
+        while (true) {
+            const n = std.c.recv(signal, &byte, 1, flags);
+            if (n >= 0) return if (n == 1) .installed else .failed;
+            switch (std.c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => return .pending,
+                else => return .failed,
+            }
+        }
     }
 
-    /// Wait before registering a child with its loop, never from a process loop.
+    pub fn ps_ready(guard: *const Guard) bool {
+        return guard.publication(false) != .pending;
+    }
+
     pub fn await_ps(guard: *const Guard) void {
-        if (guard.ps) |copy| _ = copy.folder();
+        _ = guard.publication(true);
     }
 
     fn ps_folder(guard: *const Guard) []const u8 {
-        if (guard.ps) |copy| return copy.folder();
-        return guard.ps_dir;
+        return if (guard.publication(true) == .installed) guard.ps_dir else "";
     }
 
     fn kind_note(guard: *const Guard) []const u8 {
@@ -299,8 +315,8 @@ pub fn add_ps(
     io: std.Io,
     home: []const u8,
 ) error{OutOfMemory}!void {
-    var copy = try PsCopy.init(guard, arena, gpa, io, home);
-    guard.ps_dir = if (copy.ready.isSet()) copy.dir else copy.install();
+    const copy = try PsCopy.init(guard, arena, gpa, io, home);
+    guard.ps_dir = if (copy.temp.len == 0) copy.dir else copy.install();
 }
 
 /// The runner owns this state and the path strings. Its stack slot never moves. All tools
@@ -311,7 +327,7 @@ pub const PsCopy = struct {
     dir: []const u8 = "",
     ps: []const u8 = "",
     temp: []const u8 = "",
-    ready: std.Io.Event = .unset,
+    signal: ?i32 = null,
     task: ?std.Thread = null,
 
     pub fn init(
@@ -321,7 +337,7 @@ pub const PsCopy = struct {
         io: std.Io,
         home: []const u8,
     ) error{OutOfMemory}!PsCopy {
-        var copy: PsCopy = .{ .gpa = gpa, .io = io, .ready = .is_set };
+        var copy: PsCopy = .{ .gpa = gpa, .io = io };
         if (builtin.os.tag != .macos or !guard.available or guard.kind != .seatbelt or
             home.len == 0) return copy;
         var parts: [seatbelt.PS_FOLDER.len + 1][]const u8 = undefined;
@@ -331,31 +347,41 @@ pub const PsCopy = struct {
         copy.ps = try std.fs.path.join(arena, &.{ copy.dir, "ps" });
         if (file_exists(io, copy.ps)) return copy;
         copy.temp = try arena.print("{s}.{d}", .{ copy.ps, std.c.getpid() });
-        copy.ready = .unset;
         return copy;
     }
 
-    pub fn start(copy: *PsCopy) error{ OutOfMemory, SystemResources }!void {
-        if (copy.ready.isSet()) return;
-        copy.task = std.Thread.spawn(.{}, make, .{copy}) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.SystemResources,
-        };
+    pub fn start(copy: *PsCopy, guard: *Guard) error{ OutOfMemory, SystemResources }!void {
+        if (builtin.os.tag != .macos) return;
+        guard.ps_dir = copy.dir;
+        if (copy.temp.len == 0) return;
+        var pair: [2]i32 = undefined;
+        if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair) != 0)
+            return error.SystemResources;
+        errdefer fd.close_pair(pair);
+        try fd.set_cloexec(pair[0]);
+        try fd.set_cloexec(pair[1]);
+        copy.task = std.Thread.spawn(.{}, make, .{ copy.*, pair[1] }) catch |err|
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.SystemResources,
+            };
+        copy.signal = pair[0];
+        guard.ps_signal = pair[0];
     }
 
-    fn make(copy: *PsCopy) void {
-        copy.dir = copy.install();
-        copy.ready.set(copy.io);
+    fn make(copy: PsCopy, writer: i32) void {
+        defer fd.close(writer);
+        if (copy.install().len == 0) return;
+        while (true) {
+            const n = std.c.write(writer, "1", 1);
+            if (n >= 0 or std.c.errno(n) != .INTR) return;
+        }
     }
 
     pub fn deinit(copy: *PsCopy) void {
         if (copy.task) |task| task.join();
+        if (builtin.os.tag == .macos) if (copy.signal) |signal| fd.close(signal);
         copy.* = undefined;
-    }
-
-    pub fn folder(copy: *PsCopy) []const u8 {
-        copy.ready.waitUncancelable(copy.io);
-        return copy.dir;
     }
 
     fn install(copy: *const PsCopy) []const u8 {
