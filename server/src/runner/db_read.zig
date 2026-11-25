@@ -150,6 +150,28 @@ fn parse_args(comptime T: type, arena: Allocator, json: []const u8) Error!T {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.BadArguments;
         return if (T == DbArgs) .{ .sql = shorthand } else .{ .id = shorthand };
     }
+    if (T == DbArgs) {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{}) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.BadArguments;
+        if (value != .object) return error.BadArguments;
+        const fields = value.object;
+        const name = fields.get("name") orelse .null;
+        const sql = fields.get("sql") orelse .null;
+        const schema_flag = fields.get("schema") orelse .null;
+        const args = fields.get("args") orelse .null;
+        const limit = fields.get("limit") orelse .null;
+        return .{
+            .name = if (name == .string) name.string else "",
+            .sql = if (sql == .string) sql.string else "",
+            .schema = schema_flag == .bool and schema_flag.bool,
+            .args = if (args == .array) args.array.items else &.{},
+            .limit = switch (limit) {
+                .integer => |n| n,
+                .float => |n| @intFromFloat(@min(@max(n, 0), ROWS_MAX)),
+                else => 0,
+            },
+        };
+    }
     return @import("../codemode/catalog.zig").parse_lists(T, arena, input, .{}) catch |err|
         if (err == error.OutOfMemory) error.OutOfMemory else error.BadArguments;
 }

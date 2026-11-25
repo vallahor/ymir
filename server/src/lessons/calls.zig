@@ -387,6 +387,10 @@ pub fn lesson_answer(arena: Allocator, place: Place, args_json: []const u8) Allo
 // ---- tests --------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test {
+    _ = @import("../runner/data_calls_test.zig");
+}
 const store_module = @import("../store/store.zig");
 
 const FOLD_MD =
