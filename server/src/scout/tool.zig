@@ -102,6 +102,9 @@ pub const Scout = struct {
             arena,
             request,
         );
+        if (request == .object and request.object.get("focus") != null) {
+            return failure(FOCUS_REMOVED);
+        }
         var access: CallTree = .init(scout.access_tree());
         defer access.deinit(scout.io);
         var dispatch: LibraryRoots.Dispatch = .{ .request = request };
@@ -154,7 +157,7 @@ pub const Scout = struct {
         if (request != .object) return false;
         const watch = query.get(request, "watch") orelse return false;
         if (watch != .bool or watch.bool) return false;
-        const composed = [_][]const u8{ "focus", "queries", "expand", "run", "investigation_id" };
+        const composed = [_][]const u8{ "queries", "expand", "run", "investigation_id" };
         for (composed) |key| {
             if (query.get(request, key) != null) return false;
         }
@@ -748,6 +751,10 @@ fn scout_result(result: @import("../harness/catalog.zig").Result) Result {
 }
 
 const LIBRARY_RECALL_NEEDS_SCOPE = "library evidence requires read authorization";
+
+/// The answer to the removed focus control: the calls that take its place.
+const FOCUS_REMOVED = "focus is not supported; use tools.scout{path=\"src\",queries={{id=\"s\"," ++
+    "op=\"symbols\",symbol=\"Name\"}}} or tools.scout{path=\"src\"} for orientation";
 
 fn display_path(
     arena: Allocator,

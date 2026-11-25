@@ -285,16 +285,17 @@ Notes on the served methods:
   limit stopped it). Each language has `name` (the grammar id; for an unknown extension, the extension),
   `status` (`builtin`: compiled into the server; `installed`: in the global grammar store
   `~/.ymir/grammars/<id>/`, a pinned grammar or the user's `local/` one; `missing`: pinned, not installed;
-  `unknown`: no grammar), `files`, and for a pinned grammar `version` and `bytes` (the download size). A
+  `unknown`: no grammar), `files`, and for a pinned grammar `version` and `bytes` (the download size). No
+  grammar is pinned now: C, Python, JSON, Markdown and bash are built in, so `missing` does not occur. A
   request before the census ends waits for it; more than 8 waiting get `overloaded`. Test:
-  `server/src/syntax/syntax_test.zig` "syntax census: the status of each language: built in, installed, a user grammar, missing, unknown".
+  `server/src/syntax/syntax_test.zig` "syntax census: the status of each language: built in, a user grammar, unknown".
 - `x-ymir/grammars/install` installs pinned grammars (`ids`, each at most once) into the global store, with their
   query files; each file has a pinned sha256. The user asked, so `auto_download` does not apply; the network
   policy, the allowlist and the sandbox of the compiler do. The reply names the ids taken; then
   `x-ymir/grammar.progress` gives each grammar's steps and `x-ymir/grammars.installed` the end. One install runs
   at a time: another gets `overloaded`. An id that is not pinned gets `invalid_params` with `path` `ids`; a
-  session with no grammar store gets `unsupported`. Test:
-  `server/src/syntax/syntax_test.zig` "syntax install_now: a user install with a good file, a bad sha and no compiler".
+  session with no grammar store gets `unsupported`. No grammar is pinned now, so each id gets
+  `invalid_params`. Test: `server/src/wire/methods.zig` "methods: table lookups and the advertised list".
 - `x-ymir/providers/list` lists the built-in providers: `id`, `name`, `key_env`, `key` (`none`, `shell` or
   `file`: where the key comes from) and `sign_in` (true: it signs in in the browser, with
   `x-ymir/providers/signin`). `env_file` is ymir's env file. Test: `server/src/runner/provider_keys.zig`

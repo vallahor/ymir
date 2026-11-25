@@ -49,6 +49,22 @@
             .url = "https://github.com/tree-sitter-grammars/tree-sitter-yaml/archive/7708026449bed86239b1cd5bce6e3c34dbca6415.tar.gz",
             .hash = "N-V-__8AAKAZHQAzJI0VPpVIr_ghroKVLgcuo19vFT5dXs3H",
         },
+        .grammar_python = .{
+            .url = "https://github.com/tree-sitter/tree-sitter-python/archive/293fdc02038ee2bf0e2e206711b69c90ac0d413f.tar.gz",
+            .hash = "N-V-__8AAK21PgAb_K86C9arl06radxCV934N2VALHkf1vDH",
+        },
+        .grammar_json = .{
+            .url = "https://github.com/tree-sitter/tree-sitter-json/archive/254c42a6476413b776221e03982ac8ae159eeb72.tar.gz",
+            .hash = "N-V-__8AADVfAgBNtlL1cP9ero7uOPCZQ9tNRy-IM6sWkdpU",
+        },
+        .grammar_markdown = .{
+            .url = "https://github.com/tree-sitter-grammars/tree-sitter-markdown/archive/41ff24a6c775492c543b09228aeb98d1cd2b3a0f.tar.gz",
+            .hash = "N-V-__8AAP9XVABr5KsZTXvcDyJk7qu2PQc0r4e1uFczkpyy",
+        },
+        .grammar_bash = .{
+            .url = "https://github.com/tree-sitter/tree-sitter-bash/archive/a06c2e4415e9bc0346c6b86d401879ffb44058f7.tar.gz",
+            .hash = "N-V-__8AANjenwCy_cXlIbU8nqBzGxMlEHVokLZJYrmIXtoz",
+        },
         .tree_sitter = .{
             .url = "https://static.crates.io/crates/tree-sitter/tree-sitter-0.27.1.crate",
             .hash = "N-V-__8AALOwEQD2qyW5NVHOztOmKXPWlltSPpQ-c9XwtINF",

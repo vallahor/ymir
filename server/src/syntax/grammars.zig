@@ -1,6 +1,7 @@
 //! The grammar tables: the grammars built into the binary (build.zig compiles their pinned
-//! `parser.c` and `scanner.c`) and the grammars ymir downloads and compiles on demand, each with
-//! its outline query and the file extensions it reads. MANIFEST lists the sha256 of every source.
+//! `parser.c` and `scanner.c`) and the grammars ymir can download and compile on demand (none
+//! now), each with its outline query and the file extensions it reads. MANIFEST lists the
+//! sha256 of every source.
 const std = @import("std");
 const assert = std.debug.assert;
 const ts = @import("ts.zig");
@@ -21,10 +22,16 @@ pub const Builtin = enum {
     odin,
     javascript,
     typescript,
+    c,
+    python,
+    json,
+    markdown,
+    bash,
 };
 
-/// The grammars ymir downloads and compiles when a file needs one.
-pub const Download = enum { c, python, json };
+/// The grammars ymir downloads and compiles when a file needs one: none is pinned now, so a
+/// file gets a built-in grammar, a user grammar or the line finder.
+pub const Download = enum {};
 
 extern fn tree_sitter_odin() *const ts.Language;
 extern fn tree_sitter_lua() *const ts.Language;
@@ -39,6 +46,11 @@ extern fn tree_sitter_zig() *const ts.Language;
 extern fn tree_sitter_yaml() *const ts.Language;
 extern fn tree_sitter_javascript() *const ts.Language;
 extern fn tree_sitter_typescript() *const ts.Language;
+extern fn tree_sitter_c() *const ts.Language;
+extern fn tree_sitter_python() *const ts.Language;
+extern fn tree_sitter_json() *const ts.Language;
+extern fn tree_sitter_markdown() *const ts.Language;
+extern fn tree_sitter_bash() *const ts.Language;
 
 /// Which of two highlight patterns that capture the same node wins: the first one in the
 /// query (the tree-sitter CLI convention) or the last one (the queries that list a general
@@ -47,7 +59,8 @@ pub const Precedence = enum { first, last };
 
 pub const BuiltinEntry = struct {
     language: *const fn () callconv(.c) *const ts.Language,
-    /// The outline query (Zed's `outline.scm` captures: @item, @name, @context).
+    /// The outline query (Zed's `outline.scm` captures: @item, @name, @context). "": the
+    /// grammar has no pinned outline, so the line finder gives the definitions.
     outline: []const u8,
     extensions: []const []const u8,
     /// The pinned highlight query (build.zig embeds it as `<dependency>_highlights`).
@@ -137,10 +150,42 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .extensions = &.{ "yaml", "yml" },
         .highlights = @embedFile("grammar_yaml_highlights"),
     },
+    .c = .{
+        .language = tree_sitter_c,
+        .outline = @embedFile("queries/c/outline.scm"),
+        .extensions = &.{ "c", "h" },
+        .highlights = @embedFile("grammar_c_highlights"),
+    },
+    .python = .{
+        .language = tree_sitter_python,
+        .outline = @embedFile("queries/python/outline.scm"),
+        .extensions = &.{ "py", "pyi" },
+        .highlights = @embedFile("grammar_python_highlights"),
+    },
+    .json = .{
+        .language = tree_sitter_json,
+        .outline = @embedFile("queries/json/outline.scm"),
+        .extensions = &.{"json"},
+        .highlights = @embedFile("grammar_json_highlights"),
+    },
+    .markdown = .{
+        .language = tree_sitter_markdown,
+        .outline = @embedFile("queries/markdown/outline.scm"),
+        .extensions = &.{ "md", "markdown", "mdx" },
+        .highlights = @embedFile("grammar_markdown_highlights"),
+    },
+    .bash = .{
+        .language = tree_sitter_bash,
+        .outline = "",
+        .extensions = &.{
+            "sh", "bash", "zsh", "bats", "command", "bashrc", "zshrc", "profile", "envrc",
+        },
+        .highlights = @embedFile("grammar_bash_highlights"),
+    },
 });
 
-/// One source build.zig compiles into the binary: its package (build.zig.zon), its path in the
-/// package and its sha256. The package hash pins the whole tree; this list names each compiled
+/// One source build.zig compiles into the binary: its package (build.zig.zon) or its vendored
+/// folder, its path there and its sha256. The package hash pins the whole tree; this list names each compiled
 /// file, so a reviewer can check a file against its upstream copy.
 pub const ManifestEntry = struct { package: []const u8, path: []const u8, sha256: []const u8 };
 
@@ -265,6 +310,46 @@ pub const MANIFEST = [_]ManifestEntry{
         .path = "src/scanner.c",
         .sha256 = "9cd962f7c7541247cfc7ebf661abaa5d9b642d27de16575c87093496557aae59",
     },
+    .{
+        .package = "server/vendor/tree_sitter/c",
+        .path = "src/parser.c",
+        .sha256 = "f2883ff9b21f4a5bd5553c1b10366c418947d17a7bc6bf256124a7542f079dd2",
+    },
+    .{
+        .package = "grammar_python",
+        .path = "src/parser.c",
+        .sha256 = "a895f10b3cf7b2608f3283b43cd5cfed70971c7ee4a0136abbaaccbc4a7a25e0",
+    },
+    .{
+        .package = "grammar_python",
+        .path = "src/scanner.c",
+        .sha256 = "6db82134ac2d4c90a1a1475487a625cface02662ebda9b7478cad9c7147e9afe",
+    },
+    .{
+        .package = "grammar_json",
+        .path = "src/parser.c",
+        .sha256 = "9a266ae4a0305b8a2769bee90a14ac06914bdc83a509f16428311eac2845637e",
+    },
+    .{
+        .package = "grammar_markdown",
+        .path = "tree-sitter-markdown/src/parser.c",
+        .sha256 = "65f50b1ecda5978d4926690cf69a2b655d53b2523de2cc4d98ff11c3e0831dd9",
+    },
+    .{
+        .package = "grammar_markdown",
+        .path = "tree-sitter-markdown/src/scanner.c",
+        .sha256 = "b4db01bb55acba0c1ccacf78450d1f58cde4a1bcbf4de0ea0afe64c39fc6b311",
+    },
+    .{
+        .package = "grammar_bash",
+        .path = "src/parser.c",
+        .sha256 = "5ad30bb1a260c76df5397490b8bd97e272e62ed9c99be36fa53da959d7667e7f",
+    },
+    .{
+        .package = "grammar_bash",
+        .path = "src/scanner.c",
+        .sha256 = "7cc25d70626f8939b35ecd504bf724e2001b817412aa29bceb4c4955a91558a9",
+    },
 };
 
 /// One pinned file of a downloaded grammar: its path in the repository at `rev`.
@@ -291,111 +376,7 @@ pub const DownloadEntry = struct {
 /// user grammar's `local/` folder.
 pub const HIGHLIGHTS_PATH = "queries/highlights.scm";
 
-const PARSER_H = "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2";
-const ALLOC_H = "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea";
-const MIT = "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1";
-
-pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
-    .c = .{
-        .repo = "tree-sitter/tree-sitter-c",
-        .rev = "b780e47fc780ddc8da13afa35a3f4ed5c157823d",
-        .grammar = "c",
-        .outline = @embedFile("queries/c/outline.scm"),
-        .extensions = &.{ "c", "h" },
-        .files = &.{
-            .{
-                .path = "src/parser.c",
-                .sha256 = "f2883ff9b21f4a5bd5553c1b10366c418947d17a7bc6bf256124a7542f079dd2",
-            },
-            .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
-            .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
-            .{
-                .path = "src/tree_sitter/array.h",
-                .sha256 = "31e60a1bff6f715afacce03b5b70efe42b58371b4f9595dd4af52a577ff9608c",
-            },
-            .{ .path = "LICENSE", .sha256 = MIT },
-        },
-        .queries = &.{
-            .{
-                .path = HIGHLIGHTS_PATH,
-                .sha256 = "3378d854dda695b2b282b9468247524ed4271ef74af691033d2e36883379409c",
-            },
-            .{
-                .path = "queries/tags.scm",
-                .sha256 = "774ca67cfe23b0e0d1d3a4f01788049a822beb1311feee72b20a595a37be1e28",
-            },
-        },
-        .bytes = 3_896_777,
-    },
-    .python = .{
-        .repo = "tree-sitter/tree-sitter-python",
-        .rev = "293fdc02038ee2bf0e2e206711b69c90ac0d413f",
-        .grammar = "python",
-        .outline = @embedFile("queries/python/outline.scm"),
-        .extensions = &.{ "py", "pyi" },
-        .files = &.{
-            .{
-                .path = "src/parser.c",
-                .sha256 = "a895f10b3cf7b2608f3283b43cd5cfed70971c7ee4a0136abbaaccbc4a7a25e0",
-            },
-            .{
-                .path = "src/scanner.c",
-                .sha256 = "6db82134ac2d4c90a1a1475487a625cface02662ebda9b7478cad9c7147e9afe",
-            },
-            .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
-            .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
-            .{
-                .path = "src/tree_sitter/array.h",
-                .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
-            },
-            .{
-                .path = "LICENSE",
-                .sha256 = "d724405ce238a22c0d35769c5a36b386ad5958192efe8bbb304fb2896254575f",
-            },
-        },
-        .queries = &.{
-            .{
-                .path = HIGHLIGHTS_PATH,
-                .sha256 = "a6708f209381618e2b398972c8f1ccd892f0c064eab35a2a3f911c3e22e79a7e",
-            },
-            .{
-                .path = "queries/tags.scm",
-                .sha256 = "d0f3e577878167bfabc30e526e497bce58d1699b9bcabf8ab3a50698efb5ca3e",
-            },
-        },
-        .bytes = 3_477_543,
-    },
-    .json = .{
-        .repo = "tree-sitter/tree-sitter-json",
-        .rev = "254c42a6476413b776221e03982ac8ae159eeb72",
-        .grammar = "json",
-        .outline = @embedFile("queries/json/outline.scm"),
-        .extensions = &.{"json"},
-        .files = &.{
-            .{
-                .path = "src/parser.c",
-                .sha256 = "9a266ae4a0305b8a2769bee90a14ac06914bdc83a509f16428311eac2845637e",
-            },
-            .{
-                .path = "src/tree_sitter/parser.h",
-                .sha256 = "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
-            },
-            .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
-            .{
-                .path = "src/tree_sitter/array.h",
-                .sha256 = "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
-            },
-            .{ .path = "LICENSE", .sha256 = MIT },
-        },
-        .queries = &.{
-            .{
-                .path = HIGHLIGHTS_PATH,
-                .sha256 = "0511524465b56aed122580792254e68b6abbbfde7119f1d02b135acbe278233f",
-            },
-        },
-        .bytes = 47_396,
-    },
-});
+pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{});
 
 /// A grammar ready to parse: its id (a store folder name), its language, its outline query and
 /// its highlight query ("": none, so no span).
@@ -550,21 +531,19 @@ const testing = std.testing;
 
 test "syntax grammars: ids, extensions and node kinds" {
     try testing.expectEqual(Known{ .builtin = .rust }, known_of_extension("rs").?);
-    try testing.expectEqual(Known{ .download = .python }, known_of_extension("py").?);
+    try testing.expectEqual(Known{ .builtin = .python }, known_of_extension("py").?);
     try testing.expectEqual(Known{ .builtin = .odin }, known_of_extension("odin").?);
-    try testing.expectEqual(Known{ .download = .c }, known_of_extension("H").?);
+    try testing.expectEqual(Known{ .builtin = .c }, known_of_extension("H").?);
+    try testing.expectEqual(Known{ .builtin = .json }, known_of_extension("json").?);
+    try testing.expectEqual(Known{ .builtin = .markdown }, known_of_extension("md").?);
+    try testing.expectEqual(Known{ .builtin = .bash }, known_of_extension("sh").?);
+    try testing.expectEqual(Known{ .builtin = .bash }, known_of_extension("bashrc").?);
     try testing.expectEqual(@as(?Known, null), known_of_extension("a_very_long_extension_name"));
     // Each extension of a grammar maps back to it.
     for (std.enums.values(Builtin)) |builtin| {
         for (BUILTINS.get(builtin).extensions) |extension| {
             try testing.expectEqual(Known{ .builtin = builtin }, known_of_extension(extension).?);
         }
-    }
-    for (std.enums.values(Download)) |download| {
-        for (DOWNLOADS.get(download).extensions) |extension| {
-            try testing.expectEqual(Known{ .download = download }, known_of_extension(extension).?);
-        }
-        try testing.expect(DOWNLOADS.get(download).queries.len > 0);
     }
     try testing.expectEqual(Known{ .builtin = .csharp }, known_of_id("csharp").?);
     try testing.expectEqualStrings("rs", extension_of("src/a.b/main.rs"));

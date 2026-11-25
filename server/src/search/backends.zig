@@ -6,8 +6,9 @@
 //!
 //! A backend only picks files: for grep a superset of the files with a matching line, for find
 //! every file. The caller reads them and matches each line itself, so every backend gives the
-//! same lines for the same files. All three follow `.gitignore` and `.git/info/exclude`
-//! (search/ignore.zig for the walk), so they pick the same files.
+//! same lines for the same files. rg and the walk follow `.rgignore`, `.ignore`, `.gitignore`
+//! and `.git/info/exclude` (search/ignore.zig for the walk); fff's answer counts only when its
+//! index holds the walk's files (harness/files.zig), so they pick the same files.
 
 const Searcher = @This();
 
@@ -521,6 +522,13 @@ fn by_rg(
     var ignore_count: u32 = 0;
     if (scope) |inside| if (inside.len > 0) {
         if (try ignore_between(arena, io, searcher.root, inside)) return null;
+        // An `--ignore-file` ranks below every ignore file rg finds: a `.rgignore` or an
+        // `.ignore` of the root, which ranks above a folder's `.gitignore`, sends the search
+        // to the walk.
+        for ([_]ignore_module.Kind{ .rg, .dot }) |kind| {
+            const name = ignore_module.FILE_NAMES.get(kind);
+            if (exists(io, try std.fs.path.join(arena, &.{ searcher.root, name }))) return null;
+        }
         if (try ignore_module.exclude_path(arena, io, searcher.root)) |exclude| {
             if (exists(io, exclude)) {
                 ignore_files[ignore_count] = exclude;
@@ -545,10 +553,9 @@ fn by_rg(
         "--null",
         "--color=never",
     });
-    // The walk's ignore files: `.gitignore` and `.git/info/exclude`, also outside a git
-    // repository; no `.ignore`, `.rgignore` or global file.
+    // The walk's ignore files: `.rgignore`, `.ignore`, `.gitignore` and `.git/info/exclude`,
+    // also outside a git repository; no global file.
     argv.appendSliceAssumeCapacity(&.{
-        "--no-ignore-dot",
         "--no-ignore-global",
         "--no-require-git",
     });
@@ -636,8 +643,8 @@ fn by_rg(
     return .{ .paths = paths.items, .truncated = truncated, .backend = .rg };
 }
 
-/// A `.gitignore` in a folder between `root` and `root/scope` (both excluded); true too for a
-/// scope deeper than RG_SCOPE_DEPTH_MAX folders, which the walk then takes.
+/// An ignore file of any kind in a folder between `root` and `root/scope` (both excluded); true
+/// too for a scope deeper than RG_SCOPE_DEPTH_MAX folders, which the walk then takes.
 fn ignore_between(
     arena: Allocator,
     io: Io,
@@ -651,10 +658,9 @@ fn ignore_between(
         if (depth >= RG_SCOPE_DEPTH_MAX) return true;
         if (parts.peek() == null) return false;
         base = try std.fs.path.join(arena, &.{ base, part });
-        if (exists(
-            io,
-            try std.fs.path.join(arena, &.{ base, ignore_module.FILE_NAME }),
-        )) return true;
+        for (ignore_module.FILE_NAMES.values) |name| {
+            if (exists(io, try std.fs.path.join(arena, &.{ base, name }))) return true;
+        }
     }
     return false;
 }

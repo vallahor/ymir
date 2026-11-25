@@ -60,6 +60,7 @@ const payload_module = @import("payload.zig");
 const secret_mask = @import("secret_mask.zig");
 const notes_module = @import("notes.zig");
 const notice_nonce = @import("notice.zig");
+const read_image_module = @import("read_image.zig");
 const explore = @import("../harness/explore.zig");
 const rewind_module = @import("rewind.zig");
 const rules_module = @import("rules.zig");
@@ -2795,6 +2796,8 @@ const Slot = struct {
     /// stream, so a codemode call runs and reports as a streamed run, as when it starts while
     /// the answer streams; the later calls of the answer run whole.
     first: bool = false,
+    /// The image part of a read of an image, for a model that takes images; null: none.
+    image: ?types.Image = null,
     arena: std.heap.ArenaAllocator,
 };
 
@@ -3010,8 +3013,9 @@ fn run_batch(native: *Native) TurnError!bool {
         }
         var text = texts[index];
         if (notes.len > 0) text = try std.mem.concat(arena, u8, &.{ text, "\n", notes });
-        const parts = try arena.alloc(types.ResultPart, 1);
+        const parts = try arena.alloc(types.ResultPart, if (slot.image == null) 1 else 2);
         parts[0] = .{ .text = text };
+        if (slot.image) |image| parts[1] = .{ .image = image };
         block.* = .{ .tool_result = .{
             .call_id = slot.call.id,
             .parts = parts,
@@ -3519,6 +3523,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         }
         slot.result = native.run_tool(slot.arena.allocator(), call);
         try native.mask(slot);
+        try native.read_image(slot);
     }
 }
 
@@ -3550,7 +3555,20 @@ fn run_read(native: *Native, slot: *Slot) void {
     slot.result = native.run_tool(slot.arena.allocator(), call);
     native.mask(slot) catch {
         slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
+        return;
     };
+    // Without memory for the image the read keeps its refusal, which names the text ways.
+    native.read_image(slot) catch |err| switch (err) {
+        error.OutOfMemory => slot.image = null,
+    };
+}
+
+/// A read of an image becomes the image for a model that takes images (read_image.zig).
+/// The conversion comes before the end event, so the event and the history say success.
+fn read_image(native: *Native, slot: *Slot) error{OutOfMemory}!void {
+    if (!std.mem.eql(u8, slot.call.name, "read")) return;
+    if (!native.takes_images()) return;
+    slot.image = try read_image_module.convert(slot.arena.allocator(), native.io, &slot.result);
 }
 
 /// Masks the secrets in a result before its end event, the history and the session see it.

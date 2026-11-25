@@ -1039,13 +1039,15 @@ const Fixture = struct {
         context: *anyopaque,
         arena: Allocator,
         args_json: []const u8,
-        _: *u32,
+        source_left: *u32,
     ) Allocator.Error!Read {
         const fixture: *Fixture = @ptrCast(@alignCast(context));
         fixture.reads += 1;
         if (fixture.refusal) |why| return .{ .text = why, .failed = true };
         const args = files.Args.parse(arena, args_json);
-        const result = try files.read(arena, &fixture.context, args, false);
+        // The harness reads a mention with the eager form: exact paths, one byte budget.
+        const read_defs = @import("../harness/read_defs.zig");
+        const result = try read_defs.read_mention(arena, &fixture.context, args, source_left);
         return .{ .text = result.text, .failed = result.failed };
     }
 
@@ -1312,6 +1314,24 @@ test "agent mention: a lookup that is not exact and whole fails with no body" {
     const out = try fixture.expand_text("Read @:first@");
     try expect_has(out, "ambiguous declarations");
     try expect_lacks(out, "FIRST_BODY");
+}
+
+test "agent mention: a missing path fails with the read's own error and is never searched" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/other.zig", A_ZIG);
+    const prompt = "Read @absent.zig:first@";
+    const out = try fixture.expand_text(prompt);
+    try expect_expanded(out, prompt);
+    try expect_has(out, "{\"mention\":\"@absent.zig:first@\",\"status\":\"failed\"," ++
+        "\"error\":\"cannot read absent.zig: Not_Exist\\nNearest folder that exists: .");
+    try expect_has(out, "\"note\":\"Lookup failed. Original prompt retained; source not " ++
+        "supplied for this mention.\"");
+    try expect_lacks(out, "FIRST_BODY");
+    try expect_lacks(out, "recover");
+    try expect_lacks(out, "src/other.zig");
+    try testing.expectEqual(1, fixture.reads);
 }
 
 test "agent mention: the gate's refusal of the read fails the mention with its text" {

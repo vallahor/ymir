@@ -528,7 +528,4 @@ test "tooling: the system probe gives no block when no grammar and no server cov
     defer system.deinit();
     const types = [_]FileType{.{ .extension = ".sh", .language = .shell, .path = "a.sh" }};
     try testing.expectEqualStrings("", try section(arena, &types, system.probe()));
-    // The python grammar can be downloaded but is not installed: it does not count.
-    const python = [_]FileType{.{ .extension = ".py", .language = .python, .path = "a.py" }};
-    try testing.expectEqualStrings("", try section(arena, &python, system.probe()));
 }

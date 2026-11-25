@@ -226,6 +226,7 @@ test {
     _ = @import("regex/call.zig");
     _ = @import("regex/regex.zig");
     _ = @import("regex/pike.zig");
+    _ = @import("regex/grep_syntax.zig");
     _ = @import("agent/rules.zig");
     _ = @import("lua/support/regex.zig");
     _ = @import("codemode/static_check.zig");
@@ -334,6 +335,7 @@ test {
     _ = agent.notice;
     _ = agent.file_undo;
     _ = agent.snapshot_store;
+    _ = @import("agent/read_image.zig");
     _ = @import("agent/agent_test.zig");
     _ = @import("runner/runner_test.zig");
     _ = @import("runner/reload_slot.zig");

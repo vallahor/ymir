@@ -198,16 +198,14 @@ test "census: a fixture tree of Zig, Lua, Python and an unknown extension, with 
     try testing.expectEqual(@as(u32, 3), zig.files);
     try testing.expectEqual(Status.builtin, find(census, "lua").?.status);
     const python = find(census, "python").?;
-    try testing.expectEqual(Status.missing, python.status);
+    try testing.expectEqual(Status.builtin, python.status);
     try testing.expectEqual(@as(u32, 1), python.files);
-    try testing.expectEqualStrings(grammars.DOWNLOADS.get(.python).rev, python.version);
-    try testing.expectEqual(grammars.DOWNLOADS.get(.python).bytes, python.bytes);
     const unknown = find(census, "xyz").?;
     try testing.expectEqual(Status.unknown, unknown.status);
     // Known grammars first, the most files first; the unknown extension last.
     try testing.expectEqualStrings("zig", census.languages[0].name);
     try testing.expectEqualStrings("xyz", census.languages[census.languages.len - 1].name);
-    try testing.expect(has_missing(census.languages));
+    try testing.expect(!has_missing(census.languages));
     try testing.expectEqual(@as(?Language, null), find(census, "README"));
 }
 
