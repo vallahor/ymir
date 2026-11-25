@@ -123,16 +123,19 @@ pub fn count(arena: std.mem.Allocator, paths: []const []const u8) error{OutOfMem
     };
 }
 
-/// The store's grammars: a pinned grammar whose library is there, or a user grammar for the
-/// extension, counts as installed. A built-in grammar stays built in.
+/// The store's grammars: a pinned grammar whose library is there (with an outline query or
+/// not), or a user grammar for the extension, counts as installed. A built-in grammar stays
+/// built in.
 pub fn classify(languages: []Language, store: *Store) void {
     for (languages) |*language| {
         switch (language.status) {
             .builtin, .installed => {},
             .missing => {
-                const known = grammars.known_of_id(language.name).?;
-                const first_extension = grammars.extensions_of(known)[0];
-                if (store.has_installed(first_extension)) language.status = .installed;
+                const download = grammars.known_of_id(language.name).?.download;
+                const first_extension = grammars.DOWNLOADS.get(download).extensions[0];
+                if (store.has_installed(first_extension) or store.has_library(download)) {
+                    language.status = .installed;
+                }
             },
             .unknown => if (store.has_installed(language.name)) {
                 language.status = .installed;
@@ -207,6 +210,24 @@ test "census: a fixture tree of Zig, Lua, Python and an unknown extension, with 
     try testing.expectEqualStrings("xyz", census.languages[census.languages.len - 1].name);
     try testing.expect(!has_missing(census.languages));
     try testing.expectEqual(@as(?Language, null), find(census, "README"));
+}
+
+test "census: a project with a toml file gets the grammar offer; built-in languages get none" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const offered = try count(arena, &.{ "src/main.zig", "Cargo.toml" });
+    const toml = find(offered, "toml") orelse return error.TestExpectedLanguage;
+    try testing.expectEqual(Status.missing, toml.status);
+    try testing.expectEqual(@as(u32, 1), toml.files);
+    try testing.expectEqualStrings(grammars.DOWNLOADS.get(.toml).rev, toml.version);
+    try testing.expectEqual(grammars.DOWNLOADS.get(.toml).bytes, toml.bytes);
+    try testing.expect(has_missing(offered.languages));
+    // Only built-in languages: no grammar to offer.
+    const built_in = try count(arena, &.{ "src/main.zig", "a.py", "b.c", "c.json", "d.md" });
+    try testing.expectEqual(@as(usize, 5), built_in.languages.len);
+    for (built_in.languages) |language| try testing.expectEqual(Status.builtin, language.status);
+    try testing.expect(!has_missing(built_in.languages));
 }
 
 test "census: at most FILES_MAX files and LANGUAGES_MAX languages are counted" {

@@ -1,9 +1,9 @@
-//! The grammar store (`~/.ymir/grammars`): the grammars that are not built in. No grammar is
-//! pinned now (grammars.DOWNLOADS is empty); a pinned grammar is downloaded file by file, each
-//! file checked against its sha256, and compiled into a shared library with the first C
-//! compiler found; the library is loaded at run time. A user's own grammar (`<id>/local/`)
-//! needs no download and no hash, and it wins over every other grammar of the same id. Each
-//! failure gives one line (`note_of`) and the line finder reads the files.
+//! The grammar store (`~/.ymir/grammars`): the grammars that are not built in. A pinned grammar
+//! (grammars.DOWNLOADS) is downloaded file by file, each file checked against its sha256, and
+//! compiled into a shared library with the first C compiler found; the library is loaded at run
+//! time. A user's own grammar (`<id>/local/`) needs no download and no hash, and it wins over
+//! every other grammar of the same id. Each failure gives one line (`note_of`) and the line
+//! finder reads the files.
 //!
 //! The network and the compiler are passed in. In the server the server runs them itself, not
 //! the agent's bash (`InstallTools`): a download goes only to a host the `net` policy rules
@@ -429,6 +429,24 @@ pub fn has_installed(store: *Store, extension: []const u8) bool {
     const entry = grammars.DOWNLOADS.get(download);
     if (entry.outline.len == 0) return false;
     const library_path = std.fs.path.join(scratch, &.{
+        store.root,
+        @tagName(download),
+        entry.rev,
+        library_name(store.os),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return false,
+    };
+    return store.exists(library_path);
+}
+
+/// Whether the library of a pinned grammar's current version is in the store, with an outline
+/// query or not. Nothing is loaded.
+pub fn has_library(store: *Store, download: Download) bool {
+    var buffer: [4096]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const entry = grammars.DOWNLOADS.get(download);
+    // A path longer than the buffer names no file the store made.
+    const library_path = std.fs.path.join(fixed.allocator(), &.{
         store.root,
         @tagName(download),
         entry.rev,
