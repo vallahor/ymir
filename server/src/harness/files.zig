@@ -258,6 +258,14 @@ fn raw_too_big(
         stat.size
     else |_|
         RAW_BYTES_MAX + 1;
+    return oversized_read(arena, shown_path, size);
+}
+
+fn oversized_read(
+    arena: std.mem.Allocator,
+    shown_path: []const u8,
+    size: u64,
+) error{OutOfMemory}!Result {
     return fail(arena, "{s} is {d} bytes, over the {d} of read_all, nothing read: stream it " ++
         "with for l, n in lines(path) do ... end (any size), or page it with tools.read{{path=" ++
         "..., offset=N, limit=M}}", .{ shown_path, size, RAW_BYTES_MAX });
@@ -688,6 +696,11 @@ fn change_patch(
 
 // read ---------------------------------------------------------------------------------------
 
+fn folder_read(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!Result {
+    return fail(arena, "{s} is a folder, not a file: list it with ls{{path=...}} or " ++
+        "find{{pattern=\"dir/**/*.ext\"}}", .{path});
+}
+
 // A byte piece reports the size from the same file that supplies the bytes.
 fn read_piece(
     arena: std.mem.Allocator,
@@ -697,12 +710,15 @@ fn read_piece(
     at: u64,
     binary: bool,
 ) error{OutOfMemory}!Result {
-    const file = open_read(arena, context, full) catch |err|
-        return open_error(arena, context, "read", full, err);
+    const file = open_read(arena, context, full) catch |err| switch (err) {
+        error.IsDir => return folder_read(arena, shown),
+        else => return open_error(arena, context, "read", full, err),
+    };
     defer file.close(context.io);
     const stat = file.stat(context.io) catch |err| return file_error(arena, shown, err);
-    if (stat.kind != .file) return file_error(arena, shown, error.IsDir);
-    if (stat.size > RAW_BYTES_MAX) return raw_too_big(arena, context, full, shown);
+    if (stat.kind == .directory) return folder_read(arena, shown);
+    if (stat.kind != .file) return file_error(arena, shown, error.AccessDenied);
+    if (stat.size > RAW_BYTES_MAX) return oversized_read(arena, shown, stat.size);
     const count: usize = @intCast(@min(stat.size -| at, RAW_PAGE_BYTES_MAX));
     const header = try arena.print("{d}\n", .{stat.size});
     const page = try arena.alloc(u8, header.len + count);
@@ -716,7 +732,8 @@ fn read_piece(
             error.Unseekable => return file_error(arena, shown, error.InputOutput),
             else => |rest| return file_error(arena, shown, rest),
         };
-    if (!binary and at == 0 and has_nul(page[header.len..][0..n]))
+    const piece_probe_bytes = 8000;
+    if (!binary and at == 0 and has_nul(page[header.len..][0..@min(n, piece_probe_bytes)]))
         return fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, stat.size });
     return .{ .text = page[0 .. header.len + n] };
 }
@@ -763,12 +780,7 @@ pub fn read(
             raw_too_big(arena, context, full, shown_path)
         else
             file_error(arena, shown_path, err),
-        error.IsDir => return fail(
-            arena,
-            "{s} is a folder, not a file: list it with ls{{path=...}} or find{{pattern=\"dir/**/" ++
-                "*.ext\"}}",
-            .{shown_path},
-        ),
+        error.IsDir => return folder_read(arena, shown_path),
         else => return open_error(arena, context, "read", full, err),
     };
     if (try is_binary(arena, bytes))
@@ -4548,6 +4560,30 @@ test "harness files: public find selects rg and reports its glob error" {
     }
 }
 
+test "harness files: piece refusals use the folder text and the exact binary probe" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var data: [8001]u8 = @splat('a');
+    data[8000] = 0;
+    try fixture.put("folder/probe", &data);
+    const folder = try fixture.call(read,
+        \\{"path":"folder","whole":true,"byte":0,"bytes":true}
+    , false);
+    try testing.expect(folder.failed);
+    try testing.expectEqualStrings("folder is a folder, not a file: list it with " ++
+        "ls{path=...} or find{pattern=\"dir/**/*.ext\"}", folder.text);
+    const request = "{\"path\":\"folder/probe\",\"whole\":true,\"byte\":0}";
+    const allowed = try fixture.call(read, request, false);
+    try testing.expect(!allowed.failed);
+    try testing.expectEqualSlices(u8, &data, allowed.text[5..]);
+    data[7999] = 0;
+    try fixture.put("folder/probe", &data);
+    const refused = try fixture.call(read, request, false);
+    try testing.expect(refused.failed);
+    try testing.expectEqualStrings("folder/probe is a binary file (8001 bytes)", refused.text);
+}
+
 test "harness files: internal byte reads return bounded pieces and the file size" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -4588,7 +4624,9 @@ test "harness files: internal byte reads return bounded pieces and the file size
         \\{"path":"large.bin","whole":true,"byte":0,"bytes":true}
     , false);
     try testing.expect(refused.failed);
-    try testing.expect(std.mem.find(u8, refused.text, "nothing read") != null);
+    try testing.expectEqualStrings("large.bin is 8388609 bytes, over the 8388608 of read_all, " ++
+        "nothing read: stream it with for l, n in lines(path) do ... end (any size), " ++
+        "or page it with tools.read{path=..., offset=N, limit=M}", refused.text);
     try fixture.put(".env", "refused bytes");
     fixture.context.library_root = fixture.context.root;
     fixture.context.library_name = "lib";
