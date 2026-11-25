@@ -445,8 +445,10 @@ fn io_popen(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 
 fn io_tmpfile(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     _ = args;
-    _ = try cm_io.tmpfile(&ev.io.core, ev.arena);
-    return lib.ret1(ev, value.table_value(try new_table(ev)));
+    return switch (try cm_io.tmpfile(&ev.io.core, ev.arena)) {
+        .fail => |fl| result_fail(ev, fl),
+        .file => lib.ret1(ev, value.table_value(try new_table(ev))),
+    };
 }
 
 /// io_end: the end of a run without error: the open files stored (as Lua's state closes them at

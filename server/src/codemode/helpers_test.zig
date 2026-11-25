@@ -100,6 +100,25 @@ test "codemode os: a signed exit keeps the failure on the outer call" {
     }
 }
 
+test "codemode io: closed local files still count toward the run limit" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const source =
+        \\for i=1,253 do assert(io.tmpfile()):close() end
+        \\local f, why, code = io.tmpfile()
+        \\assert(f == nil and code == 24); return why
+    ;
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{
+        .stop = &stop,
+    });
+    try testing.expectEqualStrings("io: file handle limit reached", result.text);
+    try testing.expect(!result.failed);
+    try testing.expectEqual(0, fake.results.items.len);
+}
+
 test "codemode os: completed commands return exit tuples and file errors" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();

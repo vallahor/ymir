@@ -24,6 +24,9 @@ pub const EFBIG: i64 = 27; // past FILE_MAX
 pub const ESPIPE: i64 = 29; // seek of a stream
 /// The largest position a seek or write reaches in a buffer (IO_FILE_MAX).
 pub const FILE_MAX: usize = 64 * 1024 * 1024;
+/// Closed handles keep their identity for io.type. Count them until the run ends.
+const FILE_HANDLES_MAX = 256;
+const HANDLE_LIMIT: Fail = .{ .msg = "io: file handle limit reached", .errno = 24 };
 /// L_MAXLENNUM: the longest numeral read with "n".
 pub const READ_NUMBER_MAX: usize = 200;
 
@@ -95,6 +98,7 @@ pub fn init(io: *Io, arena: Allocator) Allocator.Error!void {
 
 /// A new file, its path and data copied: its id.
 pub fn add(io: *Io, arena: Allocator, f: File, data: []const u8) Allocator.Error!FileId {
+    assert(io.files.items.len < FILE_HANDLES_MAX);
     var nf = f;
     nf.path = try arena.dupe(u8, f.path);
     nf.data = .empty;
@@ -244,6 +248,7 @@ pub fn open_file(
     mode: []const u8,
 ) Effects.Error!Opened {
     assert(mode_ok(mode));
+    if (io.files.items.len >= FILE_HANDLES_MAX) return .{ .fail = HANDLE_LIMIT };
     const plus = mode.len > 1 and mode[1] == '+';
     const m = mode[0];
     var f: File = .{
@@ -530,6 +535,7 @@ pub fn seek(f: *File, whence: ?SeekOrigin, offset: i64) Seek {
 
 /// io_popen: command run at once by the bash tool (effects only); the pipe reads its text.
 pub fn popen(io: *Io, arena: Allocator, command: []const u8) Effects.Error!Opened {
+    if (io.files.items.len >= FILE_HANDLES_MAX) return .{ .fail = HANDLE_LIMIT };
     const fx = io.effects.?;
     const line = try cap(io, arena, .process, command);
     if (line.len > 0) return .{ .fail = .{ .msg = line, .errno = EACCES } };
@@ -548,13 +554,14 @@ pub fn os_execute(io: *Io, arena: Allocator, command: []const u8) Effects.Error!
     return .{ .ran = try fx.vtable.process(fx.context, arena, command) };
 }
 
-pub fn tmpfile(io: *Io, arena: Allocator) Allocator.Error!FileId {
-    return add(
+pub fn tmpfile(io: *Io, arena: Allocator) Allocator.Error!Opened {
+    if (io.files.items.len >= FILE_HANDLES_MAX) return .{ .fail = HANDLE_LIMIT };
+    return .{ .file = try add(
         io,
         arena,
         .{ .kind = .disk, .path = "(tmpfile)", .readable = true, .writable = true, .memory = true },
         "",
-    );
+    ) };
 }
 
 // ---- os ----
@@ -659,7 +666,7 @@ test "io buffers read, write and seek" {
     const arena = arena_state.allocator();
     var io: Io = .{};
     try init(&io, arena);
-    const id = try tmpfile(&io, arena);
+    const id = (try tmpfile(&io, arena)).file;
     const f = io.get(id);
     try std.testing.expect(try write_disk(arena, f, "12 x\nline\n") == null);
     const start = SEEK_ORIGINS.get("set");
