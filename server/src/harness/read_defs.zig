@@ -4458,3 +4458,21 @@ test "read defs: a region read ends at the signature, with no newline after it" 
     try testing.expectEqualStrings("a.odin:7 is outside every definition (3 in the file; " ++
         "outline=true lists them)", outside.text);
 }
+
+test "read defs: a decorated definition starts at its decorator, a doc comment stays apart" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package a\n\n// Doc.\n@(private)\nhidden :: proc() {\n}\n");
+    try fixture.put("b.py", "import functools\n\n@functools.cache\ndef cached(x):\n    return x\n");
+    const odin = try fixture.call(files.read, "{\"path\":\"a.odin\",\"outline\":true}", false);
+    try testing.expect(std.mem.find(u8, odin.text, "\n  4-6,function,hidden\n") != null);
+    const hidden = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"hidden\"}", false);
+    try testing.expect(std.mem.startsWith(u8, hidden.text, "hidden · a.odin:4-6 · 3 lines + " ++
+        "1 doc line\n     3\t// Doc.\n"));
+    const python = try fixture.call(files.read, "{\"path\":\"b.py\",\"outline\":true}", false);
+    try testing.expect(std.mem.find(u8, python.text, "\n  3-5,function,cached\n") != null);
+    const cached = try fixture.call(files.read, "{\"path\":\"b.py\",\"symbol\":\"cached\"}", false);
+    try testing.expect(std.mem.startsWith(u8, cached.text, "cached · b.py:3-5 · 3 lines\n" ++
+        "     3\t@functools.cache\n"));
+}

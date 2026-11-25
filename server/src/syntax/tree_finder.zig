@@ -813,7 +813,12 @@ fn item_of(
         if (ts.ts_node_is_null(parent)) break;
         node = parent;
     }
-    const declaration = if (ts.ts_node_named_child_count(node) == 0) declaration_of(node) else node;
+    const own = if (ts.ts_node_named_child_count(node) == 0) declaration_of(node) else node;
+    const kind = try kind_of(arena, kinds, own);
+    // Decorators and `export` belong to the item: its range takes them, and so does its
+    // signature when no climb gave it another declaration.
+    node = wrapper(node);
+    const declaration = if (ts.ts_node_eq(own, captures[at].node)) node else own;
     const start_point = ts.ts_node_start_point(node);
     const end_point = ts.ts_node_end_point(node);
     // A node that ends with its line end (a Markdown section) ends on the line before.
@@ -828,7 +833,7 @@ fn item_of(
         .first_row = start_point.row,
         .last_row = last_row,
         .doc_row = doc_row(node),
-        .kind = try kind_of(arena, kinds, declaration),
+        .kind = kind,
         .signature = if (source) |data| try item_signature(arena, data, declaration, name_end) else "",
         .label = if (source) |data| try item_label(arena, data, pieces.items) else "",
     };
@@ -990,6 +995,24 @@ fn doc_row(node: ts.Node) u32 {
         current = previous;
     }
     return row;
+}
+
+/// The node, or its parent while the node is the parent's `definition` or `declaration` field
+/// (a Python decorated definition, a JavaScript `export`).
+fn wrapper(node: ts.Node) ts.Node {
+    var current = node;
+    var climbs: u32 = 0;
+    while (climbs < CLIMB_MAX) : (climbs += 1) {
+        const parent = ts.ts_node_parent(current);
+        if (ts.ts_node_is_null(parent)) return current;
+        const field_owned = for ([_][]const u8{ "definition", "declaration" }) |field| {
+            const child = ts.ts_node_child_by_field_name(parent, field.ptr, @intCast(field.len));
+            if (!ts.ts_node_is_null(child) and ts.ts_node_eq(child, current)) break true;
+        } else false;
+        if (!field_owned) return current;
+        current = parent;
+    }
+    return current;
 }
 
 /// The nearest declaration above a leaf item (a destructured or grouped name), else the leaf.
