@@ -184,7 +184,14 @@ pub const Scout = struct {
         } else if (full_policy and access.full_scope == null) {
             access.use_full_policy(scout.full_read_scope());
         }
-        if (try inventory_packet.blocked(arena, access.base, cleaned)) |reason|
+        // Admission before the stop, the controls and the route: the receiver's hard locks on
+        // each root (a0301b53d:src/harness/scout_scopes.odin:45-58). The full read policy and
+        // the external read scope apply later, on the pinned tree of the route.
+        const admission = if (watching and scout.watch_scope != null)
+            access.base
+        else
+            scout.access_tree();
+        if (try admit(arena, admission, cleaned)) |reason|
             return dispatch_failure(arena, &dispatch, reason);
         if (explicit) |watch| {
             if (watch == .bool and !watch.bool) return .{ .text = "scout watch stopped" };
@@ -718,6 +725,19 @@ pub const Scout = struct {
 };
 
 /// Owns only the extra root handles; the checkout handle belongs to the session.
+/// Why the read scope of `tree` refuses one of `roots`; null: all admitted.
+fn admit(
+    arena: Allocator,
+    tree: tree_module.Tree,
+    roots: []const []const u8,
+) Allocator.Error!?[]const u8 {
+    for (roots) |root| {
+        const reason = try tree.denied(arena, root);
+        if (reason.len != 0) return try arena.print("scout blocked: {s}", .{reason});
+    }
+    return null;
+}
+
 const CallTree = struct {
     base: tree_module.Tree,
     disk: ?tree_module.DiskTree,
