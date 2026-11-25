@@ -33,6 +33,10 @@ const Fixture = struct {
     }
 
     fn init_shell(fixture: *Fixture, bash_path: []const u8) !void {
+        return fixture.init_profiles(bash_path, &.{null});
+    }
+
+    fn init_profiles(fixture: *Fixture, bash_path: []const u8, profiles: []const ?Profile) !void {
         const io = testing.io;
         fixture.system = .init(io);
         fixture.no_stop = .init(false);
@@ -58,8 +62,11 @@ const Fixture = struct {
             .gpa = testing.allocator,
             .io = io,
             .clock = fixture.system.clock(),
-            .guard = .{ .kind = .passthrough, .available = false },
-            .profiles = &.{null},
+            .guard = if (profiles.len > 1)
+                @import("../sandbox/guard.zig").detect(arena, io, .seatbelt)
+            else
+                .{ .kind = .passthrough, .available = false },
+            .profiles = profiles,
             .root = fixture.root,
             .env = env,
             .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
@@ -491,6 +498,71 @@ test "harness bash: a script's call past the cap keeps its head and ends with th
         \\{"command":"printf 'a\\nb\\n'"}
     , .script);
     try testing.expectEqualStrings("a\nb\n", small.text);
+}
+
+test "harness bash: a change notice reaches the raw spill and the binary count" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |binary| {
+        var fixture: Fixture = undefined;
+        try fixture.init_profiles("/bin/bash", &.{ null, .{} });
+        defer fixture.deinit();
+        const shells = fixture.harness.shells().?;
+        if (!shells.guard.available) return error.SkipZigTest;
+        const arena = fixture.arena_state.allocator();
+        const id = try shells.submit(.{ .command = ":", .profile = 1, .track_sandbox = true });
+        try testing.expect(shells.wait(id, &fixture.no_stop, std.time.ns_per_s * 5, false));
+        try testing.expect((try shells.take(id, arena)).end.success());
+        const result = fixture.bash(if (binary)
+            \\{"command":"head -c 52000 /dev/zero >&2"}
+        else
+            \\{"command":"printf '%051190d' 0 >&2"}
+        );
+        const obj = (try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            result.details_json,
+            .{},
+        )).object;
+        const file = obj.get("spill") orelse return error.TestUnexpectedResult;
+        const raw = try Io.Dir.cwd().readFileAlloc(testing.io, file.string, arena, .limited(53000));
+        const notice = "ymir: the OS sandbox changed: off for new commands.\n";
+        const n: usize = if (binary) 52000 else 51190;
+        try testing.expectEqual(9 + n + notice.len, raw.len);
+        try testing.expect(std.mem.startsWith(u8, raw, "[stderr]\n"));
+        try testing.expectEqualStrings(notice, raw[9 + n ..]);
+        const count: i64 = @intCast(n + notice.len);
+        try testing.expectEqual(count, obj.get("stderr_bytes").?.integer);
+        if (binary) {
+            const note = try arena.print("[binary output: 52,052 bytes; whole output: {s}]", .{
+                file.string,
+            });
+            try testing.expect(std.mem.find(u8, result.text, note) != null);
+        }
+    }
+}
+
+test "harness bash: direct paths shrink before the output cut" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = fixture.bash_as(
+        \\{"command":"for ((i=0;i<1600;i++)); do printf '%s/x\\n' \"$PWD\"; done"}
+    , .direct);
+    try testing.expect(!result.failed);
+    const end = std.mem.find(u8, result.text, "[exit 0 · ") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(3200, end);
+    for (0..1600) |i| try testing.expectEqualStrings("x\n", result.text[i * 2 ..][0..2]);
+    const obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        fixture.arena_state.allocator(),
+        result.details_json,
+        .{},
+    )).object;
+    const raw: i64 = @intCast(1600 * (fixture.root.len + 3));
+    try testing.expectEqual(raw, obj.get("stdout_bytes").?.integer);
+    try testing.expect(obj.get("spill") == null);
 }
 
 test "harness bash: a failed spill save keeps the clean counts and names no file" {

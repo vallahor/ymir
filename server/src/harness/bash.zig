@@ -120,13 +120,7 @@ fn binary_note(arena: std.mem.Allocator, bytes: u64, path: []const u8) error{
     return out.written();
 }
 
-/// A byte that can be in a path token of a command's output.
-fn in_path(byte: u8) bool {
-    return switch (byte) {
-        '/', '.', '_', '-', '~', '+', '@', '0'...'9', 'a'...'z', 'A'...'Z', 0x80...0xFF => true,
-        else => false,
-    };
-}
+const in_path = Procs.in_path;
 
 /// A direct call's text with each whole-token absolute path strictly under the session's
 /// folder (`base`) shown relative: "base/x" as "x". `base` itself ("base", "base/": pwd) stays
@@ -337,6 +331,7 @@ fn display_parts(
     clean: Procs.CleanText,
     base: []const u8,
 ) error{OutOfMemory}!cap.Parts {
+    if (base.len > 0) if (clean.display) |parts| return parts;
     const head = try cwd_relative(arena, clean.head, base);
     if (clean.head.len == clean.bytes) return .of_text(head);
     return .{
@@ -448,7 +443,7 @@ pub const SandboxLines = struct {
 fn sandbox_notice(
     arena: std.mem.Allocator,
     shells: *Procs,
-    finished: Procs.Finished,
+    finished: Procs.NoticeInput,
     command: []const u8,
     lines: SandboxLines,
     stop: *const std.atomic.Value(bool),
@@ -460,7 +455,7 @@ fn sandbox_notice(
         shown.hide = try shells.hide_of(arena, base.hide);
         const profile = &shown;
         const out = finished.output;
-        const err = finished.err.output;
+        const err = finished.err;
         if (guard.hint(true, finished.end.success(), out, err)) |hint| {
             const cwd = if (finished.cwd.len > 0) finished.cwd else shells.root;
             var line = try guard.refused_line(arena, shells.io, profile, cwd, out, err);
@@ -492,32 +487,6 @@ fn missing_capabilities(arena: std.mem.Allocator, finished: Procs.Finished) erro
         "the sandbox cannot start this command: it lacks {d} capabilities the profile needs",
         .{finished.missing.count()},
     );
-}
-
-/// The notices belong to stderr, including its raw byte count and its cut decision.
-fn add_notice(
-    arena: std.mem.Allocator,
-    original: Procs.Finished,
-    notice: []const u8,
-) error{OutOfMemory}!Procs.Finished {
-    const inherited = if (original.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
-    if (notice.len + inherited.len == 0) return original;
-    var result = original;
-    const suffix = try std.mem.concat(arena, u8, &.{ notice, inherited });
-    const err = &result.err;
-    err.total += suffix.len;
-    err.newlines += std.mem.count(u8, suffix, "\n");
-    err.output = try std.mem.concat(arena, u8, &.{ err.output, suffix });
-    if (err.clean) |*clean| {
-        clean.tail = try std.mem.concat(arena, u8, &.{ clean.tail, suffix });
-        clean.diagnostics = try std.mem.concat(arena, u8, &.{ clean.diagnostics, suffix });
-        if (clean.head.len == clean.bytes)
-            clean.head = try std.mem.concat(arena, u8, &.{ clean.head, suffix });
-        clean.bytes += suffix.len;
-        clean.newlines += std.mem.count(u8, suffix, "\n");
-        clean.ends_line = suffix[suffix.len - 1] == '\n';
-    }
-    return result;
 }
 
 /// The time limit of a foreground command.
@@ -600,15 +569,13 @@ fn command_end(
     changed: []const []const u8,
     known: ?bash_known.Context,
     stack: []const u8,
-    notice: []const u8,
 ) error{OutOfMemory}!Result {
-    var ended = raw;
+    var finished = raw;
     if (raw.end == .failed_start and raw.missing.count() == 0) {
         const errno = errno_name(raw.end.failed_start);
-        ended.output = try arena.print("cannot start bash: E{s}", .{errno});
-        ended.total = ended.output.len;
+        finished.output = try arena.print("cannot start bash: E{s}", .{errno});
+        finished.total = finished.output.len;
     }
-    const finished = try add_notice(arena, ended, notice);
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
     const streams = try Streams.read(arena, spill, kind, finished);
@@ -887,6 +854,8 @@ pub fn run(
     const started = std.Io.Timestamp.now(changed.io, .real);
     const id = shells.submit(.{
         .status_export = export_line,
+        .add_stderr = !background,
+        .direct = presentation == .direct,
         .keep_group = !background,
         .command = command,
         // The foreground waiter posts cancellation at its own deadline.
@@ -921,11 +890,19 @@ pub fn run(
         want.status,
     ) orelse
         return files.fail(arena, outcome.NOT_WATCHED, .{});
-    const finished = try shells.take(id, arena);
-    const notice = if (lines) |model|
-        try sandbox_notice(arena, shells, finished, command, model, stop)
-    else
-        "";
+    const finished = result: {
+        defer shells.release_ended(id);
+        const input = shells.notice_input(id);
+        const notice = if (lines) |model|
+            try sandbox_notice(arena, shells, input, command, model, stop)
+        else
+            "";
+        const suffix = if (input.inherited)
+            try std.mem.concat(arena, u8, &.{ notice, INHERITED_SANDBOX_NOTICE })
+        else
+            notice;
+        break :result try shells.result_with_notice(id, arena, suffix);
+    };
     const changed_files = if (repository) |root|
         try changed.since(arena, root, started)
     else
@@ -943,7 +920,6 @@ pub fn run(
         changed_files,
         known,
         stack,
-        notice,
     );
 }
 
@@ -1055,7 +1031,6 @@ pub fn user_end(
             .user,
             &.{},
             null,
-            "",
             "",
         );
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
