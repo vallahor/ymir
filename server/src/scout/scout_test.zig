@@ -800,6 +800,30 @@ test "scout watch: selector refusal reaches each caller" {
     try testing.expectEqual(0, fixture.memory.reads);
 }
 
+test "scout inventory: refuse invalid controls without a source read" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    const invalid = "invalid scout depth, offset or limit";
+    try check_refusals(&fixture, memory.allocator(), &.{
+        .{ .request = "{\"depth\":0}", .text = invalid },
+        .{ .request = "{\"depth\":9}", .text = invalid },
+        .{ .request = "{\"depth\":1.5}", .text = invalid },
+        .{ .request = "{\"offset\":-1}", .text = invalid },
+        .{ .request = "{\"offset\":4294967296}", .text = invalid },
+        .{ .request = "{\"limit\":0}", .text = invalid },
+        .{ .request = "{\"limit\":20001}", .text = invalid },
+        .{ .request = "{\"mode\":\"foo\"}", .text = "mode must be definitions or tree" },
+        .{ .request = "{\"depth\":1,\"mode\":1}", .text = "mode must be a string" },
+        .{ .request = "{\"depth\":1,\"json\":0}", .text = "json must be a boolean" },
+        .{ .request = "{\"watch\":1}", .text = "watch must be a boolean" },
+        .{ .request = "{\"depth\":2,\"foo\":1}", .text = "unknown scout control: foo" },
+    });
+    try testing.expectEqual(0, fixture.memory.reads);
+}
+
 const Value = std.json.Value;
 const expect_text = testing.expectEqualStrings;
 const Fixture = struct {

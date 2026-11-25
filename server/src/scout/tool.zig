@@ -45,7 +45,7 @@ pub const TOOL: Tool = .{
     .effect = .read,
     .fields = &.{
         "path", "paths", "queries", "view", "json", "watch", "recall", "run",
-        "investigation_id", "expand", "symbol", "pattern",
+        "investigation_id", "expand", "symbol", "pattern", "depth", "offset", "limit", "mode",
     },
 };
 
@@ -717,7 +717,7 @@ fn plain_request(
         if (object.get(key) != null) return null;
     }
     if (object.get("mode")) |mode| {
-        if (mode == .string and mode.string.len > 0) return .{ .failure = INVENTORY_MISSING };
+        if (mode == .string and mode.string.len > 0) return inventory_request(arena, request);
     }
     const symbol = object.get("symbol");
     const pattern = object.get("pattern");
@@ -739,11 +739,11 @@ fn plain_request(
         const stop = if (object.get("watch")) |watch| watch == .bool and !watch.bool else false;
         for ([_][]const u8{ "depth", "offset", "limit", "watch" }) |key| {
             if (object.get(key) != null and !(stop and std.mem.eql(u8, key, "watch")))
-                return .{ .failure = INVENTORY_MISSING };
+                return inventory_request(arena, request);
         }
         const roots = try query.parse_roots(arena, .{ .object = composed }, checkout);
         if (roots == .request and has_external(roots.request.roots)) {
-            return .{ .failure = INVENTORY_MISSING };
+            return inventory_request(arena, request);
         }
     }
     var spec: std.json.ObjectMap = .empty;
@@ -763,6 +763,13 @@ fn plain_request(
     try queries.append(.{ .object = spec });
     try composed.put(arena, "queries", .{ .array = queries });
     return .{ .composed = .{ .object = composed } };
+}
+
+fn inventory_request(arena: Allocator, request: JsonValue) Allocator.Error!?Plain {
+    return switch (try @import("inventory_controls.zig").parse(arena, request)) {
+        .failure => |reason| .{ .failure = reason },
+        .ready => .{ .failure = INVENTORY_MISSING },
+    };
 }
 
 fn has_external(roots: []const []const u8) bool {
