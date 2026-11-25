@@ -106,9 +106,8 @@ pub const Project = struct {
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
     exe_len: u32 = 0,
-    /// The pin ran for this open. It runs before the first worker start, not at the open: a
-    /// new link of the binary makes the next start of that file wait for its signature check.
-    pin_done: bool = false,
+    /// Captured at open, consumed at first worker start, or closed at project shutdown.
+    source: ?pin_module.Source = null,
     /// The trusted and enabled plugins of the project root; their `limit` descriptors decide
     /// on the starts and usage of its runs. Open only with a state folder.
     plugins: plugin_host = undefined,
@@ -215,6 +214,11 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
         .cleaner = cleaner,
         .heads = heads,
     };
+    const exe = h.config.worker_exe;
+    if (exe.len != 0) project.source = pin_module.Source.open(h.io, exe) catch failed: {
+        pin_failed(exe);
+        break :failed null;
+    };
     open_plugins(h, project, root);
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
         .runners = .{ .context = project, .vtable = &RUNNERS },
@@ -296,10 +300,12 @@ fn pin_exe(h: *Host, project: *Project, root: []const u8) void {
         .state,
     ) catch return pin_failed(exe);
     defer h.gpa.free(workers_dir);
-    const stat = std.Io.Dir.cwd().statFile(h.io, exe, .{}) catch return pin_failed(exe);
+    const source = project.source.?;
+    const stat = source.image.stat;
     var id_buffer: [128]u8 = undefined;
     const id = pin_module.build_id(&id_buffer, h.config.build, stat) catch return pin_failed(exe);
     const pinned = pin_module.pin(
+        source,
         h.io,
         &project.exe,
         workers_dir,
@@ -338,6 +344,7 @@ fn close(h: *Host, project: *Project) void {
     if (h.bell) |*bell| db_module.bell_drop(project.db, bell.port()) catch |err| {
         std.log.warn("workers: the host bell row was not removed: {t}", .{err});
     };
+    if (project.source) |source| source.close(h.io);
     if (project.delete_job) |*job| job.memory.deinit();
     project.scheduler.deinit();
     if (project.plugins_open) project.plugins.deinit();
@@ -936,9 +943,10 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
         return;
     };
     const run = project.scheduler.actor.get(index);
-    if (!project.pin_done) {
-        project.pin_done = true;
+    if (project.source) |source| {
         pin_exe(h, project, h.projects.items[project.index].root);
+        source.close(h.io);
+        project.source = null;
     }
     if (project.runner_exe().len == 0) {
         proc.start_failure = .no_binary;

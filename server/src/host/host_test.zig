@@ -2262,6 +2262,14 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
     const pin_folder = try paths.join(arena, .native, &.{ state, "bin" });
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, pin_folder, .{}));
 
+    // Install build B by rename. The parent must still receive the exit reason from A.
+    if (exit != null) {
+        const next = try paths.join(arena, .native, &.{ root, "next_worker" });
+        const cwd = std.Io.Dir.cwd();
+        try cwd.writeFile(io, .{ .sub_path = next, .data = "#!/bin/sh\nexit 42\n" });
+        try testing.expectEqual(0, c.chmod(try arena.dupeSentinel(u8, next, 0), 0o755));
+        try cwd.rename(next, cwd, worker_exe, io);
+    }
     var run: Run = .{ .restart = .temporary, .worktree = false };
     defer run.deinit(gpa);
     try run.set(gpa, "id", "yw_host1");
