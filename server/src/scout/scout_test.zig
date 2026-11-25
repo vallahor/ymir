@@ -510,7 +510,7 @@ test "scout query: orient shows folders, files and the head of a readme; files m
     try testing.expectEqualStrings(".", o.groups.items[0].path);
     try testing.expectEqualStrings("README.md", o.groups.items[1].path);
     try testing.expectEqualStrings(
-        "# Demo\n\nA small project.",
+        "# Demo\n\nA small project.\n",
         o.groups.items[1].ranges.items[0].text,
     );
     for (o.groups.items) |g| try testing.expect(!std.mem.startsWith(u8, g.path, ".git"));
@@ -1226,6 +1226,19 @@ test "scout tool: watch=false on a plain scout stops the watch; watch=true on a 
         },
         .{ .request = "{\"path\":\"src\",\"focus\":\"x\",\"run\":[]}", .text = removed },
     });
+}
+
+test "scout tool: plain orient prints the README head with its cited range" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{.{ .path = "README.md", .data = "# target\n" }});
+    defer fixture.deinit();
+    const result = try fixture.scout.call(state.allocator(), "{}", false);
+    try testing.expect(!result.failed);
+    const expected = "orientation (orient): ok\n  .\n" ++
+        "  README.md\n    :1-2\n```\n1: # target\n```\n";
+    try testing.expect(std.mem.find(u8, result.text, expected) != null);
 }
 
 test "scout tool: a plain scout runs one orient, symbols or occurrences query" {

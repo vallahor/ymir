@@ -969,8 +969,7 @@ fn excerpt(
         number += 1;
         if (number < first) continue;
         if (number > last or out.items.len > bytes_max) break;
-        // The empty piece after a last line end is not a line.
-        if (raw.len == 0 and it.peek() == null) break;
+        // Keep the final empty split line in the cited range when it fits.
         if (number > first) try out.append(arena, '\n');
         try out.appendSlice(arena, std.mem.trimEnd(u8, raw, "\r"));
         kept = number;
