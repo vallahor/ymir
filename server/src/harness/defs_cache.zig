@@ -59,14 +59,16 @@ const Row = struct {
     name: u32,
     signature: u32,
     label: u32,
+    parent: u32,
     kind: Finder.DefKind,
     first: u32,
     last: u32,
     doc: u32,
+    depth: u16,
 };
 comptime {
     // A new definition field must be packed and reconstructed before cache hits are safe.
-    std.debug.assert(@typeInfo(Finder.Def).@"struct".field_names.len == 7);
+    std.debug.assert(@typeInfo(Finder.Def).@"struct".field_names.len == 9);
 }
 const Slot = struct {
     key: Key,
@@ -91,11 +93,13 @@ const Slot = struct {
                 .first = row.first,
                 .last = row.last,
                 .doc = row.doc,
+                .depth = row.depth,
                 .name = strings[at..][0..row.name],
                 .signature = strings[at + row.name ..][0..row.signature],
                 .label = strings[at + row.name + row.signature ..][0..row.label],
+                .parent = strings[at + row.name + row.signature + row.label ..][0..row.parent],
             };
-            at += row.name + row.signature + row.label;
+            at += row.name + row.signature + row.label + row.parent;
         }
         std.debug.assert(at == strings.len);
         return defs;
@@ -139,7 +143,9 @@ pub fn put(
 ) Allocator.Error!void {
     if (defs.len > ENTRY_BYTES_MAX / @sizeOf(Row)) return;
     var length = path.len;
-    for (defs) |def| length += def.name.len + def.signature.len + def.label.len;
+    for (defs) |def| {
+        length += def.name.len + def.signature.len + def.label.len + def.parent.len;
+    }
     if (length + defs.len * @sizeOf(Row) > ENTRY_BYTES_MAX) return;
     var rows: std.MultiArrayList(Row) = .empty;
     try rows.setCapacity(gpa, defs.len);
@@ -148,7 +154,8 @@ pub fn put(
     @memcpy(strings[0..path.len], path);
     var at = path.len;
     for (defs) |def| {
-        for ([_][]const u8{ def.name, def.signature, def.label }) |s| {
+        // The cache owns a copy of the parent name: the caller's slice lives in its arena.
+        for ([_][]const u8{ def.name, def.signature, def.label, def.parent }) |s| {
             @memcpy(strings[at..][0..s.len], s);
             at += s.len;
         }
@@ -156,10 +163,12 @@ pub fn put(
             .name = @intCast(def.name.len),
             .signature = @intCast(def.signature.len),
             .label = @intCast(def.label.len),
+            .parent = @intCast(def.parent.len),
             .kind = def.kind,
             .first = def.first,
             .last = def.last,
             .doc = def.doc,
+            .depth = def.depth,
         });
     }
     std.debug.assert(at == length);
@@ -303,4 +312,29 @@ test "definitions cache: a hit restores every definition field" {
     try cache.put(t.io, t.allocator, "a", key, &cold);
     const hit = try cache.get(t.io, arena.allocator(), "a", key) orelse return error.MissingHit;
     try t.expectEqualDeep(@as([]const Finder.Def, &cold), hit);
+}
+
+test "definitions cache: a hit restores the nesting depth and the parent name" {
+    const t = std.testing;
+    var cache: Cache = .{};
+    defer while (cache.count > 0) cache.drop(t.allocator, cache.count - 1);
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const key = key_of(.{ .size = 3, .mtime = 1, .inode = 2, .ctime = 1 }, "abc", 3) orelse
+        return error.MissingKey;
+    // The parent name lives in a scratch buffer that changes after the put.
+    var owner = "Outer".*;
+    const cold = [_]Finder.Def{
+        .{ .name = "Outer", .first = 1, .last = 9, .kind = .type },
+        .{ .name = "inner", .first = 3, .last = 7, .kind = .method, .depth = 1, .parent = &owner },
+    };
+    try cache.put(t.io, t.allocator, "a", key, &cold);
+    owner = "XXXXX".*;
+    const hit = try cache.get(t.io, arena.allocator(), "a", key) orelse return error.MissingHit;
+    try t.expectEqual(2, hit.len);
+    try t.expectEqual(0, hit[0].depth);
+    try t.expectEqualStrings("", hit[0].parent);
+    try t.expectEqual(1, hit[1].depth);
+    try t.expectEqualStrings("Outer", hit[1].parent);
+    try t.expectEqualStrings("inner", hit[1].name);
 }
