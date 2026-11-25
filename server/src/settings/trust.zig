@@ -258,7 +258,8 @@ fn stored(
     var db = try @import("../store/sqlite.zig").Db.open_checkpoint(arena, path_z);
     defer db.close();
     try store.require_schema(db, .trust);
-    var statement = try db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1");
+    // Only explicit consent trusts: a migrated or implicit row of an older store never does.
+    var statement = try db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1 AND how = 'user'");
     defer statement.finalize();
     try statement.bind_text(1, root);
     if (!try statement.step()) return .{ .trusted = false, .root = root };
@@ -699,6 +700,38 @@ test "workspace trust: a private reference store grants only explicit user conse
         try testing.expectEqual(item.value.modified, stat.mtime.nanoseconds);
     }
     try testing.expectEqual(0, snapshot.count());
+}
+
+test "workspace trust: a save for another tree never makes a migrated row effective" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    const store_path = try fixture.path(arena, "state/" ++ STORE_FILE);
+    const path_z = try arena.dupeSentinel(u8, store_path, 0);
+    const repo = try fixture.path(arena, "repo");
+    // An older store: the same two tables, with an implicit row for repo.
+    try private.ensure_private(path_z);
+    {
+        var db = try @import("../store/sqlite.zig").Db.open(path_z, .read_write);
+        defer db.close();
+        try db.exec("CREATE TABLE trust_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) " ++
+            "WITHOUT ROWID; CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT " ++
+            "NULL, at INTEGER NOT NULL) WITHOUT ROWID");
+        var row = try db.prepare("INSERT INTO trusted_root VALUES (?1, 'migrated', 1)");
+        defer row.finalize();
+        try row.bind_text(1, repo);
+        try testing.expect(!(try row.step()));
+    }
+    // The real writer saves consent for another tree and upgrades the store in place.
+    const other = try fixture.path(arena, "other");
+    _ = try trust(arena, testing.io, store_path, other, 2);
+    try testing.expect((try check(arena, testing.io, store_path, other, .{})).trusted);
+    const answer = try check(arena, testing.io, store_path, repo, .{});
+    try testing.expect(!answer.trusted);
+    try testing.expect(answer.failure == null);
 }
 
 test "workspace trust: no known-before rule: a project.db older than the store trusts nothing" {
