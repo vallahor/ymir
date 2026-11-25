@@ -3121,7 +3121,10 @@ test "runner: an approval opens its own request item and completes it after requ
     defer testing.allocator.free(item);
     // item.started (kind request, running), request.opened and request/approval carry it.
     try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"request.opened\""));
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"kind\":\"request\",\"status\":\"running\""));
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(lines, "\"kind\":\"request\",\"status\":\"running\""),
+    );
     try testing.expectEqual(@as(usize, 3), count(lines, item));
     try testing.expectEqual(@as(usize, 0), count(lines, tool_request));
     var buffer: [256]u8 = undefined;
@@ -3153,9 +3156,10 @@ test "runner: an approval opens its own request item and completes it after requ
     const resolved_at = std.mem.find(u8, answered, resolved) orelse
         return error.TestUnexpectedResult;
     const completed_data = try testing.allocator.print(
-        "\"data\":{{\"request\":{{\"request\":\"{s}\",\"session\":\"s_1\",\"item\":\"{s}\",\"kind" ++
-            "\":\"tool\"}},\"answer\":{{\"request\":\"{s}\",\"decision\":\"once\",\"author\":{{\"id" ++
-            "\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}}}}",
+        "\"data\":{{\"request\":{{\"request\":\"{s}\",\"session\":\"s_1\"," ++
+            "\"item\":\"{s}\",\"kind\":\"tool\"}},\"answer\":{{\"request\":\"{s}\"," ++
+            "\"decision\":\"once\",\"author\":{{\"id\":\"u_b\",\"name\":\"B\"," ++
+            "\"via\":\"local\"}}}}}}",
         .{ request, request_item, request },
     );
     defer testing.allocator.free(completed_data);
@@ -4863,7 +4867,8 @@ test "runner: a shell line that the policy asks about opens a card; once runs it
     defer testing.allocator.free(asked);
     try testing.expectEqual(@as(usize, 1), count(asked, "\"type\":\"request.opened\""));
     try testing.expectEqual(@as(usize, 1), count(asked, "\"method\":\"request/approval\",\"param" ++
-        "s\":{\"request\":\"rq1767323100000.2\",\"session\":\"s_1\",\"item\":\"i1767323100000.3\"" ++
+        "s\":{\"request\":\"rq1767323100000.2\",\"session\":\"s_1\"," ++
+        "\"item\":\"i1767323100000.3\"" ++
         ",\"kind\":\"tool\",\"reason\"" ++
         ":\"touch made.txt\",\"title\":\"Allow bash?\""));
     try testing.expect(runner.open_request().len > 0);
