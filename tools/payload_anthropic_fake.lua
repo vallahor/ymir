@@ -2,17 +2,24 @@
 --
 --   ymir-server script tools/payload_anthropic_fake.lua PORT ANSWERS OUT
 --
--- ANSWERS is a JSON file {answers = [...], text = DEFAULT}: answer N goes to request N, each an object with the
+-- ANSWERS is a JSON file {answers = [...], text = DEFAULT, main = TURN}: answer N goes to request N, each an object with the
 -- optional parts thinking (with signature), text and tool (with args, a JSON value or text). A request after the
 -- last answer gets DEFAULT as text. Every answer is one SSE stream with Content-Length and Connection: close.
--- OUT gets one JSON line per request: {n, answer, head = {request line, header lines}, body}. The fake writes
+-- OUT gets one JSON line per request: {n, answer, want, head = {request line, header lines}, body}. The fake writes
 -- OUT.ready when it listens and stops when OUT.stop exists.
 --
 -- The script evaluator cannot listen, so each connection is one `/usr/bin/nc -l` listener with its answer on stdin.
--- The listeners share the port (nc sets SO_REUSEPORT) and the newest one takes the next connection, so every answer
--- listens from the start, the last one first, on top of one default listener. After the last answer two default
--- listeners stay ready (a worker and its parent can call at the same time). A script holds 8 handles at most: 7
--- answers at most.
+-- nc writes its stdin to the connection when it accepts it, before the request comes, so the answer of a connection
+-- is fixed when its listener starts. The listeners share the port (nc sets SO_REUSEPORT); the listener that bound
+-- last takes the next connection, and nc closes its listening socket when it accepts. So every answer listens from
+-- the start, the last one first, on top of one default listener, and each spawn waits until the listener before it
+-- has bound: requests in sequence get the answers in order, one listener at a time. After the last answer two
+-- default listeners stay ready (a worker and its parent can call at the same time). A script holds 8 handles at
+-- most: 7 answers at most.
+--
+-- `want` is the answer that the request's own content asks for: a request of the main session (its first message
+-- holds TURN, the text of the first turn) with K assistant messages wants answer K + 1, any other request (a worker,
+-- or a request after the last answer) wants 0, the default. The driver voids a run where `answer` and `want` differ.
 
 local PORT, ANSWERS, OUT = arg[1], arg[2], arg[3]
 if not OUT then
@@ -26,6 +33,9 @@ if #answers > 7 then
   os.exit(2)
 end
 local DEFAULT = {text = spec.text or 'TURN-DONE'}
+local MAIN = spec.main
+-- The time a new nc listener takes to bind, with a margin: listeners bind in this order.
+local BIND_WAIT = 0.2
 local MODEL = 'claude-opus-5-5'
 
 local function q(s) return json.encode(s) end
@@ -94,23 +104,39 @@ local function advance(e)
   if e.n == 0 or e.n == #answers then defaults() end
 end
 
+-- The answer that a request body asks for (see `want` above); -1 when the body is not a Messages request.
+local function want_of(body)
+  local ok, b = pcall(json.decode, body)
+  if not ok or type(b) ~= 'table' or type(b.messages) ~= 'table' or type(b.messages[1]) ~= 'table' then return -1 end
+  if MAIN and not json.encode(b.messages[1].content):find(MAIN, 1, true) then return 0 end
+  local k = 0
+  for _, m in ipairs(b.messages) do
+    if type(m) == 'table' and m.role == 'assistant' then k = k + 1 end
+  end
+  return k < #answers and k + 1 or 0
+end
+
 local function record(e)
   local head, body, in_body = {}, {}, false
   for _, l in ipairs(e.lines) do
     if in_body then body[#body + 1] = l elseif l == '' then in_body = true else head[#head + 1] = l end
   end
   count = count + 1
-  records[#records + 1] = json.encode({n = count, answer = e.n, head = head, body = table.concat(body, '\n')})
+  body = table.concat(body, '\n')
+  records[#records + 1] = json.encode({n = count, answer = e.n, want = want_of(body), head = head, body = body})
   fs.write(OUT, table.concat(records, '\n') .. '\n')
 end
 
 if #answers > 0 then
   listen(0)
-  for n = #answers, 1, -1 do listen(n) end
+  for n = #answers, 1, -1 do
+    time.sleep(BIND_WAIT)
+    listen(n)
+  end
 else
   defaults()
 end
-time.sleep(0.2)
+time.sleep(BIND_WAIT)
 fs.write(OUT .. '.ready', '')
 local stop = OUT .. '.stop'
 while not fs.exists(stop) do

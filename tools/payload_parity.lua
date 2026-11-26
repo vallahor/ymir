@@ -319,7 +319,12 @@ local function run_arm(case, arm, port)
         local r = run(argv, {cwd = proj})
         note('plugin ' .. action[1] .. ': ' .. (r.stdout or '') .. (r.stderr or ''))
       end
-      write(base .. '/answers.json', json.encode({answers = case.answers or {}, text = case.answer or 'TURN-DONE'}))
+      local main
+      for _, st in ipairs(case.steps) do
+        main = main or st.turn
+      end
+      write(base .. '/answers.json', json.encode({answers = case.answers or {}, text = case.answer or 'TURN-DONE',
+        main = main}))
       fake = assert(proc.spawn({ARMS[2].bin, 'script', (arg[0]:gsub('payload_parity%.lua$', 'payload_anthropic_fake.lua')),
         tostring(port), base .. '/answers.json', fake_out}))
       handles[#handles + 1] = fake
@@ -453,8 +458,8 @@ local function run_arm(case, arm, port)
     fake:wait(5000)
     for line in (fs.read(fake_out) or ''):gmatch('[^\n]+') do
       local r = json.decode(line)
-      requests[#requests + 1] = {head = r.head, body = r.body, answer = r.answer}
-      note('request ' .. r.n .. ': answer ' .. r.answer)
+      requests[#requests + 1] = {head = r.head, body = r.body, answer = r.answer, want = r.want}
+      note('request ' .. r.n .. ': answer ' .. r.answer .. ' want ' .. tostring(r.want))
     end
   else
     local text = fs.read(base .. '/requests.jsonl') or ''
