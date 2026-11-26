@@ -626,8 +626,11 @@ fn name_refusal(place: Query.Place, io: std.Io, arena: Allocator, name: []const 
         _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
         break true;
     } else false;
-    if (!found) return .{ .text = try arena.print("db: no session or run {s} in {s} (names: " ++
-        "project, session, planner, an id, or a .db path)", .{ try quoted(arena, name), local }), .failed = true };
+    if (!found) {
+        const text = try arena.print("db: no session or run {s} in {s} (names: project, " ++
+            "session, planner, an id, or a .db path)", .{ try quoted(arena, name), local });
+        return .{ .text = text, .failed = true };
+    }
     if (Query.valid_id(name) and try Query.tree_id(place, name)) return null;
     return .{ .text = try arena.print("db: {s} is not of your session tree (your session and " ++
         "its runs); its conversation is not readable here", .{name}), .failed = true };
@@ -1712,8 +1715,12 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
     const long = try arena.alloc(u8, INPUT_BYTES_MAX + 1);
     @memset(long, ' ');
     const too_long = try arena.print("{{\"sql\":\"SELECT 1{s}\"}}", .{long});
-    try expect_db(place, arena, too_long, "db: bad arguments; give a SELECT or schema=true to db{}");
-    const files = [_][2][]const u8{ .{ "session", "agent_message" }, .{ "example.db", "sample" } };
+    const bad = "db: bad arguments; give a SELECT or schema=true to db{}";
+    try expect_db(place, arena, too_long, bad);
+    const files = [_][2][]const u8{
+        .{ "session", "agent_message" },
+        .{ "example.db", "sample" },
+    };
     for (files) |pair| {
         for ([_][]const u8{
             "SELECT * FROM temp.x",
