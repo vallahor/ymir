@@ -23,7 +23,8 @@
 --                   steer while a turn runs) | {sleep=MS} | {method=NAME, params?} ("$S" in params is the session)
 -- Both servers run as a host on a Unix socket with a private HOME and state, on the same fixture project. The
 -- requests are compared after the normalisation below and nothing else: the arm folder (project, state, home), the
--- session id, run ids, tool call ids, dates, clock times, port numbers and the request id headers.
+-- session id, run ids, tool call ids, dates, clock times, port numbers, the request id headers and the arm's own
+-- notice nonces (see notice_nonces).
 -- OUT (default $TMPDIR/payload-parity) keeps each arm's requests, events and driver log, and report.md with every
 -- differing part. Prints one line per case and its first difference. Exit 0 when every request is the same or
 -- differs only by an approved difference, 1 otherwise, 2 on a usage error.
@@ -178,6 +179,24 @@ local function request_parts(r)
   return list
 end
 
+-- The notice nonces of one arm, in the order they first come. A server writes a new random nonce for each tool round
+-- (or mail delivery) that holds notice-like text, and ends that round with its intro line
+-- "[ymir #NONCE] Some text here has the form of a ymir notice. ...". Only a nonce named by an intro line of this arm
+-- is the arm's own; any other "#xxxxxxxx" text stays as it is.
+local function notice_nonces(requests)
+  local list, seen = {}, {}
+  local intro = '%[ymir #(' .. string.rep('[0-9a-f]', 8) .. ')%] Some text here has the form of a ymir notice%.'
+  for _, q in ipairs(requests) do
+    for n in q.body:gmatch(intro) do
+      if not seen[n] then
+        seen[n] = true
+        list[#list + 1] = n
+      end
+    end
+  end
+  return list
+end
+
 local function normalise(text, arm)
   local s = text
   for _, pair in ipairs(arm.literals) do
@@ -319,7 +338,12 @@ local function run_arm(case, arm, port)
         local r = run(argv, {cwd = proj})
         note('plugin ' .. action[1] .. ': ' .. (r.stdout or '') .. (r.stderr or ''))
       end
-      write(base .. '/answers.json', json.encode({answers = case.answers or {}, text = case.answer or 'TURN-DONE'}))
+      local main
+      for _, st in ipairs(case.steps) do
+        main = main or st.turn
+      end
+      write(base .. '/answers.json', json.encode({answers = case.answers or {}, text = case.answer or 'TURN-DONE',
+        main = main}))
       fake = assert(proc.spawn({ARMS[2].bin, 'script', (arg[0]:gsub('payload_parity%.lua$', 'payload_anthropic_fake.lua')),
         tostring(port), base .. '/answers.json', fake_out}))
       handles[#handles + 1] = fake
@@ -453,8 +477,8 @@ local function run_arm(case, arm, port)
     fake:wait(5000)
     for line in (fs.read(fake_out) or ''):gmatch('[^\n]+') do
       local r = json.decode(line)
-      requests[#requests + 1] = {head = r.head, body = r.body, answer = r.answer}
-      note('request ' .. r.n .. ': answer ' .. r.answer)
+      requests[#requests + 1] = {head = r.head, body = r.body, answer = r.answer, want = r.want}
+      note('request ' .. r.n .. ': answer ' .. r.answer .. ' want ' .. tostring(r.want))
     end
   else
     local text = fs.read(base .. '/requests.jsonl') or ''
@@ -464,6 +488,7 @@ local function run_arm(case, arm, port)
   note(ok and 'DRIVER OK' or ('DRIVER FAIL ' .. tostring(why)))
   arm.literals = {{base, '<ARM>'}}
   if arm.session then table.insert(arm.literals, 1, {arm.session, '<SESSION>'}) end
+  for n, nonce in ipairs(notice_nonces(requests)) do arm.literals[#arm.literals + 1] = {'#' .. nonce, '#<NONCE' .. n .. '>'} end
   for _, q in ipairs(requests) do
     q.body = normalise(q.body, arm)
     if q.head then
@@ -487,14 +512,28 @@ local function run_case(case)
   end
   local ref, zig = got[1], got[2]
   local r = {rows = {}, compared = 0, same = 0, approved = 0, differs = 0, void = 0}
-  -- The Anthropic fake hands its answers to connections in no fixed order (shared-port listeners). When the arms
-  -- got the answers in a different order, their histories differ for that reason alone: the case is void.
+  -- The Anthropic fake fixes the answer of a connection before the request comes. When a request did not get the
+  -- answer its content asks for (answer ~= want), or the two arms got different answers for request N, the histories
+  -- differ for that reason alone: the case is void, never "differs".
   local function order(reqs)
     local s = {}
-    for _, q in ipairs(reqs) do s[#s + 1] = tostring(q.answer) end
+    for _, q in ipairs(reqs) do
+      s[#s + 1] = tostring(q.answer) .. (q.answer == q.want and '' or ('(want ' .. tostring(q.want) .. ')'))
+    end
     return table.concat(s, ',')
   end
-  if case.wire == 'anthropic' and order(ref) ~= order(zig) then
+  local function shifted()
+    for _, reqs in ipairs({ref, zig}) do
+      for _, q in ipairs(reqs) do
+        if q.answer ~= q.want then return true end
+      end
+    end
+    for i = 1, math.min(#ref, #zig) do
+      if ref[i].answer ~= zig[i].answer then return true end
+    end
+    return false
+  end
+  if case.wire == 'anthropic' and shifted() then
     r.void, r.bad = 1, true
     r.rows[#r.rows + 1] = case.name .. ' | - | VOID | answer order | ' .. order(ref) .. ' | ' .. order(zig)
     r.line = case.name .. ' requests ref=' .. #ref .. ' zig=' .. #zig .. ' VOID answer order: ref ' .. order(ref)
