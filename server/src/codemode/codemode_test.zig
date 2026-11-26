@@ -1,5 +1,6 @@
 //! Codemode runs against a fake catalog: the calls it makes, their order and the text it gives.
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
@@ -1559,6 +1560,44 @@ test "codemode agent tool: the spill file of a cut result holds the whole text w
         std.mem.startsWith(u8, whole, "[secret: github_token] [secret: my_key]\nline 1\n"),
     );
     try testing.expect(std.mem.endsWith(u8, whole, "\nline 3000"));
+}
+
+test "codemode agent tool: the spill file of a cut result is open to its owner only (0600)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try std.fs.path.join(
+        arena,
+        &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", arena), "spill" },
+    );
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .mode = .off,
+        .log_dir = log_dir,
+    };
+    defer tool.deinit();
+    const args = "{\"code\":\"for i = 1, 3000 do print('line ' .. i) end\"}";
+    const result = tool.tools().run(
+        arena,
+        .{ .id = "c1", .name = "codemode", .args_json = args },
+        &r.stop,
+    );
+    try testing.expect(!result.is_error);
+    const head = "; whole output: ";
+    const at = std.mem.find(u8, result.text, head) orelse return error.NoCutLine;
+    const rest = result.text[at + head.len ..];
+    const path = rest[0 .. std.mem.find(
+        u8,
+        rest,
+        " — read/grep it]",
+    ) orelse return error.NoCutLine];
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, path, .{});
+    try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
 }
 
 test "codemode: replace_all finds, reads raw and writes through the catalog; read_all gives the bytes" {

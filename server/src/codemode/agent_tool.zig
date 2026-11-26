@@ -22,6 +22,7 @@ const checks_config = @import("checks_config.zig");
 const trace_module = @import("trace.zig");
 const cap = @import("../harness/cap.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const spill_file = @import("../harness/spill.zig");
 const resume_module = @import("resume.zig");
 const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
@@ -549,7 +550,7 @@ fn capped(
 }
 
 /// Writes `text` to `<log_dir>/<call id>-<hex>.txt`. The path, in `arena`; "" when there is
-/// no folder or the write failed.
+/// no folder or the write failed. The file is open to its owner only: it can hold secrets.
 fn write_spill(
     tool: *AgentTool,
     arena: Allocator,
@@ -572,7 +573,11 @@ fn write_spill(
     );
     std.Io.Dir.cwd().createDirPath(tool.io, tool.log_dir) catch return "";
     const masked = try secret_mask.replace(arena, text, tool.secrets);
-    std.Io.Dir.cwd().writeFile(tool.io, .{ .sub_path = path, .data = masked.text }) catch return "";
+    std.Io.Dir.cwd().writeFile(tool.io, .{
+        .sub_path = path,
+        .data = masked.text,
+        .flags = .{ .permissions = spill_file.FILE_PERMISSIONS },
+    }) catch return "";
     return path;
 }
 
