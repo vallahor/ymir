@@ -3142,6 +3142,33 @@ test "codemode resume: a failed run is kept; its report names the statements and
     );
 }
 
+test "codemode resume: a streamed run that fails is kept; resume runs the rest" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    const text = KEPT_SCRIPT;
+    var pieces: Pieces = .{ .text = text, .ends = &.{text.len}, .fake = &r.fake };
+    var o = r.opts();
+    o.kept = &slot;
+    var s: codemode.Streamed = undefined;
+    const arena = r.arena.allocator();
+    const catalog = r.fake.catalog();
+    try codemode.stream_run(testing.allocator, arena, catalog, pieces.source(), o, null, &s);
+    const result = try codemode.stream_report(&s, arena, text);
+    try testing.expect(result.failed);
+    try testing.expect(slot.kept != null);
+    try expect_has(
+        result.text,
+        "\nresume: run r1 kept. If only s3 (the failed statement) must change",
+    );
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = n + 1]]}");
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "read {\"path\":\"a.txt\"} 43");
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expect(slot.kept == null);
+}
+
 test "codemode resume: the code runs in place of the failed statement with the kept locals; the statements before it do not run again" {
     var r: Run = .init();
     defer r.deinit();

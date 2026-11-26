@@ -877,6 +877,44 @@ pub fn setup(
     try catalog_globals(ev, catalog_tools, with_catalog);
 }
 
+/// A kept run goes on in a later call (codemode resume): the helpers' context takes that call's
+/// tools and settings, since the ones `setup` got ended with the call that made the run.
+pub fn rebind(
+    ev: *Eval,
+    catalog_tools: []const catalog_module.Tool,
+    checks: checks_config.Config,
+    log_dir: []const u8,
+    root: []const u8,
+    coordination: ?Coordination,
+    git_finder: ?GitFinder,
+    stop: *const std.atomic.Value(bool),
+) void {
+    const states = ev.o.natives.items(.state);
+    const builtins = ev.o.natives.items(.builtin);
+    // All helpers share one context: the first helper native has it.
+    for (states, builtins) |state, builtin| {
+        const pointer = state orelse continue;
+        if (!is_helper_native(builtin)) continue;
+        const context: *Context = @ptrCast(@alignCast(pointer));
+        context.catalog = catalog_tools;
+        context.checks = checks;
+        context.log_dir = log_dir;
+        context.root = root;
+        context.coordination = coordination;
+        context.git_finder = git_finder;
+        context.stop = stop;
+        return;
+    }
+}
+
+fn is_helper_native(builtin: value.Builtin) bool {
+    for (std.enums.values(Helper)) |helper| {
+        const native = NATIVES.get(helper) orelse continue;
+        if (native == builtin) return true;
+    }
+    return false;
+}
+
 /// The helpers that `tools.NAME` also names when no tool has the name.
 const TOOL_ALIASES = [_][]const u8{
     "lessons",         "lesson",       "steps",        "gate",      "pick",        "read_lines",
