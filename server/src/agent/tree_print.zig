@@ -152,13 +152,39 @@ fn less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-/// Keep capped stdout even on failure: the unborn-tree index list uses that prefix.
+/// Keep capped stdout even on failure: the unborn-tree index list uses that prefix. The read
+/// blocks until git ends, with no time limit: a git cut short by a slow disk or a busy machine
+/// would give a print that differs from the last one, a change no command made.
 fn git(
     arena: Allocator,
     tree: Tree,
     args: []const []const u8,
 ) error{OutOfMemory}!git_run.Result {
-    return git_run.run(arena, tree.io, tree.git_env, tree.cwd, args, GIT_OUTPUT_MAX);
+    const io = tree.io;
+    var started = try git_run.start(arena, io, tree.git_env, tree.cwd, args);
+    const child = if (started.child) |*child| child else return .{};
+    defer child.kill(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = child.stdout.?.reader(io, &buffer);
+    var output: std.ArrayList(u8) = .empty;
+    reader.interface.appendRemaining(
+        arena,
+        &output,
+        .limited(GIT_OUTPUT_MAX + 1),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return .{
+            .output = output.items[0..GIT_OUTPUT_MAX],
+            .truncated = true,
+        },
+        error.ReadFailed => return .{},
+    };
+    const term = child.wait(io) catch return .{};
+    const code: i32 = switch (term) {
+        .exited => |exit| exit,
+        else => -1,
+    };
+    return .{ .output = output.items, .success = term.success(), .code = code };
 }
 
 /// The print outside git: each file's path, size and change time, breadth first.
@@ -288,6 +314,59 @@ test "tree print: a shell change, a new file and a removal change the git print;
     const third = try of(testing.allocator, io, cwd, second);
     try tmp.dir.deleteFile(io, "a.txt");
     try testing.expect(try changed(testing.allocator, io, cwd, third));
+}
+
+test "tree print: a git of the print that runs past the git run time limit gives the same print" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(cwd);
+    run_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    try run_git(io, cwd, &.{ "add", "-A" });
+    try run_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
+    const clean = try of(testing.allocator, io, cwd, .{});
+    // A FIFO as the excludes file: each git of the print that reads it waits in its open until a
+    // writer opens the FIFO. The first writer comes past the time limit of `git_run`.
+    const fifo = try std.fs.path.join(testing.allocator, &.{ cwd, ".git", "excludes" });
+    defer testing.allocator.free(fifo);
+    try run_shell(io, "mkfifo \"$0\"", fifo);
+    try run_git(io, cwd, &.{ "config", "core.excludesFile", fifo });
+    var seconds_buffer: [16]u8 = undefined;
+    const seconds = try std.mem.print(
+        &seconds_buffer,
+        "{d}",
+        .{@divCeil(git_run.TIMEOUT_MS, std.time.ms_per_s) + 1},
+    );
+    // Each open of the writer lets one waiting git read an empty file.
+    var argv_buffer: [128]u8 = undefined;
+    const script = try std.mem.print(
+        &argv_buffer,
+        "sleep {s}; i=0; while [ $i -lt 100000 ]; " ++
+            "do exec 3<>\"$0\"; exec 3>&-; i=$((i+1)); done",
+        .{seconds},
+    );
+    var opener = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", script, fifo },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer opener.kill(io);
+    const slow = try of(testing.allocator, io, cwd, .{});
+    try testing.expectEqual(clean, slow);
+}
+
+fn run_shell(io: Io, script: []const u8, argument: []const u8) !void {
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", script, argument },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    if (!(try child.wait(io)).success()) return error.ShellFailed;
 }
 
 test "tree print: after 32 MiB a small file still uses bytes, not modification time" {
