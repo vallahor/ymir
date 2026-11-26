@@ -897,6 +897,52 @@ fn elapsed(io: std.Io, start: std.Io.Timestamp) u64 {
     return @intCast(@max(0, duration.toNanoseconds()));
 }
 
+/// The lines the transport writes around the provider headers: Host, Content-Type, Accept
+/// and Content-Length.
+const OWN_HEADERS: u32 = 4;
+
+/// The request headers as libcurl writes them for the reference (`llm/http_loop.odin`
+/// `http_loop_post`): Host, the fixed Content-Type and Accept, the provider headers in their
+/// order, then Content-Length (the body goes whole, never chunked).
+pub fn wire_headers_of(
+    arena: std.mem.Allocator,
+    host: []const u8,
+    provider: []const adapter.Header,
+    body_bytes: u64,
+) std.mem.Allocator.Error![]const adapter.Header {
+    var list: std.ArrayList(adapter.Header) = try .initCapacity(arena, provider.len + OWN_HEADERS);
+    list.appendAssumeCapacity(.{ .name = "Host", .value = host });
+    list.appendAssumeCapacity(.{ .name = "Content-Type", .value = "application/json" });
+    list.appendAssumeCapacity(.{ .name = "Accept", .value = "text/event-stream" });
+    list.appendSliceAssumeCapacity(provider);
+    const length = try arena.print("{d}", .{body_bytes});
+    list.appendAssumeCapacity(.{ .name = "Content-Length", .value = length });
+    return list.items;
+}
+
+/// The Host value: the URL's host, and its port when the URL names one.
+fn host_of(arena: std.mem.Allocator, uri: std.Uri) std.mem.Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    uri.writeToStream(&out.writer, .{ .authority = true }) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.written();
+}
+
+/// The head (its Content-Length line comes from `wire_headers_of`) and the body, in one flush.
+fn send_body(
+    http_request: *std.http.Client.Request,
+    body: []const u8,
+) std.Io.Writer.Error!void {
+    assert(http_request.transfer_encoding == .none);
+    const connection = http_request.connection.?;
+    // A request cut in the middle never goes back to the pool.
+    errdefer connection.closing = true;
+    try http_request.sendBodilessUnflushed();
+    try connection.writer().writeAll(body);
+    try connection.flush();
+}
+
 const Attempt = union(enum) {
     /// The stream ended (with a stop, an error or a cancel): events went to the sink.
     done,
@@ -992,20 +1038,20 @@ fn attempt(
             .tls => http.tls_ns = connected_ns,
         }
     }
-    // A known-wire hook can replace headers, but its JSON body retains the wire media type.
-    const has_content_type = for (headers) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) break true;
-    } else false;
+    const wire_headers = try wire_headers_of(arena, try host_of(arena, uri), headers, body.len);
     var http_request = client.request(.POST, uri, .{
         .redirect_behavior = .not_allowed,
+        // Every line comes from `wire_headers_of`, in libcurl's order and case: the std
+        // client writes none of its own (no Connection, User-Agent or Accept-Encoding).
         .headers = .{
-            .content_type = if (has_content_type) .omit else .{ .override = "application/json" },
+            .host = .omit,
+            .authorization = .omit,
             .user_agent = .omit,
-            // The reference does not send Accept-Encoding. Zig 0.17.1 also writes a
-            // colonless line if its default writer has only identity enabled.
+            .connection = .omit,
             .accept_encoding = .omit,
+            .content_type = .omit,
         },
-        .extra_headers = headers,
+        .extra_headers = wire_headers,
         .connection = connection,
     }) catch |err| {
         http.rc = .connect;
@@ -1041,7 +1087,7 @@ fn attempt(
     // Streams are read as they come: no compression.
     http_request.accept_encoding = @splat(false);
     http_request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
-    http_request.sendBodyComplete(body) catch |err| {
+    send_body(&http_request, body) catch |err| {
         if (abort.is_set()) return cancel_early(sink, outcome);
         http.rc = .send;
         if (watch.fired() != .none) return watch.failure(arena, &http, 0);

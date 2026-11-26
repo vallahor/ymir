@@ -683,7 +683,7 @@ test "providers golden 6: router_headers, session_header and codex_headers" {
     const router = try headers_text(a, descriptor.find("openrouter").?, "k");
     try testing.expect(contains(router, "HTTP-Referer: "));
     try testing.expect(contains(router, "X-Title: ymir\n"));
-    try testing.expect(contains(router, "authorization: Bearer k\n"));
+    try testing.expect(contains(router, "Authorization: Bearer k\n"));
     const openai = try headers_text(a, descriptor.find("openai").?, "k");
     try testing.expect(!contains(openai, "X-Title"));
     const claude = try headers_text(a, descriptor.find("anthropic").?, "k");
@@ -1096,10 +1096,9 @@ fn expect_raw_provider_request(
     var expected_buffer: [4096]u8 = undefined;
     const expected_head = try std.mem.print(
         &expected_buffer,
-        "POST /v1/{s} HTTP/1.1\r\nhost: 127.0.0.1:{d}\r\nconnection: keep-alive\r\n" ++
-            "content-length: {d}\r\ncontent-type: application/json\r\naccept: text/event-stream\r\n" ++
-            "{s}\r\n",
-        .{ endpoint, port, expected_body.len, expected_headers },
+        "POST /v1/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\n" ++
+            "Accept: text/event-stream\r\n{s}Content-Length: {d}\r\n\r\n",
+        .{ endpoint, port, expected_headers, expected_body.len },
     );
     try testing.expectEqualStrings(expected_head, head[0..length]);
     var lines = std.mem.splitSequence(u8, head[0 .. length - 4], "\r\n");
@@ -1122,7 +1121,7 @@ test "providers http: raw request heads and bodies match for each provider" {
     try expect_raw_provider_request(
         &descriptor.test_claude_subscription,
         "messages",
-        "authorization: Bearer fixture-only\r\nanthropic-version: 2023-06-01\r\n" ++
+        "Authorization: Bearer fixture-only\r\nanthropic-version: 2023-06-01\r\n" ++
             "anthropic-beta: claude-code-20250219,oauth-2025-04-20\r\nx-app: cli\r\n" ++
             "user-agent: claude-cli/2.1.322\r\n",
         "fixture-only",
@@ -1130,13 +1129,13 @@ test "providers http: raw request heads and bodies match for each provider" {
     try expect_raw_provider_request(
         descriptor.find("openai").?,
         "chat/completions",
-        "authorization: Bearer fixture-only\r\n",
+        "Authorization: Bearer fixture-only\r\n",
         "fixture-only",
     );
     try expect_raw_provider_request(
         &descriptor.test_chatgpt_direct,
         "responses",
-        "authorization: Bearer fixture-only\r\nsession_id: session-1\r\n",
+        "Authorization: Bearer fixture-only\r\nsession_id: session-1\r\n",
         "fixture-only",
     );
 
@@ -1153,7 +1152,7 @@ test "providers http: raw request heads and bodies match for each provider" {
     var headers_buffer: [256]u8 = undefined;
     const codex_headers = try std.mem.print(
         &headers_buffer,
-        "authorization: Bearer {s}\r\nOpenAI-Beta: responses=experimental\r\noriginator: ymir\r\n" ++
+        "Authorization: Bearer {s}\r\nOpenAI-Beta: responses=experimental\r\noriginator: ymir\r\n" ++
             "ChatGPT-Account-Id: acct_9\r\nsession_id: session-1\r\n",
         .{token},
     );
