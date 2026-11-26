@@ -3905,5 +3905,5 @@ test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's
     project.tool.spec.join();
     try testing.expect(project.tool.spec.running());
     try testing.expect(project.tool.spec.pid != first_pid);
-    try testing.expectError(error.ProcessNotFound, std.posix.kill(-first_pid, @enumFromInt(0)));
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(-first_pid, @fromBackingInt(@intCast(0))));
 }
