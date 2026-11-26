@@ -1032,6 +1032,31 @@ fn expect_facts(text: []const u8, before: []const u8, after: []const u8) !void {
     try testing.expect(std.mem.endsWith(u8, time, " ms") or std.mem.endsWith(u8, time, " s"));
 }
 
+test "harness bash: a test runner call gives both streams in written order" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const command =
+        \\{"command":"echo err >&2; echo out"}
+    ;
+    // The runner's output is one log: stderr and stdout as the command wrote them.
+    const runner = fixture.harness.run_with(
+        fixture.arena_state.allocator(),
+        .bash,
+        command,
+        .{ .structured = true, .helper = true, .bash_purpose = .test_runner },
+        &fixture.no_stop,
+        .script,
+    );
+    try testing.expect(!runner.failed);
+    try testing.expectEqualStrings("err\nout\n", runner.text);
+    // A model's own call keeps the two streams apart.
+    const own = fixture.bash(command);
+    try testing.expectEqualStrings("out\n[stderr]\nerr\n", own.text);
+}
+
 test "harness bash: the facts line in each presentation, the stop texts and an empty command" {
     try skip_windows();
     var fixture: Fixture = undefined;

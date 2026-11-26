@@ -288,7 +288,12 @@ fn run_prepared(
             &harness.spill,
             args,
             options.call_id,
-            .{ .structured = structured, .output = options.helper, .status = options.status },
+            .{
+                .structured = structured,
+                .output = options.helper,
+                .status = options.status,
+                .merged = options.bash_purpose == .test_runner,
+            },
             stop,
             presentation,
             if (options.bash_purpose == .tool) harness.sandbox_lines else null,
