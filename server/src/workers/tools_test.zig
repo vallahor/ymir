@@ -928,17 +928,20 @@ test "workers tools: plan, close and review keep the acceptance gate" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const created = try rig.go("return tools.plan{title=\"Ship\", steps={{title=\"build\", " ++
+    const created = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", " ++
+        "steps={{title=\"build\", " ++
         "accept={\"tests pass\"}}, {title=\"docs\", needs={1}}}}");
     try testing.expect(std.mem.find(u8, created.text, "P1 \"Ship\" (open, 0/2 done)\n" ++
         "  [>] 1 build · 0/1 criteria passed\n  [ ] 2 docs · needs 1") != null);
     const unchecked = try rig.go("return close({step=1}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, unchecked.text, "plan: criterion 1 is unchecked.") != null);
-    const early = try rig.go("return tools.plan({step=2, state=\"active\"}, {expect=\"fail\"})");
+    const early = try rig.go("return tools.plan({action=\"step\", step=2, " ++
+        "state=\"active\"}, {expect=\"fail\"})");
     try testing.expect(
         std.mem.find(u8, early.text, "plan: step 2 needs step [1] to end first") != null,
     );
-    const no_step = try rig.go("return tools.plan({step=9, brief=\"x\"}, {expect=\"fail\"})");
+    const no_step = try rig.go("return tools.plan({action=\"step\", step=9, " ++
+        "brief=\"x\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, no_step.text, "plan: P1 has steps 1-2") != null);
     // The session's own review is no reviewer's verdict: it says so.
     const review = try rig.go("return review{verdict=\"approve\", text=\"good\", step=1}.text");
@@ -953,10 +956,10 @@ test "workers tools: plan, close and review keep the acceptance gate" {
         "P1 step 1 \"build\": done; next: step 2 \"docs\" is active",
         closed.text,
     );
-    const shown = try rig.go("return tools.plan{}");
+    const shown = try rig.go("return tools.plan{action=\"show\"}");
     try testing.expect(std.mem.find(u8, shown.text, "P1 \"Ship\" (open, 1/2 done)\n" ++
         "  [x] 1 build · 1/1 criteria passed\n  [>] 2 docs · needs 1") != null);
-    const last = try rig.go("return tools.plan{step=2, state=\"done\"}");
+    const last = try rig.go("return tools.plan{action=\"step\", step=2, state=\"done\"}");
     try testing.expect(std.mem.find(u8, last.text, "P1 step 2 \"docs\": done; every step " ++
         "ended: P1 \"Ship\" done (2/2 steps) and removed from the planner") != null);
     // The plan left the planner: the caller has no open plan now.
@@ -965,6 +968,133 @@ test "workers tools: plan, close and review keep the acceptance gate" {
     try testing.expect(std.mem.find(u8, after.text, "plan: entry needs plan=N: you have no " ++
         "open plan. me() shows your plan and step; plan{action=\"list\"} lists this " ++
         "project's plans.") != null);
+}
+
+test "workers tools: plan payload refusals come before the planner" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const created = try rig.coordinator.call(
+        arena,
+        .plan,
+        "{\"action\":\"create\",\"title\":\"Keep\",\"steps\":[\"One\",\"Two\"]}",
+    );
+    try testing.expect(!created.failed);
+    // The whole shape follows one field's error.
+    const shaped = [_][2][]const u8{
+        .{
+            "{\"action\":\"create\",\"title\":\"x\",\"steps\":[{\"title\":\"a\",\"accept\":\"b\"}]}",
+            "A step is a string or {title=\"...\" (required)",
+        },
+        .{
+            "{\"action\":\"create\",\"title\":\"x\",\"steps\":[{\"summary\":\"a\"}]}",
+            "plan.steps[1].title is required. A step is",
+        },
+        .{
+            "{\"action\":\"step\",\"step\":1,\"state\":\"done\",\"checks\":[{\"n\":" ++
+                "\"total.sh prints 8\",\"pass\":true}]}",
+            "n is the accept criterion's number (an integer, not its text)",
+        },
+    };
+    for (shaped) |case| {
+        const result = try rig.coordinator.call(arena, .plan, case[0]);
+        try testing.expect(result.failed);
+        try testing.expect(std.mem.find(u8, result.text, case[1]) != null);
+    }
+    const invalid = [_][]const u8{
+        "{\"action\":\"step\",\"step\":1,\"title\":\"One\",\"state\":\"active\"}",
+        "{\"action\":\"step\",\"step\":3,\"title\":\"Three\",\"state\":\"todo\"}",
+        "{\"action\":\"step\",\"step\":1,\"needs\":\"2\"}",
+        "{\"action\":\"step\",\"step\":1,\"needs\":[2.5]}",
+        "{\"action\":\"step\",\"step\":1.5,\"brief\":\"wrong step\"}",
+        "{\"action\":\"step\",\"step\":1,\"brief\":42}",
+        "{\"action\":\"step\",\"step\":1,\"checks\":[{\"n\":1,\"pass\":true,\"note\":42}]}",
+        "{\"action\":\"step\",\"step\":1,\"checks\":[{\"n\":1,\"pass\":\"true\"}]}",
+        "{\"action\":\"step\",\"step\":1,\"checks\":[{\"pass\":true}]}",
+        "{\"action\":\"create\",\"title\":\"Invalid\",\"steps\":[42,\"Valid\"]}",
+        "{\"action\":\"create\",\"title\":\"Invalid\",\"steps\":[{\"title\":\"Valid\"," ++
+            "\"needs\":[\"2\"]}]}",
+        "{\"action\":\"create\",\"title\":\"Invalid\",\"steps\":[{\"title\":\"Valid\"," ++
+            "\"accept\":[true]}]}",
+        "{\"action\":\"create\",\"title\":\"Invalid\",\"steps\":[{\"title\":\"Valid\"," ++
+            "\"needs\":null}]}",
+        "{\"action\":\"step\",\"step\":1,\"checks\":[{\"n\":1,\"pass\":true,\"evidence\":" ++
+            "\"ignored\"}]}",
+        "{\"action\":\"entry\",\"step\":1,\"kind\":\"report\",\"text\":\"forged\"," ++
+            "\"author\":\"other\"}",
+        "{\"action\":\"drop\",\"state\":\"done\"}",
+    };
+    for (invalid) |args| {
+        const result = try rig.coordinator.call(arena, .plan, args);
+        try testing.expect(result.failed);
+        try testing.expectEqual(1, rig.coordinator.caller.plan);
+        const kept = (try planner.load(rig.planner_db, arena, 1)) orelse
+            return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("Keep", kept.title);
+        try testing.expectEqual(2, kept.steps.len);
+        try testing.expectEqualStrings("", kept.steps[0].brief);
+        try testing.expectEqual(0, kept.steps[0].needs.len);
+        var entries = try rig.planner_db.prepare("SELECT count(*) FROM entry");
+        defer entries.finalize();
+        try testing.expect(try entries.step());
+        try testing.expectEqual(0, entries.column_int(0));
+    }
+}
+
+test "workers tools: plan payload refusal texts" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const cases = [_][2][]const u8{
+        .{
+            "{\"action\":\"bogus\"}",
+            "plan.action must be one of: create, step, entry, decide, show, list, drop, " ++
+                "continuation",
+        },
+        .{
+            "{\"action\":\"step\",\"step\":1,\"checks\":5}",
+            "plan.checks must be an array. checks={{n=1, pass=true, note=\"...\"}}: n is the " ++
+                "accept criterion's number (an integer, not its text), one check per criterion.",
+        },
+        .{ "{\"action\":\"step\",\"step\":1,\"notes\":5}", "plan.notes must be string" },
+        .{ "{\"action\":\"step\",\"step\":1.5,\"brief\":\"w\"}", "plan.step must be integer" },
+        .{ "{\"action\":\"step\",\"step\":1,\"needs\":[\"2\"]}", "plan.needs[1] must be integer" },
+        .{ "{\"action\":\"step\",\"title\":\"c\",\"accept\":\"x\"}", "plan.accept must be an array" },
+        .{
+            "{\"action\":\"step\",\"step\":1,\"title\":\"One\",\"state\":\"active\"}",
+            "plan: title appends a new todo step and cannot be combined with state; update an " ++
+                "existing step with step=N and no title",
+        },
+        .{
+            "{\"action\":\"drop\",\"state\":\"done\"}",
+            "plan: drop does not accept state; fields: action plan",
+        },
+        .{
+            "{\"action\":\"create\",\"title\":\"I\",\"steps\":[42,\"V\"]}",
+            "plan.steps[1] must be a string or step object. A step is a string or " ++
+                "{title=\"...\" (required), summary?=\"...\", accept?={\"criterion\", ...} " ++
+                "(a list), needs?={1}, uses?={1}, who?=\"...\"}.",
+        },
+        .{ "{\"action\":\"show\",\"plan\":-1}", "plan: plan/step must be positive integers" },
+        .{ "{\"action\":\"show\",\"step\":1,\"after\":-1}", "plan: after must be an entry id" },
+        .{ "{\"action\":\"show\",\"all\":1}", "plan: all must be true or false" },
+        .{
+            "{\"action\":\"list\",\"plan\":1}",
+            "plan: list accepts only action; one plan: plan action=show plan=N",
+        },
+        .{
+            "{\"action\":\"step\",\"plan\":-1,\"step\":1}",
+            "plan: plan must be a positive integer",
+        },
+        .{ "[]", "plan: arguments must be an object." },
+    };
+    for (cases) |case| {
+        const result = try rig.coordinator.call(arena, .plan, case[0]);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case[1], result.text);
+    }
 }
 
 test "workers tools: msg to an ended child resumes it; to a running one it is mail" {
