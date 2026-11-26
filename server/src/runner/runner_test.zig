@@ -1573,6 +1573,8 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
     try testing.expectEqual(@as(usize, 1), count(set, "\"type\":\"settings.updated\""));
     try testing.expectEqual(@as(usize, 0), count(set, "\"type\":\"turn.started\""));
     try testing.expectEqual(@as(usize, 0), count(set, "user_message"));
+    // As the reference: the mode write sends no status line before the next turn.
+    try testing.expectEqual(@as(usize, 0), count(set, "\"type\":\"status.updated\""));
     const stored = try std.Io.Dir.cwd().readFileAlloc(
         testing.io,
         session_file,

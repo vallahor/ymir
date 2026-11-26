@@ -4209,15 +4209,13 @@ fn mode_command(
     var value: std.Io.Writer.Allocating = .init(arena);
     try codec.write_string(&value.writer, word);
     const pairs = [_]files.Pair{.{ .key = "mode", .value = value.written() }};
+    // As the reference: no status line here; the next turn's status.updated follows.
     switch (try runner.store_settings(arena, .session, &pairs, caller.author)) {
         .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
-        .seq => |seq| {
-            try runner.publish_switches(arena);
-            return runner.reply(
-                message.id,
-                protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq },
-            );
-        },
+        .seq => |seq| return runner.reply(
+            message.id,
+            protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq },
+        ),
     }
 }
 
