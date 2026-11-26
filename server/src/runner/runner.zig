@@ -4613,7 +4613,6 @@ fn jobs_of(runner: *Runner) error{OutOfMemory}!*GrammarJobs {
     const jobs = try GrammarJobs.create(
         runner.gpa,
         runner.io,
-        runner.search,
         runner.grammar_store,
         runner.root,
         runner.find_wake,
