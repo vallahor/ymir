@@ -482,6 +482,21 @@ fn oracle_source_of(
     return source;
 }
 
+/// The user's checks.json: YMIR_CHECKS_FILE, else HOME/.ymir/checks.json. The state folder
+/// (YMIR_STATE_DIR, --state) does not move it, as in the reference (checks/config.odin:86-92).
+fn user_checks_file(
+    arena: std.mem.Allocator,
+    os: paths.Os,
+    current: []const u8,
+    environ: *const std.process.Environ.Map,
+    home: []const u8,
+) ![]const u8 {
+    if (environ.get("YMIR_CHECKS_FILE")) |file| {
+        if (file.len > 0) return paths.absolute(arena, os, current, file);
+    }
+    return std.fs.path.join(arena, &.{ home, ".ymir", "checks.json" });
+}
+
 /// Runs the runner until stdin ends. `args` follow `--run`. Returns the exit code.
 pub fn run(
     init: std.process.Init,
@@ -606,10 +621,7 @@ pub fn run(
         .grant = granted orelse parsed.invocation_root,
     });
     const workspace_trust = decided.answer;
-    const user_checks = if (init.environ_map.get("YMIR_CHECKS_FILE")) |file|
-        if (file.len > 0) try paths.absolute(arena, os, current, file) else try layout.file(arena, os, "checks.json")
-    else
-        try layout.file(arena, os, "checks.json");
+    const user_checks = try user_checks_file(arena, os, current, init.environ_map, folders.home);
     const loads = try tree_loads(
         arena,
         io,
@@ -12187,6 +12199,31 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     // The next Claude child reads all of Claude's setting sources.
     try testing.expect(claude.tree_trusted);
 }
+test "runner process: the user's checks.json is YMIR_CHECKS_FILE, else HOME/.ymir, not the state" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const home_file = "/home/u/.ymir/checks.json";
+    try env.put("YMIR_STATE_DIR", "/state");
+    try testing.expectEqualStrings(
+        home_file,
+        try user_checks_file(arena, .native, "/cwd", &env, "/home/u"),
+    );
+    try env.put("YMIR_CHECKS_FILE", "");
+    try testing.expectEqualStrings(
+        home_file,
+        try user_checks_file(arena, .native, "/cwd", &env, "/home/u"),
+    );
+    try env.put("YMIR_CHECKS_FILE", "/etc/c.json");
+    try testing.expectEqualStrings(
+        "/etc/c.json",
+        try user_checks_file(arena, .native, "/cwd", &env, "/home/u"),
+    );
+}
+
 test "runner process: the trust feed resolves the launch tree again and loads only admitted trees" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
