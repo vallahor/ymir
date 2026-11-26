@@ -17,6 +17,13 @@
 -- has bound: requests in sequence get the answers in order, one listener at a time. After the last answer two
 -- default listeners stay ready (a worker and its parent can call at the same time). A script holds 8 handles at
 -- most: 7 answers at most.
+-- With `lazy = true` in ANSWERS (a replay of one session, one request at a time) only answer 1
+-- listens at the start, and answer N + 1 starts to listen when answer N takes its connection; there
+-- is no bound on the count of answers. A lazy listener also holds its answer until the request has
+-- come: nc runs behind a shell that sends the answer only when the listener's gate file exists,
+-- and the fake writes the gate GATE_WAIT after the blank line that ends the request head. An answer
+-- sent before the body ends makes curl stop the upload of a body over 64 KiB, and the record holds
+-- only its first part.
 --
 -- `want` is the answer that the request's own content asks for: a request of the main session (its first message
 -- holds TURN, the text of the first turn) with K assistant messages wants answer K + 1, any other request (a worker,
@@ -29,7 +36,8 @@ if not OUT then
 end
 local spec = json.decode(assert(fs.read(ANSWERS), 'no ' .. ANSWERS))
 local answers = spec.answers or {}
-if #answers > 7 then
+local LAZY = spec.lazy
+if #answers > 7 and not LAZY then
   io.stderr:write('payload_anthropic_fake: 7 answers at most\n')
   os.exit(2)
 end
@@ -37,6 +45,9 @@ local DEFAULT = {text = spec.text or 'TURN-DONE'}
 local MAIN = spec.main
 -- The time a new nc listener takes to bind, with a margin: listeners bind in this order.
 local BIND_WAIT = 0.2
+-- The time from the end of a request head to its answer in lazy mode: the body follows the head
+-- at once.
+local GATE_WAIT = 0.3
 local MODEL = 'claude-opus-5-5'
 
 local function q(s) return json.encode(s) end
@@ -86,11 +97,21 @@ end
 -- live: the listeners, oldest first: {h, n (answer index, 0 the default), lines, got, seq}.
 -- The listener that bound last takes the next connection, and the loop reads the newest listener first, so the
 -- order in which the loop sees the first line of each request is the order of the connections.
-local live, records, count = {}, {}, 0
+local live, records, count, listeners = {}, {}, 0, 0
 
 local function listen(n)
-  local h = assert(proc.spawn({'/usr/bin/nc', '-l', '127.0.0.1', PORT},
-    {stdin = reply(n, n > 0 and answers[n] or DEFAULT)}))
+  local text = reply(n, n > 0 and answers[n] or DEFAULT)
+  if LAZY then
+    listeners = listeners + 1
+    local gate, file = OUT .. '.go' .. listeners, OUT .. '.answer' .. listeners
+    assert(fs.write(file, text))
+    local h = assert(proc.spawn({'/bin/sh', '-c',
+      '(while [ ! -e "$1" ]; do sleep 0.02; done; cat "$2") | exec /usr/bin/nc -l 127.0.0.1 "$3"',
+      'sh', gate, file, PORT}))
+    live[#live + 1] = {h = h, n = n, lines = {}, got = false, gate = gate}
+    return
+  end
+  local h = assert(proc.spawn({'/usr/bin/nc', '-l', '127.0.0.1', PORT}, {stdin = text}))
   live[#live + 1] = {h = h, n = n, lines = {}, got = false}
 end
 
@@ -104,6 +125,7 @@ end
 
 -- A listener took a connection: after the last answer, two default listeners stay ready.
 local function advance(e)
+  if LAZY and e.n > 0 and e.n < #answers then listen(e.n + 1) end
   if e.n == 0 or e.n == #answers then defaults() end
 end
 
@@ -135,7 +157,7 @@ end
 
 if #answers > 0 then
   listen(0)
-  for n = #answers, 1, -1 do
+  for n = LAZY and 1 or #answers, 1, -1 do
     time.sleep(BIND_WAIT)
     listen(n)
   end
@@ -162,9 +184,19 @@ while not fs.exists(stop) do
         if not more then break end
         e.lines[#e.lines + 1] = more
       end
+      if e.gate and not e.go_at then
+        for _, l in ipairs(e.lines) do
+          if l == '' then e.go_at = time.now() + GATE_WAIT end
+        end
+      end
     elseif err == 'closed' then
       if e.got then record(e) end
+      pcall(function() e.h:wait(1000) end)
       table.remove(live, i)
+    end
+    if e.go_at and not e.gone and time.now() >= e.go_at then
+      e.gone = true
+      fs.write(e.gate, '')
     end
   end
 end
