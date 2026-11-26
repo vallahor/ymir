@@ -13,6 +13,12 @@
 --   files           extra fixture files: {path = text}
 --   rules           FAKE_PROVIDER rules: {role, mark, tool, args}; args is a JSON value (a tool call) or text
 --   answer          the text of every request no rule matches
+--   wire            "chat" (default): FAKE_PROVIDER on the OpenAI chat wire, model fake/m | "anthropic": the Anthropic
+--                   Messages wire, model anthropic/claude-opus-5-5 through a Lua provider plugin on both servers (the
+--                   built-in host is fixed on both), answered and recorded by tools/payload_anthropic_fake.lua (every
+--                   request with its request line and headers)
+--   answers         wire anthropic: the answer of each request in order ({thinking?, signature?, text?, tool?, args?});
+--                   the requests after the last one get `answer` as text
 --   steps           {turn=TEXT, ms?, images?}: a turn and its turn.completed (images: {mime_type, base64}) | {start=TEXT}: turn/start without a wait (a
 --                   steer while a turn runs) | {sleep=MS} | {method=NAME, params?} ("$S" in params is the session)
 -- Both servers run as a host on a Unix socket with a private HOME and state, on the same fixture project. The
@@ -244,6 +250,18 @@ local function rules_text(case)
   return table.concat(lines, '\n') .. '\n'
 end
 
+local ANTHROPIC_MODEL = 'anthropic/claude-opus-5-5'
+local PLUGIN_ID = 'local-anthropic'
+
+-- The Lua provider plugin that points the anthropic provider at the recording fake. Every other operation (the
+-- reference's provider.anthropic.request) gets its input back unchanged.
+local function plugin_source(base)
+  local register = json.encode({{kind = 'provider', id = 'anthropic', wire = 'anthropic', base = base, override = true,
+    key_env = 'ANTHROPIC_API_KEY', models = {{id = 'claude-opus-5-5', name = 'Claude Opus 5.5', window = 1000000}}}})
+  return 'return function(operation, input)\n  if operation == "register" then return [==[' .. register
+    .. ']==] end\n  return input\nend\n'
+end
+
 local function head_answer(text)
   local body = 'data: ' .. json.encode({choices = {{delta = {content = text}, finish_reason = 'stop'}}}) .. '\n\n'
     .. 'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1}}\n\ndata: [DONE]\n\n'
@@ -263,7 +281,9 @@ local function run_arm(case, arm, port)
   run({'git', 'init', '-q', '-b', 'main'}, {cwd = proj, env = GIT_ENV})
   run({'git', 'add', '-A'}, {cwd = proj, env = GIT_ENV})
   run({'git', 'commit', '-q', '-m', 'Fixture.'}, {cwd = proj, env = GIT_ENV})
-  local settings = {model = 'fake/m', sandbox = 'off', mode = 'full', effort_escalate = 'off', tools_mode = case.tools}
+  local anthropic = case.wire == 'anthropic'
+  local model = anthropic and ANTHROPIC_MODEL or 'fake/m'
+  local settings = {model = model, sandbox = 'off', mode = 'full', effort_escalate = 'off', tools_mode = case.tools}
   for k, v in pairs(case.settings or {}) do settings[k] = v end
   write(state .. '/settings.json', json.encode(settings))
   if case.project_settings then write(proj .. '/.ymir/local/settings.json', json.encode(case.project_settings)) end
@@ -276,10 +296,36 @@ local function run_arm(case, arm, port)
   local envs = {'/usr/bin/env', '-i', 'HOME=' .. home, 'YMIR_STATE_DIR=' .. state, PATH_ENV, 'LANG=en_US.UTF-8',
     'USER=' .. (env.get('USER') or 'payload'), 'TMPDIR=' .. base .. '/tmp', 'YMIR_TOOLS=' .. case.tools}
   if env.get('YMIR_FFF_LIB') then envs[#envs + 1] = 'YMIR_FFF_LIB=' .. env.get('YMIR_FFF_LIB') end
-  local handles, listener = {}, nil
+  local handles, listener, fake = {}, nil, nil
   local url
+  local fake_out = base .. '/requests.jsonl'
   local ok, why = pcall(function()
-    if case.capture == 'head' then
+    if anthropic then
+      -- The reference takes the base as the whole Messages URL; this server adds /messages to it.
+      local pdir = base .. '/plugin/' .. PLUGIN_ID
+      write(pdir .. '/plugin.json', json.encode({id = PLUGIN_ID, version = '0.1.0', contract = 1, experimental = true,
+        runtime = 'lua', roles = 'both', entry = 'plugin.lua'}))
+      write(pdir .. '/plugin.lua',
+        plugin_source('http://127.0.0.1:' .. port .. (arm.name == 'ref' and '/v1/messages' or '/v1')))
+      local flags = arm.name == 'ref' and {'--project', proj} or {'--root', proj, '--state', state}
+      for _, action in ipairs({{'install', pdir}, {'trust', PLUGIN_ID}, {'enable', PLUGIN_ID}}) do
+        local argv = {}
+        for _, v in ipairs(envs) do argv[#argv + 1] = v end
+        for _, v in ipairs({arm.bin, 'plugin', action[1], action[2]}) do argv[#argv + 1] = v end
+        for _, v in ipairs(flags) do argv[#argv + 1] = v end
+        local r = run(argv, {cwd = proj})
+        note('plugin ' .. action[1] .. ': ' .. (r.stdout or '') .. (r.stderr or ''))
+      end
+      write(base .. '/answers.json', json.encode({answers = case.answers or {}, text = case.answer or 'TURN-DONE'}))
+      fake = assert(proc.spawn({ARMS[2].bin, 'script', (arg[0]:gsub('payload_parity%.lua$', 'payload_anthropic_fake.lua')),
+        tostring(port), base .. '/answers.json', fake_out}))
+      handles[#handles + 1] = fake
+      for _ = 1, 100 do
+        if fs.exists(fake_out .. '.ready') then break end
+        time.sleep(0.1)
+      end
+      assert(fs.exists(fake_out .. '.ready'), 'the Anthropic fake did not start: ' .. fake:stderr())
+    elseif case.capture == 'head' then
       listener = assert(proc.spawn({'/usr/bin/nc', '-l', '127.0.0.1', tostring(port)},
         {stdin = head_answer(case.answer or 'TURN-DONE')}))
       handles[#handles + 1] = listener
@@ -298,8 +344,10 @@ local function run_arm(case, arm, port)
     local argv = {}
     for _, v in ipairs(envs) do argv[#argv + 1] = v end
     -- The project is trusted on both: the reference takes --trust DIR, this server YMIR_TRUST_ROOTS.
-    for _, v in ipairs({'YMIR_PROVIDER_FAKE_URL=' .. url, 'YMIR_PROVIDER_FAKE_MODELS=m', 'YMIR_MODEL=fake/m',
-      'YMIR_TRUST_ROOTS=' .. proj, arm.bin}) do argv[#argv + 1] = v end
+    local provider = anthropic and {'ANTHROPIC_API_KEY=fake-key'}
+      or {'YMIR_PROVIDER_FAKE_URL=' .. url, 'YMIR_PROVIDER_FAKE_MODELS=m'}
+    for _, v in ipairs(provider) do argv[#argv + 1] = v end
+    for _, v in ipairs({'YMIR_MODEL=' .. model, 'YMIR_TRUST_ROOTS=' .. proj, arm.bin}) do argv[#argv + 1] = v end
     if arm.name == 'ref' then
       argv[#argv + 1] = '--trust'
       argv[#argv + 1] = proj
@@ -388,6 +436,22 @@ local function run_arm(case, arm, port)
     end
     fs.write(base .. '/request.txt', table.concat(lines, '\n') .. '\n')
     if #head > 0 then requests[1] = {head = head, body = table.concat(body, '\n')} end
+  elseif fake then
+    -- The last answers end before turn.completed; wait until the record file stays the same for 1 s.
+    local last, still = -1, 0
+    for _ = 1, 100 do
+      local n = #(fs.read(fake_out) or '')
+      if n == last then still = still + 1 else still, last = 0, n end
+      if still >= 10 then break end
+      time.sleep(0.1)
+    end
+    fs.write(fake_out .. '.stop', '')
+    fake:wait(5000)
+    for line in (fs.read(fake_out) or ''):gmatch('[^\n]+') do
+      local r = json.decode(line)
+      requests[#requests + 1] = {head = r.head, body = r.body}
+      note('request ' .. r.n .. ': answer ' .. r.answer)
+    end
   else
     local text = fs.read(base .. '/requests.jsonl') or ''
     for line in text:gmatch('[^\n]+') do requests[#requests + 1] = {body = line} end
