@@ -2351,6 +2351,8 @@ const TrustFeed = struct {
         );
         var checks = feed.harness.checks;
         checks.files = loads.checks_files;
+        // The harness's copy has no languages table: the session's one (set_table) stays.
+        checks.languages = feed.codemode.checks.languages;
         checks = try checks.reread(feed.arena);
         const entries = skill_catalog.discover(feed.arena, feed.io, feed.launch, feed.home) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -12076,6 +12078,9 @@ test "runner process: the trust feed loads the tree's instructions, project chec
         .notes = false,
     };
     defer codemode.deinit();
+    // The session's languages table (set_table): the runner example reads it after trust.
+    const table = try @import("../settings/languages.zig").merge(arena, &.{});
+    codemode.checks.languages = table;
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = "" },
         .lesson_hints = .init(gpa, io, clock.clock(), null, root),
@@ -12177,6 +12182,8 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     try testing.expectEqualStrings(project_checks, checks_files[1]);
     try testing.expect(harness.checks.runner("tests") != null);
     try testing.expect(codemode.checks.runner("tests") != null);
+    try testing.expect(table.entries.len > 0);
+    try testing.expectEqual(table.entries.len, codemode.checks.languages.entries.len);
     // The launch folder's instructions reach the prompt, and its trust notice goes.
     var tail: std.Io.Writer.Allocating = .init(arena);
     try prompt.write_tail(&tail.writer, models.base.parts);
