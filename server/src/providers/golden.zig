@@ -766,6 +766,108 @@ test "providers golden 6: strict tools on Anthropic, at most four" {
     try testing.expect(!contains(responses_body, "\"strict\":true"));
 }
 
+fn anthropic_tools_body(
+    gpa: std.mem.Allocator,
+    model: []const u8,
+    tools: []const types.ToolSchema,
+    strict_tools: anthropic.StrictTools,
+) ![]u8 {
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const request: Request = .{ .model = model, .tools = tools };
+    try anthropic.build_body(&out.writer, scratch.allocator(), &request, .api, strict_tools);
+    return out.toOwnedSlice();
+}
+
+// A tool whose schema is strict as it is goes strict (with additionalProperties false); one
+// with an optional argument, a refused keyword or a nested object does not; nor any for a
+// model without strict tools or after a refusal.
+test "providers golden 6: a tool whose schema is strict as it is goes strict on Anthropic" {
+    const gpa = testing.allocator;
+    const code: types.ToolSchema = .{
+        .name = "codemode",
+        .description = "Run Lua",
+        .schema = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"," ++
+            "\"description\":\"Lua\"}},\"required\":[\"code\"]}",
+    };
+    const read: types.ToolSchema = .{
+        .name = "read",
+        .description = "Read",
+        .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+            "\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
+    };
+    const ranged: types.ToolSchema = .{
+        .name = "ranged",
+        .description = "Ranged",
+        .schema = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"," ++
+            "\"minimum\":1}},\"required\":[\"n\"]}",
+    };
+    const nested: types.ToolSchema = .{
+        .name = "nested",
+        .description = "Nested",
+        .schema = "{\"type\":\"object\",\"properties\":{\"o\":{\"type\":\"object\"," ++
+            "\"properties\":{}}},\"required\":[\"o\"]}",
+    };
+    const paths: types.ToolSchema = .{
+        .name = "check",
+        .description = "Check",
+        .schema = "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\"," ++
+            "\"items\":{\"type\":\"string\"}}},\"required\":[\"paths\"]," ++
+            "\"additionalProperties\":false}",
+    };
+    const tools = [_]types.ToolSchema{ code, read, ranged, nested, paths };
+    const body = try anthropic_tools_body(gpa, "claude-opus-5-5", &tools, .offered);
+    defer gpa.free(body);
+    try testing.expect(contains(body, "{\"name\":\"codemode\",\"description\":\"Run Lua\"," ++
+        "\"eager_input_streaming\":true,\"strict\":true,\"input_schema\":" ++
+        "{\"additionalProperties\":false,\"type\":\"object\""));
+    // Its own additionalProperties: unchanged.
+    try testing.expect(contains(body, "{\"name\":\"check\",\"description\":\"Check\"," ++
+        "\"eager_input_streaming\":true,\"strict\":true,\"input_schema\":" ++
+        "{\"type\":\"object\",\"properties\":{\"paths\""));
+    try testing.expectEqual(@as(usize, 2), count_of(body, "\"strict\":true"));
+    try testing.expect(contains(body, "{\"name\":\"read\",\"description\":\"Read\"," ++
+        "\"eager_input_streaming\":true,\"input_schema\":{\"type\":\"object\""));
+    // The same bytes each time (the cache).
+    const again = try anthropic_tools_body(gpa, "claude-opus-5-5", &tools, .offered);
+    defer gpa.free(again);
+    try testing.expectEqualStrings(body, again);
+    const refused = try anthropic_tools_body(gpa, "claude-opus-5-5", &tools, .refused);
+    defer gpa.free(refused);
+    try testing.expect(!contains(refused, "\"strict\""));
+    const older = try anthropic_tools_body(gpa, "claude-3-7-sonnet", &tools, .offered);
+    defer gpa.free(older);
+    try testing.expect(!contains(older, "\"strict\""));
+    // Not in the listed models: no eager_input_streaming.
+    try testing.expect(!contains(older, "eager_input_streaming"));
+    try testing.expectEqual(tools.len, count_of(body, "\"eager_input_streaming\":true"));
+    const many: [6]types.ToolSchema = @splat(code);
+    const six = try anthropic_tools_body(gpa, "claude-opus-5-5", &many, .offered);
+    defer gpa.free(six);
+    try testing.expectEqual(
+        @as(usize, anthropic.STRICT_TOOLS_MAX),
+        count_of(six, "\"strict\":true"),
+    );
+    const bad = [_][]const u8{
+        "{}",
+        "[]",
+        \\{"type":"object","properties":{"x":{"type":["string","null"]}},"required":["x"]}
+        ,
+        \\{"type":"object","additionalProperties":true}
+        ,
+        "not json",
+    };
+    for (bad) |schema| try testing.expect(try anthropic.strict_schema(gpa, schema) == null);
+    const empty = (try anthropic.strict_schema(gpa, "{\"type\":\"object\",\"properties\":{}}")).?;
+    defer gpa.free(empty);
+    try testing.expectEqualStrings(
+        "{\"additionalProperties\":false,\"type\":\"object\",\"properties\":{}}",
+        empty,
+    );
+}
+
 test "providers golden 6: adaptive thinking, budget models and side calls off" {
     const gpa = testing.allocator;
     const claude = descriptor.find("anthropic").?;

@@ -24,6 +24,7 @@ const tree_print = @import("../agent/tree_print.zig");
 const trace_module = @import("trace.zig");
 const cap = @import("../harness/cap.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const spill_file = @import("../harness/spill.zig");
 const resume_module = @import("resume.zig");
 const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
@@ -351,6 +352,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .session_store = &tool.session_store,
         .explore = &tool.explore,
         .outcome = tool.outcome,
+        .kept = if (tool.outcome.contains(.@"resume")) &tool.kept else null,
     };
     if (config.mode == .on and call.rewind != null) {
         pick.rewind = seam.RewindCatalog.init(tool.gpa, tool.io, tool.catalog) catch return null;
@@ -620,7 +622,7 @@ fn stream_result(
     s: *Stream,
     result: codemode.Result,
 ) agent_tools.Result {
-    tool.kept.drop(.call);
+    // The run's report (Stream.finish) dropped the kept run and kept this one when it pays.
     // Publish the held nested rows once, under the outer call.
     if (call.observer) |observer| for (s.recorded_calls()) |recorded| {
         if (!recorded.shown_start) observer.started(
@@ -683,7 +685,7 @@ fn capped(
 }
 
 /// Writes `text` to `<log_dir>/<call id>-<hex>.txt`. The path, in `arena`; "" when there is
-/// no folder or the write failed.
+/// no folder or the write failed. The file is open to its owner only: it can hold secrets.
 fn write_spill(
     tool: *AgentTool,
     arena: Allocator,
@@ -706,7 +708,11 @@ fn write_spill(
     );
     std.Io.Dir.cwd().createDirPath(tool.io, tool.log_dir) catch return "";
     const masked = try secret_mask.replace(arena, text, tool.secrets);
-    std.Io.Dir.cwd().writeFile(tool.io, .{ .sub_path = path, .data = masked.text }) catch return "";
+    std.Io.Dir.cwd().writeFile(tool.io, .{
+        .sub_path = path,
+        .data = masked.text,
+        .flags = .{ .permissions = spill_file.FILE_PERMISSIONS },
+    }) catch return "";
     return path;
 }
 

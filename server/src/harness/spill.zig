@@ -16,6 +16,11 @@ const secret_mask = @import("../agent/secret_mask.zig");
 pub const SPILL_DAYS: u32 = 7;
 /// The folder of the session spill folders, in the temp folder.
 pub const ROOT_FOLDER = "ymir-out";
+/// A spill file is open to its owner only: it can hold a command's secrets.
+pub const FILE_PERMISSIONS: Io.File.Permissions = if (builtin.os.tag == .windows)
+    .default_file
+else
+    .fromMode(0o600);
 /// The most folder entries one prune looks at, per folder.
 const ENTRIES_MAX: u32 = 10_000;
 
@@ -40,16 +45,50 @@ pub const Spill = struct {
     ) error{OutOfMemory}!?[]const u8 {
         assert(kind.len > 0);
         if (spill.dir.len == 0) return null;
-        const masked = try secret_mask.replace(arena, bytes, spill.secrets);
         const number = spill.number.fetchAdd(1, .monotonic) + 1;
         const path = try arena.print(
             "{s}{c}{s}-{d}-{d}.log",
             .{ spill.dir, std.fs.path.sep, kind, spill.run, number },
         );
+        return spill.store(arena, path, bytes);
+    }
+
+    /// Writes `bytes`, its secrets masked, to a new spill file `<name>-<hex>.txt`, the name a
+    /// command's spill file has: `name` is the call's spill name (`Procs.SpillName`). The path
+    /// is in `arena`; null as for `write`.
+    pub fn write_call(
+        spill: *Spill,
+        arena: std.mem.Allocator,
+        name: []const u8,
+        bytes: []const u8,
+    ) error{OutOfMemory}!?[]const u8 {
+        assert(name.len > 0);
+        if (spill.dir.len == 0) return null;
+        const number = spill.number.fetchAdd(1, .monotonic) + 1;
+        const now = Io.Timestamp.now(spill.io, .real).nanoseconds;
+        const stamp: u64 = @intCast(@max(0, now));
+        const path = try arena.print(
+            "{s}{c}{s}-{x}.txt",
+            .{ spill.dir, std.fs.path.sep, name, stamp +% number },
+        );
+        return spill.store(arena, path, bytes);
+    }
+
+    fn store(
+        spill: *Spill,
+        arena: std.mem.Allocator,
+        path: []const u8,
+        bytes: []const u8,
+    ) error{OutOfMemory}!?[]const u8 {
+        const masked = try secret_mask.replace(arena, bytes, spill.secrets);
         Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch |err| return lost(path, err);
         Io.Dir.cwd().writeFile(
             spill.io,
-            .{ .sub_path = path, .data = masked.text },
+            .{
+                .sub_path = path,
+                .data = masked.text,
+                .flags = .{ .permissions = FILE_PERMISSIONS },
+            },
         ) catch |err| return lost(path, err);
         return path;
     }
@@ -214,6 +253,26 @@ test "harness spill: a spill file holds the text with its secrets masked" {
         "a [secret: github_token] b [secret: my_key] c",
         try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256)),
     );
+}
+
+test "harness spill: a spill file is open to its owner only (0600)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var spill: Spill = .{ .io = io, .dir = dir, .run = 1 };
+    const paths = [_][]const u8{
+        (try spill.write(arena, "tool", "text")).?,
+        (try spill.write_call(arena, "c1_3", "text")).?,
+    };
+    for (paths) |path| {
+        const stat = try Io.Dir.cwd().statFile(io, path, .{});
+        try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+    }
 }
 
 test "harness spill: a root open to others is refused: nothing spills" {

@@ -71,6 +71,15 @@ pub fn resolve(
     return resolved;
 }
 
+/// The id of `root`, a project root: read from its project.json, else made with the local
+/// folder's .gitignore, as `resolve` with `create` does for a folder in the project.
+pub fn ensure_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) Error![ID_LEN]u8 {
+    var id: [ID_LEN]u8 = undefined;
+    if (try read_id(gpa, io, root, &id)) return id;
+    try make_id(gpa, io, root, &id);
+    return id;
+}
+
 pub fn valid_id(id: []const u8) bool {
     if (id.len != ID_LEN) return false;
     for (id) |c| {

@@ -347,6 +347,7 @@ fn query_generation(grammar: Grammar) u64 {
 
 /// A cache hit owns no grammar or parser, and no slice into the caller's arena.
 /// A different finder or a failed parse takes its normal path without admission.
+/// The definitions have their signatures: grep's expand shows them.
 pub fn cached_defs(
     source: Finder,
     arena: Allocator,
@@ -354,8 +355,9 @@ pub fn cached_defs(
     data: []const u8,
     stamp: ?DefsCache.Stamp,
 ) Allocator.Error!?[]const Def {
-    const identity = stamp orelse return source.defs(arena, path, data);
-    if (source.vtable != &VTABLE or data.len > SOURCE_BYTES_MAX) return source.defs(arena, path, data);
+    const identity = stamp orelse return source.defs_with_metadata(arena, path, data);
+    if (source.vtable != &VTABLE or data.len > SOURCE_BYTES_MAX)
+        return source.defs_with_metadata(arena, path, data);
     const owner: *TreeFinder = @ptrCast(@alignCast(source.context));
     const grammar = owner.grammar_of(path) orelse return owner.line.finder().defs(arena, path, data);
     const query = owner.outline_query(grammar) orelse return owner.line.finder().defs(arena, path, data);
@@ -363,7 +365,8 @@ pub fn cached_defs(
     if (key) |k| {
         if (try definitions_cache.get(owner.io, arena, path, k)) |hit| return hit;
     }
-    const found = try owner.grammar_defs(arena, grammar, data) orelse return owner.line.finder().defs(arena, path, data);
+    const found = try owner.defs_watched(arena, grammar, data, null, true) orelse
+        return owner.line.finder().defs(arena, path, data);
     if (key) |k| try definitions_cache.put(owner.io, std.heap.smp_allocator, path, k, found);
     return found;
 }

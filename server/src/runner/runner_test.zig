@@ -1573,6 +1573,8 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
     try testing.expectEqual(@as(usize, 1), count(set, "\"type\":\"settings.updated\""));
     try testing.expectEqual(@as(usize, 0), count(set, "\"type\":\"turn.started\""));
     try testing.expectEqual(@as(usize, 0), count(set, "user_message"));
+    // As the reference: the mode write sends no status line before the next turn.
+    try testing.expectEqual(@as(usize, 0), count(set, "\"type\":\"status.updated\""));
     const stored = try std.Io.Dir.cwd().readFileAlloc(
         testing.io,
         session_file,
@@ -1665,15 +1667,13 @@ test "runner: /ymir-sandbox writes the session switch, starts no turn, refuses a
     try testing.expect(std.mem.find(u8, stored, "\"sandbox\"") != null);
     try testing.expect(std.mem.find(u8, stored, "\"off\"") != null);
 
-    // The mode is the other switch: the header shows both.
+    // The mode is the other switch. As the reference: a mode write sends no status line; the
+    // next status line shows both.
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{" ++
         "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode full\"}}}");
     const mode = try fixture.take();
     defer testing.allocator.free(mode);
-    try testing.expectEqual(@as(usize, 1), count(
-        mode,
-        "\"status_line\":\"full \u{b7} no sandbox\"",
-    ));
+    try testing.expectEqual(@as(usize, 0), count(mode, "\"type\":\"status.updated\""));
 
     // An agent may turn it on again.
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/start\",\"params\":{" ++
@@ -1837,6 +1837,53 @@ test "runner: opening a session with events and no backend row writes no setting
     fixture.out.clearRetainingCapacity();
     try testing.expectEqualStrings(before, try setting_rows(arena, path));
     try testing.expectEqual(@as(usize, 0), count(before, Runner.BACKEND_KEY ++ "="));
+}
+
+test "runner: opening a session makes the project id and the local folder's .gitignore" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+    try testing.expect(@import("../platform/project.zig").valid_id(runner.project_id));
+    // The databases and sessions in the local folder stay out of the user's git status and
+    // out of the tree print of each batch.
+    const path = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, ".ymir", "local", ".gitignore" },
+    );
+    defer testing.allocator.free(path);
+    const ignore = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        path,
+        testing.allocator,
+        .limited(64),
+    );
+    defer testing.allocator.free(ignore);
+    try testing.expectEqualStrings("*\n", ignore);
+    const json_path = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, ".ymir", "local", "project.json" },
+    );
+    defer testing.allocator.free(json_path);
+    const json = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        json_path,
+        testing.allocator,
+        .limited(128),
+    );
+    defer testing.allocator.free(json);
+    const expected = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"id\": \"{s}\", \"version\": 1}}\n",
+        .{runner.project_id},
+    );
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, json);
 }
 
 /// Opens the runner with a project local and a session settings file in the fixture's root.
@@ -7007,7 +7054,8 @@ test "runner: the backlog methods add, answer, set, list and clear; each change 
         // No backlog event is stored: no line has a seq.
         try testing.expectEqual(@as(usize, 0), count(lines, "\"seq\":"));
     }
-    try testing.expectEqualStrings(runner.root, runner.backlog_project());
+    try testing.expect(runner.project_id.len > 0);
+    try testing.expectEqualStrings(runner.project_id, runner.backlog_project());
 }
 
 test "runner: x-ymir/files/find ranks the project's files for a query and checks its params" {

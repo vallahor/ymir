@@ -165,6 +165,9 @@ pub const Config = struct {
     explore: ?*codemode.Explore = null,
     /// The outcome pieces on (codemode Options.outcome).
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+    /// The session's kept run (codemode Options.kept): the run thread only tests it for null;
+    /// `finish` keeps the run there on the agent's thread.
+    kept: ?*resume_module.Slot = null,
 };
 
 /// The JSON `{"code":"..."}` of a codemode call, decoded as its bytes arrive.
@@ -394,6 +397,8 @@ pub fn destroy(stream: *Stream) void {
         stream.end_run(true);
         thread.join();
     }
+    // A run that `finish` did not report: its memory goes with the stream.
+    if (stream.finished) if (stream.run.kept) |k| k.destroy();
     stream.drain();
     stream.code.deinit(stream.gpa);
     stream.pending.deinit(stream.gpa);
@@ -575,6 +580,7 @@ fn run_main(stream: *Stream) void {
         .store_allocator = stream.gpa,
         .explore = stream.config.explore,
         .outcome = stream.config.outcome,
+        .kept = stream.config.kept,
     };
     codemode.stream_run(
         stream.gpa,

@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const ymir_server = @import("ymir_server");
 
 const USAGE =
-    \\usage: ymir-server [--version]
+    \\usage: ymir-server --version
     \\       ymir-server -p PROMPT [OPTIONS] [DIR]
     \\       ymir-server script FILE [ARG...]
     \\       ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS] [--replay FILE]...
@@ -208,7 +208,8 @@ pub fn main(os_init: std.process.Init) !u8 {
             return ymir_server.update.run(init, rest, out, err, repo, ymir_server.build_id);
         },
         .@"--version" => {
-            try out.print("ymir-server {s}\nsqlite_version {s}\n", .{
+            try out.print("ymir-server {s} build {s}\nsqlite_version {s}\n", .{
+                ymir_server.host.host.VERSION,
                 ymir_server.build_id,
                 sqlite.library_version(),
             });

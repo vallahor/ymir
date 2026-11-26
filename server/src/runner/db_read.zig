@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Query = @import("../workers/query.zig");
+const quote_alloc = @import("../workers/link.zig").quote_alloc;
 const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const Result = @import("../codemode/catalog.zig").Result;
@@ -132,8 +133,8 @@ fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error!Res
         error.UnregisteredFile => "not a readable SQLite file of this project or checkout",
         error.NoConversation => "that session has no conversation database",
         error.ExtraStatement => "one statement per call (split the sql, or join with a subquery)",
-        error.Authorization, error.ReadOnly => "only one SELECT or schema PRAGMA runs here; " ++
-            "no writes, ATTACH or credential reads",
+        error.Authorization, error.ReadOnly => "only one SELECT (or a read-only PRAGMA such as " ++
+            "table_info) runs here; writes, ATTACH and other pragmas are refused",
         error.Interrupted => "the query was stopped; narrow it with a LIMIT or fewer rows",
         error.SchemaTooLarge => "too many tables or columns to list",
         else => @errorName(err),
@@ -396,7 +397,9 @@ fn listed(name: []const u8, names: []const []const u8) bool {
 fn readable_table(policy: Policy, name: []const u8) bool {
     if (listed(name, DENIED_TABLES)) return false;
     if (std.ascii.startsWithIgnoreCase(name, "sqlite_")) {
-        return policy == .snapshot and listed(name, &.{ "sqlite_master", "sqlite_schema" });
+        return policy == .snapshot and listed(name, &.{
+            "sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema",
+        });
     }
     return policy != .session or listed(name, SESSION_TABLES);
 }
@@ -424,9 +427,11 @@ fn authorize(
         21, 33 => true, // SQLITE_SELECT, SQLITE_RECURSIVE
         // SQLite omits the database and column for a table-only read, such as count(*).
         // The connection has no attached sources or temporary tables at this point.
-        20 => origin == null and readable_table(policy.*, a) and
-            (std.mem.eql(u8, db_name, "main") or (database == null and b.len == 0)) and
-            readable_column(b), // SQLITE_READ
+        // A snapshot holds only the tree's rows: like the reference, any name of it reads
+        // (a CTE, a schema prefix with a comment, the temp schema).
+        20 => readable_table(policy.*, a) and readable_column(b) and
+            (policy.* == .snapshot or (origin == null and
+                (std.mem.eql(u8, db_name, "main") or (database == null and b.len == 0)))),
         31 => !listed(b, &.{ "load_extension", "readfile", "writefile", "edit", "fts3_tokenizer" }),
         // Only snapshots can expose raw schema: no source DDL or virtual tables were copied.
         19 => policy.* == .snapshot and b.len != 0 and readable_table(policy.*, b) and
@@ -485,6 +490,7 @@ fn read_db(
             "LIMIT 5\"}, or schema=true",
         .failed = true,
     };
+    if (try name_refusal(place, io, arena, args.name)) |refused| return refused;
     const target = try target_of(place, arena, args.name);
     if (args.schema and target == .project) {
         return project_schema(arena, stop, try notes.of(io, arena, args.name, target));
@@ -569,6 +575,9 @@ fn query_failure(
         .project, .planner => names_connection(failing.target) catch return failure,
     };
     defer if (failing.target == .project or failing.target == .planner) names.close();
+    if (kind == .table and (failing.target == .project or failing.target == .planner)) {
+        if (left_out(names, arena, name)) |text| return .{ .text = text, .failed = true };
+    }
     // No user statement runs after this point. Only the fixed metadata queries need access.
     if (failing.target == .session or failing.target == .external)
         names.set_authorizer(null, null) catch return failure;
@@ -583,6 +592,57 @@ fn query_failure(
         "{s}; the tables: SELECT name FROM sqlite_master WHERE type='table'",
         .{failure.text},
     ) catch return failure, .failed = true };
+}
+
+/// The refusal of a table that the file declares and the tree's snapshot leaves out, with the
+/// reference's texts (src/store/query.odin:421-422). null: not such a table.
+fn left_out(names: sqlite.Db, arena: Allocator, missing: []const u8) ?[]const u8 {
+    const dot = std.mem.findScalarLast(u8, missing, '.');
+    const table = std.mem.trim(u8, if (dot) |at| missing[at + 1 ..] else missing, " ");
+    if (std.ascii.startsWithIgnoreCase(table, "sqlite_")) return null;
+    var statement = names.prepare("SELECT 1 FROM pragma_table_list WHERE schema='main' AND " ++
+        "name=?1 COLLATE NOCASE AND type='table'") catch return null;
+    defer statement.finalize();
+    statement.bind_text(1, table) catch return null;
+    const declared = statement.step() catch return null;
+    if (!declared) return null;
+    if (listed(table, DENIED_TABLES)) return arena.print(
+        "db: {s} is not readable here (it holds credentials); query other tables or columns",
+        .{table},
+    ) catch null;
+    return arena.print("db: {s} is not readable here: it holds other sessions' data and has " ++
+        "no view of your session tree; query{{}} reads runs, events, mail, plans and the like " ++
+        "of your tree", .{table}) catch null;
+}
+
+/// The reference's refusal of a session or run id (src/agent_core/db_query.odin:52, :240): no
+/// session.db under sessions/ or runs/, or one outside the caller's tree. null: go on.
+fn name_refusal(place: Query.Place, io: std.Io, arena: Allocator, name: []const u8) Error!?Result {
+    if (name.len == 0 or std.mem.eql(u8, name, "project")) return null;
+    if (std.mem.eql(u8, name, "planner") or std.mem.eql(u8, name, "session")) return null;
+    if (std.mem.findScalar(u8, name, '/') != null or std.mem.endsWith(u8, name, ".db")) return null;
+    const local = std.fs.path.dirname(place.project.filename()) orelse return null;
+    const found = for ([_][]const u8{ "sessions", "runs" }) |folder| {
+        const path = try std.fs.path.join(arena, &.{ local, folder, name, "session.db" });
+        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
+        break true;
+    } else false;
+    if (!found) {
+        const text = try arena.print("db: no session or run {s} in {s} (names: project, " ++
+            "session, planner, an id, or a .db path)", .{ try quoted(arena, name), local });
+        return .{ .text = text, .failed = true };
+    }
+    if (Query.valid_id(name) and try Query.tree_id(place, name)) return null;
+    return .{ .text = try arena.print("db: {s} is not of your session tree (your session and " ++
+        "its runs); its conversation is not readable here", .{name}), .failed = true };
+}
+
+/// The name quoted as the reference's %q quotes it (link.zig quote_write: \" \\, \e and the
+/// C escapes, \u#### for a rune that does not print, \x## for a byte that is not UTF-8). The
+/// input is bounded by INPUT_BYTES_MAX (parse_args).
+fn quoted(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    assert(name.len <= INPUT_BYTES_MAX);
+    return quote_alloc(arena, name);
 }
 
 /// Build the declared layout for a project or planner miss; the snapshot has fewer names.
@@ -1526,5 +1586,170 @@ test "db read: external files cannot alias state or disclose credentials" {
     }) |args| {
         const rejected = try db(place, testing.io, arena, args, &stop, .{});
         try testing.expect(rejected.failed);
+    }
+}
+
+fn expect_db(place: Query.Place, arena: Allocator, json: []const u8, expected: []const u8) !void {
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try db(place, testing.io, arena, json, &stop, .{});
+    try testing.expectEqualStrings(expected, result.text);
+}
+
+test "db read: each bypass form of a left-out table gets the reference refusal" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    var session = try fixture_db(tmp.dir, arena, "session.db");
+    defer session.close();
+    var external = try fixture_db(tmp.dir, arena, "example.db");
+    defer external.close();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try project.exec(
+        \\CREATE TABLE run(id TEXT, supervisor TEXT, plan TEXT, answer TEXT);
+        \\INSERT INTO run VALUES ('yw_1', 's_1', '', 'own'), ('yw_2', 's_2', '', 'foreign');
+        \\CREATE TABLE share(id TEXT, token_hash TEXT);
+        \\INSERT INTO share VALUES ('link', 'hidden hash');
+        \\CREATE TABLE session(id TEXT, title TEXT);
+        \\INSERT INTO session VALUES ('s_2', 'foreign');
+    );
+    try session.exec("CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT)");
+    try external.exec("CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES ('ok')");
+    try tmp.dir.createDirPath(testing.io, "runs/yw_2");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "runs/yw_2/session.db", .data = "" });
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = session.filename(),
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const credential = "db: share is not readable here (it holds credentials); " ++
+        "query other tables or columns";
+    for ([_][]const u8{
+        \\{"sql":"SELECT * FROM main.share"}
+        ,
+        \\{"sql":"SELECT * FROM \"share\""}
+        ,
+        \\{"sql":"SELECT * FROM main /* c */ . \"share\""}
+        ,
+        \\{"sql":"WITH x AS (SELECT * FROM share) SELECT * FROM x"}
+        ,
+    }) |json| try expect_db(place, arena, json, credential);
+    try expect_db(place, arena,
+        \\{"sql":"SELECT * FROM SHARE AS s"}
+    , "db: SHARE is not readable here (it holds credentials); query other tables or columns");
+    const others = "db: session is not readable here: it holds other sessions' data and has " ++
+        "no view of your session tree; query{} reads runs, events, mail, plans and the like " ++
+        "of your tree";
+    try expect_db(place, arena,
+        \\{"sql":"SELECT * FROM (SELECT * FROM session)"}
+    , others);
+    try expect_db(place, arena,
+        \\{"sql":"SELECT id FROM run WHERE id IN (SELECT id FROM main.session)"}
+    , others);
+    try expect_db(place, arena,
+        \\{"sql":"SELECT name, sql FROM sqlite_master WHERE name IN ('share','session')"}
+    , "name\tsql\n(0 rows)");
+    try expect_db(place, arena,
+        \\{"sql":"SELECT * FROM temp.sqlite_master"}
+    , "type\tname\ttbl_name\trootpage\tsql\n(0 rows)");
+    const generic = "db: only one SELECT (or a read-only PRAGMA such as table_info) runs " ++
+        "here; writes, ATTACH and other pragmas are refused";
+    for ([_][]const u8{
+        \\{"sql":"ATTACH DATABASE 'x.db' AS y"}
+        ,
+        \\{"sql":"DELETE FROM run"}
+        ,
+        \\{"sql":"CREATE TEMP VIEW v AS SELECT * FROM run"}
+        ,
+    }) |json| try expect_db(place, arena, json, generic);
+    // This build of SQLite has no file or extension functions: the name is unknown.
+    try expect_db(place, arena,
+        \\{"sql":"SELECT readfile('project.db')"}
+    , "db: no such function: readfile");
+    try expect_db(place, arena,
+        \\{"sql":"SELECT writefile('x', 'y')"}
+    , "db: no such function: writefile");
+    try expect_db(place, arena,
+        \\{"sql":"SELECT load_extension('x')"}
+    , "db: no such function: load_extension");
+    // Statements prepare with no virtual tables, so no pragma function reads a table.
+    try expect_db(place, arena,
+        \\{"sql":"SELECT * FROM pragma_table_info('share')"}
+    , "db: no such table: pragma_table_info; tables: approval, bell, claim, criterion, " ++
+        "decision, entry, event, kv, link, mail, plan, plan_link, reply, request, run, " ++
+        "run_summary, search_doc, search_unit, session, setting, share, step, summary, " ++
+        "task_context_bundle, task_context_record, task_context_task");
+    try expect_db(place, arena,
+        \\{"sql":"SELECT 1; SELECT 2"}
+    , "db: one statement per call (split the sql, or join with a subquery)");
+    try expect_db(place, arena,
+        \\{"sql":"SELECT 1\u0000; DELETE FROM run"}
+    , "db: Misuse");
+    // INPUT_BYTES_MAX refuses a statement first: SQL_BYTES_MAX is far above it.
+    const long = try arena.alloc(u8, INPUT_BYTES_MAX + 1);
+    @memset(long, ' ');
+    const too_long = try arena.print("{{\"sql\":\"SELECT 1{s}\"}}", .{long});
+    const bad = "db: bad arguments; give a SELECT or schema=true to db{}";
+    try expect_db(place, arena, too_long, bad);
+    const files = [_][2][]const u8{
+        .{ "session", "agent_message" },
+        .{ "example.db", "sample" },
+    };
+    for (files) |pair| {
+        for ([_][]const u8{
+            "SELECT * FROM temp.x",
+            "WITH x AS (SELECT * FROM {s}) SELECT * FROM x",
+        }) |sql| {
+            const stop: std.atomic.Value(bool) = .init(false);
+            const statement = try std.mem.replaceOwned(u8, arena, sql, "{s}", pair[1]);
+            const json = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{
+                pair[0],
+                statement,
+            });
+            const refused = try db(place, testing.io, arena, json, &stop, .{});
+            try testing.expect(refused.failed);
+        }
+    }
+    try expect_db(place, arena,
+        \\{"name":"s_9","sql":"SELECT 1"}
+    , try arena.print("db: no session or run \"s_9\" in {s} (names: project, session, " ++
+        "planner, an id, or a .db path)", .{root}));
+    try expect_db(place, arena,
+        \\{"name":"a\"b\\c\td","sql":"SELECT 1"}
+    , try arena.print("db: no session or run \"a\\\"b\\\\c\\td\" in {s} (names: project, " ++
+        "session, planner, an id, or a .db path)", .{root}));
+    try expect_db(place, arena,
+        \\{"name":"yw_2","sql":"SELECT 1"}
+    , "db: yw_2 is not of your session tree (your session and its runs); " ++
+        "its conversation is not readable here");
+}
+
+test "db read: an unknown name is quoted as the reference's %q quotes it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Reference: io.write_quoted_string -> strconv._write_rune (lowercase hex).
+    const cases = [_][2][]const u8{
+        .{ "a\"b", "\"a\\\"b\"" },
+        .{ "a\\b", "\"a\\\\b\"" },
+        .{ "a\tb", "\"a\\tb\"" },
+        .{ "a\x00b", "\"a\\x00b\"" },
+        .{ "a\x7fb", "\"a\\x7fb\"" },
+        .{ "é", "\"é\"" },
+        .{ "a\x1bb", "\"a\\eb\"" },
+        .{ "a\u{85}b", "\"a\\u0085b\"" },
+        .{ "a\u{200b}b", "\"a\\u200bb\"" },
+        .{ "a\u{2028}b", "\"a\\u2028b\"" },
+        .{ "a\u{feff}b", "\"a\\ufeffb\"" },
+        .{ "a\u{e0001}b", "\"a\\U000e0001b\"" },
+        .{ "a\xffb", "\"a\\xffb\"" },
+        .{ "a\xe2\x82", "\"a\\xe2\\x82\"" },
+    };
+    for (cases) |pair| {
+        try testing.expectEqualStrings(pair[1], try quoted(arena, pair[0]));
     }
 }

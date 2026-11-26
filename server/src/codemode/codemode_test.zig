@@ -1,5 +1,6 @@
 //! Codemode runs against a fake catalog: the calls it makes, their order and the text it gives.
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
@@ -901,6 +902,9 @@ fn refuse_writes(
     return "";
 }
 
+/// A pre-run refusal is a script error: its head line, then the refusal.
+const PRERUN_SCRIPT_ERROR = "[script error]\n" ++ prerun_module.REFUSED;
+
 fn gate_bash(
     _: *anyopaque,
     _: std.mem.Allocator,
@@ -919,7 +923,7 @@ test "codemode: the pre-run check refuses before any call; the gate refuses one 
     options.prerun = .{ .context = &context, .check = refuse_writes };
     try r.go("tools.read{path='a'}\ntools.write{path='b', content='c'}", options);
     try testing.expect(r.result.failed);
-    try testing.expect(std.mem.startsWith(u8, r.result.text, prerun_module.REFUSED));
+    try testing.expect(std.mem.startsWith(u8, r.result.text, PRERUN_SCRIPT_ERROR));
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     options = r.opts();
     options.gate = .{ .context = &context, .check = gate_bash };
@@ -958,7 +962,7 @@ test "codemode: a call of a tool that does not exist gets the name check, not th
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     // A tool of the catalog still meets the pre-run check.
     try r.go("text(tools.read{path='a'})", options);
-    try testing.expect(std.mem.startsWith(u8, r.result.text, prerun_module.REFUSED));
+    try testing.expect(std.mem.startsWith(u8, r.result.text, PRERUN_SCRIPT_ERROR));
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 }
 
@@ -1558,6 +1562,44 @@ test "codemode agent tool: the spill file of a cut result holds the whole text w
     try testing.expect(std.mem.endsWith(u8, whole, "\nline 3000"));
 }
 
+test "codemode agent tool: the spill file of a cut result is open to its owner only (0600)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try std.fs.path.join(
+        arena,
+        &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", arena), "spill" },
+    );
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .mode = .off,
+        .log_dir = log_dir,
+    };
+    defer tool.deinit();
+    const args = "{\"code\":\"for i = 1, 3000 do print('line ' .. i) end\"}";
+    const result = tool.tools().run(
+        arena,
+        .{ .id = "c1", .name = "codemode", .args_json = args },
+        &r.stop,
+    );
+    try testing.expect(!result.is_error);
+    const head = "; whole output: ";
+    const at = std.mem.find(u8, result.text, head) orelse return error.NoCutLine;
+    const rest = result.text[at + head.len ..];
+    const path = rest[0 .. std.mem.find(
+        u8,
+        rest,
+        " — read/grep it]",
+    ) orelse return error.NoCutLine];
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, path, .{});
+    try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+}
+
 test "codemode: replace_all finds, reads raw and writes through the catalog; read_all gives the bytes" {
     var r: Run = .init();
     defer r.deinit();
@@ -2031,7 +2073,7 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
     try testing.expect(early.is_error);
     try testing.expectEqual(@as(usize, 0), none.fake.calls.items.len);
     try testing.expectEqualStrings(
-        "Refused before the script ran (no call ran): its tools.bash{...} call. " ++
+        "[script error]\nRefused before the script ran (no call ran): its tools.bash{...} call. " ++
             "refused by the test policy",
         early.text,
     );
@@ -3140,6 +3182,33 @@ test "codemode resume: a failed run is kept; its report names the statements and
             "\nresume{run=\"r1\", oldText=[[<the wrong part of s3>]], newText=[[<its fix>]]}",
         ),
     );
+}
+
+test "codemode resume: a streamed run that fails is kept; resume runs the rest" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    const text = KEPT_SCRIPT;
+    var pieces: Pieces = .{ .text = text, .ends = &.{text.len}, .fake = &r.fake };
+    var o = r.opts();
+    o.kept = &slot;
+    var s: codemode.Streamed = undefined;
+    const arena = r.arena.allocator();
+    const catalog = r.fake.catalog();
+    try codemode.stream_run(testing.allocator, arena, catalog, pieces.source(), o, null, &s);
+    const result = try codemode.stream_report(&s, arena, text);
+    try testing.expect(result.failed);
+    try testing.expect(slot.kept != null);
+    try expect_has(
+        result.text,
+        "\nresume: run r1 kept. If only s3 (the failed statement) must change",
+    );
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = n + 1]]}");
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "read {\"path\":\"a.txt\"} 43");
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expect(slot.kept == null);
 }
 
 test "codemode resume: the code runs in place of the failed statement with the kept locals; the statements before it do not run again" {

@@ -503,6 +503,8 @@ const Runner = struct {
     last_change: ?u32 = null,
     /// The line of the call whose unread outcome stopped the run (statement_gate); 0: none.
     gate_line: i32 = 0,
+    /// The stop at `gate_line` is a failed statement, not an outcome miss.
+    gate_failed: bool = false,
     /// The number of that call, for the failure summary; 0: none.
     gate_call: u32 = 0,
     /// The text of the outcome stop while the statements that hold always=true still run;
@@ -783,9 +785,10 @@ fn run_parsed(
             const calls = try prerun_module.literal_calls(arena, &parser.ast);
             break :checked try prerun_refusal(arena, check, calls, tools);
         };
+        // A pre-run refusal is a script error, as a run that failed before its first call.
         if (refused.len > 0) return read_ahead(
             arena,
-            try refusal(arena, "", refused, source.len),
+            try refusal(arena, "script error", refused, source.len),
             &options,
         );
     }
@@ -918,6 +921,16 @@ fn resume_run(
         k.slots,
     );
     const id = k.id;
+    helpers.rebind(
+        &k.ev,
+        runner.tools,
+        options.checks,
+        options.log_dir,
+        options.root,
+        options.coordination,
+        if (options.explore) |state| state.finder else null,
+        options.stop,
+    );
     const resumed = engine.resume_tree(
         &k.ev,
         host,
@@ -987,15 +1000,18 @@ fn keep_run(
     // The capacity counts the parses in the kept memory too, not only the evaluator's.
     if (k.guard.over or k.memory.queryCapacity() > resume_module.KEEP_ARENA_MAX) return;
     const spans = tree.top_spans.items;
-    const point = k.ev.stmt_index;
-    if (point >= spans.len) return;
+    var point = k.ev.stmt_index;
     var at = point;
     if (runner.gate_line > 0) {
         if (failure_module.stmt_at(runner.statements, @intCast(runner.gate_line))) |i| at = @min(
             point,
             @as(u32, @intCast(i)),
         );
+        // A streamed run skips the statements after its stop and ends past them: a failed
+        // statement is the stop; after an outcome stop the next statement did not start.
+        if (runner.streamed) point = if (runner.gate_failed) at else at + 1;
     }
+    if (point >= spans.len) return;
     const insert = at < point;
     // A replace keeps the run only when a statement follows the failed one.
     if (!insert and point + 1 >= spans.len) return;
@@ -1109,6 +1125,9 @@ pub const Streamed = struct {
     /// The run stopped at a check: the lines of the source then, the line its error names.
     /// 0: no such stop.
     stop_line: u32 = 0,
+    /// The run's memory and evaluator while `options.kept` is set: `stream_report` keeps them
+    /// in the slot when a resume pays, else frees them. Stream.destroy frees one not reported.
+    kept: ?*resume_module.Kept = null,
 };
 
 pub fn stream_has_effects(s: *const Streamed) bool {
@@ -1138,6 +1157,8 @@ pub fn stream_run(
     hold: ?Hold,
     s: *Streamed,
 ) Allocator.Error!void {
+    // Stream.destroy reads it also when the run ends before `s` is set.
+    s.kept = null;
     const tools = try script_tools(arena, catalog);
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
@@ -1157,13 +1178,19 @@ pub fn stream_run(
     };
     const host: lua_host.Host = .{ .ctx = &s.runner, .vtable = &HOST_VTABLE };
     const gate: engine.StreamGate = .{ .context = s, .check = stream_check };
-    const ran = engine.run_streamed(
-        gpa,
-        host,
-        source,
-        .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &s.runner, .notes = true },
-        gate,
-    );
+    const run_options: engine.Options = .{
+        .mem_limit = options.mem_limit,
+        .setup = setup,
+        .lib_ctx = &s.runner,
+        .notes = true,
+        .keep = options.kept != null,
+    };
+    // A run that may be kept runs in the kept memory: a resume goes on in its evaluator.
+    if (options.kept != null) s.kept = try resume_module.Kept.create(gpa, options.mem_limit);
+    const ran = if (s.kept) |k|
+        engine.run_streamed_at(gpa, k.guard.allocator(), &k.ev, host, source, run_options, gate)
+    else
+        engine.run_streamed(gpa, host, source, run_options, gate);
     try drain_handles(&s.runner, s.runner.handles.len);
     s.end = ran catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1172,6 +1199,7 @@ pub fn stream_run(
         // The engine reports a Lua error as an error output.
         error.LuaError => unreachable,
     };
+    if (s.kept) |k| s.end.memory_bytes = k.guard.used;
     s.runner.lua_bytes = s.end.memory_bytes;
     s.runner.lua_bytes_max = engine.MEM_BOUND_FACTOR * options.mem_limit;
     s.runner.elapsed_ms = @intCast(@max(0, s.runner.clock.since(s.runner.clock.started_ms)));
@@ -1392,7 +1420,20 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
                 try failure_module.statements(arena, &parser.ast, runner.catalog);
         }
     }
-    return report(runner, try gate_end(runner, s.end.end), source);
+    var result = try report(runner, try gate_end(runner, s.end.end), source);
+    const k = s.kept orelse return result;
+    s.kept = null;
+    const slot = runner.options.kept.?;
+    slot.drop(.call);
+    defer if (slot.kept != k) k.destroy();
+    if (!parsed or s.end.syntax_error) return result;
+    // The kept tree lives in the kept memory, as a whole run's parse does.
+    var kept_parser: Parser = undefined;
+    kept_parser.init(k.memory.allocator());
+    if (try kept_parser.parse(try keep_text(k, source), .{})) {
+        try keep_run(runner, k, slot, s.end.end, &kept_parser.ast, &result);
+    }
+    return result;
 }
 
 /// A local function declaration binds a name but does not run the function's body.
@@ -2383,6 +2424,7 @@ fn recover_cleanup(ev: *Eval, runner: *Runner) LuaFailure!bool {
     if (runner.gate_err.len == 0) {
         runner.gate_err = try runner.arena.dupe(u8, failure);
         runner.gate_line = @intCast(ev.stmt_line);
+        runner.gate_failed = true;
         runner.miss = .{};
     } else {
         if (runner.cleanup_error.len == 0) {
@@ -3635,6 +3677,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     else if (helper == .wait_workers and runner.catalog.find("wait") != null)
         // The catalog's wait takes the ids too: it serves wait_workers{} (tools.wait{ids=...}).
         try call_catalog(ev, runner, "wait", call_json, true)
+    else if (helper == .claim)
+        return claim_without_host(ev, args_json)
     else
         return eval.throw(
             ev,
@@ -4009,6 +4053,40 @@ test "codemode wait cap: a wait gets at most what is left; the cap reads in whol
         "{\"ids\":[\"yw_a\"],\"seconds\":1}",
         try wait_within(arena, "{\"ids\":[\"yw_a\"]}", 1_000),
     );
+}
+
+/// The answer of each claimed path when no session host (and so no scheduler) serves the
+/// session, as the reference's claim_tool gives it when its scheduler ask cannot be posted.
+const NO_SCHEDULER = "the session host's worker scheduler did not answer";
+
+/// claim{} in a session with no session host: each path fails, and the run ends with the
+/// tool error of claim.
+fn claim_without_host(ev: *Eval, args_json: []const u8) LuaFailure {
+    const runner = runner_of(ev);
+    const Args = struct { paths: []const []const u8 = &.{} };
+    const args = std.json.parseFromSliceLeaky(
+        Args,
+        ev.arena,
+        args_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch Args{};
+    var text: std.ArrayList(u8) = .empty;
+    if (args.paths.len == 0) try text.appendSlice(ev.arena, "claim: which paths?");
+    for (args.paths) |path| {
+        if (text.items.len > 0) try text.append(ev.arena, '\n');
+        try text.appendSlice(ev.arena, try ev.arena.print("{s}: {s}", .{ path, NO_SCHEDULER }));
+    }
+    if (runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
+        runner.arena,
+        .{
+            .name = "claim",
+            .what = "claim",
+            .failed = true,
+            .stmt = ev.stmt_index,
+            .run = runner.top_started -| 1,
+        },
+    );
+    return tool_error(ev, "claim", text.items);
 }
 
 /// claim's result: true when the outcome is granted; else its busy lines (or its text) raise,

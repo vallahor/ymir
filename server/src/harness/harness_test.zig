@@ -2535,6 +2535,9 @@ test "harness: grep expand=definition names the definition of a match; body=true
     fixture.harness.context.finder = trees.finder();
     try put_file(fixture.root, "a.odin", "package p\n\n// Doc of helper.\n" ++
         "helper :: proc(n: int) -> int {\n\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
+    try put_file(fixture.root, "b.odin", "package p\n\n@(private)\n" ++
+        "started :: proc(s: int, name: string) -> int {\n\treturn s\n}\n\n" ++
+        "ensure :: proc(\n\ts: int,\n\tlast := false,\n) -> int {\n\treturn s\n}\n");
     try put_file(fixture.root, "lib/m.py", "import os\n\n# Doc of top.\ndef top(a):\n" ++
         "    return a\n\n\nclass Box:\n    \"\"\"A box.\"\"\"\n\n    def get(self):\n" ++
         "        return 1\n\n    def put(self, x):\n        pass\n");
@@ -2552,6 +2555,14 @@ test "harness: grep expand=definition names the definition of a match; body=true
             .args = "{\"pattern\":\"return n\",\"path\":\"a.odin\",\"expand\":\"definition\"}",
             .failed = false,
             .want = "5:\treturn n * 2  [in helper 4-6: helper :: proc(n: int) -> int]\n",
+        },
+        .{
+            // The signature takes the attribute line and a header over several lines.
+            .args = "{\"pattern\":\"return s\",\"path\":\"b.odin\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "5:\treturn s  [in started 3-6: @(private) started :: proc(s: int, " ++
+                "name: string) -> int]\n12:\treturn s  [in ensure 8-13: ensure :: proc( " ++
+                "s: int, last := false, ) -> int]\n",
         },
         .{
             .args = "{\"pattern\":\"zzz_none\",\"path\":\"lib\",\"expand\":\"definition\"}",

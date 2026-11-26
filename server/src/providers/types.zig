@@ -96,8 +96,10 @@ pub const ToolSchema = struct {
     description: []const u8,
     /// JSON Schema object text, written as it is.
     schema: []const u8,
-    /// The tool may go strict where the wire supports it and the schema allows it.
-    strict: bool = false,
+    /// The tool may go strict where the wire supports it and the schema allows it. Every tool
+    /// may by default: the wire sends the first `STRICT_TOOLS_MAX` whose schema is strict as it
+    /// is.
+    strict: bool = true,
     /// Local dispatch identity when the offered name is an alias. Never sent on the wire.
     route_name: []const u8 = "",
 };

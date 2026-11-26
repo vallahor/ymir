@@ -181,9 +181,12 @@ fn name_less_than(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// A name without its last extension, in lower case.
+/// A name without its last extension, in lower case. The last dot starts the extension also
+/// at the first byte: ".odin" has an empty stem.
 fn stem_lower(arena: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]const u8 {
-    return std.ascii.allocLowerString(arena, std.fs.path.stem(name));
+    const base = std.fs.path.basename(name);
+    const stem = if (std.mem.findScalarLast(u8, base, '.')) |dot| base[0..dot] else base;
+    return std.ascii.allocLowerString(arena, stem);
 }
 
 /// How close the stem `s` of an entry is to the missing stem `w`, lower is closer; null when it
@@ -260,4 +263,18 @@ test "missing: a near spelling, a topic word and a far name" {
     try testing.expect((try closeness(arena, "app_plan_popup", "app_planner")).? <= 2);
     try testing.expect((try closeness(arena, "planner_popup", "app_planx_window")).? >= TOPIC_RANK);
     try testing.expectEqual(@as(?u32, null), try closeness(arena, "a", "none"));
+}
+
+test "missing: a name that starts with a dot has an empty stem; short names are close to it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("", try stem_lower(arena, ".odin"));
+    try testing.expectEqualStrings("a", try stem_lower(arena, "a.lua"));
+    try testing.expectEqualStrings("go", try stem_lower(arena, "go"));
+    try testing.expectEqualStrings("x.tar", try stem_lower(arena, "X.tar.gz"));
+    const wanted = try stem_lower(arena, ".odin");
+    try testing.expectEqual(@as(?u32, 1), try closeness(arena, "a", wanted));
+    try testing.expectEqual(@as(?u32, 2), try closeness(arena, "go", wanted));
+    try testing.expectEqual(@as(?u32, null), try closeness(arena, "bin", wanted));
 }

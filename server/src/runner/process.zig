@@ -482,6 +482,21 @@ fn oracle_source_of(
     return source;
 }
 
+/// The user's checks.json: YMIR_CHECKS_FILE, else HOME/.ymir/checks.json. The state folder
+/// (YMIR_STATE_DIR, --state) does not move it, as in the reference (checks/config.odin:86-92).
+fn user_checks_file(
+    arena: std.mem.Allocator,
+    os: paths.Os,
+    current: []const u8,
+    environ: *const std.process.Environ.Map,
+    home: []const u8,
+) ![]const u8 {
+    if (environ.get("YMIR_CHECKS_FILE")) |file| {
+        if (file.len > 0) return paths.absolute(arena, os, current, file);
+    }
+    return std.fs.path.join(arena, &.{ home, ".ymir", "checks.json" });
+}
+
 /// Runs the runner until stdin ends. `args` follow `--run`. Returns the exit code.
 pub fn run(
     init: std.process.Init,
@@ -606,10 +621,7 @@ pub fn run(
         .grant = granted orelse parsed.invocation_root,
     });
     const workspace_trust = decided.answer;
-    const user_checks = if (init.environ_map.get("YMIR_CHECKS_FILE")) |file|
-        if (file.len > 0) try paths.absolute(arena, os, current, file) else try layout.file(arena, os, "checks.json")
-    else
-        try layout.file(arena, os, "checks.json");
+    const user_checks = try user_checks_file(arena, os, current, init.environ_map, folders.home);
     const loads = try tree_loads(
         arena,
         io,
@@ -1818,6 +1830,8 @@ fn model_of(
                     .base_url = try arena.dupe(u8, url),
                     .auth = .bearer,
                     .wire = .chat,
+                    // A provider outside the built-in list offers no effort level.
+                    .flags = .{ .effort_levels = false },
                 },
                 .model = model,
                 .secret = "fake",
@@ -1848,6 +1862,7 @@ fn model_of(
             .auth = if (secret.len > 0) .bearer else .none,
             .wire = .chat,
             .key_env = if (secret.len > 0) key_env else "",
+            .flags = .{ .effort_levels = false },
         },
         .model = model,
         .secret = secret,
@@ -4336,19 +4351,29 @@ const Input = struct {
     room: std.Io.Condition = .init,
     /// Windows: the reader thread saw the end of stdin.
     eof: bool = false,
+    /// A reader thread blocks on stdin: on Windows, and on macOS for a fifo stdin (kqueue
+    /// reports no end of a named fifo when its last writer closes, so a watch never ends).
+    threaded: bool = false,
     /// macOS and Linux: stdin is a file that can seek (a redirected file). The kernel never
     /// reports such a file readable at its end, and a read never blocks on it, so the loop
     /// gets a post after each read instead of a watch.
     seekable: bool = false,
+    /// The reader thread while `threaded`; `deinit` joins it after the end of stdin.
+    thread: ?std.Thread = null,
     gpa: std.mem.Allocator = undefined,
 
     fn start(input: *Input, gpa: std.mem.Allocator) !void {
         input.gpa = gpa;
-        if (IS_WINDOWS) {
+        input.threaded = if (IS_WINDOWS)
+            true
+        else if (builtin.os.tag.isDarwin())
+            stdin_is_fifo()
+        else
+            false;
+        if (input.threaded) {
             try input.pending.ensureTotalCapacity(gpa, PENDING_BYTES_MAX);
-            const thread = try std.Thread.spawn(.{}, read_thread, .{input});
-            // The thread ends at the end of stdin, or with the process.
-            thread.detach();
+            // The thread ends at the end of stdin; `deinit` joins it.
+            input.thread = try std.Thread.spawn(.{}, read_thread, .{input});
         } else if (std.c.lseek(0, 0, std.c.SEEK.CUR) >= 0) {
             input.seekable = true;
             try input.loop.post(STDIN_TOKEN);
@@ -4358,17 +4383,26 @@ const Input = struct {
     }
 
     fn deinit(input: *Input, gpa: std.mem.Allocator) void {
-        if (!IS_WINDOWS and !input.seekable) input.loop.unwatch_fd(0) catch |err| std.log.warn(
+        if (!input.threaded and !input.seekable) input.loop.unwatch_fd(0) catch |err| std.log.warn(
             "runner: stdin was not unwatched: {t}",
             .{err},
         );
-        // On Windows the detached thread may still hold the buffer: the process ends next.
-        if (!IS_WINDOWS) input.pending.deinit(gpa);
+        if (input.thread) |thread| {
+            input.mutex.lockUncancelable(input.io);
+            const ended = input.eof;
+            input.mutex.unlock(input.io);
+            // An error exit before the end of stdin: the thread still blocks in its read and
+            // may write the buffer, so the buffer stays with it; the process ends next.
+            if (!ended) return;
+            // The thread returns right after it sets `eof`: it no longer holds the buffer.
+            thread.join();
+        }
+        input.pending.deinit(gpa);
     }
 
     /// Moves the bytes that came in to `reader`. Returns true at the end of stdin.
     fn read(input: *Input, reader: *frame.LineReader) !bool {
-        if (!IS_WINDOWS) {
+        if (!input.threaded) {
             const free = try reader.writable(input.gpa);
             const count = std.c.read(0, free.ptr, @min(free.len, READ_BYTES));
             if (count <= 0) return true;
@@ -4390,6 +4424,13 @@ const Input = struct {
             error.QueueFull => {},
         };
         return input.eof and input.pending.items.len == 0;
+    }
+
+    /// fd 0 is a fifo (a named fifo or a pipe).
+    fn stdin_is_fifo() bool {
+        var status: std.c.Stat = undefined;
+        if (std.c.fstat(0, &status) != 0) return false;
+        return std.c.S.ISFIFO(status.mode);
     }
 
     fn read_thread(input: *Input) void {
@@ -5531,6 +5572,16 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqual(descriptor_module.Auth.bearer, keyed.descriptor.auth);
     try testing.expectEqual(descriptor_module.Wire.chat, keyed.descriptor.wire);
     try testing.expectEqualStrings("k", keyed.secret);
+    // A provider outside the built-in list offers no effort level: a level goes out as
+    // adaptive, with no reasoning_effort.
+    const thinking_module = @import("../agent/thinking.zig");
+    try testing.expect(!keyed.descriptor.flags.effort_levels);
+    try testing.expectEqual(
+        thinking_module.Sent{ .escalates = false },
+        thinking_module.sent(&keyed.descriptor, "x", .high),
+    );
+    const fake = (try model_of(arena, "fake/m", &env, &.{})).?;
+    try testing.expect(!fake.descriptor.flags.effort_levels);
     const open = (try model_of(arena, "open/y", &env, &.{})).?;
     try testing.expectEqual(descriptor_module.Auth.none, open.descriptor.auth);
     try testing.expectEqualStrings("", open.secret);
@@ -9234,6 +9285,97 @@ fn test_client_turn(refuse_pin: bool) !void {
     );
 }
 
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+fn open_fifo_writer(io: std.Io, path: []const u8) std.Io.File.OpenError!std.Io.File {
+    return std.Io.Dir.cwd().openFile(io, path, .{ .mode = .write_only });
+}
+
+// The bench drives `--run` through a named fifo; the runner exits when its last writer closes.
+test "runner process: --run exits 0 when its fifo stdin ends" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try safe_root.create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("runner test: {s}: {t}", .{ root, err });
+    const fixture_dir = try std.Io.Dir.openDirAbsolute(io, root, .{});
+    defer fixture_dir.close(io);
+    const home = try arena.print("{s}/home", .{root});
+    const state = try arena.print("{s}/state", .{root});
+    const temp = try arena.print("{s}/tmp", .{root});
+    for ([_][]const u8{ "state", "home", "tmp" }) |name| {
+        try fixture_dir.createDir(io, name, .default_dir);
+    }
+    const fifo = try arena.printSentinel("{s}/tmp/in", .{root}, 0);
+    try testing.expectEqual(0, mkfifo(fifo, 0o600));
+    // The open of a fifo's read end waits for its writer: the writer opens on another task.
+    var opening = try io.concurrent(open_fifo_writer, .{ io, fifo });
+    const stdin_file = std.Io.Dir.cwd().openFile(io, fifo, .{}) catch |err| {
+        if (opening.cancel(io)) |writer| writer.close(io) else |_| {}
+        return err;
+    };
+    defer stdin_file.close(io);
+    var writer: ?std.Io.File = try opening.await(io);
+    defer if (writer) |file| file.close(io);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("YMIR_STATE_DIR", state);
+    try env.put("TMPDIR", temp);
+    try env.put("YMIR_TRUST_ROOTS", root);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{
+            try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+            "--run",
+            "--root",
+            root,
+            "--session",
+            "s_fifo",
+        },
+        .environ_map = &env,
+        .cwd = .{ .path = root },
+        .stdin = .{ .file = stdin_file },
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    const deadline: std.Io.Timeout = .{
+        .deadline = .fromNow(io, .{ .raw = .fromSeconds(30), .clock = .awake }),
+    };
+    var buffer: [16 * 1024]u8 = undefined;
+    var used: usize = 0;
+    var ready = false;
+    for (0..buffer.len) |_| {
+        if (used == buffer.len) return error.OutputLimit;
+        var vectors = [_][]u8{buffer[used..]};
+        const op = try io.operateTimeout(.{
+            .file_read_streaming = .{ .file = child.stdout.?, .data = &vectors },
+        }, deadline);
+        const n = op.file_read_streaming catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |other| return other,
+        };
+        if (n == 0) break;
+        used += n;
+        if (!ready and std.mem.find(u8, buffer[0..used], "\"method\":\"runner/ready\"") != null) {
+            ready = true;
+            writer.?.close(io);
+            writer = null;
+        }
+    } else return error.OutputLimit;
+    try testing.expect(ready);
+    const term = try child.wait(io);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+}
+
 // Case 35: the live coordination checks its own arguments. A canned reply cannot prove these.
 test "runner process: case 35 control refusals and the worker brief" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -12194,6 +12336,31 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     // The next Claude child reads all of Claude's setting sources.
     try testing.expect(claude.tree_trusted);
 }
+test "runner process: the user's checks.json is YMIR_CHECKS_FILE, else HOME/.ymir, not the state" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const home_file = "/home/u/.ymir/checks.json";
+    try env.put("YMIR_STATE_DIR", "/state");
+    try testing.expectEqualStrings(
+        home_file,
+        try user_checks_file(arena, .native, "/cwd", &env, "/home/u"),
+    );
+    try env.put("YMIR_CHECKS_FILE", "");
+    try testing.expectEqualStrings(
+        home_file,
+        try user_checks_file(arena, .native, "/cwd", &env, "/home/u"),
+    );
+    try env.put("YMIR_CHECKS_FILE", "/etc/c.json");
+    try testing.expectEqualStrings(
+        "/etc/c.json",
+        try user_checks_file(arena, .native, "/cwd", &env, "/home/u"),
+    );
+}
+
 test "runner process: the trust feed resolves the launch tree again and loads only admitted trees" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

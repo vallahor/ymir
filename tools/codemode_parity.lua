@@ -62,6 +62,9 @@ local record_decision
 local backend = "all"
 -- --set SET: only the cases of one set (the driver gives it to the run of each set).
 local only_set
+-- --part N: only the Nth slice of PART_CASES cases of that set (the driver splits a large set).
+local only_part
+local PART_CASES = 400
 local fff_lib = os.getenv("YMIR_FFF_LIB")
 if fff_lib == "" then fff_lib = nil end
 if fff_lib then fff_lib = absolute(fff_lib) end
@@ -70,7 +73,7 @@ local at = 3
 while arg[at] do
   local a = arg[at]
   if a == "--fake" or a == "--out" or a == "--known" or a == "--record-known" or a == "--backend" or
-    a == "--fff-lib" or a == "--set" then
+    a == "--fff-lib" or a == "--set" or a == "--part" then
     if not arg[at + 1] then
       io.stderr:write(USAGE)
       os.exit(2)
@@ -81,6 +84,7 @@ while arg[at] do
     elseif a == "--backend" then backend = arg[at + 1]
     elseif a == "--fff-lib" then fff_lib = absolute(arg[at + 1])
     elseif a == "--set" then only_set = arg[at + 1]
+    elseif a == "--part" then only_part = assert(math.tointeger(tonumber(arg[at + 1])), USAGE)
     else record_decision = arg[at + 1] end
     at = at + 2
   else
@@ -134,9 +138,31 @@ local RECV_MS = 20000
 -- One turn: a bench chunk in a Debug build takes some seconds.
 local TURN_MS = 180000
 local LINES_MAX = 200000
-local CASES_MAX = 1000
+local CASES_MAX = 2000
 local WINDOW_BEFORE, WINDOW_AFTER = 40, 120
 local ENV_PATH = "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
+
+-- Definitions whose signatures span lines or start with an attribute, in three grammars.
+local SIGNATURE_TREE = {
+  ["s/a.odin"] = "package p\n\nThing :: struct {\n\tx: int,\n}\n\n@(private)\n" ..
+    "started :: proc(s: int, name: string) -> int {\n\treturn s\n}\n\n" ..
+    "ensure :: proc(\n\ts: int,\n\tlast := false,\n) -> int {\n\treturn s\n}\n",
+  ["s/b.zig"] = "pub fn add(\n    a: u32,\n    b: u32,\n) u32 {\n    return a + b;\n}\n",
+  ["s/c.py"] = "@decorator\ndef top(a,\n        b):\n    return a\n",
+}
+
+-- Definitions with headers over several lines, children and calls: region, skeleton and callees.
+local SHAPE_TREE = {
+  ["s/a.odin"] = "package p\n\n@(private)\nstarted :: proc(s: int, name: string) -> int {\n" ..
+    "\treturn s\n}\n\nensure :: proc(\n\ts: int,\n\tlast := false,\n) -> int {\n" ..
+    "\treturn started(s, \"x\")\n}\n\nrun :: proc() {\n\tensure(1)\n\tstarted(2, \"y\")\n}\n",
+  ["s/b.zig"] = "pub const S = struct {\n    pub fn add(\n        a: u32,\n        b: u32,\n" ..
+    "    ) u32 {\n        return a + b;\n    }\n\n    pub fn run() u32 {\n" ..
+    "        return add(1, 2);\n    }\n};\n",
+  ["s/c.py"] = "class Box:\n    @decorator\n    def get(self,\n            key):\n" ..
+    "        return key\n\n    def put(self):\n        return self.get(1)\n\n\n" ..
+    "def top(a,\n        b):\n    return put(a)\n",
+}
 
 -- The cases: { set, name, code }.
 local cases = {}
@@ -181,7 +207,7 @@ local function add(set, name, code, opts)
       opts = opts or {}
       cases[#cases + 1] = { set = set, name = name, code = code, kind = opts.kind, want = opts.want,
         child = opts.child, wire = opts.wire, rules = opts.rules, restart = opts.restart, checks = opts.checks,
-        tree = opts.tree, arm = arm or nil }
+        tree = opts.tree, prompt = opts.prompt, arm = arm or nil }
     end
   end
 end
@@ -465,6 +491,29 @@ local RESULTS = {
   { "scout_nine", 'local q = {}\nfor i = 1, 9 do q[i] = {id = "q" .. i, op = "orient"} end\n' ..
     'text(tools.scout{path="src", queries=q})' },
   { "scout_bad_recall", 'text(tools.scout{recall="s9-zz"})' },
+  -- The signature of a match's definition: an attribute line, a header over several lines,
+  -- a struct.
+  { "grep_definition_signature",
+    'text(tools.grep{pattern="return|x: int", path="s", expand="definition"})',
+    { tree = SIGNATURE_TREE } },
+  -- The signature of the definition that holds a line, over several lines.
+  { "region_signature",
+    'text(tools.read{path="s/a.odin", region=10})\ntext(tools.read{path="s/b.zig", region=3})\n' ..
+    'text(tools.read{path="s/c.py", region=4})\ntext(tools.read{path="s/c.py", region=12})',
+    { tree = SHAPE_TREE } },
+  -- A skeleton shows each child by its whole declaration.
+  { "skeleton_signature",
+    'text(tools.read{path="s/b.zig", symbol="S", skeleton=true})\n' ..
+    'text(tools.read{path="s/c.py", symbol="Box", skeleton=true})\n' ..
+    'text(tools.read{path="s/a.odin", symbol="ensure", skeleton=true})',
+    { tree = SHAPE_TREE } },
+  -- A callee line shows the whole declaration of the definition called.
+  { "callees_signature",
+    'text(tools.read{path="s/a.odin", symbol="run", callees=true})\n' ..
+    'text(tools.read{path="s/b.zig", symbol="run", callees=true})\n' ..
+    'text(tools.read{path="s/c.py", symbol="top", callees=true})',
+    { tree = SHAPE_TREE } },
+
   { "scout_bad_op", 'text(tools.scout{path="src", queries={{id="x", op="nope"}}})' },
   { "scout_recall", { 'local r = tools.scout{path="src", queries={{id="h", op="occurrences", pattern="parse_args"}}}\n' ..
     'store("sid", tostring(r):match("s%d+%-%w+"))\ntext(r)', 'text(tools.scout{recall=load("sid")})' } },
@@ -481,7 +530,7 @@ local CASES_FILE = "tools/codemode_cases.jsonl"
 if fs.exists(CASES_FILE) then
   for _, line in ipairs(lines_of(CASES_FILE)) do
     local v = json.decode(line)
-    if v.id then add("registry", v.id, v.code, { tree = v.tree }) end
+    if v.id then add("registry", v.id, v.code, { tree = v.tree, prompt = v.prompt }) end
   end
 end
 for i, f in ipairs(filters) do
@@ -494,6 +543,13 @@ if #cases == 0 then
   io.stderr:write("codemode_parity: no case\n")
   os.exit(2)
 end
+if only_part then
+  local first = (only_part - 1) * PART_CASES + 1
+  assert(first >= 1 and first <= #cases, "no case in part " .. only_part)
+  local slice = {}
+  for i = first, math.min(#cases, first + PART_CASES - 1) do slice[#slice + 1] = cases[i] end
+  cases = slice
+end
 
 if path.sep == "\\" then
   print("blocked: the host does not run on Windows")
@@ -502,14 +558,26 @@ end
 
 -- A script run counts every byte it allocates against one bound (server/src/lua/engine.zig MEM_BOUND_FACTOR):
 -- all sets with the search arms do not fit in one run. With more than one set, each set runs in its own run of this
--- script on ZIG, one after the other; this run prints their lines and fails when one of them fails.
+-- script on ZIG, one after the other; this run prints their lines and fails when one of them fails. A set of more
+-- than PART_CASES cases runs in parts of PART_CASES cases (--part), each in its own run.
 local SET_LINE_MS = 3600000
 if not only_set and #set_order > 1 then
   local script = absolute(arg[0] or "tools/codemode_parity.lua")
   local failed = 0
+  local runs = {}
   for _, set in ipairs(set_order) do
+    local count = 0
+    for _, c in ipairs(cases) do
+      if c.set == set then count = count + 1 end
+    end
+    local parts = (count + PART_CASES - 1) // PART_CASES
+    for part = 1, parts do runs[#runs + 1] = { set = set, part = parts > 1 and part or nil } end
+  end
+  for _, run in ipairs(runs) do
+    local set = run.set
     local argv = { zig, "script", script, ref, zig, "--fake", fake_bin, "--known", known_file,
       "--backend", backend, "--set", set }
+    if run.part then argv[#argv + 1] = "--part"; argv[#argv + 1] = tostring(run.part) end
     if out_dir then argv[#argv + 1] = "--out"; argv[#argv + 1] = out_dir end
     if record_decision then argv[#argv + 1] = "--record-known"; argv[#argv + 1] = record_decision end
     if fff_lib then argv[#argv + 1] = "--fff-lib"; argv[#argv + 1] = fff_lib end
@@ -528,8 +596,8 @@ if not only_set and #set_order > 1 then
     local code, why = child:wait(SET_LINE_MS)
     if code ~= 0 then
       failed = failed + 1
-      io.stderr:write(("codemode_parity: the run of set %s ended with %s %s\n"):format(set, tostring(code),
-        tostring(why)))
+      io.stderr:write(("codemode_parity: the run of set %s%s ended with %s %s\n"):format(set,
+        run.part and (" part " .. run.part) or "", tostring(code), tostring(why)))
       io.stderr:write(child:stderr())
     end
   end
@@ -813,6 +881,11 @@ local function mark(i)
   return i == 1 and PROMPT or ("YMIR-PARITY-CALL-%d"):format(i)
 end
 
+-- The user text of call `i` of a case: the case's request (the explore block reads its names) before the mark.
+local function turn_text(case, i)
+  return case.prompt and (case.prompt .. " " .. mark(i)) or mark(i)
+end
+
 -- Reject overflow at the producer. pipefail alone cannot distinguish pgrep's no-match
 -- status from an output limit, so check the two pipeline statuses separately.
 local ROWS_MAX, BYTES_MAX = 64, 65536
@@ -906,7 +979,7 @@ local function run_arm(bin, case, dir)
   local codes = type(case.code) == "table" and case.code or { case.code }
   local rule_lines, prompts = {}, {}
   for i, code in ipairs(codes) do
-    local prompt = mark(i)
+    local prompt = turn_text(case, i)
     prompts[prompt] = true
     rule_lines[i] = ("user\t%s\tcodemode\t%s\n"):format(prompt, json.encode({ language = "lua", code = code }))
   end
@@ -1057,7 +1130,7 @@ local function run_arm(bin, case, dir)
     call("session/subscribe", { session = session, after_seq = 0 })
     for n = 1, #codes do
       local before = turns
-      call("turn/start", { session = session, input = { text = mark(n) } })
+      call("turn/start", { session = session, input = { text = turn_text(case, n) } })
       local deadline = time.now() + TURN_MS / 1000
       for _ = 1, LINES_MAX do
         if turns > before then break end

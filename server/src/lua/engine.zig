@@ -405,29 +405,45 @@ pub fn run_streamed(
     defer arena_state.deinit();
     var guard: MemGuard =
         .{ .inner = arena_state.allocator(), .limit = MEM_BOUND_FACTOR * options.mem_limit };
-    const arena = guard.allocator();
+    var ev: Eval = undefined;
+    var s = try run_streamed_at(gpa, guard.allocator(), &ev, h, source, options, gate);
+    s.memory_bytes = guard.used;
+    return s;
+}
+
+/// `run_streamed` in the caller's run arena and evaluator: both outlive the call, so a failed
+/// run can go on (`resume_tree`, with `options.keep`). `gpa` holds the parse of the stream.
+pub fn run_streamed_at(
+    gpa: Allocator,
+    arena: Allocator,
+    ev: *Eval,
+    h: host.Host,
+    source: Lexer.Source,
+    options: Options,
+    gate: ?StreamGate,
+) Error!StreamEnd {
     var p: Parser = undefined;
     p.init(gpa);
     defer p.deinit();
-    var ev: Eval = undefined;
     try ev.init(arena, h);
     ev.io.core.gpa = arena;
-    defer ev.io.core.deinit_files();
+    defer if (!options.keep) ev.io.core.deinit_files();
     ev.lib_ctx = options.lib_ctx;
     ev.prelude_sites = options.prelude_sites;
     ev.notes = options.notes;
+    ev.keep = options.keep;
     // the suspended coroutines' threads end before the run arena goes
-    defer @import("coroutine.zig").shutdown(&ev);
-    try lib.setup(&ev);
-    if (options.setup) |setup| try setup(&ev);
+    defer @import("coroutine.zig").shutdown(ev);
+    try lib.setup(ev);
+    if (options.setup) |setup| try setup(ev);
     var s: StreamEnd = .{ .end = .done };
-    stream_main(&ev, &p, source, options, gate, &s) catch |e| switch (e) {
+    stream_main(ev, &p, source, options, gate, &s) catch |e| switch (e) {
         error.LuaError => {
             if (ev.exit_code) |code| {
                 s.end = .{ .exited = code };
             } else {
                 const msg = if (ev.err.kind == .string) try origin.with_note(
-                    &ev,
+                    ev,
                     value.as_str(&ev.o, ev.err),
                 ) else "Lua failed";
                 _ = try fail(h, msg);
@@ -436,7 +452,6 @@ pub fn run_streamed(
         },
         else => |x| return x,
     };
-    s.memory_bytes = guard.used;
     return s;
 }
 
