@@ -223,8 +223,24 @@ pub const Policy = struct {
     pub fn decide(policy: *const Policy, action_in: Action) Verdict {
         var buffer: [rules.TARGET_WORDS_MAX][]const u8 = undefined;
         const prepared: rules.Subject = .init(action_in, &buffer);
-        const subject = &prepared;
-        if (policy.layer_decide(.floor, subject)) |index| return rule_verdict(&policy.rules[index]);
+        const floor = policy.layer_decide(.floor, &prepared);
+        if (floor) |index| return rule_verdict(&policy.rules[index]);
+        return policy.decide_layers(action_in, &prepared);
+    }
+
+    /// The decision on one action without the floor rules: the policy layers, the mode and
+    /// the role. The pre-run check of a call that a hard lock refuses when it runs.
+    pub fn decide_rules(policy: *const Policy, action_in: Action) Verdict {
+        var buffer: [rules.TARGET_WORDS_MAX][]const u8 = undefined;
+        const prepared: rules.Subject = .init(action_in, &buffer);
+        return policy.decide_layers(action_in, &prepared);
+    }
+
+    fn decide_layers(
+        policy: *const Policy,
+        action_in: Action,
+        subject: *const rules.Subject,
+    ) Verdict {
         var verdict: ?Verdict = null;
         for ([_]Layer{ .session, .project_local, .global }) |layer| {
             if (policy.closed.contains(layer)) continue;
