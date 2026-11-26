@@ -3272,10 +3272,21 @@ test "session catalog: tests do not consume the runner hint for direct bash" {
     harness.checks = checks;
     var view: HarnessView = try .init(gpa, harness.tool_catalog());
     defer view.deinit(gpa);
+    // The host tool test_run over the view, as the session catalog layers it.
+    var tool: AgentTool = .{
+        .gpa = gpa,
+        .io = io,
+        .catalog = view.catalog(),
+        .checks = checks,
+        .log_dir = root,
+    };
+    defer tool.deinit();
+    var test_run: TestRunCatalog = try .init(gpa, view.catalog(), &tool);
+    defer test_run.deinit();
     const stop: std.atomic.Value(bool) = .init(false);
     const options: codemode_module.Options = .{ .stop = &stop, .checks = checks };
     const hint = "hint: this is the project's tests runner: tests{}";
-    const ran = try codemode_module.run(gpa, arena, view.catalog(), "text(tests{})", options);
+    const ran = try codemode_module.run(gpa, arena, test_run.catalog(), "text(tests{})", options);
     try testing.expect(!ran.failed);
     try testing.expect(std.mem.find(u8, ran.text, "ok 0 tests") != null);
     try testing.expect(std.mem.find(u8, ran.text, hint) == null);
@@ -3654,6 +3665,8 @@ const SpecProject = struct {
     harness: Harness,
     view: HarnessView,
     tool: AgentTool,
+    /// The host tool test_run over the view, as the session catalog layers it.
+    test_run: TestRunCatalog,
     env: std.process.Environ.Map,
     stop: std.atomic.Value(bool),
     events: std.atomic.Value(u32),
@@ -3728,6 +3741,8 @@ const SpecProject = struct {
             .workspace = .{ .io = io, .root = project.root },
             .probe = .{ .context = project, .layered = no_layer, .mode = mode_of },
         };
+        project.test_run = try .init(gpa, project.view.catalog(), &project.tool);
+        project.tool.catalog = project.test_run.catalog();
         project.mode = .auto;
     }
 
@@ -3742,6 +3757,7 @@ const SpecProject = struct {
 
     fn deinit(project: *SpecProject) void {
         project.tool.deinit();
+        project.test_run.deinit();
         project.view.deinit(testing.allocator);
         project.harness.deinit();
         project.env.deinit();
