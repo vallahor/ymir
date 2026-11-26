@@ -458,6 +458,42 @@ test "scout query: references without a language server seam are unavailable" {
     );
 }
 
+// The reference (a0301b53d, scout_query_run and scout_query_syntax) parses only measured files:
+// a file without syntax (here a binary file) makes the query partial, with no named bound, and
+// a query with no match there is unavailable.
+test "scout query: a file without syntax makes a definition query partial" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{
+        .{ .path = "src/a.zig", .data = "fn twice(n: u32) u32 {\n    return n * 2;\n}\n" },
+        .{ .path = "src/data.bin", .data = "ab\x00cd" },
+    };
+    const out = try run(arena, &files,
+        \\{"path":"src","queries":[{"id":"d","op":"definition","symbol":"twice"},
+        \\{"id":"n","op":"definition","symbol":"absent"}]}
+    , .{});
+    const d = out.result.packet.queries.items[0];
+    try testing.expectEqual(packet_module.Status.ok, d.status);
+    try testing.expect(d.partial);
+    try testing.expect(d.stop.other);
+    try testing.expect(std.mem.find(u8, out.text, "d (definition): ok; partial\n" ++
+        "  Stopped: incomplete read or partial dependency; 1 files searched;") != null);
+    const n = out.result.packet.queries.items[1];
+    try testing.expectEqual(packet_module.Status.unavailable, n.status);
+    try testing.expect(n.partial);
+    try testing.expectEqual(packet_module.Coverage.unavailable, n.coverage);
+    try testing.expect(std.mem.find(u8, out.text, "n (definition): unavailable; partial\n") != null);
+    const json = try packet_module.details(arena, &out.result.packet, "");
+    try testing.expect(std.mem.find(
+        u8,
+        json,
+        "\"coverage\":\"partial syntax coverage; grammar, parse, source or shared parse " ++
+            "budget unavailable for selected files; use explicit text occurrences or narrow " ++
+            "paths\"",
+    ) != null);
+}
+
 /// A language server seam with fixed answers; it keeps the questions it was asked.
 const FakeSemantic = struct {
     answers: []const query.SemanticAnswer,

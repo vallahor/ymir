@@ -1072,6 +1072,8 @@ fn run_query(
     if (q.symbol.len > 0) try names.append(arena, q.symbol);
     var from_hits = false;
     var parse_skipped = false;
+    // A file with no syntax (not measured, no grammar, parse bound) left definitions unknown.
+    var unavailable = false;
     if (q.from.len > 0) {
         const old = find_result(previous, q.from).?;
         r.partial = r.partial or old.partial;
@@ -1263,7 +1265,11 @@ fn run_query(
         }
         try parse_source(scan, source);
         if (source.parse_skipped) parse_skipped = true;
-        const defs = source.defs orelse continue;
+        const defs = source.defs orelse {
+            unavailable = true;
+            r.partial = true;
+            continue;
+        };
         searched += 1;
         for (defs) |d| {
             var matches = names.items.len == 0;
@@ -1341,7 +1347,8 @@ fn run_query(
         r.unsearched.shrinkRetainingCapacity(UNSEARCHED_MAX);
         try r.unsearched.append(arena, rest);
     }
-    if (count == 0) r.status = .no_match;
+    if (count == 0) r.status = if (unavailable) .unavailable else .no_match;
+    if (unavailable) r.coverage = .unavailable;
     if (((q.op == .body and !from_hits) or q.op == .definition or q.op == .references) and
         count > 1)
     {
@@ -1363,7 +1370,7 @@ fn run_query(
     if (parse_skipped) r.partial = true;
     r.partial = r.partial or scan.partial;
     if (r.partial) {
-        r.incomplete = true;
+        r.incomplete = !unavailable;
         r.stop = .{
             .entries = scan.entries_out,
             .source_size = size_skipped,
