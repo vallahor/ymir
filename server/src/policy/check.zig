@@ -365,20 +365,20 @@ fn git_command(document: *const Document) []const u8 {
     return "git diff";
 }
 
-/// The actions of a coordination call (a native tool with its `action`, or a codemode helper
-/// without one): a start, a resume and a consult a spawn, a cancel a signal, a msg one msg
-/// per recipient (and the spawn of the resume of an ended child it wakes), the plan verbs a
-/// plan. Reads, waits and replies make none.
+/// The actions of a coordination call (`verb`: a native tool's `action`; null: a codemode
+/// helper or a coord verb, which run without one): a start, a resume and a consult a spawn, a
+/// cancel a signal, a msg one msg per recipient (and the spawn of the resume of an ended child
+/// it wakes), the plan verbs a plan. Reads, waits and replies make none.
 fn coordination_actions(
     arena: std.mem.Allocator,
     policy: *const Policy,
     call: Call,
     document: *const Document,
     class: ToolClass,
+    verb: ?[]const u8,
     out: *std.ArrayList(Action),
 ) Error!void {
     const runs = call.runs;
-    const verb = string_member(document, "action");
     switch (class) {
         .consult => {
             // A consultant's consult reaches the tool, which refuses it with its own text
@@ -587,7 +587,7 @@ pub fn actions_of(
     resolver: Resolver,
 ) Error!Actions {
     const tool = call.tool;
-    if (std.mem.eql(u8, tool, "coord")) return coord_actions(arena, policy, call, resolver);
+    if (std.mem.eql(u8, tool, "coord")) return coord_actions(arena, policy, call);
     // Null: an MCP or a plugin tool, or an unknown tool.
     const class = TOOL_CLASSES.get(tool);
     if (class == .free) return .{};
@@ -690,11 +690,9 @@ pub fn actions_of(
             return .{ .actions = out.items };
         },
         .msg, .plan, .plan_verb, .worker, .start, .consult, .look => {
-            try coordination_actions(arena, policy, call, &document, known, &out);
-            if (out.items.len > CALL_ACTIONS_MAX) return .{ .refusal = .{
-                .rule = "arguments",
-                .why = "the call names more recipients or steps than one check takes",
-            } };
+            const verb = string_member(&document, "action");
+            try coordination_actions(arena, policy, call, &document, known, verb, &out);
+            if (out.items.len > CALL_ACTIONS_MAX) return .{ .refusal = TOO_MANY_ACTIONS };
             return .{ .actions = out.items };
         },
     };
@@ -724,17 +722,18 @@ pub fn actions_of(
     } };
 }
 
-/// The verbs of the coord tool: each acts as the helper of the same name.
-const CoordVerb = enum { plan, start, close, review, msg, worker };
+const TOO_MANY_ACTIONS: Refusal = .{
+    .rule = "arguments",
+    .why = "the call names more recipients or steps than one check takes",
+};
 
-/// The actions of a coord call: those of the helper its verb names. A call with no known verb
+/// The verbs of the coord tool: each acts as the helper of the same name.
+pub const CoordVerb = enum { plan, start, close, review, msg, worker };
+
+/// The actions of a coord call: those of the helper its verb names, by the verb only. An
+/// `action` field does not count: the helper that runs ignores it. A call with no known verb
 /// makes none: the tool refuses it before any effect.
-fn coord_actions(
-    arena: std.mem.Allocator,
-    policy: *const Policy,
-    call: Call,
-    resolver: Resolver,
-) Error!Actions {
+fn coord_actions(arena: std.mem.Allocator, policy: *const Policy, call: Call) Error!Actions {
     var document = Document.parse(
         arena,
         if (call.args.len == 0) "{}" else call.args,
@@ -745,9 +744,19 @@ fn coord_actions(
     if (document.tag(ROOT) != .object) return .{};
     const word = string_member(&document, "verb") orelse return .{};
     const verb = std.meta.stringToEnum(CoordVerb, word) orelse return .{};
+    const class: ToolClass = switch (verb) {
+        .plan => .plan,
+        .start => .start,
+        .close, .review => .plan_verb,
+        .msg => .msg,
+        .worker => .worker,
+    };
     var helper = call;
     helper.tool = @tagName(verb);
-    return actions_of(arena, policy, helper, resolver);
+    var out: std.ArrayList(Action) = .empty;
+    try coordination_actions(arena, policy, helper, &document, class, null, &out);
+    if (out.items.len > CALL_ACTIONS_MAX) return .{ .refusal = TOO_MANY_ACTIONS };
+    return .{ .actions = out.items };
 }
 
 /// The inline-code refusal of a bash call (`inline_code.zig`): a deny outcome, or null. It
@@ -2636,6 +2645,7 @@ test "one check: symlinks are followed: a project through a link, a link into ~/
 const FixedRuns = struct {
     model: []const u8,
     rows: []const RunFacts = &.{},
+    worktree: bool = false,
 
     fn runs(fixed: *const FixedRuns) Runs {
         return .{ .context = @constCast(fixed), .vtable = &VTABLE };
@@ -2652,8 +2662,9 @@ const FixedRuns = struct {
         return fixed.model;
     }
 
-    fn worktree_default(_: ?*anyopaque, _: std.mem.Allocator) Error!bool {
-        return false;
+    fn worktree_default(context: ?*anyopaque, _: std.mem.Allocator) Error!bool {
+        const fixed: *const FixedRuns = @ptrCast(@alignCast(context.?));
+        return fixed.worktree;
     }
 
     fn run(context: ?*anyopaque, _: std.mem.Allocator, name: []const u8) Error!?RunFacts {
@@ -2805,6 +2816,169 @@ test "coordination actions: each tool and helper gives the actions of its effect
             try actions_text(arena, &policy, fixed.runs(), tool, "{\"action\":\"command\"}");
         try testing.expectEqualStrings("", got);
     }
+}
+
+test "coordination actions: coord gives the actions of the helper its verb names" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .home = "/h", .workspace = "/p" });
+    defer policy.deinit();
+    const rows = [_]RunFacts{
+        .{
+            .id = "yw_r",
+            .agent = .reviewer,
+            .model = "p/claude-opus-4",
+            .worktree = true,
+            .state = .done,
+            .child = true,
+        },
+        .{
+            .id = "yw_live",
+            .agent = .worker,
+            .model = "p/claude-opus-4",
+            .worktree = false,
+            .state = .running,
+            .child = true,
+        },
+    };
+    const fixed: FixedRuns = .{ .model = "main-model", .rows = &rows };
+    const in_tree: FixedRuns = .{ .model = "main-model", .worktree = true };
+    const Case = struct { args: []const u8, actions: []const u8, runs: *const FixedRuns = &fixed };
+    const plan_task = "\"steps\":[{\"title\":\"a\",\"task\":\"x\",\"model\":\"p/denied\"}]}";
+    const cases = [_]Case{
+        .{
+            .args = "{\"verb\":\"start\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
+            .actions = "spawn worker model=m2 worktree=no;",
+        },
+        .{
+            .args = "{\"verb\":\"start\",\"task\":\"x\"}",
+            .actions = "spawn worker model=main-model worktree=yes;",
+            .runs = &in_tree,
+        },
+        .{
+            .args = "{\"verb\":\"start\",\"task\":\"x\",\"of\":\"yw_a\"}",
+            .actions = "spawn worker model=main-model worktree=no;",
+            .runs = &in_tree,
+        },
+        .{ .args = "{\"verb\":\"close\",\"step\":1}", .actions = "plan close;" },
+        .{ .args = "{\"verb\":\"review\",\"verdict\":\"approve\"}", .actions = "plan review;" },
+        .{ .args = "{\"verb\":\"msg\",\"text\":\"x\"}", .actions = "msg supervisor;" },
+        .{
+            .args = "{\"verb\":\"msg\",\"to\":[\"a\",\"b\"],\"text\":\"x\"}",
+            .actions = "msg a;msg b;",
+        },
+        .{ .args = "{\"verb\":\"msg\",\"reply\":3,\"text\":\"x\"}", .actions = "" },
+        .{
+            .args = "{\"verb\":\"msg\",\"to\":\"yw_r\",\"text\":\"go on\"}",
+            .actions = "msg yw_r;spawn reviewer model=p/claude-opus-4 worktree=yes;",
+        },
+        .{ .args = "{\"verb\":\"msg\",\"to\":\"yw_live\",\"text\":\"go on\"}", .actions = "msg yw_live;" },
+        .{
+            .args = "{\"verb\":\"msg\",\"to\":\"yw_r\",\"text\":\"go on\",\"call\":true}",
+            .actions = "msg yw_r;",
+        },
+        .{ .args = "{\"verb\":\"worker\",\"id\":\"yw_a\",\"cancel\":true}", .actions = "signal yw_a;" },
+        .{ .args = "{\"verb\":\"worker\",\"id\":\"yw_a\"}", .actions = "" },
+        .{
+            .args = "{\"verb\":\"plan\",\"title\":\"t\",\"steps\":[{\"title\":\"a\",\"task\":\"x\"," ++
+                "\"model\":\"m3\",\"worktree\":false},{\"title\":\"b\"}]}",
+            .actions = "plan create;spawn worker model=m3 worktree=no;",
+        },
+        .{ .args = "{\"verb\":\"plan\",\"step\":2}", .actions = "plan step;" },
+        .{ .args = "{\"verb\":\"plan\"}", .actions = "" },
+        // The verb decides, as the helper that runs: an `action` field does not count.
+        .{
+            .args = "{\"verb\":\"plan\",\"action\":\"show\",\"title\":\"t\"," ++ plan_task,
+            .actions = "plan create;spawn worker model=p/denied worktree=no;",
+        },
+        .{
+            .args = "{\"verb\":\"worker\",\"action\":\"status\",\"id\":\"yw_a\",\"cancel\":true}",
+            .actions = "signal yw_a;",
+        },
+        .{
+            .args = "{\"verb\":\"worker\",\"action\":\"start\",\"id\":\"yw_a\",\"cancel\":true}",
+            .actions = "signal yw_a;",
+        },
+        .{
+            .args = "{\"verb\":\"msg\",\"action\":\"read\",\"to\":\"yw_live\",\"text\":\"x\"}",
+            .actions = "msg yw_live;",
+        },
+        // No known verb: no action; the tool refuses the call before any helper runs.
+        .{ .args = "{}", .actions = "" },
+        .{ .args = "{\"verb\":1,\"title\":\"t\"}", .actions = "" },
+        .{ .args = "{\"verb\":\"Plan\",\"title\":\"t\"}", .actions = "" },
+        .{ .args = "{\"verb\":\" plan\",\"title\":\"t\"}", .actions = "" },
+        .{ .args = "{\"verb\":\"nope\",\"title\":\"t\"}", .actions = "" },
+    };
+    var failures: u32 = 0;
+    for (cases) |case| {
+        const got = try actions_text(arena, &policy, case.runs.runs(), "coord", case.args);
+        if (std.mem.eql(u8, case.actions, got)) continue;
+        std.debug.print("coord {s}: expected [{s}], found [{s}]\n", .{ case.args, case.actions, got });
+        failures += 1;
+    }
+    try testing.expectEqual(0, failures);
+}
+
+test "coordination actions: a coord deny is the deny of the helper its verb names" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"spawn * model=*opus*\"," ++
+            "\"why\":\"workers run on cheaper models here\"}]}"},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const rows = [_]RunFacts{
+        .{
+            .id = "yw_r",
+            .agent = .reviewer,
+            .model = "p/claude-opus-4",
+            .worktree = true,
+            .state = .done,
+            .child = true,
+        },
+        .{
+            .id = "yw_live",
+            .agent = .worker,
+            .model = "p/claude-opus-4",
+            .worktree = false,
+            .state = .running,
+            .child = true,
+        },
+    };
+    const fixed: FixedRuns = .{ .model = "p/caller-model", .rows = &rows };
+    const runs = fixed.runs();
+    const start_args = "{\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}";
+    const direct = try check(arena, &policy, .{
+        .tool = "start",
+        .args = start_args,
+        .runs = runs,
+    }, .worker, .{}, .{});
+    const coord = try check(arena, &policy, .{
+        .tool = "coord",
+        .args = "{\"verb\":\"start\",\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}",
+        .runs = runs,
+    }, .worker, .{}, .{});
+    try testing.expectEqual(.deny, direct.decision);
+    try testing.expectEqual(.deny, coord.decision);
+    try testing.expectEqualStrings(direct.text, coord.text);
+    const resumed = try check(arena, &policy, .{
+        .tool = "coord",
+        .args = "{\"verb\":\"msg\",\"to\":\"yw_r\",\"text\":\"go on\"}",
+        .runs = runs,
+    }, .worker, .{}, .{});
+    try testing.expectEqual(.deny, resumed.decision);
+    try testing.expect(std.mem.find(u8, resumed.text, "spawn * model=*opus*") != null);
+    const live = try check(arena, &policy, .{
+        .tool = "coord",
+        .args = "{\"verb\":\"msg\",\"to\":\"yw_live\",\"text\":\"go on\"}",
+        .runs = runs,
+    }, .worker, .{}, .{});
+    try testing.expectEqual(.allow, live.decision);
 }
 
 test "coordination actions: a resume is a spawn of the run's own agent, model and worktree" {

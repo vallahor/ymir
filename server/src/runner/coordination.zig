@@ -487,7 +487,7 @@ fn native_data(
 }
 
 /// The verbs of the coord tool: each is the helper of the same name.
-const CoordVerb = enum { plan, start, close, review, msg, worker };
+const CoordVerb = policy_check.CoordVerb;
 
 /// coord: the data side of plan{}, start{}, close{}, review{}, msg{} and worker{}. The verb
 /// picks the helper; the other fields are its arguments. The answer is JSON with text.
@@ -1115,6 +1115,41 @@ test "runner coordination: the policy reads the run rows, so a deny rule refuses
         );
         try testing.expectEqual(case.deny, outcome.decision == .deny);
     }
+}
+
+test "runner coordination: coord refuses a missing or unknown verb before any helper runs" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "builder", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const bad = [_][]const u8{
+        "{}",
+        "{\"verb\":1,\"title\":\"t\"}",
+        "{\"verb\":\"Plan\",\"title\":\"t\"}",
+        "{\"verb\":\" plan\",\"title\":\"t\"}",
+        "{\"verb\":\"nope\",\"title\":\"t\"}",
+    };
+    for (bad) |args| {
+        const result = try coord_tool(&coordination, arena, args, &stop);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(
+            "coord: verb is plan, start, close, review, msg or worker",
+            result.text,
+        );
+        // helper_call marks the caller as in a script first: no helper ran.
+        try testing.expect(!coordination.coordinator.in_script);
+    }
+    _ = try coord_tool(&coordination, arena, "{\"verb\":\"plan\"}", &stop);
+    try testing.expect(coordination.coordinator.in_script);
 }
 
 test "msg_send_each: in a script, msg send to an array sends once per id; a bad id fails" {

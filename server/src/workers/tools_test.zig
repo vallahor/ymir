@@ -355,6 +355,7 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
             .lesson_store,
             .proc_stack,
             .worker_look,
+            .coord,
             => false,
             else => true,
         };
