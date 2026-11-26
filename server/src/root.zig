@@ -270,6 +270,7 @@ test {
     _ = @import("store/private.zig");
     _ = @import("store/plan_profile.zig");
     _ = @import("scout/tree.zig");
+    _ = @import("scout/query.zig");
     _ = @import("scout/scout_test.zig");
     _ = lsp.rpc;
     _ = lsp.config;
