@@ -2612,8 +2612,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "done",
         "report",
         "decide",
-        "ask_user",
-        "consult",
         "backlog",
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

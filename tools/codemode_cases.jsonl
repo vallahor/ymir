@@ -668,3 +668,11 @@
 {"code":"text(tools.read{path=\"j.js\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-js-class-expression","tree":{"j.js":"const C = class {};\n"}}
 {"code":"text(tools.read{path=\"r.rs\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-rust-const-fn","tree":{"r.rs":"fn g() {}\nconst F: fn() = g;\n"}}
 {"code":"text(tools.read{path=\"k.json\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-json-object-key","tree":{"k.json":"{\n  \"defs\": {\n    \"tool_call\": {\n      \"$ref\": \"x\"\n    }\n  }\n}\n"}}
+{"code":"text(type(consult))","field":"","form":"probe","helper":"consult","id":"global/type-consult","tree":{"a.txt":"a\n"}}
+{"code":"text(type(decisions))","field":"","form":"probe","helper":"decisions","id":"global/type-decisions","tree":{"a.txt":"a\n"}}
+{"code":"text(type(ask_user))","field":"","form":"probe","helper":"ask_user","id":"global/type-ask_user","tree":{"a.txt":"a\n"}}
+{"code":"text(type(checkpoint))","field":"","form":"probe","helper":"checkpoint","id":"global/type-checkpoint","tree":{"a.txt":"a\n"}}
+{"code":"text(type(rewind))","field":"","form":"probe","helper":"rewind","id":"global/type-rewind","tree":{"a.txt":"a\n"}}
+{"code":"text(type(read_link))","field":"","form":"probe","helper":"read_link","id":"global/type-read_link","tree":{"a.txt":"a\n"}}
+{"code":"text(type(skill))","field":"","form":"probe","helper":"skill","id":"global/type-skill","tree":{"a.txt":"a\n"}}
+{"code":"text(consult{question='q',handoff='h'})","field":"","form":"probe","helper":"consult","id":"global/call-consult","tree":{"a.txt":"a\n"}}
