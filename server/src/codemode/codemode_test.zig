@@ -1678,6 +1678,41 @@ test "codemode: replace_all finds, reads raw and writes through the catalog; rea
     try testing.expect(std.mem.find(u8, r.result.text, "edit_files{paths=") != null);
 }
 
+test "codemode: edit_files names what its paths are when they are not a list of paths" {
+    // The cases of cm_lua_helpers_test.odin:457-458 and the other kinds of data.odin:558-560.
+    const Want = struct { paths: []const u8, head: []const u8 };
+    const cases = [_]Want{
+        .{
+            .paths = "'g1.ts'",
+            .head = "edit_files: paths is text, not a list: take " ++
+                "tools.grep(args,{structured=true}).paths; edit_files{paths=",
+        },
+        .{
+            .paths = "{'g1.ts', x='g2.ts'}",
+            .head = "edit_files: paths mixes list items and keys: give a list of paths; " ++
+                "edit_files{paths=",
+        },
+        .{ .paths = "5", .head = "edit_files: paths is a list of paths, not number; edit_files{" },
+        .{
+            .paths = "true",
+            .head = "edit_files: paths is a list of paths, not boolean; edit_files{",
+        },
+    };
+    for (cases) |case| {
+        var r: Run = .init();
+        defer r.deinit();
+        const source = try r.arena.allocator().print(
+            "text(select(2, pcall(edit_files, {{paths={s}, steps={{{{find='a', with='b'}}}}}})))",
+            .{case.paths},
+        );
+        try r.go(source, r.opts());
+        if (std.mem.find(u8, r.result.text, case.head) == null) {
+            std.debug.print("paths {s}\ngot  {s}\n", .{ case.paths, r.result.text });
+            return error.TestExpectedPathsText;
+        }
+    }
+}
+
 test "codemode stream: reads start while the arguments stream; effects wait; a read after a write runs again" {
     var r: Run = .init();
     defer r.deinit();

@@ -41,8 +41,12 @@ pub const REPLACE_USAGE =
     \\replace_all{find="old", with="new", glob="src/**/*.odin" or glob={"src/**/*.odin","docs/**/*.md"} or paths={...}, regex=false, expect=N, dry=false, kinds={"code"} (or "comment", "string")}
 ;
 pub const EDIT_FILES_USAGE =
-    \\edit_files{paths={"a.txt","b.txt"} or glob="src/**/*.ts", steps={{find="old(", with="new(", regex=false, kinds={"code"}}, {insert="import new_lib", after="^import ", last=true}, {delete="^import old_lib$"}}, expect=N, dry=false}
+    \\edit_files{paths={"a.txt","b.txt"} (a structured grep: r.paths) or glob="src/**/*.ts", steps={{find="old(", with="new(", regex=false, kinds={"code"}}, {insert="import new_lib", after="^import ", last=true}, {delete="^import old_lib$"}}, expect=N, dry=false}
 ;
+
+/// edit_files' refusal of paths with list items and keys, which have no JSON form.
+pub const PATHS_MIXED = "edit_files: paths mixes list items and keys: give a list of paths; " ++
+    EDIT_FILES_USAGE;
 
 pub const Kind = enum(u2) { code, comment, string };
 const KIND_NAMES = [_][]const u8{ "code", "comment", "string" };
@@ -669,12 +673,27 @@ fn listed_paths(
             .{@import("../lua/lib.zig").IPAIRS_TEXT_ERROR},
         ) else try fail(
             arena,
-            "{s}: paths is text, not a list: take tools.grep(args,{{structured=true}}).items; {s}",
+            "{s}: paths is text, not a list: take tools.grep(args,{{structured=true}}).paths; {s}",
             .{ name, usage },
         ),
-        else => return try fail(arena, "{s}: paths is a list of paths; {s}", .{ name, usage }),
+        else => return try fail(
+            arena,
+            "{s}: paths is a list of paths, not {s}; {s}",
+            .{ name, lua_type(paths), usage },
+        ),
     }
     return null;
+}
+
+/// The Lua type name of a decoded argument.
+fn lua_type(v: JsonValue) []const u8 {
+    return switch (v) {
+        .null => "nil",
+        .bool => "boolean",
+        .integer, .float, .number_string => "number",
+        .string => "string",
+        .array, .object => "table",
+    };
 }
 
 fn less_than(_: void, a: []const u8, b: []const u8) bool {
