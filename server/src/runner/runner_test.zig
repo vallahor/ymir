@@ -335,6 +335,24 @@ test "runner: queue/clear publishes queue.updated twice and answers the second s
     try testing.expectEqual(1, count(lines, "\"id\":1,\"result\":{\"seq\":2}}"));
 }
 
+test "runner: session/stats with no counted call reads one call of unknown cost" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    fixture.fake.totals.model = "fake/m";
+    var runner = try fixture.open();
+    defer runner.close();
+    const stats_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/stats\"," ++
+        "\"params\":{\"session\":\"s_1\"}}";
+    const fresh = try send(fixture, &runner, stats_line);
+    defer testing.allocator.free(fresh);
+    try testing.expectEqual(1, count(fresh, "\"known\":0,\"estimates\":0,\"unknown\":1,"));
+    // A call with a reported cost: the counts are the agent's.
+    fixture.fake.totals.reported = 1;
+    const counted = try send(fixture, &runner, stats_line);
+    defer testing.allocator.free(counted);
+    try testing.expectEqual(1, count(counted, "\"known\":1,\"estimates\":0,\"unknown\":0,"));
+}
+
 /// A limit that answers every usage event with `decision`.
 const FakeLimit = struct {
     decision: limit_module.Decision = .@"continue",

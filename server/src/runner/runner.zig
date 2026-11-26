@@ -3683,8 +3683,9 @@ fn stats(runner: *const Runner) protocol.SessionStats {
         .cache_read = cache_read,
         .cache_write = cache_write,
     };
-    if (of.model.len > 0 or saved.has_answers) out.cost_accounting = .{
-        .reported = of.cost - of.estimated + saved.cost.reported,
+    if (of.model.len > 0 or saved.has_answers) out.cost_accounting = accounting_read(.{
+        // The cost holds the estimates: the difference is never below zero.
+        .reported = @max(0, of.cost - of.estimated) + saved.cost.reported,
         .estimated = of.estimated + saved.cost.estimated,
         .known = of.reported +| saved.cost.known,
         .estimates = of.estimates +| saved.cost.estimates,
@@ -3693,8 +3694,29 @@ fn stats(runner: *const Runner) protocol.SessionStats {
         .output_usd = 0,
         .cache_read_usd = 0,
         .cache_write_usd = 0,
-    };
+    });
     return out;
+}
+
+/// The accounting as the session reports it: no counted call, a negative count, or a negative
+/// or non-finite amount reads as one call of unknown cost and nothing else.
+fn accounting_read(of: protocol.CostAccounting) protocol.CostAccounting {
+    const counts_valid = of.known >= 0 and of.estimates >= 0 and of.unknown >= 0 and
+        of.known +| of.estimates +| of.unknown > 0;
+    const amounts_valid = of.reported >= 0 and std.math.isFinite(of.reported) and
+        of.estimated >= 0 and std.math.isFinite(of.estimated);
+    if (counts_valid and amounts_valid) return of;
+    return .{
+        .reported = 0,
+        .estimated = 0,
+        .known = 0,
+        .estimates = 0,
+        .unknown = 1,
+        .input_usd = 0,
+        .output_usd = 0,
+        .cache_read_usd = 0,
+        .cache_write_usd = 0,
+    };
 }
 
 /// The `model` and `x-ymir/state` settings of an agent with a model: JSON values. Not
