@@ -927,7 +927,26 @@ fn ops_of(
             const code = if (args) |value| text_of(value, "code") else "";
             // A script can change files through a call the guide does not see.
             try ops.append(arena, .{ .shell = true });
+            // tests{} and headless{}: test_run's command action names the call, the bash call
+            // after it is the run, and the parse action's report goes to that run.
+            var prev: []const u8 = "";
+            var pending: []const u8 = "";
             for (call.nested) |nested| {
+                defer prev = nested.name;
+                if (eql(nested.name, "test_run")) {
+                    if (std.mem.find(u8, nested.args, "\"command\"") != null) {
+                        pending = try phase_module.test_run_call(arena, nested.args);
+                    } else if (nested.text.len > 0 and ops.items.len > 0 and
+                        ops.items[ops.items.len - 1].declared)
+                    {
+                        const run = &ops.items[ops.items.len - 1];
+                        run.report = nested.text;
+                        // The report decides: a structured call does not raise the run's exit.
+                        if (parse(arena, nested.text)) |value| if (field(value, "ok")) |ok| {
+                            if (ok == .bool and !ok.bool) run.failed = true;
+                        };
+                    }
+                }
                 if (nested.refused) {
                     try ops.append(arena, .{});
                     continue;
@@ -948,6 +967,10 @@ fn ops_of(
                         try phase_module.locations(arena, context.io, nested.text, context.cwd);
                     op.loc = own.loc;
                     op.locs = own.locs;
+                }
+                if (op.kind == .verify and eql(nested.name, "bash") and eql(prev, "test_run")) {
+                    op.declared = true;
+                    op.call = pending;
                 }
                 if (runner) {
                     op.report = nested.text;
@@ -1974,6 +1997,46 @@ test "guide: a failed tests{} run in a script fails at the first place of its ru
     line = try guide.turn(arena, context, batch, false);
     try testing.expectEqualStrings("", line);
     try testing.expectEqual(1, guide.phase.shown.items.len);
+}
+
+// A structured tests{} call does not raise: its report decides the failure (reference
+// guide.odin:264-270), and the failed line comes after the edits.
+test "guide: a test_run report with ok false fails the run before it when the run did not fail" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.zig", .data = "const a = 1;\n" });
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const context: Context = .{ .io = testing.io, .cwd = cwd };
+    // The script's record: test_run's command action, the run, test_run's parse action.
+    const nested = [_]Call{ .{
+        .name = "edit",
+        .args = try arena.print("{{\"path\":\"{s}/src/a.zig\"}}", .{cwd}),
+    }, .{
+        .name = "test_run",
+        .args = "{\"action\":\"command\",\"args\":[\"src\"],\"kind\":\"tests\",\"names\":[]}",
+    }, .{
+        .name = "bash",
+        .args = "{\"command\":\"./test.sh src > /tmp/out/tests-1.txt 2>&1\"}",
+    }, .{
+        .name = "test_run",
+        .args = "{\"action\":\"parse\",\"args\":[\"src\"],\"kind\":\"tests\"}",
+        .text = "{\"ok\":false,\"kind\":\"tests\",\"failed\":1}",
+    } };
+    const batch = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"x\"}", .nested = &nested }};
+    const line = try guide.turn(arena, context, &batch, false);
+    try testing.expectEqual(phase_module.Phase.failed, guide.phase.phase);
+    try testing.expectEqualStrings("tests{packages={\"src\"}}", guide.phase.tests_call);
+    try testing.expectEqualStrings(PREFIX ++ "The verification failed after the edits of " ++
+        "src/a.zig. Next, one call: fix from this output, then rerun the same verification " ++
+        "and the wider one only if it passes:\n<the fix>\nlocal r = steps{{\"tests\", " ++
+        "\"<the project's test command>\"}}\nif not r.ok then text(r) return end\n" ++
+        phase_module.WHY ++ phase_module.WHY_EXPECT ++ ".", line);
 }
 
 test "guide: a failed tests{} report after a passed check is the latest verification" {

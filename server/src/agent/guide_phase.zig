@@ -515,6 +515,41 @@ fn runner_call(
     return out.written();
 }
 
+/// The runners of test_run's `kind` argument.
+const RunnerKind = enum { tests, headless };
+
+/// The tests{} or headless{} call of test_run's command action: tests{packages={...},
+/// names={...}}, each list only when not empty; empty for another kind or arguments that are
+/// not JSON.
+pub fn test_run_call(arena: Allocator, args_json: []const u8) error{OutOfMemory}![]const u8 {
+    const value = std.json.parseFromSliceLeaky(Value, arena, args_json, .{}) catch return "";
+    if (value != .object) return "";
+    const kind_value = value.object.get("kind") orelse return "";
+    if (kind_value != .string) return "";
+    const kind = std.meta.stringToEnum(RunnerKind, kind_value.string) orelse return "";
+    const items = switch (kind) {
+        .tests => "packages",
+        .headless => "scripts",
+    };
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    var written: u32 = 0;
+    w.print("{t}{{", .{kind}) catch return error.OutOfMemory;
+    for ([_][2][]const u8{ .{ "args", items }, .{ "names", "names" } }) |pair| {
+        const list = value.object.get(pair[0]) orelse continue;
+        if (list != .array or list.array.items.len == 0) continue;
+        if (written > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.print("{s}=", .{pair[1]}) catch return error.OutOfMemory;
+        write_lua(arena, w, list, 0) catch |err| switch (err) {
+            error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+            error.TooDeep => return "",
+        };
+        written += 1;
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+    return out.written();
+}
+
 /// A helper call as Lua, NAME{...}; empty when the arguments are not JSON.
 fn lua_call(
     arena: Allocator,

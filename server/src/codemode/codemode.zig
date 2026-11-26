@@ -3172,7 +3172,10 @@ fn record_nested(
     else
         "";
     if (call.helper_query or cancelled) return result;
-    const kept_text = if (result.failed or searched) result.text else "";
+    // test_run's parse action: the guide reads its report (a failed run, the composites).
+    const parse_report = std.mem.eql(u8, name, "test_run") and
+        std.mem.find(u8, args_json, "\"parse\"") != null;
+    const kept_text = if (result.failed or searched or parse_report) result.text else "";
     try nested_record(runner, .{
         .name = owned_name,
         .args_json = args_json,
