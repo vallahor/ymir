@@ -5139,8 +5139,15 @@ fn turn_interrupt(
         }
     }
     if (!runner.busy() or !runner.agent.abort()) {
+        // No turn runs: the stop is no refusal. It ends the continuation, a then-input
+        // starts a turn, and the reply is the seq.
         if (runner.continuation.live()) runner.continuation.invalidate(.Stop);
-        return runner.reply_kind(message.id, .conflict, "nothing to abort: no turn runs");
+        if (has_then) {
+            var id_buffer: [ID_BYTES]u8 = undefined;
+            const user_id = runner.new_id(&id_buffer, "u");
+            try runner.begin_turn(user_id, then.?, .steer, caller.author);
+        }
+        return runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
     }
     try runner.cancel_approval();
     try runner.end_turn(.interrupted, !has_then);
