@@ -89,8 +89,21 @@ pub fn read(
     total: u32,
     lines: []const []const u8,
 ) Writer.Error!void {
+    return read_as(w, path, path, first, total, lines);
+}
+
+/// `read` with the quotes of the path line decided on `quote_by`: a path under a library root
+/// shows as `NAME:REL` but is quoted only when its absolute form needs quotes.
+pub fn read_as(
+    w: *Writer,
+    path: []const u8,
+    quote_by: []const u8,
+    first: u32,
+    total: u32,
+    lines: []const []const u8,
+) Writer.Error!void {
     try w.writeAll("path: ");
-    try cell(w, path);
+    if (needs_quotes(quote_by)) try key(w, path) else try w.writeAll(path);
     if (lines.len == 0) return w.print("\nlines: none of {d}\n", .{total});
     const last = first + @as(u32, @intCast(lines.len)) - 1;
     try w.print(
