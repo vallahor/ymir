@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Query = @import("../workers/query.zig");
+const quote_alloc = @import("../workers/link.zig").quote_alloc;
 const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const Result = @import("../codemode/catalog.zig").Result;
@@ -636,35 +637,12 @@ fn name_refusal(place: Query.Place, io: std.Io, arena: Allocator, name: []const 
         "its runs); its conversation is not readable here", .{name}), .failed = true };
 }
 
-/// The name in double quotes with the escapes of the reference's %q: \" \\ and the C escapes
-/// of control bytes; other bytes stay. The input is bounded by INPUT_BYTES_MAX (parse_args).
+/// The name quoted as the reference's %q quotes it (link.zig quote_write: \" \\, \e and the
+/// C escapes, \u#### for a rune that does not print, \x## for a byte that is not UTF-8). The
+/// input is bounded by INPUT_BYTES_MAX (parse_args).
 fn quoted(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
     assert(name.len <= INPUT_BYTES_MAX);
-    var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(arena, name.len * 4 + 2);
-    out.appendAssumeCapacity('"');
-    for (name) |byte| {
-        const escape: ?u8 = switch (byte) {
-            '"' => '"',
-            '\\' => '\\',
-            0x07 => 'a',
-            0x08 => 'b',
-            0x0c => 'f',
-            '\n' => 'n',
-            '\r' => 'r',
-            '\t' => 't',
-            0x0b => 'v',
-            else => null,
-        };
-        if (escape) |letter| {
-            out.appendSliceAssumeCapacity(&.{ '\\', letter });
-        } else if (byte < 0x20 or byte == 0x7f) {
-            const digits = "0123456789abcdef";
-            out.appendSliceAssumeCapacity(&.{ '\\', 'x', digits[byte >> 4], digits[byte & 0xf] });
-        } else out.appendAssumeCapacity(byte);
-    }
-    out.appendAssumeCapacity('"');
-    return out.items;
+    return quote_alloc(arena, name);
 }
 
 /// Build the declared layout for a project or planner miss; the snapshot has fewer names.
@@ -1748,4 +1726,30 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
         \\{"name":"yw_2","sql":"SELECT 1"}
     , "db: yw_2 is not of your session tree (your session and its runs); " ++
         "its conversation is not readable here");
+}
+
+test "db read: an unknown name is quoted as the reference's %q quotes it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Reference: io.write_quoted_string -> strconv._write_rune (lowercase hex).
+    const cases = [_][2][]const u8{
+        .{ "a\"b", "\"a\\\"b\"" },
+        .{ "a\\b", "\"a\\\\b\"" },
+        .{ "a\tb", "\"a\\tb\"" },
+        .{ "a\x00b", "\"a\\x00b\"" },
+        .{ "a\x7fb", "\"a\\x7fb\"" },
+        .{ "é", "\"é\"" },
+        .{ "a\x1bb", "\"a\\eb\"" },
+        .{ "a\u{85}b", "\"a\\u0085b\"" },
+        .{ "a\u{200b}b", "\"a\\u200bb\"" },
+        .{ "a\u{2028}b", "\"a\\u2028b\"" },
+        .{ "a\u{feff}b", "\"a\\ufeffb\"" },
+        .{ "a\u{e0001}b", "\"a\\U000e0001b\"" },
+        .{ "a\xffb", "\"a\\xffb\"" },
+        .{ "a\xe2\x82", "\"a\\xe2\\x82\"" },
+    };
+    for (cases) |pair| {
+        try testing.expectEqualStrings(pair[1], try quoted(arena, pair[0]));
+    }
 }
