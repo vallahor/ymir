@@ -626,11 +626,42 @@ fn name_refusal(place: Query.Place, io: std.Io, arena: Allocator, name: []const 
         _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
         break true;
     } else false;
-    if (!found) return .{ .text = try arena.print("db: no session or run \"{s}\" in {s} (names: " ++
-        "project, session, planner, an id, or a .db path)", .{ name, local }), .failed = true };
+    if (!found) return .{ .text = try arena.print("db: no session or run {s} in {s} (names: " ++
+        "project, session, planner, an id, or a .db path)", .{ try quoted(arena, name), local }), .failed = true };
     if (Query.valid_id(name) and try Query.tree_id(place, name)) return null;
     return .{ .text = try arena.print("db: {s} is not of your session tree (your session and " ++
         "its runs); its conversation is not readable here", .{name}), .failed = true };
+}
+
+/// The name in double quotes with the escapes of the reference's %q: \" \\ and the C escapes
+/// of control bytes; other bytes stay. The input is bounded by INPUT_BYTES_MAX (parse_args).
+fn quoted(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    assert(name.len <= INPUT_BYTES_MAX);
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, name.len * 4 + 2);
+    out.appendAssumeCapacity('"');
+    for (name) |byte| {
+        const escape: ?u8 = switch (byte) {
+            '"' => '"',
+            '\\' => '\\',
+            0x07 => 'a',
+            0x08 => 'b',
+            0x0c => 'f',
+            '\n' => 'n',
+            '\r' => 'r',
+            '\t' => 't',
+            0x0b => 'v',
+            else => null,
+        };
+        if (escape) |letter| {
+            out.appendSliceAssumeCapacity(&.{ '\\', letter });
+        } else if (byte < 0x20 or byte == 0x7f) {
+            const digits = "0123456789abcdef";
+            out.appendSliceAssumeCapacity(&.{ '\\', 'x', digits[byte >> 4], digits[byte & 0xf] });
+        } else out.appendAssumeCapacity(byte);
+    }
+    out.appendAssumeCapacity('"');
+    return out.items;
 }
 
 /// Build the declared layout for a project or planner miss; the snapshot has fewer names.

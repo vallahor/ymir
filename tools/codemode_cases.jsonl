@@ -631,3 +631,6 @@
 {"code":"local ok,e=pcall(db,{sql=\"ATTACH DATABASE 'x.db' AS y\"}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/bypass/11"}
 {"code":"local ok,e=pcall(db,{sql=\"DELETE FROM run\"}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/bypass/12"}
 {"code":"local ok,e=pcall(db,{sql=\"CREATE TEMP VIEW v AS SELECT * FROM run\"}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/bypass/13"}
+{"code":"local ok,e=pcall(db,{name=\"a\\\"b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/quote"}
+{"code":"local ok,e=pcall(db,{name=\"a\\\\b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/backslash"}
+{"code":"local ok,e=pcall(db,{name=\"a\\9b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/tab"}
