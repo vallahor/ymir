@@ -3712,7 +3712,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     // The pre-run check reads only literal arguments: a computed one meets the gate here.
     if (runner.options.coordination != null) {
-        if (try coordination_refusal(ev, helper, call_json)) |refused| return eval.throw(ev, refused);
+        if (try coordination_refusal(ev, helper, call_json)) |refused| {
+            return eval.throw(ev, refused);
+        }
     }
     const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);

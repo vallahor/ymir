@@ -9437,7 +9437,8 @@ test "runner process: a helper call with computed arguments meets the policy whe
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "yw_1", .agent = .worker });
     defer rig.deinit();
-    rig.policy = "{\"rules\":[{\"deny\":\"spawn * model=p/denied *\"},{\"deny\":\"signal yw_a\"}]}";
+    rig.policy = "{\"rules\":[{\"deny\":\"spawn * model=p/denied *\"}," ++
+        "{\"deny\":\"signal yw_a\"}]}";
     try worker_db.run_put(rig.coordination.db, testing.allocator, &.{
         .id = "yw_1",
         .parent = "sup:s_1",
