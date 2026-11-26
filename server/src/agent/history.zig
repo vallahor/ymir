@@ -242,6 +242,8 @@ fn clone_block(arena: std.mem.Allocator, block: Block) error{OutOfMemory}!Block 
             .id = try arena.dupe(u8, call.id),
             .name = try arena.dupe(u8, call.name),
             .args_json = try arena.dupe(u8, call.args_json),
+            .args_error = try arena.dupe(u8, call.args_error),
+            .args_note = try arena.dupe(u8, call.args_note),
         } },
         .tool_result => |result| blk: {
             const parts = try arena.alloc(types.ResultPart, result.parts.len);

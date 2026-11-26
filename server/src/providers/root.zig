@@ -5,6 +5,7 @@ pub const types = @import("types.zig");
 pub const descriptor = @import("descriptor.zig");
 pub const Framer = @import("sse.zig");
 pub const stream = @import("stream.zig");
+pub const tool_args = @import("tool_args.zig");
 pub const anthropic = @import("anthropic.zig");
 pub const chat = @import("chat.zig");
 pub const responses = @import("responses.zig");
@@ -21,6 +22,7 @@ test {
         descriptor,
         Framer,
         stream,
+        tool_args,
         anthropic,
         chat,
         responses,

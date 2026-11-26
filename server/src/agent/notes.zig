@@ -13,8 +13,6 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const StepState = @import("../workers/planner.zig").StepState;
 
-/// The deepest nesting of call arguments that `check_args` reads again.
-pub const ARGS_DEPTH_MAX: u32 = 64;
 /// A receiver longer than this is not compared: no chain pattern.
 pub const KEY_MAX: usize = 512;
 /// The head of a grep result that a next read may take its path from.
@@ -127,135 +125,6 @@ pub fn join(arena: Allocator, parts: []const []const u8) Allocator.Error![]const
         try out.appendSlice(arena, part);
     }
     return out.items;
-}
-
-// The argument notes.
-
-pub const Args = struct {
-    /// The arguments the tool gets.
-    json: []const u8,
-    /// What was decided about them; "" when nothing.
-    note: []const u8 = "",
-};
-
-/// The arguments of a call as the model streamed them. A key given twice keeps its last
-/// non-empty value (most JSON readers keep the last); when the values differ, the note says so.
-/// Other text goes on as it came.
-pub fn check_args(arena: Allocator, text: []const u8) Allocator.Error!Args {
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len == 0) return .{ .json = text };
-    if (std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{})) |_| {
-        return .{ .json = text };
-    } else |err| switch (err) {
-        error.DuplicateField => {},
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .json = text },
-    }
-    var dups: std.ArrayList([]const u8) = .empty;
-    const value = (try keep_last(arena, trimmed, &dups)) orelse return .{ .json = text };
-    if (value != .object) return .{ .json = text };
-    const json = try std.json.Stringify.valueAlloc(arena, value, .{});
-    if (dups.items.len == 0) return .{ .json = json };
-    var names: std.ArrayList(u8) = .empty;
-    for (dups.items, 0..) |name, index| {
-        for (dups.items[0..index]) |earlier| {
-            if (std.mem.eql(u8, earlier, name)) break;
-        } else {
-            if (names.items.len > 0) try names.appendSlice(arena, ", ");
-            try names.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, name, .{}));
-        }
-    }
-    const note = try arena.print("note: the arguments gave the key {s} more than once with " ++
-        "different values; the last non-empty value was used.", .{names.items});
-    return .{ .json = json, .note = note };
-}
-
-const Frame = struct {
-    value: std.json.Value,
-    /// The key whose value comes next (objects only).
-    key: ?[]const u8 = null,
-};
-
-/// The value of `text` with each key given twice kept once; `dups` gets the keys whose values
-/// differ. Null: not one JSON value, or nested deeper than ARGS_DEPTH_MAX.
-fn keep_last(
-    arena: Allocator,
-    text: []const u8,
-    dups: *std.ArrayList([]const u8),
-) Allocator.Error!?std.json.Value {
-    var scanner: std.json.Scanner = .initCompleteInput(arena, text);
-    var stack: std.ArrayList(Frame) = .empty;
-    // Each token takes at least one byte.
-    for (0..text.len + 1) |_| {
-        const token = scanner.nextAlloc(arena, .alloc_always) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        };
-        var value: std.json.Value = switch (token) {
-            .object_begin, .array_begin => {
-                if (stack.items.len == ARGS_DEPTH_MAX) return null;
-                const empty: std.json.Value = if (token == .object_begin)
-                    .{ .object = .empty }
-                else
-                    .{ .array = .init(arena) };
-                try stack.append(arena, .{ .value = empty });
-                assert(stack.items.len <= ARGS_DEPTH_MAX);
-                continue;
-            },
-            .allocated_string => |string| value: {
-                if (stack.items.len > 0) {
-                    const top = &stack.items[stack.items.len - 1];
-                    if (top.value == .object and top.key == null) {
-                        top.key = string;
-                        continue;
-                    }
-                }
-                break :value .{ .string = string };
-            },
-            .allocated_number => |number| .{ .number_string = number },
-            .true => .{ .bool = true },
-            .false => .{ .bool = false },
-            .null => .null,
-            .object_end, .array_end => (stack.pop() orelse return null).value,
-            else => return null,
-        };
-        if (stack.items.len == 0) {
-            const after = scanner.next() catch return null;
-            return if (after == .end_of_document) value else null;
-        }
-        const top = &stack.items[stack.items.len - 1];
-        switch (top.value) {
-            .array => |*array| {
-                assert(top.key == null);
-                try array.append(value);
-            },
-            .object => |*object| {
-                const key = top.key orelse return null;
-                top.key = null;
-                const entry = try object.getOrPut(arena, key);
-                if (entry.found_existing) {
-                    const old = entry.value_ptr.*;
-                    const old_text = try std.json.Stringify.valueAlloc(arena, old, .{});
-                    const new_text = try std.json.Stringify.valueAlloc(arena, value, .{});
-                    if (!std.mem.eql(u8, old_text, new_text)) try dups.append(arena, key);
-                    if (empty_value(value) and !empty_value(old)) value = old;
-                }
-                entry.value_ptr.* = value;
-            },
-            else => unreachable,
-        }
-    }
-    return null;
-}
-
-fn empty_value(value: std.json.Value) bool {
-    return switch (value) {
-        .null => true,
-        .string => |string| std.mem.trim(u8, string, " \t\r\n").len == 0,
-        .array => |array| array.items.len == 0,
-        .object => |object| object.count() == 0,
-        else => false,
-    };
 }
 
 // The chain hint.
@@ -576,29 +445,6 @@ pub fn sleep_hint(arena: Allocator, command: []const u8, live: u32) Allocator.Er
 // Tests.
 
 const testing = std.testing;
-
-test "notes: a key given twice keeps its last non-empty value, and the note names it once" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const twice = try check_args(arena, "{\"a\":\"x\",\"b\":1,\"a\":\"y\",\"a\":\"z\"}");
-    try testing.expectEqualStrings("{\"a\":\"z\",\"b\":1}", twice.json);
-    try testing.expectEqualStrings("note: the arguments gave the key \"a\" more than once with " ++
-        "different values; the last non-empty value was used.", twice.note);
-    // An empty last value keeps the earlier one.
-    const empty = try check_args(arena, "{\"path\":\"a.txt\",\"path\":\"\"}");
-    try testing.expectEqualStrings("{\"path\":\"a.txt\"}", empty.json);
-    try testing.expect(empty.note.len > 0);
-    // The same value twice: no note; a nested key counts too.
-    const same = try check_args(arena, "{\"a\":1,\"a\":1,\"o\":{\"k\":[1],\"k\":[2]}}");
-    try testing.expectEqualStrings("{\"a\":1,\"o\":{\"k\":[2]}}", same.json);
-    try testing.expectEqualStrings("note: the arguments gave the key \"k\" more than once with " ++
-        "different values; the last non-empty value was used.", same.note);
-    // Valid arguments and text that is not JSON go on as they came.
-    try testing.expectEqualStrings("{\"a\":1}", (try check_args(arena, "{\"a\":1}")).json);
-    try testing.expectEqualStrings("{\"a\":", (try check_args(arena, "{\"a\":")).json);
-    try testing.expectEqualStrings("", (try check_args(arena, "{\"a\":1}")).note);
-}
 
 test "notes: a chain of two direct calls gets its hint once; a batch or an error clears the chain" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

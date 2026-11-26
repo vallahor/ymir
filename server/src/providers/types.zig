@@ -25,6 +25,11 @@ pub const ToolCall = struct {
     name: []const u8,
     /// The arguments as JSON object text; empty means `{}`.
     args_json: []const u8,
+    /// Live only, never saved or sent: why the streamed arguments were not JSON (the call
+    /// does not run; the model gets this text), and what was decided about them (a key
+    /// given twice). "" when nothing.
+    args_error: []const u8 = "",
+    args_note: []const u8 = "",
 };
 
 pub const ToolResult = struct {
