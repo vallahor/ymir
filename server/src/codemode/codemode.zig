@@ -2972,6 +2972,9 @@ fn record_nested(
         }
     }
     if (std.mem.eql(u8, name, "check")) try outcome_check(runner, arena, &result);
+    if (std.mem.eql(u8, name, "test_run")) {
+        try outcome_test_run(runner, arena, call.args_json, &result);
+    }
     const args_json = call.args_json;
     const read = call.effect == .read;
     const wire_details = if (result.wire_details.len > 0)
@@ -3175,6 +3178,91 @@ fn outcome_check(runner: *const Runner, arena: Allocator, result: *Result) Alloc
         try outcome_ctx(runner, arena, result.text);
     if (note.len == 0) return;
     result.text = try std.mem.concat(arena, u8, &.{ result.text, note });
+}
+
+/// The actions of the test_run tool: only parse gives a report.
+const TestRunAction = enum { command, parse, runners };
+
+/// A nested test_run parse's report with the outcome pieces, as its `outcome_note` field: a
+/// pass after a change of the session gets PASS_LINE; a failure gets the source around the
+/// places the report names.
+fn outcome_test_run(
+    runner: *const Runner,
+    arena: Allocator,
+    args_json: []const u8,
+    result: *Result,
+) Allocator.Error!void {
+    if (result.failed) return;
+    const Args = struct { action: []const u8 = "" };
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const args = std.json.parseFromSliceLeaky(Args, arena, args_json, options) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+    if (std.meta.stringToEnum(TestRunAction, args.action) != .parse) return;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, result.text, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+    const fields = switch (parsed) {
+        .object => |object| object,
+        else => return,
+    };
+    const ok = if (fields.get("ok")) |v| v == .bool and v.bool else false;
+    const note = if (ok)
+        (if (outcome_passed(runner)) "\n" ++ outcome_pieces.PASS_LINE else "")
+    else
+        try outcome_ctx(runner, arena, try test_run_places(arena, fields));
+    if (note.len == 0 or !std.mem.endsWith(u8, result.text, "}")) return;
+    const quoted = try std.json.Stringify.valueAlloc(arena, note, .{});
+    const head = result.text[0 .. result.text.len - 1];
+    result.text = try std.mem.concat(arena, u8, &.{ head, ",\"outcome_note\":", quoted, "}" });
+}
+
+/// The places of a test_run report as PATH:LINE lines (each failure's, then its frames'; each
+/// failed script's), then its text.
+fn test_run_places(arena: Allocator, fields: std.json.ObjectMap) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (fields.get("failures")) |failures| if (failures == .array) {
+        for (failures.array.items) |f| {
+            try json_place(arena, &out, f, "path");
+            const frames = json_field(f, "frames") orelse continue;
+            if (frames != .array) continue;
+            for (frames.array.items) |x| try json_place(arena, &out, x, "path");
+        }
+    };
+    if (fields.get("results")) |results| if (results == .array) {
+        for (results.array.items) |x| {
+            const passed = json_field(x, "ok");
+            if (passed != null and passed.? == .bool and passed.?.bool) continue;
+            try json_place(arena, &out, x, "script");
+        }
+    };
+    if (fields.get("text")) |t| if (t == .string) try out.appendSlice(arena, t.string);
+    return out.items;
+}
+
+fn json_field(v: std.json.Value, name: []const u8) ?std.json.Value {
+    return switch (v) {
+        .object => |object| object.get(name),
+        else => null,
+    };
+}
+
+/// "PATH:LINE\n" of an object's `path_field` and `line`, when both are set.
+fn json_place(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    v: std.json.Value,
+    path_field: []const u8,
+) Allocator.Error!void {
+    const path = json_field(v, path_field) orelse return;
+    const line = json_field(v, "line") orelse return;
+    if (path != .string or path.string.len == 0) return;
+    if (line != .integer or line.integer <= 0) return;
+    try out.print(arena, "{s}:{d}\n", .{ path.string, line.integer });
 }
 
 /// The outcome of a check tool's details (`checks/Check.zig`).
@@ -3593,6 +3681,7 @@ fn step_runners(ev: *Eval, config: *const checks_config.Config) LuaFailure!check
 
 /// The runner lookup is local. Record its failed command request in the summary only.
 fn helper_tool_error(ev: *Eval, source: helpers.ToolErrorSource, text: []const u8) LuaFailure {
+    if (source == .test_run_call) return tool_error(ev, "test_run", text);
     if (source == .test_run) {
         const runner = runner_of(ev);
         if (runner.calls.items.len < runner.options.calls_max) try runner.calls.append(

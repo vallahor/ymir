@@ -251,6 +251,53 @@ pub fn claim(
     arena: Allocator,
     command: []const u8,
 ) Allocator.Error!?[]const u8 {
+    const taken = (try take(link, arena, command)) orelse return null;
+    const rc = try checks_config.shell_quote(arena, try arena.print("{s}.rc", .{taken.log}));
+    const log = try checks_config.shell_quote(arena, taken.log);
+    // The bash output is the tests{} log (03 B4): the run's log and exit, else its own run.
+    return try arena.print(
+        "while [ ! -f {s} ] && kill -0 {d} 2>/dev/null; do sleep 0.05; done; " ++
+            "if [ -f {s} ]; then cat {s}; exit \"$(cat {s})\"; else {s}; fi",
+        .{ rc, taken.pid, rc, log, rc, command },
+    );
+}
+
+/// The test_run command of runner command `key` with its log `log` (`direct`: its own
+/// command): when the speculative run is the same command on the same tree, the command that
+/// takes its result (in `arena`). It waits for the run's exit while its shell lives, then
+/// copies the run's log and exit file to `log` and `log.rc`; a run that died with no exit runs
+/// `direct`. Null: no claim; any other speculative run ends.
+pub fn claim_log(
+    link: Link,
+    arena: Allocator,
+    key: []const u8,
+    log: []const u8,
+    direct: []const u8,
+) Allocator.Error!?[]const u8 {
+    const taken = (try take(link, arena, key)) orelse return null;
+    const rc = try checks_config.shell_quote(arena, try arena.print("{s}.rc", .{taken.log}));
+    return try arena.print(
+        "while [ ! -f {s} ] && kill -0 {d} 2>/dev/null; do sleep 0.05; done; " ++
+            "if [ -f {s} ]; then cp {s} {s} && cp {s} {s}; else {s}; fi",
+        .{
+            rc,
+            taken.pid,
+            rc,
+            try checks_config.shell_quote(arena, taken.log),
+            try checks_config.shell_quote(arena, log),
+            rc,
+            try checks_config.shell_quote(arena, try arena.print("{s}.rc", .{log})),
+            direct,
+        },
+    );
+}
+
+/// A claimed speculative run: its shell's pid and its log (in the claim's arena).
+const Taken = struct { pid: i32, log: []const u8 };
+
+/// The speculative run of `command` on this tree, which the state then forgets (its job ends by
+/// itself). Null: none, or it ended with no exit file; any other run ends.
+fn take(link: Link, arena: Allocator, command: []const u8) Allocator.Error!?Taken {
     const spec = link.state;
     spec.join(link.io);
     spec.lock(link.io);
@@ -283,16 +330,9 @@ pub fn claim(
         try drop_locked(link, arena);
         return null;
     }
-    const rc = try checks_config.shell_quote(arena, rc_path);
-    const log = try checks_config.shell_quote(arena, spec.log);
-    // The bash output is the tests{} log (03 B4): the run's log and exit, else its own run.
-    const claimed = try arena.print(
-        "while [ ! -f {s} ] && kill -0 {d} 2>/dev/null; do sleep 0.05; done; " ++
-            "if [ -f {s} ]; then cat {s}; exit \"$(cat {s})\"; else {s}; fi",
-        .{ rc, spec.pid, rc, log, rc, command },
-    );
+    const taken: Taken = .{ .pid = spec.pid, .log = try arena.dupe(u8, spec.log) };
     spec.forget(link.gpa); // claimed: its job ends by itself
-    return claimed;
+    return taken;
 }
 
 /// Ends the speculative run after the start's thread: see `drop_locked`.

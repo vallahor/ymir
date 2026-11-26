@@ -105,6 +105,8 @@ const Fake = struct {
     process: bool = false,
     calls: std.ArrayList(u8) = .empty,
     results: std.ArrayList(Result) = .empty,
+    /// The last call was a test_run command: the next bash runs its command.
+    after_command: bool = false,
 
     fn catalog(fake: *Fake) catalog_module.Catalog {
         return .{ .context = fake, .vtable = &.{ .list = list, .start = start, .wait = wait } };
@@ -127,10 +129,17 @@ const Fake = struct {
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
         const number = fake.results.items.len + 1;
-        const result = if (fake.process and std.mem.eql(u8, name, "bash"))
+        const test_run = std.mem.eql(u8, name, "test_run");
+        const bash = std.mem.eql(u8, name, "bash");
+        const result = if (fake.process and test_run)
+            process_test_run(args_json)
+        else if (fake.process and bash and fake.after_command)
+            BUILT
+        else if (fake.process and bash)
             try process_answer(fake.arena, args_json)
         else
             try answer(fake.arena, name, args_json, number, structured, fake.files);
+        fake.after_command = fake.process and test_run and has(args_json, "\"command\"");
         const id: CallId = @fromBackingInt(@intCast(fake.results.items.len));
         try fake.results.append(fake.arena, result);
         return id;
@@ -359,6 +368,30 @@ const PROCESS_SPILL =
     \\@@ymir-gate 3 command - names
     \\checking
 ;
+
+/// The bash reply of process_test.odin to a command it has no case for.
+const BUILT: Result = .{
+    .text = "built",
+    .details_json = "{\"exit\":0,\"ms\":40,\"lines\":1,\"tail\":\"built\"}",
+};
+
+/// The test_run replies of process_test.odin: the runners, a command, a parse that finds no
+/// log, and the report of a failed run.
+fn process_test_run(args: []const u8) Result {
+    if (has(args, "\"runners\"")) return .{
+        .text = "{\"tests\":\"./test.sh\",\"headless\":\"sh tools/headless_check.sh\",\"gate\":" ++
+            "[\"./build.sh\",\"tests\",\"sh tools/names_check.sh\"]}",
+    };
+    if (has(args, "\"command\"")) return .{
+        .text = "{\"command\":\"./test.sh pkg\",\"timeout\":60,\"log\":\"/tmp/t.log\"}",
+    };
+    if (has(args, "noparse")) return .{ .text = "no log at /tmp/t.log", .failed = true };
+    return .{
+        .text = "{\"ok\":false,\"passed\":3,\"failed\":1,\"exit_code\":1,\"log\":\"/tmp/t.log\"," ++
+            "\"failures\":[{\"name\":\"t1\"},{\"name\":\"t2\",\"frames\":[\"f\"]}],\"leaks\":[]," ++
+            "\"text\":\"FAIL t1\\nmore detail\"}",
+    };
+}
 
 /// Bash replies from process_test.odin. A completed call can report a nonzero exit.
 fn process_answer(arena: Allocator, args: []const u8) Allocator.Error!Result {
@@ -886,6 +919,19 @@ fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
     return out;
 }
 
+/// The tools and the host tool test_run.
+fn with_test_run(arena: Allocator, tools: []const Tool) Allocator.Error![]const Tool {
+    const out = try arena.alloc(Tool, tools.len + 1);
+    @memcpy(out[0..tools.len], tools);
+    out[tools.len] = .{
+        .name = "test_run",
+        .description = "",
+        .schema_json = "{}",
+        .effect = effect_of("test_run"),
+    };
+    return out;
+}
+
 /// A case passes only with the recorded text and calls; there is no other outcome.
 fn case_passes(row: Row, text: []const u8, calls: []const u8) bool {
     return std.mem.eql(u8, row.text, text) and std.mem.eql(u8, row.calls, calls);
@@ -933,6 +979,8 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             .files = row.files,
         };
         fake.process = number >= 57 and number <= 59;
+        // The host of process_test.odin also has the tool test_run.
+        if (fake.process) fake.tools = try with_test_run(arena, fake.tools);
         var desk: Desk = .{ .fake = &fake };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(
@@ -1055,10 +1103,29 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    // tests{} makes the reference calls: test_run command, bash, test_run parse.
+    var process: Fake = .{ .arena = arena, .tools = try tools_of(arena, ""), .process = true };
+    process.tools = try with_test_run(arena, process.tools);
+    var process_desk: Desk = .{ .fake = &process };
+    const tests_result = try codemode.run(
+        testing.allocator,
+        arena,
+        process.catalog(),
+        "pcall(tests, {packages={'src'}, names={'t1'}})",
+        golden_options(&stop, &process_desk),
+    );
+    const records = tests_result.nested;
+    try testing.expectEqual(@as(usize, 3), records.len);
+    try testing.expectEqualStrings("test_run", records[0].name);
+    try testing.expect(std.mem.find(u8, records[0].args_json, "\"action\":\"command\"") != null);
+    try testing.expectEqualStrings("bash", records[1].name);
+    try testing.expectEqualStrings("test_run", records[2].name);
+    try testing.expect(std.mem.find(u8, records[2].args_json, "\"action\":\"parse\"") != null);
+
     var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
     var desk: Desk = .{ .fake = &fake };
-    var stop: std.atomic.Value(bool) = .init(false);
-    const code = "tests{packages={'src'}, names={'t1'}} gate{job = 'g2'} gate{job = 'g1'}";
+    const code = "gate{job = 'g2'} gate{job = 'g1'}";
     const result = try codemode.run(
         testing.allocator,
         arena,
@@ -1067,30 +1134,15 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
         golden_options(&stop, &desk),
     );
     const nested = result.nested;
-    try testing.expectEqual(@as(usize, 3), nested.len);
-    // tests{} records its packages and names, its report, the runner's command and the text of
-    // its failed bash call.
-    try testing.expectEqualStrings("tests", nested[0].name);
-    try testing.expectEqualStrings(
-        "{\"packages\":[\"src\"],\"names\":[\"t1\"]}",
-        nested[0].args_json,
-    );
-    try testing.expectEqualStrings(
-        "{\"ok\":false,\"failures\":[{\"name\":\"t1\",\"pkg\":\"\",\"path\":\"\",\"line\":0,\"me" ++
-            "ssage\":\"FAIL t1\",\"log_excerpt\":\"FAIL t1\",\"finished\":false,\"frames\":[]}]," ++
-            "\"command\":\"./test.sh src\",\"output\":\"FAIL t1\\nmore detail\"}",
-        nested[0].text,
-    );
-    // A failed run is a failed call.
-    try testing.expect(nested[0].failed);
+    try testing.expectEqual(@as(usize, 2), nested.len);
     // A gate job that still runs is marked running and is no failure.
-    try testing.expectEqualStrings("gate", nested[1].name);
-    try testing.expectEqualStrings("{\"running\":true}", nested[1].args_json);
-    try testing.expect(!nested[1].failed);
+    try testing.expectEqualStrings("gate", nested[0].name);
+    try testing.expectEqualStrings("{\"running\":true}", nested[0].args_json);
+    try testing.expect(!nested[0].failed);
     // A gate job that ended keeps its text and its outcome.
-    try testing.expectEqualStrings("{}", nested[2].args_json);
-    try testing.expect(std.mem.startsWith(u8, nested[2].text, "gate: FAIL at tests"));
-    try testing.expect(nested[2].failed);
+    try testing.expectEqualStrings("{}", nested[1].args_json);
+    try testing.expect(std.mem.startsWith(u8, nested[1].text, "gate: FAIL at tests"));
+    try testing.expect(nested[1].failed);
 }
 
 fn run_desk(arena: Allocator, code: []const u8) ![]const u8 {
@@ -1168,7 +1220,10 @@ test "codemode vm_golden: a gate marker does not grant a read of the named path"
         code,
         golden_options(&stop, &desk),
     );
-    try testing.expect(has(result.text, "FAIL 1 of 1 tests\nt1: FAIL t1"));
+    try testing.expect(has(
+        result.text,
+        "FAIL 1 of 1 tests\ntests: exit 1, no test result: FAIL t1",
+    ));
     try testing.expect(!has(result.text, "t9"));
     try testing.expect(std.mem.find(u8, fake.calls.items, "/tmp/g4.log") == null);
     // The log stays in the spill folder: gate removes nothing.

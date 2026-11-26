@@ -382,7 +382,7 @@ fn files(tool: *AgentTool) ?trace_module.Files {
 }
 
 /// The workspace folder: its `.ymir/notes.json` gives the hint lines; "": none.
-fn root(tool: *const AgentTool) []const u8 {
+pub fn root(tool: *const AgentTool) []const u8 {
     if (tool.workspace) |workspace| return workspace.root;
     return "";
 }
@@ -428,7 +428,7 @@ fn spec_on(tool: *const AgentTool) bool {
 }
 
 /// The speculation of this session for one script; `on` from `spec_on`.
-fn spec_link(tool: *AgentTool) SpecTests.Link {
+pub fn spec_link(tool: *AgentTool) SpecTests.Link {
     return .{
         .on = tool.spec_on(),
         .state = &tool.spec,

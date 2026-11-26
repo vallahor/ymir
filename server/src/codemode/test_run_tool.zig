@@ -1,0 +1,844 @@
+//! The host tool test_run: the data side of tests{} and headless{}. Action `command` gives the
+//! shell command of the project's runner (checks.json "runners"), which the script runs with
+//! tools.bash (its lock, time limit and cancel); action `parse` reads that run's log and gives
+//! the report as JSON; action `runners` gives each runner's bare command and the gate list
+//! (steps{}, gate{}). A script calls it; the model's tool list does not hold it.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const catalog_module = @import("catalog.zig");
+const checks_config = @import("checks_config.zig");
+const lua_parsers = @import("lua_parsers.zig");
+const test_report = @import("test_report.zig");
+const test_context = @import("test_context.zig");
+const helpers = @import("helpers.zig");
+const red_green = @import("../workers/red_green.zig");
+const SpecTests = @import("SpecTests.zig");
+const spill_module = @import("../harness/spill.zig");
+
+pub const NAME = "test_run";
+
+pub const DESCRIPTION = "Data side of the tests{} and headless{} helpers: action command gives " ++
+    "{command, log, timeout} for the project's runner (checks.json runners); action parse " ++
+    "reads that log and returns the report JSON; action runners gives each runner's bare " ++
+    "command and the checks.json gate list (steps{}, gate{}). Use the helpers.";
+
+pub const SCHEMA = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":" ++
+    "{\"type\":\"string\",\"enum\":[\"command\",\"parse\",\"runners\"]},\"kind\":{\"type\":" ++
+    "\"string\",\"enum\":[\"tests\",\"headless\"]},\"args\":{\"type\":\"array\",\"items\":" ++
+    "{\"type\":\"string\"},\"description\":\"packages or scripts\"},\"names\":{\"type\":" ++
+    "\"array\",\"items\":{\"type\":\"string\"},\"description\":\"test names\"},\"seconds\":" ++
+    "{\"type\":\"integer\"},\"log\":{\"type\":\"string\",\"description\":\"parse: the " ++
+    "command's log\"},\"stopped\":{\"type\":\"string\",\"description\":\"parse: the " ++
+    "command's error when it timed out or was cancelled\"}}}";
+
+/// Listed: a script may call tools.test_run; only the codemode catalog has it. Not a read: a
+/// command call can take the speculative run's job.
+pub const TOOL: catalog_module.Tool = .{
+    .name = NAME,
+    .description = DESCRIPTION,
+    .schema_json = SCHEMA,
+    .effect = .process,
+};
+
+/// The time limit of a runner command with no seconds and no runner timeout.
+pub const TESTS_TIMEOUT_S: i64 = 1800;
+pub const HEADLESS_TIMEOUT_S: i64 = 900;
+
+pub const NOT_JSON = "test_run: the arguments are not JSON";
+pub const KIND_REFUSAL = "test_run: kind is \"tests\" or \"headless\"";
+
+pub const ACTION_REFUSAL = "test_run: action is \"command\" or \"parse\"";
+pub const NO_LOG_FOLDER = "test_run: no private folder for the log";
+pub const NOT_A_LOG = "test_run: log is not a test_run log";
+
+const Action = enum { runners, command, parse };
+
+/// What one call reads: the session's checks (read again from their files), its spill folder
+/// and its speculative tests{}.
+pub const Context = struct {
+    io: std.Io,
+    checks: checks_config.Config,
+    /// The session's private spill folder; "": none.
+    log_dir: []const u8,
+    /// The session's speculative tests{}; null: none.
+    spec: ?SpecTests.Link = null,
+    /// The project's root: parse resolves paths and reads sources under it; "": none.
+    root: []const u8 = "",
+    /// The catalog below this tool: a cached pass runs its check tool. Null: no check.
+    inner: ?catalog_module.Catalog = null,
+    /// The call's stop, for the check call.
+    stop: ?*const std.atomic.Value(bool) = null,
+    /// The worker's coordination: parse records each run for red-green evidence.
+    coordination: ?helpers.Coordination = null,
+};
+
+const Fields = ?std.json.ObjectMap;
+
+/// One test_run call with `args_json`. The result text is the JSON answer; a refusal fails with
+/// its text.
+pub fn call(
+    arena: Allocator,
+    context: Context,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return refused(NOT_JSON),
+        };
+    const fields: Fields = switch (parsed) {
+        .object => |object| object,
+        else => null,
+    };
+    const action = std.meta.stringToEnum(Action, text_of(fields, "action"));
+    const kind = std.meta.stringToEnum(checks_config.Kind, text_of(fields, "kind"));
+    // A tests command call, whatever its answer: the edits before it need no speculative run.
+    if (context.spec) |link| {
+        if (action == .command and kind == .tests) link.state.note_tested(link.io);
+    }
+    const checks = try context.checks.reread(arena);
+    if (action == .runners) return .{ .text = try runners_json(arena, checks) };
+    const k = kind orelse return refused(KIND_REFUSAL);
+    const r = checks.runner(@tagName(k)) orelse return refused(try arena.print(
+        "test_run: the project has no {s} runner in .ymir/checks.json: run the project's own " ++
+            "test command with bash. A runner can be added there{s} (formats: {s}).",
+        .{
+            @tagName(k),
+            if (k == .tests) try checks.example(arena) else "",
+            try lua_parsers.format_names(arena, checks.parsers),
+        },
+    ));
+    const format = format_of(k, r);
+    if (std.meta.stringToEnum(test_report.Format, format) == null and
+        checks.parser(format) == null)
+    {
+        return refused(try arena.print("test_run: runner {t}: unknown format {s} ({s})", .{
+            k,
+            try quoted(arena, format),
+            try lua_parsers.format_names(arena, checks.parsers),
+        }));
+    }
+    const items = try list_of(arena, fields, "args");
+    // A package named as its path is the same package: "src/agent/" with dirs ["src/{arg}"].
+    if (k == .tests) for (items) |*item| {
+        item.* = runner_item(r.dirs, item.*);
+    };
+    const names = try list_of(arena, fields, "names");
+    const a = action orelse return refused(ACTION_REFUSAL);
+    return switch (a) {
+        .runners => .{ .text = try runners_json(arena, checks) },
+        .command => command(arena, context, k, r, items, names, int_of(fields, "seconds")),
+        .parse => parse(arena, context, .{
+            .kind = k,
+            .format = format,
+            .runner = r,
+            .parsers = checks.parsers,
+            .log = text_of(fields, "log"),
+            .items = items,
+            .names = names,
+            .command = try checks_config.words(arena, r, items, names),
+            .stopped = text_of(fields, "stopped"),
+        }),
+    };
+}
+
+/// The runner's shell command for `items` and `names`: its output goes to a new log in the
+/// spill folder, its exit to the log's `.rc`. A tests command takes the speculative run of the
+/// same command on the same tree.
+fn command(
+    arena: Allocator,
+    context: Context,
+    kind: checks_config.Kind,
+    r: *const checks_config.Runner,
+    items: []const []const u8,
+    names: []const []const u8,
+    seconds: i64,
+) Allocator.Error!catalog_module.Result {
+    if (context.log_dir.len == 0) return refused(NO_LOG_FOLDER);
+    var spill: spill_module.Spill = .{ .io = context.io, .dir = context.log_dir };
+    const log = (try spill.path(arena, @tagName(kind))) orelse return refused(NO_LOG_FOLDER);
+    // The empty log (0600, its folder made) before the shell writes it: the redirect keeps it.
+    if (!try spill.write_at(arena, log, "")) std.log.debug("test_run: no log file {s}", .{log});
+    var timeout: i64 = seconds;
+    if (timeout <= 0) timeout = r.timeout_s;
+    if (timeout <= 0) timeout = switch (kind) {
+        .tests => TESTS_TIMEOUT_S,
+        .headless => HEADLESS_TIMEOUT_S,
+    };
+    const key = try checks_config.words(arena, r, items, names);
+    var shell: []const u8 = try arena.print("{s} > {s} 2>&1; echo $? > {s}", .{
+        key,
+        try checks_config.shell_quote(arena, log),
+        try checks_config.shell_quote(arena, try arena.print("{s}.rc", .{log})),
+    });
+    if (kind == .tests) {
+        if (context.spec) |link| {
+            if (try SpecTests.claim_log(link, arena, key, log, shell)) |claimed| shell = claimed;
+            if (link.on) try link.state.set_last(link.gpa, link.io, key, timeout);
+        }
+    }
+    assert(timeout > 0);
+    const answer = "{{\"command\":{s},\"log\":{s},\"timeout\":{d},\"key\":{s}}}";
+    return .{ .text = try arena.print(answer, .{
+        try quoted(arena, shell),
+        try quoted(arena, log),
+        timeout,
+        try quoted(arena, key),
+    }) };
+}
+
+/// The bytes of a log that parse reads.
+const LOG_BYTES_MAX: u32 = 64 * 1024 * 1024;
+/// The bytes of an exit file that parse reads.
+const RC_BYTES_MAX: u32 = 64;
+
+/// What parse reads besides the log's files.
+const ParseArgs = struct {
+    kind: checks_config.Kind,
+    format: []const u8,
+    runner: *const checks_config.Runner,
+    parsers: []const checks_config.Parser,
+    /// The log of a command action: its `.rc` holds the exit.
+    log: []const u8,
+    /// The packages or scripts, each as the runner names it.
+    items: []const []const u8,
+    /// The test name filter.
+    names: []const []const u8,
+    /// The runner's words: the not_ran text names them.
+    command: []const u8,
+    /// The bash call's error when the run did not end by itself ("... timed out after N s").
+    stopped: []const u8,
+};
+
+/// The word for a log that cannot be read, as the reference reader names its error: a general
+/// error by its name, any other error by its errno name.
+fn read_error_word(err: std.Io.Dir.ReadFileAllocError) []const u8 {
+    return switch (err) {
+        error.FileNotFound => "Not_Exist",
+        error.AccessDenied, error.PermissionDenied => "Permission_Denied",
+        error.IsDir => "EISDIR",
+        error.NotDir => "ENOTDIR",
+        error.NameTooLong => "ENAMETOOLONG",
+        error.SymLinkLoop => "ELOOP",
+        error.StreamTooLong => "EFBIG",
+        error.OutOfMemory => "ENOMEM",
+        else => "EIO",
+    };
+}
+
+/// The report of the run whose log is `args.log` as JSON: only a log of this session's spill
+/// folder. A log with no exit file is a run that did not end by itself.
+fn parse(
+    arena: Allocator,
+    context: Context,
+    args: ParseArgs,
+) Allocator.Error!catalog_module.Result {
+    if (!is_log_of(context.log_dir, args.log)) return refused(NOT_A_LOG);
+    const cwd = std.Io.Dir.cwd();
+    const limit: std.Io.Limit = .limited(LOG_BYTES_MAX);
+    const output = cwd.readFileAlloc(context.io, args.log, arena, limit) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |e| return refused(
+                try arena.print("test_run: {s}: {s}", .{ args.log, read_error_word(e) }),
+            ),
+        };
+    var exit_code: i64 = -1;
+    var timed_out = true;
+    const rc_path = try arena.print("{s}.rc", .{args.log});
+    if (cwd.readFileAlloc(context.io, rc_path, arena, .limited(RC_BYTES_MAX))) |rc| {
+        const digits = std.mem.trim(u8, rc, " \t\r\n");
+        if (std.fmt.parseInt(i64, digits, 10)) |n| {
+            exit_code = n;
+            timed_out = false;
+        } else |_| {}
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {}, // no exit file: the run did not end by itself
+    }
+    var input = output;
+    const r = args.runner;
+    if (std.mem.eql(u8, args.format, "junit") and r.report.len > 0) {
+        const path = if (std.fs.path.isAbsolute(r.report))
+            r.report
+        else
+            try arena.print("{s}/{s}", .{ context.root, r.report });
+        if (cwd.readFileAlloc(context.io, path, arena, limit)) |x| {
+            input = x;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {}, // no report file: the log is the input
+        }
+    }
+    var report = try lua_parsers.parse(arena, args.parsers, args.format, input, .{
+        .io = context.io,
+    });
+    if (timed_out) report.timed_out = true;
+    const root = context.root;
+    if (args.kind == .headless) try test_context.headless_enrich(arena, context.io, root, &report);
+    // Without a project root there is no project side: the parser's own frames stay.
+    if (root.len > 0) {
+        const real_root = cwd.realPathFileAlloc(context.io, root, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => root,
+        };
+        const items = args.items;
+        try test_context.resolve_paths(arena, context.io, root, real_root, &report, r.dirs, items);
+        const failures = try arena.dupe(test_report.Failure, report.failures);
+        try test_context.enrich(arena, context.io, root, real_root, r.dirs, items, failures);
+        try test_context.add_commits(arena, context.io, root, failures);
+        report.failures = failures;
+    }
+    if (args.kind == .tests and report.cached > 0) {
+        const cached = if (report.cached_items.len > 0) report.cached_items else args.items;
+        try cached_check(arena, context, r.dirs, cached, &report);
+    }
+    if (exit_code != 0 and report.failed == 0 and report.failures.len == 0) {
+        const cause: []const u8 = if (!timed_out)
+            ""
+        else if (std.mem.find(u8, args.stopped, "timed out") != null)
+            test_report.TIMED_OUT
+        else
+            test_report.INTERRUPTED;
+        report = try test_report.without_result(
+            arena,
+            report,
+            args.kind,
+            exit_code,
+            cause,
+            args.command,
+            output,
+        );
+    }
+    const odin = std.meta.stringToEnum(test_report.Format, args.format) == .odin;
+    if (args.kind == .tests and odin) {
+        try test_context.runs_check(
+            arena,
+            context.io,
+            root,
+            r.dirs,
+            args.items,
+            args.names,
+            exit_code,
+            &report,
+        );
+    }
+    const ok = exit_code == 0 and report.failed == 0 and report.failures.len == 0;
+    // A filter that matched no test ran nothing: no red of it.
+    var no_match = false;
+    for (report.failures) |f| {
+        if (std.mem.eql(u8, f.name, test_report.NO_MATCH)) no_match = true;
+    }
+    if (!no_match) try test_record(arena, context, args, report, ok, exit_code);
+    return .{ .text = try report_json(arena, report, ok, args.kind, args.log, exit_code) };
+}
+
+/// The project's check of the cached packages' dirs: each error is a "build" failure.
+fn cached_check(
+    arena: Allocator,
+    context: Context,
+    dirs: []const []const u8,
+    names: []const []const u8,
+    report: *test_report.Report,
+) Allocator.Error!void {
+    const inner = context.inner orelse return;
+    const stop = context.stop orelse return;
+    if (inner.find("check") == null) return;
+    const root = std.mem.trimEnd(u8, context.root, "/");
+    if (root.len == 0) return;
+    const cached = try test_context.cached_dirs(arena, context.io, root, dirs, names);
+    if (cached.paths.len == 0) return;
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .paths = cached.paths }, .{});
+    const id = inner.start_with("check", args, .{ .structured = true }, stop) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+    const result = try inner.wait(id, arena);
+    try test_context.cached_failures(arena, root, cached, result.text, report);
+}
+
+/// A worker's run in its red-green history.
+fn test_record(
+    arena: Allocator,
+    context: Context,
+    args: ParseArgs,
+    report: test_report.Report,
+    ok: bool,
+    exit_code: i64,
+) Allocator.Error!void {
+    const coordination = context.coordination orelse return;
+    const record = coordination.test_record orelse return;
+    const failed = try arena.alloc([]const u8, report.failures.len);
+    for (report.failures, failed) |f, *id| id.* = try red_green.failure_id(arena, f.pkg, f.name);
+    try record(coordination.context, arena, .{
+        .kind = switch (args.kind) {
+            .tests => .tests,
+            .headless => .headless,
+        },
+        .items = args.items,
+        .names = args.names,
+        .ok = ok,
+        .exit = exit_code,
+        .passed = report.passed,
+        .failed = failed,
+    });
+}
+
+/// The failures (and scripts, leaks) the JSON report lists at most.
+const JSON_FAILURES_MAX: u32 = 30;
+/// The bytes of the JSON report at most: a cut would break the JSON.
+const JSON_BYTES_MAX: u32 = 11_000;
+/// The excerpt limits, from the whole to none.
+const EXCERPT_LIMITS = [_]u32{ 1200, 300, 0 };
+
+/// How much of a report the JSON keeps: the frames and commits, the bodies, the whole text.
+const Detail = enum(u2) { all, no_frames, no_bodies, first_line };
+
+/// The report as one JSON object of at most JSON_BYTES_MAX bytes. Past it, before a failure is
+/// dropped: the frames and commits go, then the bodies, then the text keeps its first line;
+/// then the list halves, then the excerpts shrink.
+fn report_json(
+    arena: Allocator,
+    report: test_report.Report,
+    ok: bool,
+    kind: checks_config.Kind,
+    log: []const u8,
+    exit_code: i64,
+) Allocator.Error![]const u8 {
+    var out: []const u8 = "";
+    for (EXCERPT_LIMITS) |limit| {
+        var count: u32 = JSON_FAILURES_MAX;
+        while (count >= 1) : (count /= 2) {
+            for (std.enums.values(Detail)) |detail| {
+                out = try json_with(arena, report, ok, kind, log, exit_code, .{
+                    .limit = limit,
+                    .count = count,
+                    .detail = detail,
+                });
+                if (out.len <= JSON_BYTES_MAX) return out;
+            }
+        }
+    }
+    return out;
+}
+
+const Cut = struct { limit: u32, count: u32, detail: Detail };
+
+/// `s` in at most `limit` bytes, not inside a UTF-8 sequence.
+fn cut(s: []const u8, limit: u32) []const u8 {
+    if (s.len <= limit) return s;
+    var n: usize = limit;
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return s[0..n];
+}
+
+fn json_with(
+    arena: Allocator,
+    report: test_report.Report,
+    ok: bool,
+    kind: checks_config.Kind,
+    log: []const u8,
+    exit_code: i64,
+    shape: Cut,
+) Allocator.Error![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.print(arena, "{{\"ok\":{},\"kind\":\"{t}\",\"passed\":{d},\"failed\":{d}," ++
+        "\"skipped\":{d},\"cached\":{d},\"timed_out\":{},\"exit_code\":{d}", .{
+        ok,
+        kind,
+        report.passed,
+        report.failed,
+        report.skipped,
+        report.cached,
+        report.timed_out,
+        exit_code,
+    });
+    // Packages that passed with no test count printed: passed=0 then is no "nothing ran".
+    if (report.ok_uncounted > 0) try b.print(arena, ",\"uncounted\":{d}", .{report.ok_uncounted});
+    if (report.not_ran.len > 0) {
+        try b.print(arena, ",\"not_ran\":{s}", .{try quoted(arena, report.not_ran)});
+    }
+    // ran: the tests this call ran (cached ones passed before and did not run again).
+    const ran = @as(i64, report.passed) - report.cached_tests + report.failed;
+    try b.print(arena, ",\"ran\":{d}", .{ran});
+    if (report.cached_tests > 0) {
+        try b.print(arena, ",\"cached_tests\":{d}", .{report.cached_tests});
+    }
+    if (kind == .headless) {
+        try b.appendSlice(arena, ",\"results\":[");
+        for (report.scripts[0..@min(report.scripts.len, shape.count)], 0..) |x, i| {
+            if (i > 0) try b.append(arena, ',');
+            try b.print(arena, "{{\"script\":{s},\"ok\":{},\"step\":{s},\"line\":{d}," ++
+                "\"expected\":{s},\"got\":{s},\"screenshot\":{s}}}", .{
+                try quoted(arena, x.script),
+                x.ok,
+                try quoted(arena, x.step),
+                x.line,
+                try quoted(arena, x.expected),
+                try quoted(arena, cut(x.got, @max(shape.limit, 200))),
+                try quoted(arena, x.screenshot),
+            });
+        }
+        try b.append(arena, ']');
+    }
+    try b.appendSlice(arena, ",\"failures\":[");
+    for (report.failures[0..@min(report.failures.len, shape.count)], 0..) |f, i| {
+        if (i > 0) try b.append(arena, ',');
+        try b.print(arena, "{{\"name\":{s},\"pkg\":{s},\"path\":{s},\"line\":{d}," ++
+            "\"message\":{s},\"log_excerpt\":{s}", .{
+            try quoted(arena, f.name),
+            try quoted(arena, f.pkg),
+            try quoted(arena, f.path),
+            f.line,
+            try quoted(arena, cut(f.message, @max(shape.limit, 300))),
+            try quoted(arena, cut(f.log_excerpt, shape.limit)),
+        });
+        if (shape.detail == .all) {
+            try b.appendSlice(arena, ",\"frames\":[");
+            for (f.frames, 0..) |x, k| {
+                if (k > 0) try b.append(arena, ',');
+                const path = try quoted(arena, x.path);
+                try b.print(arena, "{{\"path\":{s},\"line\":{d}", .{ path, x.line });
+                if (x.symbol.len > 0) {
+                    try b.print(arena, ",\"symbol\":{s}", .{try quoted(arena, x.symbol)});
+                }
+                if (x.signature.len > 0) {
+                    try b.print(arena, ",\"signature\":{s}", .{try quoted(arena, x.signature)});
+                }
+                if (x.text.len > 0) {
+                    try b.print(arena, ",\"text\":{s}", .{try quoted(arena, cut(x.text, 200))});
+                }
+                try b.append(arena, '}');
+            }
+            try b.append(arena, ']');
+            if (f.commit.len > 0) {
+                try b.print(arena, ",\"commit\":{s}", .{try quoted(arena, f.commit)});
+            }
+        }
+        if (@backingInt(shape.detail) <= @backingInt(Detail.no_frames) and f.body.len > 0) {
+            try b.print(arena, ",\"body\":{s}", .{try quoted(arena, f.body)});
+        }
+        try b.append(arena, '}');
+    }
+    try b.appendSlice(arena, "],\"leaks\":[");
+    for (report.leaks[0..@min(report.leaks.len, shape.count)], 0..) |l, i| {
+        if (i > 0) try b.append(arena, ',');
+        try b.print(arena, "{{\"name\":{s},\"pkg\":{s},\"path\":{s},\"line\":{d},\"kind\":{s}," ++
+            "\"bytes\":{d}}}", .{
+            try quoted(arena, l.name),
+            try quoted(arena, l.pkg),
+            try quoted(arena, l.path),
+            l.line,
+            try quoted(arena, @tagName(l.kind)),
+            l.bytes,
+        });
+    }
+    var text = try test_report.report_text(arena, report, ok, kind, exit_code, shape.count);
+    if (shape.detail == .first_line) {
+        if (std.mem.findScalar(u8, text, '\n')) |end| text = text[0..end];
+    }
+    try b.print(arena, "],\"text\":{s},\"log\":{s}}}", .{
+        try quoted(arena, text),
+        try quoted(arena, log),
+    });
+    return b.items;
+}
+
+/// Whether `log` is a file under the spill folder `dir`, with no `..`.
+fn is_log_of(dir: []const u8, log: []const u8) bool {
+    if (dir.len == 0) return false;
+    if (log.len <= dir.len + 1) return false;
+    if (!std.mem.startsWith(u8, log, dir) or log[dir.len] != '/') return false;
+    return std.mem.find(u8, log, "..") == null;
+}
+
+/// `{"tests":WORDS,"headless":WORDS,"gate":[...]}`: each configured runner's bare command,
+/// then the gate list.
+fn runners_json(arena: Allocator, checks: checks_config.Config) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '{');
+    for ([_]checks_config.Kind{ .tests, .headless }) |kind| {
+        const r = checks.runner(@tagName(kind)) orelse continue;
+        const words = try checks_config.words(arena, r, &.{}, &.{});
+        try out.print(arena, "\"{t}\":{s},", .{ kind, try quoted(arena, words) });
+    }
+    try out.appendSlice(arena, "\"gate\":[");
+    for (checks.gate, 0..) |step, i| {
+        if (i > 0) try out.append(arena, ',');
+        try out.appendSlice(arena, try quoted(arena, step));
+    }
+    try out.appendSlice(arena, "]}");
+    return out.items;
+}
+
+/// `x` without a trailing "/", a leading "./" and the fixed prefix of the first runner dir
+/// "P{arg}" (src/agent -> agent). A first dir without "{arg}" is all prefix.
+fn runner_item(dirs: []const []const u8, x: []const u8) []const u8 {
+    var s = x;
+    while (s.len > 1 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
+    while (s.len > 2 and std.mem.startsWith(u8, s, "./")) s = s[2..];
+    if (dirs.len > 0) {
+        const at = std.mem.find(u8, dirs[0], "{arg}");
+        const prefix = if (at) |i| dirs[0][0..i] else dirs[0];
+        const rest = if (at) |i| dirs[0][i + "{arg}".len ..] else "";
+        if (prefix.len > 0 and rest.len == 0 and s.len > prefix.len) {
+            if (std.mem.startsWith(u8, s, prefix)) s = s[prefix.len..];
+        }
+    }
+    return s;
+}
+
+fn format_of(kind: checks_config.Kind, r: *const checks_config.Runner) []const u8 {
+    return if (r.format.len > 0) r.format else switch (kind) {
+        .tests => "lines",
+        .headless => "headless",
+    };
+}
+
+fn quoted(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    return std.json.Stringify.valueAlloc(arena, s, .{});
+}
+
+fn refused(why: []const u8) catalog_module.Result {
+    return .{ .text = why, .failed = true };
+}
+
+fn field_of(fields: Fields, name: []const u8) ?std.json.Value {
+    const object = fields orelse return null;
+    return object.get(name);
+}
+
+/// A string field; any other value is "".
+fn text_of(fields: Fields, name: []const u8) []const u8 {
+    const v = field_of(fields, name) orelse return "";
+    return switch (v) {
+        .string => |s| s,
+        else => "",
+    };
+}
+
+/// A number field cut to an integer; any other value is 0.
+fn int_of(fields: Fields, name: []const u8) i64 {
+    const v = field_of(fields, name) orelse return 0;
+    return switch (v) {
+        .integer => |n| n,
+        .float => |f| if (std.math.isFinite(f) and @abs(f) < 1e15) @intFromFloat(f) else 0,
+        else => 0,
+    };
+}
+
+/// The non-empty strings of an array field; any other value is none.
+fn list_of(arena: Allocator, fields: Fields, name: []const u8) Allocator.Error![][]const u8 {
+    const v = field_of(fields, name) orelse return &.{};
+    const items = switch (v) {
+        .array => |array| array.items,
+        else => return &.{},
+    };
+    var out: std.ArrayList([]const u8) = try .initCapacity(arena, items.len);
+    for (items) |item| switch (item) {
+        .string => |s| if (s.len > 0) out.appendAssumeCapacity(s),
+        else => {},
+    };
+    assert(out.items.len <= items.len);
+    return out.items;
+}
+
+const testing = std.testing;
+
+const RUNNERS = [_]checks_config.Runner{
+    .{ .id = "tests", .run = &.{ "./test.sh", "{args}" }, .dirs = &.{"src/{arg}"} },
+    .{ .id = "headless", .run = &.{"./headless.sh"}, .timeout_s = 30 },
+};
+
+test "test run tool: runners gives each runner's bare command and the gate" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const none = try call(arena, .{ .io = testing.io, .checks = .{}, .log_dir = "" },
+        \\{"action":"runners"}
+    );
+    try testing.expect(!none.failed);
+    try testing.expectEqualStrings("{\"gate\":[]}", none.text);
+    const both = try call(arena, .{
+        .io = testing.io,
+        .checks = .{ .runners = &RUNNERS, .gate = &.{ "make", "tests" } },
+        .log_dir = "",
+    },
+        \\{"action":"runners","kind":"bogus"}
+    );
+    try testing.expect(!both.failed);
+    try testing.expectEqualStrings("{\"tests\":\"./test.sh\",\"headless\":\"./headless.sh\"," ++
+        "\"gate\":[\"make\",\"tests\"]}", both.text);
+}
+
+test "test run tool: each refusal has its own text, in the order of the checks" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bad_format = [_]checks_config.Runner{
+        .{ .id = "tests", .run = &.{"true"}, .format = "bogus" },
+    };
+    const Case = struct {
+        runners: []const checks_config.Runner,
+        args: []const u8,
+        text: []const u8,
+    };
+    const tests_command = "{\"action\":\"command\",\"kind\":\"tests\"}";
+    const headless_run = "{\"action\":\"run\",\"kind\":\"headless\"}";
+    const cases = [_]Case{
+        .{ .runners = &RUNNERS, .args = "[", .text = NOT_JSON },
+        .{ .runners = &RUNNERS, .args = "{\"action\":\"command\"}", .text = KIND_REFUSAL },
+        .{
+            .runners = &RUNNERS,
+            .args = "{\"action\":\"parse\",\"kind\":\"unit\"}",
+            .text = KIND_REFUSAL,
+        },
+        .{ .runners = &.{}, .args = tests_command, .text = "test_run: the project has no " ++
+            "tests runner in .ymir/checks.json: run the project's own test command with " ++
+            "bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, " ++
+            "gotest, odin, pytest)." },
+        .{ .runners = &.{}, .args = headless_run, .text = "test_run: " ++
+            "the project has no headless runner in .ymir/checks.json: run the project's own " ++
+            "test command with bash. A runner can be added there (formats: tap, junit, lines, " ++
+            "headless, cargo, gotest, odin, pytest)." },
+        .{ .runners = &bad_format, .args = tests_command, .text = "test_run: runner tests: " ++
+            "unknown format \"bogus\" (tap, junit, lines, headless, cargo, gotest, odin, " ++
+            "pytest)" },
+        .{
+            .runners = &RUNNERS,
+            .args = "{\"action\":\"run\",\"kind\":\"tests\"}",
+            .text = ACTION_REFUSAL,
+        },
+        .{ .runners = &RUNNERS, .args = tests_command, .text = NO_LOG_FOLDER },
+        .{
+            .runners = &RUNNERS,
+            .args = "{\"action\":\"parse\",\"kind\":\"tests\",\"log\":\"/etc/passwd\"}",
+            .text = NOT_A_LOG,
+        },
+    };
+    for (cases) |case| {
+        const r = try call(arena, .{
+            .io = testing.io,
+            .checks = .{ .runners = case.runners },
+            .log_dir = "",
+        }, case.args);
+        try testing.expect(r.failed);
+        try testing.expectEqualStrings(case.text, r.text);
+    }
+}
+
+test "test run tool: a package loses the fixed prefix of the first runner dir" {
+    try testing.expectEqualStrings("agent", runner_item(&.{"src/{arg}"}, "./src/agent/"));
+    try testing.expectEqualStrings("/a", runner_item(&.{"src"}, "src/a"));
+    try testing.expectEqualStrings("src", runner_item(&.{"src"}, "src"));
+    try testing.expectEqualStrings("lib/x", runner_item(&.{}, "./lib/x/"));
+}
+
+test "test run tool: the report JSON halves its list, then drops excerpts, to fit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const failures = try arena.alloc(test_report.Failure, 40);
+    const long: [1500]u8 = @splat('x');
+    for (failures) |*f| f.* = .{ .name = "t", .message = "m", .log_excerpt = &long };
+    const report: test_report.Report = .{ .failed = 40, .failures = failures };
+    const json = try report_json(arena, report, false, .tests, "/s/l", 1);
+    try testing.expect(json.len <= JSON_BYTES_MAX);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+    const listed = parsed.object.get("failures").?.array.items;
+    try testing.expectEqual(7, listed.len);
+    try testing.expectEqual(1200, listed[0].object.get("log_excerpt").?.string.len);
+    try testing.expectEqualStrings("é", cut("éa", 2));
+    try testing.expectEqualStrings("", cut("é", 1));
+}
+
+/// The records of a fake worker coordination.
+const Recorded = struct {
+    count: u32 = 0,
+    ok: bool = true,
+    exit: i64 = 0,
+    failed: []const []const u8 = &.{},
+    items: []const []const u8 = &.{},
+
+    fn record(
+        context: *anyopaque,
+        arena: Allocator,
+        record_value: red_green.Record,
+    ) Allocator.Error!void {
+        const recorded: *Recorded = @ptrCast(@alignCast(context));
+        _ = arena;
+        recorded.count += 1;
+        recorded.ok = record_value.ok;
+        recorded.exit = record_value.exit;
+        recorded.failed = record_value.failed;
+        recorded.items = record_value.items;
+    }
+
+    fn call_none(
+        _: *anyopaque,
+        _: Allocator,
+        _: helpers.Helper,
+        _: []const u8,
+        _: *const std.atomic.Value(bool),
+    ) Allocator.Error!catalog_module.Result {
+        return .{ .text = "" };
+    }
+};
+
+test "test run tool: parse records a worker's run, not a filter that matched no test" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const boom = "a.zig:2: error: boom\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tests-1.txt", .data = boom });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tests-1.txt.rc", .data = "1\n" });
+    const none_ran = "[test] start\nno test matched\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tests-2.txt", .data = none_ran });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tests-2.txt.rc", .data = "1\n" });
+    var recorded: Recorded = .{};
+    const context: Context = .{
+        .io = testing.io,
+        .checks = .{ .runners = &RUNNERS },
+        .log_dir = dir,
+        .coordination = .{
+            .context = &recorded,
+            .call = Recorded.call_none,
+            .test_record = Recorded.record,
+        },
+    };
+    const args = try arena.print("{{\"action\":\"parse\",\"kind\":\"tests\"," ++
+        "\"args\":[\"./src/p/\"],\"log\":\"{s}/tests-1.txt\"}}", .{dir});
+    const r = try call(arena, context, args);
+    try testing.expect(!r.failed);
+    try testing.expectEqual(1, recorded.count);
+    try testing.expect(!recorded.ok);
+    try testing.expectEqual(1, recorded.exit);
+    try testing.expectEqual(1, recorded.failed.len);
+    try testing.expectEqualStrings("a.zig", recorded.failed[0]);
+    try testing.expectEqual(1, recorded.items.len);
+    try testing.expectEqualStrings("p", recorded.items[0]);
+    const odin = [_]checks_config.Runner{
+        .{ .id = "tests", .run = &.{"./test.sh"}, .format = "odin" },
+    };
+    var no_match = context;
+    no_match.checks = .{ .runners = &odin };
+    const none = try arena.print("{{\"action\":\"parse\",\"kind\":\"tests\"," ++
+        "\"log\":\"{s}/tests-2.txt\"}}", .{dir});
+    const r2 = try call(arena, no_match, none);
+    try testing.expect(!r2.failed);
+    try testing.expect(std.mem.find(u8, r2.text, test_report.NO_MATCH) != null);
+    try testing.expectEqual(1, recorded.count);
+}
+
+test "test run tool: a log outside the spill folder is not a test_run log" {
+    try testing.expect(is_log_of("/s/spill", "/s/spill/tests-1.txt"));
+    try testing.expect(!is_log_of("/s/spill", "/s/spillx/tests-1.txt"));
+    try testing.expect(!is_log_of("/s/spill", "/s/spill/../x.txt"));
+    try testing.expect(!is_log_of("", "/s/spill/tests-1.txt"));
+}

@@ -49,7 +49,9 @@ const TOOLS = [_]Tool{
         .effect = .read,
         .strict = true,
     },
+    test_run_tool.TOOL,
 };
+const test_run_tool = @import("test_run_tool.zig");
 
 /// A catalog with the host tool git_state, as a session's.
 const GIT_TOOLS = TOOLS ++ [_]Tool{state_tool.TOOL};
@@ -791,6 +793,13 @@ const Fake = struct {
     tools: []const Tool = &TOOLS,
     /// Set: a bash call runs in this folder (private_shell); other calls get the RULES answers.
     shell_root: ?[]const u8 = null,
+    /// What the host tool test_run reads: the checks, the spill folder and the project root.
+    checks: checks_config.Config = .{ .io = testing.io },
+    log_dir: []const u8 = "",
+    root: []const u8 = "",
+    /// The log of the last test_run command: the next bash call writes its text and exit there,
+    /// as the command's redirect does.
+    pending_log: []const u8 = "",
 
     fn catalog(fake: *Fake) catalog_module.Catalog {
         return .{ .context = fake, .vtable = &.{ .list = list, .start = start, .wait = wait } };
@@ -844,9 +853,49 @@ const Fake = struct {
                     else => return error.UnknownTool,
                 }
             };
-        } else try answer(fake.arena, name, args_json);
+        } else if (std.mem.eql(u8, name, test_run_tool.NAME))
+            try fake.test_run(args_json)
+        else
+            try answer(fake.arena, name, args_json);
+        if (std.mem.eql(u8, name, "bash") and fake.pending_log.len > 0) {
+            try fake.write_log(result);
+        }
         try fake.results.append(fake.arena, result);
         return id;
+    }
+
+    /// The host tool test_run on the fake's checks and spill folder; a command keeps its log.
+    fn test_run(fake: *Fake, args_json: []const u8) error{OutOfMemory}!Result {
+        const result = try test_run_tool.call(fake.arena, .{
+            .io = testing.io,
+            .checks = fake.checks,
+            .log_dir = fake.log_dir,
+            .root = fake.root,
+        }, args_json);
+        if (result.failed) return result;
+        const Spec = struct { log: []const u8 = "" };
+        const spec = std.json.parseFromSliceLeaky(Spec, fake.arena, result.text, .{
+            .ignore_unknown_fields = true,
+        }) catch return result;
+        if (std.mem.find(u8, args_json, "\"command\"") != null) fake.pending_log = spec.log;
+        return result;
+    }
+
+    /// Writes the bash answer's text to the pending log and its exit to the log's `.rc`.
+    fn write_log(fake: *Fake, result: Result) error{ OutOfMemory, UnknownTool }!void {
+        const log = fake.pending_log;
+        fake.pending_log = "";
+        const Exit = struct { exit: i64 = 0 };
+        const exit: Exit = std.json.parseFromSliceLeaky(Exit, fake.arena, result.details_json, .{
+            .ignore_unknown_fields = true,
+        }) catch .{ .exit = if (result.failed) 1 else 0 };
+        const cwd = std.Io.Dir.cwd();
+        cwd.writeFile(testing.io, .{ .sub_path = log, .data = result.text }) catch
+            return error.UnknownTool;
+        const rc = try fake.arena.print("{s}.rc", .{log});
+        const code = try fake.arena.print("{d}\n", .{exit.exit});
+        cwd.writeFile(testing.io, .{ .sub_path = rc, .data = code }) catch
+            return error.UnknownTool;
     }
 
     fn read(fake: *Fake, root: []const u8, args_json: []const u8) error{OutOfMemory}!Result {
@@ -1011,7 +1060,7 @@ test "codemode helpers: each tests{} call reads checks.json again" {
     // The session's config: what the runner start read, and the file to read again.
     const checks: checks_config.Config = .{ .io = testing.io, .files = &.{path} };
     var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena, .checks = checks, .log_dir = root };
     _ = try codemode.run(
         testing.allocator,
         arena,
@@ -1049,6 +1098,7 @@ test "codemode helpers: each tests{} call reads checks.json again" {
     try testing.expectEqualStrings("string", inline_log.text);
 
     const spill = try std.fs.path.join(arena, &.{ root, "spill" });
+    fake.log_dir = spill;
     const saved = try codemode.run(
         testing.allocator,
         arena,
@@ -1080,7 +1130,7 @@ test "codemode helpers: a tests{} failure lists its stack frames" {
         .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })},
     };
     var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena, .checks = checks, .log_dir = root };
     const source = "local f = tests{}.failures[1] local s = f.frames[1] return " ++
         "s.path..':'..s.line..' '..s.symbol..' | '..f.frames[2].symbol..' | '..f.path..':'..f.line";
     const result = try codemode.run(
@@ -1095,11 +1145,13 @@ test "codemode helpers: a tests{} failure lists its stack frames" {
         "/w/src/a.zig:2 check | test.check errors | /w/src/a_test.zig:7",
         result.text,
     );
-    // The guide's record gets the frames in the report.
+    // The third call is test_run parse; its report holds the frames.
+    try testing.expectEqualStrings("test_run", result.nested[2].name);
+    try testing.expect(std.mem.find(u8, result.nested[2].args_json, "\"parse\"") != null);
     try testing.expect(
         std.mem.find(
             u8,
-            result.nested[0].text,
+            fake.results.items[2].text,
             "\"frames\":[{\"path\":\"/w/src/a.zig\",\"line\":2,\"symbol\":\"check\"}",
         ) != null,
     );
@@ -1123,7 +1175,7 @@ test "codemode helpers: a tests{} run that passed after an edit or write ends wi
     };
     var stop: std.atomic.Value(bool) = .init(false);
     var changed: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena, .checks = checks, .log_dir = root };
     const catalog: catalog_module.Catalog = .{
         .context = &fake,
         .vtable = &.{ .list = write_tools, .start = Fake.start, .wait = Fake.wait },
@@ -1349,7 +1401,6 @@ test "codemode helpers: a failure without frames gets the frames of its log in t
     });
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena };
     const options: codemode.Options = .{
         .stop = &stop,
         .root = root,
@@ -1358,6 +1409,7 @@ test "codemode helpers: a failure without frames gets the frames of its log in t
             .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })},
         },
     };
+    var fake: Fake = .{ .arena = arena, .checks = options.checks, .log_dir = root, .root = root };
     const source = "return json.encode(tests{}.failures[1].frames)";
     const r = try codemode.run(testing.allocator, arena, fake.catalog(), source, options);
     // The assertion, then the code under test with its printed function; a line past the end
@@ -1371,7 +1423,9 @@ test "codemode helpers: a failure without frames gets the frames of its log in t
     // Without a root: no frames.
     var no_root = options;
     no_root.root = "";
+    fake.root = "";
     const bare = try codemode.run(testing.allocator, arena, fake.catalog(), source, no_root);
+    fake.root = root;
     try testing.expectEqualStrings("[]", bare.text);
     // The failed report ends with the source around its places: the assertion's window
     // stops at the end of its file, the frame's at the start of its own.
@@ -2377,7 +2431,8 @@ test "codemode helpers: check runs the check tool, the others say they are not a
                 "cargo, gotest, odin, pytest).\nsummary: call 2 failed (line 2): " ++
                 "test_run command; 0 ok; 0 not run\ncalls[1]{n,status,tool,arg:raw}:" ++
                 "\n  1,failed,test_run,command",
-            .calls = "",
+            .calls = "test_run {\"action\":\"command\",\"kind\":\"tests\"}\n" ++
+                "test_run {\"action\":\"command\",\"kind\":\"headless\"}\n",
         },
         .{
             .source = "local ok, t, items = check{paths={'a.zig'}} " ++
@@ -3278,7 +3333,7 @@ test "codemode helpers: gate, tests, headless and transcript take the reference 
         .{ .source = "pcall(tests, false)", .text = "", .call = "unit-run" },
     };
     for (cases) |c| {
-        var fake: Fake = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena, .checks = checks, .log_dir = root };
         const result = try codemode.run(
             testing.allocator,
             arena,

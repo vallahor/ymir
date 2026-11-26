@@ -301,6 +301,19 @@ add("harness", "tests_no_result_both", 'local r = tests{}\ntext(r.text)', {
     { id = "tests", run = { "/bin/sh", "-c", "echo err >&2; echo out; exit 2" }, format = "lines" },
   } },
 })
+-- An unread failed tests{}: the next call with an effect stops the run; the summary names the
+-- runner's nested calls.
+add("harness", "tests_fail_unread", 'tools.bash{command = "true"}\ntests{}\ntools.bash{command = "echo after"}', {
+  checks = { runners = {
+    { id = "tests", run = { "/bin/sh", "-c", "echo 'FAIL t1'; exit 1" }, format = "lines" },
+  } },
+})
+add("harness", "headless_fail_unread", 'tools.bash{command = "true"}\nheadless{}\n' ..
+  'tools.bash{command = "echo after"}', {
+  checks = { runners = {
+    { id = "headless", run = { "/bin/sh", "-c", "echo 'FAIL t1'; exit 1" }, format = "lines" },
+  } },
+})
 local RESTART_TASK = "RESTART-WORKER: one effect"
 -- The restart scenario: the host dies after the worker's tool result and before main takes the completion notice,
 -- then starts again on the same state. Recovery keeps the run and its result, gives one notice and does not repeat
@@ -533,6 +546,85 @@ if fs.exists(CASES_FILE) then
     if v.id then add("registry", v.id, v.code, { tree = v.tree, prompt = v.prompt }) end
   end
 end
+-- The host tool test_run: its actions and refusals, called directly by a script.
+local TEST_RUN_CHECKS = { runners = {
+  { id = "tests", run = { "/bin/sh", "-c", "echo 'FAIL t1'; exit 1", "{args}" }, format = "lines",
+    dirs = { "src" } },
+  { id = "headless", run = { "/usr/bin/printf", "ok\n" }, timeout = 30 },
+}, gate = { "tests", "headless" } }
+local TEST_RUN_CASES = {
+  { "runners_none", 'text(tools.test_run{action = "runners"})' },
+  { "runners", 'text(tools.test_run{action = "runners"})', TEST_RUN_CHECKS },
+  { "kind_missing", 'text(tools.test_run{action = "command"})', TEST_RUN_CHECKS },
+  { "kind_bad", 'text(tools.test_run{action = "parse", kind = "unit"})', TEST_RUN_CHECKS },
+  { "no_runner_tests", 'text(tools.test_run{action = "command", kind = "tests"})' },
+  { "no_runner_headless", 'text(tools.test_run{action = "command", kind = "headless"})' },
+  { "unknown_format", 'text(tools.test_run{action = "command", kind = "tests"})',
+    { runners = { { id = "tests", run = { "true" }, format = "bogus" } } } },
+  { "action_bad", 'text(tools.test_run{action = "run", kind = "tests"})', TEST_RUN_CHECKS },
+  { "command", 'text(tools.test_run{action = "command", kind = "tests", ' ..
+    'args = {"./src/a/"}, names = {"t1"}})',
+    TEST_RUN_CHECKS },
+  { "command_headless", 'text(tools.test_run{action = "command", kind = "headless", seconds = 7})',
+    TEST_RUN_CHECKS },
+  { "parse_not_log", 'text(tools.test_run{action = "parse", kind = "tests", log = "/etc/passwd"})',
+    TEST_RUN_CHECKS },
+  { "parse", 'local c = json.decode(tools.test_run{action = "command", kind = "tests"})\n' ..
+    'tools.bash({command = c.command}, {structured = true})\n' ..
+    'text(tools.test_run{action = "parse", kind = "tests", log = c.log})', TEST_RUN_CHECKS },
+  { "parse_no_rc",
+    'local c = json.decode(tools.test_run{action = "command", kind = "headless"})\n' ..
+    'tools.bash{command = "echo partial > \'" .. c.log .. "\'"}\n' ..
+    'text(tools.test_run{action = "parse", kind = "headless", log = c.log, ' ..
+    'stopped = "timed out after 1 s"})',
+    TEST_RUN_CHECKS },
+}
+-- Each step of the parse action: a command, its bash run, then the parse of its log.
+local function test_run_parse(kind, extra)
+  return 'local c = json.decode(tools.test_run{action = "command", kind = "' .. kind .. '"' ..
+    (extra or "") .. '})\n' ..
+    'tools.bash({command = c.command}, {structured = true})\n' ..
+    'text(tools.test_run{action = "parse", kind = "' .. kind .. '", log = c.log' ..
+    (extra or "") .. '})'
+end
+local function test_runner(id, script, more)
+  local r = { id = id, run = { "/bin/sh", "-c", script, "{args}" } }
+  for k, v in pairs(more or {}) do r[k] = v end
+  return { runners = { r } }
+end
+TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { "parse_enrich", test_run_parse("tests"),
+  test_runner("tests", "echo 'a.zig:2: error: boom'; exit 1", { format = "lines", dirs = { "src" } }),
+  { ["src/a.zig"] = "pub fn main() void {\n    boom();\n}\n" } }
+TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { "parse_headless_enrich", test_run_parse("headless"),
+  test_runner("headless", "printf 'FAIL s.txt (boom)\\n  script line 2: click: missing\\n'; exit 1"),
+  { ["s.txt"] = "shot a.png\nclick ok\nwait\n" } }
+TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { "parse_runs_check",
+  test_run_parse("tests", ', args = {"x"}, names = {"t9"}'),
+  test_runner("tests", "exit 0", { format = "odin", dirs = { "src/{arg}" } }),
+  { ["src/x/a.odin"] = "package x\n\nt1 :: proc() {}\n" } }
+TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { "parse_junit_report", test_run_parse("tests"),
+  test_runner("tests", "exit 1", { format = "junit", report = "r.xml" }),
+  { ["r.xml"] = '<testsuite><testcase name="t1" classname="p"><failure message="bad">' ..
+    'p_test.go:3: bad</failure></testcase></testsuite>\n' } }
+-- A log the parse cannot read: missing, with no read permission, a folder, a path through a
+-- file, a name past the name limit, a link to itself.
+local function test_run_unreadable(id, make, suffix)
+  TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { id,
+    'local c = json.decode(tools.test_run{action = "command", kind = "tests"})\n' ..
+    'c.log = c.log .. ".x"\n' ..
+    (make and ('tools.bash{command = "' .. make .. ' \'" .. c.log .. "\'"}\n') or "") ..
+    (suffix and ('c.log = c.log .. ' .. suffix .. '\n') or "") ..
+    'text(tools.test_run{action = "parse", kind = "tests", log = c.log})', TEST_RUN_CHECKS }
+end
+test_run_unreadable("parse_log_missing")
+test_run_unreadable("parse_log_denied", "touch \'\" .. c.log .. \"\' && chmod 000")
+test_run_unreadable("parse_log_folder", "mkdir")
+test_run_unreadable("parse_log_through_file", "touch", '"/y"')
+test_run_unreadable("parse_log_name_long", nil, 'string.rep("n", 300)')
+test_run_unreadable("parse_log_link_loop", "ln -s \'\" .. c.log .. \"\'")
+for _, c in ipairs(TEST_RUN_CASES) do
+  add("registry", "test_run/" .. c[1], c[2], { checks = c[3], tree = c[4] })
+end
 for i, f in ipairs(filters) do
   if not selected[i] then
     io.stderr:write("codemode_parity: the filter " .. f .. " selects no case\n")
@@ -559,12 +651,14 @@ end
 -- A script run counts every byte it allocates against one bound (server/src/lua/engine.zig MEM_BOUND_FACTOR):
 -- all sets with the search arms do not fit in one run. With more than one set, each set runs in its own run of this
 -- script on ZIG, one after the other; this run prints their lines and fails when one of them fails. A set of more
--- than PART_CASES cases runs in parts of PART_CASES cases (--part), each in its own run.
+-- than PART_CASES cases runs in parts of PART_CASES cases (--part), each in its own run, also when it is the only
+-- set (--set SET). This run adds up the counts of the parts and prints one count line per set.
 local SET_LINE_MS = 3600000
-if not only_set and #set_order > 1 then
+if not only_part and (#set_order > 1 or #cases > PART_CASES) then
   local script = absolute(arg[0] or "tools/codemode_parity.lua")
   local failed = 0
   local runs = {}
+  local totals, total_order = {}, {}
   for _, set in ipairs(set_order) do
     local count = 0
     for _, c in ipairs(cases) do
@@ -588,7 +682,19 @@ if not only_set and #set_order > 1 then
     local ended = false
     for _ = 1, LINES_MAX do
       local line, why = child:read_line(SET_LINE_MS)
-      if line then print(line)
+      local name, same, known_n, differ, not_run, rest = (line or ""):match(
+        "^codemode_parity (%S+): (%d+) same, (%d+) known, (%d+) differ, (%d+) not run(.*)$")
+      if name then
+        local t = totals[name]
+        if not t then
+          t = { same = 0, known = 0, differs = 0, not_run = 0, void = 0 }
+          totals[name] = t
+          total_order[#total_order + 1] = name
+        end
+        t.same, t.known = t.same + tonumber(same), t.known + tonumber(known_n)
+        t.differs, t.not_run = t.differs + tonumber(differ), t.not_run + tonumber(not_run)
+        t.void = t.void + (tonumber(rest:match("^, (%d+) void$") or "0"))
+      elseif line then print(line)
       elseif why == "closed" then ended = true break
       else break end
     end
@@ -600,6 +706,11 @@ if not only_set and #set_order > 1 then
         run.part and (" part " .. run.part) or "", tostring(code), tostring(why)))
       io.stderr:write(child:stderr())
     end
+  end
+  for _, name in ipairs(total_order) do
+    local c = totals[name]
+    print(("codemode_parity %s: %d same, %d known, %d differ, %d not run%s"):format(name, c.same, c.known,
+      c.differs, c.not_run, name:find("@", 1, true) and (", " .. c.void .. " void") or ""))
   end
   os.exit(failed == 0 and 0 or 1)
 end
