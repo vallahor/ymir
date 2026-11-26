@@ -755,47 +755,22 @@ pub fn parse_lines(arena: Allocator, text: []const u8) Allocator.Error!Report {
         failed +|= 1;
         if (failures.items.len < FAILURES_MAX) try failures.append(arena, failure);
     }
-    var report: Report = .{ .failed = failed, .failures = failures.items };
-    if (outcome.Parser.words.parse(text)) |counts| {
-        report.passed = counts.passed;
-        report.failed = @max(counts.failed, failed);
-        report.skipped = counts.skipped;
-    }
-    return report;
+    return .{ .failed = failed, .failures = failures.items };
 }
 
-/// The failure one output line names: a diagnostic that is an error or an issue, or a
-/// `FAIL name` line; null: none.
+/// The failure one output line names: a diagnostic that is an error or an issue; null: none.
 fn failure_of(line: []const u8) ?Failure {
-    if (parse_line(line)) |d| {
-        return switch (d.severity) {
-            .note, .warning => null,
-            .@"error", .issue => .{
-                .name = d.path,
-                .path = d.path,
-                .line = d.line,
-                .message = d.message,
-                .log_excerpt = line,
-            },
-        };
-    }
-    return fail_line(line);
-}
-
-/// `FAIL name rest`, `FAIL: name rest` or `--- FAIL: name rest`: the name is the next word, the
-/// message the whole line. A `FAIL` followed by a tab (go's package summary) is none.
-fn fail_line(line: []const u8) ?Failure {
-    var rest = line;
-    if (std.mem.startsWith(u8, rest, "--- ")) rest = rest["--- ".len..];
-    if (!std.mem.startsWith(u8, rest, "FAIL")) return null;
-    rest = rest["FAIL".len..];
-    if (std.mem.startsWith(u8, rest, ":")) rest = rest[1..];
-    if (!std.mem.startsWith(u8, rest, " ")) return null;
-    rest = std.mem.trimStart(u8, rest, " ");
-    const end = std.mem.findAny(u8, rest, " \t") orelse rest.len;
-    const name = std.mem.trimEnd(u8, rest[0..end], ":");
-    if (name.len == 0) return null;
-    return .{ .name = name, .message = std.mem.trim(u8, line, " \t"), .log_excerpt = line };
+    const d = parse_line(line) orelse return null;
+    return switch (d.severity) {
+        .note, .warning => null,
+        .@"error", .issue => .{
+            .name = d.path,
+            .path = d.path,
+            .line = d.line,
+            .message = d.message,
+            .log_excerpt = line,
+        },
+    };
 }
 
 /// One output line as a diagnostic: `path(L:C) msg` or `path(L,C): msg` (Odin, tsc), or
@@ -1244,7 +1219,7 @@ test "test_report lines: the parenthesized form gives the line and the column" {
     try testing.expect(parse_line("http://host:80: x") == null);
 }
 
-test "test_report lines: FAIL lines are failures by name; a FAIL with a tab is not" {
+test "test_report lines: FAIL lines are not failures" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const r = try parse_lines(
@@ -1252,27 +1227,41 @@ test "test_report lines: FAIL lines are failures by name; a FAIL with a tab is n
         "FAIL t1\nmore detail\n--- FAIL: TestX (0.00s)\nFAIL: test_y: boom\nFAIL\tpkg " ++
             "0.1s\nFAILED x\n",
     );
-    try testing.expectEqual(@as(u32, 3), r.failed);
-    try testing.expectEqualStrings("t1", r.failures[0].name);
-    try testing.expectEqualStrings("TestX", r.failures[1].name);
-    try testing.expectEqualStrings("test_y", r.failures[2].name);
-    try testing.expectEqualStrings("FAIL: test_y: boom", r.failures[2].message);
+    try testing.expectEqual(@as(u32, 0), r.failed);
+    try testing.expectEqual(0, r.failures.len);
 }
 
-test "test_report lines: the last count line gives the counts; failures raise the failed count" {
+test "test_report lines: count words give no counts" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const counted = try parse_lines(arena, "ok a\n7 passed; 1 failed; 2 skipped\n");
-    try testing.expectEqual(@as(u32, 7), counted.passed);
-    try testing.expectEqual(@as(u32, 1), counted.failed);
-    try testing.expectEqual(@as(u32, 2), counted.skipped);
+    try testing.expectEqual(@as(u32, 0), counted.passed);
+    try testing.expectEqual(@as(u32, 0), counted.failed);
+    try testing.expectEqual(@as(u32, 0), counted.skipped);
     const more = try parse_lines(arena, "FAIL a\nFAIL b\n3 passed, 1 failed\n");
-    try testing.expectEqual(@as(u32, 2), more.failed);
-    try testing.expectEqual(@as(u32, 3), more.passed);
+    try testing.expectEqual(@as(u32, 0), more.failed);
+    try testing.expectEqual(@as(u32, 0), more.passed);
     const none = try parse_lines(arena, "nothing here\n");
     try testing.expectEqual(@as(u32, 0), none.failed);
     try testing.expectEqual(@as(u32, 0), none.passed);
+}
+
+test "test_report lines: an error diagnostic is one failure; a note and a warning are not" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const r = try parse_lines(
+        arena_state.allocator(),
+        "src/a.zig:2:5: error: boom\nsrc/b.zig:3: note: see\nsrc/c.zig:4: warning: unused\n",
+    );
+    try testing.expectEqual(@as(u32, 1), r.failed);
+    try testing.expectEqual(1, r.failures.len);
+    const f = r.failures[0];
+    try testing.expectEqualStrings("src/a.zig", f.name);
+    try testing.expectEqualStrings("src/a.zig", f.path);
+    try testing.expectEqual(@as(u32, 2), f.line);
+    try testing.expectEqualStrings("boom", f.message);
+    try testing.expectEqualStrings("src/a.zig:2:5: error: boom", f.log_excerpt);
 }
 
 test "test_report: a failed run with no result is one failure; a not-started one says why" {

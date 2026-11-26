@@ -1076,8 +1076,9 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
         nested[0].args_json,
     );
     try testing.expectEqualStrings(
-        "{\"ok\":false,\"failures\":[{\"name\":\"t1\",\"pkg\":\"\",\"path\":\"\",\"line\":0,\"me" ++
-            "ssage\":\"FAIL t1\",\"log_excerpt\":\"FAIL t1\",\"finished\":false,\"frames\":[]}]," ++
+        "{\"ok\":false,\"failures\":[{\"name\":\"tests\",\"pkg\":\"\",\"path\":\"\",\"line\":0," ++
+            "\"message\":\"exit 1, no test result: FAIL t1\"," ++
+            "\"log_excerpt\":\"FAIL t1\\nmore detail\",\"finished\":false,\"frames\":[]}]," ++
             "\"command\":\"./test.sh src\",\"output\":\"FAIL t1\\nmore detail\"}",
         nested[0].text,
     );
@@ -1168,7 +1169,10 @@ test "codemode vm_golden: a gate marker does not grant a read of the named path"
         code,
         golden_options(&stop, &desk),
     );
-    try testing.expect(has(result.text, "FAIL 1 of 1 tests\nt1: FAIL t1"));
+    try testing.expect(has(
+        result.text,
+        "FAIL 1 of 1 tests\ntests: exit 1, no test result: FAIL t1",
+    ));
     try testing.expect(!has(result.text, "t9"));
     try testing.expect(std.mem.find(u8, fake.calls.items, "/tmp/g4.log") == null);
     // The log stays in the spill folder: gate removes nothing.
