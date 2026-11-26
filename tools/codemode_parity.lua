@@ -301,6 +301,13 @@ add("harness", "tests_no_result_both", 'local r = tests{}\ntext(r.text)', {
     { id = "tests", run = { "/bin/sh", "-c", "echo err >&2; echo out; exit 2" }, format = "lines" },
   } },
 })
+-- An unread failed tests{}: the next call with an effect stops the run; the summary names the
+-- runner's nested calls.
+add("harness", "tests_fail_unread", 'tools.bash{command = "true"}\ntests{}\ntools.bash{command = "echo after"}', {
+  checks = { runners = {
+    { id = "tests", run = { "/bin/sh", "-c", "echo 'FAIL t1'; exit 1" }, format = "lines" },
+  } },
+})
 local RESTART_TASK = "RESTART-WORKER: one effect"
 -- The restart scenario: the host dies after the worker's tool result and before main takes the completion notice,
 -- then starts again on the same state. Recovery keeps the run and its result, gives one notice and does not repeat

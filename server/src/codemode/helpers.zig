@@ -704,7 +704,9 @@ pub const OutcomeNote = *const fn (
 ) LuaFailure![]const u8;
 /// Raises the failure of a catalog call a helper made as the script's tool error: the report
 /// names the tool and the call, as for a plain tools.NAME call that failed.
-pub const ToolErrorSource = enum { read, test_run };
+/// read and test_run: a lookup the helper did itself; test_run_call: a failed test_run call of
+/// the catalog, whose call row is already recorded.
+pub const ToolErrorSource = enum { read, test_run, test_run_call };
 pub const ToolError = *const fn (ev: *Eval, source: ToolErrorSource, text: []const u8) LuaFailure;
 
 /// Reads the runner configuration and counts the lookup in the failure summary.
@@ -3726,8 +3728,141 @@ fn lua_runner(
             .{value.type_name(a)},
         ));
     }
-    const result = try run_runner(c, kind, items.items, names.items, seconds);
+    const result = try test_run_route(c, kind, items.items, names.items, seconds);
     return lib.ret1(ev, text_result(ev, result));
+}
+
+/// A table that json.encode writes as an object, also when it is empty.
+fn new_object(ev: *Eval) LuaFailure!TableId {
+    return value.new_table(&ev.o, ev.arena, 0, .object);
+}
+
+/// The strings as a list; none: nil, so the call's JSON has no field.
+fn list_or_nil(ev: *Eval, texts: []const []const u8) LuaFailure!Value {
+    if (texts.len == 0) return NIL;
+    const list = try new_list(ev);
+    for (texts, 1..) |text, i| {
+        try set_at(ev, list, @intCast(i), try value.str_copy(&ev.o, ev.arena, text));
+    }
+    return value.table_value(list);
+}
+
+/// "attempt to index a X value (what)", as Lua raises it for a value that is not a table.
+fn index_error(c: Call, v: Value, what: []const u8) LuaFailure {
+    return c.failf("attempt to index a {s} value ({s})", .{ value.type_name(v), what });
+}
+
+/// tests{} and headless{}: the runner's command from the host tool test_run, its run with
+/// bash, then the report of its log from test_run parse. A parse that fails gives a FAIL
+/// report with its error (the command never ran: a lock, a sandbox refusal).
+fn test_run_route(
+    c: Call,
+    kind: checks_config.Kind,
+    items: []const []const u8,
+    names: []const []const u8,
+    seconds: Value,
+) LuaFailure!TableId {
+    const ev = c.ev;
+    const args = try list_or_nil(ev, items);
+    const filter = try list_or_nil(ev, names);
+    const command_args = try new_table(ev);
+    try put_text(ev, command_args, "action", "command");
+    try put_text(ev, command_args, "kind", @tagName(kind));
+    try put(ev, command_args, "args", args);
+    try put(ev, command_args, "names", filter);
+    try put(ev, command_args, "seconds", seconds);
+    const c1 = try c.call_tool_with("test_run", value.table_value(command_args), .structured);
+    if (!value.truthy(try get_field(ev, c1, "ok"))) {
+        const why = try text_of(ev, try get_field(ev, c1, "text"));
+        return c.context.tool_error(ev, .test_run_call, why);
+    }
+    const spec = try json.decode(ev, try get_field(ev, c1, "text"));
+    if (!is_table(ev, spec)) return index_error(c, spec, "local 'spec'");
+    const log = try get_field(ev, spec, "log");
+    const bash_args = try new_table(ev);
+    try put(ev, bash_args, "command", try get_field(ev, spec, "command"));
+    try put(ev, bash_args, "timeout", try get_field(ev, spec, "timeout"));
+    const b = try c.call_tool_with("bash", value.table_value(bash_args), .test_runner);
+    const bash_ok = value.truthy(try get_field(ev, b, "ok"));
+    const bash_error = if (bash_ok) "" else try text_of(ev, try get_field(ev, b, "text"));
+    const parse_args = try new_table(ev);
+    try put_text(ev, parse_args, "action", "parse");
+    try put_text(ev, parse_args, "kind", @tagName(kind));
+    try put(ev, parse_args, "args", args);
+    try put(ev, parse_args, "names", filter);
+    try put(ev, parse_args, "log", log);
+    // A timeout or a cancel: the report names which.
+    if (!bash_ok) try put_text(ev, parse_args, "stopped", bash_error);
+    const p = try c.call_tool_with("test_run", value.table_value(parse_args), .structured);
+    if (!value.truthy(try get_field(ev, p, "ok"))) {
+        const why = if (bash_ok) try text_of(ev, try get_field(ev, p, "text")) else bash_error;
+        return parse_failed(ev, log, why);
+    }
+    const report = try json.decode(ev, try get_field(ev, p, "text"));
+    if (!is_table(ev, report)) return index_error(c, report, "local 'r'");
+    const r = report.u.t;
+    // The outcome pieces (codemode.zig outcome_test_run): a note for the report's text.
+    const note = get(ev, r, "outcome_note");
+    if (note.kind == .string) {
+        const text = try text_of(ev, get(ev, r, "text"));
+        const noted = try std.mem.concat(ev.arena, u8, &.{ text, try text_of(ev, note) });
+        try put_text(ev, r, "text", noted);
+        try put(ev, r, "outcome_note", NIL);
+    }
+    try put(ev, r, "ms", try get_field(ev, b, "ms"));
+    if (!bash_ok) {
+        try put_text(ev, r, "error", bash_error);
+        // A timeout: bash's text ends with the stuck process's stack.
+        if (std.mem.find(u8, bash_error, "\nstack of ")) |at_stack| {
+            const stack = bash_error[at_stack + 1 ..];
+            try put_text(ev, r, "stack", stack);
+            const text = try text_of(ev, get(ev, r, "text"));
+            try put_text(ev, r, "text", try std.mem.concat(ev.arena, u8, &.{ text, "\n", stack }));
+        }
+    }
+    try frames_default(c, r);
+    try put(ev, r, "exit", get(ev, r, "exit_code"));
+    return r;
+}
+
+/// The report of a run whose log test_run parse could not read: `why` says what stopped it.
+fn parse_failed(ev: *Eval, log: Value, why: []const u8) LuaFailure!TableId {
+    const r = try new_table(ev);
+    try put(ev, r, "ok", value.FALSE);
+    for ([_][]const u8{ "passed", "failed", "skipped", "cached" }) |field| {
+        try put(ev, r, field, value.int_value(0));
+    }
+    try put(ev, r, "timed_out", value.FALSE);
+    try put(ev, r, "exit_code", value.int_value(-1));
+    try put(ev, r, "exit", value.int_value(-1));
+    try put(ev, r, "log", log);
+    for ([_][]const u8{ "failures", "leaks", "results" }) |field| {
+        try put(ev, r, field, value.table_value(try new_object(ev)));
+    }
+    try put_text(ev, r, "error", why);
+    try put_text(ev, r, "text", try std.mem.concat(ev.arena, u8, &.{ "FAIL: ", why }));
+    return r;
+}
+
+/// Each listed failure of a report gets frames, an empty table when the report dropped them
+/// (test_run's JSON drops the frames of a big report).
+fn frames_default(c: Call, r: TableId) LuaFailure!void {
+    const ev = c.ev;
+    const failures = get(ev, r, "failures");
+    if (failures.kind == .nil) return;
+    if (!is_table(ev, failures)) return c.failf(
+        "bad argument #1 to 'for iterator' (table expected, got {s})",
+        .{value.type_name(failures)},
+    );
+    const count = value.raw_len(&ev.o, failures.u.t);
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const f = at(ev, failures.u.t, i);
+        if (!is_table(ev, f)) return index_error(c, f, "local 'f'");
+        if (get(ev, f.u.t, "frames").kind == .nil) {
+            try put(ev, f.u.t, "frames", value.table_value(try new_object(ev)));
+        }
+    }
 }
 
 /// The strings of a string or of a list of strings, appended to `out`.

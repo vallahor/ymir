@@ -3619,6 +3619,7 @@ fn step_runners(ev: *Eval, config: *const checks_config.Config) LuaFailure!check
 
 /// The runner lookup is local. Record its failed command request in the summary only.
 fn helper_tool_error(ev: *Eval, source: helpers.ToolErrorSource, text: []const u8) LuaFailure {
+    if (source == .test_run_call) return tool_error(ev, "test_run", text);
     if (source == .test_run) {
         const runner = runner_of(ev);
         if (runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
