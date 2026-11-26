@@ -16,6 +16,7 @@ const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
 const db_module = @import("db.zig");
 const planner = @import("planner.zig");
+const plan_payload = @import("plan_payload.zig");
 const requests = @import("requests.zig");
 const Scheduler = @import("scheduler.zig");
 const store = @import("../store/store.zig");
@@ -787,7 +788,10 @@ fn dispatch(
 ) CallError!Result {
     return switch (name) {
         .start, .worker_start => coordinator.start(arena, try parse(StartArgs, arena, args_json)),
-        .plan => coordinator.plan(arena, try parse(PlanArgs, arena, args_json)),
+        .plan => if (try plan_payload.check(arena, PLAN_SCHEMA, args_json)) |problem|
+            coordinator.refuse(arena, "{s}", .{problem})
+        else
+            coordinator.plan(arena, try parse(PlanArgs, arena, args_json)),
         .close => coordinator.close(arena, try parse(CloseArgs, arena, args_json)),
         .review => coordinator.review(arena, try parse(ReviewArgs, arena, args_json)),
         .msg => coordinator.dispatch_msg(arena, args_json),
@@ -1427,6 +1431,8 @@ const PlanArgs = struct {
     why: []const u8 = "",
     evidence: []const u8 = "",
     result: []const u8 = "",
+    all: bool = false,
+    after: i64 = 0,
 };
 
 /// Why a skills field cannot name `raw`: no skill has the name, or the user did not select it.
