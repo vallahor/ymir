@@ -670,3 +670,6 @@
 {"code":"text(tools.read{path=\"k.json\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-json-object-key","tree":{"k.json":"{\n  \"defs\": {\n    \"tool_call\": {\n      \"$ref\": \"x\"\n    }\n  }\n}\n"}}
 {"code":"text(signature(\"scout\"))","field":"","form":"signature","helper":"scout","id":"sig/scout"}
 {"code":"local f=\"cov_probe.txt\"\ntools.write{path=f,content=\"alpha beta\\n\"}\ntext(tools.scout{path=f,queries={{id=\"s\",op=\"symbols\",symbol=\"alpha\"}}})","field":"","form":"call","helper":"scout","id":"scout/coverage/unavailable"}
+{"code":"local items = {'a', 'b'}\nlocal first = items[0]\ntext(first:upper())","field":"","form":"error","helper":"slip","id":"err/slip/list-from-0"}
+{"code":"edit_files({paths={'g1.ts', x='g2.ts'}, steps={{find='a', with='b'}}})","field":"","form":"error","helper":"edit_files","id":"err/edit_files/paths-mixed"}
+{"code":"edit_files({paths=5, steps={{find='a', with='b'}}})","field":"","form":"error","helper":"edit_files","id":"err/edit_files/paths-number"}

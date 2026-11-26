@@ -1383,8 +1383,10 @@ test "codemode helpers: a file helper takes the exact bytes of one raw read, wit
         },
         .{
             .source = "return select(2, pcall(read_json, 'big.json'))",
-            .text = "read_json(big.json): big.json is 1048577 bytes: over the 1048576 limit of " ++
-                "a whole read; page it with tools.read{path=..., offset=N}",
+            .text = "read_json(big.json): the file is 1.0 MiB, over the 1 MiB one JSON value " ++
+                "takes; nothing decoded. A file of JSON lines: for v in jsonl(path) do ... " ++
+                "end; any file: for l, n in lines(path) do ... end; a part of one big value: " ++
+                "tools.bash{command=\"jq ...\"}",
         },
         .{
             .source = "return select(2, pcall(read_all, 'bin.dat'))",

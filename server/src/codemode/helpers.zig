@@ -2127,8 +2127,11 @@ fn lua_read_json(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const content = try c.whole(lib.arg(args, 0));
     const path = try text_of(ev, lib.arg(args, 0));
     if (content.len > file_helpers.READ_WHOLE_MAX) return c.failf(
-        "read_json({s}): {s}",
-        .{ path, try file_helpers.over_whole(ev.arena, path, content.len) },
+        "read_json({s}): the file is {s}, over the 1 MiB one JSON value takes; nothing " ++
+            "decoded. A file of JSON lines: for v in jsonl(path) do ... end; any file: " ++
+            "for l, n in lines(path) do ... end; a part of one big value: " ++
+            "tools.bash{{command=\"jq ...\"}}",
+        .{ path, try @import("../lua/host.zig").size_text(ev, content.len) },
     );
     const s = try value.str_copy(&ev.o, ev.arena, content);
     return switch (try json.decode_text(ev, s, s.n)) {

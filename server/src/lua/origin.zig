@@ -111,8 +111,12 @@ fn make(ev: *Eval, line: i32, id: NodeId, v: Value, method: bool) Allocator.Erro
     }
     const root = root_var(c, if (method) eval_ast.full(c, id).a else id);
     if (root != 0) try describe_origin(ev, &w, root, line, 0, if (root == id) v else null);
-    if (w.items.len == 0) return; // nothing known beyond the message
     const msg = try arena.dupe(u8, value.as_str(&ev.o, ev.err));
+    if (!method) {
+        const fix = try slip_fix(ev, line, id, v, msg);
+        if (fix.len > 0) try w.print(arena, "hint: {s}\n", .{fix});
+    }
+    if (w.items.len == 0) return; // nothing known beyond the message
     const follow = if (std.mem.find(u8, msg, "attempt to index") != null)
         ".[:"
     else if (std.mem.find(u8, msg, "attempt to call") != null)
@@ -263,6 +267,102 @@ fn describe_origin(
         .func => unreachable,
     }
     try w.append(arena, '\n');
+}
+
+/// The fix of a common slip that the failing value proves (one line, "" when none): a list read
+/// from 0, # of a table with named fields only, a table joined with .., a string method on nil.
+fn slip_fix(
+    ev: *Eval,
+    line: i32,
+    id: NodeId,
+    v: Value,
+    msg: []const u8,
+) Allocator.Error![]const u8 {
+    const c = ev.cur();
+    const arena = ev.arena;
+    const n = eval_ast.full(c, id);
+    const x = try expr_text(arena, c, id);
+    if (v.kind == .nil) {
+        const fix = try zero_index_fix(ev, id);
+        if (fix.len > 0) return fix;
+        if (n.kind == .local) {
+            // local first = t[0]; first.path
+            const o = find_origin(c, @intCast(n.v), 0, line);
+            if (o.kind == .value and c.nodes.items(.kind)[o.rhs] == .index) {
+                const from = try zero_index_fix(ev, o.rhs);
+                if (from.len > 0) return from;
+            }
+        }
+        // s:match(...) where s is nil: the method is a string function
+        if (x.len == 0 or std.mem.find(u8, msg, "attempt to index a nil value") == null) return "";
+        const lib = value.raw_get_str(&ev.o, ev.globals, "string");
+        for (1..c.nodes.len) |idx| {
+            const m = eval_ast.full(c, @intCast(idx));
+            if (m.kind != .method_call or m.line != line or m.a != id) continue;
+            const name = eval_ast.name_text(c, m.name);
+            if (lib.kind != .table) return "";
+            if (value.raw_get_str(&ev.o, lib.u.t, name).kind != .function) return "";
+            if (n.kind == .call) {
+                // text(x):sub(1, 9): text and print return nothing, the method was meant inside
+                const f = try expr_text(arena, c, n.a);
+                const printer = std.mem.eql(u8, f, "text") or std.mem.eql(u8, f, "print");
+                if (!printer or n.list.len != 1) return "";
+                var arg = try expr_text(arena, c, eval_ast.kids(c, n.list)[0]);
+                if (arg.len == 0) arg = "...";
+                return arena.print(
+                    "{s} returns nothing: call the method inside it, {s}({s}:{s}(...))",
+                    .{ f, f, arg, name },
+                );
+            }
+            return arena.print(
+                "{s} is nil, not a string: guard it, if {s} then ... {s}:{s}(...) ... end, " ++
+                    "or write ({s} or \"\"):{s}(...)",
+                .{ x, x, x, name, x, name },
+            );
+        }
+        return "";
+    }
+    if (v.kind != .table or x.len == 0) return "";
+    const i = @backingInt(v.u.t);
+    if (ev.o.tables.items(.meta)[i] == .text) return "";
+    if (std.mem.find(u8, msg, "attempt to concatenate") == null) return "";
+    const arr = ev.o.tables.items(.arr)[i].items;
+    var list = arr.len > 0;
+    for (arr) |e| {
+        if (e.kind != .string and e.kind != .int and e.kind != .float) list = false;
+    }
+    if (list and ev.o.tables.items(.keys)[i].items.len == 0) return arena.print(
+        "{s} is a list: .. joins text, table.concat({s}, \", \") joins its entries",
+        .{ x, x },
+    );
+    return arena.print("{s} is a table: .. joins text, json.encode({s}) gives its text", .{ x, x });
+}
+
+/// t[0] that is nil: a list read from 0, or # of a table with named fields only (0).
+fn zero_index_fix(ev: *Eval, id: NodeId) Allocator.Error![]const u8 {
+    const c = ev.cur();
+    const arena = ev.arena;
+    const n = eval_ast.full(c, id);
+    if (n.kind != .index) return "";
+    const t = peek(ev, n.a, 0) orelse return "";
+    const k = peek(ev, n.b, 0) orelse return "";
+    const obj = try expr_text(arena, c, n.a);
+    if (t.kind != .table or k.kind != .int or k.u.i != 0 or obj.len == 0) return "";
+    if (value.raw_get(&ev.o, t.u.t, k).kind != .nil) return "";
+    if (value.raw_len(&ev.o, t.u.t) > 0) return arena.print(
+        "Lua lists start at 1: {s}[1] is the first entry, {s}[#{s}] the last " ++
+            "(for i = 1, #{s} do)",
+        .{ obj, obj, obj, obj },
+    );
+    const i = @backingInt(t.u.t);
+    for (ev.o.tables.items(.keys)[i].items, ev.o.tables.items(.vals)[i].items) |key, val| {
+        if (key.kind == .string and val.kind != .nil) return arena.print(
+            "{s} has named fields only, so #{s} is 0: for k, v in pairs({s}) do ... end " ++
+                "visits them",
+            .{ obj, obj, obj },
+        );
+    }
+    return "";
 }
 
 /// What a nil result of a well-known call means.

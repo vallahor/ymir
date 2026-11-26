@@ -3588,6 +3588,11 @@ fn file_helper(
     const fields = lib.arg(args, 0);
     const raise = if (helper == file_helpers.replace_all) eval.throw else eval.throw_at_caller;
     if (fields.kind != .table) return raise(ev, usage);
+    if (helper == file_helpers.edit_files) {
+        const paths = value.raw_get_str(&ev.o, fields.u.t, "paths");
+        if (paths.kind == .table and value.raw_len(&ev.o, paths.u.t) > 0 and
+            json.is_object(&ev.o, paths.u.t)) return raise(ev, file_helpers.PATHS_MIXED);
+    }
     const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
     const parsed = std.json.parseFromSliceLeaky(
         std.json.Value,
