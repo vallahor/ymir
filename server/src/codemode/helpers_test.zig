@@ -461,6 +461,22 @@ const RULES = [_]Rule{
             "S.go();\"},{\"path\":\"b.zig\",\"line\":1,\"col\":11,\"text\":\"const x = " ++
             "go;\"}],\"truncated\":false}",
     },
+    // where{text='dok'}: a hit in the doc comment above dok_it and one in its body.
+    .{
+        .name = "grep",
+        .has = "definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"dok\"",
+        .details = "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":4,\"text\":\"// dok\",\"de" ++
+            "f\":{\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4,\"last\":6,\"signature\"" ++
+            ":\"dok_it :: proc()\"}},{\"path\":\"a.odin\",\"line\":5,\"col\":2,\"text\":\"\\tdok" ++
+            "\",\"def\":{\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4,\"last\":6,\"sig" ++
+            "nature\":\"dok_it :: proc()\"}}],\"outside\":[]}",
+    },
+    .{
+        .name = "grep",
+        .has = "\"pattern\":\"dok\"",
+        .details = "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":4,\"text\":\"// dok\"}," ++
+            "{\"path\":\"a.odin\",\"line\":5,\"col\":2,\"text\":\"\\tdok\"}]}",
+    },
     // where{text='four', max=2}: four definitions, one hit each.
     .{ .name = "grep", .has = "definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pat" ++
         "tern\":\"four\"", .details = "{\"items\":[" ++
@@ -1798,6 +1814,13 @@ test "codemode helpers: where groups the hits by their definitions, bodies when 
                 "{\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\ngrep " ++
                 "{\"expand\":\"definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pat" ++
                 "tern\":\"go\"}\nread {\"limit\":3,\"offset\":5,\"path\":\"a.zig\"}\n",
+        },
+        // A hit in the doc comment above a definition is outside it.
+        .{
+            .source = "local r = where{text='dok'} return #r.items..' '..table.concat(" ++
+                "r.items[1].lines, ',')..' '..#r.outside..' '..tostring(r.outside[1] and " ++
+                "r.outside[1].line)",
+            .text = "1 5 1 3",
         },
         // More than 3 definitions: the signature and the hit lines, no body; max= cuts the list.
         .{
