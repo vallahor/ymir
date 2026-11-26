@@ -600,17 +600,22 @@ TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { "parse_junit_report", test_run_parse("te
   test_runner("tests", "exit 1", { format = "junit", report = "r.xml" }),
   { ["r.xml"] = '<testsuite><testcase name="t1" classname="p"><failure message="bad">' ..
     'p_test.go:3: bad</failure></testcase></testsuite>\n' } }
--- A log the parse cannot read: missing, with no read permission, a folder.
-local function test_run_unreadable(id, make)
+-- A log the parse cannot read: missing, with no read permission, a folder, a path through a
+-- file, a name past the name limit, a link to itself.
+local function test_run_unreadable(id, make, suffix)
   TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { id,
     'local c = json.decode(tools.test_run{action = "command", kind = "tests"})\n' ..
     'c.log = c.log .. ".x"\n' ..
     (make and ('tools.bash{command = "' .. make .. ' \'" .. c.log .. "\'"}\n') or "") ..
+    (suffix and ('c.log = c.log .. ' .. suffix .. '\n') or "") ..
     'text(tools.test_run{action = "parse", kind = "tests", log = c.log})', TEST_RUN_CHECKS }
 end
 test_run_unreadable("parse_log_missing")
 test_run_unreadable("parse_log_denied", "touch \'\" .. c.log .. \"\' && chmod 000")
 test_run_unreadable("parse_log_folder", "mkdir")
+test_run_unreadable("parse_log_through_file", "touch", '"/y"')
+test_run_unreadable("parse_log_name_long", nil, 'string.rep("n", 300)')
+test_run_unreadable("parse_log_link_loop", "ln -s \'\" .. c.log .. \"\'")
 for _, c in ipairs(TEST_RUN_CASES) do
   add("registry", "test_run/" .. c[1], c[2], { checks = c[3], tree = c[4] })
 end
