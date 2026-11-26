@@ -775,12 +775,12 @@ fn run_parsed(
     kept: ?*resume_module.Kept,
 ) Allocator.Error!Result {
     const tools = try script_tools(arena, catalog);
-    if (try static_check.check(arena, &parser.ast, tools)) |problems| {
-        return read_ahead(
-            arena,
-            try refusal(arena, "script error: no code ran", problems, source.len),
-            &options,
+    if (try static_check.check_from(arena, &parser.ast, 0, tools)) |found| {
+        const body = try arena.print(
+            "{s}\nno code ran: the argument check before the run found {d} problem{s}",
+            .{ found.text, found.count, if (found.count == 1) "" else "s" },
         );
+        return read_ahead(arena, try refusal(arena, "script error", body, source.len), &options);
     }
     // A script with effects drops the kept run before it runs; one that only reads keeps it.
     if (options.kept) |slot| {
@@ -2565,34 +2565,56 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     );
     const tool = runner.tools[index];
     var form: CallForm = .{};
-    const fields = lib.arg(args, 0);
-    if (fields.kind != .nil and fields.kind != .table) {
-        return eval.throw_at_caller(
-            ev,
-            try ev.arena.print(
-                "tools.{s}: the arguments are a table of named fields, as tools.{s}{{...}}",
-                .{ tool.name, tool.name },
-            ),
-        );
+    // A value that is no table gives the call no arguments.
+    const given = lib.arg(args, 0);
+    var fields = if (given.kind == .table) given else NIL;
+    const options = lib.arg(args, 1);
+    const more = lib.arg(args, 2);
+    var structured: ?bool = null;
+    if (runner.helper_call and options.kind == .table) {
+        // A helper's own call: tools.NAME(args, {structured=true, expect="any"}).
+        structured = value.truthy(value.raw_get_str(&ev.o, options.u.t, "structured"));
+        try read_expect(ev, tool.name, options.u.t, &form);
+    } else {
+        structured = try call_options(ev, tool.name, options, more);
     }
-    const extra = lib.arg(args, 1);
-    if (extra.kind == .table) {
-        form.structured = value.truthy(value.raw_get_str(&ev.o, extra.u.t, "structured"));
-        try read_expect(ev, tool.name, extra.u.t, &form);
-    } else if (extra.kind != .nil) {
-        return eval.throw_at_caller(
-            ev,
-            try ev.arena.print(
-                "tools.{s}: the second argument is the options table, as {{structured=true}}",
-                .{tool.name},
-            ),
-        );
+    // tools.NAME{{structured=true}}: the one list item is the options table.
+    if (structured == null and options.kind == .nil and object_table(ev, fields) and
+        value.raw_len(&ev.o, fields.u.t) == 1)
+    {
+        const one: Value = .{ .kind = .int, .u = .{ .i = 1 } };
+        const first = value.raw_get(&ev.o, fields.u.t, one);
+        if (first.kind == .table and only_structured(ev, first.u.t)) {
+            structured = value.raw_get_str(&ev.o, first.u.t, "structured").u.b;
+            fields = try copy_without(ev, fields.u.t, one);
+        }
     }
+    if (fields.kind == .table) {
+        if (!named_only(ev, fields.u.t)) return eval.throw(ev, try ev.arena.print(
+            "{s}: every argument needs a name, as in {{path=\"a\", offset=10}}; a value " ++
+                "without name= was given",
+            .{tool.name},
+        ));
+    }
+    // structured=boolean among the fields is the option when the options table has none.
+    if (structured == null and object_table(ev, fields)) {
+        const st = value.raw_get_str(&ev.o, fields.u.t, "structured");
+        if (st.kind == .bool) {
+            structured = st.u.b;
+            fields = try copy_without(ev, fields.u.t, try value.str_copy(
+                &ev.o,
+                ev.arena,
+                "structured",
+            ));
+        }
+    }
+    form.structured = structured orelse false;
     if (fields.kind == .table) {
         if (try removed_control(ev, tool.name, fields.u.t)) |why| return eval.throw(ev, why);
     }
     var dropped: []const []const u8 = &.{};
-    if (tool.strict) {
+    // The field check sees a table or no argument; another value is ignored.
+    if (tool.strict and (given.kind == .nil or given.kind == .table)) {
         const fixed = try tool_fields.check(
             ev,
             tool.name,
@@ -2627,6 +2649,91 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     }
     if (!form.structured) try remember_text(ev, runner, index, fields, args_json, out);
     return out;
+}
+
+/// The options of tools.NAME(args, options, more): structured=boolean is the one field; a
+/// non-nil `more` adds the keys `options` lacks, and both must then be tables. The structured
+/// value; null: not given.
+fn call_options(ev: *Eval, name: []const u8, options: Value, more: Value) LuaFailure!?bool {
+    if (more.kind != .nil) {
+        if (!object_table(ev, options) or !object_table(ev, more)) {
+            return options_error(ev, name, "");
+        }
+    }
+    var structured: ?bool = null;
+    for ([_]Value{ options, more }, 0..) |table, i| {
+        if (table.kind == .nil) continue;
+        if (!object_table(ev, table)) return options_error(ev, name, "");
+        var key = NIL;
+        // A table has fewer than 2^32 keys: the loop ends at its last one.
+        while (value.table_next(&ev.o, table.u.t, key)) |next| {
+            if (next.k.kind == .nil) break;
+            key = next.k;
+            // A key of `more` that `options` has is the value of `options`.
+            if (i == 1 and value.raw_get(&ev.o, options.u.t, next.k).kind != .nil) continue;
+            const text = if (next.k.kind == .string) value.as_str(&ev.o, next.k) else "";
+            const is_structured = next.k.kind == .string and std.mem.eql(u8, text, "structured");
+            if (is_structured and next.v.kind == .bool) {
+                structured = next.v.u.b;
+                continue;
+            }
+            if (next.k.kind != .string or is_structured) return options_error(ev, name, "");
+            return options_error(ev, name, text);
+        }
+    }
+    return structured;
+}
+
+/// "options must be {structured=boolean}", with the key `field` that is no option.
+fn options_error(ev: *Eval, name: []const u8, field: []const u8) LuaFailure {
+    if (field.len == 0) return eval.throw(ev, "options must be {structured=boolean}");
+    const message = ev.arena.print(
+        "options must be {{structured=boolean}}; {s} is not a field of tools.{s}",
+        .{ field, name },
+    ) catch |e| return e;
+    return eval.throw(ev, message);
+}
+
+/// A table that is no list and not the JSON null.
+fn object_table(ev: *const Eval, v: Value) bool {
+    if (v.kind != .table or v.u.t == ev.json_null) return false;
+    return ev.o.tables.items(.meta)[@backingInt(v.u.t)] != .array;
+}
+
+/// The table `t` holds one key, structured, with a boolean value.
+fn only_structured(ev: *Eval, t: TableId) bool {
+    const first = value.table_next(&ev.o, t, NIL) orelse return false;
+    if (first.k.kind != .string or !std.mem.eql(u8, value.as_str(&ev.o, first.k), "structured"))
+        return false;
+    if (first.v.kind != .bool) return false;
+    const second = value.table_next(&ev.o, t, first.k) orelse return true;
+    return second.k.kind == .nil;
+}
+
+/// A copy of the table `t` without the key `drop`.
+fn copy_without(ev: *Eval, t: TableId, drop: Value) LuaFailure!Value {
+    const copy = try value.new_table(&ev.o, ev.arena, 0, .none);
+    var key = NIL;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
+    }
+    try value.raw_set(&ev.o, ev.arena, copy, drop, NIL);
+    return value.table_value(copy);
+}
+
+/// Every key of the table `t` is a string.
+fn named_only(ev: *Eval, t: TableId) bool {
+    var key = NIL;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, t, key)) |next| {
+        if (next.k.kind == .nil) return true;
+        if (next.k.kind != .string) return false;
+        key = next.k;
+    }
+    return true;
 }
 
 /// The refusal of a field or action that a tool no longer takes; null: none. It comes before
@@ -4405,16 +4512,8 @@ fn call_args(
     while (value.table_next(&ev.o, t, key)) |next| {
         if (next.k.kind == .nil) break;
         key = next.k;
-        if (next.k.kind != .string) {
-            return eval.throw_at_caller(
-                ev,
-                try ev.arena.print(
-                    "tools.{s}: the arguments are named fields, as tools.{s}{{path=\"a\"}}, not " ++
-                        "a list",
-                    .{ name, name },
-                ),
-            );
-        }
+        // call_tool refused a key that is no string.
+        assert(next.k.kind == .string);
         const k = value.as_str(&ev.o, next.k);
         // expect="ok"|"fail"|"any" is the call's outcome; any other expect (a count) is the
         // tool's own argument.

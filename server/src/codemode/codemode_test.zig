@@ -791,7 +791,7 @@ test "codemode: structured bash serializes the run and its metadata" {
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local b = tools.bash({command="bad", fail=true}, {structured=true, expect="any"})
+        \\local b = tools.bash({command="bad", fail=true, expect="any"}, {structured=true})
         \\assert(tostring(b) == b.text)
         \\local data = json.decode(json.encode(b))
         \\assert(data.ok == false and data.exit == 1 and data.metadata.exit == 1)
@@ -866,6 +866,30 @@ test "codemode: failed calls include the note for an ignored field" {
     , r.result.text);
 }
 
+test "codemode: a strict tool with a value that is no table runs with no arguments" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &.{.{
+        .name = "read",
+        .description = "",
+        .schema_json =
+        \\{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
+        ,
+        .effect = .read,
+        .strict = true,
+    }};
+    // The field check sees only a table or no argument: a string argument is ignored.
+    try r.go("print(tools.read('src/a.go'))", r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings("read {}", r.fake.calls.items[0]);
+    try r.go("print(tools.read())", r.opts());
+    try testing.expectEqualStrings(
+        "[script error]\nread: path is required; fields: path",
+        r.result.text,
+    );
+}
+
 test "codemode: an unread structured failure stops the next call with an effect; reads still run" {
     var r: Run = .init();
     defer r.deinit();
@@ -912,9 +936,9 @@ test "codemode: a read outcome field handles the failure; expect fail and any" {
         "false 1 true\nbash {\"command\":\"u\",\"fail\":true}",
         r.result.text,
     );
-    try r.go("tools.read({path='a'}, {expect='fail'})", r.opts());
+    try r.go("tools.read({path='a', expect='fail'})", r.opts());
     try testing.expectEqualStrings("[outcome] line 1: read passed (expected fail)", r.result.text);
-    try r.go("tools.read({path='a'}, {expect='maybe'})", r.opts());
+    try r.go("tools.read({path='a', expect='maybe'})", r.opts());
     try testing.expect(
         std.mem.find(
             u8,
@@ -1089,6 +1113,55 @@ test "codemode: a refused nested test runner never reaches its handler" {
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
+test "codemode: the options table takes structured=boolean only" {
+    var r: Run = .init();
+    defer r.deinit();
+    const pre = "[script error]\n[string \"codemode\"]:1:1: tools.read: options must be " ++
+        "{structured=boolean}";
+    const ran_none = "\nno code ran: the argument check before the run found 1 problem";
+    const refused = [_]struct { source: []const u8, text: []const u8 }{
+        .{
+            .source = "tools.read({path='a'}, {expect='any'})",
+            .text = pre ++ "; expect is not a field of tools.read" ++ ran_none,
+        },
+        .{
+            .source = "tools.read({path='a'}, {always=true})",
+            .text = pre ++ "; always is not a field of tools.read" ++ ran_none,
+        },
+        .{
+            .source = "tools.read({path='a'}, {structured=true, colour=1})",
+            .text = pre ++ "; colour is not a field of tools.read" ++ ran_none,
+        },
+        .{ .source = "tools.read({path='a'}, {structured='yes'})", .text = pre ++ ran_none },
+        .{ .source = "tools.read({path='a'}, {structured=true}, 3)", .text = pre ++ ran_none },
+        .{
+            .source = "tools.read({path='a'}, {}, {colour=1})",
+            .text = pre ++ "; colour is not a field of tools.read" ++ ran_none,
+        },
+        // A value known only at run time: the call refuses it.
+        .{
+            .source = "local o = {expect='any'}\ntools.read({path='a'}, o)",
+            .text = "[script error]\noptions must be {structured=boolean}; expect is not a " ++
+                "field of tools.read",
+        },
+    };
+    for (refused) |case| {
+        try r.go(case.source, r.opts());
+        errdefer std.debug.print("{s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, r.result.text);
+    }
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    // expect among the fields is the call's outcome.
+    try r.go("print(tools.read{path='a', expect='any'})", r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("read {\"path\":\"a\"}", r.fake.calls.items[0]);
+    // A helper's second table is no tools.NAME options table: it is not refused.
+    try r.go("git({}, {expect='any'})", r.opts());
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(std.mem.find(u8, r.result.text, "options must be") == null);
+    try testing.expect(std.mem.find(u8, r.result.text, "no code ran") == null);
+}
+
 test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     var r: Run = .init();
     defer r.deinit();
@@ -1101,17 +1174,22 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try testing.expect(
         std.mem.find(u8, r.result.text, "\nplan: plan is a direct call only") != null,
     );
-    try r.go("tools.read('a')", r.opts());
-    try testing.expect(
-        std.mem.find(
-            u8,
-            r.result.text,
-            "tools.read: the arguments are a table of named fields",
-        ) != null,
-    );
     try r.go("tools.read{'a'}", r.opts());
-    try testing.expect(std.mem.find(u8, r.result.text, "not a list") != null);
+    try testing.expectEqualStrings(
+        "[script error]\nread: every argument needs a name, as in {path=\"a\", offset=10}; " ++
+            "a value without name= was given",
+        r.result.text,
+    );
+    try r.go("return tools.read{path='a',offset=1,25}", r.opts());
+    try testing.expect(
+        std.mem.find(u8, r.result.text, "read: every argument needs a name") != null,
+    );
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    // A value that is no table gives the call no arguments.
+    // (the options table: "codemode: the options table takes structured=boolean only")
+    try r.go("tools.read('a')", r.opts());
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings("read {}", r.fake.calls.items[0]);
 }
 
 test "codemode: the call limit lists the calls that ran, counted per tool past its limit" {
@@ -1357,7 +1435,7 @@ test "codemode: an argument error before any call names the calls of a straight-
     var r: Run = .init();
     defer r.deinit();
     // No call ended: no summary; the lists name the calls after the one that raised.
-    try r.go("tools.read('a')\ntools.write{path='c'}\ntools.bash{command='x'}", r.opts());
+    try r.go("tools.read{'a'}\ntools.write{path='c'}\ntools.bash{command='x'}", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(0, r.fake.calls.items.len);
     try testing.expect(
@@ -1368,7 +1446,7 @@ test "codemode: an argument error before any call names the calls of a straight-
         ),
     );
     // A loop: the calls the script did not make cannot be told from its source.
-    try r.go("tools.read('a')\nfor i = 1, 2 do tools.read{path='f' .. i} end", r.opts());
+    try r.go("tools.read{'a'}\nfor i = 1, 2 do tools.read{path='f' .. i} end", r.opts());
     try testing.expect(std.mem.find(u8, r.result.text, "did not run") == null);
 }
 
@@ -3193,7 +3271,7 @@ test "codemode trace: a helper's failed call is a failure of its row; the script
     defer disk.deinit();
     const source =
         \\local r = wait_for{pid=7, seconds=1}
-        \\tools.bash({command="x"}, {structured=true, expect="any"})
+        \\tools.bash({command="x", expect="any"}, {structured=true})
         \\return r.text
     ;
     const result = try disk.go(arena_state.allocator(), source, true);
@@ -3208,8 +3286,8 @@ test "codemode trace: a helper's own call without file or process effect gets no
     defer disk.deinit();
     const source =
         \\pcall(stacks, 3)
-        \\tools.bash({command="x"}, {structured=true, expect="any"})
-        \\tools.proc_stack({pid=3}, {expect="any"})
+        \\tools.bash({command="x", expect="any"}, {structured=true})
+        \\tools.proc_stack({pid=3, expect="any"})
         \\return "end"
     ;
     const result = try disk.go(arena_state.allocator(), source, true);
