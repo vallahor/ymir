@@ -143,17 +143,10 @@ fn async_problem(arena: Allocator, tree: *const Ast) Allocator.Error!?[]const u8
     for (tree.nodes.items(.kind), 0..) |kind, index| {
         const node = tree.full(@intCast(index));
         const name = switch (kind) {
-            .global => name: {
-                const global = tree.name_text(node.name);
-                if (std.mem.eql(u8, global, "async")) break :name "async";
-                if (std.mem.eql(u8, global, "await")) break :name "await";
-                continue;
-            },
+            .global => if (std.mem.eql(u8, tree.name_text(node.name), "async")) "async" else continue,
             .index => name: {
                 if (node.v == 0) continue;
-                const key = tree.str_text(@intCast(node.v));
-                if (std.mem.eql(u8, key, "await")) break :name ".await";
-                if (!std.mem.eql(u8, key, "async")) continue;
+                if (!std.mem.eql(u8, tree.str_text(@intCast(node.v)), "async")) continue;
                 const target = tree.full(node.a);
                 if (target.kind != .global) continue;
                 if (!std.mem.eql(u8, tree.name_text(target.name), "_G")) continue;

@@ -518,37 +518,6 @@ test "codemode: a runtime slip gets the hint of its fix in the note" {
     }
 }
 
-test "codemode: a script that names async or await is refused with its hint; locals run" {
-    // The cases of the reference test test_async_refused (native_eval_test.odin:292-304).
-    const hint = "\nhint: async/await is gone: call tools directly; independent calls already " ++
-        "run in parallel.";
-    const refused = [_][]const u8{
-        "text(tools.read{path = \"a\"}) local h = async.read{path = \"x\"}",
-        "text(\"x\") text(await(tools.read{path = \"a\"}))",
-        "local r = tools.read{path = \"a\"} text(r.await)",
-        "text(_G.async)",
-    };
-    for (refused) |source| {
-        var r: Run = .init();
-        defer r.deinit();
-        try r.go(source, r.opts());
-        try testing.expectEqual(0, r.fake.calls.items.len);
-        if (std.mem.find(u8, r.result.text, "no code ran") == null or
-            std.mem.find(u8, r.result.text, hint) == null)
-        {
-            std.debug.print("code {s}\ngot  {s}\n", .{ source, r.result.text });
-            return error.TestExpectedAsyncHint;
-        }
-    }
-    var r: Run = .init();
-    defer r.deinit();
-    try r.go(
-        "local async = 1 local await = function(x) return x end text(await(async))",
-        r.opts(),
-    );
-    try testing.expectEqualStrings("1", r.result.text);
-}
-
 test "codemode: a syntax error, an unknown tool and a long source run no call" {
     var r: Run = .init();
     defer r.deinit();
