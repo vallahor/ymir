@@ -1649,10 +1649,11 @@ fn coordination_refusal(
     const runner = runner_of(ev);
     const gate = runner.options.gate orelse return null;
     const name: []const u8, const args: []const u8 = switch (helper) {
-        .plan, .start, .close, .review, .msg, .worker => .{
-            "coord",
-            try fields_after(ev.arena, try ev.arena.print("\"verb\":\"{t}\"", .{helper}), args_json),
-        },
+        .plan, .start, .close, .review, .msg, .worker => .{ "coord", try fields_after(
+            ev.arena,
+            try ev.arena.print("\"verb\":\"{t}\"", .{helper}),
+            args_json,
+        ) },
         .plan_create => .{ "plan", try fields_after(ev.arena, "\"action\":\"create\"", args_json) },
         .step_done => .{
             "plan",

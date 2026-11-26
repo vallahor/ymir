@@ -9527,7 +9527,8 @@ test "runner process: plan_create, decision, step_done and decide meet the polic
     }, "s_1", null);
     // Plan 1: a step_done closes its step and a decision goes there when no check refuses.
     const steps = [_]planner.StepIn{ .{ .title = "a" }, .{ .title = "b" } };
-    const made = try planner.create(rig.coordination.planner_db, rig.root, "s_1", "p", "", &steps, 1);
+    const planner_db = rig.coordination.planner_db;
+    const made = try planner.create(planner_db, rig.root, "s_1", "p", "", &steps, 1);
     try testing.expectEqual(@as(i64, 1), made.ok);
     rig.policy = "{\"rules\":[{\"deny\":\"plan create\"},{\"deny\":\"plan close\"}," ++
         "{\"deny\":\"plan decide\"}]}";
