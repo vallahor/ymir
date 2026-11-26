@@ -92,7 +92,6 @@ pub fn init_with_setting(
         .spill = .{
             .io = options.io,
             .dir = options.spill_dir,
-            .run = options.spill_run,
             .secrets = options.secrets,
         },
         .search = .init(options.gpa, options.io, root),
@@ -251,6 +250,12 @@ fn run_prepared(
         }
     }
     scoped.spill = &harness.spill;
+    // A grep, find or ls call's spill file: the cut below writes the whole text there and a
+    // wide grep's hit list goes next to it. Bash names its own (`Procs.Request.call_id`).
+    scoped.spill_file = switch (kind) {
+        .grep, .find, .ls => (try harness.spill.path(arena, options.call_id)) orelse "",
+        .read, .write, .edit, .bash => "",
+    };
     scoped.searcher = if (scoped.library_root == null) &harness.search else null;
     const context = &scoped;
     // A path that is not there: the project file it most likely names. A read-only tool takes
@@ -317,7 +322,9 @@ fn run_prepared(
         .grep, .find, .ls => {
             const size: cap.Size = .of_text(result.text);
             if (size.over()) {
-                const path = try harness.spill.write(arena, @tagName(kind), result.text) orelse "";
+                const file = scoped.spill_file;
+                const kept = file.len > 0 and try harness.spill.write_at(arena, file, result.text);
+                const path = if (kept) file else "";
                 result.text = switch (presentation) {
                     .script => script: {
                         const cut = (try cap.script_cut(arena, result.text, size, path)).?;

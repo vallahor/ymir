@@ -130,6 +130,9 @@ pub const Context = struct {
     /// The call's spill files, for one call: a wide grep's hit map writes the whole list there;
     /// null: grep keeps its list.
     spill: ?*Spill = null,
+    /// The call's spill file (`Spill.path`); the hit list goes next to it
+    /// (`<spill without .txt>-hits.txt`). "": none, grep keeps its list.
+    spill_file: []const u8 = "",
 };
 
 /// The arguments of one call: a JSON object.
@@ -2633,19 +2636,24 @@ fn grep_alternatives(pattern: []const u8) u32 {
     return count;
 }
 
-/// The hit map of `hits` instead of the list `list`, which goes to a spill file; null when the
-/// call keeps its list: GREP_MAP_AT hits or fewer, no spill file, or a map not under 3/4 of
-/// the list. `total`: all hit lines, shown or not.
+/// The hit map of `hits` instead of the list `list`, which goes next to the call's spill file
+/// `spill_file` (`<spill_file without .txt>-hits.txt`); null when the call keeps its list:
+/// GREP_MAP_AT hits or fewer, no spill file, a map not under 3/4 of the list, or a list that
+/// could not be written. `total`: all hit lines, shown or not.
 fn hit_map(
     arena: std.mem.Allocator,
-    io: Io,
     spill: *Spill,
+    spill_file: []const u8,
     hits: []const MapHit,
     total: u64,
     list: []const u8,
 ) error{OutOfMemory}!?[]const u8 {
-    if (hits.len <= GREP_MAP_AT) return null;
-    const hits_file = (try spill.write(arena, "grep-hits", list)) orelse return null;
+    if (hits.len <= GREP_MAP_AT or spill_file.len == 0) return null;
+    const stem = if (std.mem.endsWith(u8, spill_file, ".txt"))
+        spill_file[0 .. spill_file.len - ".txt".len]
+    else
+        spill_file;
+    const hits_file = try arena.print("{s}-hits.txt", .{stem});
     var files: u32 = 0;
     for (hits, 0..) |hit, index| {
         if (index == 0 or !std.mem.eql(u8, hits[index - 1].path, hit.path)) files += 1;
@@ -2653,11 +2661,8 @@ fn hit_map(
     var out: Io.Writer.Allocating = .init(arena);
     write_hit_map(&out.writer, hits, total, files, hits_file) catch return error.OutOfMemory;
     const map = out.written();
-    if (map.len * 4 >= list.len * 3) {
-        Io.Dir.cwd().deleteFile(io, hits_file) catch |err|
-            std.log.debug("grep hit map: {s}: {t}", .{ hits_file, err });
-        return null;
-    }
+    if (map.len * 4 >= list.len * 3) return null;
+    if (!try spill.write_at(arena, hits_file, list)) return null;
     return map;
 }
 
@@ -3425,7 +3430,7 @@ pub fn grep(
     var text: []const u8 = out.written();
     if (run.map) {
         const hits = run.map_hits.items;
-        const map = try hit_map(arena, context.io, context.spill.?, hits, run.total, text);
+        const map = try hit_map(arena, context.spill.?, context.spill_file, hits, run.total, text);
         if (map) |shown| text = shown;
     }
     if (truncated) text = try arena.print(
@@ -6985,24 +6990,23 @@ test "harness files: a wide grep prints a hit map and spills its list" {
     for ([_][]const u8{ "w/a.py", "w/b.py", "w/c.py" }) |path| try fixture.put(path, body.items);
     try fixture.put("w/n.txt", "hit\nzap\n");
     const spill_dir = try std.fs.path.join(arena, &.{ fixture.context.root, "out" });
-    var spill: Spill = .{ .io = testing.io, .dir = spill_dir, .run = 1 };
+    var spill: Spill = .{ .io = testing.io, .dir = spill_dir };
+    const spill_file = try std.fs.path.join(arena, &.{ spill_dir, "c1_3-1f.txt" });
     const wide = [_][]const u8{
         \\{"pattern":"hit|zap|qux","path":"w"}
         ,
         \\{"pattern":"hit|zap|qux","path":"w","expand":"none"}
         ,
     };
-    for (wide, 1..) |args, number| {
+    for (wide) |args| {
         fixture.context.spill = &spill;
+        fixture.context.spill_file = spill_file;
         const got = try fixture.search(grep, args, false);
         fixture.context.spill = null;
+        fixture.context.spill_file = "";
         const list = try fixture.search(grep, args, false);
         try testing.expect(!got.failed);
-        const hits_file = try arena.print("{s}{c}grep-hits-1-{d}.log", .{
-            spill_dir,
-            std.fs.path.sep,
-            number,
-        });
+        const hits_file = try std.fs.path.join(arena, &.{ spill_dir, "c1_3-1f-hits.txt" });
         try testing.expectEqualStrings(try arena.print(
             "[hit map: 62 hit lines in 4 files, more than 40: per file its hits, each enclosing " ++
                 "definition with its lines and hit lines, the first 3 hits. Every hit line: {s} " ++
@@ -7024,6 +7028,7 @@ test "harness files: a wide grep prints a hit map and spills its list" {
         try testing.expectEqualStrings(list.text, whole);
         try testing.expectEqual(60, std.mem.count(u8, whole, "hit + 1"));
         try testing.expect(std.mem.find(u8, whole, "zap") != null);
+        try Io.Dir.cwd().deleteFile(testing.io, hits_file);
     }
     // Narrow, one pattern, literal, list=true, structured: the list, as with no spill file, and
     // no new spill file.
@@ -7039,17 +7044,25 @@ test "harness files: a wide grep prints a hit map and spills its list" {
     };
     for (keep) |args| {
         fixture.context.spill = &spill;
+        fixture.context.spill_file = spill_file;
         const got = try fixture.search(grep, args, false);
         fixture.context.spill = null;
+        fixture.context.spill_file = "";
         const list = try fixture.search(grep, args, false);
         try testing.expect(!got.failed);
         try testing.expect(std.mem.find(u8, got.text, "[hit map") == null);
         try testing.expectEqualStrings(list.text, got.text);
     }
     fixture.context.spill = &spill;
+    fixture.context.spill_file = spill_file;
     const structured = try fixture.search(grep, wide[0], true);
+    fixture.context.spill_file = "";
     try testing.expect(std.mem.find(u8, structured.text, "[hit map") == null);
-    try testing.expectEqual(2, spill.number.load(.monotonic));
+    // Only the two wide calls wrote a hit list; each was removed above.
+    var folder = try Io.Dir.cwd().openDir(testing.io, spill_dir, .{ .iterate = true });
+    defer folder.close(testing.io);
+    var entries = folder.iterate();
+    try testing.expectEqual(null, try entries.next(testing.io));
     // No spill file: the list with all 60 hits.
     fixture.context.spill = null;
     const no_spill = try fixture.search(grep, wide[0], false);
