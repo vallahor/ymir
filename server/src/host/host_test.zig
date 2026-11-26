@@ -1196,7 +1196,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
         const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
         try testing.expectEqualStrings("m-variant", request.object.get("model").?.string);
         try testing.expectEqualStrings("Bearer receiver-key", route.authorization);
-        try testing.expectEqualStrings("high", request.object.get("reasoning_effort").?.string);
+        try testing.expect(request.object.get("reasoning_effort") == null);
     }
     try testing.expect(std.mem.find(u8, provider.bodies.items[1], "Check the receiver") != null);
 

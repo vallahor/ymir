@@ -337,7 +337,7 @@ fn expect_requests(route: Case.Route, primary: [][]u8, target: [][]u8) !void {
             for (primary[2..]) |body| try testing.expectEqualStrings(primary[1], body);
             for (target) |body| {
                 try expect_contains(body, "\"model\":\"recovery\"");
-                try expect_contains(body, "\"reasoning_effort\":\"high\"");
+                try testing.expect(std.mem.find(u8, body, "\"reasoning_effort\"") == null);
             }
             try expect_contains(target[0], Case.PROMPT);
             try expect_contains(target[0], Case.READ_MARKER);
@@ -348,7 +348,7 @@ fn expect_requests(route: Case.Route, primary: [][]u8, target: [][]u8) !void {
         .prewalk => {
             for (target) |body| {
                 try expect_contains(body, "\"model\":\"walk\"");
-                try expect_contains(body, "\"reasoning_effort\":\"low\"");
+                try testing.expect(std.mem.find(u8, body, "\"reasoning_effort\"") == null);
             }
             try expect_contains(target[0], Case.PROMPT);
             try expect_result(primary[1], "handoff_read");
