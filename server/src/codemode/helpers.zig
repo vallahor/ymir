@@ -2955,7 +2955,10 @@ fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     var outside: std.ArrayList(CodeHit) = .empty;
     for (hits) |hit| {
         const text = std.mem.trim(u8, hit.text, " \t");
-        const def = defs.get(try hit_key(ev.arena, hit.path, hit.line)) orelse {
+        const found = defs.get(try hit_key(ev.arena, hit.path, hit.line));
+        // The definition starts at its first line: a hit in the doc comment above it is outside.
+        const inside: ?HitDef = if (found) |d| (if (hit.line < d.first) null else d) else null;
+        const def = inside orelse {
             try outside.append(
                 ev.arena,
                 .{ .path = hit.path, .line = hit.line, .col = hit.col, .text = text },

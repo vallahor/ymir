@@ -181,7 +181,7 @@ local function add(set, name, code, opts)
       opts = opts or {}
       cases[#cases + 1] = { set = set, name = name, code = code, kind = opts.kind, want = opts.want,
         child = opts.child, wire = opts.wire, rules = opts.rules, restart = opts.restart, checks = opts.checks,
-        tree = opts.tree, arm = arm or nil }
+        tree = opts.tree, prompt = opts.prompt, arm = arm or nil }
     end
   end
 end
@@ -469,7 +469,7 @@ local CASES_FILE = "tools/codemode_cases.jsonl"
 if fs.exists(CASES_FILE) then
   for _, line in ipairs(lines_of(CASES_FILE)) do
     local v = json.decode(line)
-    if v.id then add("registry", v.id, v.code, { tree = v.tree }) end
+    if v.id then add("registry", v.id, v.code, { tree = v.tree, prompt = v.prompt }) end
   end
 end
 for i, f in ipairs(filters) do
@@ -801,6 +801,11 @@ local function mark(i)
   return i == 1 and PROMPT or ("YMIR-PARITY-CALL-%d"):format(i)
 end
 
+-- The user text of call `i` of a case: the case's request (the explore block reads its names) before the mark.
+local function turn_text(case, i)
+  return case.prompt and (case.prompt .. " " .. mark(i)) or mark(i)
+end
+
 -- Reject overflow at the producer. pipefail alone cannot distinguish pgrep's no-match
 -- status from an output limit, so check the two pipeline statuses separately.
 local ROWS_MAX, BYTES_MAX = 64, 65536
@@ -894,7 +899,7 @@ local function run_arm(bin, case, dir)
   local codes = type(case.code) == "table" and case.code or { case.code }
   local rule_lines, prompts = {}, {}
   for i, code in ipairs(codes) do
-    local prompt = mark(i)
+    local prompt = turn_text(case, i)
     prompts[prompt] = true
     rule_lines[i] = ("user\t%s\tcodemode\t%s\n"):format(prompt, json.encode({ language = "lua", code = code }))
   end
@@ -1045,7 +1050,7 @@ local function run_arm(bin, case, dir)
     call("session/subscribe", { session = session, after_seq = 0 })
     for n = 1, #codes do
       local before = turns
-      call("turn/start", { session = session, input = { text = mark(n) } })
+      call("turn/start", { session = session, input = { text = turn_text(case, n) } })
       local deadline = time.now() + TURN_MS / 1000
       for _ = 1, LINES_MAX do
         if turns > before then break end
