@@ -40,12 +40,42 @@ pub const Spill = struct {
     ) error{OutOfMemory}!?[]const u8 {
         assert(kind.len > 0);
         if (spill.dir.len == 0) return null;
-        const masked = try secret_mask.replace(arena, bytes, spill.secrets);
         const number = spill.number.fetchAdd(1, .monotonic) + 1;
         const path = try arena.print(
             "{s}{c}{s}-{d}-{d}.log",
             .{ spill.dir, std.fs.path.sep, kind, spill.run, number },
         );
+        return spill.store(arena, path, bytes);
+    }
+
+    /// Writes `bytes`, its secrets masked, to a new spill file `<name>-<hex>.txt`, the name a
+    /// command's spill file has: `name` is the call's spill name (`Procs.SpillName`). The path
+    /// is in `arena`; null as for `write`.
+    pub fn write_call(
+        spill: *Spill,
+        arena: std.mem.Allocator,
+        name: []const u8,
+        bytes: []const u8,
+    ) error{OutOfMemory}!?[]const u8 {
+        assert(name.len > 0);
+        if (spill.dir.len == 0) return null;
+        const number = spill.number.fetchAdd(1, .monotonic) + 1;
+        const now = Io.Timestamp.now(spill.io, .real).nanoseconds;
+        const stamp: u64 = @intCast(@max(0, now));
+        const path = try arena.print(
+            "{s}{c}{s}-{x}.txt",
+            .{ spill.dir, std.fs.path.sep, name, stamp +% number },
+        );
+        return spill.store(arena, path, bytes);
+    }
+
+    fn store(
+        spill: *Spill,
+        arena: std.mem.Allocator,
+        path: []const u8,
+        bytes: []const u8,
+    ) error{OutOfMemory}!?[]const u8 {
+        const masked = try secret_mask.replace(arena, bytes, spill.secrets);
         Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch |err| return lost(path, err);
         Io.Dir.cwd().writeFile(
             spill.io,

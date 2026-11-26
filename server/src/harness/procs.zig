@@ -263,11 +263,11 @@ pub const SPILL_NAME_MAX = 64;
 /// A spill file's name part from a call id: its bytes in `[A-Za-z0-9_-]` kept, others `_`, at
 /// most SPILL_NAME_MAX; "call" for an empty id. A repeated id still gets a new file: the
 /// name ends with the time and a counter (`open_spill`).
-const SpillName = struct {
+pub const SpillName = struct {
     bytes: [SPILL_NAME_MAX]u8 = undefined,
     len: u8 = 0,
 
-    fn of(id: []const u8) SpillName {
+    pub fn of(id: []const u8) SpillName {
         var name: SpillName = .{};
         const kept = if (id.len == 0) "call" else id[0..@min(id.len, SPILL_NAME_MAX)];
         for (kept, 0..) |byte, index| {
@@ -278,7 +278,7 @@ const SpillName = struct {
         return name;
     }
 
-    fn text(name: *const SpillName) []const u8 {
+    pub fn text(name: *const SpillName) []const u8 {
         return name.bytes[0..name.len];
     }
 };

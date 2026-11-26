@@ -165,7 +165,8 @@ fn spill_of(
 ) error{OutOfMemory}![]const u8 {
     if (spill_path.len > 0) return spill_path;
     if (parts.head.len != parts.total) return "";
-    return (try spill.write(arena, kind, parts.head)) orelse "";
+    const name: Procs.SpillName = .of(kind);
+    return (try spill.write_call(arena, name.text(), parts.head)) orelse "";
 }
 
 /// The whole output when it fits the tool cap; else its head and its end around the cut
@@ -284,7 +285,8 @@ fn whole_spill(
         out.head
     else
         try std.mem.concat(arena, u8, &.{ out.head, stderr_sep(out), "[stderr]\n", err.head });
-    return (try spill.write(arena, kind, raw)) orelse "";
+    const name: Procs.SpillName = .of(kind);
+    return (try spill.write_call(arena, name.text(), raw)) orelse "";
 }
 
 const Streams = struct {
@@ -868,7 +870,7 @@ pub fn run(
         return command_end(
             arena,
             spill,
-            "out",
+            call_id,
             command,
             unavailable,
             .of(args, command),
@@ -977,7 +979,7 @@ pub fn run(
     return command_end(
         arena,
         spill,
-        "out",
+        call_id,
         command,
         finished,
         limit,
@@ -1537,6 +1539,28 @@ fn preview_split(
 ) error{OutOfMemory}!Preview {
     const streams = try Streams.read(arena, spill, kind, finished);
     return direct_output(arena, spill, kind, finished, streams, base);
+}
+
+test "harness bash: a spill file written here is named for the call: <call>-<hex>.txt" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var spill: Spill = .{ .io = testing.io, .dir = dir, .run = 1 };
+    const path = try whole_spill(arena, &spill, "c1_3", split_finished("a\n", "b\n", ""));
+    const name = std.fs.path.basename(path);
+    try testing.expect(std.mem.startsWith(u8, name, "c1_3-"));
+    try testing.expect(std.mem.endsWith(u8, name, ".txt"));
+    const hex = name["c1_3-".len .. name.len - ".txt".len];
+    try testing.expect(hex.len > 0);
+    for (hex) |byte| try testing.expect(std.ascii.isHex(byte));
+    try testing.expectEqualStrings(
+        "a\n[stderr]\nb\n",
+        try std.Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .limited(64)),
+    );
 }
 
 test "harness bash: stdout, then [stderr] and stderr; both streams over the cap are cut apart" {
