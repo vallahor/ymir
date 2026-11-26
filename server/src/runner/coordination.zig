@@ -402,6 +402,7 @@ fn native_data(
         .lesson_store => "lessons",
         .proc_stack => "stacks",
         .worker_look => "worker_look",
+        .coord => return coord_tool(context, arena, args_json, stop),
     };
     const not_json: catalog_module.Result = .{
         .text = try arena.print("{s}: the arguments are not JSON", .{label}),
@@ -447,6 +448,7 @@ fn native_data(
             break :result try helper_call(context, arena, helper, shaped, stop);
         },
         .proc_stack => try coordination_of(context).proc_stack(arena, input),
+        .coord => unreachable,
         .worker_look => result: {
             const coordination = coordination_of(context);
             const action = input.object.get("action") orelse std.json.Value{ .string = "" };
@@ -482,6 +484,57 @@ fn native_data(
         return .{ .text = result.text, .failed = result.failed };
     }
     return .{ .text = result.details_json };
+}
+
+/// The verbs of the coord tool: each is the helper of the same name.
+const CoordVerb = enum { plan, start, close, review, msg, worker };
+
+/// coord: the data side of plan{}, start{}, close{}, review{}, msg{} and worker{}. The verb
+/// picks the helper; the other fields are its arguments. The answer is JSON with text.
+fn coord_tool(
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    const not_object: catalog_module.Result = .{
+        .text = "coord: the arguments are not a JSON object",
+        .failed = true,
+    };
+    var input = parse_args(
+        std.json.Value,
+        arena,
+        if (args_json.len == 0) "{}" else args_json,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return not_object,
+    };
+    if (input != .object) return not_object;
+    const given = input.object.get("verb") orelse std.json.Value.null;
+    const verb: ?CoordVerb = switch (given) {
+        .string => |word| std.meta.stringToEnum(CoordVerb, word),
+        else => null,
+    };
+    const helper: helpers_module.Helper = switch (verb orelse return .{
+        .text = "coord: verb is plan, start, close, review, msg or worker",
+        .failed = true,
+    }) {
+        .plan => .plan,
+        .start => .start,
+        .close => .close,
+        .review => .review,
+        .msg => .msg,
+        .worker => .worker,
+    };
+    _ = input.object.orderedRemove("verb");
+    const shaped = try std.json.Stringify.valueAlloc(arena, input, .{});
+    const result = try helper_call(context, arena, helper, shaped, stop);
+    if (result.failed) return .{ .text = result.text, .failed = true };
+    if (result.details_json.len > 0) return .{ .text = result.details_json };
+    return .{ .text = try arena.print(
+        "{{\"text\":{s}}}",
+        .{try std.json.Stringify.valueAlloc(arena, result.text, .{})},
+    ) };
 }
 
 const LessonAction = enum { find, get, write };

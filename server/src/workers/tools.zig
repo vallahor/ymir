@@ -82,13 +82,14 @@ pub const Name = enum {
     lesson_store,
     proc_stack,
     worker_look,
+    coord,
     read_link,
 };
 
 /// The tools that give a helper's data as JSON text (db{} and query{}, search{}, lessons{}
 /// and lesson{}, stacks{}, worker_activity{}, brief_of{} and report{}). The runner serves
 /// each with the code of its helper.
-pub const DataTool = enum { db_query, search_index, lesson_store, proc_stack, worker_look };
+pub const DataTool = enum { db_query, search_index, lesson_store, proc_stack, worker_look, coord };
 
 const START_FIELDS = [_][]const u8{
     "task",
@@ -443,6 +444,12 @@ pub const TOOLS = [_]Tool{
         .effect = .read,
     },
     .{
+        .name = "coord",
+        .description = COORD_DESCRIPTION,
+        .schema_json = COORD_SCHEMA,
+        .effect = .agents,
+    },
+    .{
         .name = "read_link",
         .description = link.DESCRIPTION,
         .schema_json = link.SCHEMA,
@@ -452,6 +459,12 @@ pub const TOOLS = [_]Tool{
         .strict = true,
     },
 };
+
+/// The data side of the coordination helpers: the verb names the helper that serves the call.
+pub const COORD_DESCRIPTION = "Data side of the plan{}, start{}, close{}, review{}, msg{} and " ++
+    "worker{} helpers: JSON with text. Use the helpers.";
+pub const COORD_SCHEMA = "{\"type\":\"object\",\"required\":[\"verb\"],\"properties\":{\"verb\":" ++
+    "{\"type\":\"string\",\"enum\":[\"plan\",\"start\",\"close\",\"review\",\"msg\",\"worker\"]}}}";
 
 const PROC_STACK_DESCRIPTION =
     "Data side of the stacks{} helper: the stack of a running process this agent started," ++
@@ -732,6 +745,7 @@ pub fn call(
         .lesson_store,
         .proc_stack,
         .worker_look,
+        .coord,
         .read_link,
         => null,
     };
@@ -827,6 +841,7 @@ fn dispatch(
         .lesson_store,
         .proc_stack,
         .worker_look,
+        .coord,
         => |tool| data: {
             const data = coordinator.control.data_fn orelse break :data .{
                 .text = @tagName(tool) ++ ": not available in this server yet",

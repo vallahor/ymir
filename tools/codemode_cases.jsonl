@@ -662,3 +662,5 @@
 {"code":"local ok,e=pcall(db,{name=\"a\\9b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/tab"}
 {"code":"local ok,e=pcall(db,{name=\"a\\27b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/esc"}
 {"code":"local ok,e=pcall(db,{name=\"a\\u{2028}b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/line_sep"}
+{"code":"local function nm(t) if type(t)==\"table\" then return t.name or \"?\" end return tostring(t) end\nlocal a={} for _,t in ipairs(ALL_TOOLS) do a[#a+1]=nm(t) end\nlocal c={} for k,v in pairs(TOOL_CATALOG) do c[#c+1]=type(k)==\"number\" and nm(v) or tostring(k) end table.sort(c)\ntext(\"ALL_TOOLS \"..#a..\": \"..table.concat(a,\" \")..\"\\nTOOL_CATALOG \"..#c..\": \"..table.concat(c,\" \"))","id":"catalog/names"}
+{"code":"local ok, e = pcall(tools.coord, {verb=\"nope\"})\ntext(tostring(ok)..\" \"..tostring(e))","id":"catalog/coord_verb"}
