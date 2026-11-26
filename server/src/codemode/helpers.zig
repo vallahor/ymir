@@ -3788,14 +3788,14 @@ fn run_runner(
     // The speculative run of this command on this tree gives its result (SpecTests.zig).
     var bash_command = command;
     if (c.context.spec) |link| if (kind == .tests) {
-        link.state.tested = true;
+        link.state.note_tested(link.io);
         if (try SpecTests.claim(link, arena, command)) |claimed| bash_command = claimed;
         const timeout_s: i64 = switch (timeout.kind) {
             .int => timeout.u.i,
             .float => @intFromFloat(@ceil(timeout.u.f)),
             else => default_s,
         };
-        if (link.on) try link.state.set_last(link.gpa, command, timeout_s);
+        if (link.on) try link.state.set_last(link.gpa, link.io, command, timeout_s);
     };
     const bash_args = try new_table(ev);
     try put_text(ev, bash_args, "command", bash_command);

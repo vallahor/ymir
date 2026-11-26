@@ -3796,7 +3796,7 @@ test "spec tests: a script that edits starts the last tests{}; the same tests{} 
     const direct = SpecProject.value(try project.run(SpecProject.TESTS));
     try testing.expect(std.mem.find(u8, direct, "ok=true") != null);
     _ = try project.run(SpecProject.EDIT);
-    project.tool.spec.join();
+    project.tool.spec.join(testing.io);
     try testing.expect(project.tool.spec.running());
     const claimed = SpecProject.value(try project.run(SpecProject.TESTS));
     try testing.expectEqualStrings(direct, claimed);
@@ -3813,7 +3813,7 @@ test "spec tests: the edit script's result does not wait for the start" {
     _ = try project.run(SpecProject.EDIT);
     // The start runs on its own thread after the result: its job comes at the join.
     try testing.expect(project.tool.spec.thread != null);
-    project.tool.spec.join();
+    project.tool.spec.join(testing.io);
     try testing.expect(project.tool.spec.running());
     try testing.expectEqualStrings(direct, SpecProject.value(try project.run(SpecProject.TESTS)));
     try testing.expectEqual(2, try project.runs());
@@ -3840,7 +3840,7 @@ test "spec tests: an unclaimed speculative run sends no event while it starts, r
     _ = try project.run(SpecProject.TESTS);
     const before = project.events.load(.monotonic);
     _ = try project.run(SpecProject.EDIT);
-    project.tool.spec.join();
+    project.tool.spec.join(testing.io);
     const edit_events = project.events.load(.monotonic) - before;
     try testing.expect(project.tool.spec.running());
     try testing.expect(try project.wait_runs(2));
@@ -3888,7 +3888,7 @@ test "spec tests: YMIR_SPEC_TESTS=0 starts nothing after a script that edits" {
     defer project.deinit();
     _ = try project.run(SpecProject.TESTS);
     _ = try project.run(SpecProject.EDIT);
-    project.tool.spec.join();
+    project.tool.spec.join(testing.io);
     try testing.expect(!project.tool.spec.running());
     try testing.io.sleep(.fromMilliseconds(600), .awake);
     try testing.expectEqual(1, try project.runs());
@@ -3901,13 +3901,13 @@ test "spec tests: the ask mode starts nothing and keeps no last tests{}" {
     project.mode = .ask;
     _ = try project.run(SpecProject.TESTS);
     _ = try project.run(SpecProject.EDIT);
-    project.tool.spec.join();
+    project.tool.spec.join(testing.io);
     try testing.expect(!project.tool.spec.running());
     // A tests{} in the ask mode is no prediction for a later mode either.
     project.mode = .full;
     _ = try project.run("tools.edit{path=\"a.txt\", oldText=\"x 2\", newText=\"x 3\"}; " ++
         "return \"edited\"");
-    project.tool.spec.join();
+    project.tool.spec.join(testing.io);
     try testing.expect(!project.tool.spec.running());
     try testing.io.sleep(.fromMilliseconds(600), .awake);
     try testing.expectEqual(1, try project.runs());
@@ -3920,7 +3920,7 @@ test "spec tests: a consultant starts nothing after a script that edits" {
     project.tool.consultant = true;
     _ = try project.run(SpecProject.TESTS);
     _ = try project.run(SpecProject.EDIT);
-    project.tool.spec.join();
+    project.tool.spec.join(testing.io);
     try testing.expect(!project.tool.spec.running());
     try testing.io.sleep(.fromMilliseconds(600), .awake);
     try testing.expectEqual(1, try project.runs());
@@ -3933,7 +3933,7 @@ test "spec tests: no tests runner in checks.json starts nothing" {
     _ = try project.run(SpecProject.TESTS);
     try project.tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{}" });
     _ = try project.run(SpecProject.EDIT);
-    project.tool.spec.join();
+    project.tool.spec.join(testing.io);
     try testing.expect(!project.tool.spec.running());
     try testing.io.sleep(.fromMilliseconds(600), .awake);
     try testing.expectEqual(1, try project.runs());
@@ -3950,7 +3950,7 @@ test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's
         .data = "echo run >> runs.log; sleep 30\n",
     });
     _ = try project.run(SpecProject.EDIT);
-    project.tool.spec.join();
+    project.tool.spec.join(testing.io);
     try testing.expect(project.tool.spec.running());
     try testing.expect(try project.wait_runs(2));
     const first_pid = project.tool.spec.pid;
@@ -3961,7 +3961,7 @@ test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's
     try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
     _ = try project.run("tools.edit{path=\"a.txt\", oldText=\"x 2\", newText=\"x 3\"}; " ++
         "return \"edited\"");
-    project.tool.spec.join();
+    project.tool.spec.join(testing.io);
     try testing.expect(project.tool.spec.running());
     try testing.expect(project.tool.spec.pid != first_pid);
     // Signal 0 only checks that the group exists.
@@ -3993,4 +3993,72 @@ test "spec tests: a direct bash call discards the speculative run; tests{} runs 
     _ = try project.run(SpecProject.TESTS);
     // The direct run, the discarded speculative run and the run after the bash call.
     try testing.expectEqual(3, try project.runs());
+}
+
+/// A stream run thread of the same session: its tests{} keeps the last command, and its bash
+/// calls end the speculative run, while the agent thread's scripts start new ones.
+const SpecRacer = struct {
+    project: *SpecProject,
+    command: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    /// The racer's rounds: it stops at the agent thread's end or here.
+    const ROUNDS_MAX = 100_000;
+
+    fn main(racer: *SpecRacer) void {
+        racer.loop() catch racer.failed.store(true, .monotonic);
+    }
+
+    fn loop(racer: *SpecRacer) !void {
+        const project = racer.project;
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const link: SpecTests.Link = .{
+            .on = true,
+            .state = &project.tool.spec,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .catalog = project.tool.catalog,
+            .root = project.root,
+        };
+        for (0..ROUNDS_MAX) |_| {
+            if (racer.done.load(.monotonic)) return;
+            _ = arena_state.reset(.retain_capacity);
+            try project.tool.spec.set_last(testing.allocator, testing.io, racer.command, 1);
+            try SpecTests.discard(link, arena_state.allocator());
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+};
+
+test "spec tests: a tests{} and a bash call on another thread race the start 200 times" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    try project.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "run.sh",
+        .data = "echo run >> runs.log\n",
+    });
+    const arena = project.arena_state.allocator();
+    _ = try project.run(SpecProject.TESTS);
+    var racer: SpecRacer = .{
+        .project = &project,
+        .command = try arena.dupe(u8, project.tool.spec.last),
+    };
+    const thread = try std.Thread.spawn(.{}, SpecRacer.main, .{&racer});
+    const rounds = 200;
+    for (0..rounds) |round| {
+        const code = try arena.print("tools.edit{{path=\"a.txt\", oldText=\"x {d}\", " ++
+            "newText=\"x {d}\"}}; return \"edited\"", .{ round + 1, round + 2 });
+        _ = project.run(code) catch |err| {
+            racer.done.store(true, .monotonic);
+            thread.join();
+            return err;
+        };
+    }
+    racer.done.store(true, .monotonic);
+    thread.join();
+    project.tool.spec.join(testing.io);
+    try testing.expect(!racer.failed.load(.monotonic));
 }

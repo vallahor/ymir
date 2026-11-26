@@ -146,7 +146,7 @@ pub fn deinit(tool: *AgentTool) void {
     tool.session_store.deinit(tool.gpa);
     tool.gpa.free(tool.explore.request);
     // The session's end ends the job; the state goes with the tool.
-    tool.spec.join();
+    tool.spec.join(tool.io);
     tool.spec.deinit(tool.gpa);
 }
 
@@ -332,7 +332,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         if (slot.serial < pick.serial) pick = slot;
     }
     tool.end_stream(pick);
-    tool.spec.join();
+    tool.spec.join(tool.io);
     @memcpy(pick.id[0..id.len], id);
     const config: Stream.Config = .{
         .env = tool.env,
@@ -402,16 +402,12 @@ fn run(
 ) agent_tools.Result {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
     if (!std.mem.eql(u8, call.name, NAME)) return .{ .text = "no such tool", .is_error = true };
-    tool.spec.join();
+    tool.spec.join(tool.io);
     const result = run_script(tool, arena, call, stop);
     // A script that ended with edits and no later tests{}: the predicted tests{} starts on
     // its own thread, so this result does not wait for it.
-    if (tool.spec.pending().len == 0) {
-        tool.spec.clear_edits(tool.gpa);
-    } else {
-        tool.spec.thread = std.Thread.spawn(.{}, spec_start, .{tool}) catch null;
-        if (tool.spec.thread == null) tool.spec.clear_edits(tool.gpa);
-    }
+    const edits = tool.spec.take_edits(tool.gpa, tool.io);
+    if (edits.len > 0) tool.spec.start(tool.gpa, tool.io, spec_start, tool, edits);
     return result;
 }
 
@@ -443,15 +439,16 @@ fn spec_link(tool: *AgentTool) SpecTests.Link {
 /// Ends the session's speculative run before a direct bash call: the call can change what the
 /// tree's print does not see (a build output).
 pub fn spec_discard(tool: *AgentTool, arena: Allocator) Allocator.Error!void {
-    tool.spec.join();
     try SpecTests.discard(tool.spec_link(), arena);
 }
 
 /// The start's thread: the predicted tests{}, then the script's edits go.
-fn spec_start(tool: *AgentTool) void {
-    defer tool.spec.clear_edits(tool.gpa);
+fn spec_start(context: *anyopaque, edits: SpecTests.Edits) void {
+    const tool: *AgentTool = @ptrCast(@alignCast(context));
+    var owned = edits;
+    defer owned.deinit(tool.gpa);
     // No memory: no speculation; the next tests{} runs itself.
-    spec_start_run(tool) catch |err| switch (err) {
+    spec_start_run(tool, owned.slice()) catch |err| switch (err) {
         error.OutOfMemory => {},
     };
 }
@@ -459,20 +456,23 @@ fn spec_start(tool: *AgentTool) void {
 /// Starts the predicted tests{} as a background bash job: the session's last tests{} runner
 /// command, else the packages of the edited files. Nothing starts with no tests runner (an
 /// untrusted tree has none), no log folder, no git tree, or a policy that does not allow it.
-fn spec_start_run(tool: *AgentTool) Allocator.Error!void {
+fn spec_start_run(tool: *AgentTool, edits: []const []const u8) Allocator.Error!void {
     const link = tool.spec_link();
     if (!link.on) return;
     var arena_state: std.heap.ArenaAllocator = .init(tool.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try SpecTests.discard(link, arena);
+    // Held to the record: a stream run thread's tests{} and bash calls wait for it.
+    tool.spec.lock(tool.io);
+    defer tool.spec.unlock(tool.io);
+    try SpecTests.drop_locked(link, arena);
     if (tool.log_dir.len == 0 or link.root.len == 0) return;
     const config = try tool.checks.reread(arena);
     const r = config.runner(@tagName(checks_config.Kind.tests)) orelse return;
     var command: []const u8 = tool.spec.last;
     var timeout_s = tool.spec.last_timeout_s;
     if (command.len == 0) {
-        const items = try SpecTests.items_of(arena, r, link.root, tool.spec.pending());
+        const items = try SpecTests.items_of(arena, r, link.root, edits);
         if (items.len == 0) return;
         command = try checks_config.words(arena, r, items, &.{});
         timeout_s = if (r.timeout_s > 0) r.timeout_s else helpers.TESTS_TIMEOUT_S;
