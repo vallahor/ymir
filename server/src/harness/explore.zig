@@ -1161,6 +1161,26 @@ test "harness explore: a name with several definitions lists two places and a pi
     );
 }
 
+test "harness explore: a nested JSON key is no second definition of a name" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("src/d/d.zig", "pub fn json_named() void {}\n");
+    try fixture.put(
+        "docs/k.json",
+        "{\n  \"kinds\": {\n    \"json_named\": {\n      \"$ref\": \"x\"\n    }\n  }\n}\n",
+    );
+    const text = try first_block(arena, &fixture.context, "json_named", "", null);
+    try testing.expectEqualStrings(HEAD ++
+        \\src/d/d.zig:1-1 function json_named
+        \\1: pub fn json_named() void {}
+        \\
+    ++ NEXT ++
+        "text(tools.scout{path=\".\",queries={{id=\"u1\",op=\"occurrences\",path=\"src/d\"," ++
+        "pattern=\"json_named\"}},view=\"full\"})\n", text);
+}
+
 test "harness explore: a request without a known name gives no block" {
     var fixture: Fixture = undefined;
     try fixture.init();

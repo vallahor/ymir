@@ -662,3 +662,9 @@
 {"code":"local ok,e=pcall(db,{name=\"a\\9b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/tab"}
 {"code":"local ok,e=pcall(db,{name=\"a\\27b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/esc"}
 {"code":"local ok,e=pcall(db,{name=\"a\\u{2028}b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/line_sep"}
+{"code":"text(tools.read{path=\"z.zig\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-zig-struct","tree":{"z.zig":"const Point = struct {\n    x: u32,\n};\n"}}
+{"code":"text(tools.read{path=\"z.zig\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-zig-enum","tree":{"z.zig":"const Kind = enum {\n    a,\n    b,\n};\n"}}
+{"code":"text(tools.read{path=\"j.js\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-js-arrow","tree":{"j.js":"const f = () => 1;\n"}}
+{"code":"text(tools.read{path=\"j.js\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-js-class-expression","tree":{"j.js":"const C = class {};\n"}}
+{"code":"text(tools.read{path=\"r.rs\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-rust-const-fn","tree":{"r.rs":"fn g() {}\nconst F: fn() = g;\n"}}
+{"code":"text(tools.read{path=\"k.json\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-json-object-key","tree":{"k.json":"{\n  \"defs\": {\n    \"tool_call\": {\n      \"$ref\": \"x\"\n    }\n  }\n}\n"}}
