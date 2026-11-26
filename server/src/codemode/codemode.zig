@@ -1637,6 +1637,36 @@ pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     return refused;
 }
 
+/// A coordination helper with effects meets the gate with its real arguments before it runs: the
+/// six coordination verbs as tools.coord{verb, fields}, the other helpers that act as the tool of
+/// their name. The refusal text, or null when the call may go on.
+fn coordination_refusal(
+    ev: *Eval,
+    helper: helpers.Helper,
+    args_json: []const u8,
+) LuaFailure!?[]const u8 {
+    const runner = runner_of(ev);
+    const gate = runner.options.gate orelse return null;
+    const name: []const u8, const args: []const u8 = switch (helper) {
+        .plan, .start, .close, .review, .msg, .worker => .{
+            "coord",
+            if (args_json.len > 2 and args_json[0] == '{')
+                try ev.arena.print("{{\"verb\":\"{t}\",{s}", .{ helper, args_json[1..] })
+            else
+                try ev.arena.print("{{\"verb\":\"{t}\"}}", .{helper}),
+        },
+        .worker_start, .consult, .done, .report => .{ @tagName(helper), args_json },
+        else => return null,
+    };
+    // Time spent waiting for permission is not script execution time.
+    const before = runner.clock.mark();
+    const refused = try gate.check(gate.context, ev.arena, name, args, 0);
+    runner.clock.add_gate_wait(before);
+    if (refused.len == 0) return null;
+    runner.gate_refused = true;
+    return refused;
+}
+
 pub const GitPlace = union(enum) { git: git_report.DirectGit, refused: []const u8 };
 
 /// Direct git launches in the session's folder, or in `dir` (absolute, or under the session's
@@ -3679,6 +3709,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             ));
         }
         call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
+    }
+    // The pre-run check reads only literal arguments: a computed one meets the gate here.
+    if (runner.options.coordination != null) {
+        if (try coordination_refusal(ev, helper, call_json)) |refused| return eval.throw(ev, refused);
     }
     const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);
