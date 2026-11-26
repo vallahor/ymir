@@ -36,6 +36,26 @@ const HELPER_MEANT = [_]Meant{
     .{ .helper = .tests, .field = "tests", .fix = "names" },
 };
 
+/// The fields a helper cannot run without, as the static check names them when a literal
+/// table lacks one: each field of its argument form that is neither optional nor one of a
+/// choice. db has none here (schema=true needs no sql).
+const REQUIRED = std.EnumArray(helpers.Helper, []const []const u8).initDefault(&.{}, .{
+    .stacks = &.{"pid"},
+    .where = &.{"text"},
+    .refs = &.{"name"},
+    .plan_create = &.{ "title", "steps" },
+    .step_done = &.{"step"},
+    .report = &.{"status"},
+    .brief_of = &.{"id"},
+    .tail = &.{"path"},
+    .read_lines = &.{ "path", "lines" },
+    .start = &.{"task"},
+    .done = &.{"status"},
+    .review = &.{"verdict"},
+    .msg = &.{"text"},
+    .worker = &.{"id"},
+});
+
 /// The first problems of the tree as one text, or null when there are none. `tools` is the
 /// run's catalog. A call of `tools.NAME` that names no tool is the name check's (name_check.zig):
 /// it knows the run's tools table and the script's own entries.
@@ -192,7 +212,6 @@ fn call_problems(
     const name = tree.name_text(callee.name);
     if (defined.has(name)) return;
     const helper = helpers.helper_of(name) orelse return;
-    if (tree.span_ids(node.list).len != 1) return;
     const fields = try literal_fields(arena, tree, node) orelse return;
     const prefix = try positions.prefix(arena, line, name);
     if (try helper_problem(arena, helper, fields)) |problem| {
@@ -255,9 +274,10 @@ fn tool_of(tools: []const Tool, name: []const u8) ?Tool {
     return null;
 }
 
-/// The unknown fields of a helper with named fields, as its run refuses them: one meant for
-/// another field names the fix; a typo of a field is taken at run time. `expect` is a field of
-/// every call. null: none.
+/// The field problems of a helper with named fields, as its run refuses them: an unknown field
+/// meant for another names the fix, then the other unknown fields by name (a typo of a field
+/// the call does not give is taken; of a field it gives, it is named), then each missing
+/// required field. `expect` is a field of every call. null: none.
 fn helper_problem(
     arena: Allocator,
     helper: helpers.Helper,
@@ -265,13 +285,16 @@ fn helper_problem(
 ) Allocator.Error!?[]const u8 {
     if (helpers.ignores_unknown(helper)) return null;
     const valid = helpers.SPECS.get(helper).fields orelse return null;
+    var have: std.StringHashMapUnmanaged(void) = .empty;
+    for (fields) |field| try have.put(arena, field.key, {});
     var meant: std.ArrayList([]const u8) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
         if (helpers.is_field(helper, field.key) or helpers.is_alias(helper, field.key)) continue;
         if (helpers.is_coordination(helper) and tool_fields.is_option(field.key)) continue;
-        if (tool_fields.typo_of(field.key, valid, &.{}, true).len > 0) continue;
-        const fix = for (HELPER_MEANT) |m| {
+        const fix = if (tool_fields.typo_of(field.key, valid, &.{}, true).len > 0) "" else for (
+            HELPER_MEANT,
+        ) |m| {
             if (m.helper == helper and std.mem.eql(u8, m.field, field.key)) break m.fix;
         } else "";
         if (fix.len > 0) {
@@ -280,15 +303,28 @@ fn helper_problem(
                 try arena.print("unknown field {s} (did you mean {s}?)", .{ field.key, fix }),
             );
         } else {
-            try unknown.append(
-                arena,
-                try std.mem.concat(arena, u8, &.{ "unknown field ", field.key }),
-            );
+            try unknown.append(arena, field.key);
         }
     }
-    if (meant.items.len + unknown.items.len == 0) return null;
     std.mem.sort([]const u8, unknown.items, {}, text_less);
-    try meant.appendSlice(arena, unknown.items);
+    for (unknown.items) |key| {
+        const want = tool_fields.typo_of(key, valid, &.{}, true);
+        if (want.len > 0 and !have.contains(want)) {
+            try have.put(arena, want, {});
+        } else if (want.len > 0) {
+            try meant.append(arena, try arena.print(
+                "unknown field {s} (did you mean {s}? it is given too)",
+                .{ key, want },
+            ));
+        } else {
+            try meant.append(arena, try std.mem.concat(arena, u8, &.{ "unknown field ", key }));
+        }
+    }
+    for (REQUIRED.get(helper)) |field| {
+        if (have.contains(field)) continue;
+        try meant.append(arena, try std.mem.concat(arena, u8, &.{ field, " is required" }));
+    }
+    if (meant.items.len == 0) return null;
     return try arena.print(
         "{s}: {s}; fields: {s}",
         .{
@@ -622,5 +658,45 @@ test "codemode static check: an unknown helper field meant for another field nam
         "[string \"codemode\"]:1:1: tests: unknown field test (did you mean names?); fields: " ++
             "packages, names, seconds",
         (try check_source(arena, &parser, "tests{test='a'}")).?,
+    );
+}
+
+test "codemode static check: a missing required helper field" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:2:1: read_lines: lines is required; fields: path, lines",
+        (try check_source(arena, &parser, "text('a')\nread_lines{path='src/a.go'}")).?,
+    );
+    // The whole script: the second call of where on the line takes its next place.
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:26: where: text is required; fields: text, path, glob, max",
+        (try check_source(arena, &parser, "text(where{text='zzz'}); where{}")).?,
+    );
+    // Unknown fields come before the missing required ones.
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: tail: unknown field zz; path is required; fields: path, " ++
+            "n, match, regex",
+        (try check_source(arena, &parser, "tail{zz=1}")).?,
+    );
+    // A typo of an absent required field is taken; of a given field it is named.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "tail{pth='a'}"),
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: tail: unknown field pth (did you mean path? it is given " ++
+            "too); fields: path, n, match, regex",
+        (try check_source(arena, &parser, "tail{path='a', pth='b'}")).?,
+    );
+    // db needs no sql with schema=true; a helper with no required field passes an empty table,
+    // also with an options table.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "db{schema=true} git({}, {expect='any'})"),
     );
 }
