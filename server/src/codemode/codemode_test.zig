@@ -2471,6 +2471,30 @@ test "codemode: bad escapes, a raw line break in a quoted string and slipped lon
     );
 }
 
+test "codemode streamed run: a statement that names await stops the run; the ones before ran" {
+    var r: Run = .init();
+    defer r.deinit();
+    const text = "print('one')\nprint(await(1))\n";
+    var pieces: Pieces = .{ .text = text, .ends = &.{text.len}, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    try codemode.stream_run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
+        pieces.source(),
+        r.opts(),
+        null,
+        &s,
+    );
+    const result = try codemode.stream_report(&s, r.arena.allocator(), text);
+    try testing.expect(result.failed);
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(std.mem.startsWith(u8, result.text, "one\n\n[script error]\n" ++
+        "[string \"codemode\"]:3: the streamed run stopped: async and await are gone " ++
+        "(await at line 2); lines 1-1 ran (no tool call)\nhint: async/await is gone: call " ++
+        "tools directly; independent calls already run in parallel."));
+}
+
 test "codemode streamed run: a write runs before the rest arrives; an unknown tool later stops the run" {
     var r: Run = .init();
     defer r.deinit();

@@ -1239,6 +1239,14 @@ fn stream_verdict(
     batch: engine.StreamGate.Batch,
 ) value.Error!engine.StreamGate.Verdict {
     const arena = s.runner.arena;
+    // A statement that names async or await does not run; the statements before it ran.
+    if (name_check.async_use(batch.tree, batch.first_node)) |use| {
+        s.stop_line = source_lines(batch.tree.source);
+        return .{ .stop = try arena.print(
+            hint_module.NATIVE_ASYNC_ERROR ++ " ({s} at line {d})",
+            .{ use.what, use.line },
+        ) };
+    }
     // The whole source came: the check before the run sees all its statements before the
     // next one runs.
     if (batch.ended and !s.whole_checked) {
@@ -1261,7 +1269,10 @@ fn stream_verdict(
         ) };
     }
     // A later statement may define a name the check misses: the batch waits for the end.
-    if (try name_check.check(arena, batch.tree, &batch.ev.o, batch.ev.globals, s.names)) |problem| {
+    const names = s.names;
+    const problem_or_null =
+        try name_check.check_names(arena, batch.tree, &batch.ev.o, batch.ev.globals, names);
+    if (problem_or_null) |problem| {
         if (!batch.last) return .hold;
         return stream_refused(s, batch.tree.source, problem);
     }
@@ -1326,7 +1337,7 @@ fn whole_problem(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!?[]co
     parser.init(arena);
     defer parser.deinit();
     if (!try parser.parse(batch.tree.source, .{})) return null;
-    return name_check.check(arena, &parser.ast, &batch.ev.o, batch.ev.globals, s.names);
+    return name_check.check_names(arena, &parser.ast, &batch.ev.o, batch.ev.globals, s.names);
 }
 
 /// The check before the run refused the script at its end. With no effect yet the whole run
