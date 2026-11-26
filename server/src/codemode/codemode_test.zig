@@ -1101,17 +1101,21 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try testing.expect(
         std.mem.find(u8, r.result.text, "\nplan: plan is a direct call only") != null,
     );
-    try r.go("tools.read('a')", r.opts());
-    try testing.expect(
-        std.mem.find(
-            u8,
-            r.result.text,
-            "tools.read: the arguments are a table of named fields",
-        ) != null,
-    );
     try r.go("tools.read{'a'}", r.opts());
-    try testing.expect(std.mem.find(u8, r.result.text, "not a list") != null);
+    try testing.expectEqualStrings(
+        "[script error]\nread: every argument needs a name, as in {path=\"a\", offset=10}; " ++
+            "a value without name= was given",
+        r.result.text,
+    );
+    try r.go("return tools.read{path='a',offset=1,25}", r.opts());
+    try testing.expect(
+        std.mem.find(u8, r.result.text, "read: every argument needs a name") != null,
+    );
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    // A value that is no table gives the call no arguments.
+    try r.go("tools.read('a')", r.opts());
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings("read {}", r.fake.calls.items[0]);
 }
 
 test "codemode: the call limit lists the calls that ran, counted per tool past its limit" {
