@@ -373,8 +373,9 @@ test "codemode check: format on check keeps the lines from the last commit" {
         \\true
         \\formatted a.fixture (1 lines)
         \\fixture .: no problems (<seconds> s)
-        \\true
-    );
+        \\
+    ++ "Passed after the last change: this check does not need to run again. " ++
+        "A compile check is not the tests.\ntrue");
 }
 
 test "codemode check: eight units overlap and the report follows input order" {

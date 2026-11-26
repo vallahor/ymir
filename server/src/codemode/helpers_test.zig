@@ -1193,6 +1193,8 @@ test "codemode helpers: a clean check after a change ends with the check pass li
         std.mem.find(u8, failed.text, "\n\nSource at the failures:\nsrc/a.txt:7-17\n") != null,
     );
     try testing.expect(std.mem.find(u8, failed.text, "    12\ta 12\n") != null);
+    // A check with problems gets no pass line, also after a change.
+    try testing.expect(std.mem.find(u8, failed.text, "Passed after") == null);
     var no_ctx = options;
     no_ctx.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.ctx));
     const bare = try codemode.run(testing.allocator, arena, fake.catalog(), failing, no_ctx);
