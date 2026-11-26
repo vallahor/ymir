@@ -52,6 +52,9 @@ pub const DetailsWant = struct {
     /// The details also keep `output`, the command's output with no trailer: a codemode
     /// helper's own call reads it, not the text the model reads.
     output: bool = false,
+    /// One stream: stderr and stdout in the order the command wrote them, as a test
+    /// runner's log holds them (`WORDS > LOG 2>&1`); false: stdout, then stderr.
+    merged: bool = false,
 };
 
 const INHERITED_SANDBOX_NOTICE =
@@ -927,7 +930,7 @@ pub fn run(
         // The foreground waiter posts cancellation at its own deadline.
         .timeout_ns = @intFromFloat(job_limit_s * std.time.ns_per_s),
         .job = background,
-        .streams = if (background) .merged else .split,
+        .streams = if (background or want.merged) .merged else .split,
         .track_sandbox = lines != null and !background,
         .call_id = call_id,
     }) catch |err| return switch (err) {

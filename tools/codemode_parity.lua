@@ -269,6 +269,12 @@ add("harness", "tests_no_result", 'local r = tests{}\ntext(r.text)', {
     { id = "tests", run = { "/bin/sh", "-c", "echo runner-complaint >&2; exit 2" }, format = "lines" },
   } },
 })
+-- Both streams: the log holds them in written order, so the first line is stderr's.
+add("harness", "tests_no_result_both", 'local r = tests{}\ntext(r.text)', {
+  checks = { runners = {
+    { id = "tests", run = { "/bin/sh", "-c", "echo err >&2; echo out; exit 2" }, format = "lines" },
+  } },
+})
 local RESTART_TASK = "RESTART-WORKER: one effect"
 -- The restart scenario: the host dies after the worker's tool result and before main takes the completion notice,
 -- then starts again on the same state. Recovery keeps the run and its result, gives one notice and does not repeat
