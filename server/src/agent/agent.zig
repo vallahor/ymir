@@ -3048,6 +3048,7 @@ fn run_batch(native: *Native) TurnError!bool {
         .schemas = guide_schemas,
         .io = native.io,
         .cwd = native.config.parts.cwd,
+        .tools = native.tools,
         .answer = answer.items,
         .revert = offers_revert(guide_schemas),
         .results = texts,

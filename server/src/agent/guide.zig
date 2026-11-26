@@ -21,6 +21,7 @@ const types = @import("../providers/types.zig");
 const tree_print = @import("tree_print.zig");
 const effort_escalate = @import("effort_escalate.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
+const Tools = @import("tools.zig").Tools;
 
 gpa: Allocator,
 fired: std.enums.EnumArray(Kind, u8) = .initFill(0),
@@ -103,9 +104,6 @@ pub const TEST_LINES_MAX = 400;
 /// The most calls of one batch, test files remembered and replace_all files remembered.
 pub const CALLS_MAX = 256;
 pub const TRACKED_MAX = 256;
-/// The most library roots and the longest shell command looked at.
-pub const ROOTS_MAX = 64;
-pub const COMMAND_WORDS_MAX = 64;
 const TEST_BYTES_MAX = 4 * 1024 * 1024;
 
 pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
@@ -159,20 +157,14 @@ pub const Call = struct {
     nested: []const Call = &.{},
 };
 
-/// A library root: a folder outside the project with a short name.
-pub const Root = struct {
-    name: []const u8,
-    /// Absolute, without a trailing separator.
-    path: []const u8,
-};
-
 /// What the hints read of the agent.
 pub const Context = struct {
     schemas: []const types.ToolSchema = &.{},
     io: std.Io,
     /// The working folder: relative paths in the calls are under it. Empty: the process folder.
     cwd: []const u8 = "",
-    roots: []const Root = &.{},
+    /// The agent's tools: the Root hint asks them for a shell command's root form.
+    tools: Tools = .none,
     /// A worker session: no Delegate hint.
     worker: bool = false,
     /// The plan of the session (0: none).
@@ -437,7 +429,7 @@ pub fn hint(
                 .{ TEXT.get(.wait), wait },
             );
         }
-        const form = try root_form(arena, context, command);
+        const form = try context.tools.root_hint(arena, command);
         if (form.len > 0 and guide.pick(.root)) return format_text(
             arena,
             "{s}\n{s}",
@@ -1380,111 +1372,6 @@ fn lua_string(arena: Allocator, block: []const u8, name: []const u8) error{OutOf
     return "";
 }
 
-/// The path tool's call for a shell command that greps, lists or reads under a library root:
-/// grep or rg, find, ls, cat. The first such command of the line wins. A command with quotes,
-/// escapes or options this form cannot take gives none. Empty: none.
-fn root_form(
-    arena: Allocator,
-    context: Context,
-    command: []const u8,
-) error{OutOfMemory}![]const u8 {
-    if (context.roots.len == 0) return "";
-    assert(context.roots.len <= ROOTS_MAX);
-    if (std.mem.findAny(u8, command, "\"'\\`$") != null) return "";
-    var commands = std.mem.tokenizeAny(u8, command, ";|&");
-    while (commands.next()) |part| {
-        var words: [COMMAND_WORDS_MAX][]const u8 = undefined;
-        var count: usize = 0;
-        var tokens = std.mem.tokenizeAny(u8, part, " \t\n");
-        while (tokens.next()) |word| {
-            if (count == COMMAND_WORDS_MAX) return "";
-            words[count] = word;
-            count += 1;
-        }
-        if (count < 2) continue;
-        const name = words[0][if (std.mem.findScalarLast(u8, words[0], '/')) |slash|
-            slash + 1
-        else
-            0..];
-        const form = switch (std.meta.stringToEnum(ShellTool, name) orelse continue) {
-            .grep, .rg => try grep_form(arena, context, words[1..count]),
-            .ls, .cat, .find => |tool| try path_form(arena, context, tool, words[1..count]),
-        };
-        if (form.len > 0) return form;
-    }
-    return "";
-}
-
-/// `NAME:REL` of an absolute path under a root. Null: under none.
-fn root_path(arena: Allocator, context: Context, path: []const u8) error{OutOfMemory}!?[]const u8 {
-    for (context.roots) |root| {
-        if (!std.mem.startsWith(u8, path, root.path)) continue;
-        const rest = path[root.path.len..];
-        if (rest.len > 0 and rest[0] != '/') continue;
-        return try format_text(arena, "{s}:{s}", .{ root.name, trim_slash(rest) });
-    }
-    return null;
-}
-
-fn grep_form(
-    arena: Allocator,
-    context: Context,
-    words: []const []const u8,
-) error{OutOfMemory}![]const u8 {
-    var pattern: ?[]const u8 = null;
-    var path: ?[]const u8 = null;
-    var ignore_case = false;
-    var fixed = false;
-    for (words) |word| {
-        if (word.len > 1 and word[0] == '-') {
-            for (word[1..]) |flag| switch (flag) {
-                'r', 'R', 'n', 'H', 's' => {},
-                'i' => ignore_case = true,
-                'F' => fixed = true,
-                else => return "",
-            };
-            continue;
-        }
-        if (pattern == null) {
-            pattern = word;
-        } else if (path == null) {
-            path = word;
-        } else return "";
-    }
-    const root = try root_path(arena, context, path orelse return "") orelse return "";
-    var out: Writer.Allocating = .init(arena);
-    const w = &out.writer;
-    w.print(
-        "text(tools.grep{{pattern=[=[{s}]=], path=",
-        .{pattern.?},
-    ) catch return error.OutOfMemory;
-    quote(w, root) catch return error.OutOfMemory;
-    if (fixed) w.writeAll(", literal=true") catch return error.OutOfMemory;
-    if (ignore_case) w.writeAll(", ignoreCase=true") catch return error.OutOfMemory;
-    w.writeAll("})") catch return error.OutOfMemory;
-    return out.written();
-}
-
-/// The shell programs that have a path tool form.
-const ShellTool = enum { grep, rg, ls, cat, find };
-
-fn path_form(
-    arena: Allocator,
-    context: Context,
-    tool: ShellTool,
-    words: []const []const u8,
-) error{OutOfMemory}![]const u8 {
-    if (words.len != 1 or words[0][0] == '-') return "";
-    const root = try root_path(arena, context, words[0]) orelse return "";
-    const name = if (tool == .cat) "read" else @tagName(tool);
-    var out: Writer.Allocating = .init(arena);
-    const w = &out.writer;
-    w.print("text(tools.{s}{{path=", .{name}) catch return error.OutOfMemory;
-    quote(w, root) catch return error.OutOfMemory;
-    w.writeAll("})") catch return error.OutOfMemory;
-    return out.written();
-}
-
 // Tests
 
 const testing = std.testing;
@@ -1558,32 +1445,70 @@ test "guide: Wait names wait_for with a job for a background command, a file oth
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &file));
 }
 
-test "guide: Root gives the path tool's call by root name; quotes give none" {
+const ROOT_FORMS = std.StaticStringMap([]const u8).initComptime(.{
+    .{
+        "grep -rn retry_after /deps/pkg",
+        "text(tools.grep{pattern=[=[retry_after]=], path=\"deps:pkg\"})",
+    },
+    .{ "ls /deps", "text(tools.ls{path=\"deps:\"})" },
+    .{ "cat /deps/pkg/a.x", "text(tools.read{path=\"deps:pkg/a.x\"})" },
+});
+
+fn test_root_hint(_: *anyopaque, _: Allocator, command: []const u8) error{OutOfMemory}![]const u8 {
+    return ROOT_FORMS.get(command) orelse "";
+}
+
+fn script_of(nested: []const Call) Call {
+    return .{ .name = "codemode", .args = "{\"code\":\"x\"}", .nested = nested };
+}
+
+/// One batch's whole guide text (`turn`: a script's nested calls count), fresh arena.
+fn turn_batch(
+    guide: *Guide,
+    arena_state: *std.heap.ArenaAllocator,
+    context: Context,
+    calls: []const Call,
+) ![]const u8 {
+    _ = arena_state.reset(.retain_capacity);
+    return guide.turn(arena_state.allocator(), context, calls, false);
+}
+
+test "guide: Root gives the path tool's call by root name, at most GUIDE_HINT_MAX times" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const roots = [_]Root{.{ .name = "std", .path = "/lib/zig/std" }};
-    const context: Context = .{ .io = testing.io, .roots = &roots };
-    const quoted = [_]Call{
-        .{ .name = "bash", .args = "{\"command\":\"grep 'x y' /lib/zig/std\"}" },
-    };
-    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &quoted));
+    var vtable = Tools.none.vtable.*;
+    vtable.root_hint = test_root_hint;
+    const tools: Tools = .{ .context = Tools.none.context, .vtable = &vtable };
+    const context: Context = .{ .io = testing.io, .cwd = "/w", .tools = tools };
+    const root = PREFIX ++ comptime TEXT.get(.root);
+    const project = [_]Call{.{ .name = "bash", .args = "{\"command\":\"grep -rn x src\"}" }};
+    const in_project = try turn_batch(&guide, &arena, context, &.{script_of(&project)});
+    try testing.expect(!std.mem.startsWith(u8, in_project, root));
     const grep = [_]Call{
-        .{ .name = "bash", .args = "{\"command\":\"grep -rnF Thread /lib/zig/std/Io\"}" },
+        .{ .name = "bash", .args = "{\"command\":\"grep -rn retry_after /deps/pkg\"}" },
     };
-    const text = try run_batch(&guide, &arena, context, &grep);
-    try testing.expect(std.mem.endsWith(
-        u8,
-        text,
-        "\ntext(tools.grep{pattern=[=[Thread]=], path=\"std:Io\", literal=true})",
-    ));
-    const cat = [_]Call{.{ .name = "bash", .args = "{\"command\":\"cat /lib/zig/std/mem.zig\"}" }};
-    try testing.expect(std.mem.endsWith(
-        u8,
-        try run_batch(&guide, &arena, context, &cat),
-        "text(tools.read{path=\"std:mem.zig\"})",
-    ));
+    try testing.expectEqualStrings(
+        root ++ "\ntext(tools.grep{pattern=[=[retry_after]=], path=\"deps:pkg\"})",
+        try turn_batch(&guide, &arena, context, &.{script_of(&grep)}),
+    );
+    const top = [_]Call{.{ .name = "bash", .args = "{\"command\":\"ls /deps\"}" }};
+    try testing.expectEqualStrings(
+        root ++ "\ntext(tools.ls{path=\"deps:\"})",
+        try turn_batch(&guide, &arena, context, &top),
+    );
+    const cat = [_]Call{.{ .name = "bash", .args = "{\"command\":\"cat /deps/pkg/a.x\"}" }};
+    const third = try turn_batch(&guide, &arena, context, &.{script_of(&cat)});
+    try testing.expect(!std.mem.startsWith(u8, third, root));
+    try testing.expectEqual(GUIDE_HINT_MAX, guide.fired.get(.root));
+
+    // A batch with an edit gets no Root hint.
+    var other: Guide = .init(testing.allocator);
+    defer other.deinit();
+    const edit = [_]Call{ .{ .name = "edit", .args = "{\"path\":\"src/a.x\"}" }, cat[0] };
+    const edited = try turn_batch(&other, &arena, context, &.{script_of(&edit)});
+    try testing.expect(std.mem.find(u8, edited, comptime TEXT.get(.root)) == null);
 }
 
 test "guide: Search fires once for a literal grep with hits to read and no read" {
