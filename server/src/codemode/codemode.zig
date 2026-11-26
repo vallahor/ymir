@@ -54,6 +54,7 @@ const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const checks_context = @import("../checks/context.zig");
+const tree_print = @import("../agent/tree_print.zig");
 const Finder = @import("../scout/finder.zig");
 const git_report = @import("git_report.zig");
 const git_run = @import("../git/run.zig");
@@ -2676,6 +2677,8 @@ const NestedCall = struct {
     untimed_from: i64,
     refused: bool,
     structured: bool,
+    /// The tree's print before a bash call with the pass piece on (outcome_print); null: none.
+    print: ?tree_print.Print,
 };
 
 /// One catalog call of the script or of a helper, taken before the script goes on.
@@ -2759,6 +2762,7 @@ fn begin_nested(
         name,
         args_json,
     );
+    const print = try outcome_print(runner, target);
     // A write and an edit always make their details: the record keeps their patch.
     const job = try start_catalog(
         runner,
@@ -2791,7 +2795,26 @@ fn begin_nested(
         .untimed_from = untimed_from,
         .refused = runner.gate_refused,
         .structured = structured,
+        .print = print,
     };
+}
+
+/// The tree's print before a nested bash call: a bash may change the tree, and a later passing
+/// check or tests{} then ends with the pass line. Only with the pass piece on.
+fn outcome_print(
+    runner: *Runner,
+    target: catalog_module.CallName,
+) Allocator.Error!?tree_print.Print {
+    if (!runner.options.outcome.contains(.pass)) return null;
+    if (runner.options.outcome_changed == null) return null;
+    const bash = switch (target) {
+        .builtin => |kind| kind == .bash,
+        .scout, .mcp, .other => false,
+    };
+    if (!bash) return null;
+    const files = runner.options.files orelse return null;
+    const tree = files.tree orelse return null;
+    return try tree.take(files.context, runner.arena);
 }
 
 const ToolHandle = struct {
@@ -2876,6 +2899,12 @@ fn record_nested(
     var result = original;
     const target = call.target;
     const name = target.spelling();
+    if (call.print) |before| {
+        const files = runner.options.files.?;
+        if (try files.tree.?.changed(files.context, runner.arena, before)) {
+            runner.options.outcome_changed.?.store(true, .release);
+        }
+    }
     if (std.mem.eql(u8, name, "check")) try outcome_check(runner, arena, &result);
     const args_json = call.args_json;
     const read = call.effect == .read;
