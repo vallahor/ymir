@@ -587,6 +587,7 @@ pub fn actions_of(
     resolver: Resolver,
 ) Error!Actions {
     const tool = call.tool;
+    if (std.mem.eql(u8, tool, "coord")) return coord_actions(arena, policy, call, resolver);
     // Null: an MCP or a plugin tool, or an unknown tool.
     const class = TOOL_CLASSES.get(tool);
     if (class == .free) return .{};
@@ -721,6 +722,32 @@ pub fn actions_of(
         .rule = "tool",
         .why = try arena.print("the tool {s} has no policy actions, so it is denied", .{tool}),
     } };
+}
+
+/// The verbs of the coord tool: each acts as the helper of the same name.
+const CoordVerb = enum { plan, start, close, review, msg, worker };
+
+/// The actions of a coord call: those of the helper its verb names. A call with no known verb
+/// makes none: the tool refuses it before any effect.
+fn coord_actions(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    call: Call,
+    resolver: Resolver,
+) Error!Actions {
+    var document = Document.parse(
+        arena,
+        if (call.args.len == 0) "{}" else call.args,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{},
+    };
+    if (document.tag(ROOT) != .object) return .{};
+    const word = string_member(&document, "verb") orelse return .{};
+    const verb = std.meta.stringToEnum(CoordVerb, word) orelse return .{};
+    var helper = call;
+    helper.tool = @tagName(verb);
+    return actions_of(arena, policy, helper, resolver);
 }
 
 /// The inline-code refusal of a bash call (`inline_code.zig`): a deny outcome, or null. It
