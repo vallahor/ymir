@@ -2073,7 +2073,7 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
     try testing.expect(early.is_error);
     try testing.expectEqual(@as(usize, 0), none.fake.calls.items.len);
     try testing.expectEqualStrings(
-        "Refused before the script ran (no call ran): its tools.bash{...} call. " ++
+        "[script error]\nRefused before the script ran (no call ran): its tools.bash{...} call. " ++
             "refused by the test policy",
         early.text,
     );

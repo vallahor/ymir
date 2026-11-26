@@ -1667,15 +1667,13 @@ test "runner: /ymir-sandbox writes the session switch, starts no turn, refuses a
     try testing.expect(std.mem.find(u8, stored, "\"sandbox\"") != null);
     try testing.expect(std.mem.find(u8, stored, "\"off\"") != null);
 
-    // The mode is the other switch: the header shows both.
+    // The mode is the other switch. As the reference: a mode write sends no status line; the
+    // next status line shows both.
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{" ++
         "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode full\"}}}");
     const mode = try fixture.take();
     defer testing.allocator.free(mode);
-    try testing.expectEqual(@as(usize, 1), count(
-        mode,
-        "\"status_line\":\"full \u{b7} no sandbox\"",
-    ));
+    try testing.expectEqual(@as(usize, 0), count(mode, "\"type\":\"status.updated\""));
 
     // An agent may turn it on again.
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/start\",\"params\":{" ++
