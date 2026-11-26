@@ -1729,7 +1729,12 @@ fn run_check_script(fixture: *Fixture, script: []const u8) !codemode.Result {
         fixture.arena_state.allocator(),
         check_catalog.catalog(),
         script,
-        .{ .stop = &stop },
+        .{
+            .stop = &stop,
+            .io = testing.io,
+            .root = fixture.workspace,
+            .checks = .{ .io = testing.io },
+        },
     );
 }
 

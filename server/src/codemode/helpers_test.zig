@@ -1217,6 +1217,41 @@ test "codemode helpers: a clean check after a change ends with the check pass li
     try testing.expect(std.mem.find(u8, bare.text, "Source at the failures") == null);
 }
 
+test "codemode helpers: a failed check finds its source through a linked or uncleaned root" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var numbered: std.ArrayList(u8) = .empty;
+    for (1..21) |i| try numbered.print(arena, "a {d}\n", .{i});
+    try tmp.dir.createDirPath(testing.io, "real/src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "real/src/a.txt", .data = numbered.items });
+    try tmp.dir.symLink(testing.io, "real", "link", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const roots = [_][]const u8{
+        try std.fs.path.join(arena, &.{ base, "link" }),
+        try std.mem.concat(arena, u8, &.{ base, "//real" }),
+        try std.mem.concat(arena, u8, &.{ base, "/real/" }),
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .tools = &WRITE_TOOLS };
+    const failing = "local ok, rep = check{paths={'src/a.txt'}}; assert(not ok); text(rep)";
+    for (roots) |root| {
+        errdefer std.debug.print("root: {s}\n", .{root});
+        const options: codemode.Options = .{
+            .stop = &stop,
+            .root = root,
+            .checks = .{ .io = testing.io },
+        };
+        const failed = try codemode.run(testing.allocator, arena, fake.catalog(), failing, options);
+        try testing.expectEqual(1, std.mem.count(u8, failed.text, "Source at the failures:"));
+        try testing.expect(
+            std.mem.find(u8, failed.text, "\n\nSource at the failures:\nsrc/a.txt:7-17\n") != null,
+        );
+    }
+}
+
 test "codemode helpers: a bash that changes the tree, in git or not, gives the check pass line" {
     const line = "\nPassed after the last change: this check does not need to run again. " ++
         "A compile check is not the tests.";
