@@ -4,7 +4,8 @@
 //! parse holds every call node, so the list comes from the parse that runs the script. A deny
 //! refuses the whole script: no half-done effects, and
 //! the text names every refused call and each distinct rule once, so one rewrite fixes them
-//! all. An ask does not refuse, in a worker too: the call asks when it runs. A computed
+//! all. An ask does not refuse, in a worker too: the call asks when it runs. A hard lock on
+//! a write or an edit refuses that call when it runs. A computed
 //! argument is checked when its call runs; the per-call check stays as the backstop.
 
 const std = @import("std");
@@ -277,6 +278,7 @@ pub fn prerun(
             try check_module.check_call(arena, io, policy, call, session, resolver, grants);
         // An ask, a worker's too, waits for its answer when the call runs.
         if (outcome.verdict.decision != .deny) continue;
+        if (locked_at_run(literal, outcome.verdict)) continue;
         try refused.append(arena, .{ .call = call, .outcome = outcome });
         if (refused.items.len <= CALLS_SHOWN) {
             if (refused.items.len > 1) try shown.appendSlice(arena, ", ");
@@ -305,6 +307,20 @@ pub fn prerun(
             .{ REFUSED, count, shown.items, rules.items },
         );
     return .{ .text = text, .refused = refused.items };
+}
+
+/// The tools whose hard lock refuses only the locked call, when it runs: the script's other
+/// calls run and the rest of the script goes on, as on the per-call gate.
+const LockedAtRun = enum { write, edit };
+
+/// A literal write or edit that a hard lock refuses (a floor verdict that names a lock).
+fn locked_at_run(literal: LiteralCall, verdict: check_module.Verdict) bool {
+    assert(verdict.decision == .deny);
+    if (!literal.native) return false;
+    const tool = std.meta.stringToEnum(LockedAtRun, literal.name) orelse return false;
+    switch (tool) {
+        .write, .edit => return verdict.layer == .floor and verdict.lock.len > 0,
+    }
 }
 
 /// `tools.bash{...} (bash git push)`: the call, then its tool and its command or path.
@@ -577,7 +593,7 @@ test "policy_prerun: one audit row per refused call" {
     parser.init(testing.allocator);
     defer parser.deinit();
     try testing.expect(try parser.parse(
-        "tools.write{path='/h/.ymir/a.db'} tools.write{path='/h/.ssh/k'} tools.write{path='/p/ok'}",
+        "tools.read{path='/h/.ssh/a'} tools.read{path='/h/.ssh/k'} tools.read{path='/p/ok'}",
         .{},
     ));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -609,6 +625,52 @@ test "policy_prerun: one audit row per refused call" {
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+test "policy_prerun: a hard-locked write or edit is refused when it runs, not before" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\tools.write{path='.git/approval-test', content='blocked'}
+        \\tools.edit{path='.git/config', oldText='a', newText='b'}
+        \\tools.read{path='/h/.ssh/k'}
+        \\tools.write{path='docs/a.md', content=''}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(4, calls.len);
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"file.write docs/**\"}]}"},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const result =
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
+    // The hard lock of a read and the user's deny still refuse before the run.
+    try testing.expectEqual(2, result.refused.len);
+    try testing.expectEqualStrings("read", result.refused[0].call.tool);
+    try testing.expectEqualStrings("write", result.refused[1].call.tool);
+    try testing.expect(std.mem.find(u8, result.text, "(write docs/a.md)") != null);
+    try testing.expect(std.mem.find(u8, result.text, ".git") == null);
+    // With no other refusal the script runs: the per-call gate refuses the locked call.
+    const locked = try prerun(
+        arena.allocator(),
+        testing.io,
+        &policy,
+        calls[0..2],
+        .main,
+        .{},
+        .{},
+        .{},
+        "c1",
+        null,
+    );
+    try testing.expectEqualStrings("", locked.text);
+    try testing.expectEqual(0, locked.refused.len);
 }
 
 test "policy_prerun: every refused call and every deny rule of a chain" {
