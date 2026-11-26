@@ -52,6 +52,9 @@ tested: bool = false,
 
 /// What a claim and a discard reach during one script: the state and the session's tools.
 pub const Link = struct {
+    /// The session speculates now (mode, role, switch): a start, an edit's path and the last
+    /// tests{} are kept only then; a claim and a discard reach a run that started before.
+    on: bool,
     state: *SpecTests,
     gpa: Allocator,
     io: std.Io,
@@ -126,6 +129,7 @@ pub fn note_call(
             .git_query => {},
         },
         .edit, .write => {
+            if (!link.on) return;
             const Args = struct { path: []const u8 = "" };
             const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{
                 .ignore_unknown_fields = true,

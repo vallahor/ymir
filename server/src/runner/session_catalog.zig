@@ -310,6 +310,7 @@ pub const SessionCatalog = struct {
         if (inputs.coordination) |coordination| {
             coordination.red_green_runtime = .{ .harness = inputs.harness, .gate = inputs.gate };
             session.codemode.coordination = coordination.helpers();
+            session.codemode.consultant = coordination.coordinator.caller.role == .consultant;
         }
         if (inputs.policy) |policy| {
             session.policy_hooks = .{ .gate = policy };
@@ -1261,7 +1262,12 @@ const PolicyHooks = struct {
     }
 
     fn probe(hooks: *PolicyHooks) Stream.Probe {
-        return .{ .context = hooks, .layered = layered };
+        return .{ .context = hooks, .layered = layered, .mode = mode };
+    }
+
+    fn mode(context: *anyopaque) @import("../policy/layers.zig").Mode {
+        const hooks: *PolicyHooks = @ptrCast(@alignCast(context));
+        return hooks.gate.policy.mode;
     }
 
     fn prerun_check(
@@ -3620,6 +3626,8 @@ const SpecProject = struct {
     env: std.process.Environ.Map,
     stop: std.atomic.Value(bool),
     events: std.atomic.Value(u32),
+    /// The policy mode the tool's probe gives.
+    mode: @import("../policy/layers.zig").Mode,
 
     const RUNNER = "v=$(head -1 a.txt); echo run >> runs.log; sleep 0.4; echo \"state $v\"; " ++
         "[ \"$v\" = good ]\n";
@@ -3687,7 +3695,18 @@ const SpecProject = struct {
             .log_dir = try std.fs.path.join(arena, &.{ project.root, "spill" }),
             .env = project.env,
             .workspace = .{ .io = io, .root = project.root },
+            .probe = .{ .context = project, .layered = no_layer, .mode = mode_of },
         };
+        project.mode = .auto;
+    }
+
+    fn no_layer(_: *anyopaque) bool {
+        return false;
+    }
+
+    fn mode_of(context: *anyopaque) @import("../policy/layers.zig").Mode {
+        const project: *SpecProject = @ptrCast(@alignCast(context));
+        return project.mode;
     }
 
     fn deinit(project: *SpecProject) void {
@@ -3860,6 +3879,38 @@ test "spec tests: YMIR_SPEC_TESTS=0 starts nothing after a script that edits" {
     var project: SpecProject = undefined;
     try project.init(true);
     defer project.deinit();
+    _ = try project.run(SpecProject.TESTS);
+    _ = try project.run(SpecProject.EDIT);
+    project.tool.spec.join();
+    try testing.expect(!project.tool.spec.running());
+    try testing.io.sleep(.fromMilliseconds(600), .awake);
+    try testing.expectEqual(1, try project.runs());
+}
+
+test "spec tests: the ask mode starts nothing and keeps no last tests{}" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    project.mode = .ask;
+    _ = try project.run(SpecProject.TESTS);
+    _ = try project.run(SpecProject.EDIT);
+    project.tool.spec.join();
+    try testing.expect(!project.tool.spec.running());
+    // A tests{} in the ask mode is no prediction for a later mode either.
+    project.mode = .full;
+    _ = try project.run("tools.edit{path=\"a.txt\", oldText=\"x 2\", newText=\"x 3\"}; " ++
+        "return \"edited\"");
+    project.tool.spec.join();
+    try testing.expect(!project.tool.spec.running());
+    try testing.io.sleep(.fromMilliseconds(600), .awake);
+    try testing.expectEqual(1, try project.runs());
+}
+
+test "spec tests: a consultant starts nothing after a script that edits" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    project.tool.consultant = true;
     _ = try project.run(SpecProject.TESTS);
     _ = try project.run(SpecProject.EDIT);
     project.tool.spec.join();

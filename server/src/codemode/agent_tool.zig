@@ -78,6 +78,8 @@ outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 /// The session's speculative tests{} (SpecTests.zig). The agent runs one codemode call at a
 /// time; the start's thread is joined before the next call and at the end.
 spec: SpecTests = .{},
+/// The caller is a consultant run: it never speculates.
+consultant: bool = false,
 
 pub const NAME = "codemode";
 
@@ -413,10 +415,23 @@ fn run(
     return result;
 }
 
-/// The speculation of this session; null when `YMIR_SPEC_TESTS=0`.
-fn spec_link(tool: *AgentTool) ?SpecTests.Link {
-    if (SpecTests.off(tool.env)) return null;
+/// Whether the session speculates: not turned off by `YMIR_SPEC_TESTS=0`, the policy mode is
+/// auto or full (no approval card can ask), and the caller is not a consultant.
+fn spec_on(tool: *const AgentTool) bool {
+    if (SpecTests.off(tool.env)) return false;
+    if (tool.consultant) return false;
+    const probe = tool.probe orelse return false;
+    const mode_of = probe.mode orelse return false;
+    return switch (mode_of(probe.context)) {
+        .auto, .full => true,
+        .read_only, .ask => false,
+    };
+}
+
+/// The speculation of this session for one script; `on` from `spec_on`.
+fn spec_link(tool: *AgentTool) SpecTests.Link {
     return .{
+        .on = tool.spec_on(),
         .state = &tool.spec,
         .gpa = tool.gpa,
         .io = tool.io,
@@ -438,7 +453,8 @@ fn spec_start(tool: *AgentTool) void {
 /// command, else the packages of the edited files. Nothing starts with no tests runner (an
 /// untrusted tree has none), no log folder, no git tree, or a policy that does not allow it.
 fn spec_start_run(tool: *AgentTool) Allocator.Error!void {
-    const link = tool.spec_link() orelse return;
+    const link = tool.spec_link();
+    if (!link.on) return;
     var arena_state: std.heap.ArenaAllocator = .init(tool.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

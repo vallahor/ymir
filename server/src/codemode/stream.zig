@@ -128,6 +128,8 @@ pub const Mode = enum {
 pub const Probe = struct {
     context: *anyopaque,
     layered: *const fn (context: *anyopaque) bool,
+    /// The session's current policy mode; null: not known.
+    mode: ?*const fn (context: *anyopaque) @import("../policy/layers.zig").Mode = null,
 };
 
 /// What a stream starts with.

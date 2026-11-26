@@ -3795,7 +3795,7 @@ fn run_runner(
             .float => @intFromFloat(@ceil(timeout.u.f)),
             else => default_s,
         };
-        try link.state.set_last(link.gpa, command, timeout_s);
+        if (link.on) try link.state.set_last(link.gpa, command, timeout_s);
     };
     const bash_args = try new_table(ev);
     try put_text(ev, bash_args, "command", bash_command);
