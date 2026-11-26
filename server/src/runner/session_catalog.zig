@@ -21,6 +21,7 @@ const harness_catalog = @import("../harness/catalog.zig");
 const files = @import("../harness/files.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
+const SpecTests = @import("../codemode/SpecTests.zig");
 const codemode_module = @import("../codemode/codemode.zig");
 const description = @import("../codemode/description.zig");
 const model_tools = @import("model_tools.zig");
@@ -309,6 +310,7 @@ pub const SessionCatalog = struct {
         if (inputs.coordination) |coordination| {
             coordination.red_green_runtime = .{ .harness = inputs.harness, .gate = inputs.gate };
             session.codemode.coordination = coordination.helpers();
+            session.codemode.consultant = coordination.coordinator.caller.role == .consultant;
         }
         if (inputs.policy) |policy| {
             session.policy_hooks = .{ .gate = policy };
@@ -865,6 +867,13 @@ const AgentTools = struct {
         if (std.meta.stringToEnum(OwnTool, call.name)) |own| switch (own) {
             .codemode => return agent_tools.codemode.tools().run(arena, call, stop),
         };
+        // A direct bash call ends the speculative tests{} run (SpecTests.zig).
+        if (harness_catalog.kind_of(call.name)) |kind| switch (kind) {
+            .bash => agent_tools.codemode.spec_discard(arena) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .text = "out of memory", .is_error = true },
+            },
+            .read, .grep, .find, .ls, .edit, .write => {},
+        };
         if (std.meta.stringToEnum(model_tools.Extra, call.name)) |kind| {
             const catalog = agent_tools.codemode.catalog;
             const id = catalog.start(@tagName(kind), call.args_json, false, stop) catch |err|
@@ -1273,7 +1282,12 @@ const PolicyHooks = struct {
     }
 
     fn probe(hooks: *PolicyHooks) Stream.Probe {
-        return .{ .context = hooks, .layered = layered };
+        return .{ .context = hooks, .layered = layered, .mode = mode };
+    }
+
+    fn mode(context: *anyopaque) @import("../policy/layers.zig").Mode {
+        const hooks: *PolicyHooks = @ptrCast(@alignCast(context));
+        return hooks.gate.policy.mode;
     }
 
     fn prerun_check(
@@ -3616,4 +3630,448 @@ test "session catalog: a hidden path's grant card in native bash: allow, then de
 
 test "session catalog: a hidden path's grant card in codemode tools.bash: allow, then deny" {
     try grant_case(.codemode);
+}
+
+/// A project whose tests runner reads a.txt's first line at its start, notes each run in
+/// runs.log (ignored by git, so the tree's print does not see it), then passes only when that
+/// line was "good" (speculative tests{}, SpecTests.zig).
+const SpecProject = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    root: []const u8,
+    clock: FakeClock,
+    harness: Harness,
+    view: HarnessView,
+    tool: AgentTool,
+    env: std.process.Environ.Map,
+    stop: std.atomic.Value(bool),
+    events: std.atomic.Value(u32),
+    /// The policy mode the tool's probe gives.
+    mode: @import("../policy/layers.zig").Mode,
+
+    const RUNNER = "v=$(head -1 a.txt); echo run >> runs.log; sleep 0.4; echo \"state $v\"; " ++
+        "[ \"$v\" = good ]\n";
+    const CHECKS = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"sh\",\"run.sh\",\"{args}\"]," ++
+        "\"format\":\"lines\"}]}";
+    const TESTS = "local r = tests{packages={\"p\"}}; return string.format(" ++
+        "\"ok=%s exit=%s failed=%s passed=%s\", tostring(r.ok), tostring(r.exit_code), " ++
+        "tostring(r.failed), tostring(r.passed))";
+    const EDIT = "tools.edit{path=\"a.txt\", oldText=\"x 1\", newText=\"x 2\"}; return \"edited\"";
+    /// The waits for runs.log: 500 times 20 ms.
+    const WAITS_MAX = 500;
+
+    fn init(project: *SpecProject, off: bool) !void {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        project.tmp = testing.tmpDir(.{});
+        project.arena_state = .init(gpa);
+        const arena = project.arena_state.allocator();
+        project.root = try project.tmp.dir.realPathFileAlloc(io, ".", arena);
+        try project.tmp.dir.createDirPath(io, ".ymir");
+        const fixtures = [_][2][]const u8{
+            .{ ".ymir/checks.json", CHECKS },
+            .{ "run.sh", RUNNER },
+            .{ "a.txt", "good\nx 1\n" },
+            .{ ".gitignore", "runs.log\n.ymir/\nspill/\n" },
+        };
+        for (fixtures) |file| {
+            try project.tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+        }
+        project.clock = .{ .wall = 1 };
+        try project.harness.init(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = project.clock.clock(),
+            .guard = .{ .kind = .passthrough, .available = false },
+            .profiles = &.{null},
+            .root = project.root,
+            .home = project.root,
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .spill_dir = try std.fs.path.join(arena, &.{ project.root, "spill" }),
+            .bash = "/bin/bash",
+        });
+        project.stop = .init(false);
+        project.events = .init(0);
+        const init_git = project.harness.run(
+            arena,
+            .bash,
+            "{\"command\":\"git init -q\"}",
+            true,
+            &project.stop,
+            .script,
+        );
+        try testing.expect(!init_git.failed);
+        const checks_path = try std.fs.path.join(arena, &.{ project.root, ".ymir/checks.json" });
+        const checks_files = try arena.dupe([]const u8, &.{checks_path});
+        project.harness.checks = .{ .io = io, .files = checks_files };
+        project.view = try .init(gpa, project.harness.tool_catalog());
+        project.env = .init(gpa);
+        if (off) try project.env.put(SpecTests.ENV_NAME, "0");
+        project.tool = .{
+            .gpa = gpa,
+            .io = io,
+            .catalog = project.view.catalog(),
+            .checks = project.harness.checks,
+            .log_dir = try std.fs.path.join(arena, &.{ project.root, "spill" }),
+            .env = project.env,
+            .workspace = .{ .io = io, .root = project.root },
+            .probe = .{ .context = project, .layered = no_layer, .mode = mode_of },
+        };
+        project.mode = .auto;
+    }
+
+    fn no_layer(_: *anyopaque) bool {
+        return false;
+    }
+
+    fn mode_of(context: *anyopaque) @import("../policy/layers.zig").Mode {
+        const project: *SpecProject = @ptrCast(@alignCast(context));
+        return project.mode;
+    }
+
+    fn deinit(project: *SpecProject) void {
+        project.tool.deinit();
+        project.view.deinit(testing.allocator);
+        project.harness.deinit();
+        project.env.deinit();
+        project.arena_state.deinit();
+        project.tmp.cleanup();
+    }
+
+    fn count(context: *anyopaque) *std.atomic.Value(u32) {
+        const project: *SpecProject = @ptrCast(@alignCast(context));
+        return &project.events;
+    }
+
+    fn started(context: *anyopaque, _: u32, _: []const u8, _: []const u8) void {
+        _ = count(context).fetchAdd(1, .monotonic);
+    }
+
+    fn ended(
+        context: *anyopaque,
+        _: u32,
+        _: []const u8,
+        _: []const u8,
+        _: []const u8,
+        _: bool,
+    ) void {
+        _ = count(context).fetchAdd(1, .monotonic);
+    }
+
+    /// The script's result text; a failed script fails the test.
+    fn run(project: *SpecProject, code: []const u8) ![]const u8 {
+        const arena = project.arena_state.allocator();
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{});
+        const result = project.tool.tools().run(arena, .{
+            .id = "spec",
+            .name = AgentTool.NAME,
+            .args_json = args,
+            .observer = .{ .context = project, .started = started, .ended = ended },
+        }, &project.stop);
+        if (result.is_error) std.debug.print("{s}\n", .{result.text});
+        try testing.expect(!result.is_error);
+        return result.text;
+    }
+
+    fn runs(project: *SpecProject) !usize {
+        const arena = project.arena_state.allocator();
+        const data = project.tmp.dir.readFileAlloc(
+            testing.io,
+            "runs.log",
+            arena,
+            .limited(1 << 16),
+        ) catch |err| switch (err) {
+            error.FileNotFound => return 0,
+            else => |other| return other,
+        };
+        return std.mem.count(u8, data, "run\n");
+    }
+
+    /// Waits up to 10 s for runs.log to note `n` runs.
+    fn wait_runs(project: *SpecProject, n: usize) !bool {
+        for (0..WAITS_MAX) |_| {
+            if (try project.runs() >= n) return true;
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+        }
+        return false;
+    }
+
+    /// The first line of a result: the script's value, before the trace.
+    fn value(text: []const u8) []const u8 {
+        return text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+    }
+};
+
+test "spec tests: a script that edits starts the last tests{}; the same tests{} claims it" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    const direct = SpecProject.value(try project.run(SpecProject.TESTS));
+    try testing.expect(std.mem.find(u8, direct, "ok=true") != null);
+    _ = try project.run(SpecProject.EDIT);
+    project.tool.spec.join(testing.io);
+    try testing.expect(project.tool.spec.running());
+    const claimed = SpecProject.value(try project.run(SpecProject.TESTS));
+    try testing.expectEqualStrings(direct, claimed);
+    // The direct run and the claimed speculative one.
+    try testing.expectEqual(2, try project.runs());
+    try testing.expect(!project.tool.spec.running());
+}
+
+test "spec tests: the edit script's result does not wait for the start" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    const direct = SpecProject.value(try project.run(SpecProject.TESTS));
+    _ = try project.run(SpecProject.EDIT);
+    // The start runs on its own thread after the result: its job comes at the join.
+    try testing.expect(project.tool.spec.thread != null);
+    project.tool.spec.join(testing.io);
+    try testing.expect(project.tool.spec.running());
+    try testing.expectEqualStrings(direct, SpecProject.value(try project.run(SpecProject.TESTS)));
+    try testing.expectEqual(2, try project.runs());
+}
+
+test "spec tests: a write between the start and the claim discards the speculative run" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    _ = try project.run(SpecProject.TESTS);
+    _ = try project.run(SpecProject.EDIT);
+    // The speculative run started: it read "good".
+    try testing.expect(try project.wait_runs(2));
+    try project.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "bad\nx 2\n" });
+    const after = try project.run(SpecProject.TESTS);
+    try testing.expect(std.mem.find(u8, after, "ok=false") != null);
+    try testing.expectEqual(3, try project.runs());
+}
+
+test "spec tests: an unclaimed speculative run sends no event while it starts, runs and ends" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    _ = try project.run(SpecProject.TESTS);
+    const before = project.events.load(.monotonic);
+    _ = try project.run(SpecProject.EDIT);
+    project.tool.spec.join(testing.io);
+    const edit_events = project.events.load(.monotonic) - before;
+    try testing.expect(project.tool.spec.running());
+    try testing.expect(try project.wait_runs(2));
+    const arena = project.arena_state.allocator();
+    const rc = try arena.print("{s}.rc", .{project.tool.spec.log});
+    const ended = for (0..SpecProject.WAITS_MAX) |_| {
+        if (std.Io.Dir.cwd().access(testing.io, rc, .{})) |_| break true else |_| {}
+        try testing.io.sleep(.fromMilliseconds(20), .awake);
+    } else false;
+    try testing.expect(ended);
+    try testing.expectEqual(edit_events, project.events.load(.monotonic) - before);
+    try testing.expect(edit_events > 0);
+}
+
+test "spec tests: a tests{} with other args discards the speculative run and runs its own" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    _ = try project.run(SpecProject.TESTS);
+    _ = try project.run(SpecProject.EDIT);
+    try testing.expect(try project.wait_runs(2));
+    _ = try project.run("local r = tests{packages={\"q\"}}; return tostring(r.ok)");
+    try testing.expect(!project.tool.spec.running());
+    try testing.expectEqual(3, try project.runs());
+}
+
+test "spec tests: a bash call discards the speculative run; the next tests{} sees its write" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    _ = try project.run(SpecProject.TESTS);
+    _ = try project.run(SpecProject.EDIT);
+    try testing.expect(try project.wait_runs(2));
+    _ = try project.run("tools.bash{command=\"printf 'bad\\\\nx 2\\\\n' > a.txt\"}; " ++
+        "return \"wrote\"");
+    try testing.expect(!project.tool.spec.running());
+    const after = try project.run(SpecProject.TESTS);
+    try testing.expect(std.mem.find(u8, after, "ok=false") != null);
+    try testing.expectEqual(3, try project.runs());
+}
+
+test "spec tests: YMIR_SPEC_TESTS=0 starts nothing after a script that edits" {
+    var project: SpecProject = undefined;
+    try project.init(true);
+    defer project.deinit();
+    _ = try project.run(SpecProject.TESTS);
+    _ = try project.run(SpecProject.EDIT);
+    project.tool.spec.join(testing.io);
+    try testing.expect(!project.tool.spec.running());
+    try testing.io.sleep(.fromMilliseconds(600), .awake);
+    try testing.expectEqual(1, try project.runs());
+}
+
+test "spec tests: the ask mode starts nothing and keeps no last tests{}" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    project.mode = .ask;
+    _ = try project.run(SpecProject.TESTS);
+    _ = try project.run(SpecProject.EDIT);
+    project.tool.spec.join(testing.io);
+    try testing.expect(!project.tool.spec.running());
+    // A tests{} in the ask mode is no prediction for a later mode either.
+    project.mode = .full;
+    _ = try project.run("tools.edit{path=\"a.txt\", oldText=\"x 2\", newText=\"x 3\"}; " ++
+        "return \"edited\"");
+    project.tool.spec.join(testing.io);
+    try testing.expect(!project.tool.spec.running());
+    try testing.io.sleep(.fromMilliseconds(600), .awake);
+    try testing.expectEqual(1, try project.runs());
+}
+
+test "spec tests: a consultant starts nothing after a script that edits" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    project.tool.consultant = true;
+    _ = try project.run(SpecProject.TESTS);
+    _ = try project.run(SpecProject.EDIT);
+    project.tool.spec.join(testing.io);
+    try testing.expect(!project.tool.spec.running());
+    try testing.io.sleep(.fromMilliseconds(600), .awake);
+    try testing.expectEqual(1, try project.runs());
+}
+
+test "spec tests: no tests runner in checks.json starts nothing" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    _ = try project.run(SpecProject.TESTS);
+    try project.tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{}" });
+    _ = try project.run(SpecProject.EDIT);
+    project.tool.spec.join(testing.io);
+    try testing.expect(!project.tool.spec.running());
+    try testing.io.sleep(.fromMilliseconds(600), .awake);
+    try testing.expectEqual(1, try project.runs());
+}
+
+test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's group" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    _ = try project.run(SpecProject.TESTS);
+    // The next runs last 30 s: only the TERM to the group ends the first one in time.
+    try project.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "run.sh",
+        .data = "echo run >> runs.log; sleep 30\n",
+    });
+    _ = try project.run(SpecProject.EDIT);
+    project.tool.spec.join(testing.io);
+    try testing.expect(project.tool.spec.running());
+    try testing.expect(try project.wait_runs(2));
+    const first_pid = project.tool.spec.pid;
+    const log = project.tool.spec.log;
+    const spill = project.tool.log_dir;
+    try testing.expectEqualStrings(spill, std.fs.path.dirname(log) orelse "");
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, log, .{});
+    try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+    _ = try project.run("tools.edit{path=\"a.txt\", oldText=\"x 2\", newText=\"x 3\"}; " ++
+        "return \"edited\"");
+    project.tool.spec.join(testing.io);
+    try testing.expect(project.tool.spec.running());
+    try testing.expect(project.tool.spec.pid != first_pid);
+    // Signal 0 only checks that the group exists.
+    const probe: std.posix.SIG = @fromBackingInt(@intCast(0));
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(-first_pid, probe));
+}
+
+test "spec tests: a direct bash call discards the speculative run; tests{} runs again" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    var inner: mcp.tools.Set = .{
+        .inner = Tools.none,
+        .schemas = &.{},
+        .entries = &.{},
+        .refused = &.{},
+    };
+    var agent_tools: AgentTools = try .init(testing.allocator, &inner, &project.tool, null);
+    defer agent_tools.deinit(testing.allocator);
+    _ = try project.run(SpecProject.TESTS);
+    _ = try project.run(SpecProject.EDIT);
+    try testing.expect(try project.wait_runs(2));
+    _ = agent_tools.tools().run(project.arena_state.allocator(), .{
+        .id = "direct",
+        .name = "bash",
+        .args_json = "{\"command\":\"true\"}",
+    }, &project.stop);
+    try testing.expect(!project.tool.spec.running());
+    _ = try project.run(SpecProject.TESTS);
+    // The direct run, the discarded speculative run and the run after the bash call.
+    try testing.expectEqual(3, try project.runs());
+}
+
+/// A stream run thread of the same session: its tests{} keeps the last command, and its bash
+/// calls end the speculative run, while the agent thread's scripts start new ones.
+const SpecRacer = struct {
+    project: *SpecProject,
+    command: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    /// The racer's rounds: it stops at the agent thread's end or here.
+    const ROUNDS_MAX = 100_000;
+
+    fn main(racer: *SpecRacer) void {
+        racer.loop() catch racer.failed.store(true, .monotonic);
+    }
+
+    fn loop(racer: *SpecRacer) !void {
+        const project = racer.project;
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const link: SpecTests.Link = .{
+            .on = true,
+            .state = &project.tool.spec,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .catalog = project.tool.catalog,
+            .root = project.root,
+        };
+        for (0..ROUNDS_MAX) |_| {
+            if (racer.done.load(.monotonic)) return;
+            _ = arena_state.reset(.retain_capacity);
+            try project.tool.spec.set_last(testing.allocator, testing.io, racer.command, 1);
+            try SpecTests.discard(link, arena_state.allocator());
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+};
+
+test "spec tests: a tests{} and a bash call on another thread race the start 200 times" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    try project.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "run.sh",
+        .data = "echo run >> runs.log\n",
+    });
+    const arena = project.arena_state.allocator();
+    _ = try project.run(SpecProject.TESTS);
+    var racer: SpecRacer = .{
+        .project = &project,
+        .command = try arena.dupe(u8, project.tool.spec.last),
+    };
+    const thread = try std.Thread.spawn(.{}, SpecRacer.main, .{&racer});
+    const rounds = 200;
+    for (0..rounds) |round| {
+        const code = try arena.print("tools.edit{{path=\"a.txt\", oldText=\"x {d}\", " ++
+            "newText=\"x {d}\"}}; return \"edited\"", .{ round + 1, round + 2 });
+        _ = project.run(code) catch |err| {
+            racer.done.store(true, .monotonic);
+            thread.join();
+            return err;
+        };
+    }
+    racer.done.store(true, .monotonic);
+    thread.join();
+    project.tool.spec.join(testing.io);
+    try testing.expect(!racer.failed.load(.monotonic));
 }

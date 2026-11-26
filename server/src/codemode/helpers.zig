@@ -17,6 +17,7 @@ const file_helpers = @import("file_helpers.zig");
 const check_items = @import("check_items.zig");
 const tool_fields = @import("tool_fields.zig");
 const checks_config = @import("checks_config.zig");
+const SpecTests = @import("SpecTests.zig");
 const test_report = @import("test_report.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const LineDef = @import("../scout/finder.zig").Def;
@@ -609,7 +610,7 @@ const STEP_TAIL_LINES: usize = 20;
 /// The lines of a failed step's tail in the steps text.
 const STEP_DETAIL_LINES: usize = 15;
 /// The default time limit of a tests{} run without one, in seconds.
-const TESTS_TIMEOUT_S: i64 = 1800;
+pub const TESTS_TIMEOUT_S: i64 = 1800;
 /// The default time limit of a headless{} run without one, in seconds.
 const HEADLESS_TIMEOUT_S: i64 = 900;
 /// The bytes of a failure's message and log excerpt in a tests{} result.
@@ -736,6 +737,8 @@ const Context = struct {
     checks: checks_config.Config,
     /// Where a gate runner step writes its log; "": nowhere (codemode.Options.log_dir).
     log_dir: []const u8,
+    /// The session's speculative tests{}; null: none (codemode.Options.spec).
+    spec: ?SpecTests.Link,
     /// The project folder of the frames of a failure's log; "": the frames stay out.
     root: []const u8,
     /// Null: the guide has no record of the calls.
@@ -834,6 +837,7 @@ pub fn setup(
     with_catalog: bool,
     checks: checks_config.Config,
     log_dir: []const u8,
+    spec: ?SpecTests.Link,
     root: []const u8,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
@@ -852,6 +856,7 @@ pub fn setup(
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
         .log_dir = log_dir,
+        .spec = spec,
         .root = root,
         .amend = amend,
         .outcome_note = outcome_note,
@@ -3775,18 +3780,26 @@ fn run_runner(
         .tests => TESTS_TIMEOUT_S,
         .headless => HEADLESS_TIMEOUT_S,
     };
+    const timeout = switch (seconds.kind) {
+        .int => if (seconds.u.i > 0) seconds else value.int_value(default_s),
+        .float => if (seconds.u.f > 0) seconds else value.int_value(default_s),
+        else => value.int_value(default_s),
+    };
+    // The speculative run of this command on this tree gives its result (SpecTests.zig).
+    var bash_command = command;
+    if (c.context.spec) |link| if (kind == .tests) {
+        link.state.note_tested(link.io);
+        if (try SpecTests.claim(link, arena, command)) |claimed| bash_command = claimed;
+        const timeout_s: i64 = switch (timeout.kind) {
+            .int => timeout.u.i,
+            .float => @intFromFloat(@ceil(timeout.u.f)),
+            else => default_s,
+        };
+        if (link.on) try link.state.set_last(link.gpa, link.io, command, timeout_s);
+    };
     const bash_args = try new_table(ev);
-    try put_text(ev, bash_args, "command", command);
-    try put(
-        ev,
-        bash_args,
-        "timeout",
-        switch (seconds.kind) {
-            .int => if (seconds.u.i > 0) seconds else value.int_value(default_s),
-            .float => if (seconds.u.f > 0) seconds else value.int_value(default_s),
-            else => value.int_value(default_s),
-        },
-    );
+    try put_text(ev, bash_args, "command", bash_command);
+    try put(ev, bash_args, "timeout", timeout);
     const b = try c.call_tool_with("bash", value.table_value(bash_args), .test_runner);
     const ran = try runner_report(c, kind, r, command, b, items, names);
     if (c.context.outcome_note) |note_of| {
