@@ -105,7 +105,10 @@ pub fn url(buffer: []u8, descriptor: *const Descriptor) error{UrlTooLong}![]cons
 pub const CLAUDE_CODE_BETA = "claude-code-20250219,oauth-2025-04-20";
 pub const CLAUDE_CODE_USER_AGENT = "claude-cli/2.1.322";
 
-/// The request headers, in a fixed order. Strings that are not constants live in `arena`.
+/// The provider headers, in the reference's order (`provider_meta/headers.odin`
+/// `request_headers`). The transport writes Host, Content-Type and Accept before them and
+/// Content-Length after them (`transport.wire_headers_of`). Strings that are not constants
+/// live in `arena`.
 pub fn headers(
     arena: std.mem.Allocator,
     out: *[HEADERS_MAX]Header,
@@ -114,14 +117,12 @@ pub fn headers(
     credential: Credential,
 ) std.mem.Allocator.Error![]const Header {
     var list: std.ArrayList(Header) = .initBuffer(out);
-    list.appendAssumeCapacity(.{ .name = "content-type", .value = "application/json" });
-    list.appendAssumeCapacity(.{ .name = "accept", .value = "text/event-stream" });
     const secret = credential.secret;
     switch (descriptor.auth) {
         .api_key_header => list.appendAssumeCapacity(.{ .name = "x-api-key", .value = secret }),
         .bearer, .subscription => if (secret.len > 0) {
             const value = try arena.print("Bearer {s}", .{secret});
-            list.appendAssumeCapacity(.{ .name = "authorization", .value = value });
+            list.appendAssumeCapacity(.{ .name = "Authorization", .value = value });
         },
         .none => {},
     }
@@ -356,7 +357,7 @@ test "adapter: the Claude subscription speaks as Claude Code; Anthropic does not
     const subscription = &descriptor_mod.test_claude_subscription;
     const all = try headers(arena, &buffer, &request, subscription, .{ .secret = "tok" });
     const expected = [_][2][]const u8{
-        .{ "authorization", "Bearer tok" },
+        .{ "Authorization", "Bearer tok" },
         .{ "anthropic-version", anthropic.VERSION },
         .{ "anthropic-beta", "claude-code-20250219,oauth-2025-04-20" },
         .{ "x-app", "cli" },
