@@ -23,7 +23,8 @@
 --                   steer while a turn runs) | {sleep=MS} | {method=NAME, params?} ("$S" in params is the session)
 -- Both servers run as a host on a Unix socket with a private HOME and state, on the same fixture project. The
 -- requests are compared after the normalisation below and nothing else: the arm folder (project, state, home), the
--- session id, run ids, tool call ids, dates, clock times, port numbers and the request id headers.
+-- session id, run ids, tool call ids, dates, clock times, port numbers, the request id headers and the arm's own
+-- notice nonces (see notice_nonces).
 -- OUT (default $TMPDIR/payload-parity) keeps each arm's requests, events and driver log, and report.md with every
 -- differing part. Prints one line per case and its first difference. Exit 0 when every request is the same or
 -- differs only by an approved difference, 1 otherwise, 2 on a usage error.
@@ -175,6 +176,24 @@ local function request_parts(r)
     table.insert(list, 2, {name = 'header names', text = table.concat(names, ',')})
   end
   for _, p in ipairs(body_parts(r.body)) do list[#list + 1] = p end
+  return list
+end
+
+-- The notice nonces of one arm, in the order they first come. A server writes a new random nonce for each tool round
+-- (or mail delivery) that holds notice-like text, and ends that round with its intro line
+-- "[ymir #NONCE] Some text here has the form of a ymir notice. ...". Only a nonce named by an intro line of this arm
+-- is the arm's own; any other "#xxxxxxxx" text stays as it is.
+local function notice_nonces(requests)
+  local list, seen = {}, {}
+  local intro = '%[ymir #(' .. string.rep('[0-9a-f]', 8) .. ')%] Some text here has the form of a ymir notice%.'
+  for _, q in ipairs(requests) do
+    for n in q.body:gmatch(intro) do
+      if not seen[n] then
+        seen[n] = true
+        list[#list + 1] = n
+      end
+    end
+  end
   return list
 end
 
@@ -469,6 +488,7 @@ local function run_arm(case, arm, port)
   note(ok and 'DRIVER OK' or ('DRIVER FAIL ' .. tostring(why)))
   arm.literals = {{base, '<ARM>'}}
   if arm.session then table.insert(arm.literals, 1, {arm.session, '<SESSION>'}) end
+  for n, nonce in ipairs(notice_nonces(requests)) do arm.literals[#arm.literals + 1] = {'#' .. nonce, '#<NONCE' .. n .. '>'} end
   for _, q in ipairs(requests) do
     q.body = normalise(q.body, arm)
     if q.head then
