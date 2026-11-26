@@ -1103,10 +1103,29 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    // tests{} makes the reference calls: test_run command, bash, test_run parse.
+    var process: Fake = .{ .arena = arena, .tools = try tools_of(arena, ""), .process = true };
+    process.tools = try with_test_run(arena, process.tools);
+    var process_desk: Desk = .{ .fake = &process };
+    const tests_result = try codemode.run(
+        testing.allocator,
+        arena,
+        process.catalog(),
+        "pcall(tests, {packages={'src'}, names={'t1'}})",
+        golden_options(&stop, &process_desk),
+    );
+    const records = tests_result.nested;
+    try testing.expectEqual(@as(usize, 3), records.len);
+    try testing.expectEqualStrings("test_run", records[0].name);
+    try testing.expect(std.mem.find(u8, records[0].args_json, "\"action\":\"command\"") != null);
+    try testing.expectEqualStrings("bash", records[1].name);
+    try testing.expectEqualStrings("test_run", records[2].name);
+    try testing.expect(std.mem.find(u8, records[2].args_json, "\"action\":\"parse\"") != null);
+
     var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
     var desk: Desk = .{ .fake = &fake };
-    var stop: std.atomic.Value(bool) = .init(false);
-    const code = "tests{packages={'src'}, names={'t1'}} gate{job = 'g2'} gate{job = 'g1'}";
+    const code = "gate{job = 'g2'} gate{job = 'g1'}";
     const result = try codemode.run(
         testing.allocator,
         arena,
@@ -1115,31 +1134,15 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
         golden_options(&stop, &desk),
     );
     const nested = result.nested;
-    try testing.expectEqual(@as(usize, 3), nested.len);
-    // tests{} records its packages and names, its report, the runner's command and the text of
-    // its failed bash call.
-    try testing.expectEqualStrings("tests", nested[0].name);
-    try testing.expectEqualStrings(
-        "{\"packages\":[\"src\"],\"names\":[\"t1\"]}",
-        nested[0].args_json,
-    );
-    try testing.expectEqualStrings(
-        "{\"ok\":false,\"failures\":[{\"name\":\"tests\",\"pkg\":\"\",\"path\":\"\",\"line\":0," ++
-            "\"message\":\"exit 1, no test result: FAIL t1\"," ++
-            "\"log_excerpt\":\"FAIL t1\\nmore detail\",\"finished\":false,\"frames\":[]}]," ++
-            "\"command\":\"./test.sh src\",\"output\":\"FAIL t1\\nmore detail\"}",
-        nested[0].text,
-    );
-    // A failed run is a failed call.
-    try testing.expect(nested[0].failed);
+    try testing.expectEqual(@as(usize, 2), nested.len);
     // A gate job that still runs is marked running and is no failure.
-    try testing.expectEqualStrings("gate", nested[1].name);
-    try testing.expectEqualStrings("{\"running\":true}", nested[1].args_json);
-    try testing.expect(!nested[1].failed);
+    try testing.expectEqualStrings("gate", nested[0].name);
+    try testing.expectEqualStrings("{\"running\":true}", nested[0].args_json);
+    try testing.expect(!nested[0].failed);
     // A gate job that ended keeps its text and its outcome.
-    try testing.expectEqualStrings("{}", nested[2].args_json);
-    try testing.expect(std.mem.startsWith(u8, nested[2].text, "gate: FAIL at tests"));
-    try testing.expect(nested[2].failed);
+    try testing.expectEqualStrings("{}", nested[1].args_json);
+    try testing.expect(std.mem.startsWith(u8, nested[1].text, "gate: FAIL at tests"));
+    try testing.expect(nested[1].failed);
 }
 
 fn run_desk(arena: Allocator, code: []const u8) ![]const u8 {
