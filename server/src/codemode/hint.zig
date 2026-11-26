@@ -35,12 +35,18 @@ fn has(text: []const u8, part: []const u8) bool {
 }
 
 /// The hint for `msg`, the parser's or the script's error, in `code`; `known`: the tool names.
+/// The refusal of a script that names async or await (name_check.zig) and its hint.
+pub const NATIVE_ASYNC_ERROR = "async and await are gone";
+pub const NATIVE_ASYNC_HINT = "async/await is gone: call tools directly; independent calls " ++
+    "already run in parallel.";
+
 pub fn hint_for(
     arena: Allocator,
     code: []const u8,
     msg: []const u8,
     known: []const []const u8,
 ) Allocator.Error![]const u8 {
+    if (has(msg, NATIVE_ASYNC_ERROR)) return NATIVE_ASYNC_HINT;
     if (has(msg, "git: unknown field ") or has(msg, "git_data: unknown field ")) {
         return "git{} includes a diff stat; git{hunks=true, paths={\"src/a.c\"}} adds scoped " ++
             "patches. Use rev=\"HEAD\" for one commit or range=\"A..B\" for a range. " ++

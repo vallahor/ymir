@@ -471,6 +471,84 @@ test "codemode: a type error that ends the run gets its note; a caught one gets 
     }
 }
 
+test "codemode: a runtime slip gets the hint of its fix in the note" {
+    // The cases and texts of the reference test test_origin_note (origin_test.odin:74-80).
+    const Want = struct { source: []const u8, text: []const u8 };
+    const cases = [_]Want{
+        .{
+            .source = "local r = {items = {{path = \"a\"}}}\ntext(r.items[0].path)",
+            .text = "r.items[0] is nil: r.items has no entry 0; r.items is a list of 1 entry\n" ++
+                "r is a table: set at line 1\nhint: Lua lists start at 1: r.items[1] is the " ++
+                "first entry, r.items[#r.items] the last (for i = 1, #r.items do)\n",
+        },
+        .{
+            .source = "local t = {a = 1}\nlocal last = t[#t]\ntext(last.x)",
+            .text = "hint: t has named fields only, so #t is 0: for k, v in pairs(t) do ... " ++
+                "end visits them\n",
+        },
+        .{
+            .source = "local t = {\"a\", \"b\"}\ntext(\"x\" .. t)",
+            .text = "hint: t is a list: .. joins text, table.concat(t, \", \") joins its " ++
+                "entries\n",
+        },
+        .{
+            .source = "local t = {a = 1}\ntext(\"x\" .. t)",
+            .text = "hint: t is a table: .. joins text, json.encode(t) gives its text\n",
+        },
+        .{
+            .source = "local m = (\"abc\"):match(\"x\")\ntext(m:upper())",
+            .text = "hint: m is nil, not a string: guard it, if m then ... m:upper(...) ... " ++
+                "end, or write (m or \"\"):upper(...)\n",
+        },
+        .{
+            .source = "local s = \"abc\"\ntext(s):sub(1, 2)",
+            .text = "hint: text returns nothing: call the method inside it, text(s:sub(...))\n",
+        },
+    };
+    for (cases) |c| {
+        var r: Run = .init();
+        defer r.deinit();
+        try r.go(c.source, r.opts());
+        const got = try std.mem.concat(testing.allocator, u8, &.{ r.result.text, "\n" });
+        defer testing.allocator.free(got);
+        if (std.mem.find(u8, got, c.text) == null) {
+            std.debug.print("code {s}\nwant {s}\ngot  {s}\n", .{ c.source, c.text, got });
+            return error.TestExpectedSlipHint;
+        }
+    }
+}
+
+test "codemode: a script that names async or await is refused with its hint; locals run" {
+    // The cases of the reference test test_async_refused (native_eval_test.odin:292-304).
+    const hint = "\nhint: async/await is gone: call tools directly; independent calls already " ++
+        "run in parallel.";
+    const refused = [_][]const u8{
+        "text(tools.read{path = \"a\"}) local h = async.read{path = \"x\"}",
+        "text(\"x\") text(await(tools.read{path = \"a\"}))",
+        "local r = tools.read{path = \"a\"} text(r.await)",
+        "text(_G.async)",
+    };
+    for (refused) |source| {
+        var r: Run = .init();
+        defer r.deinit();
+        try r.go(source, r.opts());
+        try testing.expectEqual(0, r.fake.calls.items.len);
+        if (std.mem.find(u8, r.result.text, "no code ran") == null or
+            std.mem.find(u8, r.result.text, hint) == null)
+        {
+            std.debug.print("code {s}\ngot  {s}\n", .{ source, r.result.text });
+            return error.TestExpectedAsyncHint;
+        }
+    }
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        "local async = 1 local await = function(x) return x end text(await(async))",
+        r.opts(),
+    );
+    try testing.expectEqualStrings("1", r.result.text);
+}
+
 test "codemode: a syntax error, an unknown tool and a long source run no call" {
     var r: Run = .init();
     defer r.deinit();
