@@ -662,3 +662,4 @@
 {"code":"local ok,e=pcall(db,{name=\"a\\9b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/tab"}
 {"code":"local ok,e=pcall(db,{name=\"a\\27b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/esc"}
 {"code":"local ok,e=pcall(db,{name=\"a\\u{2028}b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/line_sep"}
+{"code":"text(signature(\"scout\"))","field":"","form":"signature","helper":"scout","id":"sig/scout"}

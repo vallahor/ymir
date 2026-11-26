@@ -3322,8 +3322,11 @@ pub fn signature(
 
 fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) Allocator.Error!void {
     if (tool.nested_refusal) |reason| return report.print(arena, "{s}: {s}", .{ tool.name, reason });
+    // The codemode catalog gives scout its discovery schema and guide, not the provider ones.
+    const scout = std.mem.eql(u8, tool.name, "scout");
     try report.print(arena, "tools.{s}(args:", .{tool.name});
-    try schema_type(arena, try parse_schema(arena, tool.schema_json), 0, report);
+    const schema_json = if (scout) help.SCOUT_QUERY_SCHEMA else tool.schema_json;
+    try schema_type(arena, try parse_schema(arena, schema_json), 0, report);
     try report.appendSlice(arena, ", options?:{structured?:boolean}) -> string (default) | ");
     if (help.STRUCTURED.get(tool.name)) |structured| {
         try report.appendSlice(arena, structured);
@@ -3339,7 +3342,8 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
     // the call alone.
     const ToolInfo = enum { scout, worker, msg, plan, claim, read_link, decisions };
     if (std.meta.stringToEnum(ToolInfo, tool.name)) |info| {
-        try report.print(arena, "\n{s}", .{tool.description});
+        const description = if (info == .scout) help.SCOUT_QUERY_GUIDE else tool.description;
+        try report.print(arena, "\n{s}", .{description});
         if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);
     }
 }
