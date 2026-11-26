@@ -589,7 +589,8 @@ fn read_answer(
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
     // An outline shows the type of a member variable from its label.
     const outline_answer = names.len == 0 and !body and region == null;
-    const metadata = source_left != null or structured or outline_answer;
+    // A region answer shows the whole declaration, as the finder takes it with metadata.
+    const metadata = source_left != null or structured or outline_answer or region != null;
     const source = try source_of(arena, finder, full, shown, data, 0, metadata);
     if (source.language == null) support.* = try outline_support(arena, full);
     if (names.len > 0 or body) {
@@ -979,13 +980,10 @@ fn region_answer(
     const w = &out.writer;
     if (found) |entry| {
         write_head(w, entry) catch return error.OutOfMemory;
-        w.print("{s}\n  {s}", .{ if (source.language == null)
-            NO_GRAMMAR_NOTE
-        else
-            "", signature(
-            source.lines,
-            entry.first,
-        ) }) catch return error.OutOfMemory;
+        w.print("{s}\n  {s}", .{
+            if (source.language == null) NO_GRAMMAR_NOTE else "",
+            entry.signature,
+        }) catch return error.OutOfMemory;
     } else if (source.language == null) {
         w.print(
             "{s}:{d} is outside the line-based guesses; absence is not established",
@@ -4539,6 +4537,17 @@ test "read defs: a region read ends at the signature, with no newline after it" 
     const outside = try fixture.call(files.read, "{\"path\":\"a.odin\",\"region\":7}", false);
     try testing.expectEqualStrings("a.odin:7 is outside every definition (3 in the file; " ++
         "outline=true lists them)", outside.text);
+}
+
+test "read defs: a region read shows a header over several lines as one line" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package p\n\nensure :: proc(\n\ts: int,\n\tlast := false,\n" ++
+        ") -> int {\n\treturn s\n}\n");
+    const result = try fixture.call(files.read, "{\"path\":\"a.odin\",\"region\":7}", false);
+    try testing.expectEqualStrings("ensure · a.odin:3-8 · 6 lines\n" ++
+        "  ensure :: proc( s: int, last := false, ) -> int", result.text);
 }
 
 test "read defs: a decorated definition starts at its decorator, a doc comment stays apart" {
