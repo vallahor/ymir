@@ -165,7 +165,8 @@ pub fn running(spec: *const SpecTests) bool {
 /// The tests{} of runner command `command`: when the speculative run is the same command on
 /// the same tree, the bash command that takes its result (in `arena`): it waits for the run's
 /// exit file while its shell lives, then prints its log and exits with its code; a run that
-/// died with no exit runs the command itself (as a job that ended with no exit file). Null: no claim; any other speculative run ends.
+/// died with no exit runs the command itself (as a job that ended with no exit file). Null:
+/// no claim; any other speculative run ends.
 pub fn claim(
     link: Link,
     arena: Allocator,
@@ -191,7 +192,8 @@ pub fn claim(
     }) catch Status{};
     const has_rc = if (std.Io.Dir.cwd().access(link.io, rc_path, .{})) |_| true else |_| false;
     // Ended with no exit file: killed. Its command runs direct.
-    if (!std.mem.eql(u8, state.state, "running") and !has_rc) {
+    const running_now = std.meta.stringToEnum(enum { running }, state.state) != null;
+    if (!running_now and !has_rc) {
         try discard(link, arena);
         return null;
     }

@@ -3848,7 +3848,8 @@ test "spec tests: a bash call discards the speculative run; the next tests{} see
     _ = try project.run(SpecProject.TESTS);
     _ = try project.run(SpecProject.EDIT);
     try testing.expect(try project.wait_runs(2));
-    _ = try project.run("tools.bash{command=\"printf 'bad\\\\nx 2\\\\n' > a.txt\"}; return \"wrote\"");
+    _ = try project.run("tools.bash{command=\"printf 'bad\\\\nx 2\\\\n' > a.txt\"}; " ++
+        "return \"wrote\"");
     try testing.expect(!project.tool.spec.running());
     const after = try project.run(SpecProject.TESTS);
     try testing.expect(std.mem.find(u8, after, "ok=false") != null);
@@ -3905,5 +3906,7 @@ test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's
     project.tool.spec.join();
     try testing.expect(project.tool.spec.running());
     try testing.expect(project.tool.spec.pid != first_pid);
-    try testing.expectError(error.ProcessNotFound, std.posix.kill(-first_pid, @fromBackingInt(@intCast(0))));
+    // Signal 0 only checks that the group exists.
+    const probe: std.posix.SIG = @fromBackingInt(@intCast(0));
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(-first_pid, probe));
 }
