@@ -5491,11 +5491,50 @@ fn queue_cancel(
             "only its author or an admin cancels a queued prompt",
         );
     }
+    // The pull of the agent's queue publishes the queue as it is. Each other entry then goes
+    // back in its order, and the queue shows the entries back so far before the held ones.
+    // The queue without the cancelled entry follows; the answer has its seq.
+    _ = try runner.publish_queue(arena);
+    const entries = runner.queue.entries.items;
+    for (1..entries.len) |back| {
+        const view = try cancel_view(arena, entries, index, back);
+        _ = try runner.publish(.@"queue.updated", runner.turn_or_null(), null, null, view, null);
+    }
     try Queue.discard(runner.writer.db, entry.id);
     runner.queue.remove(runner.gpa, index);
     runner.continuation.invalidate(.Queue_Edit);
     const seq = try runner.publish_queue(arena);
     try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+}
+
+/// The queue while a cancel puts the other entries back: the first `back` entries other than
+/// `target`, then the entries still held (the target and the others not back yet), in order.
+fn cancel_view(
+    arena: std.mem.Allocator,
+    entries: []const Queue.Entry,
+    target: usize,
+    back: usize,
+) error{OutOfMemory}![]const protocol.QueueEntry {
+    assert(target < entries.len);
+    assert(back < entries.len);
+    const out = try arena.alloc(protocol.QueueEntry, entries.len);
+    var filled: usize = 0;
+    for (entries, 0..) |*entry, index| {
+        const other = if (index < target) index else index -| 1;
+        if (index != target and other < back) {
+            out[filled] = entry.view();
+            filled += 1;
+        }
+    }
+    for (entries, 0..) |*entry, index| {
+        const other = if (index < target) index else index -| 1;
+        if (index == target or other >= back) {
+            out[filled] = entry.view();
+            filled += 1;
+        }
+    }
+    assert(filled == entries.len);
+    return out;
 }
 
 fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {

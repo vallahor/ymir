@@ -353,6 +353,81 @@ test "runner: session/stats with no counted call reads one call of unknown cost"
     try testing.expectEqual(1, count(counted, "\"known\":1,\"estimates\":0,\"unknown\":0,"));
 }
 
+/// The texts of the queue.updated events of `lines`, in order, one `|` after each event.
+fn queue_texts(lines: []const u8, buffer: []u8) error{NoSpaceLeft}![]const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    var it = std.mem.tokenizeScalar(u8, lines, '\n');
+    while (it.next()) |line| {
+        if (std.mem.find(u8, line, "\"type\":\"queue.updated\"") == null) continue;
+        var rest = line;
+        while (std.mem.find(u8, rest, "\"text\":\"")) |at| {
+            rest = rest[at + "\"text\":\"".len ..];
+            const end = std.mem.findScalar(u8, rest, '"') orelse break;
+            w.print("{s},", .{rest[0..end]}) catch return error.NoSpaceLeft;
+        }
+        w.writeAll("|") catch return error.NoSpaceLeft;
+    }
+    return w.buffered();
+}
+
+test "runner: queue/cancel publishes the pull, each entry that goes back, then the queue" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params" ++
+        "\":{\"session\":\"s_1\",\"input\":{\"text\":\"first\"}}}");
+    for ([_][]const u8{ "qa", "qb" }, 2..) |text, id| {
+        var buffer: [256]u8 = undefined;
+        const line = try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"t" ++
+            "urn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"{s}\"}},\"mode" ++
+            "\":\"queue\"}}}}", .{ id, text });
+        try runner.handle_line(line);
+    }
+    try testing.expectEqual(2, runner.queue.len());
+    const start = try fixture.take();
+    testing.allocator.free(start);
+    var buffer: [512]u8 = undefined;
+
+    // An unknown id publishes nothing.
+    const unknown = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":" ++
+        "\"queue/cancel\",\"params\":{\"session\":\"s_1\",\"id\":\"nope\"}}");
+    defer testing.allocator.free(unknown);
+    try testing.expectEqual(0, count(unknown, "\"type\":\"queue.updated\""));
+    try testing.expectEqual(1, count(unknown, "no queued prompt with this id"));
+
+    // The first of two: the queue as pulled, qb back before the held qa, then qb alone.
+    var line_buffer: [256]u8 = undefined;
+    const first = try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":" ++
+        "\"queue/cancel\",\"params\":{{\"session\":\"s_1\",\"id\":\"{s}\"}}}}", .{
+        runner.queue.entries.items[0].id,
+    });
+    const after_first = try send(fixture, &runner, first);
+    defer testing.allocator.free(after_first);
+    try testing.expectEqualStrings("qa,qb,|qb,qa,|qb,|", try queue_texts(after_first, &buffer));
+    const seq = runner.last_seq();
+    var reply_buffer: [64]u8 = undefined;
+    const reply = try std.mem.print(&reply_buffer, "\"id\":5,\"result\":{{\"seq\":{d}}}", .{seq});
+    try testing.expectEqual(1, count(after_first, reply));
+
+    // The last one: the queue as pulled, then the empty queue.
+    const last = try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":" ++
+        "\"queue/cancel\",\"params\":{{\"session\":\"s_1\",\"id\":\"{s}\"}}}}", .{
+        runner.queue.entries.items[0].id,
+    });
+    const after_last = try send(fixture, &runner, last);
+    defer testing.allocator.free(after_last);
+    try testing.expectEqualStrings("qb,||", try queue_texts(after_last, &buffer));
+    try testing.expectEqual(0, runner.queue.len());
+
+    // The empty queue: not found, nothing published.
+    const empty = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":" ++
+        "\"queue/cancel\",\"params\":{\"session\":\"s_1\",\"id\":\"nope\"}}");
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(0, count(empty, "\"type\":\"queue.updated\""));
+    try testing.expectEqual(1, count(empty, "no queued prompt with this id"));
+}
+
 /// A limit that answers every usage event with `decision`.
 const FakeLimit = struct {
     decision: limit_module.Decision = .@"continue",
