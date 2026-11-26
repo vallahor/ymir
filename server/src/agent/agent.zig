@@ -2396,7 +2396,7 @@ fn request_answer(
             if (collect.early) {
                 const first = collect.calls[0];
                 if (!std.mem.eql(u8, first.name, CODEMODE_NAME) or collect.mismatch or
-                    !std.mem.eql(u8, first.args.?, collect.pushed.items))
+                    !std.mem.eql(u8, first.streamed_args, collect.pushed.items))
                 {
                     _ = collect.cut_stream();
                 }
@@ -2408,7 +2408,7 @@ fn request_answer(
             }
             if (collect.early) {
                 // The answer ends after its streamed run, not before its tool batch.
-                const args = collect.calls[0].args.?;
+                const args = collect.calls[0].streamed_args;
                 var streamed = collect.stream_call(args);
                 streamed.show = .{ .context = native, .show_fn = show_streamed };
                 // Once the call shows, its nested calls show as they run.
@@ -4036,6 +4036,8 @@ const Collect = struct {
         args: ?[]const u8 = null,
         args_error: []const u8 = "",
         args_note: []const u8 = "",
+        /// The arguments as they streamed: the streamed run's text; `args` is the checked form.
+        streamed_args: []const u8 = "",
         /// The argument deltas so far, kept only for the stream rules.
         streamed: std.ArrayList(u8) = .empty,
     };
@@ -4307,6 +4309,7 @@ const Collect = struct {
             .tool_end => |end| {
                 for (collect.calls[0..collect.call_count]) |*call| {
                     if (call.index != end.index) continue;
+                    call.streamed_args = try arena.dupe(u8, end.text);
                     const checked = try tool_args.check(arena, end.text);
                     call.args = checked.args;
                     call.args_error = checked.err;

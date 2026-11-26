@@ -1002,6 +1002,36 @@ test "agent transcript: each block kind and the results come back as they were s
     for (rows, again) |row, other| try testing.expectEqualStrings(row, other);
 }
 
+test "agent transcript: a call's argument error and note are live only, never stored" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const answer = [_]Block{.{ .tool_call = .{
+        .id = "c1",
+        .name = "read",
+        .args_json = "{\"raw_arguments\":\"{\"}",
+        .args_error = "the arguments are not valid JSON",
+        .args_note = "a key twice",
+    } }};
+    const messages = [_]Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "one" }} },
+        .{ .role = .assistant, .blocks = &answer },
+    };
+    const marks = [_]Mark{ .{}, .{} };
+    const rows = try store_rows(arena, &messages, &marks);
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expect(std.mem.find(u8, rows[1], "not valid JSON") == null);
+    try testing.expect(std.mem.find(u8, rows[1], "a key twice") == null);
+    var loader: Loader = .{ .arena = arena };
+    load_rows(&loader, rows);
+    try testing.expect(loader.failure == null);
+    const loaded = try loader.finish();
+    const call = loaded.messages[1].blocks[0].tool_call;
+    try testing.expectEqualStrings("{\"raw_arguments\":\"{\"}", call.args_json);
+    try testing.expectEqualStrings("", call.args_error);
+    try testing.expectEqualStrings("", call.args_note);
+}
+
 test "agent transcript: a fold row keeps its kept rows; an older note goes; a bad row is refused" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
