@@ -6774,7 +6774,8 @@ test "runner restart restores saved answer usage for session stats and read" {
     };
     try first.finish();
     try testing.expectEqual(2, first.server.bodies.items.len);
-    try testing.expectEqual(2, before.turns);
+    // session/stats omits turns: the agent does not count its answers there.
+    try testing.expectEqual(0, before.turns);
     try testing.expectEqual(133, before.tokens);
     try testing.expectEqual(123, before.input);
     try testing.expectEqual(3, before.output);

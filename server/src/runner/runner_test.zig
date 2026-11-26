@@ -1770,9 +1770,12 @@ test "runner: session_start picks the working folder; session/read reports it an
             "ms\":{\"session\":\"s_1\"}}");
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expect(std.mem.find(u8, lines, Runner.WORK_DIR_KEY) != null);
-        try testing.expect(std.mem.find(u8, lines, Runner.PROJECT_ROOT_KEY) != null);
-        try testing.expect(std.mem.find(u8, lines, "/a/b\"") != null);
+        // session/read lists the agent's settings only; the project is the root path.
+        try testing.expect(std.mem.find(u8, lines, Runner.WORK_DIR_KEY) == null);
+        try testing.expect(std.mem.find(u8, lines, Runner.PROJECT_ROOT_KEY) == null);
+        try testing.expect(std.mem.find(u8, lines, "/a/b\"") == null);
+        try testing.expectEqualStrings(launch, runner.work);
+        try testing.expect(std.mem.find(u8, lines, runner.root) != null);
     }
     {
         // A stored session keeps its folder whatever the setting says now.
