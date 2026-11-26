@@ -1839,6 +1839,34 @@ test "runner: opening a session with events and no backend row writes no setting
     try testing.expectEqual(@as(usize, 0), count(before, Runner.BACKEND_KEY ++ "="));
 }
 
+test "runner: opening a session makes the project id and the local folder's .gitignore" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+    try testing.expect(@import("../platform/project.zig").valid_id(runner.project_id));
+    // The databases and sessions in the local folder stay out of the user's git status and
+    // out of the tree print of each batch.
+    const path = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, ".ymir", "local", ".gitignore" },
+    );
+    defer testing.allocator.free(path);
+    const ignore = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        path,
+        testing.allocator,
+        .limited(64),
+    );
+    defer testing.allocator.free(ignore);
+    try testing.expectEqualStrings("*\n", ignore);
+}
+
 /// Opens the runner with a project local and a session settings file in the fixture's root.
 fn open_with_files(fixture: *Fixture, local: []const u8, session_file: []const u8) !Runner {
     var options = fixture.options(fixture.root, null);

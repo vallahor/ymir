@@ -32,6 +32,7 @@ const event = @import("../wire/event.zig");
 const errors = @import("../wire/errors.zig");
 const codec = @import("../wire/codec.zig");
 const paths = @import("../platform/paths.zig");
+const project_module = @import("../platform/project.zig");
 const table = @import("../settings/table.zig");
 const SecurityMode = @import("../policy/layers.zig").Mode;
 const layers = @import("../settings/layers.zig");
@@ -867,6 +868,12 @@ fn recipient_of(buffer: *[RECIPIENT_BYTES]u8, session_id: []const u8) []const u8
 }
 
 fn open_project_db(gpa: std.mem.Allocator, io: std.Io, root: []const u8) OpenError!store.Db {
+    // The project's id first: its project.json and the local folder's .gitignore, which keeps
+    // the databases and sessions out of the user's git status and of each tree print.
+    _ = project_module.ensure_id(gpa, io, root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Project,
+    };
     const state = paths.project_file(gpa, paths.Os.native, root, .state) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Project,
