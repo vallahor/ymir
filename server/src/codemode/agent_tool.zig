@@ -19,6 +19,8 @@ const catalog_module = @import("catalog.zig");
 const Stream = @import("stream.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const checks_config = @import("checks_config.zig");
+const SpecTests = @import("SpecTests.zig");
+const tree_print = @import("../agent/tree_print.zig");
 const trace_module = @import("trace.zig");
 const cap = @import("../harness/cap.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
@@ -72,6 +74,9 @@ kept: resume_module.Slot = .{},
 session_store: codemode.SessionStore = .{},
 /// The outcome pieces on (`YMIR_OUTCOME`); without `resume` no run is kept.
 outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+/// The session's speculative tests{} (SpecTests.zig). The agent runs one codemode call at a
+/// time; the start's thread is joined before the next call and at the end.
+spec: SpecTests = .{},
 
 pub const NAME = "codemode";
 
@@ -137,6 +142,9 @@ pub fn deinit(tool: *AgentTool) void {
     tool.kept.deinit();
     tool.session_store.deinit(tool.gpa);
     tool.gpa.free(tool.explore.request);
+    // The session's end ends the job; the state goes with the tool.
+    tool.spec.join();
+    tool.spec.deinit(tool.gpa);
 }
 
 /// The `<start_evidence>` section of a worker's start notice for the latest request (its
@@ -321,6 +329,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         if (slot.serial < pick.serial) pick = slot;
     }
     tool.end_stream(pick);
+    tool.spec.join();
     @memcpy(pick.id[0..id.len], id);
     const config: Stream.Config = .{
         .env = tool.env,
@@ -334,6 +343,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .coordination = tool.coordination,
         .checks = tool.checks,
         .log_dir = tool.log_dir,
+        .spec = tool.spec_link(),
         .files = tool.files(),
         .root = tool.root(),
         .notes = tool.notes,
@@ -388,6 +398,129 @@ fn run(
 ) agent_tools.Result {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
     if (!std.mem.eql(u8, call.name, NAME)) return .{ .text = "no such tool", .is_error = true };
+    tool.spec.join();
+    const result = run_script(tool, arena, call, stop);
+    // A script that ended with edits and no later tests{}: the predicted tests{} starts on
+    // its own thread, so this result does not wait for it.
+    if (tool.spec.pending().len == 0) {
+        tool.spec.clear_edits(tool.gpa);
+    } else {
+        tool.spec.thread = std.Thread.spawn(.{}, spec_start, .{tool}) catch null;
+        if (tool.spec.thread == null) tool.spec.clear_edits(tool.gpa);
+    }
+    return result;
+}
+
+/// The speculation of this session; null when `YMIR_SPEC_TESTS=0`.
+fn spec_link(tool: *AgentTool) ?SpecTests.Link {
+    if (SpecTests.off(tool.env)) return null;
+    return .{
+        .state = &tool.spec,
+        .gpa = tool.gpa,
+        .io = tool.io,
+        .catalog = tool.catalog,
+        .root = tool.root(),
+    };
+}
+
+/// The start's thread: the predicted tests{}, then the script's edits go.
+fn spec_start(tool: *AgentTool) void {
+    defer tool.spec.clear_edits(tool.gpa);
+    // No memory: no speculation; the next tests{} runs itself.
+    spec_start_run(tool) catch |err| switch (err) {
+        error.OutOfMemory => {},
+    };
+}
+
+/// Starts the predicted tests{} as a background bash job: the session's last tests{} runner
+/// command, else the packages of the edited files. Nothing starts with no tests runner (an
+/// untrusted tree has none), no log folder, no git tree, or a policy that does not allow it.
+fn spec_start_run(tool: *AgentTool) Allocator.Error!void {
+    const link = tool.spec_link() orelse return;
+    var arena_state: std.heap.ArenaAllocator = .init(tool.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try SpecTests.discard(link, arena);
+    if (tool.log_dir.len == 0 or link.root.len == 0) return;
+    const config = try tool.checks.reread(arena);
+    const r = config.runner(@tagName(checks_config.Kind.tests)) orelse return;
+    var command: []const u8 = tool.spec.last;
+    var timeout_s = tool.spec.last_timeout_s;
+    if (command.len == 0) {
+        const items = try SpecTests.items_of(arena, r, link.root, tool.spec.pending());
+        if (items.len == 0) return;
+        command = try checks_config.words(arena, r, items, &.{});
+        timeout_s = if (r.timeout_s > 0) r.timeout_s else helpers.TESTS_TIMEOUT_S;
+    }
+    var random: [8]u8 = undefined;
+    tool.io.random(&random);
+    const log = try arena.print("{s}{c}{s}-{x}.txt", .{
+        tool.log_dir,
+        std.fs.path.sep,
+        SpecTests.LOG_NAME,
+        std.mem.readInt(u64, &random, .little),
+    });
+    const script = try arena.print(
+        "umask 077; mkdir -p -m 700 {s} || exit 1; {s} > {s} 2>&1; echo $? > {s}",
+        .{
+            try checks_config.shell_quote(arena, tool.log_dir),
+            command,
+            try checks_config.shell_quote(arena, log),
+            try checks_config.shell_quote(arena, try arena.print("{s}.rc", .{log})),
+        },
+    );
+    const args_json = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = script, .background = true, .timeout = timeout_s },
+        .{},
+    );
+    // The same policy as a direct tests{}; a call that would ask is refused: nobody sees it.
+    var denied = false;
+    const refused = try tool.gate.nested_refusal(arena, .{
+        .id = "spec-tests",
+        .name = "bash",
+        .args = args_json,
+        .stop = SpecTests.never(),
+    }, null, &denied);
+    if (refused.len > 0) return;
+    const print = try tree_print.of(tool.gpa, tool.io, link.root, .{});
+    if (!print.git) return;
+    const id = tool.catalog.start_with("bash", args_json, .{
+        .structured = true,
+        .script = true,
+        .helper = true,
+        .bash_purpose = .test_runner,
+    }, SpecTests.never()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownTool => return,
+    };
+    const result = try tool.catalog.wait(id, arena);
+    if (result.failed) return;
+    const Details = struct { job: []const u8 = "" };
+    const details = std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{
+        .ignore_unknown_fields = true,
+    }) catch return;
+    // Its shell's pid (the start text "(pid N)"): the claim's wait checks that it lives, a
+    // discard sends its group TERM first.
+    const at = std.mem.find(u8, result.text, "(pid ") orelse return;
+    const rest = result.text[at + "(pid ".len ..];
+    const end = std.mem.findScalar(u8, rest, ')') orelse return;
+    const pid = std.fmt.parseInt(i32, rest[0..end], 10) catch return;
+    try tool.spec.started(tool.gpa, .{
+        .job = details.job,
+        .pid = pid,
+        .key = command,
+        .log = log,
+        .print = print,
+    });
+}
+
+fn run_script(
+    tool: *AgentTool,
+    arena: Allocator,
+    call: agent_tools.Call,
+    stop: *const std.atomic.Value(bool),
+) agent_tools.Result {
     const streamed = tool.find_stream(call.id);
     defer if (streamed) |slot| tool.end_stream(slot);
     const args = std.json.parseFromSliceLeaky(
@@ -458,6 +591,7 @@ fn run(
         .coordination = tool.coordination,
         .checks = tool.checks,
         .log_dir = tool.log_dir,
+        .spec = tool.spec_link(),
         .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
         .prerun_known = if (streamed) |slot| slot.stream.?.prerun_refused(args.code) else null,
         .env = tool.env,

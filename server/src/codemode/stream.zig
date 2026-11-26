@@ -32,6 +32,7 @@ const codemode = @import("codemode.zig");
 const trace_module = @import("trace.zig");
 const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
+const SpecTests = @import("SpecTests.zig");
 const resume_module = @import("resume.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const cap = @import("../harness/cap.zig");
@@ -148,6 +149,8 @@ pub const Config = struct {
     /// The folder where a gate runner step writes its log and exit file: the session's spill
     /// folder, whose files go after SPILL_DAYS. "": a runner step has no log of its own.
     log_dir: []const u8 = "",
+    /// The session's speculative tests{}; null: none.
+    spec: ?SpecTests.Link = null,
     /// The workspace files the run's trace reads; null: no trace.
     files: ?trace_module.Files = null,
     /// The project folder of the hint lines (codemode Options.root).
@@ -562,6 +565,7 @@ fn run_main(stream: *Stream) void {
         .coordination = stream.config.coordination,
         .checks = stream.config.checks,
         .log_dir = stream.config.log_dir,
+        .spec = stream.config.spec,
         .files = stream.config.files,
         .root = stream.config.root,
         .env = stream.config.env,

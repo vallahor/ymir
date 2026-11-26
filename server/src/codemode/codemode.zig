@@ -37,6 +37,7 @@ const harness_catalog = @import("../harness/catalog.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const helpers = @import("helpers.zig");
+const SpecTests = @import("SpecTests.zig");
 const checks_config = @import("checks_config.zig");
 const tool_fields = @import("tool_fields.zig");
 const Trace = @import("trace.zig");
@@ -261,6 +262,8 @@ pub const Options = struct {
     /// nothing; without `trace` no trace; without `revert` and `composite` no mark{} and
     /// revert(m). The kept run of `resume` is the caller's: it gives no `kept`.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+    /// The session's speculative tests{} (SpecTests.zig); null: none.
+    spec: ?SpecTests.Link = null,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -1669,6 +1672,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.catalog_global,
         runner.options.checks,
         runner.options.log_dir,
+        runner.options.spec,
         runner.options.root,
         runner.options.coordination,
         if (runner.options.explore) |state| state.finder else null,
@@ -4201,6 +4205,9 @@ fn start_catalog(
             runner.gate_refused = true;
             return .{ .refused = .{ .text = refused, .failed = true } };
         }
+    }
+    if (runner.options.spec) |link| {
+        try SpecTests.note_call(link, arena, name, args_json, runner.bash_purpose);
     }
     if (!runner.effect_ran) {
         for (runner.options.prefetched) |*call| {
