@@ -589,7 +589,10 @@ fn read_answer(
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
     // An outline shows the type of a member variable from its label.
     const outline_answer = names.len == 0 and !body and region == null;
-    const metadata = source_left != null or structured or outline_answer;
+    // A region answer and a skeleton show whole declarations, as the finder takes them with
+    // metadata.
+    const metadata = source_left != null or structured or outline_answer or region != null or
+        shape.skeleton;
     const source = try source_of(arena, finder, full, shown, data, 0, metadata);
     if (source.language == null) support.* = try outline_support(arena, full);
     if (names.len > 0 or body) {
@@ -979,13 +982,10 @@ fn region_answer(
     const w = &out.writer;
     if (found) |entry| {
         write_head(w, entry) catch return error.OutOfMemory;
-        w.print("{s}\n  {s}", .{ if (source.language == null)
-            NO_GRAMMAR_NOTE
-        else
-            "", signature(
-            source.lines,
-            entry.first,
-        ) }) catch return error.OutOfMemory;
+        w.print("{s}\n  {s}", .{
+            if (source.language == null) NO_GRAMMAR_NOTE else "",
+            entry.signature,
+        }) catch return error.OutOfMemory;
     } else if (source.language == null) {
         w.print(
             "{s}:{d} is outside the line-based guesses; absence is not established",
@@ -1468,7 +1468,7 @@ fn collect(
             shown,
             data,
             @intCast(sources.items.len),
-            source_left != null or shape.structured,
+            source_left != null or shape.structured or shape.skeleton,
         );
         if (source.language == null) {
             const guess = try arena.print("candidate {s} has only line-based guesses; symbol " ++
@@ -2022,7 +2022,7 @@ fn write_skeleton(w: *Writer, source: Source, entry: Entry) Writer.Error!void {
         try w.print("{d:>6}\t{s}{s}", .{
             child.first,
             files.utf8_prefix(indent, files.LINE_BYTES_MAX),
-            signature(source.lines, child.first),
+            child.signature,
         });
         if (child.last > child.first) {
             try w.writeAll("  … ");
@@ -4539,6 +4539,33 @@ test "read defs: a region read ends at the signature, with no newline after it" 
     const outside = try fixture.call(files.read, "{\"path\":\"a.odin\",\"region\":7}", false);
     try testing.expectEqualStrings("a.odin:7 is outside every definition (3 in the file; " ++
         "outline=true lists them)", outside.text);
+}
+
+test "read defs: a region read shows a header over several lines as one line" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package p\n\nensure :: proc(\n\ts: int,\n\tlast := false,\n" ++
+        ") -> int {\n\treturn s\n}\n");
+    const result = try fixture.call(files.read, "{\"path\":\"a.odin\",\"region\":7}", false);
+    try testing.expectEqualStrings("ensure · a.odin:3-8 · 6 lines\n" ++
+        "  ensure :: proc( s: int, last := false, ) -> int", result.text);
+}
+
+test "read defs: a skeleton shows a child header over several lines as one line" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("b.zig", "pub const S = struct {\n    pub fn add(\n        a: u32,\n" ++
+        "        b: u32,\n    ) u32 {\n        return a + b;\n    }\n};\n");
+    const result = try fixture.call(
+        files.read,
+        "{\"path\":\"b.zig\",\"symbol\":\"S\",\"skeleton\":true}",
+        false,
+    );
+    try testing.expectEqualStrings("S · b.zig:1-8 · 8 lines [skeleton: children by " ++
+        "declaration, bodies elided]\n     1\tpub const S = struct {\n" ++
+        "     2\t    pub fn add( a: u32, b: u32, ) u32  … 3-7\n     8\t};\n", result.text);
 }
 
 test "read defs: a decorated definition starts at its decorator, a doc comment stays apart" {

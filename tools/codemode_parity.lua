@@ -151,6 +151,19 @@ local SIGNATURE_TREE = {
   ["s/c.py"] = "@decorator\ndef top(a,\n        b):\n    return a\n",
 }
 
+-- Definitions with headers over several lines, children and calls: region, skeleton and callees.
+local SHAPE_TREE = {
+  ["s/a.odin"] = "package p\n\n@(private)\nstarted :: proc(s: int, name: string) -> int {\n" ..
+    "\treturn s\n}\n\nensure :: proc(\n\ts: int,\n\tlast := false,\n) -> int {\n" ..
+    "\treturn started(s, \"x\")\n}\n\nrun :: proc() {\n\tensure(1)\n\tstarted(2, \"y\")\n}\n",
+  ["s/b.zig"] = "pub const S = struct {\n    pub fn add(\n        a: u32,\n        b: u32,\n" ..
+    "    ) u32 {\n        return a + b;\n    }\n\n    pub fn run() u32 {\n" ..
+    "        return add(1, 2);\n    }\n};\n",
+  ["s/c.py"] = "class Box:\n    @decorator\n    def get(self,\n            key):\n" ..
+    "        return key\n\n    def put(self):\n        return self.get(1)\n\n\n" ..
+    "def top(a,\n        b):\n    return put(a)\n",
+}
+
 -- The cases: { set, name, code }.
 local cases = {}
 local tree = {}
@@ -477,6 +490,23 @@ local RESULTS = {
   { "grep_definition_signature",
     'text(tools.grep{pattern="return|x: int", path="s", expand="definition"})',
     { tree = SIGNATURE_TREE } },
+  -- The signature of the definition that holds a line, over several lines.
+  { "region_signature",
+    'text(tools.read{path="s/a.odin", region=10})\ntext(tools.read{path="s/b.zig", region=3})\n' ..
+    'text(tools.read{path="s/c.py", region=4})\ntext(tools.read{path="s/c.py", region=12})',
+    { tree = SHAPE_TREE } },
+  -- A skeleton shows each child by its whole declaration.
+  { "skeleton_signature",
+    'text(tools.read{path="s/b.zig", symbol="S", skeleton=true})\n' ..
+    'text(tools.read{path="s/c.py", symbol="Box", skeleton=true})\n' ..
+    'text(tools.read{path="s/a.odin", symbol="ensure", skeleton=true})',
+    { tree = SHAPE_TREE } },
+  -- A callee line shows the whole declaration of the definition called.
+  { "callees_signature",
+    'text(tools.read{path="s/a.odin", symbol="run", callees=true})\n' ..
+    'text(tools.read{path="s/b.zig", symbol="run", callees=true})\n' ..
+    'text(tools.read{path="s/c.py", symbol="top", callees=true})',
+    { tree = SHAPE_TREE } },
 
   { "scout_bad_op", 'text(tools.scout{path="src", queries={{id="x", op="nope"}}})' },
   { "scout_recall", { 'local r = tools.scout{path="src", queries={{id="h", op="occurrences", pattern="parse_args"}}}\n' ..
