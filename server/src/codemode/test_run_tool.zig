@@ -202,7 +202,8 @@ fn parse(
 ) Allocator.Error!catalog_module.Result {
     if (!is_log_of(context.log_dir, args.log)) return refused(NOT_A_LOG);
     const cwd = std.Io.Dir.cwd();
-    const output = cwd.readFileAlloc(context.io, args.log, arena, .limited(LOG_BYTES_MAX)) catch |err|
+    const limit: std.Io.Limit = .limited(LOG_BYTES_MAX);
+    const output = cwd.readFileAlloc(context.io, args.log, arena, limit) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |e| return refused(try arena.print("test_run: {s}: {t}", .{ args.log, e })),
@@ -322,7 +323,9 @@ fn json_with(
     // ran: the tests this call ran (cached ones passed before and did not run again).
     const ran = @as(i64, report.passed) - report.cached_tests + report.failed;
     try b.print(arena, ",\"ran\":{d}", .{ran});
-    if (report.cached_tests > 0) try b.print(arena, ",\"cached_tests\":{d}", .{report.cached_tests});
+    if (report.cached_tests > 0) {
+        try b.print(arena, ",\"cached_tests\":{d}", .{report.cached_tests});
+    }
     if (kind == .headless) {
         try b.appendSlice(arena, ",\"results\":[");
         for (report.scripts[0..@min(report.scripts.len, shape.count)], 0..) |x, i| {
@@ -356,8 +359,11 @@ fn json_with(
             try b.appendSlice(arena, ",\"frames\":[");
             for (f.frames, 0..) |x, k| {
                 if (k > 0) try b.append(arena, ',');
-                try b.print(arena, "{{\"path\":{s},\"line\":{d}", .{ try quoted(arena, x.path), x.line });
-                if (x.symbol.len > 0) try b.print(arena, ",\"symbol\":{s}", .{try quoted(arena, x.symbol)});
+                const path = try quoted(arena, x.path);
+                try b.print(arena, "{{\"path\":{s},\"line\":{d}", .{ path, x.line });
+                if (x.symbol.len > 0) {
+                    try b.print(arena, ",\"symbol\":{s}", .{try quoted(arena, x.symbol)});
+                }
                 if (x.signature.len > 0) {
                     try b.print(arena, ",\"signature\":{s}", .{try quoted(arena, x.signature)});
                 }
@@ -367,7 +373,9 @@ fn json_with(
                 try b.append(arena, '}');
             }
             try b.append(arena, ']');
-            if (f.commit.len > 0) try b.print(arena, ",\"commit\":{s}", .{try quoted(arena, f.commit)});
+            if (f.commit.len > 0) {
+                try b.print(arena, ",\"commit\":{s}", .{try quoted(arena, f.commit)});
+            }
         }
         if (@backingInt(shape.detail) <= @backingInt(Detail.no_frames) and f.body.len > 0) {
             try b.print(arena, ",\"body\":{s}", .{try quoted(arena, f.body)});
@@ -538,6 +546,7 @@ test "test run tool: each refusal has its own text, in the order of the checks" 
         text: []const u8,
     };
     const tests_command = "{\"action\":\"command\",\"kind\":\"tests\"}";
+    const headless_run = "{\"action\":\"run\",\"kind\":\"headless\"}";
     const cases = [_]Case{
         .{ .runners = &RUNNERS, .args = "[", .text = NOT_JSON },
         .{ .runners = &RUNNERS, .args = "{\"action\":\"command\"}", .text = KIND_REFUSAL },
@@ -550,7 +559,7 @@ test "test run tool: each refusal has its own text, in the order of the checks" 
             "tests runner in .ymir/checks.json: run the project's own test command with " ++
             "bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, " ++
             "gotest, odin, pytest)." },
-        .{ .runners = &.{}, .args = "{\"action\":\"run\",\"kind\":\"headless\"}", .text = "test_run: " ++
+        .{ .runners = &.{}, .args = headless_run, .text = "test_run: " ++
             "the project has no headless runner in .ymir/checks.json: run the project's own " ++
             "test command with bash. A runner can be added there (formats: tap, junit, lines, " ++
             "headless, cargo, gotest, odin, pytest)." },
