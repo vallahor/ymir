@@ -54,6 +54,8 @@ outcome: effort_escalate.Outcome = .none,
 /// The outcome pieces on (`YMIR_OUTCOME`): without `guide` no text, without `composite` the
 /// loose line, without `expect` neither the why clause nor the snippet that uses expect=.
 pieces: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+/// The tests{} and headless{} runs of the session: each run's key is new.
+runner_runs: u32 = 0,
 
 pub const Kind = enum {
     /// A grep whose matches lie in at most 3 definitions of at most 2 files: read them by name.
@@ -940,22 +942,18 @@ fn ops_of(
                 }
                 var op = try guide.operation(arena, context, nested);
                 if (op.kind == .verify) op.text = code;
-                // tests{} and headless{} keep their report for the composites; the output of
-                // the runner's bash call holds the run's failure places.
+                // tests{} and headless{} keep their report for the composites. Their failure
+                // comes from the report: it has no location unless the script failed.
                 const runner = op.kind == .verify and (eql(nested.name, "tests") or
                     eql(nested.name, "headless"));
                 const report = if (runner) parse(arena, nested.text) else null;
                 if (op.failed) {
-                    const output = if (!runner)
-                        nested.text
-                    else if (report) |value|
-                        text_of(value, "output")
-                    else
-                        "";
                     const own: phase_module.Locations = if (loc.len > 0)
                         found
+                    else if (runner)
+                        .{}
                     else
-                        try phase_module.locations(arena, context.io, output, context.cwd);
+                        try phase_module.locations(arena, context.io, nested.text, context.cwd);
                     op.loc = own.loc;
                     op.locs = own.locs;
                 }
@@ -965,6 +963,9 @@ fn ops_of(
                     // command names it.
                     const command = if (report) |value| text_of(value, "command") else "";
                     op.scope = try phase_module.without_cwd(arena, context.cwd, command);
+                    // Each run writes its own log: a rerun is never the same failure again.
+                    guide.runner_runs +%= 1;
+                    op.key = try arena.print("{s} {d}", .{ op.key, guide.runner_runs });
                 }
                 try ops.append(arena, op);
             }
@@ -1993,6 +1994,9 @@ fn tests_batch(
     });
 }
 
+// A tests{} run writes its runner output to a new log on each run, so its failure has no
+// place and a rerun is a new failure: no Hard step, no C4 (reference guide.odin:242-248,
+// guide_composite.odin:231-238).
 test "guide: a failed tests{} run in a script fails at the first place of its runner's output" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
@@ -2013,10 +2017,10 @@ test "guide: a failed tests{} run in a script fails at the first place of its ru
     const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const context: Context = .{ .io = testing.io, .cwd = cwd, .revert = true };
     const why = "\n" ++ phase_module.WHY ++ phase_module.WHY_EXPECT ++ ".";
-    // The first failure: its place, then C2 reads the assertion and the code under test.
+    // The first failure: no place, then C2 reads the assertion and the code under test.
     var batch = try tests_batch(arena, cwd, "test_x", 3, true);
     var line = try guide.turn(arena, context, batch, false);
-    try testing.expectEqualStrings(PREFIX ++ "The verification failed at src/a.zig:3 after the " ++
+    try testing.expectEqualStrings(PREFIX ++ "The verification failed after the " ++
         "edits of src/a.zig. " ++ comptime composite_module.TEXT.get(.c2) ++ "\ntext(tools.read" ++
         "{path=\"src/a_test.zig\", offset=7, limit=11})\ntext(tools.read{path=\"src/a.zig\", " ++
         "symbol=\"old_name\"})\ntext(tools.grep{pattern=[=[<the asserted name>]=], " ++
@@ -2025,29 +2029,26 @@ test "guide: a failed tests{} run in a script fails at the first place of its ru
         "tests{packages={\"src\"}, names={\"test_x\"}}",
         guide.phase.tests_call,
     );
-    // The same test after a fix, at another line of the file: C4 tries two fixes.
-    batch = try tests_batch(arena, cwd, "test_x", 7, true);
-    line = try guide.turn(arena, context, batch, false);
-    try testing.expectEqualStrings(PREFIX ++ "The verification failed at src/a.zig:7 after the " ++
-        "edits of src/a.zig. " ++ comptime composite_module.TEXT.get(.c4) ++ "\nlocal p, old = " ++
-        "\"src/a.zig\", [=[<the lines to replace>]=]\nfor i, new in ipairs{[=[<fix A>]=], " ++
-        "[=[<fix B>]=]} do\n  local m = mark{}\n  tools.edit{path=p, oldText=old, newText=new}" ++
-        "\n  local r = tests{packages={\"src\"}, names={\"test_x\"}}\n  if r.ok then " ++
-        "text(\"kept fix \" .. i) break end\n  text(r); revert(m)\nend" ++ why, line);
-    // C4 is shown for this file and C2 for this test: the loose line.
+    // The same test again: a new failure, no Hard step and no C4; C2 is shown: the loose line.
     const c2 = comptime composite_module.TEXT.get(.c2);
     const c4 = comptime composite_module.TEXT.get(.c4);
-    batch = try tests_batch(arena, cwd, "test_x", 9, true);
+    batch = try tests_batch(arena, cwd, "test_x", 7, true);
     line = try guide.turn(arena, context, batch, false);
-    try testing.expect(std.mem.find(u8, line, "fix from this output") != null);
+    const failed = "The verification failed after the edits of src/a.zig. Next, one call: fix " ++
+        "from this output";
+    try testing.expect(std.mem.find(u8, line, failed) != null);
+    try testing.expect(std.mem.find(u8, line, "Hard step") == null);
     try testing.expect(std.mem.find(u8, line, c2) == null);
     try testing.expect(std.mem.find(u8, line, c4) == null);
-    // Every frame in the test file: no C2.
+    // The same line again is not repeated.
+    batch = try tests_batch(arena, cwd, "test_x", 9, true);
+    line = try guide.turn(arena, context, batch, false);
+    try testing.expectEqualStrings("", line);
+    // Every frame in the test file: no C2, so the same loose line, not repeated.
     batch = try tests_batch(arena, cwd, "test_y", 3, false);
     line = try guide.turn(arena, context, batch, false);
-    try testing.expect(std.mem.find(u8, line, "fix from this output") != null);
-    try testing.expect(std.mem.find(u8, line, c2) == null);
-    try testing.expectEqual(2, guide.phase.shown.items.len);
+    try testing.expectEqualStrings("", line);
+    try testing.expectEqual(1, guide.phase.shown.items.len);
 }
 
 test "guide: a failed tests{} report after a passed check is the latest verification" {
