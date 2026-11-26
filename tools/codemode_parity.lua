@@ -62,6 +62,9 @@ local record_decision
 local backend = "all"
 -- --set SET: only the cases of one set (the driver gives it to the run of each set).
 local only_set
+-- --part N: only the Nth slice of PART_CASES cases of that set (the driver splits a large set).
+local only_part
+local PART_CASES = 400
 local fff_lib = os.getenv("YMIR_FFF_LIB")
 if fff_lib == "" then fff_lib = nil end
 if fff_lib then fff_lib = absolute(fff_lib) end
@@ -70,7 +73,7 @@ local at = 3
 while arg[at] do
   local a = arg[at]
   if a == "--fake" or a == "--out" or a == "--known" or a == "--record-known" or a == "--backend" or
-    a == "--fff-lib" or a == "--set" then
+    a == "--fff-lib" or a == "--set" or a == "--part" then
     if not arg[at + 1] then
       io.stderr:write(USAGE)
       os.exit(2)
@@ -81,6 +84,7 @@ while arg[at] do
     elseif a == "--backend" then backend = arg[at + 1]
     elseif a == "--fff-lib" then fff_lib = absolute(arg[at + 1])
     elseif a == "--set" then only_set = arg[at + 1]
+    elseif a == "--part" then only_part = assert(math.tointeger(tonumber(arg[at + 1])), USAGE)
     else record_decision = arg[at + 1] end
     at = at + 2
   else
@@ -134,7 +138,7 @@ local RECV_MS = 20000
 -- One turn: a bench chunk in a Debug build takes some seconds.
 local TURN_MS = 180000
 local LINES_MAX = 200000
-local CASES_MAX = 1000
+local CASES_MAX = 2000
 local WINDOW_BEFORE, WINDOW_AFTER = 40, 120
 local ENV_PATH = "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -482,6 +486,13 @@ if #cases == 0 then
   io.stderr:write("codemode_parity: no case\n")
   os.exit(2)
 end
+if only_part then
+  local first = (only_part - 1) * PART_CASES + 1
+  assert(first >= 1 and first <= #cases, "no case in part " .. only_part)
+  local slice = {}
+  for i = first, math.min(#cases, first + PART_CASES - 1) do slice[#slice + 1] = cases[i] end
+  cases = slice
+end
 
 if path.sep == "\\" then
   print("blocked: the host does not run on Windows")
@@ -490,14 +501,26 @@ end
 
 -- A script run counts every byte it allocates against one bound (server/src/lua/engine.zig MEM_BOUND_FACTOR):
 -- all sets with the search arms do not fit in one run. With more than one set, each set runs in its own run of this
--- script on ZIG, one after the other; this run prints their lines and fails when one of them fails.
+-- script on ZIG, one after the other; this run prints their lines and fails when one of them fails. A set of more
+-- than PART_CASES cases runs in parts of PART_CASES cases (--part), each in its own run.
 local SET_LINE_MS = 3600000
 if not only_set and #set_order > 1 then
   local script = absolute(arg[0] or "tools/codemode_parity.lua")
   local failed = 0
+  local runs = {}
   for _, set in ipairs(set_order) do
+    local count = 0
+    for _, c in ipairs(cases) do
+      if c.set == set then count = count + 1 end
+    end
+    local parts = (count + PART_CASES - 1) // PART_CASES
+    for part = 1, parts do runs[#runs + 1] = { set = set, part = parts > 1 and part or nil } end
+  end
+  for _, run in ipairs(runs) do
+    local set = run.set
     local argv = { zig, "script", script, ref, zig, "--fake", fake_bin, "--known", known_file,
       "--backend", backend, "--set", set }
+    if run.part then argv[#argv + 1] = "--part"; argv[#argv + 1] = tostring(run.part) end
     if out_dir then argv[#argv + 1] = "--out"; argv[#argv + 1] = out_dir end
     if record_decision then argv[#argv + 1] = "--record-known"; argv[#argv + 1] = record_decision end
     if fff_lib then argv[#argv + 1] = "--fff-lib"; argv[#argv + 1] = fff_lib end
@@ -516,8 +539,8 @@ if not only_set and #set_order > 1 then
     local code, why = child:wait(SET_LINE_MS)
     if code ~= 0 then
       failed = failed + 1
-      io.stderr:write(("codemode_parity: the run of set %s ended with %s %s\n"):format(set, tostring(code),
-        tostring(why)))
+      io.stderr:write(("codemode_parity: the run of set %s%s ended with %s %s\n"):format(set,
+        run.part and (" part " .. run.part) or "", tostring(code), tostring(why)))
       io.stderr:write(child:stderr())
     end
   end
