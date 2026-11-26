@@ -1152,7 +1152,8 @@ test "providers http: raw request heads and bodies match for each provider" {
     var headers_buffer: [256]u8 = undefined;
     const codex_headers = try std.mem.print(
         &headers_buffer,
-        "Authorization: Bearer {s}\r\nOpenAI-Beta: responses=experimental\r\noriginator: ymir\r\n" ++
+        "Authorization: Bearer {s}\r\nOpenAI-Beta: responses=experimental\r\n" ++
+            "originator: ymir\r\n" ++
             "ChatGPT-Account-Id: acct_9\r\nsession_id: session-1\r\n",
         .{token},
     );
