@@ -876,7 +876,8 @@ pub fn read(
     args: Args,
     structured: bool,
 ) error{OutOfMemory}!Result {
-    const path = args.string("path") orelse return fail(arena, "read needs path", .{});
+    // No path is the root, as an empty path is.
+    const path = args.string("path") orelse "";
     if (read_defs.wanted(args)) return read_defs.read(arena, context, args, structured);
     const full = try resolve(arena, context, path);
     const shown_path = try display_read(arena, context, full);
@@ -3977,6 +3978,11 @@ test "harness files: a ranged folder read keeps the folder refusal" {
         try testing.expectEqualStrings("src is a folder, not a file: list it with ls{path=...} " ++
             "or find{pattern=\"dir/**/*.ext\"}", folder.text);
     }
+    // No path reads the root, as an empty path does.
+    const root = try fixture.call(read, "{}", false);
+    try testing.expect(root.failed);
+    try testing.expectEqualStrings(". is a folder, not a file: list it with ls{path=...} " ++
+        "or find{pattern=\"dir/**/*.ext\"}", root.text);
 }
 
 test "harness files: a raw read with offset gives a page of whole lines and the next page's line" {

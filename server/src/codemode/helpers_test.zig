@@ -4699,8 +4699,13 @@ test "codemode helpers: the field check of a strict tool call and of a helper" {
         },
         // Types are not checked.
         .{ .source = "return tools.probe{mode=5}", .text = "probe {\"mode\":5}" },
-        // One positional value and one required field: the value is that field.
-        .{ .source = "return tools.probe{'b'}", .text = "probe {\"mode\":\"b\"}" },
+        // A value without a name is refused before the field check.
+        .{
+            .source = "return select(2, pcall(tools.probe, {'b'}))",
+            .text = "probe: every argument needs a name, as in {path=\"a\", offset=10}; a " ++
+                "value without name= was given",
+            .calls = "",
+        },
         // A name of more than 40 bytes is no typo.
         .{
             .source = "return " ++
@@ -4731,8 +4736,17 @@ test "codemode helpers: the field check of a strict tool call and of a helper" {
         // The pre-run check refuses an unknown literal field of a helper, not a typo.
         .{
             .source = "return tail{path='a.txt', zz=1}",
-            .text = "[script error: no code ran]\n[string \"codemode\"]:1:8: tail: unknown field " ++
-                "zz; fields: path, n, match, regex",
+            .text = "[script error]\n[string \"codemode\"]:1:8: tail: unknown field " ++
+                "zz; fields: path, n, match, regex\nno code ran: the argument check before the " ++
+                "run found 1 problem",
+        },
+        // Two problems: the count names them.
+        .{
+            .source = "return tail{path='a.txt', zz=1}, tail{path='b', yy=2}",
+            .text = "[script error]\n[string \"codemode\"]:1:8: tail: unknown field " ++
+                "zz; fields: path, n, match, regex\n[string \"codemode\"]:1:34: tail: unknown " ++
+                "field yy; fields: path, n, match, regex\nno code ran: the argument check " ++
+                "before the run found 2 problems",
         },
     });
 }
