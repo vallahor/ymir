@@ -59,15 +59,15 @@ pub const Coverage = enum {
             .semantic_spent => "semantic fanout or deadline exhausted; narrow queries",
             .unresolved => "dependency has no resolved targets; inspect its status and partial " ++
                 "coverage",
-            .unavailable => "partial syntax coverage; no definition finder for selected files; " ++
-                "use explicit text occurrences or narrow paths",
+            .unavailable => "partial syntax coverage; grammar, parse, source or shared parse " ++
+                "budget unavailable for selected files; use explicit text occurrences or narrow paths",
         };
     }
 };
 
 /// The coverage suffix of a scan a bound stopped early.
-pub const INCOMPLETE_SCAN = "; incomplete scan (shared source, entry or parse bounds); narrow " ++
-    "path and rerun; no_match is not proof of absence";
+pub const INCOMPLETE_SCAN = "; incomplete scan (shared time, source, metadata or parse bounds); " ++
+    "narrow path and rerun; no_match is not proof of absence";
 
 pub const Note = enum {
     none,

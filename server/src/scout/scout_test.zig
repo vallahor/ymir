@@ -411,6 +411,28 @@ test "scout query: a grammar the line finder does not know gives the symbols of 
     try testing.expect(std.mem.find(u8, out.text, "2-4,method,sum\n") != null);
 }
 
+// The reference (a0301b53d, scout_query.odin:399-444) marks a selected file without a grammar
+// unavailable: the query is partial, its coverage names the missing syntax and no bound.
+test "scout query: a selected file with no definition finder is unavailable, not no_match" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{.{ .path = "notes.txt", .data = "alpha beta\n" }};
+    const out = try run(arena, &files,
+        \\{"path":"notes.txt","queries":[{"id":"s","op":"symbols","symbol":"alpha"}]}
+    , .{});
+    const r = out.result.packet.queries.items[0];
+    try testing.expectEqual(packet_module.Status.unavailable, r.status);
+    try testing.expectEqual(packet_module.Coverage.unavailable, r.coverage);
+    try testing.expect(r.partial);
+    try testing.expectEqualStrings(
+        "partial syntax coverage; grammar, parse, source or shared parse budget unavailable " ++
+            "for selected files; use explicit text occurrences or narrow paths",
+        try r.coverage_text(arena),
+    );
+    try testing.expect(std.mem.find(u8, out.text, "s (symbols): unavailable; partial\n") != null);
+}
+
 // The reference (a0301b53d, scout_query_semantic) answers references only through the language
 // server: without one, the query is unavailable with no text rows, and a definition keeps its
 // syntax rows.
