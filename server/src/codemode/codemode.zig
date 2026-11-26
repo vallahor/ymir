@@ -2613,7 +2613,8 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
         if (try removed_control(ev, tool.name, fields.u.t)) |why| return eval.throw(ev, why);
     }
     var dropped: []const []const u8 = &.{};
-    if (tool.strict) {
+    // The field check sees a table or no argument; another value is ignored.
+    if (tool.strict and (given.kind == .nil or given.kind == .table)) {
         const fixed = try tool_fields.check(
             ev,
             tool.name,

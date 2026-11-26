@@ -866,6 +866,30 @@ test "codemode: failed calls include the note for an ignored field" {
     , r.result.text);
 }
 
+test "codemode: a strict tool with a value that is no table runs with no arguments" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &.{.{
+        .name = "read",
+        .description = "",
+        .schema_json =
+        \\{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
+        ,
+        .effect = .read,
+        .strict = true,
+    }};
+    // The field check sees only a table or no argument: a string argument is ignored.
+    try r.go("print(tools.read('src/a.go'))", r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings("read {}", r.fake.calls.items[0]);
+    try r.go("print(tools.read())", r.opts());
+    try testing.expectEqualStrings(
+        "[script error]\nread: path is required; fields: path",
+        r.result.text,
+    );
+}
+
 test "codemode: an unread structured failure stops the next call with an effect; reads still run" {
     var r: Run = .init();
     defer r.deinit();
