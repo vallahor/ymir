@@ -21,6 +21,9 @@
 -- - id: the reference case, "<package>/<test>[/<row>]"; unique over all ledger files.
 -- - zig_test: "<file>:<test name>[#case]", several joined by " ; "; each must name a test in that
 --   file. Only the two golden runners with case lists below support #case. Required for mapped and verified.
+--   "case:<id>" names a two-binary codemode_parity case instead: <id> must be the id of exactly one line
+--   of tools/codemode_cases.jsonl and must not be a known case (tools/codemode_parity_known.jsonl);
+--   anything else is "no Zig test". --test-log does not check a case.
 -- - status: one of STATUSES below. evidence is required for verified, differs, blocked and
 --   excluded: the commit and log, the decision, the platform, or the reason.
 --
@@ -219,6 +222,31 @@ local function has_case(ref, case)
   return cases[list][case]
 end
 
+-- The codemode_parity cases: an id counts when exactly one line of CASES_FILE has it and no record
+-- of KNOWN_FILE (an approved difference, "registry/<id>" with an optional "@arm") names it.
+local CASES_FILE = "tools/codemode_cases.jsonl"
+local KNOWN_FILE = "tools/codemode_parity_known.jsonl"
+local parity_ids, known_ids
+local function ids_of(file)
+  local ids = {}
+  for line in (fs.read(file) or ""):gmatch("[^\r\n]+") do
+    local ok, row = pcall(json.decode, line)
+    if ok and type(row) == "table" and type(row.id) == "string" then ids[#ids + 1] = row.id end
+  end
+  return ids
+end
+local function parity_case(id)
+  if not parity_ids then
+    parity_ids, known_ids = {}, {}
+    for _, case in ipairs(ids_of(CASES_FILE)) do parity_ids[case] = (parity_ids[case] or 0) + 1 end
+    for _, known in ipairs(ids_of(KNOWN_FILE)) do
+      local base = known:match("^registry/([^@]+)")
+      if base then known_ids[base] = true end
+    end
+  end
+  return parity_ids[id] == 1 and not known_ids[id]
+end
+
 local function cites_commit(evidence)
   for token in evidence:gmatch("[%w_]+") do
     if #token >= 7 and #token <= 40 and token:match("^%x+$") then return true end
@@ -254,7 +282,10 @@ for _, name in ipairs(names) do
         problem(where .. ": verified evidence needs a commit")
       end
       for ref in (row.zig_test .. " ; "):gmatch("(.-) ; ") do
-        if ref ~= "" then
+        local parity = ref:match("^case:(.+)$")
+        if parity then
+          if not parity_case(parity) then problem(where .. ": no Zig test " .. ref) end
+        elseif ref ~= "" then
           local base, case = ref:match("^([^#]+)#(.*)$")
           if base and not has_case(base, case) then problem(where .. ": no Zig case " .. ref) end
           base = base or ref
