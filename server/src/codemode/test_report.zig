@@ -128,9 +128,12 @@ pub const INTERRUPTED = "interrupted (cancelled by the user or a steer, or the r
 pub const TAIL_BYTES_MAX: u32 = 1500;
 /// The bytes of the output line a failure with no test result quotes.
 const QUOTE_BYTES_MAX: u32 = 300;
+/// The line that `harness/bash.zig` puts between stdout and stderr: no runner's output.
+const STDERR_LABEL = "[stderr]";
 
 /// The report of a run that failed and printed no result a parser knows: one failure named
-/// after the kind, with the exit (`exit_code` -1: none) and the output's first line. A run
+/// after the kind, with the exit (`exit_code` -1: none) and the output's first line (bash's
+/// stderr label is skipped: the runner did not print it). A run
 /// that did not run to its own end (`cause`, or a not-started or killed exit) also gets
 /// `not_ran`: why, its command and its last lines.
 pub fn without_result(
@@ -153,6 +156,7 @@ pub fn without_result(
     while (lines.next()) |line| {
         const t = std.mem.trim(u8, line, " \t\r");
         if (t.len == 0) continue;
+        if (std.mem.eql(u8, t, STDERR_LABEL)) continue;
         try message.print(arena, ", no test result: {s}", .{t[0..@min(t.len, QUOTE_BYTES_MAX)]});
         break;
     }
@@ -1312,6 +1316,31 @@ test "test_report: a failed run with no result is one failure; a not-started one
     const stopped = try without_result(arena, .{}, .headless, -1, TIMED_OUT, "h.sh", "");
     try testing.expectEqualStrings("did not run: " ++ TIMED_OUT, stopped.failures[0].message);
     try testing.expectEqualStrings(TIMED_OUT ++ "\ncommand: h.sh", stopped.not_ran);
+}
+
+test "test_report: a run with no result quotes its first output line, not bash's stderr label" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { output: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        // stdout only.
+        .{ .output = "out-complaint\n", .message = "exit 2, no test result: out-complaint" },
+        // stderr only: bash's output starts with its label line.
+        .{
+            .output = "\n[stderr]\nrunner-complaint\n",
+            .message = "exit 2, no test result: runner-complaint",
+        },
+        // Both: bash puts stdout first, then the label and stderr.
+        .{
+            .output = "out-first\n[stderr]\nerr-second\n",
+            .message = "exit 2, no test result: out-first",
+        },
+    };
+    for (cases) |case| {
+        const report = try without_result(arena, .{}, .tests, 2, "", "./t.sh", case.output);
+        try testing.expectEqualStrings(case.message, report.failures[0].message);
+    }
 }
 
 test "test_report tap: passes, skips and todos, a failure's YAML message and place" {
