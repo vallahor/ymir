@@ -1999,8 +1999,8 @@ test "guide: a failed tests{} run in a script fails at the first place of its ru
     try testing.expectEqual(1, guide.phase.shown.items.len);
 }
 
-// A structured tests{} call does not raise: its report decides the failure (reference
-// guide.odin:264-270), and the failed line comes after the edits.
+// A structured tests{} call does not raise: its report decides the failure (the reference's
+// guide, lines 264-270), and the failed line comes after the edits.
 test "guide: a test_run report with ok false fails the run before it when the run did not fail" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
