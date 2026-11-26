@@ -1834,7 +1834,9 @@ fn model_of(
                     .flags = .{ .effort_levels = false },
                 },
                 .model = model,
-                .secret = "fake",
+                // A custom server's key (the reference's `YMIR_PROVIDER_<NAME>_KEY`): with
+                // none set, the request carries no Authorization header.
+                .secret = env.get("YMIR_PROVIDER_FAKE_KEY") orelse "",
             };
         },
     };
@@ -5582,6 +5584,11 @@ test "runner process: a custom provider of the environment: its models, the usab
     );
     const fake = (try model_of(arena, "fake/m", &env, &.{})).?;
     try testing.expect(!fake.descriptor.flags.effort_levels);
+    // The fake provider is a custom server: its key is YMIR_PROVIDER_FAKE_KEY, none when unset.
+    try testing.expectEqualStrings("", fake.secret);
+    try env.put("YMIR_PROVIDER_FAKE_KEY", "fake-key");
+    const keyed_fake = (try model_of(arena, "fake/m", &env, &.{})).?;
+    try testing.expectEqualStrings("fake-key", keyed_fake.secret);
     const open = (try model_of(arena, "open/y", &env, &.{})).?;
     try testing.expectEqual(descriptor_module.Auth.none, open.descriptor.auth);
     try testing.expectEqualStrings("", open.secret);
