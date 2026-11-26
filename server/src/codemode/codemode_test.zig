@@ -901,6 +901,9 @@ fn refuse_writes(
     return "";
 }
 
+/// A pre-run refusal is a script error: its head line, then the refusal.
+const PRERUN_SCRIPT_ERROR = "[script error]\n" ++ prerun_module.REFUSED;
+
 fn gate_bash(
     _: *anyopaque,
     _: std.mem.Allocator,
@@ -919,7 +922,7 @@ test "codemode: the pre-run check refuses before any call; the gate refuses one 
     options.prerun = .{ .context = &context, .check = refuse_writes };
     try r.go("tools.read{path='a'}\ntools.write{path='b', content='c'}", options);
     try testing.expect(r.result.failed);
-    try testing.expect(std.mem.startsWith(u8, r.result.text, prerun_module.REFUSED));
+    try testing.expect(std.mem.startsWith(u8, r.result.text, PRERUN_SCRIPT_ERROR));
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     options = r.opts();
     options.gate = .{ .context = &context, .check = gate_bash };
@@ -958,7 +961,7 @@ test "codemode: a call of a tool that does not exist gets the name check, not th
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     // A tool of the catalog still meets the pre-run check.
     try r.go("text(tools.read{path='a'})", options);
-    try testing.expect(std.mem.startsWith(u8, r.result.text, prerun_module.REFUSED));
+    try testing.expect(std.mem.startsWith(u8, r.result.text, PRERUN_SCRIPT_ERROR));
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 }
 
