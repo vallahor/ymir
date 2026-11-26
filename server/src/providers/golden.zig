@@ -1195,6 +1195,31 @@ test "providers http: a URL with user info sends its credential as Basic after H
     );
 }
 
+test "providers http: an empty key sends no Authorization line; a key sends exactly one" {
+    // The exact head of `expect_raw_request_at` holds every line: an empty key gives none.
+    try expect_raw_provider_request(descriptor.find("openai").?, "chat/completions", "", "");
+    try expect_raw_provider_request(
+        descriptor.find("openai").?,
+        "chat/completions",
+        "Authorization: Bearer k\r\n",
+        "k",
+    );
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uri = try std.Uri.parse("http://h:1/v1");
+    const keys = [_][]const u8{ "", "k" };
+    for (keys, [_]u32{ 0, 1 }) |key, expected| {
+        const provider = [_]adapter.Header{.{ .name = "Authorization", .value = "Bearer k" }};
+        const given: []const adapter.Header = if (key.len == 0) &.{} else &provider;
+        var count: u32 = 0;
+        for (try transport.wire_headers_of(a, uri, given, 7)) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "authorization")) count += 1;
+        }
+        try testing.expectEqual(expected, count);
+    }
+}
+
 test "providers http: the URL credential is percent-decoded; any case of Authorization wins" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
