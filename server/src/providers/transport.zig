@@ -897,13 +897,17 @@ fn elapsed(io: std.Io, start: std.Io.Timestamp) u64 {
     return @intCast(@max(0, duration.toNanoseconds()));
 }
 
-/// The lines the transport writes around the provider headers: Host, Content-Type, Accept
-/// and Content-Length.
-const OWN_HEADERS: u32 = 4;
+/// The lines the transport writes around the provider headers: Host, Content-Type, Accept,
+/// Content-Length and Expect.
+const OWN_HEADERS: u32 = 5;
+/// A body over this size goes with `Expect: 100-continue`: libcurl's EXPECT_100_THRESHOLD
+/// (lib/http.c, 1 MiB), which the reference's requests carry.
+pub const EXPECT_100_BODY_BYTES: u64 = 1024 * 1024;
 
 /// The request headers as libcurl writes them for the reference (`llm/http_loop.odin`
 /// `http_loop_post`): Host, the fixed Content-Type and Accept, the provider headers in their
-/// order, then Content-Length (the body goes whole, never chunked).
+/// order, then Content-Length (the body goes whole, never chunked) and, for a body over
+/// EXPECT_100_BODY_BYTES, `Expect: 100-continue`.
 pub fn wire_headers_of(
     arena: std.mem.Allocator,
     host: []const u8,
@@ -917,6 +921,9 @@ pub fn wire_headers_of(
     list.appendSliceAssumeCapacity(provider);
     const length = try arena.print("{d}", .{body_bytes});
     list.appendAssumeCapacity(.{ .name = "Content-Length", .value = length });
+    if (body_bytes > EXPECT_100_BODY_BYTES) {
+        list.appendAssumeCapacity(.{ .name = "Expect", .value = "100-continue" });
+    }
     return list.items;
 }
 
@@ -929,7 +936,9 @@ fn host_of(arena: std.mem.Allocator, uri: std.Uri) std.mem.Allocator.Error![]con
     return out.written();
 }
 
-/// The head (its Content-Length line comes from `wire_headers_of`) and the body, in one flush.
+/// The head (its Content-Length and Expect lines come from `wire_headers_of`) and the body,
+/// in one flush. After `Expect: 100-continue` the body goes at once, with no wait for the
+/// interim answer; `receiveHead` skips a `100 Continue` (the request's `handle_continue`).
 fn send_body(
     http_request: *std.http.Client.Request,
     body: []const u8,

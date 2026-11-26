@@ -1159,6 +1159,32 @@ test "providers http: raw request heads and bodies match for each provider" {
     try expect_raw_provider_request(&codex, "responses", codex_headers, token);
 }
 
+fn header_lines(arena: std.mem.Allocator, headers: []const adapter.Header) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (headers) |header| try out.writer.print("{s}: {s}\n", .{ header.name, header.value });
+    return out.written();
+}
+
+test "providers http: a body over 1 MiB adds Expect: 100-continue after Content-Length" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const provider = [_]adapter.Header{.{ .name = "x-api-key", .value = "k" }};
+    const front = "Host: h:1\nContent-Type: application/json\nAccept: text/event-stream\n" ++
+        "x-api-key: k\n";
+    // libcurl adds Expect only above 1048576 bytes: exactly 1 MiB goes without it.
+    const at_limit = try transport.wire_headers_of(a, "h:1", &provider, 1024 * 1024);
+    try testing.expectEqualStrings(
+        front ++ "Content-Length: 1048576\n",
+        try header_lines(a, at_limit),
+    );
+    const over = try transport.wire_headers_of(a, "h:1", &provider, 1024 * 1024 + 1);
+    try testing.expectEqualStrings(
+        front ++ "Content-Length: 1048577\nExpect: 100-continue\n",
+        try header_lines(a, over),
+    );
+}
+
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
 
 fn call_fake(
