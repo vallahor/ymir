@@ -1353,6 +1353,26 @@ fn gate_seam(_: ?*anyopaque, call: agent_seam.ToolCall) agent_seam.GateResult {
     return .allow;
 }
 
+test "codemode agent tool: a language other than lua gets the Lua-only refusal and runs nothing" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .gate = .{ .check_fn = gate_seam },
+    };
+    const tools = tool.tools();
+    const result = tools.run(r.arena.allocator(), .{
+        .id = "c1",
+        .name = "codemode",
+        .args_json = "{\"code\":\"tools.read{path='a'}\",\"language\":\"python\"}",
+    }, &r.stop);
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("codemode runs Lua only: write the code in Lua", result.text);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
 test "codemode agent tool: one schema under the payload ceiling, the bash lane, the gate per call" {
     var r: Run = .init();
     defer r.deinit();

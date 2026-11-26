@@ -225,7 +225,7 @@ pub fn lines(push: *Push, arena: Allocator, db: Db, planner_db: ?Db, now_ms: i64
     }
     if (more > 0) {
         if (out.items.len > 0) try out.append(arena, '\n');
-        try out.print(arena, "[ymir status] {d} more changed: children{{}} lists them", .{more});
+        try out.print(arena, "[ymir status] {d} more changed: worker list", .{more});
     }
     return out.items;
 }
@@ -330,7 +330,7 @@ test "status push: past the lines of one push one line counts the rest; an ended
     try testing.expect(std.mem.endsWith(
         u8,
         text,
-        "\n[ymir status] 2 more changed: children{} lists them",
+        "\n[ymir status] 2 more changed: worker list",
     ));
     // An ended child gets no line and leaves the push state.
     try put(db, .{ .id = "yw_1", .parent = ME, .state = .done });
