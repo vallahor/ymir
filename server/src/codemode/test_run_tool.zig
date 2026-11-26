@@ -212,6 +212,22 @@ const ParseArgs = struct {
     stopped: []const u8,
 };
 
+/// The word for a log that cannot be read, as the reference reader names its error: a general
+/// error by its name, any other error by its errno name.
+fn read_error_word(err: std.Io.Dir.ReadFileAllocError) []const u8 {
+    return switch (err) {
+        error.FileNotFound => "Not_Exist",
+        error.AccessDenied, error.PermissionDenied => "Permission_Denied",
+        error.IsDir => "EISDIR",
+        error.NotDir => "ENOTDIR",
+        error.NameTooLong => "ENAMETOOLONG",
+        error.SymLinkLoop => "ELOOP",
+        error.StreamTooLong => "EFBIG",
+        error.OutOfMemory => "ENOMEM",
+        else => "EIO",
+    };
+}
+
 /// The report of the run whose log is `args.log` as JSON: only a log of this session's spill
 /// folder. A log with no exit file is a run that did not end by itself.
 fn parse(
@@ -225,7 +241,9 @@ fn parse(
     const output = cwd.readFileAlloc(context.io, args.log, arena, limit) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => |e| return refused(try arena.print("test_run: {s}: {t}", .{ args.log, e })),
+            else => |e| return refused(
+                try arena.print("test_run: {s}: {s}", .{ args.log, read_error_word(e) }),
+            ),
         };
     var exit_code: i64 = -1;
     var timed_out = true;
