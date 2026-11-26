@@ -1155,6 +1155,11 @@ test "codemode: the options table takes structured=boolean only" {
     try r.go("print(tools.read{path='a', expect='any'})", r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("read {\"path\":\"a\"}", r.fake.calls.items[0]);
+    // A helper's second table is no tools.NAME options table: it is not refused.
+    try r.go("git({}, {expect='any'})", r.opts());
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(std.mem.find(u8, r.result.text, "options must be") == null);
+    try testing.expect(std.mem.find(u8, r.result.text, "no code ran") == null);
 }
 
 test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
