@@ -308,6 +308,15 @@ add("harness", "tests_fail_unread", 'tools.bash{command = "true"}\ntests{}\ntool
     { id = "tests", run = { "/bin/sh", "-c", "echo 'FAIL t1'; exit 1" }, format = "lines" },
   } },
 })
+-- An unread failed steps{} runner step: the summary names test_run runners, test_run command, bash and test_run parse.
+add("harness", "steps_runners", 'tools.bash{command = "true"}\nsteps{"/usr/bin/false"}\n' ..
+  'tools.bash{command = "echo after"}', {
+  checks = { runners = { { id = "tests", run = { "/usr/bin/false" }, format = "lines" } } },
+})
+-- An unread failed gate{}: the job script's start line names the test_run log, and test_run parse reads it.
+add("harness", "gate_marker", 'tools.bash{command = "true"}\ngate{}\ntools.bash{command = "echo after"}', {
+  checks = { runners = { { id = "tests", run = { "/usr/bin/false" }, format = "lines" } }, gate = { "true", "tests" } },
+})
 add("harness", "headless_fail_unread", 'tools.bash{command = "true"}\nheadless{}\n' ..
   'tools.bash{command = "echo after"}', {
   checks = { runners = {
