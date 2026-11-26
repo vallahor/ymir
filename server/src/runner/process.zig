@@ -1830,6 +1830,8 @@ fn model_of(
                     .base_url = try arena.dupe(u8, url),
                     .auth = .bearer,
                     .wire = .chat,
+                    // A provider outside the built-in list offers no effort level.
+                    .flags = .{ .effort_levels = false },
                 },
                 .model = model,
                 .secret = "fake",
@@ -1860,6 +1862,7 @@ fn model_of(
             .auth = if (secret.len > 0) .bearer else .none,
             .wire = .chat,
             .key_env = if (secret.len > 0) key_env else "",
+            .flags = .{ .effort_levels = false },
         },
         .model = model,
         .secret = secret,
@@ -5543,6 +5546,16 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqual(descriptor_module.Auth.bearer, keyed.descriptor.auth);
     try testing.expectEqual(descriptor_module.Wire.chat, keyed.descriptor.wire);
     try testing.expectEqualStrings("k", keyed.secret);
+    // A provider outside the built-in list offers no effort level: a level goes out as
+    // adaptive, with no reasoning_effort.
+    const thinking_module = @import("../agent/thinking.zig");
+    try testing.expect(!keyed.descriptor.flags.effort_levels);
+    try testing.expectEqual(
+        thinking_module.Sent{ .escalates = false },
+        thinking_module.sent(&keyed.descriptor, "x", .high),
+    );
+    const fake = (try model_of(arena, "fake/m", &env, &.{})).?;
+    try testing.expect(!fake.descriptor.flags.effort_levels);
     const open = (try model_of(arena, "open/y", &env, &.{})).?;
     try testing.expectEqual(descriptor_module.Auth.none, open.descriptor.auth);
     try testing.expectEqualStrings("", open.secret);
