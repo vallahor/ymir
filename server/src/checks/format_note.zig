@@ -73,7 +73,10 @@ pub fn notes(
         const shown = line["formatted ".len..at];
         const file = try real(arena, io, try std.fs.path.resolve(arena, &.{ cwd, shown }));
         const checker = try check_for(arena, io, path_env, checkers, file);
-        const who = if (checker) |item| (if (item.format.len > 0) item.format[0] else null) else null;
+        var who: ?[]const u8 = null;
+        if (checker) |item| {
+            if (item.format.len > 0) who = item.format[0];
+        }
         var span = try arena.print("{s} lines", .{line[at + 2 .. line.len - " lines)".len]});
         for (before) |snapshot| {
             if (!std.mem.eql(u8, snapshot.file, file)) continue;
@@ -88,7 +91,10 @@ pub fn notes(
         const name = if (who) |program| std.fs.path.basename(program) else "the formatter";
         try out.append(arena, .{
             .file = file,
-            .text = try arena.print("{s} reformatted {s} of {s}" ++ NOTE_TAIL, .{ name, span, shown }),
+            .text = try arena.print(
+                "{s} reformatted {s} of {s}" ++ NOTE_TAIL,
+                .{ name, span, shown },
+            ),
         });
     }
     return out.items;
@@ -96,7 +102,11 @@ pub fn notes(
 
 /// The new text's lines that differ from old: "3-5, 9" (1-based; a removal names the line after
 /// it).
-pub fn changed_ranges(arena: Allocator, old: []const u8, new: []const u8) Allocator.Error![]const u8 {
+pub fn changed_ranges(
+    arena: Allocator,
+    old: []const u8,
+    new: []const u8,
+) Allocator.Error![]const u8 {
     const edits = try line_edits(arena, try split_lines(arena, old), try split_lines(arena, new));
     var spans: std.ArrayList([2]u32) = .empty;
     for (edits) |edit| {
@@ -177,7 +187,9 @@ pub fn line_edits(
                 try push(arena, &out, .equal, x0 + i, x0 + i + 1, y0 + j, y0 + j + 1);
                 i += 1;
                 j += 1;
-            } else if (j >= m or (i < n and table[(i + 1) * width + j] >= table[i * width + j + 1])) {
+            } else if (j >= m or
+                (i < n and table[(i + 1) * width + j] >= table[i * width + j + 1]))
+            {
                 try push(arena, &out, .delete, x0 + i, x0 + i + 1, y0 + j, y0 + j);
                 i += 1;
             } else {
@@ -236,7 +248,8 @@ fn check_for(
 ) Allocator.Error!?*const config.Checker {
     for (checkers) |*checker| {
         if (!checker.enabled or checker.run.len == 0 or !checker.matches(file)) continue;
-        if (try lsp_config.find_program(arena, io, path_env, checker.run[0]) != null) return checker;
+        const program = try lsp_config.find_program(arena, io, path_env, checker.run[0]);
+        if (program != null) return checker;
     }
     return null;
 }
@@ -249,10 +262,13 @@ pub fn real(arena: Allocator, io: Io, path: []const u8) Allocator.Error![]const 
     };
 }
 
-fn read_file(arena: Allocator, io: Io, file: []const u8) error{ OutOfMemory, Unreadable }![]const u8 {
+const ReadError = error{ OutOfMemory, Unreadable };
+
+fn read_file(arena: Allocator, io: Io, file: []const u8) ReadError![]const u8 {
     const info = Io.Dir.cwd().statFile(io, file, .{}) catch return error.Unreadable;
     if (info.kind != .file) return error.Unreadable;
-    return Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+    const limit: std.Io.Limit = .limited(FILE_BYTES_MAX);
+    return Io.Dir.cwd().readFileAlloc(io, file, arena, limit) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.Unreadable,
     };
@@ -265,8 +281,10 @@ test "checks format note: changed ranges" {
     defer memory.deinit();
     const arena = memory.allocator();
     try testing.expectEqualStrings("2", try changed_ranges(arena, "a\nb\nc\nd\n", "a\nB\nc\nd\n"));
-    try testing.expectEqualStrings("2-4", try changed_ranges(arena, "a\nb\nc\nd\n", "a\nB\nC\nX\nd\n"));
-    try testing.expectEqualStrings("2, 4", try changed_ranges(arena, "a\nb\nc\nd\ne\n", "a\nc\nd\nE\n"));
+    const added = try changed_ranges(arena, "a\nb\nc\nd\n", "a\nB\nC\nX\nd\n");
+    try testing.expectEqualStrings("2-4", added);
+    const apart = try changed_ranges(arena, "a\nb\nc\nd\ne\n", "a\nc\nd\nE\n");
+    try testing.expectEqualStrings("2, 4", apart);
     try testing.expectEqualStrings("", try changed_ranges(arena, "a\n", "a\n"));
 }
 
@@ -286,7 +304,9 @@ test "checks format note: line edits rebuild the new lines" {
         var built: std.ArrayList(u8) = .empty;
         for (try line_edits(arena, case[0], case[1])) |edit| switch (edit.op) {
             .equal => for (case[0][edit.a_lo..edit.a_hi]) |line| try built.appendSlice(arena, line),
-            .insert => for (case[1][edit.b_lo..edit.b_hi]) |line| try built.appendSlice(arena, line),
+            .insert => for (case[1][edit.b_lo..edit.b_hi]) |line| {
+                try built.appendSlice(arena, line);
+            },
             .delete => {},
         };
         try testing.expectEqualStrings(try std.mem.concat(arena, u8, case[1]), built.items);
@@ -316,13 +336,16 @@ test "checks format note: notes name the formatter and the changed lines" {
     const checkers: []const config.Checker = &.{checker};
     const before = try snapshots(arena, io, "", checkers, root, &.{ "a.go", "b.txt" });
     try testing.expectEqual(1, before.len);
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.go", .data = "package a\n\nfunc f() {\n\tx := 1\n}\n" });
+    const formatted = "package a\n\nfunc f() {\n\tx := 1\n}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.go", .data = formatted });
     const text = "formatted a.go (2 lines)\ngo .: no problems (0.1 s)";
     const with = try notes(arena, io, "", checkers, root, text, before);
     try testing.expectEqual(1, with.len);
     try testing.expectEqualStrings(file, with[0].file);
-    try testing.expectEqualStrings("gofmt reformatted lines 2, 4 of a.go" ++ NOTE_TAIL, with[0].text);
+    const lines_note = "gofmt reformatted lines 2, 4 of a.go" ++ NOTE_TAIL;
+    try testing.expectEqualStrings(lines_note, with[0].text);
     const without = try notes(arena, io, "", checkers, root, "formatted a.go (2 lines)", &.{});
     try testing.expectEqual(1, without.len);
-    try testing.expectEqualStrings("gofmt reformatted 2 lines of a.go" ++ NOTE_TAIL, without[0].text);
+    const count_note = "gofmt reformatted 2 lines of a.go" ++ NOTE_TAIL;
+    try testing.expectEqualStrings(count_note, without[0].text);
 }

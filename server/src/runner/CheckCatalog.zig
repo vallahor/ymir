@@ -195,7 +195,8 @@ fn watch(
         else => return,
     };
     const file = try std.fs.path.resolve(arena, &.{ check_catalog.tool.root, args.path });
-    slot.* = .{ .used = true, .id = id, .tool = tool, .file = try check_catalog.gpa.dupe(u8, file) };
+    const owned = try check_catalog.gpa.dupe(u8, file);
+    slot.* = .{ .used = true, .id = id, .tool = tool, .file = owned };
 }
 
 /// The note of a failed edit's file goes after its "oldText not found" text; a call that
@@ -280,13 +281,14 @@ test "checks format note: a failed edit gets the note; a read clears it" {
     var check_catalog: CheckCatalog = try .init(testing.allocator, inner, &check, &admission);
     defer check_catalog.deinit();
     const file = try std.fs.path.join(arena, &.{ root, "a.go" });
-    try check_catalog.keep_notes(&.{.{ .file = file, .text = "gofmt reformatted lines 2 of a.go" }});
+    const note = "gofmt reformatted lines 2 of a.go";
+    try check_catalog.keep_notes(&.{.{ .file = file, .text = note }});
     const calls = check_catalog.catalog();
     var stop: std.atomic.Value(bool) = .init(false);
     const edit_args = "{\"path\":\"a.go\",\"oldText\":\"x\",\"newText\":\"y\"}";
     const edit = try calls.start("edit", edit_args, false, &stop);
     const missed = try calls.wait(edit, arena);
-    try testing.expectEqualStrings(miss ++ "\nnote: gofmt reformatted lines 2 of a.go", missed.text);
+    try testing.expectEqualStrings(miss ++ "\nnote: " ++ note, missed.text);
     try testing.expectEqual(1, check_catalog.notes.count());
     stub.result = .{ .text = "1\tpackage a" };
     const read = try calls.start("read", "{\"path\":\"a.go\"}", false, &stop);
