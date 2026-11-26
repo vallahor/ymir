@@ -176,6 +176,23 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
         try dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const a = 1;\n" });
         try dir.writeFile(io, .{ .sub_path = "b.swift", .data = "let a = 1\n" });
     }
+    {
+        // The census counts the tracked files only (`git ls-files`): add both to the index.
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        try env.put("HOME", fixture.root());
+        try env.put("TMPDIR", fixture.root());
+        try env.put("GIT_CONFIG_NOSYSTEM", "1");
+        const run = try std.process.run(gpa, io, .{
+            .argv = &.{ "/usr/bin/git", "add", "a.zig", "b.swift" },
+            .cwd = .{ .path = fixture.project() },
+            .environ_map = &env,
+            .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
+        });
+        defer gpa.free(run.stdout);
+        defer gpa.free(run.stderr);
+        try testing.expect(run.term.success());
+    }
 
     var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
     defer client.deinit();
