@@ -126,7 +126,13 @@ fn literal_fields(
 ) Allocator.Error!?[]const Field {
     const args = tree.span_ids(call.list);
     if (args.len == 0) return null;
-    const table = tree.full(args[0]);
+    return table_fields(arena, tree, args[0]);
+}
+
+/// The named fields of the table node `id`; null: no table, or a table with a positional item
+/// or a computed key. A field set to nil is absent.
+fn table_fields(arena: Allocator, tree: *const Ast, id: NodeId) Allocator.Error!?[]const Field {
+    const table = tree.full(id);
     if (table.kind != .table) return null;
     const keys = tree.span_ids(table.list2);
     const values = tree.span_ids(table.list);
@@ -163,14 +169,23 @@ fn call_problems(
     const line: u32 = @intCast(@max(line_raw, 0));
     if (name_check.tools_field(tree, node.a)) |name| {
         if (defined.has("tools")) return;
-        if (defined.has(try std.mem.concat(arena, u8, &.{ "tools.", name }))) return;
-        const tool = tool_of(tools, name) orelse return;
-        if (!tool.strict) return;
-        if (std.meta.stringToEnum(tool_fields.Intent, tool.name) != null) return;
-        const fields = try literal_fields(arena, tree, node) orelse return;
         const needle = try std.mem.concat(arena, u8, &.{ "tools.", name });
+        if (defined.has(needle)) return;
+        const options = try options_problem(arena, tree, node, name);
+        if (tool_of(tools, name)) |tool| strict: {
+            if (!tool.strict) break :strict;
+            if (std.meta.stringToEnum(tool_fields.Intent, tool.name) != null) break :strict;
+            const fields = try literal_fields(arena, tree, node) orelse break :strict;
+            const prefix = try positions.prefix(arena, line, needle);
+            try tool_problems(arena, tree, tool, fields, prefix, problems);
+            if (options) |o| try problems.append(arena, try std.mem.concat(arena, u8, &.{
+                prefix, "tools.", o,
+            }));
+            return;
+        }
+        const o = options orelse return;
         const prefix = try positions.prefix(arena, line, needle);
-        return tool_problems(arena, tree, tool, fields, prefix, problems);
+        return problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, "tools.", o }));
     }
     const callee = tree.full(node.a);
     if (callee.kind != .global) return;
@@ -183,6 +198,52 @@ fn call_problems(
     if (try helper_problem(arena, helper, fields)) |problem| {
         try problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, problem }));
     }
+}
+
+/// The options of tools.NAME(args, options, more), as the call refuses them: a literal
+/// structured that is no boolean, or another field with a literal value. A non-nil `more` adds
+/// the keys `options` lacks, and both must then be tables: a literal nil, boolean, number or
+/// string is refused. A value known only at run time may be nil, so it passes; a repeated key
+/// counts once, its last value. "NAME: options must be ...", or null.
+fn options_problem(
+    arena: Allocator,
+    tree: *const Ast,
+    call: ast_module.Full,
+    name: []const u8,
+) Allocator.Error!?[]const u8 {
+    const args = tree.span_ids(call.list);
+    if (args.len != 2 and args.len != 3) return null;
+    const kinds = tree.nodes.items(.kind);
+    const refused = try std.mem.concat(arena, u8, &.{ name, ": options must be {structured=boolean}" });
+    if (args.len == 3 and kinds[args[2]] != .nil) {
+        for (args[1..3]) |x| switch (kinds[x]) {
+            .nil, .true, .false, .int, .float, .string => return refused,
+            else => {},
+        };
+    }
+    const fields = try table_fields(arena, tree, args[1]) orelse return null;
+    // The key in its first place, with its last value.
+    var last: std.StringArrayHashMapUnmanaged(NodeId) = .empty;
+    for (fields) |field| try last.put(arena, field.key, field.value);
+    if (args.len == 3) {
+        if (try table_fields(arena, tree, args[2])) |more| {
+            const from_options = last.count();
+            for (more) |field| {
+                if (last.getIndex(field.key)) |at| {
+                    if (at < from_options) continue;
+                }
+                try last.put(arena, field.key, field.value);
+            }
+        }
+    }
+    for (last.keys(), last.values()) |key, v| {
+        const literal = literal_type(kinds[v]) orelse continue;
+        const is_structured = std.mem.eql(u8, key, "structured");
+        if (is_structured and literal == .boolean) continue;
+        if (is_structured) return refused;
+        return try arena.print("{s}; {s} is not a field of tools.{s}", .{ refused, key, name });
+    }
+    return null;
 }
 
 /// The catalog tool of `tools.NAME`, also through a client prefix; null: none.
