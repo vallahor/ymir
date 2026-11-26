@@ -662,3 +662,6 @@
 {"code":"local ok,e=pcall(db,{name=\"a\\9b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/tab"}
 {"code":"local ok,e=pcall(db,{name=\"a\\27b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/esc"}
 {"code":"local ok,e=pcall(db,{name=\"a\\u{2028}b\",sql='SELECT 1'}); text(tostring(ok)..' '..(ok and tostring(e.text) or tostring(e)))","field":"","form":"probe","helper":"db","id":"cmq/name/line_sep"}
+{"code":"local items = {'a', 'b'}\nlocal first = items[0]\ntext(first:upper())","field":"","form":"error","helper":"slip","id":"err/slip/list-from-0"}
+{"code":"edit_files({paths={'g1.ts', x='g2.ts'}, steps={{find='a', with='b'}}})","field":"","form":"error","helper":"edit_files","id":"err/edit_files/paths-mixed"}
+{"code":"edit_files({paths=5, steps={{find='a', with='b'}}})","field":"","form":"error","helper":"edit_files","id":"err/edit_files/paths-number"}
