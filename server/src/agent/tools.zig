@@ -116,6 +116,13 @@ pub const Tools = struct {
         /// A new request (a user prompt or a worker's brief) starts: codemode's explore block
         /// follows its first search. Null: nothing to do.
         request: ?*const fn (context: *anyopaque, text: []const u8) void = null,
+        /// The path tool's call for a shell command that greps, lists or reads under a
+        /// library root (the guide's Root hint). Empty: none. Null: no library roots.
+        root_hint: ?*const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            command: []const u8,
+        ) error{OutOfMemory}![]const u8 = null,
     };
 
     pub fn schemas(tools: Tools) []const types.ToolSchema {
@@ -157,6 +164,15 @@ pub const Tools = struct {
 
     pub fn request(tools: Tools, text: []const u8) void {
         if (tools.vtable.request) |request_fn| request_fn(tools.context, text);
+    }
+
+    pub fn root_hint(
+        tools: Tools,
+        arena: std.mem.Allocator,
+        command: []const u8,
+    ) error{OutOfMemory}![]const u8 {
+        const hint_fn = tools.vtable.root_hint orelse return "";
+        return hint_fn(tools.context, arena, command);
     }
 
     /// No tools: the request sends none, and a call the model makes anyway gets an error.

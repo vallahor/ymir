@@ -271,11 +271,14 @@ test "library roots: site packages, dependencies, settings and bash supply roots
     const learned = fixture.call(.grep, "{\"pattern\":\"ell\",\"path\":\"deep:\"}");
     try testing.expect(!learned.failed);
     try has(learned.text, "deep:l.zig");
+    // The guide gives the Root hint; the bash result carries none.
+    try testing.expectEqualStrings("", bash.nav);
     try testing.expectEqualStrings(
-        "If the shell command failed or you look into this library folder again: " ++
-            "this call does the same by its root path NAME:REL and needs no shell or " ++
-            "absolute path. It only reads.\ntext(tools.grep{pattern=[=[ell]=], path=\"deep:\"})",
-        bash.nav,
+        "text(tools.grep{pattern=[=[ell]=], path=\"deep:\"})",
+        try fixture.harness.root_hint(fixture.arena(), try fixture.arena().print(
+            "grep -rn ell {s}",
+            .{try fixture.path("learnt/deep")},
+        )),
     );
 }
 

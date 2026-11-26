@@ -626,6 +626,7 @@ const AgentTools = struct {
         .settle_stream = settle_stream,
         .folded = folded,
         .request = request,
+        .root_hint = root_hint,
     };
 
     fn init(
@@ -922,6 +923,18 @@ const AgentTools = struct {
     fn request(context: *anyopaque, text: []const u8) void {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
         agent_tools.codemode.tools().request(text);
+    }
+
+    /// The harness's root form of a shell command. The agent's tools are the
+    /// `agent_tools` of a SessionCatalog (`SessionCatalog.tools`).
+    fn root_hint(
+        context: *anyopaque,
+        arena: Allocator,
+        command: []const u8,
+    ) error{OutOfMemory}![]const u8 {
+        const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
+        const session: *SessionCatalog = @fieldParentPtr("agent_tools", agent_tools);
+        return session.harness.root_hint(arena, command);
     }
 };
 

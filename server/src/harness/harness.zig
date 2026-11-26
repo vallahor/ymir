@@ -391,7 +391,8 @@ fn guess_missing(
 }
 
 /// The hint lines of a bash command's result. A command that writes to the spill folder is
-/// a helper's runner (tests{}, gate{}): it gets none.
+/// a helper's runner (tests{}, gate{}): it gets none. The root form of a command under a
+/// library root is the guide's hint (`root_hint`), not a line of the result.
 fn bash_hint(harness: *Harness, arena: std.mem.Allocator, args: files.Args, failed: bool) error{
     OutOfMemory,
 }![]const u8 {
@@ -402,13 +403,24 @@ fn bash_hint(harness: *Harness, arena: std.mem.Allocator, args: files.Args, fail
         command,
         harness.spill.dir,
     ) != null) return "";
+    return harness.shell.hint(harness.context.io, arena, command, failed, harness.checks);
+}
+
+/// The path tool's call for a shell command that greps, lists or reads under a library
+/// root, without the hint's text: the guide's Root hint. Empty: none.
+pub fn root_hint(
+    harness: *Harness,
+    arena: std.mem.Allocator,
+    command: []const u8,
+) error{OutOfMemory}![]const u8 {
     var scope: BashScope = .{ .roots = &harness.library_roots };
-    const rooted = try root_bash_hint.hint(arena, command, .{
+    const hint = try root_bash_hint.hint(arena, command, .{
         .context = &scope,
         .resolve = BashScope.resolve,
     });
-    if (rooted.len != 0) return rooted;
-    return harness.shell.hint(harness.context.io, arena, command, failed, harness.checks);
+    // The hint is its text, a newline, then the call.
+    const newline = std.mem.findScalar(u8, hint, '\n') orelse return "";
+    return hint[newline + 1 ..];
 }
 
 const BashScope = struct {
