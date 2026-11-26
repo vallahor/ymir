@@ -709,16 +709,16 @@ test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
     try testing.expectEqualStrings("plan: plan is a direct call only", r.result.text);
 }
 
-test "codemode: await is not callable but discovery explains its removal" {
+test "codemode: await is refused before the run but discovery explains its removal" {
     var r: Run = .init();
     defer r.deinit();
-    // A call of await fails as the call of any unknown global: the hint names the near names.
+    // A script that names await is refused before the run, with the async/await hint.
     try r.go("await(1)", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
-        "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (global 'await')\n" ++
-            "no code ran: the check before the run found it\nhint: there is no await; the " ++
-            "closest: await, claim, git. signature(name) shows a call's fields.\n>    1 | await(1)",
+        "[script error]\n[string \"codemode\"]:1: async and await are gone (await); no code ran\n" ++
+            "no code ran: the check before the run found it\nhint: async/await is gone: call " ++
+            "tools directly; independent calls already run in parallel.\n>    1 | await(1)",
         r.result.text,
     );
     try r.go("return signature('await')", r.opts());
