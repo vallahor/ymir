@@ -686,3 +686,14 @@
 {"code":"text(await(1))","field":"","form":"probe","helper":"await","id":"global/call-await","tree":{"a.txt":"a\n"}}
 {"code":"text(type(_G.async))","field":"","form":"probe","helper":"async","id":"global/type-async","tree":{"a.txt":"a\n"}}
 {"code":"local await = function(x) return x end text(await('ok'))","field":"","form":"probe","helper":"await","id":"global/local-await","tree":{"a.txt":"a\n"}}
+{"code":"text('a')\nread_lines{path='src/a.go'}","field":"","form":"probe","helper":"harness","id":"a2/prerun_one"}
+{"code":"read_lines{path='src/a.go'}\ntests{verbose=true}","field":"","form":"probe","helper":"harness","id":"a2/prerun_two"}
+{"code":"text(tools.read(\"src/a.go\"))","field":"","form":"probe","helper":"harness","id":"a2/positional_read"}
+{"code":"text(tools.read{\"src/a.go\", limit=2})","field":"","form":"probe","helper":"harness","id":"a2/positional_mixed"}
+{"code":"text(tools.bash({command=\"echo hi\"},{expect=\"any\"}))","field":"","form":"probe","helper":"harness","id":"a2/options_expect"}
+{"code":"text(tools.read({path=\"src/a.go\"},{structured=true,colour=1}))","field":"","form":"probe","helper":"harness","id":"a2/options_colour"}
+{"code":"local o={expect=\"any\"}\ntext(tools.read({path=\"src/a.go\"},o))","field":"","form":"probe","helper":"harness","id":"a2/options_dynamic"}
+{"code":"text(tools.read({path=\"src/a.go\"},{always=true}))","field":"","form":"probe","helper":"harness","id":"a2/options_always"}
+{"code":"text(git({}, {expect=\"any\"}))","field":"","form":"probe","helper":"harness","id":"a2/helper_options"}
+{"code":"text(tools.read{path=\"src/a.go\", expect=\"any\"})","field":"","form":"probe","helper":"harness","id":"a2/args_expect"}
+{"code":"text(where{text=\"zzz nothing\"}); where{}","field":"","form":"probe","helper":"harness","id":"a2/stream_where"}
