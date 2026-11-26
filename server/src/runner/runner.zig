@@ -6540,6 +6540,9 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
             .context_window = @intCast(of.context_window),
         });
     }
+    for (models.items) |*model| {
+        if (model.context_window == 0) model.context_window = descriptor_module.WINDOW_DEFAULT;
+    }
     try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
 }
 

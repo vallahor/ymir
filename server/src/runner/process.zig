@@ -2100,14 +2100,16 @@ fn model_info(
         .provider = try arena.dupe(u8, row.provider),
         .id = try arena.dupe(u8, row.id),
         .name = try arena.dupe(u8, row.name),
-        .context_window = row.context_window,
+        .context_window = if (row.context_window > 0)
+            row.context_window
+        else
+            descriptor_module.WINDOW_DEFAULT,
     };
     return result;
 }
 
-/// The models that `model/list` shows: the custom providers' models, then the published
-/// models of the built-in providers. A built-in model shows also when its key is not set: a
-/// client offers it and leads to the key; a turn on it gets the guide that names the key.
+/// The models that `model/list` shows: the published models of each built-in provider whose
+/// key is set, then the custom providers' models.
 fn listed_models(
     arena: std.mem.Allocator,
     env: *const std.process.Environ.Map,
@@ -2116,8 +2118,10 @@ fn listed_models(
     var list: std.ArrayList(agent_module.Model) = .empty;
     const count = custom.len + descriptor_module.CATALOG.len;
     try list.ensureTotalCapacityPrecise(arena, count);
-    list.appendSliceAssumeCapacity(custom);
     for (descriptor_module.CATALOG) |model| {
+        const provider = descriptor_module.find(model.provider) orelse continue;
+        if (provider.key_env.len == 0) continue;
+        if (env.get(provider.key_env) == null) continue;
         list.appendAssumeCapacity(.{
             .provider = model.provider,
             .id = model.id,
@@ -2125,6 +2129,7 @@ fn listed_models(
             .context_window = model.window,
         });
     }
+    list.appendSliceAssumeCapacity(custom);
     return list.items;
 }
 
@@ -5539,12 +5544,17 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqualStrings("fake", list[0].provider);
     try testing.expectEqualStrings("m", list[0].id);
     try testing.expectEqualStrings("m2", list[1].id);
-    // model/list: the custom models first, then the built-in catalog, with no key set.
+    // model/list: no built-in model without its key; the custom models follow.
     const shown = try listed_models(arena, &env);
-    try testing.expectEqual(2 + descriptor_module.CATALOG.len, shown.len);
+    try testing.expectEqual(2, shown.len);
     try testing.expectEqualStrings("m2", shown[1].id);
-    try testing.expectEqualStrings(descriptor_module.CATALOG[0].provider, shown[2].provider);
-    try testing.expectEqualStrings(descriptor_module.CATALOG[0].name, shown[2].name);
+    // A built-in provider with its key set lists its models first.
+    var keyed_env = try env.clone(arena);
+    try keyed_env.put("ANTHROPIC_API_KEY", "k");
+    const with_key = try listed_models(arena, &keyed_env);
+    try testing.expectEqualStrings(descriptor_module.CATALOG[0].provider, with_key[0].provider);
+    try testing.expectEqualStrings(descriptor_module.CATALOG[0].name, with_key[0].name);
+    try testing.expectEqualStrings("fake", with_key[with_key.len - 2].provider);
     // A provider with a list runs its listed models only.
     try testing.expect(try model_usable(arena, "fake/m", &env, &.{}));
     try testing.expect(!try model_usable(arena, "fake/nope", &env, &.{}));
