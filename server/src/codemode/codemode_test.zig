@@ -709,6 +709,22 @@ test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
     try testing.expectEqualStrings("plan: plan is a direct call only", r.result.text);
 }
 
+test "codemode: the skill global calls the skill tool when the catalog has it" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("return type(skill)", r.opts());
+    try testing.expectEqualStrings("nil", r.result.text);
+    const catalog = Fake.TOOLS ++ [_]Tool{
+        .{ .name = "skill", .description = "", .schema_json = "{}", .effect = .read },
+    };
+    r.fake.tools = &catalog;
+    try r.go("text(type(skill)) skill{load='zig-lang'}", r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings("skill {\"load\":\"zig-lang\"}", r.fake.calls.items[0]);
+    try testing.expectEqualStrings("function", r.result.text);
+}
+
 test "codemode: await is refused before the run but discovery explains its removal" {
     var r: Run = .init();
     defer r.deinit();

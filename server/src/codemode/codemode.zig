@@ -1696,6 +1696,10 @@ fn setup(ev: *Eval) LuaFailure!void {
         } else {
             try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
         }
+        // skill{...} is a global where the host has the skill tool.
+        if (std.mem.eql(u8, tool.name, "skill")) {
+            try value.raw_set_str(&ev.o, ev.arena, ev.globals, "skill", f);
+        }
     }
     try lib.set_fn(ev, ev.globals, "read_all", lua_read_all);
     try lib.set_fn(ev, ev.globals, "replace_all", lua_replace_all);
