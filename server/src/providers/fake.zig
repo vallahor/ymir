@@ -124,6 +124,9 @@ pub fn body_reader(request: *std.http.Server.Request, buffer: []u8) ?*std.Io.Rea
     if (request.head.method == .HEAD) return null;
     if (request.head.transfer_encoding == .none and (request.head.content_length orelse 0) == 0)
         return null;
+    // The provider transport sends `Expect: 100-continue` before a body over 1 MiB and then
+    // sends the body without a wait, so the fake reads the body with no interim answer.
+    request.head.expect = null;
     return request.readerExpectNone(buffer);
 }
 
