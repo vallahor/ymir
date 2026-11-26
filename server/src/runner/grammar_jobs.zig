@@ -11,8 +11,6 @@ const assert = std.debug.assert;
 const grammars = @import("../syntax/grammars.zig");
 const Store = @import("../syntax/installer.zig");
 const census_module = @import("../syntax/census.zig");
-const harness_files = @import("../harness/files.zig");
-const Searcher = @import("../search/backends.zig");
 const Stop = @import("../search/stop.zig");
 const Wake = @import("agent.zig").Wake;
 
@@ -20,7 +18,6 @@ pub const Census = census_module.Census;
 
 gpa: std.mem.Allocator,
 io: std.Io,
-searcher: ?*Searcher,
 /// Null: every pinned grammar counts as missing and nothing installs.
 store: ?*Store,
 /// The project folder; owned.
@@ -63,7 +60,6 @@ pub const StartError = error{ OutOfMemory, Busy };
 pub fn create(
     gpa: std.mem.Allocator,
     io: std.Io,
-    searcher: ?*Searcher,
     store: ?*Store,
     root: []const u8,
     wake: Wake,
@@ -74,7 +70,6 @@ pub fn create(
     jobs.* = .{
         .gpa = gpa,
         .io = io,
-        .searcher = searcher,
         .store = store,
         .root = try gpa.dupe(u8, root),
         .wake = wake,
@@ -139,12 +134,9 @@ pub fn release_waiting(jobs: *Jobs) void {
 
 fn run_census(jobs: *Jobs) void {
     assert(jobs.census_state.load(.acquire) == .running);
-    const search: harness_files.Search = .{
-        .searcher = jobs.searcher,
-        .stop = .after_ms(jobs.io, &jobs.cancel, census_module.MS_MAX),
-    };
+    const stop: Stop = .after_ms(jobs.io, &jobs.cancel, census_module.MS_MAX);
     const arena = jobs.census_arena.allocator();
-    const taken = census_module.take(arena, jobs.io, search, jobs.root, jobs.store);
+    const taken = census_module.take(arena, jobs.io, stop, jobs.root, jobs.store);
     jobs.census = taken catch |err| failed: {
         // A census that did not end offers nothing: no language, and it says so.
         std.log.info("grammar census: {t}", .{err});
