@@ -1210,7 +1210,7 @@ fn reply_unsupported(h: *Host, ref: Ref, id: []const u8, method: []const u8) voi
                 "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":",
                 .{ id_text, ErrorKind.unsupported.code() },
             );
-            try quote(out, name);
+            try out.writeAll("\"not served by this runner yet\"");
             try out.writeAll(",\"data\":{\"kind\":\"unsupported\",\"capability\":");
             try quote(out, name);
             try out.writeAll("}}}");

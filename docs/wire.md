@@ -457,8 +457,8 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 |---|---|---|
 | `x-ymir/exit` | `status.updated` data | how a runner that ended by itself exited: `{code, signal}` or `{}` |
 | `x-ymir/skills` | snapshot | the skill state before the first item of a cut snapshot: `name`, `off`, `drop` |
-| `x-ymir/work_dir` | `session/read` settings | the session's working folder |
-| `x-ymir/project_root` | `session/read` settings | the session's project root |
+| `x-ymir/work_dir` | the session's `setting` table, not in `session/read` | the session's working folder |
+| `x-ymir/project_root` | the session's `setting` table, not in `session/read` | the session's project root |
 | `x-ymir/usable` | `session/read` `x-ymir/state` model | `false`: the agent cannot run the model that it is set to run (no key, or no such provider). Before the agent runs a model, `session/read` shows the model that it is set to run; a claude-code session with none shows `claude-code/default` |
 | `x-ymir/start` | `settings/write` key, scope `session` | the client's start settings `{env?, model?, thinking?, fallback?}`, write only and kept in memory (no file, no event). When the agent cannot run `model` (or, with no `model`, the model that it is set to run) and it can run `fallback`, the session runs `fallback` and gets a warning `notice` item. A session with no `model` setting keeps the model as its own (one `settings.updated`). The runner does not apply `env` and `thinking` yet. Another `x-ymir/` key gets `setting_scope` |
 | `x-ymir/bypass` | `command/exec` params, command item data | `!!cmd`: the line runs with no policy check and no sandbox; a local client only, else `forbidden` (see security.md) |

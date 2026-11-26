@@ -310,6 +310,31 @@ test "image input: invalid attachments fail before a turn starts or stops" {
     try testing.expectEqual(2, count(fixture.out.written(), "\"base64\":\"iVBORw0KGgo=\""));
 }
 
+test "runner: turn/interrupt with no turn running answers the seq" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/interrupt\"," ++
+        "\"params\":{\"session\":\"s_1\"}}");
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(0, count(fixture.out.written(), "nothing to abort"));
+    try testing.expectEqual(1, count(fixture.out.written(), "\"id\":1,\"result\":{\"seq\":0}}"));
+}
+
+test "runner: queue/clear publishes queue.updated twice and answers the second seq" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"queue/clear\"," ++
+        "\"params\":{\"session\":\"s_1\"}}");
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(2, count(lines, "\"type\":\"queue.updated\""));
+    try testing.expectEqual(1, count(lines, "\"id\":1,\"result\":{\"seq\":2}}"));
+}
+
 /// A limit that answers every usage event with `decision`.
 const FakeLimit = struct {
     decision: limit_module.Decision = .@"continue",
@@ -1745,9 +1770,12 @@ test "runner: session_start picks the working folder; session/read reports it an
             "ms\":{\"session\":\"s_1\"}}");
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expect(std.mem.find(u8, lines, Runner.WORK_DIR_KEY) != null);
-        try testing.expect(std.mem.find(u8, lines, Runner.PROJECT_ROOT_KEY) != null);
-        try testing.expect(std.mem.find(u8, lines, "/a/b\"") != null);
+        // session/read lists the agent's settings only; the project is the root path.
+        try testing.expect(std.mem.find(u8, lines, Runner.WORK_DIR_KEY) == null);
+        try testing.expect(std.mem.find(u8, lines, Runner.PROJECT_ROOT_KEY) == null);
+        try testing.expect(std.mem.find(u8, lines, "/a/b\"") == null);
+        try testing.expectEqualStrings(launch, runner.work);
+        try testing.expect(std.mem.find(u8, lines, runner.root) != null);
     }
     {
         // A stored session keeps its folder whatever the setting says now.

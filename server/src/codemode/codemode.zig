@@ -3013,12 +3013,17 @@ fn record_nested(
     if (UNTIMED.has(name)) {
         runner.clock.add_untimed(runner.clock.untimed_mark() - call.untimed_from);
     }
+    // A call that the cancel ended takes no result, as the host's wait gives none after a cancel:
+    // its trace row stays open (not finished) and the guide's record does not keep it.
+    const cancelled = result.failed and runner.options.stop.load(.acquire);
     if (call.traced) |i| {
-        const t = &runner.trace.?;
-        try t.call_end(runner.arena, i, result.failed);
-        if (call.helper_query) t.hide_unchanged(i);
-        // A helper's own calls take no expect of the script: their failure is a failure.
-        if (result.failed and call.expect != .ok and t.inner == 0) t.expected(i);
+        if (!cancelled) {
+            const t = &runner.trace.?;
+            try t.call_end(runner.arena, i, result.failed);
+            if (call.helper_query) t.hide_unchanged(i);
+            // A helper's own calls take no expect of the script: their failure is a failure.
+            if (result.failed and call.expect != .ok and t.inner == 0) t.expected(i);
+        }
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.nav.len > 0 and runner.runner_depth == 0) try keep_nav(runner, result.nav);
@@ -3057,7 +3062,7 @@ fn record_nested(
         try details_patch(arena, result.details_json)
     else
         "";
-    if (call.helper_query) return result;
+    if (call.helper_query or cancelled) return result;
     const kept_text = if (result.failed or searched) result.text else "";
     try nested_record(runner, .{
         .name = owned_name,

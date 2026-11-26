@@ -235,9 +235,11 @@ pub const Listed = struct {
     window: u32,
 };
 
-/// The published models of the built-in providers. `model/list` shows them also when the key
-/// is not set, so that a client can offer them and lead to the key. Not an entitlement check:
-/// the provider checks access at the first request.
+/// The window that `model/list` shows for a model with an unknown window (0).
+pub const WINDOW_DEFAULT: u32 = 200_000;
+
+/// The published models of the built-in providers. `model/list` shows them when the key is
+/// set. Not an entitlement check: the provider checks access at the first request.
 pub const CATALOG = [_]Listed{
     listed("anthropic", "claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
     listed("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),

@@ -3626,7 +3626,7 @@ fn params_of(
 fn session_info(runner: *Runner, buffer: *[24]u8) protocol.Session {
     return .{
         .id = runner.session_id,
-        .project = runner.project_id,
+        .project = runner.root,
         .title = runner.writer.title,
         .created_at = session.rfc3339_ms(buffer, runner.writer.created_ms),
         .status = if (runner.busy()) .running else .idle,
@@ -3682,7 +3682,6 @@ fn stats(runner: *const Runner) protocol.SessionStats {
         .output = output,
         .cache_read = cache_read,
         .cache_write = cache_write,
-        .turns = runner.turns,
     };
     if (of.model.len > 0 or saved.has_answers) out.cost_accounting = .{
         .reported = of.cost - of.estimated + saved.cost.reported,
@@ -3771,28 +3770,19 @@ fn shown_model(
 fn session_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     var time_buffer: [24]u8 = undefined;
-    var work: std.Io.Writer.Allocating = .init(arena);
-    try codec.write_string(&work.writer, runner.work);
-    var root: std.Io.Writer.Allocating = .init(arena);
-    try codec.write_string(&root.writer, runner.root);
-    var settings = [_]protocol.SettingValue{
-        .{ .key = WORK_DIR_KEY, .value = .{ .json = work.written() }, .scope = .session },
-        .{ .key = PROJECT_ROOT_KEY, .value = .{ .json = root.written() }, .scope = .session },
-        undefined,
-        undefined,
-    };
-    var setting_count: usize = 2;
+    var settings: [2]protocol.SettingValue = undefined;
+    var setting_count: usize = 0;
     try runner.select_idle(arena);
     const shown = try runner.shown_model(arena);
     if (shown.stats.model.len > 0) {
         const values = try runner.model_settings(arena, shown.stats, shown.usable);
-        settings[2] = .{ .key = "model", .value = .{ .json = values.model }, .scope = .session };
-        settings[3] = .{
+        settings[0] = .{ .key = "model", .value = .{ .json = values.model }, .scope = .session };
+        settings[1] = .{
             .key = "x-ymir/state",
             .value = .{ .json = values.state },
             .scope = .session,
         };
-        setting_count = 4;
+        setting_count = 2;
     }
     try runner.reply(message.id, protocol.SessionReadResult{
         .session = runner.session_info(&time_buffer),
@@ -5138,9 +5128,18 @@ fn turn_interrupt(
             );
         }
     }
-    if (!runner.busy() or !runner.agent.abort()) {
+    // The agent's stop flag is set also when no turn runs: the next prompt clears it.
+    const aborted = runner.agent.abort();
+    if (!runner.busy() or !aborted) {
+        // No turn runs: the stop is no refusal. It ends the continuation, a then-input
+        // starts a turn, and the reply is the seq.
         if (runner.continuation.live()) runner.continuation.invalidate(.Stop);
-        return runner.reply_kind(message.id, .conflict, "nothing to abort: no turn runs");
+        if (has_then) {
+            var id_buffer: [ID_BYTES]u8 = undefined;
+            const user_id = runner.new_id(&id_buffer, "u");
+            try runner.begin_turn(user_id, then.?, .steer, caller.author);
+        }
+        return runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
     }
     try runner.cancel_approval();
     try runner.end_turn(.interrupted, !has_then);
@@ -5479,6 +5478,8 @@ fn queue_cancel(
 
 fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.MutateParams, arena, message) orelse return;
+    // The pull of the agent's queue publishes the queue as it is; the cleared queue follows.
+    _ = try runner.publish_queue(arena);
     const withdrawn = try arena.alloc(protocol.QueueEntry, runner.queue.len());
     for (runner.queue.entries.items, withdrawn) |entry, *out| {
         out.* = .{
@@ -6528,6 +6529,9 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
             .name = of.model,
             .context_window = @intCast(of.context_window),
         });
+    }
+    for (models.items) |*model| {
+        if (model.context_window == 0) model.context_window = descriptor_module.WINDOW_DEFAULT;
     }
     try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
 }

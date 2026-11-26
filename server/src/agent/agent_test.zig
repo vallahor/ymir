@@ -5923,6 +5923,35 @@ test "agent core: a refused edit does not put file content in the fold note" {
     try testing.expect(std.mem.find(u8, h.server.bodies.items[3], "content_only_on_disk") == null);
 }
 
+test "agent core: abort flag of an idle stop: the fold sends no summary request" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const agent = h.native.agent();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try agent.prompt(.{ .text = "Ship it." });
+    try pull(&h.native, &out, null);
+    try testing.expect(!agent.abort());
+    const result = try agent.compact(arena);
+    try testing.expect(result == .changed);
+    try testing.expectEqual(1, h.server.bodies.items.len);
+    const rules = fold.NOTE_PREFIX ++ "- asked: Ship it.";
+    try testing.expect(std.mem.startsWith(u8, result.changed.summary, rules));
+    // The next prompt clears the flag: its request goes out.
+    try agent.prompt(.{ .text = "Next." });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    try testing.expectEqual(2, h.server.bodies.items.len);
+}
+
 test "agent core: context/compact forces the same fold while idle" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "first" } },
@@ -6781,7 +6810,8 @@ test "runner restart restores saved answer usage for session stats and read" {
     };
     try first.finish();
     try testing.expectEqual(2, first.server.bodies.items.len);
-    try testing.expectEqual(2, before.turns);
+    // session/stats omits turns: the agent does not count its answers there.
+    try testing.expectEqual(0, before.turns);
     try testing.expectEqual(133, before.tokens);
     try testing.expectEqual(123, before.input);
     try testing.expectEqual(3, before.output);
