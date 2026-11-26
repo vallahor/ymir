@@ -4163,7 +4163,7 @@ test "runner: model/list lists the agent's models; commands/list lists the mode 
     ));
     // The runner serves /reload_settings itself too.
     const reload = "},{\"name\":\"reload_settings\"," ++
-        "\"description\":\"Read the settings files and checks.json again\"," ++
+        "\"description\":\"read settings, skills, checks, plugins and MCP servers again\"," ++
         "\"source\":\"extension\"}";
     try testing.expectEqual(@as(usize, 1), count(commands, reload));
     const skill = try testing.allocator.print("\"skills\":[{{\"name\":\"probe-skill\",\"descript" ++
@@ -4352,7 +4352,7 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
     ));
     const listed_after = try send(fixture, &runner, list);
     defer testing.allocator.free(listed_after);
-    try testing.expectEqual(@as(usize, 0), count(listed_after, "\"name\":\"ymir-trust\""));
+    try testing.expectEqual(@as(usize, 1), count(listed_after, "\"name\":\"ymir-trust\""));
     try testing.expectEqual(@as(usize, 1), count(listed_after, "repo-skill-926"));
 
     // Again: the same reply, nothing loads again.
@@ -4485,7 +4485,7 @@ test "runner: a trusted tree's shared hosts apply only when accepted; /ymir-trus
     ));
     const listed_after = try send(fixture, &runner, list);
     defer testing.allocator.free(listed_after);
-    try testing.expectEqual(@as(usize, 0), count(listed_after, "\"name\":\"ymir-trust\""));
+    try testing.expectEqual(@as(usize, 1), count(listed_after, "\"name\":\"ymir-trust\""));
 }
 
 fn expect_probe_skill(arena: std.mem.Allocator, reply: []const u8, on: bool) !void {

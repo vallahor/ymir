@@ -6732,7 +6732,11 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     const commands = [_]protocol.CommandInfo{ .{
         .name = MODE_COMMAND[1 .. MODE_COMMAND.len - 1],
-        .description = "Set the session's security mode: read-only, ask, auto or full",
+        .description = "ymir's own agent: the security mode is enforced here",
+        .source = "extension",
+    }, .{
+        .name = TRUST_COMMAND[1..],
+        .description = "trust this working tree: load its AGENTS.md, skills and checks",
         .source = "extension",
     }, .{
         .name = UNDO_COMMAND[1..],
@@ -6741,24 +6745,15 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         .source = "extension",
     }, .{
         .name = RELOAD_COMMAND[1..],
-        .description = "Read the settings files and checks.json again",
-        .source = "extension",
-    }, .{
-        .name = TRUST_COMMAND[1..],
-        .description = "Trust this working tree: its instruction files, skills, checks and " ++
-            "settings reach the agent",
+        .description = "read settings, skills, checks, plugins and MCP servers again",
         .source = "extension",
     } };
-    // The trust command (the last) only while the tree is not trusted or has hosts to accept.
-    const pending = (try runner.pending_hosts(arena)).len;
-    const trusted = runner.untrusted_root == null and pending == 0;
-    const shown: usize = if (trusted) commands.len - 1 else commands.len;
     const work = if (runner.untrusted_root == null) runner.work else "";
     const skills = try skills_module.list(arena, runner.io, work, runner.home);
     if (runner.skills) |context| context.mark_loaded(skills);
     try runner.reply(
         message.id,
-        protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills },
+        protocol.CommandsListResult{ .commands = &commands, .skills = skills },
     );
 }
 
