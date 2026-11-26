@@ -274,11 +274,16 @@ pub fn prerun(
             .helper = !literal.native,
         };
         // The same entry as the per-call gate: the inline-code refusal comes first.
-        const outcome =
+        var outcome =
             try check_module.check_call(arena, io, policy, call, session, resolver, grants);
         // An ask, a worker's too, waits for its answer when the call runs.
         if (outcome.verdict.decision != .deny) continue;
-        if (locked_at_run(literal, outcome.verdict)) continue;
+        if (locked_at_run(literal, outcome.verdict)) {
+            // The hard lock refuses the call when it runs. A policy layer's deny refuses the
+            // script now, with that rule's text and audit row.
+            outcome = try check_module.check_layers(arena, policy, call, session, resolver, grants);
+            if (!layer_denies(outcome.verdict)) continue;
+        }
         try refused.append(arena, .{ .call = call, .outcome = outcome });
         if (refused.items.len <= CALLS_SHOWN) {
             if (refused.items.len > 1) try shown.appendSlice(arena, ", ");
@@ -321,6 +326,16 @@ fn locked_at_run(literal: LiteralCall, verdict: check_module.Verdict) bool {
     switch (tool) {
         .write, .edit => return verdict.layer == .floor and verdict.lock.len > 0,
     }
+}
+
+/// A deny by a policy layer (a settings layer or the worker chain): not a floor rule, the
+/// mode or the role.
+fn layer_denies(verdict: check_module.Verdict) bool {
+    if (verdict.decision != .deny) return false;
+    return switch (verdict.layer) {
+        .global, .project_shared, .project_local, .session, .worker_chain => true,
+        .floor, .role, .mode, .inline_code => false,
+    };
 }
 
 /// `tools.bash{...} (bash git push)`: the call, then its tool and its command or path.
@@ -671,6 +686,55 @@ test "policy_prerun: a hard-locked write or edit is refused when it runs, not be
     );
     try testing.expectEqualStrings("", locked.text);
     try testing.expectEqual(0, locked.refused.len);
+}
+
+test "policy_prerun: a policy deny on a hard-locked write or edit refuses before the run" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\tools.read{path='README.md'}
+        \\tools.write{path='.git/approval-test', content='x'}
+        \\tools.edit{path='.git/config', oldText='bare', newText='x'}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(3, calls.len);
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"file.write **\"}]}"},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const result =
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
+    // The policy's deny comes before the hard lock: no call runs, the text names the rule.
+    try testing.expectEqualStrings(REFUSED ++ " its 2 refused calls: tools.write{...} " ++
+        "(write .git/approval-test), tools.edit{...} (edit .git/config). " ++
+        "Blocked by the global policy rule \"deny file.write **\".", result.text);
+    try testing.expectEqual(2, result.refused.len);
+    var db = try @import("../store/sqlite.zig").Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    try testing.expectEqual(2, try write_audit(db, arena.allocator(), &result, 7, ""));
+    var rows = try db.prepare("SELECT call_id, tool, action, decision, rule, layer " ++
+        "FROM policy_event ORDER BY id");
+    defer rows.finalize();
+    const files = [_][]const u8{ "approval-test", "config" };
+    for ([_][]const u8{ "write", "edit" }, files) |tool, file| {
+        try testing.expect(try rows.step());
+        const action_text = try arena.allocator().print("file.write /p/.git/{s}", .{file});
+        for ([_][]const u8{
+            "c1", tool, action_text, "deny", "deny file.write **", "global",
+        }, 0..) |expected, column| {
+            try testing.expectEqualStrings(expected, rows.column_text(@intCast(column)));
+        }
+    }
+    try testing.expect(!try rows.step());
 }
 
 test "policy_prerun: every refused call and every deny rule of a chain" {

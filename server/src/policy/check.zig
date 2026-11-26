@@ -914,11 +914,49 @@ pub fn check(
             .actions = found.actions,
         };
     }
+    return decide_actions(arena, policy, call, session, grants, found.actions, .all);
+}
+
+/// The rules that decide the actions of a call.
+pub const Rules = enum {
+    /// The floor rules first, then the policy layers, the mode and the role.
+    all,
+    /// No floor rule: the policy layers, the mode and the role.
+    layers,
+};
+
+/// The decision on one call without the hard locks and the floor rules. A hard lock refuses
+/// the call when it runs; this decision says if a policy layer refuses it before the run.
+pub fn check_layers(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    call: Call,
+    session: Session,
+    resolver: Resolver,
+    grants: Grants,
+) Error!Outcome {
+    const found = try actions_of(arena, policy, call, resolver);
+    return decide_actions(arena, policy, call, session, grants, found.actions, .layers);
+}
+
+/// The decision on the actions of one call: the strongest verdict, then the longest rule.
+fn decide_actions(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    call: Call,
+    session: Session,
+    grants: Grants,
+    actions: []const Action,
+    deciding: Rules,
+) Error!Outcome {
     var best: ?usize = null;
     var best_verdict: Verdict = .{ .decision = .allow, .layer = .mode };
-    var verdicts = try arena.alloc(Verdict, found.actions.len);
-    for (found.actions, 0..) |item, i| {
-        var verdict = policy.decide(item);
+    var verdicts = try arena.alloc(Verdict, actions.len);
+    for (actions, 0..) |item, i| {
+        var verdict = switch (deciding) {
+            .all => policy.decide(item),
+            .layers => policy.decide_rules(item),
+        };
         if (verdict.decision == .ask and grants.granted(item)) verdict.decision = .allow;
         verdicts[i] = verdict;
         const stronger = verdict.decision.stronger(best_verdict.decision);
@@ -932,14 +970,14 @@ pub fn check(
     const index = best orelse return .{
         .decision = .allow,
         .verdict = best_verdict,
-        .actions = found.actions,
+        .actions = actions,
     };
-    const subject = found.actions[index];
+    const subject = actions[index];
     var outcome: Outcome = .{
         .decision = best_verdict.decision,
         .verdict = best_verdict,
         .subject = subject,
-        .actions = found.actions,
+        .actions = actions,
         .verdicts = verdicts,
     };
     switch (best_verdict.decision) {
@@ -950,12 +988,12 @@ pub fn check(
                 outcome.decision = .deny;
                 try out.appendSlice(arena, try worker_ask_text(arena, best_verdict, subject));
             } else try out.appendSlice(arena, try ask_text(arena, best_verdict, subject));
-            try append_asks(arena, &out, found.actions, verdicts, index);
+            try append_asks(arena, &out, actions, verdicts, index);
             outcome.text = out.items;
         },
         .deny => {
             // A floor path rule names what the path is, in the words of a hard lock.
-            for (verdicts, found.actions) |*verdict, item| {
+            for (verdicts, actions) |*verdict, item| {
                 if (verdict.decision != .deny or verdict.layer != .floor) continue;
                 if (verdict.lock.len > 0) continue;
                 const class = TOOL_CLASSES.get(call.tool) orelse continue;
@@ -963,7 +1001,7 @@ pub fn check(
                 verdict.lock = if (lock) |named| named.text else "";
             }
             outcome.verdict = verdicts[index];
-            outcome.text = try chain_text(arena, found.actions, verdicts, index);
+            outcome.text = try chain_text(arena, actions, verdicts, index);
         },
     }
     return outcome;
