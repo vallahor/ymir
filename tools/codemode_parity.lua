@@ -308,6 +308,12 @@ add("harness", "tests_fail_unread", 'tools.bash{command = "true"}\ntests{}\ntool
     { id = "tests", run = { "/bin/sh", "-c", "echo 'FAIL t1'; exit 1" }, format = "lines" },
   } },
 })
+add("harness", "headless_fail_unread", 'tools.bash{command = "true"}\nheadless{}\n' ..
+  'tools.bash{command = "echo after"}', {
+  checks = { runners = {
+    { id = "headless", run = { "/bin/sh", "-c", "echo 'FAIL t1'; exit 1" }, format = "lines" },
+  } },
+})
 local RESTART_TASK = "RESTART-WORKER: one effect"
 -- The restart scenario: the host dies after the worker's tool result and before main takes the completion notice,
 -- then starts again on the same state. Recovery keeps the run and its result, gives one notice and does not repeat
