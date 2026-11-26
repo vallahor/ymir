@@ -440,6 +440,13 @@ fn spec_link(tool: *AgentTool) SpecTests.Link {
     };
 }
 
+/// Ends the session's speculative run before a direct bash call: the call can change what the
+/// tree's print does not see (a build output).
+pub fn spec_discard(tool: *AgentTool, arena: Allocator) Allocator.Error!void {
+    tool.spec.join();
+    try SpecTests.discard(tool.spec_link(), arena);
+}
+
 /// The start's thread: the predicted tests{}, then the script's edits go.
 fn spec_start(tool: *AgentTool) void {
     defer tool.spec.clear_edits(tool.gpa);

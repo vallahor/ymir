@@ -866,6 +866,13 @@ const AgentTools = struct {
         if (std.meta.stringToEnum(OwnTool, call.name)) |own| switch (own) {
             .codemode => return agent_tools.codemode.tools().run(arena, call, stop),
         };
+        // A direct bash call ends the speculative tests{} run (SpecTests.zig).
+        if (harness_catalog.kind_of(call.name)) |kind| switch (kind) {
+            .bash => agent_tools.codemode.spec_discard(arena) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .text = "out of memory", .is_error = true },
+            },
+            .read, .grep, .find, .ls, .edit, .write => {},
+        };
         if (std.meta.stringToEnum(model_tools.Extra, call.name)) |kind| {
             const catalog = agent_tools.codemode.catalog;
             const id = catalog.start(@tagName(kind), call.args_json, false, stop) catch |err|
@@ -3960,4 +3967,30 @@ test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's
     // Signal 0 only checks that the group exists.
     const probe: std.posix.SIG = @fromBackingInt(@intCast(0));
     try testing.expectError(error.ProcessNotFound, std.posix.kill(-first_pid, probe));
+}
+
+test "spec tests: a direct bash call discards the speculative run; tests{} runs again" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    var inner: mcp.tools.Set = .{
+        .inner = Tools.none,
+        .schemas = &.{},
+        .entries = &.{},
+        .refused = &.{},
+    };
+    var agent_tools: AgentTools = try .init(testing.allocator, &inner, &project.tool, null);
+    defer agent_tools.deinit(testing.allocator);
+    _ = try project.run(SpecProject.TESTS);
+    _ = try project.run(SpecProject.EDIT);
+    try testing.expect(try project.wait_runs(2));
+    _ = agent_tools.tools().run(project.arena_state.allocator(), .{
+        .id = "direct",
+        .name = "bash",
+        .args_json = "{\"command\":\"true\"}",
+    }, &project.stop);
+    try testing.expect(!project.tool.spec.running());
+    _ = try project.run(SpecProject.TESTS);
+    // The direct run, the discarded speculative run and the run after the bash call.
+    try testing.expectEqual(3, try project.runs());
 }
