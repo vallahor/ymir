@@ -252,6 +252,8 @@ test {
     _ = @import("codemode/tool_fields.zig");
     _ = @import("codemode/check_items.zig");
     _ = @import("checks/report.zig");
+    _ = @import("checks/format_note.zig");
+    _ = @import("runner/CheckCatalog.zig");
     _ = @import("codemode/checks_config.zig");
     _ = @import("codemode/test_report.zig");
     _ = @import("codemode/test_parsers.zig");

@@ -15,6 +15,8 @@ const catalog = @import("../codemode/catalog.zig");
 const report = @import("report.zig");
 const config = @import("config.zig");
 const formatting = @import("format.zig");
+const format_note = @import("format_note.zig");
+pub const Note = format_note.Note;
 
 pub const TOOL: catalog.Tool = .{
     .name = "check",
@@ -69,6 +71,20 @@ pub fn call(
     stop: Stop,
     admission: *Admission,
 ) Failure!catalog.Result {
+    var notes: []const Note = &.{};
+    return check.call_noted(arena, args_json, structured, stop, admission, &notes);
+}
+
+/// call, and the format-on-edit notes of the files it formatted (`format_note.zig`).
+pub fn call_noted(
+    check: *const Check,
+    arena: Allocator,
+    args_json: []const u8,
+    structured: bool,
+    stop: Stop,
+    admission: *Admission,
+    notes: *[]const Note,
+) Failure!catalog.Result {
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -105,11 +121,48 @@ pub fn call(
         structured,
     );
     const checkers = try config.load(arena, check.io, check.lsp_tool.table, check.checks.files);
+    const given: []const []const u8 = if (explicit) paths.items else &.{};
+    const before = try format_note.snapshots(arena, check.io, check.path_env, checkers, cwd, given);
+    const out = try check.check_paths(
+        arena,
+        cwd,
+        paths.items,
+        explicit,
+        checkers,
+        began,
+        structured,
+        stop,
+        admission,
+    );
+    notes.* = try format_note.notes(
+        arena,
+        check.io,
+        check.path_env,
+        checkers,
+        cwd,
+        out.text,
+        before,
+    );
+    return out;
+}
+
+fn check_paths(
+    check: *const Check,
+    arena: Allocator,
+    cwd: []const u8,
+    paths: []const []const u8,
+    explicit: bool,
+    checkers: []config.Checker,
+    began: Io.Timestamp,
+    structured: bool,
+    stop: Stop,
+    admission: *Admission,
+) Failure!catalog.Result {
     var units: std.ArrayList(Unit) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
     var writer: std.ArrayList(u8) = .empty;
     var formatted: std.StringHashMapUnmanaged(void) = .empty;
-    for (paths.items) |path| {
+    for (paths) |path| {
         const absolute = try std.fs.path.resolveAlloc(arena, &.{ cwd, path });
         const file = try check.real(arena, absolute);
         if (try report.read_refusal(arena, check.gate, file)) |why| {
