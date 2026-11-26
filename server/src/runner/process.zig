@@ -10919,7 +10919,7 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
         try testing.expectEqual(@as(usize, 1), refused.audit.len);
         try testing.expect(std.mem.endsWith(u8, refused.audit[0], "|deny|floor"));
     }
-    // A literal nested call: the pre-run check refuses the script with the lock text.
+    // A literal nested call: no pre-run refusal; the hard lock refuses the write when it runs.
     const literal = try run_policy_call(arena, base, policy, .{
         .value = "return tools.write{path='.env', content='x'}",
         .mode = .full,
@@ -10928,8 +10928,8 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
         std.debug.print("literal: {s}\n", .{literal.output});
     }
     try testing.expect(literal.is_error);
-    try testing.expect(std.mem.startsWith(u8, literal.output, prerun_module.REFUSED) or
-        std.mem.find(u8, literal.output, "\n" ++ prerun_module.REFUSED) != null);
+    try testing.expect(!std.mem.startsWith(u8, literal.output, prerun_module.REFUSED) and
+        std.mem.find(u8, literal.output, "\n" ++ prerun_module.REFUSED) == null);
     try testing.expect(std.mem.find(u8, literal.output, lock ++ "writes to .env*") != null);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, worktrees ++ "/root/.env", .{}));
     var buffer: [64]u8 = undefined;
