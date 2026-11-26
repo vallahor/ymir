@@ -1077,10 +1077,16 @@ test "workers tools: plan payload refusal texts" {
                 "{title=\"...\" (required), summary?=\"...\", accept?={\"criterion\", ...} " ++
                 "(a list), needs?={1}, uses?={1}, who?=\"...\"}.",
         },
-        .{ "{\"action\":\"show\",\"plan\":-1}", "plan: plan must be a positive integer" },
+        .{ "{\"action\":\"show\",\"plan\":-1}", "plan: plan/step must be positive integers" },
+        .{ "{\"action\":\"show\",\"step\":1,\"after\":-1}", "plan: after must be an entry id" },
+        .{ "{\"action\":\"show\",\"all\":1}", "plan: all must be true or false" },
         .{
-            "{\"action\":\"show\",\"step\":1,\"after\":-1}",
-            "plan: after must be a positive integer (or 0 for the first page)",
+            "{\"action\":\"list\",\"plan\":1}",
+            "plan: list accepts only action; one plan: plan action=show plan=N",
+        },
+        .{
+            "{\"action\":\"step\",\"plan\":-1,\"step\":1}",
+            "plan: plan must be a positive integer",
         },
         .{ "[]", "plan: arguments must be an object." },
     };

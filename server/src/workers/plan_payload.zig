@@ -58,6 +58,11 @@ fn check_schema(
     // No action: the coordination form of plan{} (its steps also carry start fields), which
     // the plan call checks by its own fields.
     if (!o.contains("action")) return null;
+    // Codemode reads go the read-only way: its own field checks, no schema walk.
+    switch (std.meta.stringToEnum(Action, text_of(o.get("action"))) orelse .create) {
+        .show, .list => return read_problem(o),
+        .create, .step, .entry, .decide, .drop, .continuation => {},
+    }
     start_fields_out(o);
     if (try value_problem(arena, args, schema, "plan", 0)) |problem| {
         // One field's error, then the whole shape: fixing only the named field led to the next.
@@ -113,6 +118,29 @@ fn check_schema(
             "plan: {s} must be a positive integer{s}",
             .{ key, if (after) " (or 0 for the first page)" else "" },
         );
+    }
+    return null;
+}
+
+/// The refusal of a show or list payload; null when it is valid.
+fn read_problem(o: std.json.ObjectMap) ?[]const u8 {
+    for (o.keys(), o.values()) |key, field| {
+        const Key = enum { action, all, after, plan, step };
+        switch (std.meta.stringToEnum(Key, key) orelse
+            return "plan: show accepts only action, plan, step, all and after") {
+            .action => {},
+            .all => if (field != .bool) return "plan: all must be true or false",
+            .after => if (field != .integer or field.integer < 0) {
+                return "plan: after must be an entry id";
+            },
+            .plan, .step => if (field != .integer or field.integer <= 0) {
+                return "plan: plan/step must be positive integers";
+            },
+        }
+    }
+    const list = std.mem.eql(u8, text_of(o.get("action")), "list");
+    if (list and o.count() != 1) {
+        return "plan: list accepts only action; one plan: plan action=show plan=N";
     }
     return null;
 }
