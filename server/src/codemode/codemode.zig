@@ -1283,6 +1283,9 @@ fn stream_verdict(
         s.hold_node = batch.first_node;
     }
     if (!batch.last) {
+        // The whole source came: no statement runs before the pre-run check of the last
+        // batch, which sees all of them.
+        if (batch.ended) return .hold;
         if (try pending_effects(s, batch)) return .hold;
         return stream_go(s, batch);
     }

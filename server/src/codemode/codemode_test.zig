@@ -2272,6 +2272,22 @@ fn prerun_stream(
     return result;
 }
 
+test "codemode stream on: a policy layer checks a script that ends in one piece before its read" {
+    var r: Run = .init();
+    defer r.deinit();
+    // The whole source comes at the end of the arguments: no statement runs before the
+    // pre-run check, the read too.
+    const args = "{\"code\":\"text(tools.read{path='DENY'})\"}";
+    const result = try prerun_stream(&r, args, true, 0, "nil");
+    try testing.expect(result.is_error);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    try testing.expectEqualStrings(
+        "[script error]\nRefused before the script ran (no call ran): its tools.read{...} call. " ++
+            "refused by the test policy",
+        result.text,
+    );
+}
+
 const PRERUN_HEAD = "local a = tools.read{path='first'}\\nstore('k', 1)\\n" ++ WRITE_LINE ++
     "local b = tools.read{path='second'}\\ntools.bash{command='";
 
