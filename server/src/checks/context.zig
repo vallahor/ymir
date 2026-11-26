@@ -1,10 +1,8 @@
 //! Source windows for the first diagnostic locations in a failed check.
 const std = @import("std");
-const check_items = @import("../codemode/check_items.zig");
 const paths = @import("../platform/paths.zig");
 const report = @import("report.zig");
 const Allocator = std.mem.Allocator;
-const Gate = @import("../runner/agent.zig").Gate;
 
 const LOCATIONS_MAX = 3;
 const LINES_AROUND = 5;
@@ -36,37 +34,6 @@ const Window = struct {
     last: u32,
 };
 
-pub fn append(arena: Allocator, io: std.Io, cwd: []const u8, gate: Gate, out: *std.ArrayList(u8)) Allocator.Error!void {
-    var scratch_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
-    const items = try check_items.parse(scratch, out.items);
-    var storage: [LOCATIONS_MAX]Window = undefined;
-    var windows = std.ArrayList(Window).initBuffer(&storage);
-    for (items) |item| {
-        if (windows.items.len == LOCATIONS_MAX) break;
-        const location = std.math.cast(u32, item.line orelse continue) orelse continue;
-        if (location == 0) continue;
-        const window = try window_of(
-            scratch,
-            io,
-            cwd,
-            gate,
-            null,
-            item.path,
-            location,
-            windows.items,
-        ) orelse continue;
-        windows.appendAssumeCapacity(window);
-    }
-    const shown = try source_block(scratch, &windows);
-    if (shown.len > 0) {
-        out.shrinkRetainingCapacity(std.mem.trimEnd(u8, out.items, &std.ascii.whitespace).len);
-        try out.appendSlice(arena, "\n\n");
-        try out.appendSlice(arena, shown);
-    }
-}
-
 /// The block for the first LOCATIONS_MAX distinct locations that `text` names in files under
 /// `cwd` (PATH:LINE[:COL] or PATH(LINE...); "" when no window shows. A location past the end
 /// of its file takes its place and shows nothing.
@@ -80,26 +47,25 @@ pub fn of_text(
     var scratch_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
-    const Place = struct { label: []const u8, path: []const u8, line: u32 };
+    // A lexical clean of the root, no link resolved: a place is a file whose cleaned path
+    // starts with the root's.
+    const root = try std.fs.path.resolveAlloc(scratch, &.{cwd});
+    const Place = struct { path: []const u8, line: u32 };
     var places_storage: [LOCATIONS_MAX]Place = undefined;
     var places = std.ArrayList(Place).initBuffer(&places_storage);
     var tokens = std.mem.tokenizeAny(u8, text, SEPARATORS);
     next: while (places.items.len < LOCATIONS_MAX) {
         const token = std.mem.trimStart(u8, tokens.next() orelse break, "(");
         const place = place_of(token) orelse continue;
-        const full = try std.fs.path.resolveAlloc(scratch, &.{ cwd, place.label });
-        const real = paths.real_path(scratch, io, full) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-        const path = report.rel(real, cwd);
+        const full = try std.fs.path.resolveAlloc(scratch, &.{ root, place.label });
+        const path = report.rel(full, root);
         if (std.fs.path.isAbsolute(path)) continue;
-        const info = std.Io.Dir.cwd().statFile(io, real, .{}) catch continue;
+        const info = std.Io.Dir.cwd().statFile(io, full, .{}) catch continue;
         if (info.kind != .file) continue;
         for (places.items) |known| {
             if (known.line == place.line and std.mem.eql(u8, known.path, path)) continue :next;
         }
-        places.appendAssumeCapacity(.{ .label = place.label, .path = path, .line = place.line });
+        places.appendAssumeCapacity(.{ .path = path, .line = place.line });
     }
     var storage: [LOCATIONS_MAX]Window = undefined;
     var windows = std.ArrayList(Window).initBuffer(&storage);
@@ -107,10 +73,9 @@ pub fn of_text(
         const window = try window_of(
             scratch,
             io,
-            cwd,
-            .none,
+            root,
             script_gate,
-            place.label,
+            place.path,
             place.line,
             windows.items,
         ) orelse continue;
@@ -162,23 +127,15 @@ fn source_block(scratch: Allocator, windows: *std.ArrayList(Window)) Allocator.E
 fn window_of(
     scratch: Allocator,
     io: std.Io,
-    cwd: []const u8,
-    gate: Gate,
+    root: []const u8,
     script_gate: ?ScriptGate,
-    label: []const u8,
+    path: []const u8,
     location: u32,
     known: []const Window,
 ) Allocator.Error!?Window {
-    const full = try std.fs.path.resolveAlloc(scratch, &.{ cwd, label });
-    const real = paths.real_path(scratch, io, full) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    const path = report.rel(real, cwd);
-    if (std.fs.path.isAbsolute(path)) return null;
-    if (try report.read_refusal(scratch, gate, real) != null) return null;
+    const full = try std.fs.path.resolveAlloc(scratch, &.{ root, path });
     if (script_gate) |script| {
-        const args = try std.json.Stringify.valueAlloc(scratch, .{ .path = real }, .{});
+        const args = try std.json.Stringify.valueAlloc(scratch, .{ .path = full }, .{});
         if ((try script.check(script.context, scratch, "read", args, 0)).len > 0) return null;
     }
     var known_source: ?[]const u8 = null;
@@ -187,7 +144,7 @@ fn window_of(
         if (previous.location == location) return null;
         known_source = previous.source;
     }
-    const source = known_source orelse (try read_source(scratch, io, real)) orelse return null;
+    const source = known_source orelse (try read_source(scratch, io, full)) orelse return null;
     const count: u32 = @intCast(1 + std.mem.countScalar(u8, source, '\n'));
     if (location > count) return null;
     return .{

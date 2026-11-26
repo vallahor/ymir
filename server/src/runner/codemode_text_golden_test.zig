@@ -325,6 +325,32 @@ test "codemode check: the fake provider gets the report from a configured checke
     );
 }
 
+test "codemode check: a failed check shows the source at the failures once" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{" ++
+        "\".ymir/checks.json\":\"{checks:[{id:'fixture', include:['*.ts'], " ++
+        "run:['cat','report'], per:'root', markers:['tsconfig.json']}]}\", " ++
+        "\"pkg/tsconfig.json\":\"{}\", \"pkg/src/a.ts\":\"let value: string;\\nvalue = 1;\\n\", " ++
+        "\"pkg/report\":\"src/a.ts(2,1): error TS2322: Type 'number' is not assignable to type 'string'.\\n\"}", .{});
+    // A root without a doubled separator: the check and the outcome route both see the place.
+    const got = try run_configured_case(arena, fixture.object,
+        \\local ok, report = check{paths={"pkg/src/a.ts"}}
+        \\text(report)
+    , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
+    try testing.expect(!got.is_error);
+    try testing.expectEqual(1, std.mem.count(u8, got.text, "Source at the failures:"));
+    try expect_check_report(got.text,
+        \\fixture pkg: 1 errors, 0 warnings, 0 other (exit 0, <seconds> s)
+        \\pkg/src/a.ts:2:1: error: error TS2322: Type 'number' is not assignable to type 'string'.
+        \\
+        \\Source at the failures:
+        \\pkg/src/a.ts:1-2
+    ++ "\n     1\tlet value: string;\n     2\tvalue = 1;");
+}
+
 test "codemode check: both helpers apply user and project overrides by id" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -373,8 +399,9 @@ test "codemode check: format on check keeps the lines from the last commit" {
         \\true
         \\formatted a.fixture (1 lines)
         \\fixture .: no problems (<seconds> s)
-        \\true
-    );
+        \\
+    ++ "Passed after the last change: this check does not need to run again. " ++
+        "A compile check is not the tests.\ntrue");
 }
 
 test "codemode check: eight units overlap and the report follows input order" {

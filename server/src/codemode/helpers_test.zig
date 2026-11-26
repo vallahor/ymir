@@ -522,6 +522,20 @@ const RULES = [_]Rule{
         .details = "{\"path\":\"a.zig\",\"first\":5,\"last\":7,\"total\":7,\"lines\":[\"fn " ++
             "alpha() void {\",\"    go();\",\"go\"]}",
     },
+    // The outcome pieces on a check: p.txt is clean, src/a.txt names a failure at line 12.
+    .{
+        .name = "check",
+        .has = "p.txt",
+        .text = "ok",
+        .details = "{\"outcome\":\"clean\"}",
+    },
+    .{
+        .name = "check",
+        .has = "src/a.txt",
+        .text = "src/a.txt:12:3: error: bad thing",
+        .details = "{\"outcome\":\"diagnostics\"}",
+        .failed = true,
+    },
     .{
         .name = "check",
         .has = "a.zig",
@@ -775,6 +789,8 @@ const Fake = struct {
     calls: std.ArrayList(u8) = .empty,
     results: std.ArrayList(Result) = .empty,
     tools: []const Tool = &TOOLS,
+    /// Set: a bash call runs in this folder (private_shell); other calls get the RULES answers.
+    shell_root: ?[]const u8 = null,
 
     fn catalog(fake: *Fake) catalog_module.Catalog {
         return .{ .context = fake, .vtable = &.{ .list = list, .start = start, .wait = wait } };
@@ -814,6 +830,19 @@ const Fake = struct {
             break :blk private_shell(fake.arena, root, args.command) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.UnknownTool,
+            };
+        } else if (fake.shell_root != null and std.mem.eql(u8, name, "bash")) blk: {
+            const args = std.json.parseFromSliceLeaky(
+                struct { command: []const u8 },
+                fake.arena,
+                args_json,
+                .{},
+            ) catch return error.UnknownTool;
+            break :blk private_shell(fake.arena, fake.shell_root.?, args.command) catch |err| {
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.UnknownTool,
+                }
             };
         } else try answer(fake.arena, name, args_json);
         try fake.results.append(fake.arena, result);
@@ -1126,6 +1155,177 @@ test "codemode helpers: a tests{} run that passed after an edit or write ends wi
     off.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.pass));
     const quiet = try codemode.run(testing.allocator, arena, catalog, "text(tests{})", off);
     try testing.expectEqualStrings("ok 0 tests", quiet.text);
+}
+
+test "codemode helpers: a clean check after a change ends with the check pass line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var numbered: std.ArrayList(u8) = .empty;
+    for (1..21) |i| try numbered.print(arena, "a {d}\n", .{i});
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.txt", .data = numbered.items });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var changed: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .tools = &WRITE_TOOLS };
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .root = root,
+        .checks = .{ .io = testing.io },
+        .outcome_changed = &changed,
+    };
+    const check = "local ok, rep = check{paths={'p.txt'}}; assert(ok, rep); text(rep)";
+    const line = "\nPassed after the last change: this check does not need to run again. " ++
+        "A compile check is not the tests.";
+    // No change in the session yet: no line.
+    const before = try codemode.run(testing.allocator, arena, fake.catalog(), check, options);
+    try testing.expectEqualStrings("ok", before.text);
+    // After a write: the check's line, not the tests' line.
+    const after = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "tools.write{path='b.txt', content='x'}; " ++ check,
+        options,
+    );
+    try testing.expect(std.mem.find(u8, after.text, "ok" ++ line) != null);
+    try testing.expect(std.mem.find(u8, after.text, outcome_pieces.PASS_LINE) == null);
+    const later = try codemode.run(testing.allocator, arena, fake.catalog(), check, options);
+    try testing.expectEqualStrings("ok" ++ line, later.text);
+    // Without the pass piece: no line.
+    var off = options;
+    off.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.pass));
+    const quiet = try codemode.run(testing.allocator, arena, fake.catalog(), check, off);
+    try testing.expectEqualStrings("ok", quiet.text);
+    // A failed check gets the source around the place it names; without the ctx piece, none.
+    const failing = "local ok, rep = check{paths={'src/a.txt'}}; assert(not ok); text(rep)";
+    const failed = try codemode.run(testing.allocator, arena, fake.catalog(), failing, options);
+    try testing.expect(std.mem.startsWith(u8, failed.text, "src/a.txt:12:3: error: bad thing"));
+    try testing.expect(
+        std.mem.find(u8, failed.text, "\n\nSource at the failures:\nsrc/a.txt:7-17\n") != null,
+    );
+    try testing.expect(std.mem.find(u8, failed.text, "    12\ta 12\n") != null);
+    // A check with problems gets no pass line, also after a change.
+    try testing.expect(std.mem.find(u8, failed.text, "Passed after") == null);
+    var no_ctx = options;
+    no_ctx.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.ctx));
+    const bare = try codemode.run(testing.allocator, arena, fake.catalog(), failing, no_ctx);
+    try testing.expect(std.mem.startsWith(u8, bare.text, "src/a.txt:12:3: error: bad thing\n"));
+    try testing.expect(std.mem.find(u8, bare.text, "Source at the failures") == null);
+}
+
+test "codemode helpers: a failed check finds its source through a linked or uncleaned root" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var numbered: std.ArrayList(u8) = .empty;
+    for (1..21) |i| try numbered.print(arena, "a {d}\n", .{i});
+    try tmp.dir.createDirPath(testing.io, "real/src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "real/src/a.txt", .data = numbered.items });
+    try tmp.dir.symLink(testing.io, "real", "link", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const roots = [_][]const u8{
+        try std.fs.path.join(arena, &.{ base, "link" }),
+        try std.mem.concat(arena, u8, &.{ base, "//real" }),
+        try std.mem.concat(arena, u8, &.{ base, "/real/" }),
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .tools = &WRITE_TOOLS };
+    const failing = "local ok, rep = check{paths={'src/a.txt'}}; assert(not ok); text(rep)";
+    for (roots) |root| {
+        errdefer std.debug.print("root: {s}\n", .{root});
+        const options: codemode.Options = .{
+            .stop = &stop,
+            .root = root,
+            .checks = .{ .io = testing.io },
+        };
+        const failed = try codemode.run(testing.allocator, arena, fake.catalog(), failing, options);
+        try testing.expectEqual(1, std.mem.count(u8, failed.text, "Source at the failures:"));
+        try testing.expect(
+            std.mem.find(u8, failed.text, "\n\nSource at the failures:\nsrc/a.txt:7-17\n") != null,
+        );
+    }
+}
+
+test "codemode helpers: a bash that changes the tree, in git or not, gives the check pass line" {
+    const line = "\nPassed after the last change: this check does not need to run again. " ++
+        "A compile check is not the tests.";
+    const check = " local ok, rep = check{paths={'p.txt'}}; assert(ok, rep); text(rep)";
+    for ([_]bool{ true, false }) |in_git| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\n" });
+        const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+        var env = try git_env(arena, root);
+        // The test folder is under the project's ignored cache: Git stops above it.
+        try env.put("GIT_CEILING_DIRECTORIES", std.fs.path.dirname(root).?);
+        if (in_git) _ = try private_shell(
+            arena,
+            root,
+            "git init -q && git add -A && " ++
+                "git -c user.name=t -c user.email=t@example.com commit -qm base",
+        );
+        var workspace: @import("trace.zig").Workspace = .{
+            .io = testing.io,
+            .root = root,
+            .git_env = &env,
+        };
+        var stop: std.atomic.Value(bool) = .init(false);
+        var changed: std.atomic.Value(bool) = .init(false);
+        var fake: Fake = .{ .arena = arena, .tools = &WRITE_TOOLS, .shell_root = root };
+        const options: codemode.Options = .{
+            .stop = &stop,
+            .root = root,
+            .checks = .{ .io = testing.io },
+            .outcome_changed = &changed,
+            .files = workspace.files(),
+        };
+        // No change yet, then a bash that changes no file: no line.
+        const first = try codemode.run(testing.allocator, arena, fake.catalog(), check, options);
+        try testing.expect(std.mem.find(u8, first.text, "Passed after") == null);
+        const same = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            "tools.bash{command='echo same'}" ++ check,
+            options,
+        );
+        try testing.expect(std.mem.find(u8, same.text, "Passed after") == null);
+        try testing.expect(!changed.load(.acquire));
+        // A bash that changes a.txt: the next clean check ends with the line.
+        _ = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            "tools.bash{command='echo two >> a.txt'}",
+            options,
+        );
+        try testing.expect(changed.load(.acquire));
+        const after = try codemode.run(testing.allocator, arena, fake.catalog(), check, options);
+        try testing.expect(std.mem.find(u8, after.text, "ok" ++ line) != null);
+        // Without the pass piece: no print, no line.
+        var off_changed: std.atomic.Value(bool) = .init(false);
+        var off = options;
+        off.outcome_changed = &off_changed;
+        off.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.pass));
+        const quiet = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            "tools.bash{command='echo three >> a.txt'}" ++ check,
+            off,
+        );
+        try testing.expect(std.mem.find(u8, quiet.text, "Passed after") == null);
+        try testing.expect(!off_changed.load(.acquire));
+    }
 }
 
 test "codemode helpers: a failure without frames gets the frames of its log in the project" {

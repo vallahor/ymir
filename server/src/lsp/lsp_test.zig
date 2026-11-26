@@ -1729,7 +1729,12 @@ fn run_check_script(fixture: *Fixture, script: []const u8) !codemode.Result {
         fixture.arena_state.allocator(),
         check_catalog.catalog(),
         script,
-        .{ .stop = &stop },
+        .{
+            .stop = &stop,
+            .io = testing.io,
+            .root = fixture.workspace,
+            .checks = .{ .io = testing.io },
+        },
     );
 }
 
@@ -1775,7 +1780,8 @@ test "lsp check: check{} reports a push server's diagnostics of a file no checke
     try testing.expectEqualStrings("false 1 warning\n" ++
         "no check for: a.fk (Settings → Code checks, ~/.ymir/checks.json)\n" ++
         "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
-        "a.fk:2:3: warning: fake warning v1", text);
+        "a.fk:2:3: warning: fake warning v1\n\nSource at the failures:\na.fk:1-3\n" ++
+        "     1\tfn alpha() {\n     2\t  beta(alpha)\n     3\t}", text);
 }
 
 /// A gate that denies each bash call as a policy deny on its command does; it keeps the args.
@@ -1926,7 +1932,9 @@ test "lsp check: two marker roots start two servers, one per server id and root"
             "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
             "a.fk:2:3: warning: fake warning v1\n" ++
             "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
-            "sub/b.fk:2:3: warning: fake warning v1",
+            "sub/b.fk:2:3: warning: fake warning v1\n\nSource at the failures:\na.fk:1-3\n" ++
+            "     1\tfn alpha() {\n     2\t  beta(alpha)\n     3\t}\nsub/b.fk:1-3\n" ++
+            "     1\tfn alpha() {\n     2\t  beta(alpha)\n     3\t}",
         text,
     );
     // The second check reuses both servers.
@@ -1964,7 +1972,8 @@ test "lsp check: a tie between servers adds no lsp line until server= keeps one"
         "no check for: sub/a.fk (Settings → Code checks, ~/.ymir/checks.json)\n" ++
         "no check for: sub/a.fk (Settings → Code checks, ~/.ymir/checks.json)\n" ++
         "lsp second: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
-        "sub/a.fk:2:3: warning: fake warning v1", text);
+        "sub/a.fk:2:3: warning: fake warning v1\n\nSource at the failures:\nsub/a.fk:1-3\n" ++
+        "     1\tfn alpha() {\n     2\t  beta(alpha)\n     3\t}", text);
 }
 
 test "lsp scout: several installed servers give no server until lsp keeps one" {

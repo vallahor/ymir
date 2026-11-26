@@ -55,6 +55,7 @@ const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const checks_context = @import("../checks/context.zig");
+const tree_print = @import("../agent/tree_print.zig");
 const Finder = @import("../scout/finder.zig");
 const git_report = @import("git_report.zig");
 const git_run = @import("../git/run.zig");
@@ -2680,6 +2681,8 @@ const NestedCall = struct {
     untimed_from: i64,
     refused: bool,
     structured: bool,
+    /// The tree's print before a bash call with the pass piece on (outcome_print); null: none.
+    print: ?tree_print.Print,
 };
 
 /// One catalog call of the script or of a helper, taken before the script goes on.
@@ -2763,6 +2766,7 @@ fn begin_nested(
         name,
         args_json,
     );
+    const print = try outcome_print(runner, target);
     // A write and an edit always make their details: the record keeps their patch.
     const job = try start_catalog(
         runner,
@@ -2795,7 +2799,26 @@ fn begin_nested(
         .untimed_from = untimed_from,
         .refused = runner.gate_refused,
         .structured = structured,
+        .print = print,
     };
+}
+
+/// The tree's print before a nested bash call: a bash may change the tree, and a later passing
+/// check or tests{} then ends with the pass line. Only with the pass piece on.
+fn outcome_print(
+    runner: *Runner,
+    target: catalog_module.CallName,
+) Allocator.Error!?tree_print.Print {
+    if (!runner.options.outcome.contains(.pass)) return null;
+    if (runner.options.outcome_changed == null) return null;
+    const bash = switch (target) {
+        .builtin => |kind| kind == .bash,
+        .scout, .mcp, .other => false,
+    };
+    if (!bash) return null;
+    const files = runner.options.files orelse return null;
+    const tree = files.tree orelse return null;
+    return try tree.take(files.context, runner.arena);
 }
 
 const ToolHandle = struct {
@@ -2880,6 +2903,13 @@ fn record_nested(
     var result = original;
     const target = call.target;
     const name = target.spelling();
+    if (call.print) |before| {
+        const files = runner.options.files.?;
+        if (try files.tree.?.changed(files.context, runner.arena, before)) {
+            runner.options.outcome_changed.?.store(true, .release);
+        }
+    }
+    if (std.mem.eql(u8, name, "check")) try outcome_check(runner, arena, &result);
     const args_json = call.args_json;
     const read = call.effect == .read;
     const wire_details = if (result.wire_details.len > 0)
@@ -3035,22 +3065,58 @@ fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!v
 /// (helpers.OutcomeNote).
 fn outcome_note(ev: *Eval, ok: bool, places: []const u8) LuaFailure![]const u8 {
     const runner = runner_of(ev);
-    if (!ok) {
-        if (!runner.options.outcome.contains(.ctx) or runner.options.root.len == 0) return "";
-        const io = runner.options.checks.io orelse return "";
-        const gate: ?checks_context.ScriptGate = if (runner.options.gate) |g| .{
-            .context = g.context,
-            .check = g.check,
-        } else null;
-        const block = try checks_context.of_text(ev.arena, io, runner.options.root, gate, places);
-        if (block.len == 0) return "";
-        return std.mem.concat(ev.arena, u8, &.{ "\n\n", block });
-    }
-    if (!runner.options.outcome.contains(.pass)) return "";
-    const changed = runner.options.outcome_changed orelse return "";
-    if (!changed.load(.acquire)) return "";
+    if (!ok) return outcome_ctx(runner, ev.arena, places);
+    if (!outcome_passed(runner)) return "";
     return "\n" ++ outcome_pieces.PASS_LINE;
 }
+
+/// The pass piece is on and the session changed the tree.
+fn outcome_passed(runner: *const Runner) bool {
+    if (!runner.options.outcome.contains(.pass)) return false;
+    const changed = runner.options.outcome_changed orelse return false;
+    return changed.load(.acquire);
+}
+
+/// The ctx piece's block for a failure's text, after a blank line; "" when the piece is off or
+/// the text names no file of the project.
+fn outcome_ctx(
+    runner: *const Runner,
+    arena: Allocator,
+    places: []const u8,
+) Allocator.Error![]const u8 {
+    if (!runner.options.outcome.contains(.ctx) or runner.options.root.len == 0) return "";
+    const io = runner.options.checks.io orelse return "";
+    const gate: ?checks_context.ScriptGate = if (runner.options.gate) |g| .{
+        .context = g.context,
+        .check = g.check,
+    } else null;
+    const block = try checks_context.of_text(arena, io, runner.options.root, gate, places);
+    if (block.len == 0) return "";
+    return std.mem.concat(arena, u8, &.{ "\n\n", block });
+}
+
+/// A nested check's result with the outcome pieces: a clean check after a change of the
+/// session ends with CHECK_PASS_LINE; any other check result gets the source around the places
+/// its text names. It runs before the script and the wire see the result.
+fn outcome_check(runner: *const Runner, arena: Allocator, result: *Result) Allocator.Error!void {
+    const Said = struct { outcome: []const u8 = "" };
+    const said = std.json.parseFromSliceLeaky(Said, arena, result.details_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => Said{},
+    };
+    const clean = std.meta.stringToEnum(CheckOutcome, said.outcome) == .clean;
+    const note = if (clean and !result.failed)
+        (if (outcome_passed(runner)) "\n" ++ outcome_pieces.CHECK_PASS_LINE else "")
+    else
+        try outcome_ctx(runner, arena, result.text);
+    if (note.len == 0) return;
+    result.text = try std.mem.concat(arena, u8, &.{ result.text, note });
+}
+
+/// The outcome of a check tool's details (`checks/Check.zig`).
+const CheckOutcome = enum { unknown, clean, diagnostics, failed, cancelled, timeout };
 
 /// A helper's call in place of the last `replaced` bash calls it made (helpers.Amend); it stops
 /// at a record of another tool.
