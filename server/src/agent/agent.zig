@@ -114,6 +114,10 @@ pin_cold: bool = false,
 /// The last use of the provider's cache (wall ms; 0: none) and its life then (0: not known).
 cache_used_ms: i64 = 0,
 cache_ttl_ms: i64 = 0,
+/// The last request's breakpoints lived 1 h (`cache_long_due`), and the run's folds and
+/// rewinds then: a change since rewrites the cache.
+cache_long: bool = false,
+cache_generation: [2]u32 = .{ 0, 0 },
 /// The previous request's digests, across runs: what differs from it names the cause.
 cache_seen: cache_watch.Seen = .{},
 /// The first call of the current batch has already joined its stream.
@@ -383,6 +387,8 @@ pub const Config = struct {
     rewind_plan: ?rewind_module.Plan = null,
     /// The `thinking` setting: what each request sends, in its provider's form.
     thinking: thinking_module.Level = .adaptive,
+    /// A copy of a busy main session that answers its workers' calls for it.
+    oracle: bool = false,
     /// The tools mode of the model (`tools_mode`, `tools_mode_models`, `YMIR_TOOLS`).
     tools_mode: tools_module.Mode = .all,
     /// The folders of the stream rules, in their order (`rules.zig`). Empty: no rules.
@@ -1994,6 +2000,43 @@ fn cache_touched(native: *Native, long: bool) void {
         cache_watch.CACHE_LIFE_LONG_MS
     else
         cache_watch.cache_life_ms(native.config.descriptor.wire);
+    native.cache_long = long;
+    native.cache_generation = .{ native.run_stats.folds, native.run_stats.rewinds };
+}
+
+/// Anthropic's 1 h cache. A session with live workers waits for their mail longer than the
+/// 5 min cache, so its breakpoints live 1 h from the first request with a live worker. The
+/// TTL is part of the cached entry: a request that changes it reads nothing, so 1 h stays
+/// until the cache is rewritten anyway (cold, a fold or a rewind). An oracle answers once.
+fn cache_long_due(native: *const Native) bool {
+    return long_due(.{
+        .wire = native.config.descriptor.wire,
+        .oracle = native.config.oracle,
+        .long = native.cache_long,
+        .cold = native.gap_cold_now(),
+        .generation = .{ native.run_stats.folds, native.run_stats.rewinds },
+        .long_generation = native.cache_generation,
+    }, native.notes);
+}
+
+/// What `long_due` reads besides the live workers.
+const LongFacts = struct {
+    wire: @FieldType(Descriptor, "wire"),
+    oracle: bool,
+    long: bool,
+    cold: bool,
+    generation: [2]u32,
+    long_generation: [2]u32,
+};
+
+/// The live workers are counted only for an Anthropic request of an agent that is no oracle.
+fn long_due(facts: LongFacts, children: notes_module.Sources) bool {
+    if (facts.wire != .anthropic or facts.oracle) return false;
+    if (children.vtable.live_children(children.context) > 0) return true;
+    if (!facts.long) return false;
+    const same = std.mem.eql(u32, &facts.generation, &facts.long_generation);
+    // Back to 5 min only at a request that rewrites the cache anyway.
+    return !(facts.cold or !same);
 }
 
 fn options(native: *const Native, mode: transport.Mode) transport.Options {
@@ -2256,6 +2299,7 @@ fn request_answer(
     try native.policy_notice(arena);
     try native.tooling_notice(arena, pin);
     var sent = try native.request_of(arena, pin, reminder);
+    sent.cache_long = native.cache_long_due();
     const extra = try native.request_context(arena, &sent);
     if (extra.is_error) {
         call.set_error(extra.text);
@@ -4452,6 +4496,70 @@ fn offers_revert(schemas: []const types.ToolSchema) bool {
         if (std.mem.eql(u8, schema.name, "codemode")) return true;
     }
     return false;
+}
+
+/// Note sources whose live worker count is the `u32` that `context` points to.
+const CountSources = struct {
+    fn sources(live: *u32) notes_module.Sources {
+        return .{ .context = live, .vtable = &VTABLE };
+    }
+
+    const VTABLE: notes_module.Sources.VTable = .{
+        .nav = notes_module.Sources.none.vtable.nav,
+        .lesson = notes_module.Sources.none.vtable.lesson,
+        .project = notes_module.Sources.none.vtable.project,
+        .live_children = live_children,
+        .status = notes_module.Sources.none.vtable.status,
+        .focus = notes_module.Sources.none.vtable.focus,
+    };
+
+    fn live_children(context: *anyopaque) u32 {
+        const live: *u32 = @ptrCast(@alignCast(context));
+        return live.*;
+    }
+};
+
+test "agent core: the 1 h cache: on with a live worker, kept until a fold, a rewind or cold" {
+    var live: u32 = 0;
+    const children = CountSources.sources(&live);
+    var facts: LongFacts = .{
+        .wire = .anthropic,
+        .oracle = false,
+        .long = false,
+        .cold = false,
+        .generation = .{ 0, 0 },
+        .long_generation = .{ 0, 0 },
+    };
+    // No worker.
+    try std.testing.expect(!long_due(facts, children));
+    // A live worker: 1 h.
+    live = 1;
+    try std.testing.expect(long_due(facts, children));
+    // OpenAI keeps its own cache an hour.
+    var responses = facts;
+    responses.wire = .responses;
+    try std.testing.expect(!long_due(responses, children));
+    // The worker ended: a switch now would rewrite the cache.
+    facts.long = true;
+    live = 0;
+    try std.testing.expect(long_due(facts, children));
+    // A fold rewrites it anyway: back to 5 min.
+    facts.generation[0] += 1;
+    try std.testing.expect(!long_due(facts, children));
+    // A rewind does too.
+    facts.long_generation = facts.generation;
+    try std.testing.expect(long_due(facts, children));
+    facts.generation[1] += 1;
+    try std.testing.expect(!long_due(facts, children));
+    // Cold: back to 5 min.
+    facts.long_generation = facts.generation;
+    facts.cold = true;
+    try std.testing.expect(!long_due(facts, children));
+    // An oracle answers once: never 1 h.
+    facts.cold = false;
+    facts.oracle = true;
+    live = 1;
+    try std.testing.expect(!long_due(facts, children));
 }
 
 test "agent core: the guide composites C1 and C4 are on when the tools offer codemode" {
