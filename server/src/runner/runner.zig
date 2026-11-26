@@ -5488,6 +5488,8 @@ fn queue_cancel(
 
 fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.MutateParams, arena, message) orelse return;
+    // The pull of the agent's queue publishes the queue as it is; the cleared queue follows.
+    _ = try runner.publish_queue(arena);
     const withdrawn = try arena.alloc(protocol.QueueEntry, runner.queue.len());
     for (runner.queue.entries.items, withdrawn) |entry, *out| {
         out.* = .{

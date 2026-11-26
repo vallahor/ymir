@@ -322,6 +322,19 @@ test "runner: turn/interrupt with no turn running answers the seq" {
     try testing.expectEqual(1, count(fixture.out.written(), "\"id\":1,\"result\":{\"seq\":0}}"));
 }
 
+test "runner: queue/clear publishes queue.updated twice and answers the second seq" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"queue/clear\"," ++
+        "\"params\":{\"session\":\"s_1\"}}");
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(2, count(lines, "\"type\":\"queue.updated\""));
+    try testing.expectEqual(1, count(lines, "\"id\":1,\"result\":{\"seq\":2}}"));
+}
+
 /// A limit that answers every usage event with `decision`.
 const FakeLimit = struct {
     decision: limit_module.Decision = .@"continue",
