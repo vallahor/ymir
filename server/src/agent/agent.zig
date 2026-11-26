@@ -210,6 +210,9 @@ task: Task = .none,
 thread: ?std.Thread = null,
 
 stop: std.atomic.Value(bool) = .init(false),
+/// The user's stop: set by each abort, also when no turn runs; only the next prompt clears
+/// it. A summary call that sees it sends nothing (the fold uses the rule summary).
+abort: std.atomic.Value(bool) = .init(false),
 /// A steer waits for the next request: a running script stops at its next call.
 steered: std.atomic.Value(bool) = .init(false),
 abort_call: transport.Abort = .{},
@@ -775,6 +778,7 @@ fn start_prompt(
 ) Allocator.Error!void {
     assert(!native.running);
     _ = native.end_task();
+    native.abort.store(false, .release);
     if (input.images.len > 0 and !native.takes_images()) {
         try native.push_prompt_item(user, input, 0);
         native.running = true;
@@ -880,6 +884,7 @@ fn vt_steer_pending(context: *anyopaque) bool {
 
 fn vt_abort(context: *anyopaque) bool {
     const native = from(context);
+    native.abort.store(true, .release);
     if (!native.running) return false;
     _ = native.end_task();
     native.clear_queue();
@@ -2714,21 +2719,24 @@ fn fold_run(
         .thinking = .off,
     };
     var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-    const outcome = native.call_with_login(&sent, &collect, .normal, &native.abort_call);
-    if (collect.oom) return error.OutOfMemory;
-    _ = native.count(collect.usage);
-    if (collect.usage) |usage| {
-        native.run_stats.summary_input += usage.input + usage.cache_read + usage.cache_write;
-        native.run_stats.summary_output += usage.output;
-    }
-    if (native.stopped()) return null;
-    const ok = if (outcome) |result| status: {
-        if (result.cancelled) return null;
-        break :status !result.failed;
-    } else |err| switch (err) {
-        error.Canceled => return null,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => false,
+    // After the user's stop the summary request is not sent: the rule summary follows.
+    const ok = if (native.abort.load(.acquire)) false else sent_call: {
+        const outcome = native.call_with_login(&sent, &collect, .normal, &native.abort_call);
+        if (collect.oom) return error.OutOfMemory;
+        _ = native.count(collect.usage);
+        if (collect.usage) |usage| {
+            native.run_stats.summary_input += usage.input + usage.cache_read + usage.cache_write;
+            native.run_stats.summary_output += usage.output;
+        }
+        if (native.stopped()) return null;
+        break :sent_call if (outcome) |result| status: {
+            if (result.cancelled) return null;
+            break :status !result.failed;
+        } else |err| switch (err) {
+            error.Canceled => return null,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => false,
+        };
     };
     const response = std.mem.trim(u8, collect.text.items, " \t\r\n\x0b\x0c");
     const body = if (ok and collect.failure == null and response.len != 0) response else fallback: {

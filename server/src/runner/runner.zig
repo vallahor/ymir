@@ -5138,7 +5138,9 @@ fn turn_interrupt(
             );
         }
     }
-    if (!runner.busy() or !runner.agent.abort()) {
+    // The agent's stop flag is set also when no turn runs: the next prompt clears it.
+    const aborted = runner.agent.abort();
+    if (!runner.busy() or !aborted) {
         // No turn runs: the stop is no refusal. It ends the continuation, a then-input
         // starts a turn, and the reply is the seq.
         if (runner.continuation.live()) runner.continuation.invalidate(.Stop);
