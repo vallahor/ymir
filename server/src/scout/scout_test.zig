@@ -516,6 +516,26 @@ test "scout query: a file without syntax makes a definition query partial" {
     ) != null);
 }
 
+// The reference (a0301b53d, languages.json:79) reads .jsonl with the json grammar: its keys are
+// definitions, so the query is complete and two matches are ambiguous.
+test "scout query: a jsonl file has json definitions; the definition query is not partial" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{
+        .{ .path = "src/a.zig", .data = "fn tool_input() void {}\n" },
+        .{ .path = "src/turn.jsonl", .data = "{\"tool_input\": 1}\n" },
+    };
+    const out = try run(arena, &files,
+        \\{"path":"src","queries":[{"id":"e","op":"definition","symbol":"tool_input"}]}
+    , .{});
+    const e = out.result.packet.queries.items[0];
+    try testing.expectEqual(packet_module.Status.ambiguous, e.status);
+    try testing.expect(!e.partial);
+    try testing.expect(std.mem.find(u8, out.text, "e (definition): ambiguous\n") != null);
+    try testing.expect(std.mem.find(u8, out.text, "Stopped:") == null);
+}
+
 /// A language server seam with fixed answers; it keeps the questions it was asked.
 const FakeSemantic = struct {
     answers: []const query.SemanticAnswer,

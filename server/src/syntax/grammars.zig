@@ -185,7 +185,7 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
     .json = .{
         .language = tree_sitter_json,
         .outline = @embedFile("queries/json/outline.scm"),
-        .extensions = &.{"json"},
+        .extensions = &.{ "json", "jsonc", "json5", "jsonl", "ndjson", "geojson" },
         .highlights = @embedFile("grammar_json_highlights"),
     },
     .markdown = .{
@@ -867,6 +867,7 @@ test "syntax grammars: ids, extensions and node kinds" {
     try testing.expectEqual(Known{ .builtin = .odin }, known_of_extension("odin").?);
     try testing.expectEqual(Known{ .builtin = .c }, known_of_extension("H").?);
     try testing.expectEqual(Known{ .builtin = .json }, known_of_extension("json").?);
+    try testing.expectEqual(Known{ .builtin = .json }, known_of_extension("jsonl").?);
     try testing.expectEqual(Known{ .builtin = .markdown }, known_of_extension("md").?);
     try testing.expectEqual(Known{ .builtin = .bash }, known_of_extension("sh").?);
     try testing.expectEqual(Known{ .builtin = .bash }, known_of_extension("bashrc").?);
