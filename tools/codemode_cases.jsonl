@@ -683,3 +683,6 @@
 {"code":"text(type(skill))","field":"","form":"probe","helper":"skill","id":"global/type-skill","tree":{"a.txt":"a\n"}}
 {"code":"text(consult{question='q',handoff='h'})","field":"","form":"probe","helper":"consult","id":"global/call-consult","tree":{"a.txt":"a\n"}}
 {"code":"text(ask_user{question='q'})","field":"","form":"probe","helper":"ask_user","id":"global/call-ask_user","tree":{"a.txt":"a\n"}}
+{"code":"text(await(1))","field":"","form":"probe","helper":"await","id":"global/call-await","tree":{"a.txt":"a\n"}}
+{"code":"text(type(_G.async))","field":"","form":"probe","helper":"async","id":"global/type-async","tree":{"a.txt":"a\n"}}
+{"code":"local await = function(x) return x end text(await('ok'))","field":"","form":"probe","helper":"await","id":"global/local-await","tree":{"a.txt":"a\n"}}

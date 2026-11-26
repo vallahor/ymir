@@ -518,6 +518,37 @@ test "codemode: a runtime slip gets the hint of its fix in the note" {
     }
 }
 
+test "codemode: a script that names async or await is refused with its hint; locals run" {
+    // The cases of the reference test test_async_refused (native_eval_test.odin:292-304).
+    const hint = "\nhint: async/await is gone: call tools directly; independent calls already " ++
+        "run in parallel.";
+    const refused = [_][]const u8{
+        "text(tools.read{path = \"a\"}) local h = async.read{path = \"x\"}",
+        "text(\"x\") text(await(tools.read{path = \"a\"}))",
+        "local r = tools.read{path = \"a\"} text(r.await)",
+        "text(_G.async)",
+    };
+    for (refused) |source| {
+        var r: Run = .init();
+        defer r.deinit();
+        try r.go(source, r.opts());
+        try testing.expectEqual(0, r.fake.calls.items.len);
+        if (std.mem.find(u8, r.result.text, "no code ran") == null or
+            std.mem.find(u8, r.result.text, hint) == null)
+        {
+            std.debug.print("code {s}\ngot  {s}\n", .{ source, r.result.text });
+            return error.TestExpectedAsyncHint;
+        }
+    }
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        "local async = 1 local await = function(x) return x end text(await(async))",
+        r.opts(),
+    );
+    try testing.expectEqualStrings("1", r.result.text);
+}
+
 test "codemode: a syntax error, an unknown tool and a long source run no call" {
     var r: Run = .init();
     defer r.deinit();
@@ -678,16 +709,32 @@ test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
     try testing.expectEqualStrings("plan: plan is a direct call only", r.result.text);
 }
 
-test "codemode: await is not callable but discovery explains its removal" {
+test "codemode: the skill global calls the skill tool when the catalog has it" {
     var r: Run = .init();
     defer r.deinit();
-    // A call of await fails as the call of any unknown global: the hint names the near names.
+    try r.go("return type(skill)", r.opts());
+    try testing.expectEqualStrings("nil", r.result.text);
+    const catalog = Fake.TOOLS ++ [_]Tool{
+        .{ .name = "skill", .description = "", .schema_json = "{}", .effect = .read },
+    };
+    r.fake.tools = &catalog;
+    try r.go("text(type(skill)) skill{load='zig-lang'}", r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings("skill {\"load\":\"zig-lang\"}", r.fake.calls.items[0]);
+    try testing.expectEqualStrings("function", r.result.text);
+}
+
+test "codemode: await is refused before the run but discovery explains its removal" {
+    var r: Run = .init();
+    defer r.deinit();
+    // A script that names await is refused before the run, with the async/await hint.
     try r.go("await(1)", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
-        "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (global 'await')\n" ++
-            "no code ran: the check before the run found it\nhint: there is no await; the " ++
-            "closest: await, claim, git. signature(name) shows a call's fields.\n>    1 | await(1)",
+        "[script error]\n[string \"codemode\"]:1: async and await are gone (await); no code ran\n" ++
+            "no code ran: the check before the run found it\nhint: async/await is gone: call " ++
+            "tools directly; independent calls already run in parallel.\n>    1 | await(1)",
         r.result.text,
     );
     try r.go("return signature('await')", r.opts());
@@ -2422,6 +2469,30 @@ test "codemode: bad escapes, a raw line break in a quoted string and slipped lon
             "local s=[=[x]==]\nreturn s\n",
         ),
     );
+}
+
+test "codemode streamed run: a statement that names await stops the run; the ones before ran" {
+    var r: Run = .init();
+    defer r.deinit();
+    const text = "print('one')\nprint(await(1))\n";
+    var pieces: Pieces = .{ .text = text, .ends = &.{text.len}, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    try codemode.stream_run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
+        pieces.source(),
+        r.opts(),
+        null,
+        &s,
+    );
+    const result = try codemode.stream_report(&s, r.arena.allocator(), text);
+    try testing.expect(result.failed);
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(std.mem.startsWith(u8, result.text, "one\n\n[script error]\n" ++
+        "[string \"codemode\"]:3: the streamed run stopped: async and await are gone " ++
+        "(await at line 2); lines 1-1 ran (no tool call)\nhint: async/await is gone: call " ++
+        "tools directly; independent calls already run in parallel."));
 }
 
 test "codemode streamed run: a write runs before the rest arrives; an unknown tool later stops the run" {

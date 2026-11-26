@@ -115,7 +115,24 @@ pub fn check(
     globals: value.TableId,
     tool_names: []const []const u8,
 ) Allocator.Error!?[]const u8 {
-    if (try async_problem(arena, tree)) |problem| return problem;
+    if (async_use(tree, 0)) |use| {
+        return try arena.print(
+            "[string \"codemode\"]:{d}: " ++ hint_module.NATIVE_ASYNC_ERROR ++
+                " ({s}); no code ran",
+            .{ use.line, use.what },
+        );
+    }
+    return check_names(arena, tree, objects, globals, tool_names);
+}
+
+/// `check` without the async and await refusal: a streamed run refuses those per statement.
+pub fn check_names(
+    arena: Allocator,
+    tree: *const Ast,
+    objects: *const value.Objects,
+    globals: value.TableId,
+    tool_names: []const []const u8,
+) Allocator.Error!?[]const u8 {
     const defined = try defined_of(arena, tree);
     const protected = try protected_of(arena, tree);
     const kinds = tree.nodes.items(.kind);
@@ -138,15 +155,30 @@ pub fn check(
     return null;
 }
 
-/// The compatibility handle table is not a public entry point for scripts.
-fn async_problem(arena: Allocator, tree: *const Ast) Allocator.Error!?[]const u8 {
-    for (tree.nodes.items(.kind), 0..) |kind, index| {
+/// A use of the global async or await, `_G.async` or a constant field `await`.
+pub const AsyncUse = struct {
+    what: []const u8,
+    line: i32,
+};
+
+/// The first use of async or await in the nodes from `first_node`: a script runs plain calls
+/// only, so it is refused before that code runs.
+pub fn async_use(tree: *const Ast, first_node: u32) ?AsyncUse {
+    const kinds = tree.nodes.items(.kind);
+    for (kinds[@min(first_node, kinds.len)..], first_node..) |kind, index| {
         const node = tree.full(@intCast(index));
         const name = switch (kind) {
-            .global => if (std.mem.eql(u8, tree.name_text(node.name), "async")) "async" else continue,
+            .global => name: {
+                const global = tree.name_text(node.name);
+                if (std.mem.eql(u8, global, "async")) break :name "async";
+                if (std.mem.eql(u8, global, "await")) break :name "await";
+                continue;
+            },
             .index => name: {
                 if (node.v == 0) continue;
-                if (!std.mem.eql(u8, tree.str_text(@intCast(node.v)), "async")) continue;
+                const key = tree.str_text(@intCast(node.v));
+                if (std.mem.eql(u8, key, "await")) break :name ".await";
+                if (!std.mem.eql(u8, key, "async")) continue;
                 const target = tree.full(node.a);
                 if (target.kind != .global) continue;
                 if (!std.mem.eql(u8, tree.name_text(target.name), "_G")) continue;
@@ -154,10 +186,7 @@ fn async_problem(arena: Allocator, tree: *const Ast) Allocator.Error!?[]const u8
             },
             else => continue,
         };
-        return try arena.print(
-            "[string \"codemode\"]:{d}: async and await are gone ({s}); no code ran",
-            .{ node.line, name },
-        );
+        return .{ .what = name, .line = node.line };
     }
     return null;
 }
