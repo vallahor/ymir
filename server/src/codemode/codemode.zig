@@ -3632,6 +3632,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     else if (helper == .wait_workers and runner.catalog.find("wait") != null)
         // The catalog's wait takes the ids too: it serves wait_workers{} (tools.wait{ids=...}).
         try call_catalog(ev, runner, "wait", call_json, true)
+    else if (helper == .claim)
+        return claim_without_host(ev, args_json)
     else
         return eval.throw(
             ev,
@@ -4006,6 +4008,40 @@ test "codemode wait cap: a wait gets at most what is left; the cap reads in whol
         "{\"ids\":[\"yw_a\"],\"seconds\":1}",
         try wait_within(arena, "{\"ids\":[\"yw_a\"]}", 1_000),
     );
+}
+
+/// The answer of each claimed path when no session host (and so no scheduler) serves the
+/// session, as the reference's claim_tool gives it when its scheduler ask cannot be posted.
+const NO_SCHEDULER = "the session host's worker scheduler did not answer";
+
+/// claim{} in a session with no session host: each path fails, and the run ends with the
+/// tool error of claim.
+fn claim_without_host(ev: *Eval, args_json: []const u8) LuaFailure {
+    const runner = runner_of(ev);
+    const Args = struct { paths: []const []const u8 = &.{} };
+    const args = std.json.parseFromSliceLeaky(
+        Args,
+        ev.arena,
+        args_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch Args{};
+    var text: std.ArrayList(u8) = .empty;
+    if (args.paths.len == 0) try text.appendSlice(ev.arena, "claim: which paths?");
+    for (args.paths) |path| {
+        if (text.items.len > 0) try text.append(ev.arena, '\n');
+        try text.appendSlice(ev.arena, try ev.arena.print("{s}: {s}", .{ path, NO_SCHEDULER }));
+    }
+    if (runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
+        runner.arena,
+        .{
+            .name = "claim",
+            .what = "claim",
+            .failed = true,
+            .stmt = ev.stmt_index,
+            .run = runner.top_started -| 1,
+        },
+    );
+    return tool_error(ev, "claim", text.items);
 }
 
 /// claim's result: true when the outcome is granted; else its busy lines (or its text) raise,
