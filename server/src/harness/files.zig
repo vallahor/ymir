@@ -1006,6 +1006,7 @@ pub fn read(
     write_page(
         writer,
         shown_path,
+        display(context, full),
         offset,
         clamped,
         first,
@@ -1051,6 +1052,7 @@ fn range_nav(
 fn write_page(
     w: *Io.Writer,
     shown_path: []const u8,
+    quote_by: []const u8,
     offset: u32,
     clamped: bool,
     first: u32,
@@ -1063,7 +1065,7 @@ fn write_page(
         "[offset {d} clamped: the file has {d} lines; its last lines follow]\n",
         .{ offset, total },
     );
-    try model_text.read(w, shown_path, first, total, lines);
+    try model_text.read_as(w, shown_path, quote_by, first, total, lines);
     if (long_lines > 0) try w.print(
         "[{d} long lines cut at {d} bytes; codemode read_all(path) gives the exact bytes]\n",
         .{ long_lines, LINE_BYTES_MAX },
@@ -5466,6 +5468,28 @@ test "harness files: internal byte reads return bounded pieces and the file size
     const ordinary = try fixture.call(read, "{\"path\":\".env\"}", false);
     try testing.expect(ordinary.failed);
     try testing.expectEqualStrings(ordinary.text, hidden.text);
+}
+
+test "harness files: a read under a library root quotes its path line as the absolute path" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("core/types.txt", "one\ntwo\n");
+    try fixture.put("core/a b.txt", "one\n");
+    fixture.context.library_root = fixture.context.root;
+    fixture.context.library_name = "lib";
+    fixture.context.library_handle = fixture.tmp.dir;
+    fixture.context.library_scope = .{ .context = &fixture, .check = struct {
+        fn allow(_: *anyopaque, _: std.mem.Allocator, _: []const u8) error{OutOfMemory}![]const u8 {
+            return "";
+        }
+    }.allow };
+    const plain = try fixture.call(read, "{\"path\":\"core/types.txt\"}", false);
+    try testing.expectEqualStrings("path: lib:core/types.txt\nlines: 1-2 of 2\n" ++
+        "text[2\t]{line\ttext:raw}:\n  1\tone\n  2\ttwo\n", plain.text);
+    const blank = try fixture.call(read, "{\"path\":\"core/a b.txt\"}", false);
+    try testing.expectEqualStrings("path: lib:core/a b.txt\nlines: 1-1 of 1\n" ++
+        "text[1\t]{line\ttext:raw}:\n  1\tone\n", blank.text);
 }
 
 test "harness files: the folded miss hint uses the answering line search once" {
