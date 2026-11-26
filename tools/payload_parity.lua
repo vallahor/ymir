@@ -296,6 +296,9 @@ local function run_arm(case, arm, port)
   local envs = {'/usr/bin/env', '-i', 'HOME=' .. home, 'YMIR_STATE_DIR=' .. state, PATH_ENV, 'LANG=en_US.UTF-8',
     'USER=' .. (env.get('USER') or 'payload'), 'TMPDIR=' .. base .. '/tmp', 'YMIR_TOOLS=' .. case.tools}
   if env.get('YMIR_FFF_LIB') then envs[#envs + 1] = 'YMIR_FFF_LIB=' .. env.get('YMIR_FFF_LIB') end
+  -- The reference runner finds the global layer (STATE/settings.json beside ymir.db) only through YMIR_STATE_DB;
+  -- without it the reference runs on the default settings.
+  if arm.name == 'ref' then envs[#envs + 1] = 'YMIR_STATE_DB=' .. json.encode({db = state .. '/ymir.db'}) end
   local handles, listener, fake = {}, nil, nil
   local url
   local fake_out = base .. '/requests.jsonl'
@@ -411,10 +414,11 @@ local function run_arm(case, arm, port)
       elseif st.sleep then
         wait(function() return false end, st.sleep)
       elseif st.method then
-        local p = st.params or {}
-        if p.session == '$S' then p.session = session end
+        -- A copy per arm: the case table is shared by both arms, and '$S' is each arm's own session.
+        local p = {}
+        for k, v in pairs(st.params or {}) do p[k] = v == '$S' and session or v end
         local res, e = call(st.method, p)
-        note(st.method .. ' ' .. json.encode({result = res, error = e}):sub(1, 1500))
+        note(st.method .. ' ' .. json.encode(p) .. ' ' .. json.encode({result = res, error = e}):sub(1, 1500))
       end
     end
     fs.write(base .. '/events.jsonl', table.concat(events, '\n') .. '\n')
