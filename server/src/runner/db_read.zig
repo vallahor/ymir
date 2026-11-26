@@ -132,8 +132,8 @@ fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error!Res
         error.UnregisteredFile => "not a readable SQLite file of this project or checkout",
         error.NoConversation => "that session has no conversation database",
         error.ExtraStatement => "one statement per call (split the sql, or join with a subquery)",
-        error.Authorization, error.ReadOnly => "only one SELECT or schema PRAGMA runs here; " ++
-            "no writes, ATTACH or credential reads",
+        error.Authorization, error.ReadOnly => "only one SELECT (or a read-only PRAGMA such as " ++
+            "table_info) runs here; writes, ATTACH and other pragmas are refused",
         error.Interrupted => "the query was stopped; narrow it with a LIMIT or fewer rows",
         error.SchemaTooLarge => "too many tables or columns to list",
         else => @errorName(err),
@@ -396,7 +396,9 @@ fn listed(name: []const u8, names: []const []const u8) bool {
 fn readable_table(policy: Policy, name: []const u8) bool {
     if (listed(name, DENIED_TABLES)) return false;
     if (std.ascii.startsWithIgnoreCase(name, "sqlite_")) {
-        return policy == .snapshot and listed(name, &.{ "sqlite_master", "sqlite_schema" });
+        return policy == .snapshot and listed(name, &.{
+            "sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema",
+        });
     }
     return policy != .session or listed(name, SESSION_TABLES);
 }
@@ -424,9 +426,11 @@ fn authorize(
         21, 33 => true, // SQLITE_SELECT, SQLITE_RECURSIVE
         // SQLite omits the database and column for a table-only read, such as count(*).
         // The connection has no attached sources or temporary tables at this point.
-        20 => origin == null and readable_table(policy.*, a) and
-            (std.mem.eql(u8, db_name, "main") or (database == null and b.len == 0)) and
-            readable_column(b), // SQLITE_READ
+        // A snapshot holds only the tree's rows: like the reference, any name of it reads
+        // (a CTE, a schema prefix with a comment, the temp schema).
+        20 => readable_table(policy.*, a) and readable_column(b) and
+            (policy.* == .snapshot or (origin == null and
+                (std.mem.eql(u8, db_name, "main") or (database == null and b.len == 0)))),
         31 => !listed(b, &.{ "load_extension", "readfile", "writefile", "edit", "fts3_tokenizer" }),
         // Only snapshots can expose raw schema: no source DDL or virtual tables were copied.
         19 => policy.* == .snapshot and b.len != 0 and readable_table(policy.*, b) and
@@ -485,6 +489,7 @@ fn read_db(
             "LIMIT 5\"}, or schema=true",
         .failed = true,
     };
+    if (try name_refusal(place, io, arena, args.name)) |refused| return refused;
     const target = try target_of(place, arena, args.name);
     if (args.schema and target == .project) {
         return project_schema(arena, stop, try notes.of(io, arena, args.name, target));
@@ -569,6 +574,9 @@ fn query_failure(
         .project, .planner => names_connection(failing.target) catch return failure,
     };
     defer if (failing.target == .project or failing.target == .planner) names.close();
+    if (kind == .table and (failing.target == .project or failing.target == .planner)) {
+        if (left_out(names, arena, name)) |text| return .{ .text = text, .failed = true };
+    }
     // No user statement runs after this point. Only the fixed metadata queries need access.
     if (failing.target == .session or failing.target == .external)
         names.set_authorizer(null, null) catch return failure;
@@ -583,6 +591,46 @@ fn query_failure(
         "{s}; the tables: SELECT name FROM sqlite_master WHERE type='table'",
         .{failure.text},
     ) catch return failure, .failed = true };
+}
+
+/// The refusal of a table that the file declares and the tree's snapshot leaves out, with the
+/// reference's texts (src/store/query.odin:421-422). null: not such a table.
+fn left_out(names: sqlite.Db, arena: Allocator, missing: []const u8) ?[]const u8 {
+    const dot = std.mem.findScalarLast(u8, missing, '.');
+    const table = std.mem.trim(u8, if (dot) |at| missing[at + 1 ..] else missing, " ");
+    if (std.ascii.startsWithIgnoreCase(table, "sqlite_")) return null;
+    var statement = names.prepare("SELECT 1 FROM pragma_table_list WHERE schema='main' AND " ++
+        "name=?1 COLLATE NOCASE AND type='table'") catch return null;
+    defer statement.finalize();
+    statement.bind_text(1, table) catch return null;
+    const declared = statement.step() catch return null;
+    if (!declared) return null;
+    if (listed(table, DENIED_TABLES)) return arena.print(
+        "db: {s} is not readable here (it holds credentials); query other tables or columns",
+        .{table},
+    ) catch null;
+    return arena.print("db: {s} is not readable here: it holds other sessions' data and has " ++
+        "no view of your session tree; query{{}} reads runs, events, mail, plans and the like " ++
+        "of your tree", .{table}) catch null;
+}
+
+/// The reference's refusal of a session or run id (src/agent_core/db_query.odin:52, :240): no
+/// session.db under sessions/ or runs/, or one outside the caller's tree. null: go on.
+fn name_refusal(place: Query.Place, io: std.Io, arena: Allocator, name: []const u8) Error!?Result {
+    if (name.len == 0 or std.mem.eql(u8, name, "project")) return null;
+    if (std.mem.eql(u8, name, "planner") or std.mem.eql(u8, name, "session")) return null;
+    if (std.mem.findScalar(u8, name, '/') != null or std.mem.endsWith(u8, name, ".db")) return null;
+    const local = std.fs.path.dirname(place.project.filename()) orelse return null;
+    const found = for ([_][]const u8{ "sessions", "runs" }) |folder| {
+        const path = try std.fs.path.join(arena, &.{ local, folder, name, "session.db" });
+        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
+        break true;
+    } else false;
+    if (!found) return .{ .text = try arena.print("db: no session or run \"{s}\" in {s} (names: " ++
+        "project, session, planner, an id, or a .db path)", .{ name, local }), .failed = true };
+    if (Query.valid_id(name) and try Query.tree_id(place, name)) return null;
+    return .{ .text = try arena.print("db: {s} is not of your session tree (your session and " ++
+        "its runs); its conversation is not readable here", .{name}), .failed = true };
 }
 
 /// Build the declared layout for a project or planner miss; the snapshot has fewer names.
