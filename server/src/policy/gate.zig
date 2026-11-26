@@ -1468,6 +1468,36 @@ test "policy gate: a deny row has the call, the rule and the action; a preview w
     try testing.expect(!try rows.step());
 }
 
+test "policy gate: a hard-locked write writes one floor audit row when it runs" {
+    var clock: FakeClock = .{ .wall = 7 };
+    const policy = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"deny\":\"file.read src/secret.txt\"}]}",
+    }, .{ .workspace = "/p", .project = "/p" });
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+    const seam = gate.agent_gate();
+    const refused = seam.check(.{
+        .id = "c1",
+        .name = "write",
+        .args = "{\"path\":\".git/approval-test\",\"content\":\"x\"}",
+        .number = 2,
+    }).deny;
+    try testing.expectEqualStrings("Blocked by a hard lock: writes to .git/", refused);
+    var rows = try db.prepare("SELECT call_id, tool, decision, rule, layer FROM policy_event");
+    defer rows.finalize();
+    try testing.expect(try rows.step());
+    for ([_][]const u8{ "c1/2", "write", "deny", "hard lock", "floor" }, 0..) |expected, column| {
+        try testing.expectEqualStrings(expected, rows.column_text(@intCast(column)));
+    }
+    try testing.expect(!try rows.step());
+}
+
 test "policy gate: fold file reads skip denied paths and paths that require approval" {
     var clock: FakeClock = .{};
     const policy = try Policy.load(testing.allocator, &.{
