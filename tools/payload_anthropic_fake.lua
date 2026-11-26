@@ -5,8 +5,9 @@
 -- ANSWERS is a JSON file {answers = [...], text = DEFAULT, main = TURN}: answer N goes to request N, each an object with the
 -- optional parts thinking (with signature), text and tool (with args, a JSON value or text). A request after the
 -- last answer gets DEFAULT as text. Every answer is one SSE stream with Content-Length and Connection: close.
--- OUT gets one JSON line per request: {n, answer, want, head = {request line, header lines}, body}. The fake writes
--- OUT.ready when it listens and stops when OUT.stop exists.
+-- OUT gets one JSON line per request in the order the requests came (not the order their connections closed):
+-- {n, answer, want, head = {request line, header lines}, body}. The fake writes OUT.ready when it listens and stops
+-- when OUT.stop exists.
 --
 -- The script evaluator cannot listen, so each connection is one `/usr/bin/nc -l` listener with its answer on stdin.
 -- nc writes its stdin to the connection when it accepts it, before the request comes, so the answer of a connection
@@ -82,7 +83,9 @@ local function reply(n, a)
     .. '\r\nConnection: close\r\n\r\n' .. body
 end
 
--- live: the listeners, oldest first: {h, n (answer index, 0 the default), lines, got}.
+-- live: the listeners, oldest first: {h, n (answer index, 0 the default), lines, got, seq}.
+-- The listener that bound last takes the next connection, and the loop reads the newest listener first, so the
+-- order in which the loop sees the first line of each request is the order of the connections.
 local live, records, count = {}, {}, 0
 
 local function listen(n)
@@ -121,10 +124,13 @@ local function record(e)
   for _, l in ipairs(e.lines) do
     if in_body then body[#body + 1] = l elseif l == '' then in_body = true else head[#head + 1] = l end
   end
-  count = count + 1
   body = table.concat(body, '\n')
-  records[#records + 1] = json.encode({n = count, answer = e.n, want = want_of(body), head = head, body = body})
-  fs.write(OUT, table.concat(records, '\n') .. '\n')
+  records[e.seq] = json.encode({n = e.seq, answer = e.n, want = want_of(body), head = head, body = body})
+  local lines = {}
+  for n = 1, count do
+    if records[n] then lines[#lines + 1] = records[n] end
+  end
+  fs.write(OUT, table.concat(lines, '\n') .. '\n')
 end
 
 if #answers > 0 then
@@ -146,6 +152,8 @@ while not fs.exists(stop) do
     if line then
       if not e.got then
         e.got = true
+        count = count + 1
+        e.seq = count
         advance(e)
       end
       e.lines[#e.lines + 1] = line
@@ -160,4 +168,7 @@ while not fs.exists(stop) do
     end
   end
 end
-for _, e in ipairs(live) do pcall(function() e.h:kill() end) end
+for _, e in ipairs(live) do
+  if e.got then record(e) end
+  pcall(function() e.h:kill() end)
+end
