@@ -2575,7 +2575,8 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     );
     try testing.expect(!read.failed);
     try testing.expectEqualStrings("false", read.text);
-    try testing.expectEqualStrings(make_fail ++ RUNNERS ++ "bash {\"command\":\"make\"}\n", read_calls);
+    const read_want = make_fail ++ RUNNERS ++ "bash {\"command\":\"make\"}\n";
+    try testing.expectEqualStrings(read_want, read_calls);
     // expect="fail" and "any" take the failure; expect="fail" of a step that passes is a miss.
     const fail, _ = try run_once(arena,
         \\steps{'make fail', expect='fail'}
