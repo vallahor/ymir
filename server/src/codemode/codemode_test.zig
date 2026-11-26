@@ -3167,7 +3167,7 @@ test "codemode resume: a failed run is kept; its report names the statements and
     defer slot.deinit();
     try go_kept(&r, &slot, KEPT_SCRIPT);
     try testing.expect(slot.kept != null);
-    try expect_has(r.result.text, "\nstatements: s1 line 1, s2 line 2, s3 line 3, s4 line 4\n");
+    try testing.expect(std.mem.find(u8, r.result.text, "statements:") == null);
     try expect_has(
         r.result.text,
         "\nresume: run r1 kept. If only s3 (the failed statement) must change: one call " ++
@@ -3175,13 +3175,90 @@ test "codemode resume: a failed run is kept; its report names the statements and
             "kept locals; s1-s2 do not run again and their effects stay. Keep the local names " ++
             "s3 declares.",
     );
-    try testing.expect(
-        std.mem.endsWith(
-            u8,
-            r.result.text,
-            "\nresume{run=\"r1\", oldText=[[<the wrong part of s3>]], newText=[[<its fix>]]}",
-        ),
+    try expect_has(
+        r.result.text,
+        "\nresume{run=\"r1\", oldText=[[<the wrong part of s3>]], newText=[[<its fix>]]}",
     );
+}
+
+const STOP_SCRIPT =
+    \\local a = tools.read{path="a.txt"}
+    \\local n = 1
+    \\tools.write{path="b.txt", content=a}
+    \\error("boom")
+    \\tools.write{path="c.txt", content="x" .. n}
+++ PAD;
+
+test "codemode resume: the report of a kept run names the statements not run by id" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, STOP_SCRIPT);
+    try testing.expect(r.result.failed);
+    try testing.expect(slot.kept != null);
+    try expect_has(
+        r.result.text,
+        "\nnot_run[1]{id,line,code:raw}:\n  s5,5,tools.write{path=\"c.txt\", content=\"x\" .. n}" ++
+            "\nresume: run r1 kept. If only s4 (the failed statement) must change: one call " ++
+            "resume{run=\"r1\", code=[[...]]} runs your code in place of s4, then s5 with the " ++
+            "kept locals; s1-s3 do not run again and their effects stay. Keep the local names " ++
+            "s4 declares. For a long s4, oldText=[[...]], newText=[[...]] in place of code " ++
+            "patches its text (it must match once from s4 on), so s4 is not sent again. If the " ++
+            "fix is elsewhere, send a whole script that does not repeat s1-s3. A script that " ++
+            "only reads keeps the run; one with effects drops it." ++
+            "\nresume{run=\"r1\", oldText=[[<the wrong part of s4>]], newText=[[<its fix>]]}",
+    );
+    try testing.expect(std.mem.find(u8, r.result.text, "code=[[error(\"boom\")]]") == null);
+    try testing.expect(std.mem.find(u8, r.result.text, "statements:") == null);
+    r.fake.deinit();
+    r.fake = .{ .gpa = testing.allocator };
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = n + 1]]}");
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings(
+        "write {\"content\":\"x2\",\"path\":\"c.txt\"}",
+        r.fake.calls.items[0],
+    );
+    try testing.expect(slot.kept == null);
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]]}");
+    try expect_has(
+        r.result.text,
+        "run r1 is gone (its resume ran to the end); send the whole script again",
+    );
+}
+
+test "codemode resume: a script that only reads keeps the run; one with effects drops it" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, STOP_SCRIPT);
+    try testing.expect(slot.kept != null);
+    // Reads keep the run.
+    try go_kept(&r, &slot, "local r = tools.read{path=\"a.txt\"}\nprint(r)");
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
+    // A read script that fails does not replace the kept run.
+    try go_kept(&r, &slot, "local r = tools.read{path=\"a.txt\"}\nerror(\"x\")\nprint(r)" ++ PAD);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "run r2 kept") == null);
+    try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
+    // A script with effects drops it.
+    try go_kept(&r, &slot, "text(\"other\") tools.write{path=\"z.txt\", content=\"z\"}");
+    try testing.expect(slot.kept == null);
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[]]}");
+    try testing.expect(r.result.failed);
+    try expect_has(
+        r.result.text,
+        "run r1 is gone (a later codemode call with effects dropped it); " ++
+            "send the whole script again",
+    );
+    // A tool named at run time: the write call drops it.
+    try go_kept(&r, &slot, STOP_SCRIPT);
+    try testing.expect(slot.kept != null);
+    try go_kept(&r, &slot, "local n = \"wri\" .. \"te\"\ntools[n]{path=\"d.txt\", content=\"d\"}");
+    try testing.expect(slot.kept == null);
 }
 
 test "codemode resume: a streamed run that fails is kept; resume runs the rest" {
@@ -3220,7 +3297,7 @@ test "codemode resume: the code runs in place of the failed statement with the k
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = n + 1]]}");
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(
-        "(resumed run r1 from s3: s1-s2 did not run again)\nread {\"path\":\"a.txt\"} 43",
+        "read {\"path\":\"a.txt\"} 43",
         r.result.text,
     );
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
@@ -3255,7 +3332,7 @@ test "codemode resume: a captured local keeps its cell, so a kept function still
     ++ PAD);
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[inc()]]}");
     try testing.expectEqualStrings(
-        "(resumed run r1 from s4: s1-s3 did not run again)\n33",
+        "33",
         r.result.text,
     );
 }
@@ -3284,7 +3361,7 @@ test "codemode resume: an unread outcome that stopped the run gives the insert f
     );
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[print(b.ok)]]}");
     try testing.expectEqualStrings(
-        "(resumed run r1 from s2: s1 did not run again)\nfalse\nend",
+        "false\nend",
         r.result.text,
     );
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
@@ -3320,32 +3397,39 @@ test "codemode resume: the refusals run nothing and name why" {
     defer slot.deinit();
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[x()]]}");
     try testing.expectEqualStrings(
-        "[resume refused: no code ran]\nrun r1 is gone (no run is kept); send the whole script " ++
+        "[script error]\nrun r1 is gone (no run is kept); send the whole script " ++
             "again",
         r.result.text,
     );
     try go_kept(&r, &slot, KEPT_SCRIPT);
     try go_kept(&r, &slot, "resume{run=\"r7\", code=[[x()]]}");
-    try expect_has(
+    try testing.expectEqualStrings(
+        "[script error]\nrun r7 is gone (the kept run is r1); send resume{run=\"r1\", ...} " ++
+            "or the whole script",
         r.result.text,
-        "run r7 is gone (the kept run is r1); send resume{run=\"r1\", ...} or the whole script",
     );
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]], replace=\"s9\"}");
     try expect_has(r.result.text, "resume: replace=\"s9\" is not one of s1-s4");
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[nosuch()]]}");
     try expect_has(r.result.text, "[script error: no code ran]");
     try go_kept(&r, &slot, "resume{run=\"r1\"}");
-    try expect_has(r.result.text, resume_module.RESUME_USAGE);
+    try testing.expectEqualStrings(
+        "[script error]\n" ++ resume_module.RESUME_USAGE,
+        r.result.text,
+    );
     try go_kept(&r, &slot, "print(1)\nresume{run=\"r1\", code=[[x]]}");
     try expect_has(r.result.text, resume_module.RESUME_ALONE);
     // The refused calls leave the run kept and ran no call.
     try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try go_kept(&r, &slot, "print(1)");
+    try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
+    try go_kept(&r, &slot, "tools.write{path=\"z.txt\", content=\"z\"}");
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]]}");
     try expect_has(
         r.result.text,
-        "run r1 is gone (a later codemode call dropped it); send the whole script again",
+        "run r1 is gone (a later codemode call with effects dropped it); send the whole " ++
+            "script again",
     );
 }
 

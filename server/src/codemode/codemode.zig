@@ -502,6 +502,8 @@ const Runner = struct {
     gate_line: i32 = 0,
     /// The stop at `gate_line` is a failed statement, not an outcome miss.
     gate_failed: bool = false,
+    /// The resume line of the run kept at its stop (keep_plan); "": not kept.
+    resume_text: []const u8 = "",
     /// The number of that call, for the failure summary; 0: none.
     gate_call: u32 = 0,
     /// The text of the outcome stop while the statements that hold always=true still run;
@@ -599,7 +601,7 @@ pub fn run(
     var kept: ?*resume_module.Kept = null;
     if (options.kept) |slot| {
         switch (try resume_module.form(gpa, arena, script)) {
-            .other => slot.drop(.call),
+            .other => {},
             .usage => return refusal(
                 arena,
                 resume_module.REFUSED_HEAD,
@@ -758,7 +760,7 @@ fn keep_text(kept: ?*resume_module.Kept, text: []const u8) Allocator.Error![]con
 }
 
 /// The checks and the run of a script that parses. With `kept` the run uses its memory and
-/// evaluator, and stays in the session's slot when a resume pays (keep_run).
+/// evaluator, and stays in the session's slot when a resume pays (keep_plan).
 fn run_parsed(
     gpa: Allocator,
     arena: Allocator,
@@ -775,6 +777,11 @@ fn run_parsed(
             try refusal(arena, "script error: no code ran", problems, source.len),
             &options,
         );
+    }
+    // A script with effects drops the kept run before it runs; one that only reads keeps it.
+    if (options.kept) |slot| {
+        const statements = try failure_module.statements(arena, &parser.ast, catalog);
+        if (has_effects(statements)) slot.drop(.call);
     }
     if (options.prerun) |check| {
         // The stream's text lives in the stream's memory, which ends before the result.
@@ -832,8 +839,13 @@ fn run_parsed(
         error.LuaError => unreachable,
     };
     if (runner.write_failed) return error.OutOfMemory;
-    var result = try report(&runner, try gate_end(&runner, end), source);
-    if (kept) |k| try keep_run(&runner, k, options.kept.?, end, &parser.ast, &result);
+    const gated = try gate_end(&runner, end);
+    const keep = if (kept) |k|
+        try keep_plan(&runner, k, options.kept.?, end, &parser.ast)
+    else
+        false;
+    const result = try report(&runner, gated, source);
+    if (keep) options.kept.?.put(kept.?);
     return result;
 }
 
@@ -917,7 +929,6 @@ fn resume_run(
         ready.boundary,
         k.slots,
     );
-    const id = k.id;
     helpers.rebind(
         &k.ev,
         runner.tools,
@@ -948,18 +959,12 @@ fn resume_run(
         error.LuaError => unreachable,
     };
     if (runner.write_failed) return error.OutOfMemory;
-    var result = try report(&runner, try gate_end(&runner, end), ready.source);
-    const kept_line = switch (ready.from) {
-        0 => try arena.print("(resumed run r{d} from s1)", .{id}),
-        1 => try arena.print("(resumed run r{d} from s2: s1 did not run again)", .{id}),
-        else => try arena.print(
-            "(resumed run r{d} from s{d}: s1-s{d} did not run again)",
-            .{ id, ready.from + 1, ready.from },
-        ),
-    };
-    result.text = try arena.print("{s}\n{s}", .{ kept_line, result.text });
-    try keep_run(&runner, k, slot, end, &parser.ast, &result);
-    if (slot.kept != k) {
+    const gated = try gate_end(&runner, end);
+    const keep = try keep_plan(&runner, k, slot, end, &parser.ast);
+    const result = try report(&runner, gated, ready.source);
+    if (keep) {
+        slot.put(k);
+    } else {
         k.destroy();
         slot.why = if (end == .done) .done else .stop;
     }
@@ -980,22 +985,32 @@ fn keep_refused(
     return result;
 }
 
-/// Keeps a failed run in the session's slot when a resume pays: the run ended at a script or
-/// tool error (no stop and no exit), its memory is at most KEEP_ARENA_MAX, and the failed
-/// statement with the text after it holds at least RESUME_MIN_REST bytes. The report gets the
-/// statements line and the resume line.
-fn keep_run(
+/// A statement of the script writes, runs a process or starts agents.
+fn has_effects(statements: []const failure_module.Stmt) bool {
+    for (statements) |st| {
+        if (st.effect == .write) return true;
+    }
+    return false;
+}
+
+/// Decides before the report whether a failed run stays in the session's slot (true): a
+/// resume pays when the run ended at a script or tool error (no stop and no exit), no run is
+/// kept still (a script that only reads does not replace it), its memory is at most
+/// KEEP_ARENA_MAX, and the failed statement with the text after it holds at least
+/// RESUME_MIN_REST bytes. Sets the run's stop and the report's resume line; the caller puts
+/// the run in the slot after the report.
+fn keep_plan(
     runner: *Runner,
     k: *resume_module.Kept,
     slot: *resume_module.Slot,
     end: engine.End,
     tree: *const ast_module.Ast,
-    result: *Result,
-) Allocator.Error!void {
-    if (end != .failed or runner.stop != null) return;
-    const slots = k.ev.kept_slots orelse return;
+) Allocator.Error!bool {
+    if (end != .failed or runner.stop != null) return false;
+    if (slot.kept != null) return false;
+    const slots = k.ev.kept_slots orelse return false;
     // The capacity counts the parses in the kept memory too, not only the evaluator's.
-    if (k.guard.over or k.memory.queryCapacity() > resume_module.KEEP_ARENA_MAX) return;
+    if (k.guard.over or k.memory.queryCapacity() > resume_module.KEEP_ARENA_MAX) return false;
     const spans = tree.top_spans.items;
     var point = k.ev.stmt_index;
     var at = point;
@@ -1008,11 +1023,11 @@ fn keep_run(
         // statement is the stop; after an outcome stop the next statement did not start.
         if (runner.streamed) point = if (runner.gate_failed) at else at + 1;
     }
-    if (point >= spans.len) return;
+    if (point >= spans.len) return false;
     const insert = at < point;
     // A replace keeps the run only when a statement follows the failed one.
-    if (!insert and point + 1 >= spans.len) return;
-    if (tree.source.len - spans[at].start < resume_module.RESUME_MIN_REST) return;
+    if (!insert and point + 1 >= spans.len) return false;
+    if (tree.source.len - spans[at].start < resume_module.RESUME_MIN_REST) return false;
     k.tree = tree.*;
     k.slots = slots;
     k.at = at;
@@ -1020,13 +1035,12 @@ fn keep_run(
     k.insert = insert;
     k.stamp_ms = if (runner.options.io) |io| Clock.now_ms(io) else null;
     k.id = slot.next_id();
-    const stop = try resume_module.stop_text(
+    runner.resume_text = try resume_module.stop_text(
         runner.arena,
         tree,
         .{ .id = k.id, .at = at, .point = point, .insert = insert },
     );
-    result.text = try runner.arena.print("{s}\n{s}", .{ result.text, stop });
-    slot.put(k);
+    return true;
 }
 
 /// A streamed run that ended at a syntax error before any statement ran, on a source that the
@@ -1417,19 +1431,24 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
                 try failure_module.statements(arena, &parser.ast, runner.catalog);
         }
     }
-    var result = try report(runner, try gate_end(runner, s.end.end), source);
-    const k = s.kept orelse return result;
+    const gated = try gate_end(runner, s.end.end);
+    const kept = s.kept;
     s.kept = null;
-    const slot = runner.options.kept.?;
-    slot.drop(.call);
-    defer if (slot.kept != k) k.destroy();
-    if (!parsed or s.end.syntax_error) return result;
-    // The kept tree lives in the kept memory, as a whole run's parse does.
-    var kept_parser: Parser = undefined;
-    kept_parser.init(k.memory.allocator());
-    if (try kept_parser.parse(try keep_text(k, source), .{})) {
-        try keep_run(runner, k, slot, s.end.end, &kept_parser.ast, &result);
+    defer if (kept) |k| if (runner.options.kept.?.kept != k) k.destroy();
+    var keep = false;
+    if (kept) |k| {
+        if (parsed and !s.end.syntax_error) {
+            // The kept tree lives in the kept memory, as a whole run's parse does.
+            var kept_parser: Parser = undefined;
+            kept_parser.init(k.memory.allocator());
+            if (try kept_parser.parse(try keep_text(k, source), .{})) {
+                const slot = runner.options.kept.?;
+                keep = try keep_plan(runner, k, slot, s.end.end, &kept_parser.ast);
+            }
+        }
     }
+    const result = try report(runner, gated, source);
+    if (keep) runner.options.kept.?.put(kept.?);
     return result;
 }
 
@@ -4280,6 +4299,12 @@ fn start_catalog(
             return .{ .refused = .{ .text = refused, .failed = true } };
         }
     }
+    // A call with effects drops the kept run (a tool the script names at run time too).
+    if (runner.options.kept) |slot| {
+        for (runner.tools) |tool| {
+            if (std.mem.eql(u8, tool.name, name)) slot.on_call(tool.effect);
+        }
+    }
     if (!runner.effect_ran) {
         for (runner.options.prefetched) |*call| {
             if (call.used or !std.mem.eql(u8, call.name, name)) continue;
@@ -4971,7 +4996,9 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
         }
         if (st.always and std.mem.findScalar(u32, runner.top_ran.items, @intCast(index)) != null)
             continue;
-        try not_run.append(runner.arena, st);
+        var row = st;
+        if (runner.resume_text.len > 0) row.id = @intCast(index + 1);
+        try not_run.append(runner.arena, row);
     }
     return .{
         .failed = failed,
@@ -4979,6 +5006,7 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
         .not_run = not_run.items,
         .stopped = stmts[at].line,
         .edited = edited.items,
+        .resume_text = runner.resume_text,
     };
 }
 
@@ -5184,6 +5212,9 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
                     RAN_MAX,
                 );
                 if (!syntax and not_run.len > 0) try w.print(arena, "\n{s}", .{not_run});
+                if (runner.resume_text.len > 0) {
+                    try w.print(arena, "\n{s}", .{runner.resume_text});
+                }
             }
         },
         .stopped => {
