@@ -2014,6 +2014,30 @@ test "lsp scout: several installed servers give no server until lsp keeps one" {
     try testing.expect(std.mem.find(u8, confirmed.details_json, client_module.SCOUT_AMBIGUOUS) == null);
 }
 
+// The reference (a0301b53d, scout_relations_in) asks the server only at the name on the given
+// line: "Scout never follows that guess". A line without the name gives no relation.
+test "lsp scout: a line without the name asks nothing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const request: client_module.Request = .{
+        .kind = .definition,
+        .path = "z.zig",
+        .line = 3,
+        .symbol = "alpha",
+        .route = .scout,
+    };
+    const scout = try fixture.ask(request);
+    try testing.expect(!scout.failed);
+    try testing.expectEqual(client_module.Source.server, scout.source);
+    try testing.expectEqual(@as(usize, 0), scout.items.len);
+    var navigate = request;
+    navigate.route = .navigate;
+    const guessed = try fixture.ask(navigate);
+    try testing.expect(guessed.items.len > 0);
+}
+
 /// The bounds after each semantic detail of a scout references query.
 const BOUNDS = "; rejected targets 0; omitted returned targets 0; bounds: 2 seeds, 4 requests, " ++
     "8 targets/request, 4 edges; unqueried relations unknown";
