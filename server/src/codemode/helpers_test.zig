@@ -2807,9 +2807,15 @@ test "codemode helpers: parallel is an unknown name: discovery matches any unkno
     }
 }
 
-test "codemode helpers: await is an unknown name; outcome" {
+test "codemode helpers: a script that names await is refused before the run; outcome" {
     try expect_cases(&.{
-        .{ .source = "return type(await)..' '..type(_G.await)", .text = "nil nil" },
+        .{
+            .source = "return type(await)..' '..type(_G.await)",
+            .text = "[script error]\n[string \"codemode\"]:1: async and await are gone (await); " ++
+                "no code ran\nno code ran: the check before the run found it\nhint: async/await " ++
+                "is gone: call tools directly; independent calls already run in parallel.\n" ++
+                ">    1 | return type(await)..' '..type(_G.await)",
+        },
         .{ .source = "return tostring(outcome())", .text = "nil" },
         .{ .source = "tools.bash{command='make'} return outcome().exit", .text = "0" },
         .{
@@ -2879,8 +2885,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "done",
         "report",
         "decide",
-        "ask_user",
-        "consult",
         "backlog",
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

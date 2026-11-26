@@ -209,6 +209,10 @@ const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "consult", "consult" },
     .{ "done", "done" },
     .{ "report", "report" },
+    .{ "plan_create", "plan_create" },
+    .{ "step_done", "step_done" },
+    .{ "decision", "decision" },
+    .{ "decide", "decide" },
     .{ "git", "git_state" },
     .{ "git_data", "git_state" },
     .{ "replace_all", "replace_all" },
@@ -266,6 +270,7 @@ pub fn prerun(
             .args = literal.args,
             .id = call_id,
             .runs = runs,
+            .helper = !literal.native,
         };
         // The same entry as the per-call gate: the inline-code refusal comes first.
         const outcome =

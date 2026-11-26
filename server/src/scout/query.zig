@@ -1485,12 +1485,21 @@ fn range_cost(r: Range) u32 {
     return @intCast(r.text.len + r.name.len + 30 + lines * (digits(r.last) + 10));
 }
 
-fn header_cost(r: *const QueryResult) u32 {
-    var used: usize = r.id.len + 120;
+/// The bytes of `focus` as an absolute path: the reference keeps scan paths absolute and
+/// charges the focus before it is shown relative.
+fn focus_bytes(focus: []const u8, checkout: []const u8) usize {
+    if (focus.len == 0 or checkout.len == 0 or std.fs.path.isAbsolute(focus)) return focus.len;
+    const base = std.mem.trimEnd(u8, checkout, "/");
+    if (std.mem.eql(u8, focus, ".")) return base.len;
+    return base.len + 1 + focus.len;
+}
+
+fn header_cost(r: *const QueryResult, checkout: []const u8) u32 {
+    var used: usize = r.id.len + @tagName(r.status).len + 120;
     for (r.rest.items[0..@min(r.rest.items.len, REST_MAX)]) |f| used += f.path.len + 8;
     for (r.unsearched.items) |u| used += u.path.len + 16;
     for (r.tests.items) |f| used += f.path.len + 8;
-    used += r.focus.len + r.id.len + 200; // the stop line's runnable call
+    used += focus_bytes(r.focus, checkout) + r.id.len + 200; // the stop line's runnable call
     return @intCast(used);
 }
 
@@ -1498,8 +1507,15 @@ fn header_cost(r: *const QueryResult) u32 {
 /// `room`, so work done returns rows when one fits. A row is a file for orient and files, a
 /// symbol for symbols and a line for occurrences; other ops fit whole or not at all. Returns the
 /// bytes used.
-fn fit(arena: Allocator, r: *QueryResult, offset: u32, share: u32, room: u32) Allocator.Error!u32 {
-    var used = header_cost(r);
+fn fit(
+    arena: Allocator,
+    r: *QueryResult,
+    offset: u32,
+    share: u32,
+    room: u32,
+    checkout: []const u8,
+) Allocator.Error!u32 {
+    var used = header_cost(r, checkout);
     const op = r.op;
     const by_rows = op == .symbols or op == .occurrences;
     const paged = by_rows or op == .orient or op == .files;
@@ -1872,7 +1888,7 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
         var result = try run_query(scan, q, sources, packet.queries.items, full);
         const room = half -| text_used;
         const left: u32 = @intCast(request.queries.len - index);
-        text_used += try fit(arena, &result, q.offset, room / left, room);
+        text_used += try fit(arena, &result, q.offset, room / left, room, scan.tree.checkout);
         if (q.op == .occurrences) try rest_past(arena, &result, q.offset);
         try packet.queries.append(arena, result);
         packet.partial = packet.partial or result.partial;
@@ -1890,4 +1906,18 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
         .tree = scan.tree,
         .file_bytes_max = scan.bounds.file_bytes_max,
     };
+}
+
+test "scout query: the header cost counts the status and the focus as an absolute path" {
+    // The rendered bytes the reference reserves: id, status and 120, then the focus as the scan
+    // holds it (an absolute path), the id and 200 for the stop line's call.
+    var result: QueryResult = .{ .id = "c", .op = .body, .focus = "src/agent" };
+    try std.testing.expectEqual(1 + 2 + 120 + 17 + 1 + 200, header_cost(&result, "/w/repo"));
+    result.focus = ".";
+    result.status = .ambiguous;
+    try std.testing.expectEqual(1 + 9 + 120 + 7 + 1 + 200, header_cost(&result, "/w/repo"));
+    result.focus = "/lib/x";
+    try std.testing.expectEqual(1 + 9 + 120 + 6 + 1 + 200, header_cost(&result, "/w/repo"));
+    result.focus = "";
+    try std.testing.expectEqual(1 + 9 + 120 + 1 + 200, header_cost(&result, "/w/repo"));
 }

@@ -355,6 +355,7 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
             .lesson_store,
             .proc_stack,
             .worker_look,
+            .coord,
             => false,
             else => true,
         };
@@ -2074,4 +2075,17 @@ test "coordination tools: the nested TOOL_CATALOG entry of plan, worker, msg and
         worker.schema_json,
         "default true in a git checkout with a commit, false with of",
     ) != null);
+}
+
+test "workers tools: coord is a listed tool with the reference description and schema" {
+    const found = for (Coordinator.TOOLS) |tool| {
+        if (std.mem.eql(u8, tool.name, "coord")) break tool;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(found.listed);
+    try std.testing.expect(!found.strict);
+    try std.testing.expectEqualStrings("Data side of the plan{}, start{}, close{}, review{}, " ++
+        "msg{} and worker{} helpers: JSON with text. Use the helpers.", found.description);
+    try std.testing.expectEqualStrings("{\"type\":\"object\",\"required\":[\"verb\"]," ++
+        "\"properties\":{\"verb\":{\"type\":\"string\",\"enum\":[\"plan\",\"start\",\"close\"," ++
+        "\"review\",\"msg\",\"worker\"]}}}", found.schema_json);
 }

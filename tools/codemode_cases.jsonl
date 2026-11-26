@@ -673,3 +673,16 @@
 {"code":"local items = {'a', 'b'}\nlocal first = items[0]\ntext(first:upper())","field":"","form":"error","helper":"slip","id":"err/slip/list-from-0"}
 {"code":"edit_files({paths={'g1.ts', x='g2.ts'}, steps={{find='a', with='b'}}})","field":"","form":"error","helper":"edit_files","id":"err/edit_files/paths-mixed"}
 {"code":"edit_files({paths=5, steps={{find='a', with='b'}}})","field":"","form":"error","helper":"edit_files","id":"err/edit_files/paths-number"}
+{"code":"local ok, e = pcall(tools.coord, {verb=\"nope\"})\ntext(tostring(ok)..\" \"..tostring(e))","id":"catalog/coord_verb"}
+{"code":"text(type(consult))","field":"","form":"probe","helper":"consult","id":"global/type-consult","tree":{"a.txt":"a\n"}}
+{"code":"text(type(decisions))","field":"","form":"probe","helper":"decisions","id":"global/type-decisions","tree":{"a.txt":"a\n"}}
+{"code":"text(type(ask_user))","field":"","form":"probe","helper":"ask_user","id":"global/type-ask_user","tree":{"a.txt":"a\n"}}
+{"code":"text(type(checkpoint))","field":"","form":"probe","helper":"checkpoint","id":"global/type-checkpoint","tree":{"a.txt":"a\n"}}
+{"code":"text(type(rewind))","field":"","form":"probe","helper":"rewind","id":"global/type-rewind","tree":{"a.txt":"a\n"}}
+{"code":"text(type(read_link))","field":"","form":"probe","helper":"read_link","id":"global/type-read_link","tree":{"a.txt":"a\n"}}
+{"code":"text(type(skill))","field":"","form":"probe","helper":"skill","id":"global/type-skill","tree":{"a.txt":"a\n"}}
+{"code":"text(consult{question='q',handoff='h'})","field":"","form":"probe","helper":"consult","id":"global/call-consult","tree":{"a.txt":"a\n"}}
+{"code":"text(ask_user{question='q'})","field":"","form":"probe","helper":"ask_user","id":"global/call-ask_user","tree":{"a.txt":"a\n"}}
+{"code":"text(await(1))","field":"","form":"probe","helper":"await","id":"global/call-await","tree":{"a.txt":"a\n"}}
+{"code":"text(type(_G.async))","field":"","form":"probe","helper":"async","id":"global/type-async","tree":{"a.txt":"a\n"}}
+{"code":"local await = function(x) return x end text(await('ok'))","field":"","form":"probe","helper":"await","id":"global/local-await","tree":{"a.txt":"a\n"}}
