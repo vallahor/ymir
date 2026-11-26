@@ -7810,6 +7810,8 @@ const CoordinationRig = struct {
     layout: paths.StateLayout,
     session_id: []const u8,
     bash: []const u8,
+    /// Not empty: the session's policy layer, and the policy gate checks each call.
+    policy: []const u8,
     coordination: Coordination,
 
     /// The coordination of worker run `run_row`.
@@ -7838,6 +7840,7 @@ const CoordinationRig = struct {
         };
         rig.session_id = run_row.id;
         rig.bash = "";
+        rig.policy = "";
         if (!try open_coordination(
             &rig.coordination,
             testing.allocator,
@@ -7885,18 +7888,30 @@ const CoordinationRig = struct {
         const fake = @import("../providers/fake.zig");
         const arena = rig.arena_state.allocator();
         var stack = settings_layers.empty_stack();
+        var members: [2]settings_layers.Member = undefined;
+        var member_count: usize = 0;
         // The shell test uses a private tree and needs no host sandbox capabilities.
-        if (rig.bash.len > 0) stack.set(.session, .{ .members = &.{
-            .{ .key = "sandbox", .value = "\"off\"" },
-        } });
+        if (rig.bash.len > 0) {
+            members[member_count] = .{ .key = "sandbox", .value = "\"off\"" };
+            member_count += 1;
+        }
+        if (rig.policy.len > 0) {
+            members[member_count] = .{ .key = "policy", .value = rig.policy };
+            member_count += 1;
+        }
+        if (member_count > 0) stack.set(.session, .{ .members = members[0..member_count] });
         const roots: PolicyGate.Roots = .{
             .home = rig.home,
             .project = rig.root,
             .workspace = rig.root,
             .tmp = rig.base,
         };
-        var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .worker, null);
-        defer policy.deinit();
+        const loaded = try PolicyGate.load_settings(gpa, &stack, roots, null, .worker, null);
+        var gate: PolicyGate = .init(gpa, io, loaded, .worker, rig.system_clock.clock());
+        defer gate.deinit();
+        gate.roots = roots;
+        // As a coordinated session runner: the policy reads the run rows (a msg resume).
+        if (rig.policy.len > 0) gate.runs = rig.coordination.policy_runs();
         var session_tools: SessionTools = undefined;
         try session_tools.start(gpa, io, rig.system_clock.clock(), arena, .{
             .tree_trusted = true,
@@ -7904,7 +7919,7 @@ const CoordinationRig = struct {
             .home = rig.home,
             .temp = rig.base,
             .env = &.{"PATH=/usr/bin:/bin"},
-            .policy = &policy,
+            .policy = &gate.policy,
             .stack = &stack,
             .spill_dir = try std.fs.path.join(arena, &.{ rig.base, "spill" }),
             .spill_run = 1,
@@ -7933,7 +7948,7 @@ const CoordinationRig = struct {
             .clock = rig.system_clock.clock(),
             .harness = &session_tools.harness,
             .mcp_set = &mcp_set,
-            .gate = .none,
+            .gate = if (rig.policy.len > 0) gate.agent_gate() else .none,
             .root = rig.root,
             .grammar_root = try std.fs.path.join(arena, &.{ rig.home, ".ymir", GRAMMARS_FOLDER }),
             .env = &.{"PATH=/usr/bin:/bin"},
@@ -7942,6 +7957,7 @@ const CoordinationRig = struct {
             .session = rig.session_id,
             .coordination = &rig.coordination,
             .checks = checks,
+            .policy = if (rig.policy.len > 0) &gate else null,
         });
         defer session_catalog.deinit();
 
@@ -9413,6 +9429,178 @@ test "runner process: case 35 control refusals and the worker brief" {
     errdefer std.debug.print("{s}\n", .{output.text});
     try std.testing.expect(!output.failed);
     try std.testing.expect(std.mem.startsWith(u8, output.text, "checked"));
+}
+
+test "runner process: a helper call with computed arguments meets the policy when it runs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    rig.policy = "{\"rules\":[{\"deny\":\"spawn * model=p/denied *\"}," ++
+        "{\"deny\":\"signal yw_a\"}]}";
+    try worker_db.run_put(rig.coordination.db, testing.allocator, &.{
+        .id = "yw_1",
+        .parent = "sup:s_1",
+        .state = .running,
+        .task = "look",
+    }, "s_1", null);
+    // An ended child of the caller: a msg to it resumes it with its own model.
+    try worker_db.run_put(rig.coordination.db, testing.allocator, &.{
+        .id = "yw_a",
+        .parent = "yw_1",
+        .state = .done,
+        .task = "fix",
+        .model = "p/denied",
+    }, "s_1", null);
+    // The pre-run check cannot read these arguments: the check when each call runs holds them.
+    // Each call is its own script, so that each refusal text shows in its own result.
+    const call =
+        \\local function call(f, a)
+        \\  local ok, e = pcall(f, a)
+        \\  return tostring(ok) .. ' ' .. tostring(e)
+        \\end
+        \\
+    ;
+    const spawn_denied = "false Blocked by the session policy rule " ++
+        "\"deny spawn * model=p/denied *\".";
+    const cases = [_]struct { script: []const u8, text: []const u8 }{
+        .{
+            .script = call ++ "local t = {title='t', steps={{title='a', task='x', " ++
+                "model='p/denied'}}}\nreturn call(plan, t)",
+            .text = spawn_denied,
+        },
+        .{
+            .script = call ++ "local p = plan\nreturn call(p, {title='t2', " ++
+                "steps={{title='b', task='y', model='p/denied'}}})",
+            .text = spawn_denied,
+        },
+        .{
+            .script = call ++ "local s = {task='x', name='a test run', model='p/denied', " ++
+                "scout_skip='a test'}\nreturn call(start, s)",
+            .text = spawn_denied,
+        },
+        .{
+            .script = call ++ "local w = {id='yw_a', cancel=true}\nreturn call(worker, w)",
+            .text = "false Blocked by the session policy rule \"deny signal yw_a\".",
+        },
+        .{
+            .script = call ++ "local m = {to='yw_a', text='go on'}\nreturn call(msg, m)",
+            .text = spawn_denied,
+        },
+    };
+    var scripts: [cases.len][]const u8 = undefined;
+    for (&scripts, cases) |*script, case| script.* = case.script;
+    var outputs: [cases.len]CoordinationRig.Output = undefined;
+    try rig.run_scripts(&scripts, &outputs);
+    for (cases, outputs) |case, output| {
+        errdefer std.debug.print("{s}\n=> {s}\n", .{ case.script, output.text });
+        try testing.expect(!output.failed);
+        // The script's result; a trace of the refused call may follow it.
+        const shown = std.mem.cut(u8, output.text, "\n\ntrace[");
+        try testing.expectEqualStrings(case.text, if (shown) |parts| parts[0] else output.text);
+    }
+    // No call took effect: no plan, and no spawn, cancel, resume or mail request to the host.
+    const counts = [_]struct { db: @TypeOf(rig.coordination.db), sql: [:0]const u8 }{
+        .{ .db = rig.coordination.planner_db, .sql = "SELECT count(*) FROM plan" },
+        .{ .db = rig.coordination.db, .sql = "SELECT count(*) FROM request" },
+    };
+    for (counts) |count| {
+        var statement = try count.db.prepare(count.sql);
+        defer statement.finalize();
+        _ = try statement.step();
+        try testing.expectEqual(@as(i64, 0), statement.column_int(0));
+    }
+}
+
+test "runner process: plan_create, decision, step_done and decide meet the policy" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    try worker_db.run_put(rig.coordination.db, testing.allocator, &.{
+        .id = "yw_1",
+        .parent = "sup:s_1",
+        .state = .running,
+        .task = "look",
+    }, "s_1", null);
+    // Plan 1: a step_done closes its step and a decision goes there when no check refuses.
+    const steps = [_]planner.StepIn{ .{ .title = "a" }, .{ .title = "b" } };
+    const planner_db = rig.coordination.planner_db;
+    const made = try planner.create(planner_db, rig.root, "s_1", "p", "", &steps, 1);
+    try testing.expectEqual(@as(i64, 1), made.ok);
+    rig.policy = "{\"rules\":[{\"deny\":\"plan create\"},{\"deny\":\"plan close\"}," ++
+        "{\"deny\":\"plan decide\"}]}";
+    const call =
+        \\local function call(f, a)
+        \\  local ok, e = pcall(f, a)
+        \\  return tostring(ok) .. ' ' .. tostring(e)
+        \\end
+        \\
+    ;
+    const blocked = "Blocked by the session policy rule \"deny plan ";
+    const refused = "[script error]\nRefused before the script ran (no call ran): its ";
+    const cases = [_]struct { script: []const u8, text: []const u8 }{
+        // The pre-run check cannot read a table variable: the check when the call runs holds it.
+        .{
+            .script = call ++ "local t = {title='t', steps={'a'}}\nreturn call(plan_create, t)",
+            .text = "false " ++ blocked ++ "create\".",
+        },
+        .{
+            .script = call ++ "local s = {step=1, plan=1}\nreturn call(step_done, s)",
+            .text = "false " ++ blocked ++ "close\".",
+        },
+        .{
+            .script = call ++ "local d = {what='w', why='y', evidence='e', plan=1}\n" ++
+                "return call(decision, d)",
+            .text = "false " ++ blocked ++ "decide\".",
+        },
+        .{
+            .script = call ++ "local d = {what='w', why='y', evidence='e', plan=1}\n" ++
+                "return call(decide, d)",
+            .text = "false " ++ blocked ++ "decide\".",
+        },
+        // A literal call is refused before the script runs.
+        .{
+            .script = "plan_create{title='t', steps={'a'}}",
+            .text = refused ++ "plan_create{...} call. " ++ blocked ++ "create\".",
+        },
+        .{
+            .script = "step_done{step=1, plan=1}",
+            .text = refused ++ "step_done{...} call. " ++ blocked ++ "close\".",
+        },
+        .{
+            .script = "decision{what='w', why='y', evidence='e', plan=1}",
+            .text = refused ++ "decision{...} call. " ++ blocked ++ "decide\".",
+        },
+        .{
+            .script = "decide{what='w', why='y', evidence='e', plan=1}",
+            .text = refused ++ "decide{...} call. " ++ blocked ++ "decide\".",
+        },
+    };
+    var scripts: [cases.len][]const u8 = undefined;
+    for (&scripts, cases) |*script, case| script.* = case.script;
+    var outputs: [cases.len]CoordinationRig.Output = undefined;
+    try rig.run_scripts(&scripts, &outputs);
+    for (cases, outputs) |case, output| {
+        errdefer std.debug.print("{s}\n=> {s}\n", .{ case.script, output.text });
+        // The script's result; a trace of the refused call may follow it.
+        const shown = std.mem.cut(u8, output.text, "\n\ntrace[");
+        try testing.expectEqualStrings(case.text, if (shown) |parts| parts[0] else output.text);
+    }
+    // No call took effect: one plan, no step done, no decision.
+    const counts = [_]struct { sql: [:0]const u8, count: i64 }{
+        .{ .sql = "SELECT count(*) FROM plan", .count = 1 },
+        .{ .sql = "SELECT count(*) FROM step WHERE state = 'done'", .count = 0 },
+        .{ .sql = "SELECT count(*) FROM decision", .count = 0 },
+    };
+    for (counts) |count| {
+        var statement = try rig.coordination.planner_db.prepare(count.sql);
+        defer statement.finalize();
+        _ = try statement.step();
+        try testing.expectEqual(count.count, statement.column_int(0));
+    }
 }
 
 test "runner process: a worker records a plan decision, reads prior answers and refuses a card" {

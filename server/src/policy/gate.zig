@@ -2286,6 +2286,48 @@ test "policy_prerun: literal denies refuse the script; an ask does not, in a wor
     try testing.expectEqualStrings("", try worker.prerun(arena, &.{pack}, "script-5"));
 }
 
+test "policy_prerun: a helper call is checked by the helper it is, whatever its action" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const pol = "{\"rules\":[{\"deny\":\"spawn * model=p/denied *\"},{\"deny\":\"signal yw_a\"}]}";
+    var gate = try fixture_gate(&.{ null, null, pol }, .main, &clock);
+    defer gate.deinit();
+    const steps = "\"title\":\"t\",\"steps\":[{\"title\":\"a\",\"task\":\"x\",\"model\":\"p/denied\"}]}";
+    const Pair = struct { name: []const u8, plain: []const u8, with_action: []const u8 };
+    const pairs = [_]Pair{
+        .{ .name = "plan", .plain = "{" ++ steps, .with_action = "{\"action\":\"show\"," ++ steps },
+        .{
+            .name = "worker",
+            .plain = "{\"id\":\"yw_a\",\"cancel\":true}",
+            .with_action = "{\"action\":\"status\",\"id\":\"yw_a\",\"cancel\":true}",
+        },
+    };
+    for (pairs) |pair| {
+        const plain = try gate.prerun(arena, &.{.{
+            .name = pair.name,
+            .native = false,
+            .args = pair.plain,
+            .line = 1,
+        }}, "script-1");
+        const with_action = try gate.prerun(arena, &.{.{
+            .name = pair.name,
+            .native = false,
+            .args = pair.with_action,
+            .line = 1,
+        }}, "script-2");
+        const head = try std.mem.concat(arena, u8, &.{
+            prerun_module.REFUSED,
+            " its ",
+            pair.name,
+            "{...} call.",
+        });
+        try testing.expect(std.mem.startsWith(u8, plain, head));
+        try testing.expectEqualStrings(plain, with_action);
+    }
+}
+
 test "policy gate: the mode's ask has no rule line; what is command, else path, else the arguments" {
     var clock: FakeClock = .{ .wall = 5 };
     var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = "/p", .project = "/p" });

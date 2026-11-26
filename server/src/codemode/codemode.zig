@@ -1641,6 +1641,53 @@ pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     return refused;
 }
 
+/// A coordination helper with effects meets the gate with its real arguments before it runs: the
+/// six coordination verbs as tools.coord{verb, fields}; plan_create, step_done and decision as the
+/// plan tool call they make (tools.plan{action, fields}); the other helpers that act as the tool
+/// of their name. The refusal text, or null when the call may go on.
+fn coordination_refusal(
+    ev: *Eval,
+    helper: helpers.Helper,
+    args_json: []const u8,
+) LuaFailure!?[]const u8 {
+    const runner = runner_of(ev);
+    const gate = runner.options.gate orelse return null;
+    const name: []const u8, const args: []const u8 = switch (helper) {
+        .plan, .start, .close, .review, .msg, .worker => .{ "coord", try fields_after(
+            ev.arena,
+            try ev.arena.print("\"verb\":\"{t}\"", .{helper}),
+            args_json,
+        ) },
+        .plan_create => .{ "plan", try fields_after(ev.arena, "\"action\":\"create\"", args_json) },
+        .step_done => .{
+            "plan",
+            try fields_after(ev.arena, "\"action\":\"step\",\"state\":\"done\"", args_json),
+        },
+        .decision => .{ "plan", try fields_after(ev.arena, "\"action\":\"decide\"", args_json) },
+        .worker_start, .consult, .done, .report, .decide => .{ @tagName(helper), args_json },
+        else => return null,
+    };
+    // Time spent waiting for permission is not script execution time.
+    const before = runner.clock.mark();
+    const refused = try gate.check(gate.context, ev.arena, name, args, 0);
+    runner.clock.add_gate_wait(before);
+    if (refused.len == 0) return null;
+    runner.gate_refused = true;
+    return refused;
+}
+
+/// The object `args_json` with the members `head` first.
+fn fields_after(
+    arena: std.mem.Allocator,
+    head: []const u8,
+    args_json: []const u8,
+) error{OutOfMemory}![]const u8 {
+    if (args_json.len > 2 and args_json[0] == '{') {
+        return arena.print("{{{s},{s}", .{ head, args_json[1..] });
+    }
+    return arena.print("{{{s}}}", .{head});
+}
+
 pub const GitPlace = union(enum) { git: git_report.DirectGit, refused: []const u8 };
 
 /// Direct git launches in the session's folder, or in `dir` (absolute, or under the session's
@@ -3754,6 +3801,12 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             ));
         }
         call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
+    }
+    // The pre-run check reads only literal arguments: a computed one meets the gate here.
+    if (runner.options.coordination != null) {
+        if (try coordination_refusal(ev, helper, call_json)) |refused| {
+            return eval.throw(ev, refused);
+        }
     }
     const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);

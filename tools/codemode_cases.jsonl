@@ -673,3 +673,4 @@
 {"code":"local items = {'a', 'b'}\nlocal first = items[0]\ntext(first:upper())","field":"","form":"error","helper":"slip","id":"err/slip/list-from-0"}
 {"code":"edit_files({paths={'g1.ts', x='g2.ts'}, steps={{find='a', with='b'}}})","field":"","form":"error","helper":"edit_files","id":"err/edit_files/paths-mixed"}
 {"code":"edit_files({paths=5, steps={{find='a', with='b'}}})","field":"","form":"error","helper":"edit_files","id":"err/edit_files/paths-number"}
+{"code":"local ok, e = pcall(tools.coord, {verb=\"nope\"})\ntext(tostring(ok)..\" \"..tostring(e))","id":"catalog/coord_verb"}
