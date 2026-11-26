@@ -118,7 +118,9 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
     .cpp = .{
         .language = tree_sitter_cpp,
         .outline = @embedFile("queries/cpp/outline.scm"),
-        .extensions = &.{ "cc", "cpp", "cxx", "hpp", "hh", "hxx" },
+        .extensions = &.{
+            "cc", "cpp", "cxx", "c++", "hpp", "hh", "hxx", "h++", "ipp", "tpp", "inl",
+        },
         .highlights = @embedFile("grammar_cpp_highlights"),
     },
     .java = .{
@@ -130,25 +132,27 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
     .csharp = .{
         .language = tree_sitter_c_sharp,
         .outline = @embedFile("queries/csharp/outline.scm"),
-        .extensions = &.{"cs"},
+        .extensions = &.{ "cs", "csx" },
         .highlights = @embedFile("grammar_csharp_highlights"),
     },
     .ruby = .{
         .language = tree_sitter_ruby,
         .outline = @embedFile("queries/ruby/outline.scm"),
-        .extensions = &.{ "rb", "rake", "gemspec" },
+        .extensions = &.{
+            "rb", "rbi", "rake", "ru", "thor", "gemspec", "jbuilder", "rabl", "rxml", "builder",
+        },
         .highlights = @embedFile("grammar_ruby_highlights"),
     },
     .php = .{
         .language = tree_sitter_php,
         .outline = @embedFile("queries/php/outline.scm"),
-        .extensions = &.{"php"},
+        .extensions = &.{ "php", "phtml", "phpt" },
         .highlights = @embedFile("grammar_php_highlights"),
     },
     .zig = .{
         .language = tree_sitter_zig,
         .outline = @embedFile("queries/zig/outline.scm"),
-        .extensions = &.{"zig"},
+        .extensions = &.{ "zig", "zon" },
         .highlights = @embedFile("grammar_zig_highlights"),
         .precedence = .last,
     },
@@ -179,13 +183,13 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
     .python = .{
         .language = tree_sitter_python,
         .outline = @embedFile("queries/python/outline.scm"),
-        .extensions = &.{ "py", "pyi" },
+        .extensions = &.{ "py", "pyi", "pyw" },
         .highlights = @embedFile("grammar_python_highlights"),
     },
     .json = .{
         .language = tree_sitter_json,
         .outline = @embedFile("queries/json/outline.scm"),
-        .extensions = &.{"json"},
+        .extensions = &.{ "json", "jsonc", "json5", "jsonl", "ndjson", "geojson" },
         .highlights = @embedFile("grammar_json_highlights"),
     },
     .markdown = .{
@@ -867,6 +871,14 @@ test "syntax grammars: ids, extensions and node kinds" {
     try testing.expectEqual(Known{ .builtin = .odin }, known_of_extension("odin").?);
     try testing.expectEqual(Known{ .builtin = .c }, known_of_extension("H").?);
     try testing.expectEqual(Known{ .builtin = .json }, known_of_extension("json").?);
+    try testing.expectEqual(Known{ .builtin = .json }, known_of_extension("jsonl").?);
+    // The extensions of the reference (a0301b53d, languages.json), one per grammar group.
+    try testing.expectEqual(Known{ .builtin = .cpp }, known_of_extension("inl").?);
+    try testing.expectEqual(Known{ .builtin = .csharp }, known_of_extension("csx").?);
+    try testing.expectEqual(Known{ .builtin = .ruby }, known_of_extension("jbuilder").?);
+    try testing.expectEqual(Known{ .builtin = .php }, known_of_extension("phtml").?);
+    try testing.expectEqual(Known{ .builtin = .zig }, known_of_extension("zon").?);
+    try testing.expectEqual(Known{ .builtin = .python }, known_of_extension("pyw").?);
     try testing.expectEqual(Known{ .builtin = .markdown }, known_of_extension("md").?);
     try testing.expectEqual(Known{ .builtin = .bash }, known_of_extension("sh").?);
     try testing.expectEqual(Known{ .builtin = .bash }, known_of_extension("bashrc").?);

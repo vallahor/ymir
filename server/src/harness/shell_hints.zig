@@ -193,6 +193,23 @@ fn segment_end(command: []const u8, start: usize) SegmentEnd {
     return .{ .end = command.len, .width = 0 };
 }
 
+/// Where a bash_nav segment ends: at the first `&&`, `||`, `;`, `|` or newline from `start`,
+/// quotes or not, as the reference split does (nav_hint.odin:72); width 0: the command ends.
+fn split_end(command: []const u8, start: usize) SegmentEnd {
+    assert(start <= command.len);
+    var i = start;
+    while (i < command.len) : (i += 1) {
+        const next_same = i + 1 < command.len and command[i + 1] == command[i];
+        switch (command[i]) {
+            ';', '\n' => return .{ .end = i, .width = 1 },
+            '&' => if (next_same) return .{ .end = i, .width = 2 },
+            '|' => return .{ .end = i, .width = if (next_same) 2 else 1 },
+            else => {},
+        }
+    }
+    return .{ .end = command.len, .width = 0 };
+}
+
 /// The packages or scripts of `words` when they run `run`; null: another command.
 fn runner_items(words: []const []const u8, run: []const []const u8) ?[]const []const u8 {
     const fixed = for (run, 0..) |word, index| {
@@ -248,7 +265,7 @@ pub fn bash_nav(arena: Allocator, command: []const u8) Allocator.Error![]const u
     var start: usize = 0;
     var segments: u32 = 0;
     while (segments < PARTS_MAX) : (segments += 1) {
-        const segment = segment_end(command, start);
+        const segment = split_end(command, start);
         const line = try segment_nav(arena, command[start..segment.end]);
         if (line.len > 0) return line;
         if (segment.width == 0) break;
@@ -550,7 +567,7 @@ test "shell hints: a bash read or search of code files names its read or grep ca
     try testing.expectEqualStrings("", try bash_nav(arena, "cat >a.zig"));
 }
 
-test "shell hints: a bash command's words keep the blanks and separators inside quotes" {
+test "shell hints: a bash command's words keep quoted blanks; a quoted separator splits" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -565,9 +582,10 @@ test "shell hints: a bash command's words keep the blanks and separators inside 
         try arena.print(grep_hint, .{ "src", "*.zig" }),
         try bash_nav(arena, "grep -rn \"a b\" src --include=\"*.zig\""),
     );
-    // A separator inside quotes does not end the segment.
+    // A separator ends the segment also inside quotes, as the reference split does
+    // (nav_hint.odin:72): no segment is a whole recursive grep, so no hint.
     try testing.expectEqualStrings(
-        try arena.print(grep_hint, .{ "src", "*.zig" }),
+        "",
         try bash_nav(arena, "grep -rn 'a|b; c && d' --include=*.zig src"),
     );
     // A leading assignment is left out.
