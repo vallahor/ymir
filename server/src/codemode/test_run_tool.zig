@@ -119,7 +119,14 @@ pub fn call(
     return switch (a) {
         .runners => .{ .text = try runners_json(arena, checks) },
         .command => command(arena, context, k, r, items, names, int_of(fields, "seconds")),
-        .parse => parse(arena, context, text_of(fields, "log")),
+        .parse => parse(arena, context, .{
+            .kind = k,
+            .format = format,
+            .parsers = checks.parsers,
+            .log = text_of(fields, "log"),
+            .command = try checks_config.words(arena, r, items, names),
+            .stopped = text_of(fields, "stopped"),
+        }),
     };
 }
 
@@ -168,15 +175,227 @@ fn command(
     }) };
 }
 
-/// The report of the run whose log is `log`: only a log of this session's spill folder.
+/// The bytes of a log that parse reads.
+const LOG_BYTES_MAX: u32 = 64 * 1024 * 1024;
+/// The bytes of an exit file that parse reads.
+const RC_BYTES_MAX: u32 = 64;
+
+/// What parse reads besides the log's files.
+const ParseArgs = struct {
+    kind: checks_config.Kind,
+    format: []const u8,
+    parsers: []const checks_config.Parser,
+    /// The log of a command action: its `.rc` holds the exit.
+    log: []const u8,
+    /// The runner's words: the not_ran text names them.
+    command: []const u8,
+    /// The bash call's error when the run did not end by itself ("... timed out after N s").
+    stopped: []const u8,
+};
+
+/// The report of the run whose log is `args.log` as JSON: only a log of this session's spill
+/// folder. A log with no exit file is a run that did not end by itself.
 fn parse(
     arena: Allocator,
     context: Context,
-    log: []const u8,
+    args: ParseArgs,
 ) Allocator.Error!catalog_module.Result {
-    _ = arena;
-    if (!is_log_of(context.log_dir, log)) return refused(NOT_A_LOG);
-    return refused(NOT_A_LOG);
+    if (!is_log_of(context.log_dir, args.log)) return refused(NOT_A_LOG);
+    const cwd = std.Io.Dir.cwd();
+    const output = cwd.readFileAlloc(context.io, args.log, arena, .limited(LOG_BYTES_MAX)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |e| return refused(try arena.print("test_run: {s}: {t}", .{ args.log, e })),
+        };
+    var exit_code: i64 = -1;
+    var timed_out = true;
+    const rc_path = try arena.print("{s}.rc", .{args.log});
+    if (cwd.readFileAlloc(context.io, rc_path, arena, .limited(RC_BYTES_MAX))) |rc| {
+        const digits = std.mem.trim(u8, rc, " \t\r\n");
+        if (std.fmt.parseInt(i64, digits, 10)) |n| {
+            exit_code = n;
+            timed_out = false;
+        } else |_| {}
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {}, // no exit file: the run did not end by itself
+    }
+    var report = try lua_parsers.parse(arena, args.parsers, args.format, output, .{
+        .io = context.io,
+    });
+    if (timed_out) report.timed_out = true;
+    if (exit_code != 0 and report.failed == 0 and report.failures.len == 0) {
+        const cause: []const u8 = if (!timed_out)
+            ""
+        else if (std.mem.find(u8, args.stopped, "timed out") != null)
+            test_report.TIMED_OUT
+        else
+            test_report.INTERRUPTED;
+        report = try test_report.without_result(
+            arena,
+            report,
+            args.kind,
+            exit_code,
+            cause,
+            args.command,
+            output,
+        );
+    }
+    const ok = exit_code == 0 and report.failed == 0 and report.failures.len == 0;
+    return .{ .text = try report_json(arena, report, ok, args.kind, args.log, exit_code) };
+}
+
+/// The failures (and scripts, leaks) the JSON report lists at most.
+const JSON_FAILURES_MAX: u32 = 30;
+/// The bytes of the JSON report at most: a cut would break the JSON.
+const JSON_BYTES_MAX: u32 = 11_000;
+/// The excerpt limits, from the whole to none.
+const EXCERPT_LIMITS = [_]u32{ 1200, 300, 0 };
+
+/// How much of a report the JSON keeps: the frames and commits, the bodies, the whole text.
+const Detail = enum(u2) { all, no_frames, no_bodies, first_line };
+
+/// The report as one JSON object of at most JSON_BYTES_MAX bytes. Past it, before a failure is
+/// dropped: the frames and commits go, then the bodies, then the text keeps its first line;
+/// then the list halves, then the excerpts shrink.
+fn report_json(
+    arena: Allocator,
+    report: test_report.Report,
+    ok: bool,
+    kind: checks_config.Kind,
+    log: []const u8,
+    exit_code: i64,
+) Allocator.Error![]const u8 {
+    var out: []const u8 = "";
+    for (EXCERPT_LIMITS) |limit| {
+        var count: u32 = JSON_FAILURES_MAX;
+        while (count >= 1) : (count /= 2) {
+            for (std.enums.values(Detail)) |detail| {
+                out = try json_with(arena, report, ok, kind, log, exit_code, .{
+                    .limit = limit,
+                    .count = count,
+                    .detail = detail,
+                });
+                if (out.len <= JSON_BYTES_MAX) return out;
+            }
+        }
+    }
+    return out;
+}
+
+const Cut = struct { limit: u32, count: u32, detail: Detail };
+
+/// `s` in at most `limit` bytes, not inside a UTF-8 sequence.
+fn cut(s: []const u8, limit: u32) []const u8 {
+    if (s.len <= limit) return s;
+    var n: usize = limit;
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return s[0..n];
+}
+
+fn json_with(
+    arena: Allocator,
+    report: test_report.Report,
+    ok: bool,
+    kind: checks_config.Kind,
+    log: []const u8,
+    exit_code: i64,
+    shape: Cut,
+) Allocator.Error![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.print(arena, "{{\"ok\":{},\"kind\":\"{t}\",\"passed\":{d},\"failed\":{d}," ++
+        "\"skipped\":{d},\"cached\":{d},\"timed_out\":{},\"exit_code\":{d}", .{
+        ok,
+        kind,
+        report.passed,
+        report.failed,
+        report.skipped,
+        report.cached,
+        report.timed_out,
+        exit_code,
+    });
+    // Packages that passed with no test count printed: passed=0 then is no "nothing ran".
+    if (report.ok_uncounted > 0) try b.print(arena, ",\"uncounted\":{d}", .{report.ok_uncounted});
+    if (report.not_ran.len > 0) {
+        try b.print(arena, ",\"not_ran\":{s}", .{try quoted(arena, report.not_ran)});
+    }
+    // ran: the tests this call ran (cached ones passed before and did not run again).
+    const ran = @as(i64, report.passed) - report.cached_tests + report.failed;
+    try b.print(arena, ",\"ran\":{d}", .{ran});
+    if (report.cached_tests > 0) try b.print(arena, ",\"cached_tests\":{d}", .{report.cached_tests});
+    if (kind == .headless) {
+        try b.appendSlice(arena, ",\"results\":[");
+        for (report.scripts[0..@min(report.scripts.len, shape.count)], 0..) |x, i| {
+            if (i > 0) try b.append(arena, ',');
+            try b.print(arena, "{{\"script\":{s},\"ok\":{},\"step\":{s},\"line\":{d}," ++
+                "\"expected\":{s},\"got\":{s},\"screenshot\":{s}}}", .{
+                try quoted(arena, x.script),
+                x.ok,
+                try quoted(arena, x.step),
+                x.line,
+                try quoted(arena, x.expected),
+                try quoted(arena, cut(x.got, @max(shape.limit, 200))),
+                try quoted(arena, x.screenshot),
+            });
+        }
+        try b.append(arena, ']');
+    }
+    try b.appendSlice(arena, ",\"failures\":[");
+    for (report.failures[0..@min(report.failures.len, shape.count)], 0..) |f, i| {
+        if (i > 0) try b.append(arena, ',');
+        try b.print(arena, "{{\"name\":{s},\"pkg\":{s},\"path\":{s},\"line\":{d}," ++
+            "\"message\":{s},\"log_excerpt\":{s}", .{
+            try quoted(arena, f.name),
+            try quoted(arena, f.pkg),
+            try quoted(arena, f.path),
+            f.line,
+            try quoted(arena, cut(f.message, @max(shape.limit, 300))),
+            try quoted(arena, cut(f.log_excerpt, shape.limit)),
+        });
+        if (shape.detail == .all) {
+            try b.appendSlice(arena, ",\"frames\":[");
+            for (f.frames, 0..) |x, k| {
+                if (k > 0) try b.append(arena, ',');
+                try b.print(arena, "{{\"path\":{s},\"line\":{d}", .{ try quoted(arena, x.path), x.line });
+                if (x.symbol.len > 0) try b.print(arena, ",\"symbol\":{s}", .{try quoted(arena, x.symbol)});
+                if (x.signature.len > 0) {
+                    try b.print(arena, ",\"signature\":{s}", .{try quoted(arena, x.signature)});
+                }
+                if (x.text.len > 0) {
+                    try b.print(arena, ",\"text\":{s}", .{try quoted(arena, cut(x.text, 200))});
+                }
+                try b.append(arena, '}');
+            }
+            try b.append(arena, ']');
+            if (f.commit.len > 0) try b.print(arena, ",\"commit\":{s}", .{try quoted(arena, f.commit)});
+        }
+        if (@backingInt(shape.detail) <= @backingInt(Detail.no_frames) and f.body.len > 0) {
+            try b.print(arena, ",\"body\":{s}", .{try quoted(arena, f.body)});
+        }
+        try b.append(arena, '}');
+    }
+    try b.appendSlice(arena, "],\"leaks\":[");
+    for (report.leaks[0..@min(report.leaks.len, shape.count)], 0..) |l, i| {
+        if (i > 0) try b.append(arena, ',');
+        try b.print(arena, "{{\"name\":{s},\"pkg\":{s},\"path\":{s},\"line\":{d},\"kind\":{s}," ++
+            "\"bytes\":{d}}}", .{
+            try quoted(arena, l.name),
+            try quoted(arena, l.pkg),
+            try quoted(arena, l.path),
+            l.line,
+            try quoted(arena, @tagName(l.kind)),
+            l.bytes,
+        });
+    }
+    var text = try test_report.report_text(arena, report, ok, kind, exit_code, shape.count);
+    if (shape.detail == .first_line) {
+        if (std.mem.findScalar(u8, text, '\n')) |end| text = text[0..end];
+    }
+    try b.print(arena, "],\"text\":{s},\"log\":{s}}}", .{
+        try quoted(arena, text),
+        try quoted(arena, log),
+    });
+    return b.items;
 }
 
 /// Whether `log` is a file under the spill folder `dir`, with no `..`.
@@ -366,6 +585,24 @@ test "test run tool: a package loses the fixed prefix of the first runner dir" {
     try testing.expectEqualStrings("/a", runner_item(&.{"src"}, "src/a"));
     try testing.expectEqualStrings("src", runner_item(&.{"src"}, "src"));
     try testing.expectEqualStrings("lib/x", runner_item(&.{}, "./lib/x/"));
+}
+
+test "test run tool: the report JSON halves its list, then drops excerpts, to fit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const failures = try arena.alloc(test_report.Failure, 40);
+    const long: [1500]u8 = @splat('x');
+    for (failures) |*f| f.* = .{ .name = "t", .message = "m", .log_excerpt = &long };
+    const report: test_report.Report = .{ .failed = 40, .failures = failures };
+    const json = try report_json(arena, report, false, .tests, "/s/l", 1);
+    try testing.expect(json.len <= JSON_BYTES_MAX);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+    const listed = parsed.object.get("failures").?.array.items;
+    try testing.expectEqual(7, listed.len);
+    try testing.expectEqual(1200, listed[0].object.get("log_excerpt").?.string.len);
+    try testing.expectEqualStrings("é", cut("éa", 2));
+    try testing.expectEqualStrings("", cut("é", 1));
 }
 
 test "test run tool: a log outside the spill folder is not a test_run log" {

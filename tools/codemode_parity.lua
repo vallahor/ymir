@@ -535,7 +535,7 @@ if fs.exists(CASES_FILE) then
 end
 -- The host tool test_run: its actions and refusals, called directly by a script.
 local TEST_RUN_CHECKS = { runners = {
-  { id = "tests", run = { "/bin/sh", "-c", "echo 'FAIL t1'; exit 1", "{args}" }, format = "lines", dirs = { "src" } },
+  { id = "tests", run = { "/bin/sh", "-c", "echo 'boom t1'; exit 1", "{args}" }, format = "lines", dirs = { "src" } },
   { id = "headless", run = { "/usr/bin/printf", "ok\n" }, timeout = 30 },
 }, gate = { "tests", "headless" } }
 local TEST_RUN_CASES = {
