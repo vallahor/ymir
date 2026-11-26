@@ -1638,8 +1638,9 @@ pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
 }
 
 /// A coordination helper with effects meets the gate with its real arguments before it runs: the
-/// six coordination verbs as tools.coord{verb, fields}, the other helpers that act as the tool of
-/// their name. The refusal text, or null when the call may go on.
+/// six coordination verbs as tools.coord{verb, fields}; plan_create, step_done and decision as the
+/// plan tool call they make (tools.plan{action, fields}); the other helpers that act as the tool
+/// of their name. The refusal text, or null when the call may go on.
 fn coordination_refusal(
     ev: *Eval,
     helper: helpers.Helper,
@@ -1650,12 +1651,15 @@ fn coordination_refusal(
     const name: []const u8, const args: []const u8 = switch (helper) {
         .plan, .start, .close, .review, .msg, .worker => .{
             "coord",
-            if (args_json.len > 2 and args_json[0] == '{')
-                try ev.arena.print("{{\"verb\":\"{t}\",{s}", .{ helper, args_json[1..] })
-            else
-                try ev.arena.print("{{\"verb\":\"{t}\"}}", .{helper}),
+            try fields_after(ev.arena, try ev.arena.print("\"verb\":\"{t}\"", .{helper}), args_json),
         },
-        .worker_start, .consult, .done, .report => .{ @tagName(helper), args_json },
+        .plan_create => .{ "plan", try fields_after(ev.arena, "\"action\":\"create\"", args_json) },
+        .step_done => .{
+            "plan",
+            try fields_after(ev.arena, "\"action\":\"step\",\"state\":\"done\"", args_json),
+        },
+        .decision => .{ "plan", try fields_after(ev.arena, "\"action\":\"decide\"", args_json) },
+        .worker_start, .consult, .done, .report, .decide => .{ @tagName(helper), args_json },
         else => return null,
     };
     // Time spent waiting for permission is not script execution time.
@@ -1665,6 +1669,18 @@ fn coordination_refusal(
     if (refused.len == 0) return null;
     runner.gate_refused = true;
     return refused;
+}
+
+/// The object `args_json` with the members `head` first.
+fn fields_after(
+    arena: std.mem.Allocator,
+    head: []const u8,
+    args_json: []const u8,
+) error{OutOfMemory}![]const u8 {
+    if (args_json.len > 2 and args_json[0] == '{') {
+        return arena.print("{{{s},{s}", .{ head, args_json[1..] });
+    }
+    return arena.print("{{{s}}}", .{head});
 }
 
 pub const GitPlace = union(enum) { git: git_report.DirectGit, refused: []const u8 };

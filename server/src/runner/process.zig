@@ -9492,6 +9492,93 @@ test "runner process: a helper call with computed arguments meets the policy whe
     }
 }
 
+test "runner process: plan_create, decision, step_done and decide meet the policy" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    try worker_db.run_put(rig.coordination.db, testing.allocator, &.{
+        .id = "yw_1",
+        .parent = "sup:s_1",
+        .state = .running,
+        .task = "look",
+    }, "s_1", null);
+    // Plan 1: a step_done closes its step and a decision goes there when no check refuses.
+    const steps = [_]planner.StepIn{ .{ .title = "a" }, .{ .title = "b" } };
+    const made = try planner.create(rig.coordination.planner_db, rig.root, "s_1", "p", "", &steps, 1);
+    try testing.expectEqual(@as(i64, 1), made.ok);
+    rig.policy = "{\"rules\":[{\"deny\":\"plan create\"},{\"deny\":\"plan close\"}," ++
+        "{\"deny\":\"plan decide\"}]}";
+    const call =
+        \\local function call(f, a)
+        \\  local ok, e = pcall(f, a)
+        \\  return tostring(ok) .. ' ' .. tostring(e)
+        \\end
+        \\
+    ;
+    const blocked = "Blocked by the session policy rule \"deny plan ";
+    const refused = "[script error]\nRefused before the script ran (no call ran): its ";
+    const cases = [_]struct { script: []const u8, text: []const u8 }{
+        // The pre-run check cannot read a table variable: the check when the call runs holds it.
+        .{
+            .script = call ++ "local t = {title='t', steps={'a'}}\nreturn call(plan_create, t)",
+            .text = "false " ++ blocked ++ "create\".",
+        },
+        .{
+            .script = call ++ "local s = {step=1, plan=1}\nreturn call(step_done, s)",
+            .text = "false " ++ blocked ++ "close\".",
+        },
+        .{
+            .script = call ++ "local d = {what='w', why='y', evidence='e', plan=1}\n" ++
+                "return call(decision, d)",
+            .text = "false " ++ blocked ++ "decide\".",
+        },
+        .{
+            .script = call ++ "local d = {what='w', why='y', evidence='e', plan=1}\n" ++
+                "return call(decide, d)",
+            .text = "false " ++ blocked ++ "decide\".",
+        },
+        // A literal call is refused before the script runs.
+        .{
+            .script = "plan_create{title='t', steps={'a'}}",
+            .text = refused ++ "plan_create{...} call. " ++ blocked ++ "create\".",
+        },
+        .{
+            .script = "step_done{step=1, plan=1}",
+            .text = refused ++ "step_done{...} call. " ++ blocked ++ "close\".",
+        },
+        .{
+            .script = "decision{what='w', why='y', evidence='e', plan=1}",
+            .text = refused ++ "decision{...} call. " ++ blocked ++ "decide\".",
+        },
+        .{
+            .script = "decide{what='w', why='y', evidence='e', plan=1}",
+            .text = refused ++ "decide{...} call. " ++ blocked ++ "decide\".",
+        },
+    };
+    var scripts: [cases.len][]const u8 = undefined;
+    for (&scripts, cases) |*script, case| script.* = case.script;
+    var outputs: [cases.len]CoordinationRig.Output = undefined;
+    try rig.run_scripts(&scripts, &outputs);
+    for (cases, outputs) |case, output| {
+        errdefer std.debug.print("{s}\n=> {s}\n", .{ case.script, output.text });
+        try testing.expectEqualStrings(case.text, output.text);
+    }
+    // No call took effect: one plan, no step done, no decision.
+    const counts = [_]struct { sql: [:0]const u8, count: i64 }{
+        .{ .sql = "SELECT count(*) FROM plan", .count = 1 },
+        .{ .sql = "SELECT count(*) FROM step WHERE state = 'done'", .count = 0 },
+        .{ .sql = "SELECT count(*) FROM decision", .count = 0 },
+    };
+    for (counts) |count| {
+        var statement = try rig.coordination.planner_db.prepare(count.sql);
+        defer statement.finalize();
+        _ = try statement.step();
+        try testing.expectEqual(count.count, statement.column_int(0));
+    }
+}
+
 test "runner process: a worker records a plan decision, reads prior answers and refuses a card" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
