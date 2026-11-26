@@ -4341,6 +4341,8 @@ const Input = struct {
     /// reports such a file readable at its end, and a read never blocks on it, so the loop
     /// gets a post after each read instead of a watch.
     seekable: bool = false,
+    /// The reader thread while `threaded`; `deinit` joins it after the end of stdin.
+    thread: ?std.Thread = null,
     gpa: std.mem.Allocator = undefined,
 
     fn start(input: *Input, gpa: std.mem.Allocator) !void {
@@ -4353,9 +4355,8 @@ const Input = struct {
             false;
         if (input.threaded) {
             try input.pending.ensureTotalCapacity(gpa, PENDING_BYTES_MAX);
-            const thread = try std.Thread.spawn(.{}, read_thread, .{input});
-            // The thread ends at the end of stdin, or with the process.
-            thread.detach();
+            // The thread ends at the end of stdin; `deinit` joins it.
+            input.thread = try std.Thread.spawn(.{}, read_thread, .{input});
         } else if (std.c.lseek(0, 0, std.c.SEEK.CUR) >= 0) {
             input.seekable = true;
             try input.loop.post(STDIN_TOKEN);
@@ -4369,8 +4370,17 @@ const Input = struct {
             "runner: stdin was not unwatched: {t}",
             .{err},
         );
-        // The detached reader thread may still hold the buffer: the process ends next.
-        if (!input.threaded) input.pending.deinit(gpa);
+        if (input.thread) |thread| {
+            input.mutex.lockUncancelable(input.io);
+            const ended = input.eof;
+            input.mutex.unlock(input.io);
+            // An error exit before the end of stdin: the thread still blocks in its read and
+            // may write the buffer, so the buffer stays with it; the process ends next.
+            if (!ended) return;
+            // The thread returns right after it sets `eof`: it no longer holds the buffer.
+            thread.join();
+        }
+        input.pending.deinit(gpa);
     }
 
     /// Moves the bytes that came in to `reader`. Returns true at the end of stdin.
