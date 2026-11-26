@@ -1067,6 +1067,32 @@ test "harness explore: the names of a request are its code-shaped tokens" {
     );
 }
 
+test "harness explore: the names of a mixed request, in order, without placeholders" {
+    var buffer: [NAMES_MAX][]const u8 = undefined;
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "cache_long", "cacheWrite1h", "llm.Usage", "CACHE_TTL_LONG" }),
+        names("Make a session. src/llm: a Request field cache_long (bool). src/llm: Usage gets " ++
+            "cacheWrite1h; see agent_core.odin, llm.Usage and src/agentd_x. The rule: " ++
+            "CACHE_TTL_LONG x_ __ cache_long --no_flag", &buffer),
+    );
+    try testing.expectEqual(NAMES_MAX, names("name_x n_100 n_101 n_102 n_103 n_104 n_105 n_106 " ++
+        "n_107 n_108 n_109 n_110 n_111 n_112 n_113 n_114 n_115 n_116 n_117 n_118 n_119", &buffer).len);
+    try testing.expectEqual(0, names("", &buffer).len);
+    try testing.expectEqual(0, names(
+        "[Image #1] Why is the Image in the Request red? see [Image #2]",
+        &buffer,
+    ).len);
+    const Coded = struct { word: []const u8, coded: bool };
+    for ([_]Coded{
+        .{ .word = "Odin", .coded = false },
+        .{ .word = "Request", .coded = false },
+        .{ .word = "cache_long", .coded = true },
+        .{ .word = "cacheWrite", .coded = true },
+        .{ .word = "llm.Usage", .coded = true },
+        .{ .word = "CACHE", .coded = false },
+    }) |c| try testing.expectEqual(c.coded, coded(c.word));
+}
+
 test "harness explore: a code-shaped name has an underscore, a dot or an inner capital" {
     try testing.expect(coded("add_two"));
     try testing.expect(coded("lineBuffer"));
