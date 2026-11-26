@@ -73,6 +73,9 @@ pub const Options = struct {
     revert: bool = false,
     /// The codemode takes expect=: the C9 snippet uses it.
     expect: bool = true,
+    /// The near outcome piece is on: each C1 edits entry gets near=LINE, and a repeated
+    /// failing line stays.
+    near: bool = false,
 };
 
 /// The composite of the phase's signal (its introduction, a line feed, its filled snippet), or
@@ -176,8 +179,9 @@ fn named(state: *const State) []const u8 {
 
 const Fill = struct { path: []const u8, edit: []const u8, offset: []const u8, limit: u64 };
 
-/// C1's values: the file, the edit's fields (one oldText, or one edits entry per failing line;
-/// a repeated line is left out), the read's offset and limit past the last failing line.
+/// C1's values: the file, the edit's fields (one oldText, or one edits entry per failing line,
+/// with near=LINE when the near piece is on; else a repeated line is left out), the read's
+/// offset and limit past the last failing line.
 fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfMemory}!Fill {
     const found = fail_file(state);
     const path = if (found.path.len > 0) found.path else "<the failing file>";
@@ -194,9 +198,11 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
         if (!std.mem.eql(u8, loc.path, path) or loc.line == 0) continue;
         const old = try line_at(arena, options, path, loc.line);
         if (old.len == 0) continue;
-        var repeated = false;
-        for (olds[0..count]) |seen| repeated = repeated or std.mem.eql(u8, seen, old);
-        if (repeated) continue;
+        if (!options.near) {
+            var repeated = false;
+            for (olds[0..count]) |seen| repeated = repeated or std.mem.eql(u8, seen, old);
+            if (repeated) continue;
+        }
         olds[count] = old;
         ats[count] = loc.line;
         count += 1;
@@ -220,6 +226,8 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
                     "\n  {{oldText=[=[{s}]=], newText=[=[<the fix>]=]",
                     .{old},
                 ) catch return error.OutOfMemory;
+                if (options.near)
+                    w.print(", near={d}", .{ats[index]}) catch return error.OutOfMemory;
                 w.writeAll(if (index + 1 < count) "}," else "}}") catch return error.OutOfMemory;
             }
         },
@@ -622,6 +630,33 @@ fn changed_state(arena: Allocator, paths: []const []const u8) !State {
     errdefer state.deinit();
     for (paths) |path| try state.step(arena, .{ .kind = .mutation, .path = path });
     return state;
+}
+
+test "guide composite: C1 near gives each edits entry near=LINE and keeps a repeated line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "src/a.zig", .data = "const a = 1;\nconst b = x;\nconst b = x;\n" },
+    );
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var state = try changed_state(arena, &.{"src/a.zig"});
+    defer state.deinit();
+    try state.set(&state.fail_locs, "src/a.zig:2\nsrc/a.zig:3");
+    const near = try c1_fill(&state, arena, .{ .io = testing.io, .cwd = cwd, .near = true });
+    try testing.expectEqualStrings("edits={\n  {oldText=[=[const b = x;]=], newText=[=[<the " ++
+        "fix>]=], near=2},\n  {oldText=[=[const b = x;]=], newText=[=[<the fix>]=], " ++
+        "near=3}}", near.edit);
+    // Without near the repeated line is left out: one oldText.
+    const plain = try c1_fill(&state, arena, .{ .io = testing.io, .cwd = cwd });
+    try testing.expectEqualStrings(
+        "oldText=[=[const b = x;]=], newText=[=[<the fix>]=]",
+        plain.edit,
+    );
 }
 
 test "guide composite: C1 fills the failing lines of a failed check, once, and needs revert" {

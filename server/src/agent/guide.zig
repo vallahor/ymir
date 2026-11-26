@@ -275,6 +275,7 @@ pub fn turn(
         .cwd = context.cwd,
         .revert = context.revert,
         .expect = state.expect,
+        .near = guide.pieces.contains(.near),
     };
     const composites = guide.pieces.contains(.composite);
     var line: []const u8 = undefined;
