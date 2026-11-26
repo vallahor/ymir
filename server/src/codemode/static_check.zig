@@ -233,7 +233,11 @@ fn options_problem(
     const args = tree.span_ids(call.list);
     if (args.len != 2 and args.len != 3) return null;
     const kinds = tree.nodes.items(.kind);
-    const refused = try std.mem.concat(arena, u8, &.{ name, ": options must be {structured=boolean}" });
+    const refused = try std.mem.concat(
+        arena,
+        u8,
+        &.{ name, ": options must be {structured=boolean}" },
+    );
     if (args.len == 3 and kinds[args[2]] != .nil) {
         for (args[1..3]) |x| switch (kinds[x]) {
             .nil, .true, .false, .int, .float, .string => return refused,

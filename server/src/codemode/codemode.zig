@@ -2656,7 +2656,9 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
 /// value; null: not given.
 fn call_options(ev: *Eval, name: []const u8, options: Value, more: Value) LuaFailure!?bool {
     if (more.kind != .nil) {
-        if (!object_table(ev, options) or !object_table(ev, more)) return options_error(ev, name, "");
+        if (!object_table(ev, options) or !object_table(ev, more)) {
+            return options_error(ev, name, "");
+        }
     }
     var structured: ?bool = null;
     for ([_]Value{ options, more }, 0..) |table, i| {
