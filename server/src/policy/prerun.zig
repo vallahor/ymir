@@ -266,6 +266,7 @@ pub fn prerun(
             .args = literal.args,
             .id = call_id,
             .runs = runs,
+            .helper = !literal.native,
         };
         // The same entry as the per-call gate: the inline-code refusal comes first.
         const outcome =

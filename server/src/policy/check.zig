@@ -36,6 +36,9 @@ pub const Call = struct {
     id: []const u8 = "",
     /// The caller's model and the run rows that the coordination actions read.
     runs: Runs = .{},
+    /// A codemode helper's call: an `action` field does not pick a native tool's action, as
+    /// the helper that runs ignores it.
+    helper: bool = false,
 };
 
 /// A run row as a coordination action reads it.
@@ -690,7 +693,7 @@ pub fn actions_of(
             return .{ .actions = out.items };
         },
         .msg, .plan, .plan_verb, .worker, .start, .consult, .look => {
-            const verb = string_member(&document, "action");
+            const verb = if (call.helper) null else string_member(&document, "action");
             try coordination_actions(arena, policy, call, &document, known, verb, &out);
             if (out.items.len > CALL_ACTIONS_MAX) return .{ .refusal = TOO_MANY_ACTIONS };
             return .{ .actions = out.items };
@@ -2916,6 +2919,68 @@ test "coordination actions: coord gives the actions of the helper its verb names
         const got = try actions_text(arena, &policy, case.runs.runs(), "coord", case.args);
         if (std.mem.eql(u8, case.actions, got)) continue;
         std.debug.print("coord {s}: expected [{s}], found [{s}]\n", .{ case.args, case.actions, got });
+        failures += 1;
+    }
+    try testing.expectEqual(0, failures);
+}
+
+test "coordination actions: a helper call is checked by the helper it is, whatever its action" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .home = "/h", .workspace = "/p" });
+    defer policy.deinit();
+    const fixed: FixedRuns = .{ .model = "main-model" };
+    const Case = struct { tool: []const u8, args: []const u8, actions: []const u8 };
+    const cases = [_]Case{
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"show\",\"title\":\"t\",\"steps\":[{\"title\":\"a\"," ++
+                "\"task\":\"x\",\"model\":\"p/denied\"}]}",
+            .actions = "plan create;spawn worker model=p/denied worktree=no;",
+        },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"status\",\"id\":\"yw_a\",\"cancel\":true}",
+            .actions = "signal yw_a;",
+        },
+        .{
+            .tool = "start",
+            .args = "{\"action\":\"status\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
+            .actions = "spawn worker model=m2 worktree=no;",
+        },
+        .{ .tool = "close", .args = "{\"action\":\"show\",\"step\":1}", .actions = "plan close;" },
+        .{
+            .tool = "review",
+            .args = "{\"action\":\"show\",\"verdict\":\"approve\"}",
+            .actions = "plan review;",
+        },
+        .{
+            .tool = "msg",
+            .args = "{\"action\":\"read\",\"to\":\"yw_a\",\"text\":\"x\"}",
+            .actions = "msg yw_a;",
+        },
+    };
+    var failures: u32 = 0;
+    for (cases) |case| {
+        const found = try actions_of(arena, &policy, .{
+            .tool = case.tool,
+            .args = case.args,
+            .runs = fixed.runs(),
+            .helper = true,
+        }, .{});
+        try testing.expectEqual(null, found.refusal);
+        var got: std.ArrayList(u8) = .empty;
+        for (found.actions) |item| {
+            try got.print(arena, "{s} {s};", .{ action.kind_word(item.kind), item.target });
+        }
+        if (std.mem.eql(u8, case.actions, got.items)) continue;
+        std.debug.print("{s} {s}: expected [{s}], found [{s}]\n", .{
+            case.tool,
+            case.args,
+            case.actions,
+            got.items,
+        });
         failures += 1;
     }
     try testing.expectEqual(0, failures);
