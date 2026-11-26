@@ -928,7 +928,6 @@ fn resume_run(
         ready.boundary,
         k.slots,
     );
-    const id = k.id;
     helpers.rebind(
         &k.ev,
         runner.tools,
@@ -961,16 +960,7 @@ fn resume_run(
     if (runner.write_failed) return error.OutOfMemory;
     const gated = try gate_end(&runner, end);
     const keep = try keep_plan(&runner, k, slot, end, &parser.ast);
-    var result = try report(&runner, gated, ready.source);
-    const kept_line = switch (ready.from) {
-        0 => try arena.print("(resumed run r{d} from s1)", .{id}),
-        1 => try arena.print("(resumed run r{d} from s2: s1 did not run again)", .{id}),
-        else => try arena.print(
-            "(resumed run r{d} from s{d}: s1-s{d} did not run again)",
-            .{ id, ready.from + 1, ready.from },
-        ),
-    };
-    result.text = try arena.print("{s}\n{s}", .{ kept_line, result.text });
+    const result = try report(&runner, gated, ready.source);
     if (keep) {
         slot.put(k);
     } else {

@@ -3255,7 +3255,7 @@ test "codemode resume: the code runs in place of the failed statement with the k
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = n + 1]]}");
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(
-        "(resumed run r1 from s3: s1-s2 did not run again)\nread {\"path\":\"a.txt\"} 43",
+        "read {\"path\":\"a.txt\"} 43",
         r.result.text,
     );
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
@@ -3290,7 +3290,7 @@ test "codemode resume: a captured local keeps its cell, so a kept function still
     ++ PAD);
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[inc()]]}");
     try testing.expectEqualStrings(
-        "(resumed run r1 from s4: s1-s3 did not run again)\n33",
+        "33",
         r.result.text,
     );
 }
@@ -3319,7 +3319,7 @@ test "codemode resume: an unread outcome that stopped the run gives the insert f
     );
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[print(b.ok)]]}");
     try testing.expectEqualStrings(
-        "(resumed run r1 from s2: s1 did not run again)\nfalse\nend",
+        "false\nend",
         r.result.text,
     );
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
