@@ -276,6 +276,12 @@ add("harness", "tests_log", 'local r = tests{}\ntext(r.text)\nif r.log then text
     { id = "tests", run = { "/usr/bin/printf", "parity test passed\n" }, format = "lines" },
   } },
 })
+-- A runner that prints no test result: the failure quotes the first line of its log.
+add("harness", "tests_no_result", 'local r = tests{}\ntext(r.text)', {
+  checks = { runners = {
+    { id = "tests", run = { "/bin/sh", "-c", "echo runner-complaint >&2; exit 2" }, format = "lines" },
+  } },
+})
 local RESTART_TASK = "RESTART-WORKER: one effect"
 -- The restart scenario: the host dies after the worker's tool result and before main takes the completion notice,
 -- then starts again on the same state. Recovery keeps the run and its result, gives one notice and does not repeat
