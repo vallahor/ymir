@@ -1865,6 +1865,25 @@ test "runner: opening a session makes the project id and the local folder's .git
     );
     defer testing.allocator.free(ignore);
     try testing.expectEqualStrings("*\n", ignore);
+    const json_path = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, ".ymir", "local", "project.json" },
+    );
+    defer testing.allocator.free(json_path);
+    const json = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        json_path,
+        testing.allocator,
+        .limited(128),
+    );
+    defer testing.allocator.free(json);
+    const expected = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"id\": \"{s}\", \"version\": 1}}\n",
+        .{runner.project_id},
+    );
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, json);
 }
 
 /// Opens the runner with a project local and a session settings file in the fixture's root.
