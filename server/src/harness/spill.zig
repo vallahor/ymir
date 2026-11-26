@@ -1,6 +1,7 @@
 //! Spill files: the whole text of a tool result that was cut, a background job's whole output
 //! and a gate runner step's log and exit file. They live in the session's spill folder
-//! `<temp>/ymir-out/<session id>`, outside the project. The root `ymir-out` must be this
+//! `<root>/<session id>`, outside the project: the root is `$TMPDIR/ymir-out`, else
+//! `$XDG_RUNTIME_DIR/ymir-out`, else `/tmp/ymir-out-<uid>` (`root_path`). The root must be this
 //! user's own closed folder; else nothing spills. A prune at a runner's start removes a
 //! session folder whose newest file is older than SPILL_DAYS: a session used within the week
 //! keeps all its files.
@@ -135,10 +136,31 @@ pub const Spill = struct {
     }
 };
 
-/// The root of the spill folders in temp folder `temp`, in `arena`: `<temp>/ymir-out`, made
-/// when it is missing. "" when it is not this user's own closed folder.
-pub fn root_of(arena: std.mem.Allocator, io: Io, temp: []const u8) error{OutOfMemory}![]const u8 {
-    const root = try std.fs.path.join(arena, &.{ temp, ROOT_FOLDER });
+/// The path of the spill root, not checked, in `arena`: on POSIX `$TMPDIR/ymir-out`, else
+/// `$XDG_RUNTIME_DIR/ymir-out` (per user on Linux), else `/tmp/ymir-out-<uid>`; on Windows
+/// `<temp>/ymir-out` (the user's own temp folder).
+pub fn root_path(
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    temp: []const u8,
+) error{OutOfMemory}![]const u8 {
+    if (builtin.os.tag == .windows) return std.fs.path.join(arena, &.{ temp, ROOT_FOLDER });
+    for ([_][]const u8{ "TMPDIR", "XDG_RUNTIME_DIR" }) |name| {
+        const base = env.get(name) orelse continue;
+        if (base.len > 0) return std.fs.path.join(arena, &.{ base, ROOT_FOLDER });
+    }
+    return arena.print("/tmp/{s}-{d}", .{ ROOT_FOLDER, std.c.getuid() });
+}
+
+/// The root of the spill folders (`root_path` of environment `env` and temp folder `temp`), in
+/// `arena`, made when it is missing. "" when it is not this user's own closed folder.
+pub fn root_of(
+    arena: std.mem.Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    temp: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const root = try root_path(arena, env, temp);
     return if (private_folder(arena, io, root)) root else "";
 }
 
@@ -213,6 +235,23 @@ fn newest_in(io: Io, parent: Io.Dir, name: []const u8, folder_ns: i96) ?i96 {
 
 const testing = std.testing;
 
+test "harness spill: the root is TMPDIR, else XDG_RUNTIME_DIR, else /tmp/ymir-out-<uid>" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectEqualStrings(
+        try arena.print("/tmp/ymir-out-{d}", .{std.c.getuid()}),
+        try root_path(arena, &env, "/tmp"),
+    );
+    try env.put("XDG_RUNTIME_DIR", "/run/user/5");
+    try testing.expectEqualStrings("/run/user/5/ymir-out", try root_path(arena, &env, "/tmp"));
+    try env.put("TMPDIR", "/var/t");
+    try testing.expectEqualStrings("/var/t/ymir-out", try root_path(arena, &env, "/var/t"));
+}
+
 test "harness spill: the session folder is <temp>/ymir-out/<session>; the prune removes a folder whose newest file is older than SPILL_DAYS" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -221,7 +260,10 @@ test "harness spill: the session folder is <temp>/ymir-out/<session>; the prune 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const temp = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const root = try root_of(arena, io, temp);
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("TMPDIR", temp);
+    const root = try root_of(arena, io, &env, temp);
     try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ temp, ROOT_FOLDER }), root);
     const recent = try session_folder(arena, root, "s_recent");
     try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, "s_recent" }), recent);
@@ -363,5 +405,8 @@ test "harness spill: a root open to others is refused: nothing spills" {
     try tmp.dir.createDir(io, ROOT_FOLDER, .fromMode(0o755));
     const root_z = try arena.dupeSentinel(u8, root, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.chmod(root_z, 0o755));
-    try testing.expectEqualStrings("", try root_of(arena, io, temp));
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("TMPDIR", temp);
+    try testing.expectEqualStrings("", try root_of(arena, io, &env, temp));
 }
