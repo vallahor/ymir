@@ -2768,6 +2768,54 @@ test "codemode: a stop during the gate's approval wait leaves the call unfinishe
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
+test "codemode: a call that the cancel ends stays open and out of the guide's record" {
+    const Cancel = struct {
+        stop: *std.atomic.Value(bool),
+        const TOOLS = [_]Tool{
+            .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+        };
+        fn catalog(cancel: *@This()) catalog_module.Catalog {
+            return .{ .context = cancel, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+        }
+        fn list(_: *anyopaque) []const Tool {
+            return &TOOLS;
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!CallId {
+            return @fromBackingInt(0);
+        }
+        fn wait(context: *anyopaque, _: CallId, _: std.mem.Allocator) error{OutOfMemory}!Result {
+            const cancel: *@This() = @ptrCast(@alignCast(context));
+            cancel.stop.store(true, .release);
+            return .{ .text = "cancelled", .failed = true };
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var cancel: Cancel = .{ .stop = &stop };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var all: AllThere = .{};
+    const result = try codemode.run(
+        testing.allocator,
+        arena.allocator(),
+        cancel.catalog(),
+        "text(tools.bash{command=\"sleep 6; echo long\"})",
+        .{ .stop = &stop, .files = all.files() },
+    );
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings(
+        "[stopped]\ncancelled\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
+            "  1,bash,not finished,-\nnet: no file changed\nverified: none in this run",
+        result.text,
+    );
+    try testing.expectEqual(0, result.nested.len);
+}
+
 test "codemode notes: a script that rewrote 2 existing files whole gets no note" {
     var r: Run = .init();
     defer r.deinit();
