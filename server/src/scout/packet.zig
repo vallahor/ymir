@@ -60,7 +60,8 @@ pub const Coverage = enum {
             .unresolved => "dependency has no resolved targets; inspect its status and partial " ++
                 "coverage",
             .unavailable => "partial syntax coverage; grammar, parse, source or shared parse " ++
-                "budget unavailable for selected files; use explicit text occurrences or narrow paths",
+                "budget unavailable for selected files; use explicit text occurrences or " ++
+                "narrow paths",
         };
     }
 };
