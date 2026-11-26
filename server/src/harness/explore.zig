@@ -1075,8 +1075,9 @@ test "harness explore: the names of a mixed request, in order, without placehold
             "cacheWrite1h; see agent_core.odin, llm.Usage and src/agentd_x. The rule: " ++
             "CACHE_TTL_LONG x_ __ cache_long --no_flag", &buffer),
     );
-    try testing.expectEqual(NAMES_MAX, names("name_x n_100 n_101 n_102 n_103 n_104 n_105 n_106 " ++
-        "n_107 n_108 n_109 n_110 n_111 n_112 n_113 n_114 n_115 n_116 n_117 n_118 n_119", &buffer).len);
+    const many = "name_x n_100 n_101 n_102 n_103 n_104 n_105 n_106 n_107 n_108 n_109 " ++
+        "n_110 n_111 n_112 n_113 n_114 n_115 n_116 n_117 n_118 n_119";
+    try testing.expectEqual(NAMES_MAX, names(many, &buffer).len);
     try testing.expectEqual(0, names("", &buffer).len);
     try testing.expectEqual(0, names(
         "[Image #1] Why is the Image in the Request red? see [Image #2]",

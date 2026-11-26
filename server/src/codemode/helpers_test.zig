@@ -465,8 +465,8 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"dok\"",
-        .details = "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":4,\"text\":\"// dok\",\"de" ++
-            "f\":{\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4,\"last\":6,\"signature\"" ++
+        .details = "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":4,\"text\":" ++
+            "\"// dok\",\"def\":{\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4,\"last\":6,\"signature\"" ++
             ":\"dok_it :: proc()\"}},{\"path\":\"a.odin\",\"line\":5,\"col\":2,\"text\":\"\\tdok" ++
             "\",\"def\":{\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4,\"last\":6,\"sig" ++
             "nature\":\"dok_it :: proc()\"}}],\"outside\":[]}",
