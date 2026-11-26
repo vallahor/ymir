@@ -1791,7 +1791,6 @@ fn setup(ev: *Eval) LuaFailure!void {
         read_file,
         read_page,
         helper_tool_error,
-        step_runners,
         call_helper_bash,
         amend_record,
         outcome_note,
@@ -3396,7 +3395,10 @@ fn amend_record(
     const runner = runner_of(ev);
     var left = replaced;
     while (left > 0 and runner.nested.items.len > 0) : (left -= 1) {
-        if (!std.mem.eql(u8, runner.nested.items[runner.nested.items.len - 1].name, "bash")) break;
+        // The helper's own calls: bash, and test_run for gate.
+        const last_name = runner.nested.items[runner.nested.items.len - 1].name;
+        const own = std.mem.eql(u8, last_name, "bash") or std.mem.eql(u8, last_name, "test_run");
+        if (!own) break;
         const last = runner.nested.pop().?;
         runner.nested_bytes -|= last.args_json.len + last.text.len + last.patch.len;
     }
@@ -3774,24 +3776,6 @@ fn revert_value(ev: *Eval, runner: *Runner, undone: *const Revert.Report) LuaFai
         try value.str_copy(&ev.o, ev.arena, try undone.text(runner.arena)),
     );
     return lib.ret1(ev, helpers.text_result(ev, t));
-}
-
-/// `steps` reads the runner configuration once. The summary records that lookup, but it
-/// has no tool event or effect trace entry because it does not dispatch a catalog call.
-fn step_runners(ev: *Eval, config: *const checks_config.Config) LuaFailure!checks_config.Config {
-    const checks = try config.reread(ev.arena);
-    const runner = runner_of(ev);
-    if (runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
-        runner.arena,
-        .{
-            .name = "test_run",
-            .what = "runners",
-            .failed = false,
-            .stmt = ev.stmt_index,
-            .run = runner.top_started -| 1,
-        },
-    );
-    return checks;
 }
 
 /// The runner lookup is local. Record its failed command request in the summary only.
