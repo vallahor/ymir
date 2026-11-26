@@ -9160,7 +9160,8 @@ fn test_client_turn(refuse_pin: bool) !void {
     const fake = @import("../providers/fake.zig");
     const script =
         \\local row = tools.decisions{query='colour'}
-        \\return ask_user{questions={{question=row:match('A: "([^"]+)"'), key='colour', kind='text'}}}
+        \\return tools.ask_user{questions={{question=row:match('A: "([^"]+)"'), key='colour',
+        \\    kind='text'}}}
     ;
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } },
@@ -9645,9 +9646,10 @@ test "runner process: a worker records a plan decision, reads prior answers and 
         \\local _, mixed = pcall(decide, {id=1, what='x'})
         \\local found = tools.decisions{query='database'}:gsub('id=m1:%d+:%x+', 'id=<locator>')
         \\local _, by_id = pcall(tools.decisions, {id='1'})
-        \\local _, no_questions = pcall(ask_user, {})
-        \\local _, unreadable = pcall(ask_user, {questions={{header='db'}}})
-        \\local _, card = pcall(ask_user, {questions={{question='Which database?', options={'SQLite', 'Postgres'}}}})
+        \\local _, no_questions = pcall(tools.ask_user, {})
+        \\local _, unreadable = pcall(tools.ask_user, {questions={{header='db'}}})
+        \\local _, card = pcall(tools.ask_user, {questions={{question='Which database?',
+        \\    options={'SQLite', 'Postgres'}}}})
         \\return table.concat({none, d.plan .. ' ' .. d.decision .. ' ' .. d.text, kept.text, missing, mixed, found, by_id, no_questions, unreadable, card}, '|')
     ;
     const output = try rig.run(SCRIPT);
@@ -9674,7 +9676,8 @@ test "runner process: a worker records a plan decision, reads prior answers and 
     try testing.expectEqualStrings(
         try std.mem.concat(arena, u8, &.{
             expected,
-            trace_tail(3, "  2,plan,ok,-\n  7,decisions,ok,-\n  8,decisions,failed,-"),
+            trace_tail(6, "  2,plan,ok,-\n  7,decisions,ok,-\n  8,decisions,failed,-\n" ++
+                "  9,ask_user,failed,-\n  10,ask_user,failed,-\n  11,ask_user,failed,-"),
         }),
         output.text,
     );

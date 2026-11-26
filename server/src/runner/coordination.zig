@@ -8054,7 +8054,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
         gpa,
         arena,
         tools_catalog,
-        "local _, e = pcall(consult, {question='q', context='all'}) return e",
+        "local _, e = pcall(tools.consult, {question='q', context='all'}) return e",
         options,
     );
     try testing.expectEqualStrings("consult: context is handoff or full, not \"all\"", bad.text);
@@ -8070,7 +8070,8 @@ test "runner coordination: consult{} with context=full seeds the consultant with
         gpa,
         arena,
         tools_catalog,
-        "return consult{question='how do runners wake?', handoff='see bell.zig', context='full'}",
+        "return tools.consult{question='how do runners wake?', handoff='see bell.zig', " ++
+            "context='full'}",
         options,
     );
     host.stop.store(true, .release);
