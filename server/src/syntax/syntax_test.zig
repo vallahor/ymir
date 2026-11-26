@@ -122,11 +122,11 @@ test "syntax builtin zig: a struct constant and its method" {
     );
 }
 
-test "syntax builtin zig: a struct constant is a struct" {
+test "syntax builtin zig: a struct constant is a variable, as its declaration node says" {
     try expect_def(
         .zig,
         "const Point = struct {\n    x: u32,\n};\n",
-        .{ .name = "Point", .kind = .@"struct", .first = 1, .last = 3 },
+        .{ .name = "Point", .kind = .variable, .first = 1, .last = 3 },
     );
 }
 
@@ -692,6 +692,11 @@ test "syntax read: C, Python and JSON symbols come from built-in grammars; nothi
         },
         .{ "p.py", "class Shape:\n    def area(self):\n        return 0\n" },
         .{ "d.json", "{\n  \"name\": 1,\n  \"version\": 2\n}\n" },
+        .{
+            "k.json",
+            "{\n  \"defs\": {\n    \"kinds\": {\n      \"tool_call\": {\n" ++
+                "        \"$ref\": \"x\"\n      },\n      \"n\": 1\n    }\n  }\n}\n",
+        },
     };
     for (sources) |file| {
         try project.dir.writeFile(testing.io, .{ .sub_path = file[0], .data = file[1] });
@@ -741,6 +746,20 @@ test "syntax read: C, Python and JSON symbols come from built-in grammars; nothi
             \\symbols[2]{lines,kind,name}:
             \\  2-2,variable,name
             \\  3-3,variable,version
+            \\
+            ,
+        },
+        // A key that holds an object is a variable, as any other key.
+        .{
+            "{\"path\":\"k.json\",\"outline\":true}",
+            \\summary: 5 definitions in k.json (10 lines, json)
+            \\shown: all
+            \\symbols[5]{lines,kind,name}:
+            \\  2-9,variable,defs
+            \\  3-8,variable,kinds
+            \\  4-6,variable,tool_call
+            \\  5-5,variable,$ref
+            \\  7-7,variable,n
             \\
             ,
         },

@@ -220,6 +220,48 @@ fn open(tree_finder: *TreeFinder, grammar: Grammar, data: []const u8, watch: ?*W
         .tree = tree,
         .query = compiled.query.?,
         .roles = compiled.roles[0..compiled.role_count],
+        .values = value_kinds(grammar.name),
+    };
+}
+
+/// The grammars whose constants and variables take the kind of their value: the built-ins no
+/// other definition finder reads. Every other grammar gives an item the kind of its
+/// declaration node alone, so a JSON key that holds an object stays a variable.
+fn value_kinds(name: []const u8) bool {
+    const known = grammars.known_of_id(name) orelse return false;
+    return switch (known) {
+        .download => false,
+        .builtin => |builtin| switch (builtin) {
+            .toml,
+            .html,
+            .css,
+            .dockerfile,
+            .make,
+            .gitignore,
+            .gitattributes,
+            .gitconfig,
+            => true,
+            .lua,
+            .go,
+            .rust,
+            .cpp,
+            .java,
+            .csharp,
+            .ruby,
+            .php,
+            .zig,
+            .yaml,
+            .odin,
+            .javascript,
+            .typescript,
+            .tsx,
+            .c,
+            .python,
+            .json,
+            .markdown,
+            .bash,
+            => false,
+        },
     };
 }
 
@@ -661,6 +703,8 @@ const Parsed = struct {
     query: *const ts.Query,
     /// The role of each capture id; an id past the end has none.
     roles: []const Role,
+    /// A constant or a variable takes the kind of its value (`value_kinds`).
+    values: bool = false,
 
     fn role(parsed: Parsed, capture: u32) Role {
         return if (capture < parsed.roles.len) parsed.roles[capture] else .none;
@@ -817,7 +861,7 @@ fn item_of(
         node = parent;
     }
     const own = if (ts.ts_node_named_child_count(node) == 0) declaration_of(node) else node;
-    const kind = try kind_of(arena, kinds, own);
+    const kind = try kind_of(arena, kinds, own, parsed.values);
     // Decorators and `export` belong to the item: its range takes them, and so does its
     // signature when no climb gave it another declaration.
     node = wrapper(node);
@@ -1041,10 +1085,16 @@ fn declaration_of(node: ts.Node) ts.Node {
     return node;
 }
 
-/// The kind of a declaration; a constant or a variable that holds a type or a function takes
-/// the kind of its value (`const Point = struct {...}`, `const f = () => {}`).
-fn kind_of(arena: Allocator, kinds: *KindMemo, declaration: ts.Node) Allocator.Error!DefKind {
+/// The kind of a declaration; with `values`, a constant or a variable that holds a type or a
+/// function takes the kind of its value (`const Point = struct {...}`, `const f = () => {}`).
+fn kind_of(
+    arena: Allocator,
+    kinds: *KindMemo,
+    declaration: ts.Node,
+    values: bool,
+) Allocator.Error!DefKind {
     const kind = try kinds.of(arena, declaration);
+    if (!values) return kind;
     if (kind != .constant and kind != .variable) return kind;
     // A field (`struct inner {...} in;`, `x: int`) keeps its own kind: its type is not a value.
     if (std.mem.find(u8, ts.kind(declaration), "field") != null) return kind;
