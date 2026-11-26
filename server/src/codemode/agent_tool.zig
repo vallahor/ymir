@@ -342,6 +342,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .session_store = &tool.session_store,
         .explore = &tool.explore,
         .outcome = tool.outcome,
+        .kept = if (tool.outcome.contains(.@"resume")) &tool.kept else null,
     };
     if (config.mode == .on and call.rewind != null) {
         pick.rewind = seam.RewindCatalog.init(tool.gpa, tool.io, tool.catalog) catch return null;
@@ -487,7 +488,7 @@ fn stream_result(
     s: *Stream,
     result: codemode.Result,
 ) agent_tools.Result {
-    tool.kept.drop(.call);
+    // The run's report (Stream.finish) dropped the kept run and kept this one when it pays.
     // Publish the held nested rows once, under the outer call.
     if (call.observer) |observer| for (s.recorded_calls()) |recorded| {
         if (!recorded.shown_start) observer.started(

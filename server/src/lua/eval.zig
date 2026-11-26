@@ -1397,14 +1397,24 @@ pub fn stream_capture(ev: *Eval, slot: u32) Error!void {
 /// The end of a streamed chunk that returned `ret` (or ran to its end).
 pub fn stream_close(ev: *Eval, ret: []const Value) Error![]const Value {
     defer pop_frame(ev);
+    // A statement's error held to the end fails the chunk here.
+    if (ev.chunk_error != null) try stream_keep_slots(ev);
     return finish_chunk(ev, ret);
 }
 
 /// The end of a streamed chunk that failed with `ev.err`: the `<close>` values left get it.
 pub fn stream_fail(ev: *Eval) Error!void {
     defer pop_frame(ev);
+    try stream_keep_slots(ev);
     _ = try close.tbc_end(ev, &.{}, true);
     return error.LuaError;
+}
+
+/// A kept run (codemode's resume) keeps the main chunk's locals, as `exec_chunk` does.
+fn stream_keep_slots(ev: *Eval) Error!void {
+    if (!ev.keep or ev.cs.frames.len != 1) return;
+    const nslots = ev.cs.frames.items(.nslots)[0];
+    ev.kept_slots = try ev.arena.dupe(Value, ev.cs.slots.items[ev.cs.base..][0..nslots]);
 }
 
 // ---- the IR (ir.zig)
