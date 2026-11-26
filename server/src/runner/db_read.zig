@@ -1607,3 +1607,138 @@ test "db read: external files cannot alias state or disclose credentials" {
         try testing.expect(rejected.failed);
     }
 }
+
+fn expect_db(place: Query.Place, arena: Allocator, json: []const u8, expected: []const u8) !void {
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try db(place, testing.io, arena, json, &stop, .{});
+    try testing.expectEqualStrings(expected, result.text);
+}
+
+test "db read: each bypass form of a left-out table gets the reference refusal" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    var session = try fixture_db(tmp.dir, arena, "session.db");
+    defer session.close();
+    var external = try fixture_db(tmp.dir, arena, "example.db");
+    defer external.close();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try project.exec(
+        \\CREATE TABLE run(id TEXT, supervisor TEXT, plan TEXT, answer TEXT);
+        \\INSERT INTO run VALUES ('yw_1', 's_1', '', 'own'), ('yw_2', 's_2', '', 'foreign');
+        \\CREATE TABLE share(id TEXT, token_hash TEXT);
+        \\INSERT INTO share VALUES ('link', 'hidden hash');
+        \\CREATE TABLE session(id TEXT, title TEXT);
+        \\INSERT INTO session VALUES ('s_2', 'foreign');
+    );
+    try session.exec("CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT)");
+    try external.exec("CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES ('ok')");
+    try tmp.dir.createDirPath(testing.io, "runs/yw_2");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "runs/yw_2/session.db", .data = "" });
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = session.filename(),
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const credential = "db: share is not readable here (it holds credentials); " ++
+        "query other tables or columns";
+    for ([_][]const u8{
+        \\{"sql":"SELECT * FROM main.share"}
+        ,
+        \\{"sql":"SELECT * FROM \"share\""}
+        ,
+        \\{"sql":"SELECT * FROM main /* c */ . \"share\""}
+        ,
+        \\{"sql":"WITH x AS (SELECT * FROM share) SELECT * FROM x"}
+        ,
+    }) |json| try expect_db(place, arena, json, credential);
+    try expect_db(place, arena,
+        \\{"sql":"SELECT * FROM SHARE AS s"}
+    , "db: SHARE is not readable here (it holds credentials); query other tables or columns");
+    const others = "db: session is not readable here: it holds other sessions' data and has " ++
+        "no view of your session tree; query{} reads runs, events, mail, plans and the like " ++
+        "of your tree";
+    try expect_db(place, arena,
+        \\{"sql":"SELECT * FROM (SELECT * FROM session)"}
+    , others);
+    try expect_db(place, arena,
+        \\{"sql":"SELECT id FROM run WHERE id IN (SELECT id FROM main.session)"}
+    , others);
+    try expect_db(place, arena,
+        \\{"sql":"SELECT name, sql FROM sqlite_master WHERE name IN ('share','session')"}
+    , "name\tsql\n(0 rows)");
+    try expect_db(place, arena,
+        \\{"sql":"SELECT * FROM temp.sqlite_master"}
+    , "type\tname\ttbl_name\trootpage\tsql\n(0 rows)");
+    const generic = "db: only one SELECT (or a read-only PRAGMA such as table_info) runs " ++
+        "here; writes, ATTACH and other pragmas are refused";
+    for ([_][]const u8{
+        \\{"sql":"ATTACH DATABASE 'x.db' AS y"}
+        ,
+        \\{"sql":"DELETE FROM run"}
+        ,
+        \\{"sql":"CREATE TEMP VIEW v AS SELECT * FROM run"}
+        ,
+    }) |json| try expect_db(place, arena, json, generic);
+    // This build of SQLite has no file or extension functions: the name is unknown.
+    try expect_db(place, arena,
+        \\{"sql":"SELECT readfile('project.db')"}
+    , "db: no such function: readfile");
+    try expect_db(place, arena,
+        \\{"sql":"SELECT writefile('x', 'y')"}
+    , "db: no such function: writefile");
+    try expect_db(place, arena,
+        \\{"sql":"SELECT load_extension('x')"}
+    , "db: no such function: load_extension");
+    // Statements prepare with no virtual tables, so no pragma function reads a table.
+    try expect_db(place, arena,
+        \\{"sql":"SELECT * FROM pragma_table_info('share')"}
+    , "db: no such table: pragma_table_info; tables: approval, bell, claim, criterion, " ++
+        "decision, entry, event, kv, link, mail, plan, plan_link, reply, request, run, " ++
+        "run_summary, search_doc, search_unit, session, setting, share, step, summary, " ++
+        "task_context_bundle, task_context_record, task_context_task");
+    try expect_db(place, arena,
+        \\{"sql":"SELECT 1; SELECT 2"}
+    , "db: one statement per call (split the sql, or join with a subquery)");
+    try expect_db(place, arena,
+        \\{"sql":"SELECT 1\u0000; DELETE FROM run"}
+    , "db: Misuse");
+    // INPUT_BYTES_MAX refuses a statement first: SQL_BYTES_MAX is far above it.
+    const long = try arena.alloc(u8, INPUT_BYTES_MAX + 1);
+    @memset(long, ' ');
+    const too_long = try arena.print("{{\"sql\":\"SELECT 1{s}\"}}", .{long});
+    try expect_db(place, arena, too_long, "db: bad arguments; give a SELECT or schema=true to db{}");
+    const files = [_][2][]const u8{ .{ "session", "agent_message" }, .{ "example.db", "sample" } };
+    for (files) |pair| {
+        for ([_][]const u8{
+            "SELECT * FROM temp.x",
+            "WITH x AS (SELECT * FROM {s}) SELECT * FROM x",
+        }) |sql| {
+            const stop: std.atomic.Value(bool) = .init(false);
+            const statement = try std.mem.replaceOwned(u8, arena, sql, "{s}", pair[1]);
+            const json = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{
+                pair[0],
+                statement,
+            });
+            const refused = try db(place, testing.io, arena, json, &stop, .{});
+            try testing.expect(refused.failed);
+        }
+    }
+    try expect_db(place, arena,
+        \\{"name":"s_9","sql":"SELECT 1"}
+    , try arena.print("db: no session or run \"s_9\" in {s} (names: project, session, " ++
+        "planner, an id, or a .db path)", .{root}));
+    try expect_db(place, arena,
+        \\{"name":"a\"b\\c\td","sql":"SELECT 1"}
+    , try arena.print("db: no session or run \"a\\\"b\\\\c\\td\" in {s} (names: project, " ++
+        "session, planner, an id, or a .db path)", .{root}));
+    try expect_db(place, arena,
+        \\{"name":"yw_2","sql":"SELECT 1"}
+    , "db: yw_2 is not of your session tree (your session and its runs); " ++
+        "its conversation is not readable here");
+}
