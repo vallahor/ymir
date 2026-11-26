@@ -676,3 +676,4 @@
 {"code":"text(type(read_link))","field":"","form":"probe","helper":"read_link","id":"global/type-read_link","tree":{"a.txt":"a\n"}}
 {"code":"text(type(skill))","field":"","form":"probe","helper":"skill","id":"global/type-skill","tree":{"a.txt":"a\n"}}
 {"code":"text(consult{question='q',handoff='h'})","field":"","form":"probe","helper":"consult","id":"global/call-consult","tree":{"a.txt":"a\n"}}
+{"code":"text(ask_user{question='q'})","field":"","form":"probe","helper":"ask_user","id":"global/call-ask_user","tree":{"a.txt":"a\n"}}
