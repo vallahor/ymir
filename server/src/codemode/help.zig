@@ -40,6 +40,24 @@ pub const SCOUT_QUERY_SCHEMA =
     "\"view\":{\"enum\":[\"compact\",\"full\"]},\"watch\":{\"type\":\"boolean\"}}," ++
     "\"type\":\"object\"}";
 
+/// The scout description of the codemode catalog: signature("scout") shows it.
+pub const SCOUT_QUERY_GUIDE =
+    "Bounded orientation or named queries: id/op plus path,symbol,pattern,from,target" ++
+    ",offset,limit. Ops: orient/files/symbols/body/occurrences/references/definition." ++
+    " Use explicit path or paths with queries; from selects an earlier query. pattern" ++
+    " is literal, not regex/glob. search, grep and text are occurrences; text and que" ++
+    "ry alias pattern only for occurrences; conflicting selectors are rejected. Hits:" ++
+    " queries={{id='h',op='occurrences',path='src/ui',pattern='filter'}}; 8 rows a qu" ++
+    "ery unless limit (at most 128), and rows in test files show as counts unless pat" ++
+    "tern or path names a test. view=full includes bodies. With run, save investigati" ++
+    "on.id and names; reuse its ID as investigation_id with the same roots. IDs are s" ++
+    "ession-local and evictable, not grants. Without run, expand uses retention.resul" ++
+    "t_id and targets[].id. Inspect queries[].status, coverage, partial and more (nex" ++
+    "t is an offset); no_match with partial=true is not absence. focus is removed. Ev" ++
+    "ery readable result starts with its id: recall=\"s3-ab\" reprints it without rer" ++
+    "un and names files changed since; worker_start scout={{clone=\"s3-ab\"}} hands i" ++
+    "t to a worker without rerun. See docs/design/project-explore.md.";
+
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "plan", "plan{title:string, steps:(string|{title:string, accept?:string[], needs?:integer[], " ++
         "task?:string, scout_skip?:string})[], summary?} -> {plan:integer, starts:{step, " ++

@@ -668,3 +668,5 @@
 {"code":"text(tools.read{path=\"j.js\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-js-class-expression","tree":{"j.js":"const C = class {};\n"}}
 {"code":"text(tools.read{path=\"r.rs\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-rust-const-fn","tree":{"r.rs":"fn g() {}\nconst F: fn() = g;\n"}}
 {"code":"text(tools.read{path=\"k.json\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-json-object-key","tree":{"k.json":"{\n  \"defs\": {\n    \"tool_call\": {\n      \"$ref\": \"x\"\n    }\n  }\n}\n"}}
+{"code":"text(signature(\"scout\"))","field":"","form":"signature","helper":"scout","id":"sig/scout"}
+{"code":"local f=\"cov_probe.txt\"\ntools.write{path=f,content=\"alpha beta\\n\"}\ntext(tools.scout{path=f,queries={{id=\"s\",op=\"symbols\",symbol=\"alpha\"}}})","field":"","form":"call","helper":"scout","id":"scout/coverage/unavailable"}

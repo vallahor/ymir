@@ -1072,7 +1072,7 @@ fn run_query(
     if (q.symbol.len > 0) try names.append(arena, q.symbol);
     var from_hits = false;
     var parse_skipped = false;
-    // A file with no syntax (not measured, no grammar, parse bound) left definitions unknown.
+    // A selected file with no definitions read (no finder, a parse bound, unmeasured).
     var unavailable = false;
     if (q.from.len > 0) {
         const old = find_result(previous, q.from).?;

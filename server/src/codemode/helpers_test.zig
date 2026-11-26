@@ -2114,6 +2114,18 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
     });
 }
 
+test "codemode helpers: signature shows the scout discovery schema and guide" {
+    // The reference catalog gives scout SCOUT_QUERY_SCHEMA and SCOUT_QUERY_GUIDE
+    // (src/agent_core/tool_catalog.odin:150); signature prints both.
+    const source = "local s = signature('scout')\n" ++
+        "local head = 'tools.scout(args:{depth?:integer (Legacy inventory depth.), '\n" ++
+        "local guide = '\\n' .. [==[\n" ++ help_module.SCOUT_QUERY_GUIDE ++
+        "]==] .. '\\nAs data'\n" ++
+        "return tostring(s:sub(1, #head) == head) .. ' ' ..\n" ++
+        "  tostring(s:find(guide, 1, true) ~= nil)";
+    try expect_cases(&.{.{ .source = source, .text = "true true" }});
+}
+
 test "library roots: signature shows exact suffixes without changing contracts" {
     const hint = "\npath also takes a library root NAME:REL " ++
         "(read-only, e.g. \"lib:pkg/file\"); results show that form; " ++
