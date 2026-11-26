@@ -9454,31 +9454,50 @@ test "runner process: a helper call with computed arguments meets the policy whe
         .model = "p/denied",
     }, "s_1", null);
     // The pre-run check cannot read these arguments: the check when each call runs holds them.
-    const output = try rig.run(
+    // Each call is its own script, so that each refusal text shows in its own result.
+    const call =
         \\local function call(f, a)
         \\  local ok, e = pcall(f, a)
         \\  return tostring(ok) .. ' ' .. tostring(e)
         \\end
-        \\local t = {title='t', steps={{title='a', task='x', model='p/denied'}}}
-        \\local p = plan
-        \\local s = {task='x', name='a test run', model='p/denied', scout_skip='a test'}
-        \\local w = {id='yw_a', cancel=true}
-        \\local m = {to='yw_a', text='go on'}
-        \\local r = {call(plan, t)}
-        \\r[2] = call(p, {title='t2', steps={{title='b', task='y', model='p/denied'}}})
-        \\r[3] = call(start, s)
-        \\r[4] = call(worker, w)
-        \\r[5] = call(msg, m)
-        \\return table.concat(r, '|')
-    );
-    errdefer std.debug.print("{d} bytes: {s}\n", .{ output.text.len, output.text });
-    try testing.expect(!output.failed);
-    // The first call raises the gate's text. The rig keeps only that line of the result; the
-    // rows below show that the later calls ran and were refused too.
-    try testing.expectEqualStrings(
-        "false Blocked by the session policy rule \"deny spawn * model=p/denied *\".",
-        output.text,
-    );
+        \\
+    ;
+    const spawn_denied = "false Blocked by the session policy rule " ++
+        "\"deny spawn * model=p/denied *\".";
+    const cases = [_]struct { script: []const u8, text: []const u8 }{
+        .{
+            .script = call ++ "local t = {title='t', steps={{title='a', task='x', " ++
+                "model='p/denied'}}}\nreturn call(plan, t)",
+            .text = spawn_denied,
+        },
+        .{
+            .script = call ++ "local p = plan\nreturn call(p, {title='t2', " ++
+                "steps={{title='b', task='y', model='p/denied'}}})",
+            .text = spawn_denied,
+        },
+        .{
+            .script = call ++ "local s = {task='x', name='a test run', model='p/denied', " ++
+                "scout_skip='a test'}\nreturn call(start, s)",
+            .text = spawn_denied,
+        },
+        .{
+            .script = call ++ "local w = {id='yw_a', cancel=true}\nreturn call(worker, w)",
+            .text = "false Blocked by the session policy rule \"deny signal yw_a\".",
+        },
+        .{
+            .script = call ++ "local m = {to='yw_a', text='go on'}\nreturn call(msg, m)",
+            .text = spawn_denied,
+        },
+    };
+    var scripts: [cases.len][]const u8 = undefined;
+    for (&scripts, cases) |*script, case| script.* = case.script;
+    var outputs: [cases.len]CoordinationRig.Output = undefined;
+    try rig.run_scripts(&scripts, &outputs);
+    for (cases, outputs) |case, output| {
+        errdefer std.debug.print("{s}\n=> {s}\n", .{ case.script, output.text });
+        try testing.expect(!output.failed);
+        try testing.expectEqualStrings(case.text, output.text);
+    }
     // No call took effect: no plan, and no spawn, cancel, resume or mail request to the host.
     const counts = [_]struct { db: @TypeOf(rig.coordination.db), sql: [:0]const u8 }{
         .{ .db = rig.coordination.planner_db, .sql = "SELECT count(*) FROM plan" },
