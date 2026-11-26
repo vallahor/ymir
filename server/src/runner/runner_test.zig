@@ -7054,7 +7054,8 @@ test "runner: the backlog methods add, answer, set, list and clear; each change 
         // No backlog event is stored: no line has a seq.
         try testing.expectEqual(@as(usize, 0), count(lines, "\"seq\":"));
     }
-    try testing.expectEqualStrings(runner.root, runner.backlog_project());
+    try testing.expect(runner.project_id.len > 0);
+    try testing.expectEqualStrings(runner.project_id, runner.backlog_project());
 }
 
 test "runner: x-ymir/files/find ranks the project's files for a query and checks its params" {
