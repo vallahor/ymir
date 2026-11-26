@@ -12,7 +12,8 @@
 -- clone of BASE_REPO with a private HOME and state under --probe (default
 -- $HOME/.cache/ymir-gate/probe-replay), as a host with the settings of the task bench: tools
 -- codemode, mode full, sandbox off, thinking high, effort_escalate off, the odin compiler and
--- /opt/homebrew/bin on PATH, YMIR_FFF_LIB from the caller. The clone is deleted after each replay.
+-- /opt/homebrew/bin on PATH, YMIR_FFF_LIB from the caller, no TMPDIR (test.sh of the bench
+-- repository refuses one outside /tmp and makes its own). The clone is deleted after each replay.
 -- FAKE_PROVIDER is not used: the chat fake answers by rules, not by the order of the requests; it
 -- stays in the argument list of tools/payload_parity.lua. No replay starts while
 -- /Users/vallahor/projects/ymir/.ymir/local/runs/bench-active exists.
@@ -28,6 +29,8 @@
 --   pids       "pid 4711" -> "pid <PID>"
 --   evidence   "Evidence s1-lo (src/runner)" -> "Evidence s<EV> (src/runner)": the scout id
 --              changes between two replays of the same binary
+--   scout ids  "scout:08511a11-5da4-42c0-8842-bf14029b1d64:2" -> "scout:<UUID>:2": a new random
+--              id in each replay of the same binary
 -- A replay is void when a request did not get the answer its content asks for, or when a recorded
 -- body is shorter than its Content-Length. The replay of rep 1 of each arm is compared with the
 -- other arms and with the recorded result of the session file; reps 2 and up are compared with rep
@@ -169,6 +172,8 @@ local function normalise(text, literals)
   s = re.gsub(s, [=[\b\d+(\.\d+)? ?(ms|s)\b]=], '<DUR>')
   s = re.gsub(s, [=[\bpid[ =:]?\d+]=], 'pid <PID>')
   s = re.gsub(s, [=[\bs\d+-[a-z0-9]{2}\b]=], 's<EV>')
+  local uuid = [=[[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}]=]
+  s = re.gsub(s, 'scout:' .. uuid, 'scout:<UUID>')
   return s
 end
 
@@ -204,7 +209,7 @@ local function replay(arm, rep, port)
   local out = OUT .. '/' .. arm.name .. '-' .. rep
   run({'/bin/rm', '-rf', base, out})
   local proj, state, home = base .. '/repo', base .. '/state', base .. '/home'
-  run({'/bin/mkdir', '-p', home, base .. '/tmp', state .. '/run/host', out})
+  run({'/bin/mkdir', '-p', home, state .. '/run/host', out})
   run({'/bin/chmod', '700', state .. '/run', state .. '/run/host'})
   run({'/bin/cp', '-cR', BASE_REPO, proj})
   write(state .. '/settings.json', json.encode({model = ANTHROPIC_MODEL, thinking = 'high', 
@@ -216,7 +221,7 @@ local function replay(arm, rep, port)
   local envs = {'/usr/bin/env', '-i', 'HOME=' .. home, 'YMIR_STATE_DIR=' .. state,
     'PATH=' .. odin_dir .. ':/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', 
       'LANG=en_US.UTF-8',
-    'USER=' .. (env.get('USER') or 'replay'), 'TMPDIR=' .. base .. '/tmp', 'YMIR_TOOLS=codemode',
+    'USER=' .. (env.get('USER') or 'replay'), 'YMIR_TOOLS=codemode',
     'YMIR_RUN_STATS=' .. out .. '/stats.jsonl'}
   if env.get('YMIR_FFF_LIB') then envs[#envs + 1] = 'YMIR_FFF_LIB=' .. env.get('YMIR_FFF_LIB') end
   if is_ref then envs[#envs + 1] = 'YMIR_STATE_DB=' .. json.encode({db = state .. '/ymir.db'}) end
@@ -410,7 +415,7 @@ local function replay(arm, rep, port)
     }
   end
   write(out .. '/result.json', json.encode(result))
-  if tonumber(rep) > 1 then fs.remove(fake_out) end
+  if tonumber(rep) > 1 then run({'/bin/rm', '-f', fake_out}) end
   run({'/bin/rm', '-rf', base})
 end
 
