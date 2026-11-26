@@ -1,10 +1,12 @@
 //! The project's languages for the grammar offer: a bounded count of the file extensions of
 //! the project's tracked files (`git ls-files`, else a walk; vendor and generated folders left
-//! out), each mapped to its grammar through the one extension table of grammars.zig. The list
-//! comes from git or the walk, never from the search index: an index opened here would watch
-//! the project for the whole session. Each language found gets its
-//! file count and its grammar's status: built in, installed in the store, pinned but not
-//! installed, or no grammar known.
+//! out), each mapped to its grammar through the one extension table of grammars.zig; a file
+//! with no extension and no known name is mapped by its first bytes (a shebang or a
+//! modeline). The list comes from git or the walk, never from the search index: an index
+//! opened here would watch the project for the whole session. A language counts with
+//! MIN_FILES files or 1 % of the bytes. Each language counted gets its file count and its
+//! grammar's status: built in, installed in the store, pinned but not installed, or no
+//! grammar known.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -21,6 +23,57 @@ pub const MS_MAX: u64 = 5_000;
 /// The most languages one census keeps: every known grammar, then the unknown extensions with
 /// the most files.
 pub const LANGUAGES_MAX: u32 = 32;
+/// A language with fewer files and under 1 % of the bytes is not counted.
+pub const MIN_FILES: u32 = 3;
+/// The most files with no known extension whose first bytes are read (shebang, modeline).
+pub const HEADS_MAX: u32 = 2_000;
+/// The first bytes of a file read for its shebang or modeline.
+const HEAD_BYTES = 512;
+/// The first lines of a file searched for a modeline.
+const MODELINE_LINES_MAX: u32 = 5;
+/// The longest modeline file type read; a longer one names no language.
+const MODE_BYTES_MAX = 32;
+/// The bytes `trim` removes, as a whitespace set.
+const WHITESPACE = " \t\r\n\x0b\x0c";
+/// A shebang's interpreter (also without its trailing version digits and dots) to its
+/// language id: `#!/usr/bin/env lua5.4` is lua.
+const SHEBANGS = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "lua", "lua" },       .{ "luajit", "lua" },         .{ "perl", "perl" },
+    .{ "php", "php" },       .{ "ruby", "ruby" },          .{ "swift", "swift" },
+    .{ "elixir", "elixir" }, .{ "runhaskell", "haskell" },
+});
+/// A modeline's file type (`vim: ft=X`, `-*- mode: X -*-`) to its language id.
+const MODELINES = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "odin", "odin" },
+    .{ "toml", "toml" },
+    .{ "lua", "lua" },
+    .{ "perl", "perl" },
+    .{ "gitignore", "gitignore" },
+    .{ "html", "html" },
+    .{ "gitattributes", "gitattributes" },
+    .{ "java", "java" },
+    .{ "gitconfig", "gitconfig" },
+    .{ "php", "php" },
+    .{ "ruby", "ruby" },
+    .{ "csharp", "csharp" },
+    .{ "cs", "csharp" },
+    .{ "kotlin", "kotlin" },
+    .{ "swift", "swift" },
+    .{ "zig", "zig" },
+    .{ "go", "go" },
+    .{ "rust", "rust" },
+    .{ "cpp", "cpp" },
+    .{ "c++", "cpp" },
+    .{ "css", "css" },
+    .{ "yaml", "yaml" },
+    .{ "dockerfile", "dockerfile" },
+    .{ "make", "make" },
+    .{ "sql", "sql" },
+    .{ "nix", "nix" },
+    .{ "elixir", "elixir" },
+    .{ "haskell", "haskell" },
+    .{ "scala", "scala" },
+});
 /// Folders never counted, beside the `.gitattributes` patterns marked linguist-vendored or
 /// linguist-generated.
 const SKIPPED_FOLDERS = std.StaticStringMap(void).initComptime(.{
@@ -50,7 +103,17 @@ comptime {
     assert(LANGUAGES_MAX >=
         std.enums.values(grammars.Builtin).len + std.enums.values(grammars.Download).len);
     assert(WALK_ENTRIES_MAX >= FILES_MAX);
+    assert(HEADS_MAX <= FILES_MAX);
 }
+
+/// One file the census counts.
+pub const File = struct {
+    /// Relative to the root, with `/` between the folders.
+    path: []const u8,
+    bytes: u64 = 0,
+    /// The language id its first bytes name, when its name and extension name none.
+    head: ?[]const u8 = null,
+};
 
 /// The grammar of a language. Each tag is its wire name.
 pub const Status = enum {
@@ -99,7 +162,7 @@ pub fn take(
     assert(root.len > 0);
     try stop.check();
     const listed = try listed_files(arena, io, stop, root);
-    var census = try count(arena, listed.paths);
+    var census = try count_files(arena, listed.files);
     if (listed.truncated) census.truncated = true;
     if (store) |grammar_store| classify(census.languages, grammar_store);
     return census;
@@ -112,28 +175,141 @@ const Listed = struct {
     truncated: bool,
 };
 
+const Kept = struct {
+    files: []File,
+    /// More files were there than FILES_MAX (or the walk's limits).
+    truncated: bool,
+};
+
 /// The files the census counts: the tracked files from `git ls-files`, else a walk; at most
 /// FILES_MAX before the skips. A file in a skipped folder or under a skip pattern of
-/// `.gitattributes`, and a path that is not a regular file, are left out.
-fn listed_files(arena: std.mem.Allocator, io: Io, stop: Stop, root: []const u8) Error!Listed {
-    var listed = try git_files(arena, io, stop, root) orelse try walk_files(arena, io, stop, root);
+/// `.gitattributes`, and a path that is not a regular file, are left out. A file with no known
+/// name, no extension (or only a leading dot) gets the language of its first bytes, for at
+/// most HEADS_MAX files.
+fn listed_files(arena: std.mem.Allocator, io: Io, stop: Stop, root: []const u8) Error!Kept {
+    const listed = try git_files(arena, io, stop, root) orelse
+        try walk_files(arena, io, stop, root);
     const patterns = try attribute_skips(arena, io, root);
     var dir = Io.Dir.cwd().openDir(io, root, .{}) catch {
-        return .{ .paths = &.{}, .truncated = listed.truncated };
+        return .{ .files = &.{}, .truncated = listed.truncated };
     };
     defer dir.close(io);
+    const files = try arena.alloc(File, listed.paths.len);
     var kept: usize = 0;
+    var heads: u32 = 0;
     for (listed.paths, 0..) |path, index| {
         if (index % STOP_EVERY == 0) try stop.check();
         if (skipped(path, patterns)) continue;
         // Links are followed; a deleted tracked file or a submodule is left out.
         const stat = dir.statFile(io, path, .{}) catch continue;
         if (stat.kind != .file) continue;
-        listed.paths[kept] = path;
+        files[kept] = .{ .path = path, .bytes = stat.size };
+        if (grammars.known_of_path(path) == null and has_no_extension(path)) {
+            if (heads < HEADS_MAX) {
+                heads += 1;
+                files[kept].head = head_language(io, dir, path);
+            }
+        }
         kept += 1;
     }
-    listed.paths = listed.paths[0..kept];
-    return listed;
+    return .{ .files = files[0..kept], .truncated = listed.truncated };
+}
+
+/// Whether the file name has no dot, or only a leading one (`.bashrc`).
+fn has_no_extension(path: []const u8) bool {
+    const name = if (std.mem.findScalarLast(u8, path, '/')) |end| path[end + 1 ..] else path;
+    const dot = std.mem.findScalarLast(u8, name, '.') orelse return true;
+    return dot == 0;
+}
+
+/// The language id that the first HEAD_BYTES of a file name; null: none, or no read.
+fn head_language(io: Io, dir: Io.Dir, path: []const u8) ?[]const u8 {
+    var file = dir.openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    var buffer: [HEAD_BYTES]u8 = undefined;
+    const length = file.readPositional(io, &.{&buffer}, 0) catch return null;
+    return language_of_head(buffer[0..length]);
+}
+
+/// The language id of a file's first bytes: its shebang's interpreter, else its modeline.
+fn language_of_head(head: []const u8) ?[]const u8 {
+    if (shebang(head)) |interpreter| {
+        if (SHEBANGS.get(interpreter)) |id| return id;
+        if (SHEBANGS.get(std.mem.trimEnd(u8, interpreter, "0123456789."))) |id| return id;
+    }
+    var buffer: [MODE_BYTES_MAX]u8 = undefined;
+    const mode = modeline(head, &buffer) orelse return null;
+    return MODELINES.get(mode);
+}
+
+/// The interpreter of a `#!` line: `#!/usr/bin/env -S python3 -u` is python3; null: none.
+fn shebang(head: []const u8) ?[]const u8 {
+    const rest = std.mem.cutPrefix(u8, head, "#!") orelse return null;
+    const line = if (std.mem.findScalar(u8, rest, '\n')) |end| rest[0..end] else rest;
+    var words = std.mem.tokenizeAny(u8, line, WHITESPACE);
+    var index: u32 = 0;
+    while (words.next()) |word| : (index += 1) {
+        const cut = std.mem.findScalarLast(u8, word, '/');
+        const name = if (cut) |end| word[end + 1 ..] else word;
+        if (index == 0 and std.mem.eql(u8, name, "env")) continue;
+        if (std.mem.startsWith(u8, name, "-")) continue;
+        if (std.mem.findScalar(u8, name, '=') != null) continue;
+        return if (name.len == 0) null else name;
+    }
+    return null;
+}
+
+/// The file type of a modeline in the first MODELINE_LINES_MAX lines, in lower case in
+/// `buffer`: vim's `ft=X`, `filetype=X`, `syntax=X`, Emacs's `-*- mode: X -*-` or `-*- X -*-`.
+/// The first modeline found answers; null: none.
+fn modeline(head: []const u8, buffer: *[MODE_BYTES_MAX]u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, head, '\n');
+    var line_count: u32 = 0;
+    while (lines.next()) |raw_line| {
+        line_count += 1;
+        if (line_count > MODELINE_LINES_MAX) break;
+        const line = std.mem.cutSuffix(u8, raw_line, "\r") orelse raw_line;
+        if (std.mem.find(u8, line, "-*-")) |start| {
+            var inner = line[start + 3 ..];
+            if (std.mem.find(u8, inner, "-*-")) |end| inner = inner[0..end];
+            inner = std.mem.trim(u8, inner, WHITESPACE);
+            const has_colon = std.mem.findScalar(u8, inner, ':') != null;
+            var parts = std.mem.splitScalar(u8, inner, ';');
+            while (parts.next()) |raw_part| {
+                const part = std.mem.trim(u8, raw_part, WHITESPACE);
+                if (std.mem.findScalar(u8, part, ':')) |colon| {
+                    const key = std.mem.trim(u8, part[0..colon], WHITESPACE);
+                    if (std.ascii.eqlIgnoreCase(key, "mode")) {
+                        return word_lower(part[colon + 1 ..], buffer);
+                    }
+                } else if (!has_colon) return word_lower(part, buffer);
+            }
+        }
+        const vim = std.mem.find(u8, line, "vim:") != null or
+            std.mem.find(u8, line, "vi:") != null or std.mem.find(u8, line, "ex:") != null;
+        if (vim) {
+            for ([_][]const u8{ "ft=", "filetype=", "syntax=" }) |key| {
+                if (std.mem.find(u8, line, key)) |at| {
+                    return word_lower(line[at + key.len ..], buffer);
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// The leading word of `text` (letters, digits, `_`, `-`, `+`) in lower case; "" when it is
+/// longer than the buffer (no language has so long a name).
+fn word_lower(text: []const u8, buffer: *[MODE_BYTES_MAX]u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, WHITESPACE);
+    var end: usize = 0;
+    while (end < trimmed.len) : (end += 1) {
+        const byte = trimmed[end];
+        const word = std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '+';
+        if (!word) break;
+    }
+    if (end > buffer.len) return "";
+    return std.ascii.lowerString(buffer, trimmed[0..end]);
 }
 
 /// The tracked files of `root` from `git -C root ls-files -z`; null: git failed.
@@ -269,28 +445,49 @@ fn skipped(path: []const u8, patterns: []const []const u8) bool {
     return false;
 }
 
-/// The languages of `paths` (at most FILES_MAX of them), with the status their grammar has
-/// with no store: built in, pinned and missing, or unknown.
+/// The languages of `paths` (at most FILES_MAX of them, sizes unknown), with the status their
+/// grammar has with no store: built in, pinned and missing, or unknown.
 pub fn count(arena: std.mem.Allocator, paths: []const []const u8) error{OutOfMemory}!Census {
-    const counted: u32 = @intCast(@min(paths.len, FILES_MAX));
-    var names: std.StringArrayHashMapUnmanaged(u32) = .empty;
-    for (paths[0..counted]) |path| {
+    const files = try arena.alloc(File, @min(paths.len, FILES_MAX + 1));
+    for (files, paths[0..files.len]) |*file, path| file.* = .{ .path = path };
+    var census = try count_files(arena, files);
+    if (paths.len > files.len) census.truncated = true;
+    return census;
+}
+
+/// The files and bytes of one language.
+const Tally = struct { files: u32, bytes: u64 };
+
+/// The languages of `files` (at most FILES_MAX of them): a file's name or extension, else its
+/// first bytes. A language counts with MIN_FILES files or 1 % of the bytes of the files.
+fn count_files(arena: std.mem.Allocator, files: []const File) error{OutOfMemory}!Census {
+    const counted: u32 = @intCast(@min(files.len, FILES_MAX));
+    var names: std.StringArrayHashMapUnmanaged(Tally) = .empty;
+    var total: u64 = 0;
+    for (files[0..counted]) |file| {
+        total += file.bytes;
         var buffer: [grammars.EXTENSION_BYTES_MAX]u8 = undefined;
-        const name = if (grammars.known_of_path(path)) |known| grammars.id_of(known) else name: {
-            const extension = grammars.extension_of(path);
+        const name = if (grammars.known_of_path(file.path)) |known|
+            grammars.id_of(known)
+        else if (file.head) |id| id else name: {
+            const extension = grammars.extension_of(file.path);
             if (extension.len == 0 or extension.len > grammars.EXTENSION_BYTES_MAX) continue;
             break :name std.ascii.lowerString(&buffer, extension);
         };
         const entry = try names.getOrPut(arena, name);
         if (!entry.found_existing) {
             entry.key_ptr.* = try arena.dupe(u8, name);
-            entry.value_ptr.* = 0;
+            entry.value_ptr.* = .{ .files = 0, .bytes = 0 };
         }
-        entry.value_ptr.* += 1;
+        entry.value_ptr.files += 1;
+        entry.value_ptr.bytes += file.bytes;
     }
-    const languages = try arena.alloc(Language, names.count());
-    for (names.keys(), names.values(), languages) |name, files, *language| {
-        language.* = .{ .name = name, .status = .unknown, .files = files };
+    var kept: std.ArrayList(Language) = try .initCapacity(arena, names.count());
+    for (names.keys(), names.values()) |name, tally| {
+        if (tally.files < MIN_FILES and tally.bytes *| 100 < total) continue;
+        const files_of = tally.files;
+        kept.appendAssumeCapacity(.{ .name = name, .status = .unknown, .files = files_of });
+        const language = &kept.items[kept.items.len - 1];
         const known = grammars.known_of_id(name) orelse continue;
         switch (known) {
             .builtin => language.status = .builtin,
@@ -299,18 +496,19 @@ pub fn count(arena: std.mem.Allocator, paths: []const []const u8) error{OutOfMem
                 language.* = .{
                     .name = name,
                     .status = .missing,
-                    .files = files,
+                    .files = files_of,
                     .version = entry.rev,
                     .bytes = entry.bytes,
                 };
             },
         }
     }
+    const languages = kept.items;
     std.mem.sort(Language, languages, {}, before);
     return .{
         .languages = languages[0..@min(languages.len, LANGUAGES_MAX)],
         .files = counted,
-        .truncated = paths.len > counted,
+        .truncated = files.len > counted,
     };
 }
 
@@ -449,6 +647,67 @@ test "census: tracked files are counted; vendor, generated and untracked files a
     try testing.expectEqual(@as(u32, 1), attributes.files);
     try testing.expectEqual(@as(usize, 3), census.languages.len);
     try testing.expectEqual(@as(u32, 6), census.files);
+}
+
+test "census: a shebang script counts; a language under 3 files and 1 % of the bytes does not" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Perl comments: the extension names the language, not the text.
+    const long: [1800]u8 = @splat('#');
+    const files = [_]struct { []const u8, []const u8 }{
+        .{ "a.pl", &long },                                   .{ "b.pl", &long },
+        .{ "src/c.pl", &long },                               .{ "vendor/v.pl", &long },
+        .{ "gen/g.pl", &long },                               .{ "one.swift", "let x = 1\n" },
+        .{ "tools/run", "#!/usr/bin/env perl\nprint 1;\n" },  .{ "x.kt", "val x = 1\n" },
+        .{ "y.kt", "val y = 1\n" },                           .{ "z.kt", "val z = 1\n" },
+        .{ ".gitattributes", "gen/** linguist-generated\n" },
+    };
+    for (files) |file| {
+        if (std.fs.path.dirname(file[0])) |parent| try tmp.dir.createDirPath(testing.io, parent);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "untracked.pl", .data = "print 2;\n" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try git_in(arena, root, &.{ "init", "-q" });
+    try git_in(arena, root, &.{
+        "add",  "a.pl", "b.pl", "src",            "vendor", "gen", "tools", "one.swift",
+        "x.kt", "y.kt", "z.kt", ".gitattributes",
+    });
+    const census = try take(arena, testing.io, .{ .io = testing.io }, root, null);
+    try testing.expect(!census.truncated);
+    // a, b, c and the shebang script; not vendor/, gen/ or the untracked one.
+    const perl = find(census, "perl") orelse return error.TestExpectedLanguage;
+    try testing.expectEqual(@as(u32, 4), perl.files);
+    // Three small files: the file count is enough.
+    const kotlin = find(census, "kotlin") orelse return error.TestExpectedLanguage;
+    try testing.expectEqual(@as(u32, 3), kotlin.files);
+    // One small file, under 1 % of the bytes: not counted.
+    try testing.expectEqual(@as(?Language, null), find(census, "swift"));
+    try testing.expectEqual(@as(?Language, null), find(census, "gitattributes"));
+    try testing.expectEqual(@as(usize, 2), census.languages.len);
+    try testing.expect(has_missing(census.languages));
+}
+
+test "census: a file with no extension gets the language of its shebang or modeline" {
+    const Case = struct { head: []const u8, id: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .head = "#!/usr/bin/env lua5.4\nprint(1)\n", .id = "lua" },
+        .{ .head = "#!/usr/bin/env -S perl -w", .id = "perl" },
+        .{ .head = "# vim: set ft=toml:\n", .id = "toml" },
+        .{ .head = ";; -*- mode: ruby -*-\n", .id = "ruby" },
+        .{ .head = "plain text\n", .id = null },
+        // No shebang entry for python: nothing.
+        .{ .head = "#!/usr/bin/env python3\nprint(1)\n", .id = null },
+    };
+    for (cases) |case| {
+        const found = language_of_head(case.head);
+        if (case.id) |id| {
+            try testing.expectEqualStrings(id, found orelse return error.TestExpectedLanguage);
+        } else try testing.expectEqual(@as(?[]const u8, null), found);
+    }
 }
 
 test "census: a project with a swift file gets the grammar offer; built-in languages get none" {
