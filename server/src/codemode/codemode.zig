@@ -3285,7 +3285,10 @@ fn amend_record(
     const runner = runner_of(ev);
     var left = replaced;
     while (left > 0 and runner.nested.items.len > 0) : (left -= 1) {
-        if (!std.mem.eql(u8, runner.nested.items[runner.nested.items.len - 1].name, "bash")) break;
+        // The helper's own calls: bash, and test_run for gate.
+        const last_name = runner.nested.items[runner.nested.items.len - 1].name;
+        const own = std.mem.eql(u8, last_name, "bash") or std.mem.eql(u8, last_name, "test_run");
+        if (!own) break;
         const last = runner.nested.pop().?;
         runner.nested_bytes -|= last.args_json.len + last.text.len + last.patch.len;
     }

@@ -107,6 +107,8 @@ const Fake = struct {
     results: std.ArrayList(Result) = .empty,
     /// The last call was a test_run command: the next bash runs its command.
     after_command: bool = false,
+    /// The refusal of a test_run command call; null: the command of process_test_run.
+    command_refusal: ?[]const u8 = null,
 
     fn catalog(fake: *Fake) catalog_module.Catalog {
         return .{ .context = fake, .vtable = &.{ .list = list, .start = start, .wait = wait } };
@@ -131,9 +133,12 @@ const Fake = struct {
         const number = fake.results.items.len + 1;
         const test_run = std.mem.eql(u8, name, "test_run");
         const bash = std.mem.eql(u8, name, "bash");
-        const result = if (fake.process and test_run)
+        const command = test_run and has(args_json, "\"action\":\"command\"");
+        const result = if (command and fake.command_refusal != null)
+            Result{ .text = fake.command_refusal.?, .failed = true }
+        else if (test_run)
             process_test_run(args_json)
-        else if (fake.process and bash and fake.after_command)
+        else if (fake.process and bash and fake.after_command and !has(args_json, "\"background\""))
             BUILT
         else if (fake.process and bash)
             try process_answer(fake.arena, args_json)
@@ -457,26 +462,26 @@ const HEADLESS_FAILED =
 
 /// The gate job's output: build passed, then tests failed and ended the job.
 const GATE_ENDED =
-    \\{"exit":1,"state":"ended","ms":7000,"job":"g1","tail":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\nFAIL t1\nmore detail\n\n@@ymir-gate-end 2 1 4\n"}
+    \\{"exit":1,"state":"ended","ms":7000,"job":"g1","spill":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\nFAIL t1\nmore detail\n\n@@ymir-gate-end 2 1 4\n"}
 ;
 /// The gate job while it runs its third step.
 const GATE_RUNNING =
-    \\{"state":"running","ms":2500,"job":"g2","tail":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\n3 passed\n\n@@ymir-gate-end 2 0 4\n@@ymir-gate 3 command - names_check\nchecking\n"}
+    \\{"state":"running","ms":2500,"job":"g2","spill":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\n3 passed\n\n@@ymir-gate-end 2 0 4\n@@ymir-gate 3 command - names_check\nchecking\n"}
 ;
 
 /// The gate job whose runner step wrote its own log: the start line names it.
 const GATE_LOG =
-    \\{"exit":1,"state":"ended","ms":5000,"job":"g4","tail":"@@ymir-gate 1 tests /tmp/g4.log tests\nFAIL t1\n\n@@ymir-gate-end 1 1 4\n"}
+    \\{"exit":1,"state":"ended","ms":5000,"job":"g4","spill":"@@ymir-gate 1 tests /tmp/g4.log tests\nFAIL t1\n\n@@ymir-gate-end 1 1 4\n"}
 ;
 
 /// The gate job whose script made no log: no step ran.
 const GATE_NO_LOG =
-    \\{"exit":1,"state":"ended","ms":10,"job":"g5","tail":"test_run: no private folder for the log\n"}
+    \\{"exit":1,"state":"ended","ms":10,"job":"g5","spill":"test_run: no private folder for the log\n"}
 ;
 
 /// The gate job that hit its time limit in its first step.
 const GATE_TIMED_OUT =
-    \\{"state":"timeout","ms":9000,"job":"g3","tail":"@@ymir-gate 1 command - build\nbuilding\n"}
+    \\{"state":"timeout","ms":9000,"job":"g3","spill":"@@ymir-gate 1 command - build\nbuilding\n"}
 ;
 
 fn has(args: []const u8, s: []const u8) bool {
@@ -1072,7 +1077,7 @@ test "codemode vm_golden: gate names a job that did not start and the state of a
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var fake: Fake = .{ .arena = arena, .tools = try gate_tools(arena) };
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "text(select(2, pcall(gate, {seconds = 7}))) text(gate{job = 'g3'}.text)";
@@ -1123,8 +1128,9 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     try testing.expectEqualStrings("test_run", records[2].name);
     try testing.expect(std.mem.find(u8, records[2].args_json, "\"action\":\"parse\"") != null);
 
-    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var fake: Fake = .{ .arena = arena, .tools = try gate_tools(arena) };
     var desk: Desk = .{ .fake = &fake };
+    // gate's own calls (test_run runners, the bash polls) fold into one record per gate call.
     const code = "gate{job = 'g2'} gate{job = 'g1'}";
     const result = try codemode.run(
         testing.allocator,
@@ -1143,6 +1149,11 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     try testing.expectEqualStrings("{}", nested[1].args_json);
     try testing.expect(std.mem.startsWith(u8, nested[1].text, "gate: FAIL at tests"));
     try testing.expect(nested[1].failed);
+}
+
+/// The golden's tools and test_run, which answers gate as process_test_run does.
+fn gate_tools(arena: Allocator) ![]const Tool {
+    return with_test_run(arena, try tools_of(arena, ""));
 }
 
 fn run_desk(arena: Allocator, code: []const u8) ![]const u8 {
@@ -1209,7 +1220,7 @@ test "codemode vm_golden: a gate marker does not grant a read of the named path"
         "{\"/tmp/g4.log\":\"FAIL t9\\nwhole detail\\n\"}",
         .{},
     );
-    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, ""), .files = files };
+    var fake: Fake = .{ .arena = arena, .tools = try gate_tools(arena), .files = files };
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "local s = gate{job = 'g4'}.steps[1] text(s.spill) text(s.exit) text(s.tail)";
@@ -1220,22 +1231,29 @@ test "codemode vm_golden: a gate marker does not grant a read of the named path"
         code,
         golden_options(&stop, &desk),
     );
-    try testing.expect(has(
-        result.text,
-        "FAIL 1 of 1 tests\ntests: exit 1, no test result: FAIL t1",
-    ));
+    // The row is the report of test_run parse: test_run reads the log, and it refuses a log that
+    // is not one of its own (test_run_tool.zig: "test_run: log is not a test_run log").
+    try testing.expectEqualStrings("/tmp/t.log\n1\nFAIL t1\nmore detail", result.text);
     try testing.expect(!has(result.text, "t9"));
-    try testing.expect(std.mem.find(u8, fake.calls.items, "/tmp/g4.log") == null);
+    try testing.expect(has(
+        fake.calls.items,
+        "test_run {\"action\":\"parse\",\"kind\":\"tests\",\"log\":\"/tmp/g4.log\"}\n",
+    ));
+    // No read call names the marker's path.
+    var lines = std.mem.splitScalar(u8, fake.calls.items, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "read ")) try testing.expect(!has(line, "/tmp/g4.log"));
+    }
     // The log stays in the spill folder: gate removes nothing.
     try testing.expect(std.mem.find(u8, fake.calls.items, "rm ") == null);
 }
 
-test "codemode vm_golden: the gate script makes each runner step's log in the log folder before the first step" {
+test "codemode vm_golden: the gate script runs each runner step with its test_run log" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var fake: Fake = .{ .arena = arena, .tools = try gate_tools(arena) };
     var desk: Desk = .{ .fake = &fake };
     _ = try codemode.run(
         testing.allocator,
@@ -1244,20 +1262,14 @@ test "codemode vm_golden: the gate script makes each runner step's log in the lo
         "text(gate{wait = 0}.text)",
         golden_options(&stop, &desk),
     );
-    const prelude = "\"command\":\"mkdir -p -m 700 '/s/spill' && log2=$(mktemp " ++
-        "'/s/spill/gate-XXXXXX') || " ++
-        "{ echo 'test_run: no private folder for the log'; exit 1; }\\necho '@@ymir-gate 1 " ++
-        "command - build'";
-    try testing.expect(std.mem.find(u8, fake.calls.items, prelude) != null);
-    try testing.expect(has(fake.calls.items, "echo '@@ymir-gate 2 tests - tests'"));
+    try testing.expect(has(fake.calls.items, "\"command\":\"echo '@@ymir-gate 1 command - build'"));
+    try testing.expect(has(fake.calls.items, "echo '@@ymir-gate 2 tests /tmp/t.log tests'"));
+    try testing.expect(!has(fake.calls.items, "mktemp"));
     // A runner whose exit file is missing ends its step with 127.
-    try testing.expect(
-        std.mem.find(
-            u8,
-            fake.calls.items,
-            "rc=$(cat \\\"$log2.rc\\\" 2>/dev/null || echo 127)",
-        ) != null,
-    );
+    try testing.expect(has(
+        fake.calls.items,
+        "./test.sh pkg\\nrc=$(cat '/tmp/t.log.rc' 2>/dev/null || echo 127)",
+    ));
 }
 
 test "codemode vm_golden: with no private folder for the log the whole gate fails and no step runs" {
@@ -1265,22 +1277,29 @@ test "codemode vm_golden: with no private folder for the log the whole gate fail
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
-    // No log folder: gate fails before its job starts.
-    var bare: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    // test_run command refuses: gate fails before its job starts.
+    var bare: Fake = .{
+        .arena = arena,
+        .tools = try gate_tools(arena),
+        .command_refusal = "test_run: no private folder for the log",
+    };
     var bare_desk: Desk = .{ .fake = &bare };
     const bare_result = try codemode.run(
         testing.allocator,
         arena,
         bare.catalog(),
         "text(select(2, pcall(gate)))",
-        .{ .stop = &stop, .coordination = bare_desk.coordination(), .checks = CHECKS },
+        golden_options(&stop, &bare_desk),
     );
-    try testing.expect(
-        std.mem.find(u8, bare_result.text, "test_run: no private folder for the log") != null,
-    );
-    try testing.expectEqualStrings("", bare.calls.items);
-    // The folder did not open when the job ran: the job ran no step, and gate fails the same way.
-    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    try testing.expect(has(bare_result.text, "test_run: no private folder for the log"));
+    try testing.expect(!has(bare.calls.items, "bash "));
+    // gate{job=} reads the job before any test_run command: no command call, no log folder,
+    // and only the job's spill is read.
+    var fake: Fake = .{
+        .arena = arena,
+        .tools = try gate_tools(arena),
+        .command_refusal = "test_run: no private folder for the log",
+    };
     var desk: Desk = .{ .fake = &fake };
     const result = try codemode.run(
         testing.allocator,
@@ -1289,8 +1308,9 @@ test "codemode vm_golden: with no private folder for the log the whole gate fail
         "text(select(2, pcall(gate, {job = 'g5'})))",
         golden_options(&stop, &desk),
     );
-    try testing.expect(
-        std.mem.find(u8, result.text, "test_run: no private folder for the log") != null,
+    try testing.expectEqualStrings(
+        "test_run {\"action\":\"runners\"}\nbash {\"job\":\"g5\",\"wait\":120}\n",
+        fake.calls.items,
     );
-    try testing.expect(std.mem.find(u8, result.text, "steps ran") == null);
+    try testing.expect(has(result.text, "gate: FAIL at nil (0 of 3 steps ran)"));
 }
