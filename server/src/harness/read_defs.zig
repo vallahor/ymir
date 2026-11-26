@@ -2559,7 +2559,7 @@ pub const GrepBodies = struct {
                 .first = first,
                 .last = entry.last,
                 .line = entry.first,
-                .signature = try arena.dupe(u8, signature(lines, entry.first)),
+                .signature = try arena.dupe(u8, entry.signature),
                 .parent = if (entry.parent.len > 0) try arena.dupe(u8, entry.parent) else null,
                 .depth = entry.depth,
             };
@@ -2683,8 +2683,10 @@ pub fn enclosing(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?E
     var name: Io.Writer.Allocating = .init(arena);
     write_qualified(&name.writer, entry) catch return error.OutOfMemory;
     const qualified = name.written();
-    const text = signature(defs.lines, entry.first);
-    const suffix = if (text.len > 0 and !std.mem.eql(u8, text, qualified))
+    // The declaration up to its body, as the definition finder took it (attributes and a
+    // header over several lines included); none when it says no more than the name.
+    const text = entry.signature;
+    const suffix = if (!std.mem.eql(u8, text, entry.name))
         try arena.print("  [in {s} {d}-{d}: {s}]", .{ qualified, entry.first, entry.last, text })
     else
         try arena.print("  [in {s} {d}-{d}]", .{ qualified, entry.first, entry.last });

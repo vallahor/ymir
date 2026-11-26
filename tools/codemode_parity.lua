@@ -142,6 +142,15 @@ local CASES_MAX = 2000
 local WINDOW_BEFORE, WINDOW_AFTER = 40, 120
 local ENV_PATH = "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
 
+-- Definitions whose signatures span lines or start with an attribute, in three grammars.
+local SIGNATURE_TREE = {
+  ["s/a.odin"] = "package p\n\nThing :: struct {\n\tx: int,\n}\n\n@(private)\n" ..
+    "started :: proc(s: int, name: string) -> int {\n\treturn s\n}\n\n" ..
+    "ensure :: proc(\n\ts: int,\n\tlast := false,\n) -> int {\n\treturn s\n}\n",
+  ["s/b.zig"] = "pub fn add(\n    a: u32,\n    b: u32,\n) u32 {\n    return a + b;\n}\n",
+  ["s/c.py"] = "@decorator\ndef top(a,\n        b):\n    return a\n",
+}
+
 -- The cases: { set, name, code }.
 local cases = {}
 local tree = {}
@@ -457,6 +466,12 @@ local RESULTS = {
   { "scout_nine", 'local q = {}\nfor i = 1, 9 do q[i] = {id = "q" .. i, op = "orient"} end\n' ..
     'text(tools.scout{path="src", queries=q})' },
   { "scout_bad_recall", 'text(tools.scout{recall="s9-zz"})' },
+  -- The signature of a match's definition: an attribute line, a header over several lines,
+  -- a struct.
+  { "grep_definition_signature",
+    'text(tools.grep{pattern="return|x: int", path="s", expand="definition"})',
+    { tree = SIGNATURE_TREE } },
+
   { "scout_bad_op", 'text(tools.scout{path="src", queries={{id="x", op="nope"}}})' },
   { "scout_recall", { 'local r = tools.scout{path="src", queries={{id="h", op="occurrences", pattern="parse_args"}}}\n' ..
     'store("sid", tostring(r):match("s%d+%-%w+"))\ntext(r)', 'text(tools.scout{recall=load("sid")})' } },
