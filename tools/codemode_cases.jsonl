@@ -668,5 +668,4 @@
 {"code":"text(tools.read{path=\"j.js\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-js-class-expression","tree":{"j.js":"const C = class {};\n"}}
 {"code":"text(tools.read{path=\"r.rs\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-rust-const-fn","tree":{"r.rs":"fn g() {}\nconst F: fn() = g;\n"}}
 {"code":"text(tools.read{path=\"k.json\",outline=true})","field":"","form":"probe","helper":"read","id":"read/kind-json-object-key","tree":{"k.json":"{\n  \"defs\": {\n    \"tool_call\": {\n      \"$ref\": \"x\"\n    }\n  }\n}\n"}}
-{"code":"local function nm(t) if type(t)==\"table\" then return t.name or \"?\" end return tostring(t) end\nlocal a={} for _,t in ipairs(ALL_TOOLS) do a[#a+1]=nm(t) end\nlocal c={} for k,v in pairs(TOOL_CATALOG) do c[#c+1]=type(k)==\"number\" and nm(v) or tostring(k) end table.sort(c)\ntext(\"ALL_TOOLS \"..#a..\": \"..table.concat(a,\" \")..\"\\nTOOL_CATALOG \"..#c..\": \"..table.concat(c,\" \"))","id":"catalog/names"}
 {"code":"local ok, e = pcall(tools.coord, {verb=\"nope\"})\ntext(tostring(ok)..\" \"..tostring(e))","id":"catalog/coord_verb"}
