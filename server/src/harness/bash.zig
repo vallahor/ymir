@@ -159,13 +159,13 @@ fn cwd_relative(
 fn spill_of(
     arena: std.mem.Allocator,
     spill: *Spill,
-    kind: []const u8,
+    call_id: []const u8,
     parts: cap.Parts,
     spill_path: []const u8,
 ) error{OutOfMemory}![]const u8 {
     if (spill_path.len > 0) return spill_path;
     if (parts.head.len != parts.total) return "";
-    return (try spill.write(arena, kind, parts.head)) orelse "";
+    return (try spill.write(arena, call_id, parts.head)) orelse "";
 }
 
 /// The whole output when it fits the tool cap; else its head and its end around the cut
@@ -176,7 +176,7 @@ fn spill_of(
 fn preview_of(
     arena: std.mem.Allocator,
     spill: *Spill,
-    kind: []const u8,
+    call_id: []const u8,
     parts: cap.Parts,
     spill_path: []const u8,
     base: []const u8,
@@ -184,13 +184,13 @@ fn preview_of(
     if (!cap.over(parts, cap.CAP, cap.OUT_LINES)) {
         const cleaned = try model_text.clean(arena, parts.head);
         if (cleaned.binary) {
-            const path = try spill_of(arena, spill, kind, parts, spill_path);
+            const path = try spill_of(arena, spill, call_id, parts, spill_path);
             const note = try binary_note(arena, parts.total, path);
             return .{ .text = try cwd_relative(arena, note, base), .cut = false, .spill = path };
         }
         return .{ .text = try cwd_relative(arena, cleaned.text, base), .cut = false };
     }
-    const path = try spill_of(arena, spill, kind, parts, spill_path);
+    const path = try spill_of(arena, spill, call_id, parts, spill_path);
     const kept = (try cap.cut(arena, parts, cap.CAP, cap.CAP_HEAD, cap.OUT_LINES, path, 0)).?;
     const head = try model_text.clean(arena, kept.head);
     const tail = try model_text.clean(arena, kept.tail);
@@ -273,7 +273,7 @@ fn render_part(
 fn whole_spill(
     arena: std.mem.Allocator,
     spill: *Spill,
-    kind: []const u8,
+    call_id: []const u8,
     finished: Procs.Finished,
 ) error{OutOfMemory}![]const u8 {
     if (finished.spill.len > 0) return finished.spill;
@@ -284,7 +284,7 @@ fn whole_spill(
         out.head
     else
         try std.mem.concat(arena, u8, &.{ out.head, stderr_sep(out), "[stderr]\n", err.head });
-    return (try spill.write(arena, kind, raw)) orelse "";
+    return (try spill.write(arena, call_id, raw)) orelse "";
 }
 
 const Streams = struct {
@@ -295,14 +295,14 @@ const Streams = struct {
     fn read(
         arena: std.mem.Allocator,
         spill: *Spill,
-        kind: []const u8,
+        call_id: []const u8,
         finished: Procs.Finished,
     ) error{OutOfMemory}!Streams {
         var out = try clean_stream(arena, finished.output, finished.cut, finished.clean);
         const raw = finished.err;
         var err = try clean_stream(arena, raw.output, raw.cut, raw.clean);
         const path = if (out.binary or err.binary)
-            try whole_spill(arena, spill, kind, finished)
+            try whole_spill(arena, spill, call_id, finished)
         else
             "";
         if (out.binary) out = measured(try binary_note(arena, finished.total, path), false);
@@ -345,7 +345,7 @@ fn display_parts(
 fn direct_output(
     arena: std.mem.Allocator,
     spill: *Spill,
-    kind: []const u8,
+    call_id: []const u8,
     finished: Procs.Finished,
     streams: Streams,
     base: []const u8,
@@ -355,7 +355,7 @@ fn direct_output(
     const total = out.total + err.total;
     const over = total > cap.CAP or line_count(out) + line_count(err) > cap.OUT_LINES;
     var path = streams.path;
-    if (over and path.len == 0) path = try whole_spill(arena, spill, kind, finished);
+    if (over and path.len == 0) path = try whole_spill(arena, spill, call_id, finished);
     const bytes = share(out.total, err.total, cap.CAP);
     const lines = share(line_count(out), line_count(err), cap.OUT_LINES);
     const label = streams.label();
@@ -398,7 +398,7 @@ fn measured(text: []const u8, binary: bool) Procs.CleanText {
 fn script_output(
     arena: std.mem.Allocator,
     spill: *Spill,
-    kind: []const u8,
+    call_id: []const u8,
     finished: Procs.Finished,
     streams: Streams,
 ) error{OutOfMemory}!ScriptOutput {
@@ -415,7 +415,7 @@ fn script_output(
         .preview = .{ .text = text, .cut = false, .spill = path },
         .mark = "",
     };
-    if (path.len == 0) path = try whole_spill(arena, spill, kind, finished);
+    if (path.len == 0) path = try whole_spill(arena, spill, call_id, finished);
     const cut = (try cap.script_cut(arena, text, size, path)).?;
     return .{ .preview = .{ .text = cut.kept, .cut = true, .spill = path }, .mark = cut.mark };
 }
@@ -569,7 +569,7 @@ fn facts_of(
 fn command_end(
     arena: std.mem.Allocator,
     spill: *Spill,
-    kind: []const u8,
+    call_id: []const u8,
     command: []const u8,
     raw: Procs.Finished,
     limit: Limit,
@@ -590,9 +590,9 @@ fn command_end(
     if (finished.group_full) return files.fail(arena, "bash ended the new background processes: " ++
         "this run already keeps 64 live process groups", .{});
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
-    const streams = try Streams.read(arena, spill, kind, finished);
+    const streams = try Streams.read(arena, spill, call_id, finished);
     const script = if (presentation == .script)
-        try script_output(arena, spill, kind, finished, streams)
+        try script_output(arena, spill, call_id, finished, streams)
     else
         null;
     // A direct call shows the paths under the session's folder relative.
@@ -600,7 +600,7 @@ fn command_end(
     const preview = if (script) |cut| cut.preview else try direct_output(
         arena,
         spill,
-        kind,
+        call_id,
         finished,
         streams,
         relative_base,
@@ -868,7 +868,7 @@ pub fn run(
         return command_end(
             arena,
             spill,
-            "out",
+            call_id,
             command,
             unavailable,
             .of(args, command),
@@ -977,7 +977,7 @@ pub fn run(
     return command_end(
         arena,
         spill,
-        "out",
+        call_id,
         command,
         finished,
         limit,
@@ -1531,12 +1531,12 @@ fn split_finished(out: []const u8, err: []const u8, spill_path: []const u8) Proc
 fn preview_split(
     arena: std.mem.Allocator,
     spill: *Spill,
-    kind: []const u8,
+    call_id: []const u8,
     finished: Procs.Finished,
     base: []const u8,
 ) error{OutOfMemory}!Preview {
-    const streams = try Streams.read(arena, spill, kind, finished);
-    return direct_output(arena, spill, kind, finished, streams, base);
+    const streams = try Streams.read(arena, spill, call_id, finished);
+    return direct_output(arena, spill, call_id, finished, streams, base);
 }
 
 test "harness bash: stdout, then [stderr] and stderr; both streams over the cap are cut apart" {
@@ -1544,7 +1544,7 @@ test "harness bash: stdout, then [stderr] and stderr; both streams over the cap 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var spill: Spill = .{ .io = testing.io, .dir = "", .run = 1 };
+    var spill: Spill = .{ .io = testing.io, .dir = "" };
 
     const small = try preview_split(arena, &spill, "out", split_finished("out", "err\n", ""), "");
     try testing.expectEqualStrings("out\n[stderr]\nerr\n", small.text);

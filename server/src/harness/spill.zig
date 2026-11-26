@@ -18,49 +18,123 @@ pub const SPILL_DAYS: u32 = 7;
 pub const ROOT_FOLDER = "ymir-out";
 /// The most folder entries one prune looks at, per folder.
 const ENTRIES_MAX: u32 = 10_000;
+/// The most bytes of a call id in a spill file name.
+pub const NAME_MAX = 64;
+
+/// A spill file's name part from a call id: each character in `[A-Za-z0-9_-]` kept, any other
+/// character (one byte or more) one `_`, cut when the name has NAME_MAX bytes; "call" for an
+/// empty id. A repeated id still gets a new file: the name ends with the time and a counter.
+pub const Name = struct {
+    bytes: [NAME_MAX]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn of(id: []const u8) Name {
+        var name: Name = .{};
+        var index: usize = 0;
+        while (index < id.len and name.len < NAME_MAX) {
+            const byte = id[index];
+            const keep = std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-';
+            name.bytes[name.len] = if (keep) byte else '_';
+            name.len += 1;
+            index += character_length(id[index..]);
+        }
+        if (name.len == 0) {
+            @memcpy(name.bytes[0.."call".len], "call");
+            name.len = "call".len;
+        }
+        return name;
+    }
+
+    pub fn text(name: *const Name) []const u8 {
+        return name.bytes[0..name.len];
+    }
+
+    /// The bytes of the UTF-8 character at the start of `rest`; 1 for a byte that starts none.
+    fn character_length(rest: []const u8) usize {
+        assert(rest.len > 0);
+        const length = std.unicode.utf8ByteSequenceLength(rest[0]) catch return 1;
+        if (length > rest.len) return 1;
+        _ = std.unicode.utf8Decode(rest[0..length]) catch return 1;
+        return length;
+    }
+};
 
 pub const Spill = struct {
     io: Io,
     dir: []const u8,
-    /// A number in the file names that keeps runs apart.
-    run: u64,
+    /// Added to the time in the file names: names stay unique within the process.
     number: std.atomic.Value(u64) = .init(0),
     /// The secret values masked in each file besides the shapes; null: the shapes only. Must
     /// outlive the spill.
     secrets: ?*secret_mask.Known = null,
 
-    /// Writes `bytes`, its secrets masked, to a new spill file named for `kind`. The path is in
-    /// `arena`; null when the harness has no spill folder or the file could not be written (the
-    /// cut then names no file).
+    /// A new spill file for call `id`: `<dir>/<id name>-<hex>.txt`, the hex the time in ns
+    /// plus a counter, so a repeated or missing id, or two ids that clean the same, never share
+    /// a file. In `arena`; null when the harness has no spill folder.
+    pub fn path(
+        spill: *Spill,
+        arena: std.mem.Allocator,
+        id: []const u8,
+    ) error{OutOfMemory}!?[]const u8 {
+        if (spill.dir.len == 0) return null;
+        const name: Name = .of(id);
+        const now: u64 = @intCast(@max(0, Io.Timestamp.now(spill.io, .real).nanoseconds));
+        const number = spill.number.fetchAdd(1, .monotonic);
+        return try arena.print(
+            "{s}{c}{s}-{x}.txt",
+            .{ spill.dir, std.fs.path.sep, name.text(), now +% number },
+        );
+    }
+
+    /// Writes `bytes`, its secrets masked, as the spill file `file` (mode 0600; its folder
+    /// made). False when it cannot: a partial file is removed.
+    pub fn write_at(
+        spill: *Spill,
+        arena: std.mem.Allocator,
+        file: []const u8,
+        bytes: []const u8,
+    ) error{OutOfMemory}!bool {
+        assert(file.len > 0);
+        const masked = try secret_mask.replace(arena, bytes, spill.secrets);
+        Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch |err| return lost(file, err);
+        Io.Dir.cwd().writeFile(spill.io, .{
+            .sub_path = file,
+            .data = masked.text,
+            .flags = .{ .permissions = file_permissions },
+        }) catch |err| {
+            Io.Dir.cwd().deleteFile(spill.io, file) catch |delete_err|
+                std.log.debug("spill: {s}: {t}", .{ file, delete_err });
+            return lost(file, err);
+        };
+        return true;
+    }
+
+    /// Writes `bytes` to a new spill file for call `id` (`path`, `write_at`). The path is in
+    /// `arena`; null when the harness has no spill folder or the file could not be written
+    /// (the cut then names no file).
     pub fn write(
         spill: *Spill,
         arena: std.mem.Allocator,
-        kind: []const u8,
+        id: []const u8,
         bytes: []const u8,
     ) error{OutOfMemory}!?[]const u8 {
-        assert(kind.len > 0);
-        if (spill.dir.len == 0) return null;
-        const masked = try secret_mask.replace(arena, bytes, spill.secrets);
-        const number = spill.number.fetchAdd(1, .monotonic) + 1;
-        const path = try arena.print(
-            "{s}{c}{s}-{d}-{d}.log",
-            .{ spill.dir, std.fs.path.sep, kind, spill.run, number },
-        );
-        Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch |err| return lost(path, err);
-        Io.Dir.cwd().writeFile(
-            spill.io,
-            .{ .sub_path = path, .data = masked.text },
-        ) catch |err| return lost(path, err);
-        return path;
+        const file = (try spill.path(arena, id)) orelse return null;
+        return if (try spill.write_at(arena, file, bytes)) file else null;
     }
 
     const WriteError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
 
-    fn lost(path: []const u8, err: WriteError) ?[]const u8 {
-        std.log.debug("spill: {s}: {t}", .{ path, err });
-        return null;
+    fn lost(file: []const u8, err: WriteError) bool {
+        std.log.debug("spill: {s}: {t}", .{ file, err });
+        return false;
     }
 };
+
+/// A spill file is the user's own: 0600 on POSIX.
+const file_permissions: Io.File.Permissions = if (builtin.os.tag == .windows)
+    .default_file
+else
+    .fromMode(0o600);
 
 /// The root of the spill folders in temp folder `temp`, in `arena`: `<temp>/ymir-out`, made
 /// when it is missing. "" when it is not this user's own closed folder.
@@ -154,13 +228,15 @@ test "harness spill: the session folder is <temp>/ymir-out/<session>; the prune 
     try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, "s_recent" }), recent);
     try testing.expectEqualStrings("", try session_folder(arena, "", "s_recent"));
 
-    var spill: Spill = .{ .io = io, .dir = recent, .run = 7 };
-    const path = (try spill.write(arena, "tool", "whole text")).?;
-    try testing.expect(std.mem.endsWith(u8, path, "tool-7-1.log"));
+    var spill: Spill = .{ .io = io, .dir = recent };
+    const path = (try spill.write(arena, "c1_3", "whole text")).?;
+    try testing.expectEqualStrings(recent, std.fs.path.dirname(path).?);
+    try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(path), "c1_3-"));
+    try testing.expect(std.mem.endsWith(u8, path, ".txt"));
     // A folder whose newest file is eight days old, with an older file in it.
     const now = Io.Timestamp.now(io, .real);
     const old = try session_folder(arena, root, "s_old");
-    var old_spill: Spill = .{ .io = io, .dir = old, .run = 1 };
+    var old_spill: Spill = .{ .io = io, .dir = old };
     for ([_]i96{ 9, 8 }) |days| {
         const old_path = (try old_spill.write(arena, "tool", "old text")).?;
         var file = try Io.Dir.cwd().openFile(io, old_path, .{ .mode = .read_write });
@@ -191,6 +267,45 @@ test "harness spill: the session folder is <temp>/ymir-out/<session>; the prune 
     try testing.expectEqual(@as(u32, 0), prune(io, "/no/such/ymir/folder", now));
 }
 
+test "harness spill: a spill file is named for the call id, then the time and a counter in hex" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var spill: Spill = .{ .io = io, .dir = dir };
+    // The id keeps [A-Za-z0-9_-]; any other character, one byte or more, is one '_'.
+    const cases = [_][2][]const u8{
+        .{ "c1/3", "c1_3-" },
+        .{ "", "call-" },
+        .{ "a\u{e9}b", "a_b-" },
+    };
+    for (cases) |case| {
+        const path = (try spill.write(arena, case[0], "whole")).?;
+        const name = std.fs.path.basename(path);
+        try testing.expectEqualStrings(dir, std.fs.path.dirname(path).?);
+        try testing.expect(std.mem.startsWith(u8, name, case[1]));
+        try testing.expect(std.mem.endsWith(u8, name, ".txt"));
+        _ = try std.fmt.parseInt(u64, name[case[1].len .. name.len - ".txt".len], 16);
+        const stat = try Io.Dir.cwd().statFile(io, path, .{});
+        if (builtin.os.tag != .windows)
+            try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+    }
+    // A repeated id, or two ids that clean the same, never share a file.
+    const first = (try spill.write(arena, "a.b", "x")).?;
+    try testing.expect(!std.mem.eql(u8, first, (try spill.write(arena, "a_b", "x")).?));
+    const again = (try spill.write(arena, "x", "x")).?;
+    try testing.expect(!std.mem.eql(u8, again, (try spill.write(arena, "x", "x")).?));
+    // The name part is cut at 64 bytes.
+    const long_id: [500]u8 = @splat('z');
+    const long_name: [64]u8 = @splat('z');
+    const long = (try spill.write(arena, &long_id, "x")).?;
+    try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(long), &(long_name ++ "-".*)));
+    try testing.expect(long.len < dir.len + 100);
+}
+
 test "harness spill: a spill file holds the text with its secrets masked" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -206,7 +321,7 @@ test "harness spill: a spill file holds the text with its secrets masked" {
         io,
         ".",
         arena,
-    ), .run = 1, .secrets = &known };
+    ), .secrets = &known };
     // The parts keep a whole token out of the source.
     const path = (try spill.write(arena, "tool", "a ghp" ++ "_ab12ab12ab12ab12ab12 b hunter2" ++
         "xyz c")).?;

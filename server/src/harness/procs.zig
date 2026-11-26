@@ -257,31 +257,9 @@ pub const Request = struct {
     call_id: []const u8 = "",
 };
 
-/// The most bytes of a call id in a spill file name.
-pub const SPILL_NAME_MAX = 64;
-
-/// A spill file's name part from a call id: its bytes in `[A-Za-z0-9_-]` kept, others `_`, at
-/// most SPILL_NAME_MAX; "call" for an empty id. A repeated id still gets a new file: the
-/// name ends with the time and a counter (`open_spill`).
-const SpillName = struct {
-    bytes: [SPILL_NAME_MAX]u8 = undefined,
-    len: u8 = 0,
-
-    fn of(id: []const u8) SpillName {
-        var name: SpillName = .{};
-        const kept = if (id.len == 0) "call" else id[0..@min(id.len, SPILL_NAME_MAX)];
-        for (kept, 0..) |byte, index| {
-            const keep = std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-';
-            name.bytes[index] = if (keep) byte else '_';
-        }
-        name.len = @intCast(kept.len);
-        return name;
-    }
-
-    fn text(name: *const SpillName) []const u8 {
-        return name.bytes[0..name.len];
-    }
-};
+/// A spill file's name part from a call id (`spill.Name`); `open_spill` adds the time and a
+/// counter.
+const SpillName = @import("spill.zig").Name;
 
 /// The sandbox state changed since the last model command: the new state and the commands and
 /// jobs still running under the old one.

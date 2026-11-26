@@ -3903,12 +3903,9 @@ fn report_places(arena: Allocator, ran: Ran, text: []const u8) Allocator.Error![
 fn save_test_log(c: Call, output: []const u8) Allocator.Error![]const u8 {
     const io = c.context.checks.io orelse return "";
     if (c.context.log_dir.len == 0) return "";
-    var run: u64 = undefined;
-    io.random(std.mem.asBytes(&run));
     var spill: @import("../harness/spill.zig").Spill = .{
         .io = io,
         .dir = c.context.log_dir,
-        .run = run,
     };
     return (try spill.write(c.ev.arena, "tests", output)) orelse "";
 }

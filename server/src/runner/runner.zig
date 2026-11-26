@@ -5442,7 +5442,7 @@ pub fn command_poll(runner: *Runner) !void {
     if (peek.end == null) return;
     if (!shells.wait(id, &runner.command_stop, 0, false)) return;
     const finished = try shells.take(id, arena);
-    var spill: Spill = .{ .io = runner.io, .dir = shells.spill_dir, .run = shells.spill_run };
+    var spill: Spill = .{ .io = runner.io, .dir = shells.spill_dir };
     const end = try bash_tool.user_end(arena, &spill, finished, COMMAND_TIMEOUT_S, shells.root);
     try runner.end_command(if (end.failed)
         .failed
