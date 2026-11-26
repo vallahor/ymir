@@ -897,9 +897,9 @@ fn elapsed(io: std.Io, start: std.Io.Timestamp) u64 {
     return @intCast(@max(0, duration.toNanoseconds()));
 }
 
-/// The lines the transport writes around the provider headers: Host, Content-Type, Accept,
-/// Content-Length and Expect.
-const OWN_HEADERS: u32 = 5;
+/// The lines the transport writes around the provider headers: Host, the URL's Authorization,
+/// Content-Type, Accept, Content-Length and Expect.
+const OWN_HEADERS: u32 = 6;
 /// A body over this size goes with `Expect: 100-continue`: libcurl's EXPECT_100_THRESHOLD
 /// (lib/http.c, 1 MiB), which the reference's requests carry.
 pub const EXPECT_100_BODY_BYTES: u64 = 1024 * 1024;
@@ -910,12 +910,15 @@ pub const EXPECT_100_BODY_BYTES: u64 = 1024 * 1024;
 /// EXPECT_100_BODY_BYTES, `Expect: 100-continue`.
 pub fn wire_headers_of(
     arena: std.mem.Allocator,
-    host: []const u8,
+    uri: std.Uri,
     provider: []const adapter.Header,
     body_bytes: u64,
 ) std.mem.Allocator.Error![]const adapter.Header {
     var list: std.ArrayList(adapter.Header) = try .initCapacity(arena, provider.len + OWN_HEADERS);
-    list.appendAssumeCapacity(.{ .name = "Host", .value = host });
+    list.appendAssumeCapacity(.{ .name = "Host", .value = try host_of(arena, uri) });
+    if (try basic_of(arena, uri, provider)) |value| {
+        list.appendAssumeCapacity(.{ .name = "Authorization", .value = value });
+    }
     list.appendAssumeCapacity(.{ .name = "Content-Type", .value = "application/json" });
     list.appendAssumeCapacity(.{ .name = "Accept", .value = "text/event-stream" });
     list.appendSliceAssumeCapacity(provider);
@@ -925,6 +928,35 @@ pub fn wire_headers_of(
         list.appendAssumeCapacity(.{ .name = "Expect", .value = "100-continue" });
     }
     return list.items;
+}
+
+/// libcurl's credential from the URL's user info (lib/http.c `output_auth_headers`):
+/// `Basic base64(user:password)`, both percent-decoded. libcurl writes none when a provider
+/// header is named Authorization, in any case (`Curl_checkheaders`).
+fn basic_of(
+    arena: std.mem.Allocator,
+    uri: std.Uri,
+    provider: []const adapter.Header,
+) std.mem.Allocator.Error!?[]const u8 {
+    if (uri.user == null and uri.password == null) return null;
+    assert(provider.len <= adapter.HEADERS_MAX);
+    for (provider) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) return null;
+    }
+    const empty: std.Uri.Component = .empty;
+    const user = try (uri.user orelse empty).toRawMaybeAlloc(arena);
+    const password = try (uri.password orelse empty).toRawMaybeAlloc(arena);
+    const plain = try std.mem.concat(arena, u8, &.{ user, ":", password });
+    return try arena.print("Basic {b64}", .{plain});
+}
+
+/// The origin of the http log line without the URL's user info: the credential stays out
+/// of the log.
+fn log_origin(arena: std.mem.Allocator, url: []const u8) std.mem.Allocator.Error![]const u8 {
+    const origin = telemetry.origin_of(url);
+    const host_at = if (std.mem.find(u8, origin, "://")) |at| at + 3 else 0;
+    const user_end = std.mem.findScalarLast(u8, origin[host_at..], '@') orelse return origin;
+    return std.mem.concat(arena, u8, &.{ origin[0..host_at], origin[host_at + user_end + 1 ..] });
 }
 
 /// The Host value: the URL's host, and its port when the URL names one.
@@ -1010,7 +1042,7 @@ fn attempt(
     const headers = mapped_headers orelse
         try adapter.headers(arena, &header_buffer, request, descriptor, credential);
     const attempt_start = std.Io.Timestamp.now(io, .awake);
-    var http: telemetry.Http = .{ .origin = telemetry.origin_of(url) };
+    var http: telemetry.Http = .{ .origin = try log_origin(arena, url) };
     defer if (http_log.len > 0) log_http(io, http_log, &http, attempt_start, abort);
     var times: ConnectTimes = .{};
     const connection = switch (try connect_timed(
@@ -1047,7 +1079,7 @@ fn attempt(
             .tls => http.tls_ns = connected_ns,
         }
     }
-    const wire_headers = try wire_headers_of(arena, try host_of(arena, uri), headers, body.len);
+    const wire_headers = try wire_headers_of(arena, uri, headers, body.len);
     var http_request = client.request(.POST, uri, .{
         .redirect_behavior = .not_allowed,
         // Every line comes from `wire_headers_of`, in libcurl's order and case: the std
@@ -2010,6 +2042,15 @@ test "transport: calls to a host whose lookup stalls share one lookup and start 
     defer lookups.mutex.unlock(io);
     for (lookups.flights) |flight| try testing.expect(!flight.active);
     for (lookups.waiters) |waiter| try testing.expect(!waiter.active);
+}
+
+test "transport: the http log origin drops the URL's user info" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("http://h:1", try log_origin(a, "http://u:p@h:1/v1"));
+    try std.testing.expectEqualStrings("https://h", try log_origin(a, "https://u@h/v1/x"));
+    try std.testing.expectEqualStrings("http://h:1", try log_origin(a, "http://h:1/v1"));
 }
 
 test "transport: an address connects as text without a lookup" {

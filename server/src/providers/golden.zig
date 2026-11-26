@@ -1052,6 +1052,19 @@ fn expect_raw_provider_request(
     expected_headers: []const u8,
     secret: []const u8,
 ) !void {
+    try expect_raw_request_at(entry, endpoint, "", "", expected_headers, secret);
+}
+
+/// `url_user` goes into the base URL as its user info (`u:p@`); `expected_basic` is the
+/// whole line expected after Host for it.
+fn expect_raw_request_at(
+    entry: *const Descriptor,
+    endpoint: []const u8,
+    url_user: []const u8,
+    expected_basic: []const u8,
+    expected_headers: []const u8,
+    secret: []const u8,
+) !void {
     const gpa = testing.allocator;
     const io = testing.io;
     const request = request_of(entry, FIXTURES[0]);
@@ -1065,7 +1078,7 @@ fn expect_raw_provider_request(
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
     var url_buffer: [64]u8 = undefined;
-    const base = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/v1", .{port});
+    const base = try std.mem.print(&url_buffer, "http://{s}127.0.0.1:{d}/v1", .{ url_user, port });
     var head: [4096]u8 = undefined;
     var receiver = try io.concurrent(receive_raw_request, .{ &listener, &head, body });
     defer if (receiver.cancel(io)) |_| {} else |err| std.log.debug("raw receiver: {t}", .{err});
@@ -1096,9 +1109,9 @@ fn expect_raw_provider_request(
     var expected_buffer: [4096]u8 = undefined;
     const expected_head = try std.mem.print(
         &expected_buffer,
-        "POST /v1/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\n" ++
+        "POST /v1/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n{s}Content-Type: application/json\r\n" ++
             "Accept: text/event-stream\r\n{s}Content-Length: {d}\r\n\r\n",
-        .{ endpoint, port, expected_headers, expected_body.len },
+        .{ endpoint, port, expected_basic, expected_headers, expected_body.len },
     );
     try testing.expectEqualStrings(expected_head, head[0..length]);
     var lines = std.mem.splitSequence(u8, head[0 .. length - 4], "\r\n");
@@ -1160,6 +1173,55 @@ test "providers http: raw request heads and bodies match for each provider" {
     try expect_raw_provider_request(&codex, "responses", codex_headers, token);
 }
 
+test "providers http: a URL with user info sends its credential as Basic after Host" {
+    // libcurl takes the URL's user info: `Authorization: Basic base64(u:p)` after Host. The
+    // Host line has no user info.
+    try expect_raw_request_at(
+        descriptor.find("anthropic").?,
+        "messages",
+        "u:p@",
+        "Authorization: Basic dTpw\r\n",
+        "x-api-key: fixture-only\r\nanthropic-version: 2023-06-01\r\n",
+        "fixture-only",
+    );
+    // A provider Authorization header goes alone: libcurl writes no Basic line then.
+    try expect_raw_request_at(
+        descriptor.find("openai").?,
+        "chat/completions",
+        "u:p@",
+        "",
+        "Authorization: Bearer fixture-only\r\n",
+        "fixture-only",
+    );
+}
+
+test "providers http: the URL credential is percent-decoded; any case of Authorization wins" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = [_]adapter.Header{.{ .name = "x-api-key", .value = "k" }};
+    const tail = "Content-Type: application/json\nAccept: text/event-stream\nx-api-key: k\n" ++
+        "Content-Length: 7\n";
+    // base64("u@x:p:q"): libcurl decodes the user and the password before it encodes them.
+    const decoded = try std.Uri.parse("http://u%40x:p%3Aq@h:1/v1");
+    try testing.expectEqualStrings(
+        "Host: h:1\nAuthorization: Basic dUB4OnA6cQ==\n" ++ tail,
+        try header_lines(a, try transport.wire_headers_of(a, decoded, &plain, 7)),
+    );
+    // A user with no password still sends `user:`.
+    const user_only = try std.Uri.parse("http://u@h:1/v1");
+    try testing.expectEqualStrings(
+        "Host: h:1\nAuthorization: Basic dTo=\n" ++ tail,
+        try header_lines(a, try transport.wire_headers_of(a, user_only, &plain, 7)),
+    );
+    const bearer = [_]adapter.Header{.{ .name = "aUTHORIZATION", .value = "Bearer k" }};
+    try testing.expectEqualStrings(
+        "Host: h:1\nContent-Type: application/json\nAccept: text/event-stream\n" ++
+            "aUTHORIZATION: Bearer k\nContent-Length: 7\n",
+        try header_lines(a, try transport.wire_headers_of(a, decoded, &bearer, 7)),
+    );
+}
+
 fn header_lines(arena: std.mem.Allocator, headers: []const adapter.Header) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     for (headers) |header| try out.writer.print("{s}: {s}\n", .{ header.name, header.value });
@@ -1174,12 +1236,13 @@ test "providers http: a body over 1 MiB adds Expect: 100-continue after Content-
     const front = "Host: h:1\nContent-Type: application/json\nAccept: text/event-stream\n" ++
         "x-api-key: k\n";
     // libcurl adds Expect only above 1048576 bytes: exactly 1 MiB goes without it.
-    const at_limit = try transport.wire_headers_of(a, "h:1", &provider, 1024 * 1024);
+    const uri = try std.Uri.parse("http://h:1/v1");
+    const at_limit = try transport.wire_headers_of(a, uri, &provider, 1024 * 1024);
     try testing.expectEqualStrings(
         front ++ "Content-Length: 1048576\n",
         try header_lines(a, at_limit),
     );
-    const over = try transport.wire_headers_of(a, "h:1", &provider, 1024 * 1024 + 1);
+    const over = try transport.wire_headers_of(a, uri, &provider, 1024 * 1024 + 1);
     try testing.expectEqualStrings(
         front ++ "Content-Length: 1048577\nExpect: 100-continue\n",
         try header_lines(a, over),
