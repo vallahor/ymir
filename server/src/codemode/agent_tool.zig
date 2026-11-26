@@ -382,7 +382,7 @@ fn files(tool: *AgentTool) ?trace_module.Files {
 }
 
 /// The workspace folder: its `.ymir/notes.json` gives the hint lines; "": none.
-fn root(tool: *const AgentTool) []const u8 {
+pub fn root(tool: *const AgentTool) []const u8 {
     if (tool.workspace) |workspace| return workspace.root;
     return "";
 }

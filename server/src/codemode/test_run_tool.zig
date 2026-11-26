@@ -11,6 +11,9 @@ const catalog_module = @import("catalog.zig");
 const checks_config = @import("checks_config.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const test_report = @import("test_report.zig");
+const test_context = @import("test_context.zig");
+const helpers = @import("helpers.zig");
+const red_green = @import("../workers/red_green.zig");
 const SpecTests = @import("SpecTests.zig");
 const spill_module = @import("../harness/spill.zig");
 
@@ -61,6 +64,14 @@ pub const Context = struct {
     log_dir: []const u8,
     /// The session's speculative tests{}; null: none.
     spec: ?SpecTests.Link = null,
+    /// The project's root: parse resolves paths and reads sources under it; "": none.
+    root: []const u8 = "",
+    /// The catalog below this tool: a cached pass runs its check tool. Null: no check.
+    inner: ?catalog_module.Catalog = null,
+    /// The call's stop, for the check call.
+    stop: ?*const std.atomic.Value(bool) = null,
+    /// The worker's coordination: parse records each run for red-green evidence.
+    coordination: ?helpers.Coordination = null,
 };
 
 const Fields = ?std.json.ObjectMap;
@@ -122,8 +133,11 @@ pub fn call(
         .parse => parse(arena, context, .{
             .kind = k,
             .format = format,
+            .runner = r,
             .parsers = checks.parsers,
             .log = text_of(fields, "log"),
+            .items = items,
+            .names = names,
             .command = try checks_config.words(arena, r, items, names),
             .stopped = text_of(fields, "stopped"),
         }),
@@ -184,9 +198,14 @@ const RC_BYTES_MAX: u32 = 64;
 const ParseArgs = struct {
     kind: checks_config.Kind,
     format: []const u8,
+    runner: *const checks_config.Runner,
     parsers: []const checks_config.Parser,
     /// The log of a command action: its `.rc` holds the exit.
     log: []const u8,
+    /// The packages or scripts, each as the runner names it.
+    items: []const []const u8,
+    /// The test name filter.
+    names: []const []const u8,
     /// The runner's words: the not_ran text names them.
     command: []const u8,
     /// The bash call's error when the run did not end by itself ("... timed out after N s").
@@ -221,10 +240,39 @@ fn parse(
         error.OutOfMemory => return error.OutOfMemory,
         else => {}, // no exit file: the run did not end by itself
     }
-    var report = try lua_parsers.parse(arena, args.parsers, args.format, output, .{
+    var input = output;
+    const r = args.runner;
+    if (std.mem.eql(u8, args.format, "junit") and r.report.len > 0) {
+        const path = if (std.fs.path.isAbsolute(r.report))
+            r.report
+        else
+            try arena.print("{s}/{s}", .{ context.root, r.report });
+        if (cwd.readFileAlloc(context.io, path, arena, limit)) |x| {
+            input = x;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {}, // no report file: the log is the input
+        }
+    }
+    var report = try lua_parsers.parse(arena, args.parsers, args.format, input, .{
         .io = context.io,
     });
     if (timed_out) report.timed_out = true;
+    const root = context.root;
+    if (args.kind == .headless) try test_context.headless_enrich(arena, context.io, root, &report);
+    const real_root = cwd.realPathFileAlloc(context.io, root, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => root,
+    };
+    try test_context.resolve_paths(arena, context.io, root, real_root, &report, r.dirs, args.items);
+    const failures = try arena.dupe(test_report.Failure, report.failures);
+    try test_context.enrich(arena, context.io, root, real_root, r.dirs, args.items, failures);
+    try test_context.add_commits(arena, context.io, root, failures);
+    report.failures = failures;
+    if (args.kind == .tests and report.cached > 0) {
+        const cached = if (report.cached_items.len > 0) report.cached_items else args.items;
+        try cached_check(arena, context, r.dirs, cached, &report);
+    }
     if (exit_code != 0 and report.failed == 0 and report.failures.len == 0) {
         const cause: []const u8 = if (!timed_out)
             ""
@@ -242,8 +290,79 @@ fn parse(
             output,
         );
     }
+    const odin = std.meta.stringToEnum(test_report.Format, args.format) == .odin;
+    if (args.kind == .tests and odin) {
+        try test_context.runs_check(
+            arena,
+            context.io,
+            root,
+            r.dirs,
+            args.items,
+            args.names,
+            exit_code,
+            &report,
+        );
+    }
     const ok = exit_code == 0 and report.failed == 0 and report.failures.len == 0;
+    // A filter that matched no test ran nothing: no red of it.
+    var no_match = false;
+    for (report.failures) |f| {
+        if (std.mem.eql(u8, f.name, test_report.NO_MATCH)) no_match = true;
+    }
+    if (!no_match) try test_record(arena, context, args, report, ok, exit_code);
     return .{ .text = try report_json(arena, report, ok, args.kind, args.log, exit_code) };
+}
+
+/// The project's check of the cached packages' dirs: each error is a "build" failure.
+fn cached_check(
+    arena: Allocator,
+    context: Context,
+    dirs: []const []const u8,
+    names: []const []const u8,
+    report: *test_report.Report,
+) Allocator.Error!void {
+    const inner = context.inner orelse return;
+    const stop = context.stop orelse return;
+    if (inner.find("check") == null) return;
+    const root = std.mem.trimEnd(u8, context.root, "/");
+    if (root.len == 0) return;
+    const cached = try test_context.cached_dirs(arena, context.io, root, dirs, names);
+    if (cached.paths.len == 0) return;
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .paths = cached.paths }, .{});
+    const id = inner.start_with("check", args, .{ .structured = true }, stop) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+    const result = try inner.wait(id, arena);
+    try test_context.cached_failures(arena, root, cached, result.text, report);
+}
+
+/// A worker's run in its red-green history.
+fn test_record(
+    arena: Allocator,
+    context: Context,
+    args: ParseArgs,
+    report: test_report.Report,
+    ok: bool,
+    exit_code: i64,
+) Allocator.Error!void {
+    const coordination = context.coordination orelse return;
+    const record = coordination.test_record orelse return;
+    const failed = try arena.alloc([]const u8, report.failures.len);
+    for (report.failures, failed) |f, *id| id.* = try red_green.failure_id(arena, f.pkg, f.name);
+    try record(coordination.context, arena, .{
+        .kind = switch (args.kind) {
+            .tests => .tests,
+            .headless => .headless,
+        },
+        .items = args.items,
+        .names = args.names,
+        .ok = ok,
+        .exit = exit_code,
+        .passed = report.passed,
+        .failed = failed,
+    });
 }
 
 /// The failures (and scripts, leaks) the JSON report lists at most.
@@ -612,6 +731,87 @@ test "test run tool: the report JSON halves its list, then drops excerpts, to fi
     try testing.expectEqual(1200, listed[0].object.get("log_excerpt").?.string.len);
     try testing.expectEqualStrings("é", cut("éa", 2));
     try testing.expectEqualStrings("", cut("é", 1));
+}
+
+/// The records of a fake worker coordination.
+const Recorded = struct {
+    count: u32 = 0,
+    ok: bool = true,
+    exit: i64 = 0,
+    failed: []const []const u8 = &.{},
+    items: []const []const u8 = &.{},
+
+    fn record(
+        context: *anyopaque,
+        arena: Allocator,
+        record_value: red_green.Record,
+    ) Allocator.Error!void {
+        const recorded: *Recorded = @ptrCast(@alignCast(context));
+        _ = arena;
+        recorded.count += 1;
+        recorded.ok = record_value.ok;
+        recorded.exit = record_value.exit;
+        recorded.failed = record_value.failed;
+        recorded.items = record_value.items;
+    }
+
+    fn call_none(
+        _: *anyopaque,
+        _: Allocator,
+        _: helpers.Helper,
+        _: []const u8,
+        _: *const std.atomic.Value(bool),
+    ) Allocator.Error!catalog_module.Result {
+        return .{ .text = "" };
+    }
+};
+
+test "test run tool: parse records a worker's run, not a filter that matched no test" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const boom = "a.zig:2: error: boom\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tests-1.txt", .data = boom });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tests-1.txt.rc", .data = "1\n" });
+    const none_ran = "[test] start\nno test matched\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tests-2.txt", .data = none_ran });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tests-2.txt.rc", .data = "1\n" });
+    var recorded: Recorded = .{};
+    const context: Context = .{
+        .io = testing.io,
+        .checks = .{ .runners = &RUNNERS },
+        .log_dir = dir,
+        .coordination = .{
+            .context = &recorded,
+            .call = Recorded.call_none,
+            .test_record = Recorded.record,
+        },
+    };
+    const args = try arena.print("{{\"action\":\"parse\",\"kind\":\"tests\"," ++
+        "\"args\":[\"./src/p/\"],\"log\":\"{s}/tests-1.txt\"}}", .{dir});
+    const r = try call(arena, context, args);
+    try testing.expect(!r.failed);
+    try testing.expectEqual(1, recorded.count);
+    try testing.expect(!recorded.ok);
+    try testing.expectEqual(1, recorded.exit);
+    try testing.expectEqual(1, recorded.failed.len);
+    try testing.expectEqualStrings("a.zig", recorded.failed[0]);
+    try testing.expectEqual(1, recorded.items.len);
+    try testing.expectEqualStrings("p", recorded.items[0]);
+    const odin = [_]checks_config.Runner{
+        .{ .id = "tests", .run = &.{"./test.sh"}, .format = "odin" },
+    };
+    var no_match = context;
+    no_match.checks = .{ .runners = &odin };
+    const none = try arena.print("{{\"action\":\"parse\",\"kind\":\"tests\"," ++
+        "\"log\":\"{s}/tests-2.txt\"}}", .{dir});
+    const r2 = try call(arena, no_match, none);
+    try testing.expect(!r2.failed);
+    try testing.expect(std.mem.find(u8, r2.text, test_report.NO_MATCH) != null);
+    try testing.expectEqual(1, recorded.count);
 }
 
 test "test run tool: a log outside the spill folder is not a test_run log" {

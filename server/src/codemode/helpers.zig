@@ -19,8 +19,7 @@ const tool_fields = @import("tool_fields.zig");
 const checks_config = @import("checks_config.zig");
 const SpecTests = @import("SpecTests.zig");
 const test_report = @import("test_report.zig");
-const line_finder = @import("../scout/line_finder.zig");
-const LineDef = @import("../scout/finder.zig").Def;
+const test_context = @import("test_context.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const regex_call = @import("../regex/call.zig");
 const LspSource = @import("../lsp/client.zig").Source;
@@ -4176,11 +4175,7 @@ fn runner_report(
     return .{ .table = out, .ok = ok, .failures = report.failures, .scripts = report.scripts };
 }
 
-/// What a tests{} run of the odin format ran, from what it asked for. A package that passed
-/// without a test count or from the cache ran its named tests: those its dir defines count as
-/// passed (cached ones as cached_tests). A run where 0 tests ran (no name defined in the
-/// package, the runner's "no test matched", an ok with no pass at all) fails with that reason:
-/// "ok, passed 0" reads as a pass and costs a rerun.
+/// What a tests{} run of the odin format ran, from what it asked for (test_context.zig).
 fn runs_check(
     c: Call,
     dirs: []const []const u8,
@@ -4189,135 +4184,9 @@ fn runs_check(
     exit_code: i64,
     report: *test_report.Report,
 ) Allocator.Error!void {
-    const arena = c.ev.arena;
     const root = std.mem.trimEnd(u8, c.context.root, "/");
-    var failures: std.ArrayList(test_report.Failure) = .empty;
-    try failures.appendSlice(arena, report.failures);
-    var uncounted: std.ArrayList([]const u8) = .empty;
-    try uncounted.appendSlice(arena, report.uncounted_items);
-    const asked = std.math.cast(u32, names.len) orelse std.math.maxInt(u32);
-    if (names.len > 0) for (items) |item| {
-        var dir: []const u8 = "";
-        if (c.context.checks.io) |io| {
-            if (root.len > 0) dir = try runner_dir(arena, io, root, dirs, item);
-        }
-        var no_match = false;
-        for (failures.items) |f| {
-            if (std.mem.eql(u8, f.name, test_report.NO_MATCH) and std.mem.eql(u8, f.pkg, item)) {
-                no_match = true;
-            }
-        }
-        var found: u32 = 0;
-        if (dir.len > 0) for (names) |name| {
-            const dot = if (std.mem.findScalarLast(u8, name, '.')) |d| d + 1 else 0;
-            if (try defines_proc(arena, c.context.checks.io.?, root, dir, name[dot..])) found += 1;
-        };
-        if (no_match or (dir.len > 0 and found == 0)) {
-            const message = try arena.print("0 tests ran: no test named {s} in {s}", .{
-                try std.mem.join(arena, ", ", names),
-                if (dir.len > 0) dir else item,
-            });
-            try none_ran(arena, &failures, report, item, message);
-            continue;
-        }
-        // No dir to look in: the names asked for are the tests the package ran.
-        if (found == 0) found = asked;
-        if (index_of_text(uncounted.items, item)) |i| {
-            report.passed +|= found;
-            report.ok_uncounted -|= 1;
-            _ = uncounted.orderedRemove(i);
-        } else if (index_of_text(report.cached_items, item) != null) {
-            report.passed +|= found;
-            report.cached_tests +|= found;
-        }
-    };
-    report.uncounted_items = uncounted.items;
-    const nothing = report.passed == 0 and report.ok_uncounted == 0 and report.cached == 0;
-    if (exit_code == 0 and nothing and failures.items.len == 0) {
-        var places: std.ArrayList([]const u8) = .empty;
-        for (items) |item| {
-            var dir: []const u8 = "";
-            if (c.context.checks.io) |io| {
-                if (root.len > 0) dir = try runner_dir(arena, io, root, dirs, item);
-            }
-            try places.append(arena, if (dir.len > 0) dir else item);
-        }
-        const message = try arena.print("0 tests ran{s}{s}", .{
-            if (places.items.len > 0) " in " else "",
-            try std.mem.join(arena, ", ", places.items),
-        });
-        const pkg = try std.mem.join(arena, ",", items);
-        try none_ran(arena, &failures, report, pkg, message);
-    }
-    report.failures = failures.items;
-}
-
-/// The "no test matched" failure of `pkg` gets `message`; with none, one is added.
-fn none_ran(
-    arena: Allocator,
-    failures: *std.ArrayList(test_report.Failure),
-    report: *test_report.Report,
-    pkg: []const u8,
-    message: []const u8,
-) Allocator.Error!void {
-    for (failures.items) |*f| {
-        if (std.mem.eql(u8, f.name, test_report.NO_MATCH) and std.mem.eql(u8, f.pkg, pkg)) {
-            f.message = message;
-            return;
-        }
-    }
-    try failures.append(arena, .{ .name = test_report.NO_MATCH, .pkg = pkg, .message = message });
-    report.failed +|= 1;
-}
-
-fn index_of_text(list: []const []const u8, x: []const u8) ?usize {
-    for (list, 0..) |item, i| {
-        if (std.mem.eql(u8, item, x)) return i;
-    }
-    return null;
-}
-
-/// A file of `dir` declares `name` as a proc ("name :: proc", "@(test) name :: proc").
-fn defines_proc(
-    arena: Allocator,
-    io: std.Io,
-    root: []const u8,
-    dir: []const u8,
-    name: []const u8,
-) Allocator.Error!bool {
-    if (name.len == 0) return false;
-    const full = try std.mem.concat(arena, u8, &.{ root, "/", dir });
-    var listing = std.Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch return false;
-    defer listing.close(io);
-    var entries = listing.iterate();
-    for (0..BODY_DIR_FILES_MAX) |_| {
-        const entry = (entries.next(io) catch return false) orelse return false;
-        if (entry.kind != .file) continue;
-        const data = listing.readFileAlloc(
-            io,
-            entry.name,
-            arena,
-            .limited(FRAME_FILE_BYTES_MAX),
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-        var from: usize = 0;
-        while (std.mem.findPos(u8, data, from, name)) |i| {
-            from = i + name.len;
-            if (i > 0 and is_word_byte(data[i - 1])) continue;
-            const rest = std.mem.trimStart(u8, data[from..], " \t\r\n");
-            if (!std.mem.startsWith(u8, rest, "::")) continue;
-            if (std.mem.startsWith(u8, std.mem.trimStart(u8, rest[2..], " \t"), "proc")) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-fn is_word_byte(b: u8) bool {
-    return std.ascii.isAlphanumeric(b) or b == '_';
+    const io = c.context.checks.io;
+    try test_context.runs_check(c.ev.arena, io, root, dirs, items, names, exit_code, report);
 }
 
 /// A cached pass is the runner's result for the files as they were when it passed. The
@@ -4334,237 +4203,37 @@ fn cached_check(
     const io = c.context.checks.io orelse return;
     const root = std.mem.trimEnd(u8, c.context.root, "/");
     if (root.len == 0 or !c.has_tool("check")) return;
-    var paths: std.ArrayList([]const u8) = .empty;
-    var of: std.ArrayList([]const u8) = .empty;
+    const cached = try test_context.cached_dirs(arena, io, root, dirs, names);
+    if (cached.paths.len == 0) return;
     const list = try new_list(ev);
-    for (names) |name| {
-        const dir = try runner_dir(arena, io, root, dirs, name);
-        if (dir.len == 0) continue;
-        try paths.append(arena, dir);
-        try of.append(arena, name);
-        try set_at(ev, list, @intCast(paths.items.len), try value.str_copy(&ev.o, arena, dir));
+    for (cached.paths, 1..) |dir, i| {
+        try set_at(ev, list, @intCast(i), try value.str_copy(&ev.o, arena, dir));
     }
-    if (paths.items.len == 0) return;
     const args = try paths_table(ev, value.table_value(list));
     const r = try c.call_tool_with("check", args, .structured);
     const text = try text_of(ev, try get_field(ev, r, "text"));
-    var failures: std.ArrayList(test_report.Failure) = .empty;
-    try failures.appendSlice(arena, report.failures);
-    var bad: std.StringHashMapUnmanaged(void) = .empty;
-    for (try check_items.parse(arena, text)) |item| {
-        if (!std.mem.eql(u8, item.severity, "error")) continue;
-        var path = item.path;
-        if (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/') {
-            path = path[root.len + 1 ..];
-        }
-        var pkg: []const u8 = "";
-        for (paths.items, of.items) |dir, name| {
-            if (path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/') {
-                pkg = name;
-            }
-        }
-        try failures.append(arena, .{
-            .name = "build",
-            .pkg = pkg,
-            .path = path,
-            .line = std.math.cast(u32, item.line orelse 0) orelse 0,
-            .message = item.message,
-            .log_excerpt = "cached pass; the project's check of the current code fails",
-        });
-        if (!bad.contains(pkg)) report.failed +|= 1;
-        try bad.put(arena, pkg, {});
-    }
-    report.failures = failures.items;
+    try test_context.cached_failures(arena, root, cached, text, report);
 }
 
-/// The dir of a runner's package: the first of `dirs` that exists with {arg} = name; "." (the
-/// default package) takes the first dir without {arg}. No dirs: the name itself. "": none exists.
-fn runner_dir(
-    arena: Allocator,
-    io: std.Io,
-    root: []const u8,
-    dirs: []const []const u8,
-    name: []const u8,
-) Allocator.Error![]const u8 {
-    const default = std.mem.eql(u8, name, ".");
-    if (dirs.len == 0) {
-        if (default or name.len == 0) return "";
-        return if (try is_dir(arena, io, root, name)) name else "";
-    }
-    for (dirs) |dir| {
-        if ((std.mem.find(u8, dir, "{arg}") != null) == default) continue;
-        const named = try std.mem.replaceOwned(u8, arena, dir, "{arg}", name);
-        const folder = std.mem.trimEnd(u8, named, "/");
-        if (try is_dir(arena, io, root, folder)) return folder;
-    }
-    return "";
-}
-
-fn is_dir(arena: Allocator, io: std.Io, root: []const u8, path: []const u8) Allocator.Error!bool {
-    const full = try std.mem.concat(arena, u8, &.{ root, "/", path });
-    const stat = std.Io.Dir.cwd().statFile(io, full, .{}) catch return false;
-    return stat.kind == .directory;
-}
-
-/// The failures whose test body a report gets.
-const BODIES_MAX = 3;
-/// The lines of one test body; a longer one ends with a cut line.
-const BODY_LINES_MAX = 25;
-/// The files whose last commit a report names.
-const COMMITS_MAX = 3;
-/// The files of one runner dir that the search for a test body reads.
-const BODY_DIR_FILES_MAX = 400;
-
-/// The project side of the listed failures: bare file names as project paths; per failure
-/// its frames (from its log when the parser gave none, else its own place) with their source
-/// line and enclosing definition, the test's body, and the last commit of the top frame's
-/// file. Nothing without a root.
+/// The project side of the listed failures (test_context.zig), and the last commit of each
+/// top frame's file. Nothing without a root.
 fn enrich(c: Call, dirs: []const []const u8, listed: []test_report.Failure) LuaFailure!void {
     const arena = c.ev.arena;
     const io = c.context.checks.io orelse return;
     const root = std.mem.trimEnd(u8, c.context.root, "/");
     if (root.len == 0) return;
-    var sources: Sources = .empty;
+    try test_context.enrich(arena, io, root, root, dirs, &.{}, listed);
     var commits: std.StringHashMapUnmanaged([]const u8) = .empty;
-    for (listed, 0..) |*failure, i| {
-        failure.path = try project_path(arena, io, root, failure.path, failure.pkg, dirs);
-        if (failure.frames.len == 0) {
-            failure.frames = try project_frames(arena, io, root, dirs, failure.*, &sources);
-        }
-        const frames = try arena.dupe(test_report.Frame, failure.frames);
-        for (frames) |*frame| try frame_source(arena, io, root, frame, &sources);
-        failure.frames = frames;
-        if (i < BODIES_MAX) {
-            failure.body = try test_body(arena, io, root, dirs, failure.*, &sources);
-        }
-        if (frames.len == 0) continue;
-        const path = frames[0].path;
+    for (listed) |*failure| {
+        if (failure.frames.len == 0) continue;
+        const path = failure.frames[0].path;
         if (commits.get(path)) |commit| {
             failure.commit = commit;
-        } else if (commits.count() < COMMITS_MAX) {
+        } else if (commits.count() < test_context.COMMITS_MAX) {
             failure.commit = try last_commit(c, path);
             try commits.put(arena, path, failure.commit);
         }
     }
-}
-
-/// The frames of a failure's log inside the project (its own place when the log shows none):
-/// each path relative to the root (a bare file name in one of the runner's `dirs`), kept when
-/// its file has that line.
-fn project_frames(
-    arena: Allocator,
-    io: std.Io,
-    root: []const u8,
-    dirs: []const []const u8,
-    failure: test_report.Failure,
-    sources: *Sources,
-) Allocator.Error![]const test_report.Frame {
-    var raw = try test_report.log_frames(arena, failure.log_excerpt);
-    if (raw.len == 0 and failure.path.len > 0 and failure.line > 0) {
-        const own: test_report.Frame = .{ .path = failure.path, .line = failure.line };
-        raw = try arena.dupe(test_report.Frame, &.{own});
-    }
-    var out: std.ArrayList(test_report.Frame) = .empty;
-    next: for (raw) |frame| {
-        const path = try project_path(arena, io, root, frame.path, failure.pkg, dirs);
-        if (frame.line > (try source_of(arena, io, root, path, sources)).lines.len) continue;
-        for (out.items) |x| {
-            if (x.line == frame.line and std.mem.eql(u8, x.path, path)) continue :next;
-        }
-        try out.append(arena, .{ .path = path, .line = frame.line, .symbol = frame.symbol });
-    }
-    return out.items;
-}
-
-/// A frame's source line and, when a line-based definition holds it, that definition's name
-/// and signature (its attribute lines first).
-fn frame_source(
-    arena: Allocator,
-    io: std.Io,
-    root: []const u8,
-    frame: *test_report.Frame,
-    sources: *Sources,
-) Allocator.Error!void {
-    const source = try source_of(arena, io, root, frame.path, sources);
-    if (frame.line == 0 or frame.line > source.lines.len) return;
-    frame.text = std.mem.trim(u8, source.lines[frame.line - 1], " \t\r");
-    var inner: ?LineDef = null;
-    for (source.defs) |def| {
-        if (def.first > frame.line or def.last < frame.line) continue;
-        if (inner == null or def.first >= inner.?.first) inner = def;
-    }
-    const def = inner orelse return;
-    frame.symbol = def.name;
-    var head_text: std.ArrayList(u8) = .empty;
-    for (source.lines[def.first - 1 - def.doc .. def.first - 1]) |line| {
-        const attribute = std.mem.trim(u8, line, " \t\r");
-        if (!std.mem.startsWith(u8, attribute, "@")) continue;
-        try head_text.appendSlice(arena, attribute);
-        try head_text.append(arena, ' ');
-    }
-    try head_text.appendSlice(arena, def.signature);
-    const text = head_text.items;
-    if (std.mem.eql(u8, text, def.name)) return;
-    if (text.len <= test_report.SIGNATURE_MAX) {
-        frame.signature = text;
-        return;
-    }
-    var cut: usize = test_report.SIGNATURE_MAX;
-    while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;
-    const head = std.mem.trimEnd(u8, text[0..cut], " \t");
-    frame.signature = try std.mem.concat(arena, u8, &.{ head, "…" });
-}
-
-/// The definition of a failure's test (its name after the last "."): searched in its file,
-/// its frames' files, then the files of its package's runner dirs. At most BODY_LINES_MAX
-/// lines, then a cut line with the read that shows the rest.
-fn test_body(
-    arena: Allocator,
-    io: std.Io,
-    root: []const u8,
-    dirs: []const []const u8,
-    failure: test_report.Failure,
-    sources: *Sources,
-) Allocator.Error![]const u8 {
-    const dot = if (std.mem.findScalarLast(u8, failure.name, '.')) |d| d + 1 else 0;
-    const short = failure.name[dot..];
-    if (short.len == 0) return "";
-    var candidates: std.ArrayList([]const u8) = .empty;
-    if (failure.path.len > 0) try candidates.append(arena, failure.path);
-    for (failure.frames) |frame| try candidates.append(arena, frame.path);
-    if (failure.pkg.len > 0) {
-        for (dirs) |dir| {
-            const named = try std.mem.replaceOwned(u8, arena, dir, "{arg}", failure.pkg);
-            const folder = std.mem.trimEnd(u8, named, "/");
-            const full = try std.mem.concat(arena, u8, &.{ root, "/", folder });
-            var listing = std.Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch continue;
-            defer listing.close(io);
-            var entries = listing.iterate();
-            for (0..BODY_DIR_FILES_MAX) |_| {
-                const entry = (entries.next(io) catch break) orelse break;
-                if (entry.kind != .file) continue;
-                try candidates.append(arena, try std.mem.concat(
-                    arena,
-                    u8,
-                    &.{ folder, "/", entry.name },
-                ));
-            }
-        }
-    }
-    for (candidates.items) |path| {
-        const source = try source_of(arena, io, root, path, sources);
-        for (source.defs) |def| {
-            if (!std.mem.eql(u8, def.name, short)) continue;
-            const count = def.last - def.first + 1;
-            const kept = source.lines[def.first - 1 ..][0..@min(count, BODY_LINES_MAX)];
-            const body = try std.mem.join(arena, "\n", kept);
-            if (count <= BODY_LINES_MAX) return body;
-            return try arena.print("{s}\n[cut: {d} of {d} lines; read path={s} offset={d}]", .{
-                body, BODY_LINES_MAX, count, path, def.first + BODY_LINES_MAX,
-            });
-        }
-    }
-    return "";
 }
 
 /// "abc1234 subject": the last commit of the project file `path`; "": none, or git failed.
@@ -4581,82 +4250,6 @@ fn last_commit(c: Call, path: []const u8) LuaFailure![]const u8 {
     if (output.kind != .string) return "";
     return std.mem.trim(u8, try text_of(ev, output), " \t\r\n");
 }
-
-/// A project file's lines and its line-based definitions, read once per report.
-const Source = struct {
-    lines: []const []const u8 = &.{},
-    defs: []const LineDef = &.{},
-};
-
-const Sources = std.StringHashMapUnmanaged(Source);
-
-/// A printed path as the project names it: an absolute one under the root without the root,
-/// a bare file name found in one of the runner's dirs ({arg}: the failure's package) with
-/// that dir; else as printed.
-fn project_path(
-    arena: Allocator,
-    io: std.Io,
-    root: []const u8,
-    file: []const u8,
-    pkg: []const u8,
-    dirs: []const []const u8,
-) Allocator.Error![]const u8 {
-    if (std.fs.path.isAbsolute(file)) {
-        const under = file.len > root.len + 1 and std.mem.startsWith(u8, file, root) and
-            file[root.len] == '/';
-        return if (under) file[root.len + 1 ..] else file;
-    }
-    if (file.len == 0 or std.mem.findScalar(u8, file, '/') != null) return file;
-    for (dirs) |dir| {
-        const with_arg = std.mem.find(u8, dir, "{arg}") != null;
-        if (with_arg and pkg.len == 0) continue;
-        const folder = std.mem.trimEnd(u8, if (with_arg)
-            try std.mem.replaceOwned(u8, arena, dir, "{arg}", pkg)
-        else
-            dir, "/");
-        const rel = try std.mem.concat(arena, u8, &.{ folder, "/", file });
-        const full = try std.mem.concat(arena, u8, &.{ root, "/", rel });
-        if (std.Io.Dir.cwd().statFile(io, full, .{})) |_| return rel else |_| {}
-    }
-    return file;
-}
-
-/// The lines and definitions of a project file; none: outside the project, unreadable, binary
-/// or bigger than FRAME_FILE_BYTES_MAX.
-fn source_of(
-    arena: Allocator,
-    io: std.Io,
-    root: []const u8,
-    path: []const u8,
-    sources: *Sources,
-) Allocator.Error!Source {
-    if (path.len == 0 or std.fs.path.isAbsolute(path) or std.mem.find(u8, path, "..") != null) {
-        return .{};
-    }
-    if (sources.get(path)) |source| return source;
-    const full = try std.mem.concat(arena, u8, &.{ root, "/", path });
-    const data = std.Io.Dir.cwd().readFileAlloc(
-        io,
-        full,
-        arena,
-        .limited(FRAME_FILE_BYTES_MAX),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => null,
-    };
-    var source: Source = .{};
-    if (data) |bytes| {
-        if (std.mem.findScalar(u8, bytes[0..@min(bytes.len, 8000)], 0) == null) source = .{
-            .lines = try line_finder.split_lines(arena, bytes),
-            .defs = try line_finder.guess_defs(arena, bytes),
-        };
-    }
-    try sources.put(arena, path, source);
-    return source;
-}
-
-/// The bytes of a file whose lines a frame may name at most.
-const FRAME_FILE_BYTES_MAX = 8 << 20;
 
 /// The rows of a headless run's scripts. A failed one with a line also gets that line of the
 /// script (`expected`) and the last `shot FILE` at or before it (`screenshot`).

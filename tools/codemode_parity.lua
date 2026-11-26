@@ -566,8 +566,35 @@ local TEST_RUN_CASES = {
     'stopped = "timed out after 1 s"})',
     TEST_RUN_CHECKS },
 }
+-- Each step of the parse action: a command, its bash run, then the parse of its log.
+local function test_run_parse(kind, extra)
+  return 'local c = json.decode(tools.test_run{action = "command", kind = "' .. kind .. '"' ..
+    (extra or "") .. '})\n' ..
+    'tools.bash({command = c.command}, {structured = true})\n' ..
+    'text(tools.test_run{action = "parse", kind = "' .. kind .. '", log = c.log' ..
+    (extra or "") .. '})'
+end
+local function test_runner(id, script, more)
+  local r = { id = id, run = { "/bin/sh", "-c", script, "{args}" } }
+  for k, v in pairs(more or {}) do r[k] = v end
+  return { runners = { r } }
+end
+TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { "parse_enrich", test_run_parse("tests"),
+  test_runner("tests", "echo 'a.zig:2: error: boom'; exit 1", { format = "lines", dirs = { "src" } }),
+  { ["src/a.zig"] = "pub fn main() void {\n    boom();\n}\n" } }
+TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { "parse_headless_enrich", test_run_parse("headless"),
+  test_runner("headless", "printf 'FAIL s.txt (boom)\\n  script line 2: click: missing\\n'; exit 1"),
+  { ["s.txt"] = "shot a.png\nclick ok\nwait\n" } }
+TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { "parse_runs_check",
+  test_run_parse("tests", ', args = {"x"}, names = {"t9"}'),
+  test_runner("tests", "exit 0", { format = "odin", dirs = { "src/{arg}" } }),
+  { ["src/x/a.odin"] = "package x\n\nt1 :: proc() {}\n" } }
+TEST_RUN_CASES[#TEST_RUN_CASES + 1] = { "parse_junit_report", test_run_parse("tests"),
+  test_runner("tests", "exit 1", { format = "junit", report = "r.xml" }),
+  { ["r.xml"] = '<testsuite><testcase name="t1" classname="p"><failure message="bad">' ..
+    'p_test.go:3: bad</failure></testcase></testsuite>\n' } }
 for _, c in ipairs(TEST_RUN_CASES) do
-  add("registry", "test_run/" .. c[1], c[2], { checks = c[3] })
+  add("registry", "test_run/" .. c[1], c[2], { checks = c[3], tree = c[4] })
 end
 for i, f in ipairs(filters) do
   if not selected[i] then

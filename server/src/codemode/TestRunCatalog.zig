@@ -91,6 +91,10 @@ fn start(
                 .checks = tool.checks,
                 .log_dir = tool.log_dir,
                 .spec = tool.spec_link(),
+                .root = tool.root(),
+                .inner = test_run_catalog.inner,
+                .stop = stop,
+                .coordination = tool.coordination,
             }, args_json);
         slot.used = true;
         return @fromBackingInt(TEST_RUN_BIT | @as(u32, @intCast(index)));
@@ -116,4 +120,5 @@ fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Re
 
 test {
     _ = test_run_tool;
+    _ = @import("test_context.zig");
 }
