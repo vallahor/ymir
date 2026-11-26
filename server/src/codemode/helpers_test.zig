@@ -2484,12 +2484,15 @@ test "codemode helpers: check runs the check tool, the others say they are not a
 const STEPS_USAGE = "steps{{\"build\", \"make\"}, {\"test\", \"make test\", seconds=600}, " ++
     "\"make lint\", seconds=N}: name and command per step";
 
+/// steps{} reads the test_run runners once before its first step.
+const RUNNERS = "test_run {\"action\":\"runners\"}\n";
+
 test "codemode helpers: steps runs each command until one fails" {
     try expect_cases(&.{
         .{
             .source = "return tostring(steps{{'build', 'make', seconds=60}, 'make lint'})",
             .text = "steps: ok (2 steps)\nbuild ok · exit 0 · ?\nmake ok · exit 0 · ?",
-            .calls = "bash {\"command\":\"make\",\"timeout\":60}\nbash " ++
+            .calls = RUNNERS ++ "bash {\"command\":\"make\",\"timeout\":60}\nbash " ++
                 "{\"command\":\"make lint\"}\n",
         },
         .{
@@ -2497,7 +2500,7 @@ test "codemode helpers: steps runs each command until one fails" {
                 "'..tostring(r.ok)..' '..r.failed..' '..r.not_run[1]",
             .text = "steps: FAIL at t (1 of 2 steps ran)\nt FAIL · exit 2 · ?\n  err1\n  " ++
                 "err2\nmake not run | false t make",
-            .calls = "bash {\"command\":\"make fail\"}\n",
+            .calls = RUNNERS ++ "bash {\"command\":\"make fail\"}\n",
         },
         .{
             .source = "return tostring(steps{{name='n', run='make'}})",
@@ -2508,7 +2511,7 @@ test "codemode helpers: steps runs each command until one fails" {
             .source = "return tostring(steps{{name='n', cmd='make'}, " ++
                 "{name='m', cmd='a', run='b', command='make lint'}})",
             .text = "steps: ok (2 steps)\nn ok · exit 0 · ?\nm ok · exit 0 · ?",
-            .calls = "bash {\"command\":\"make\"}\nbash {\"command\":\"make lint\"}\n",
+            .calls = RUNNERS ++ "bash {\"command\":\"make\"}\nbash {\"command\":\"make lint\"}\n",
         },
         .{ .source = "return select(2, pcall(steps, {}))", .text = STEPS_USAGE },
         .{
@@ -2536,7 +2539,7 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const make_fail = "bash {\"command\":\"make fail\"}\n";
+    const make_fail = RUNNERS ++ "bash {\"command\":\"make fail\"}\n";
     // Unread: the second steps does not start, pcall does not catch the stop, the run fails.
     const unread, const unread_calls = try run_once(arena,
         \\steps{'make fail'}
@@ -2572,7 +2575,7 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     );
     try testing.expect(!read.failed);
     try testing.expectEqualStrings("false", read.text);
-    try testing.expectEqualStrings(make_fail ++ "bash {\"command\":\"make\"}\n", read_calls);
+    try testing.expectEqualStrings(make_fail ++ RUNNERS ++ "bash {\"command\":\"make\"}\n", read_calls);
     // expect="fail" and "any" take the failure; expect="fail" of a step that passes is a miss.
     const fail, _ = try run_once(arena,
         \\steps{'make fail', expect='fail'}
@@ -2596,7 +2599,7 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
         \\steps{'make'}
     );
     try testing.expect(!read_check.failed);
-    try testing.expectEqualStrings("check {\"paths\":[\"a.zig\"]}\n" ++
+    try testing.expectEqualStrings("check {\"paths\":[\"a.zig\"]}\n" ++ RUNNERS ++
         "bash {\"command\":\"make\"}\n", read_check_calls);
     const bad, _ = try run_once(arena, "steps{'make', expect='maybe'}");
     try testing.expect(std.mem.find(u8, bad.text, "steps: expect is \"ok\", \"fail\" or " ++

@@ -707,9 +707,6 @@ pub const OutcomeNote = *const fn (
 pub const ToolErrorSource = enum { read, test_run, test_run_call };
 pub const ToolError = *const fn (ev: *Eval, source: ToolErrorSource, text: []const u8) LuaFailure;
 
-/// Reads the runner configuration and counts the lookup in the failure summary.
-const StepRunners = *const fn (ev: *Eval, config: *const checks_config.Config) LuaFailure!checks_config.Config;
-
 /// Runs a helper's tool call with its origin, not as a direct call of the script.
 const HelperBash = *const fn (
     ev: *Eval,
@@ -728,7 +725,6 @@ const Context = struct {
     read_file: ReadFile,
     read_page: ReadPage,
     tool_error: ToolError,
-    step_runners: StepRunners,
     helper_bash: HelperBash,
     re_find: Value,
     /// The checks config of the last tests{}, headless{}, steps{} or gate{} call: each one reads
@@ -829,7 +825,6 @@ pub fn setup(
     read_file: ReadFile,
     read_page: ReadPage,
     tool_error: ToolError,
-    step_runners: StepRunners,
     helper_bash: HelperBash,
     amend: ?Amend,
     outcome_note: ?OutcomeNote,
@@ -850,7 +845,6 @@ pub fn setup(
         .read_file = read_file,
         .read_page = read_page,
         .tool_error = tool_error,
-        .step_runners = step_runners,
         .helper_bash = helper_bash,
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
@@ -5097,6 +5091,46 @@ fn step_of(ev: *Eval, s: Value) Allocator.Error!?Step {
     return .{ .name = name_text, .command = command_text, .seconds = get(ev, t, "seconds") };
 }
 
+/// The test_run runners JSON (each runner's bare command and the gate list); a failed call or
+/// no test_run tool gives nil: no step is a runner.
+fn test_run_runners(c: Call) LuaFailure!Value {
+    const ev = c.ev;
+    if (get(ev, c.context.tools, "test_run").kind == .nil) return NIL;
+    const args = try new_table(ev);
+    try put_text(ev, args, "action", "runners");
+    const r = try c.call_tool_with("test_run", value.table_value(args), .structured);
+    if (!value.truthy(try get_field(ev, r, "ok"))) return NIL;
+    return json.decode(ev, try get_field(ev, r, "text"));
+}
+
+const StepRunner = struct { kind: checks_config.Kind, items: []const []const u8 };
+
+/// The runner kind and items when `command` is the bare command of a runner in `runners` (the
+/// test_run runners JSON), maybe followed by plain items: no flag, no shell.
+fn step_runner_of(ev: *Eval, runners: Value, command: []const u8) LuaFailure!?StepRunner {
+    if (!is_table(ev, runners)) return null;
+    for ([_]checks_config.Kind{ .tests, .headless }) |kind| {
+        const base_value = get(ev, runners.u.t, @tagName(kind));
+        if (base_value.kind != .string) continue;
+        const base = value.as_str(&ev.o, base_value);
+        if (base.len == 0 or !std.mem.startsWith(u8, command, base)) continue;
+        if (command.len > base.len and command[base.len] != ' ') continue;
+        var items: std.ArrayList([]const u8) = .empty;
+        // The words of a command: fewer than its bytes.
+        var words = std.mem.tokenizeAny(u8, command[base.len..], &std.ascii.whitespace);
+        while (words.next()) |word| {
+            if (word[0] == '-') return null;
+            for (word) |ch| {
+                if (std.ascii.isAlphanumeric(ch)) continue;
+                if (std.mem.findScalar(u8, "_./,:+-", ch) == null) return null;
+            }
+            try items.append(ev.arena, word);
+        }
+        return .{ .kind = kind, .items = items.items };
+    }
+    return null;
+}
+
 /// steps{...}: runs each command in order until one fails; the others are not run.
 fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
@@ -5131,7 +5165,8 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         step.seconds = either(step.seconds, default_seconds);
         try plan.append(ev.arena, step);
     }
-    c.context.checks = try c.context.step_runners(ev, &c.context.checks);
+    // The runners of the test_run tool, read once per steps{} call before the first step.
+    const runners = try test_run_runners(c);
     const results = try new_list(ev);
     const not_run = try new_list(ev);
     var failed: ?[]const u8 = null;
@@ -5148,9 +5183,9 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         try put_text(ev, row, "command", step.command);
         // A step whose command is the project's tests or headless runner runs as tests{} or
         // headless{}: its row has the parsed report.
-        const runner = try checks_config.runner_of(ev.arena, c.context.checks, step.command);
+        const runner = try step_runner_of(ev, runners, step.command);
         if (runner) |match| {
-            const t = try run_runner(c, match.kind, match.items, &.{}, step.seconds);
+            const t = try test_run_route(c, match.kind, match.items, &.{}, step.seconds);
             try put_text(ev, row, "runner", @tagName(match.kind));
             const FIELDS = [_][2][]const u8{
                 .{ "ok", "ok" },
@@ -5159,17 +5194,18 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 .{ "timed_out", "timed_out" },
                 .{ "failures", "failures" },
                 .{ "leaks", "leaks" },
+                .{ "results", "results" },
                 .{ "spill", "log" },
-                .{ "text", "text" },
-                .{ "error", "error" },
             };
-            for (FIELDS) |pair| try put(ev, row, pair[0], runner_step_field(ev, t, pair[1]));
+            for (FIELDS) |pair| try put(ev, row, pair[0], get(ev, t, pair[1]));
             try put_text(
                 ev,
                 row,
                 "tail",
                 try last_lines(ev.arena, try text_of(ev, get(ev, t, "text")), STEP_TAIL_LINES),
             );
+            try put(ev, row, "text", get(ev, t, "text"));
+            try put(ev, row, "error", get(ev, t, "error"));
         } else {
             const bash_args = try new_table(ev);
             try put_text(ev, bash_args, "command", step.command);
