@@ -1145,11 +1145,13 @@ test "codemode helpers: a tests{} failure lists its stack frames" {
         "/w/src/a.zig:2 check | test.check errors | /w/src/a_test.zig:7",
         result.text,
     );
-    // The record of the test_run parse call gets the frames in the report.
+    // The third call is test_run parse; its report holds the frames.
+    try testing.expectEqualStrings("test_run", result.nested[2].name);
+    try testing.expect(std.mem.find(u8, result.nested[2].args_json, "\"parse\"") != null);
     try testing.expect(
         std.mem.find(
             u8,
-            result.nested[2].text,
+            fake.results.items[2].text,
             "\"frames\":[{\"path\":\"/w/src/a.zig\",\"line\":2,\"symbol\":\"check\"}",
         ) != null,
     );

@@ -278,15 +278,19 @@ fn parse(
     if (timed_out) report.timed_out = true;
     const root = context.root;
     if (args.kind == .headless) try test_context.headless_enrich(arena, context.io, root, &report);
-    const real_root = cwd.realPathFileAlloc(context.io, root, arena) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => root,
-    };
-    try test_context.resolve_paths(arena, context.io, root, real_root, &report, r.dirs, args.items);
-    const failures = try arena.dupe(test_report.Failure, report.failures);
-    try test_context.enrich(arena, context.io, root, real_root, r.dirs, args.items, failures);
-    try test_context.add_commits(arena, context.io, root, failures);
-    report.failures = failures;
+    // Without a project root there is no project side: the parser's own frames stay.
+    if (root.len > 0) {
+        const real_root = cwd.realPathFileAlloc(context.io, root, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => root,
+        };
+        const items = args.items;
+        try test_context.resolve_paths(arena, context.io, root, real_root, &report, r.dirs, items);
+        const failures = try arena.dupe(test_report.Failure, report.failures);
+        try test_context.enrich(arena, context.io, root, real_root, r.dirs, items, failures);
+        try test_context.add_commits(arena, context.io, root, failures);
+        report.failures = failures;
+    }
     if (args.kind == .tests and report.cached > 0) {
         const cached = if (report.cached_items.len > 0) report.cached_items else args.items;
         try cached_check(arena, context, r.dirs, cached, &report);
