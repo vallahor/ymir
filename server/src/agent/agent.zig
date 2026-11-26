@@ -27,6 +27,7 @@ const transport = @import("../providers/transport.zig");
 const adapter = @import("../providers/adapter.zig");
 pub const Login = @import("login.zig");
 const chat = @import("../providers/chat.zig");
+const tool_args = @import("../providers/tool_args.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const OwnedInput = @import("../runner/OwnedInput.zig");
@@ -2874,8 +2875,10 @@ const Slot = struct {
     /// A worker's ask that the gate posted; the batch waits for its answer after every
     /// call met the gate. Null: none.
     pending: ?*anyopaque = null,
-    /// What `check_args` decided about the call's arguments; "" when nothing.
+    /// What the answer's assembly decided about the call's arguments; "" when nothing.
     args_note: []const u8 = "",
+    /// Why the call's arguments were not JSON: the call does not run; "" when they were.
+    args_error: []const u8 = "",
     /// The first call of its answer. Once admitted, its arguments go whole to the tool's
     /// stream, so a codemode call runs and reports as a streamed run, as when it starts while
     /// the answer streams; the later calls of the answer run whole.
@@ -2944,9 +2947,8 @@ fn run_batch(native: *Native) TurnError!bool {
         const slot = &slots[count_calls];
         lanes[count_calls] = slot.lane;
         count_calls += 1;
-        const args = try notes_module.check_args(slot.arena.allocator(), slot.call.args_json);
-        slot.call.args_json = args.json;
-        slot.args_note = args.note;
+        slot.args_note = call.args_note;
+        slot.args_error = call.args_error;
     }
     native.config.secrets_refresh.run();
     // A streamed script runs already: it shows as running. Each other call shows as asked,
@@ -3552,6 +3554,11 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
         slot.refused = true;
         return false;
     }
+    // Arguments that are not JSON run nothing: the result says why.
+    if (slot.args_error.len > 0) {
+        slot.result = .{ .text = try arena.dupe(u8, slot.args_error), .is_error = true };
+        return false;
+    }
     if (native.sent_tools_mode == .codemode and !std.mem.eql(u8, slot.call.name, CODEMODE_NAME)) {
         slot.result = .{ .text = try arena.print(
             CODEMODE_ONLY_REFUSAL,
@@ -4027,6 +4034,8 @@ const Collect = struct {
         id: []const u8,
         name: []const u8,
         args: ?[]const u8 = null,
+        args_error: []const u8 = "",
+        args_note: []const u8 = "",
         /// The argument deltas so far, kept only for the stream rules.
         streamed: std.ArrayList(u8) = .empty,
     };
@@ -4049,21 +4058,13 @@ const Collect = struct {
 
     fn complete_batch(collect: *const Collect) error{OutOfMemory}!bool {
         if (collect.calls_overflow) return false;
-        const Document = @import("../wire/document.zig");
-        const gpa = collect.native.gpa;
+        // The arguments are a JSON object already (`tool_args.check` at the call's end).
         for (collect.calls[0..collect.call_count], 0..) |call, index| {
             if (call.id.len == 0 or call.name.len == 0) return false;
             for (collect.calls[0..index]) |earlier| {
                 if (std.mem.eql(u8, earlier.id, call.id)) return false;
             }
-            const args = call.args orelse return false;
-            if (std.mem.trim(u8, args, " \t\r\n").len == 0) continue;
-            var doc = Document.parse(gpa, args) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return false,
-            };
-            defer doc.deinit(gpa);
-            if (doc.tag(.root) != .object) return false;
+            if (call.args == null) return false;
         }
         return true;
     }
@@ -4305,7 +4306,11 @@ const Collect = struct {
             },
             .tool_end => |end| {
                 for (collect.calls[0..collect.call_count]) |*call| {
-                    if (call.index == end.index) call.args = try arena.dupe(u8, end.text);
+                    if (call.index != end.index) continue;
+                    const checked = try tool_args.check(arena, end.text);
+                    call.args = checked.args;
+                    call.args_error = checked.err;
+                    call.args_note = checked.note;
                 }
                 if (collect.early and collect.calls[0].index == end.index) {
                     const sent = collect.pushed.items;
@@ -4406,7 +4411,13 @@ const Collect = struct {
         for (collect.calls[0..collect.call_count]) |call| {
             try out.append(
                 arena,
-                .{ .tool_call = .{ .id = call.id, .name = call.name, .args_json = call.args.? } },
+                .{ .tool_call = .{
+                    .id = call.id,
+                    .name = call.name,
+                    .args_json = call.args.?,
+                    .args_error = call.args_error,
+                    .args_note = call.args_note,
+                } },
             );
         }
         return out.items;
