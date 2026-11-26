@@ -492,14 +492,28 @@ local function run_case(case)
   end
   local ref, zig = got[1], got[2]
   local r = {rows = {}, compared = 0, same = 0, approved = 0, differs = 0, void = 0}
-  -- The Anthropic fake hands its answers to connections in no fixed order (shared-port listeners). When the arms
-  -- got the answers in a different order, their histories differ for that reason alone: the case is void.
+  -- The Anthropic fake fixes the answer of a connection before the request comes. When a request did not get the
+  -- answer its content asks for (answer ~= want), or the two arms got different answers for request N, the histories
+  -- differ for that reason alone: the case is void, never "differs".
   local function order(reqs)
     local s = {}
-    for _, q in ipairs(reqs) do s[#s + 1] = tostring(q.answer) end
+    for _, q in ipairs(reqs) do
+      s[#s + 1] = tostring(q.answer) .. (q.answer == q.want and '' or ('(want ' .. tostring(q.want) .. ')'))
+    end
     return table.concat(s, ',')
   end
-  if case.wire == 'anthropic' and order(ref) ~= order(zig) then
+  local function shifted()
+    for _, reqs in ipairs({ref, zig}) do
+      for _, q in ipairs(reqs) do
+        if q.answer ~= q.want then return true end
+      end
+    end
+    for i = 1, math.min(#ref, #zig) do
+      if ref[i].answer ~= zig[i].answer then return true end
+    end
+    return false
+  end
+  if case.wire == 'anthropic' and shifted() then
     r.void, r.bad = 1, true
     r.rows[#r.rows + 1] = case.name .. ' | - | VOID | answer order | ' .. order(ref) .. ' | ' .. order(zig)
     r.line = case.name .. ' requests ref=' .. #ref .. ' zig=' .. #zig .. ' VOID answer order: ref ' .. order(ref)
