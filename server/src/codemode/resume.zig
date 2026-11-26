@@ -34,8 +34,8 @@ pub const RESUME_ALONE = "resume{} is a whole script: send resume{run=\"rN\", co
 pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with constant strings; " ++
     "replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; or " ++
     "resume{run=\"rN\", oldText=[[...]], newText=[[...]]} in place of code (no replace)";
-/// The head of a resume that did not run.
-pub const REFUSED_HEAD = "resume refused: no code ran";
+/// The head of a resume that did not run: a script error, as for any script.
+pub const REFUSED_HEAD = "script error";
 
 const REPLACE_LINE = "resume: run r{d} kept. If only s{d} (the failed statement) must change: " ++
     "one call resume{{run=\"r{d}\", code=[[...]]}} runs your code in place of s{d}{s}; {s}. " ++

@@ -3355,22 +3355,26 @@ test "codemode resume: the refusals run nothing and name why" {
     defer slot.deinit();
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[x()]]}");
     try testing.expectEqualStrings(
-        "[resume refused: no code ran]\nrun r1 is gone (no run is kept); send the whole script " ++
+        "[script error]\nrun r1 is gone (no run is kept); send the whole script " ++
             "again",
         r.result.text,
     );
     try go_kept(&r, &slot, KEPT_SCRIPT);
     try go_kept(&r, &slot, "resume{run=\"r7\", code=[[x()]]}");
-    try expect_has(
+    try testing.expectEqualStrings(
+        "[script error]\nrun r7 is gone (the kept run is r1); send resume{run=\"r1\", ...} " ++
+            "or the whole script",
         r.result.text,
-        "run r7 is gone (the kept run is r1); send resume{run=\"r1\", ...} or the whole script",
     );
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]], replace=\"s9\"}");
     try expect_has(r.result.text, "resume: replace=\"s9\" is not one of s1-s4");
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[nosuch()]]}");
     try expect_has(r.result.text, "[script error: no code ran]");
     try go_kept(&r, &slot, "resume{run=\"r1\"}");
-    try expect_has(r.result.text, resume_module.RESUME_USAGE);
+    try testing.expectEqualStrings(
+        "[script error]\n" ++ resume_module.RESUME_USAGE,
+        r.result.text,
+    );
     try go_kept(&r, &slot, "print(1)\nresume{run=\"r1\", code=[[x]]}");
     try expect_has(r.result.text, resume_module.RESUME_ALONE);
     // The refused calls leave the run kept and ran no call.
