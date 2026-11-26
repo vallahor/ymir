@@ -651,12 +651,14 @@ end
 -- A script run counts every byte it allocates against one bound (server/src/lua/engine.zig MEM_BOUND_FACTOR):
 -- all sets with the search arms do not fit in one run. With more than one set, each set runs in its own run of this
 -- script on ZIG, one after the other; this run prints their lines and fails when one of them fails. A set of more
--- than PART_CASES cases runs in parts of PART_CASES cases (--part), each in its own run.
+-- than PART_CASES cases runs in parts of PART_CASES cases (--part), each in its own run, also when it is the only
+-- set (--set SET). This run adds up the counts of the parts and prints one count line per set.
 local SET_LINE_MS = 3600000
-if not only_set and #set_order > 1 then
+if not only_part and (#set_order > 1 or #cases > PART_CASES) then
   local script = absolute(arg[0] or "tools/codemode_parity.lua")
   local failed = 0
   local runs = {}
+  local totals, total_order = {}, {}
   for _, set in ipairs(set_order) do
     local count = 0
     for _, c in ipairs(cases) do
@@ -680,7 +682,19 @@ if not only_set and #set_order > 1 then
     local ended = false
     for _ = 1, LINES_MAX do
       local line, why = child:read_line(SET_LINE_MS)
-      if line then print(line)
+      local name, same, known_n, differ, not_run, rest = (line or ""):match(
+        "^codemode_parity (%S+): (%d+) same, (%d+) known, (%d+) differ, (%d+) not run(.*)$")
+      if name then
+        local t = totals[name]
+        if not t then
+          t = { same = 0, known = 0, differs = 0, not_run = 0, void = 0 }
+          totals[name] = t
+          total_order[#total_order + 1] = name
+        end
+        t.same, t.known = t.same + tonumber(same), t.known + tonumber(known_n)
+        t.differs, t.not_run = t.differs + tonumber(differ), t.not_run + tonumber(not_run)
+        t.void = t.void + (tonumber(rest:match("^, (%d+) void$") or "0"))
+      elseif line then print(line)
       elseif why == "closed" then ended = true break
       else break end
     end
@@ -692,6 +706,11 @@ if not only_set and #set_order > 1 then
         run.part and (" part " .. run.part) or "", tostring(code), tostring(why)))
       io.stderr:write(child:stderr())
     end
+  end
+  for _, name in ipairs(total_order) do
+    local c = totals[name]
+    print(("codemode_parity %s: %d same, %d known, %d differ, %d not run%s"):format(name, c.same, c.known,
+      c.differs, c.not_run, name:find("@", 1, true) and (", " .. c.void .. " void") or ""))
   end
   os.exit(failed == 0 and 0 or 1)
 end
