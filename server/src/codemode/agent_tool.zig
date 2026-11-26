@@ -428,7 +428,7 @@ fn spec_on(tool: *const AgentTool) bool {
 }
 
 /// The speculation of this session for one script; `on` from `spec_on`.
-fn spec_link(tool: *AgentTool) SpecTests.Link {
+pub fn spec_link(tool: *AgentTool) SpecTests.Link {
     return .{
         .on = tool.spec_on(),
         .state = &tool.spec,

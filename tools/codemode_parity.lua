@@ -533,6 +533,36 @@ if fs.exists(CASES_FILE) then
     if v.id then add("registry", v.id, v.code, { tree = v.tree, prompt = v.prompt }) end
   end
 end
+-- The host tool test_run: its actions and refusals, called directly by a script.
+local TEST_RUN_CHECKS = { runners = {
+  { id = "tests", run = { "/bin/sh", "-c", "echo 'FAIL t1'; exit 1", "{args}" }, format = "lines", dirs = { "src" } },
+  { id = "headless", run = { "/usr/bin/printf", "ok\n" }, timeout = 30 },
+}, gate = { "tests", "headless" } }
+local TEST_RUN_CASES = {
+  { "runners_none", 'text(tools.test_run{action = "runners"})' },
+  { "runners", 'text(tools.test_run{action = "runners"})', TEST_RUN_CHECKS },
+  { "kind_missing", 'text(tools.test_run{action = "command"})', TEST_RUN_CHECKS },
+  { "kind_bad", 'text(tools.test_run{action = "parse", kind = "unit"})', TEST_RUN_CHECKS },
+  { "no_runner_tests", 'text(tools.test_run{action = "command", kind = "tests"})' },
+  { "no_runner_headless", 'text(tools.test_run{action = "command", kind = "headless"})' },
+  { "unknown_format", 'text(tools.test_run{action = "command", kind = "tests"})',
+    { runners = { { id = "tests", run = { "true" }, format = "bogus" } } } },
+  { "action_bad", 'text(tools.test_run{action = "run", kind = "tests"})', TEST_RUN_CHECKS },
+  { "command", 'text(tools.test_run{action = "command", kind = "tests", args = {"./src/a/"}, names = {"t1"}})',
+    TEST_RUN_CHECKS },
+  { "command_headless", 'text(tools.test_run{action = "command", kind = "headless", seconds = 7})',
+    TEST_RUN_CHECKS },
+  { "parse_not_log", 'text(tools.test_run{action = "parse", kind = "tests", log = "/etc/passwd"})',
+    TEST_RUN_CHECKS },
+  { "parse", 'local c = json.decode(tools.test_run{action = "command", kind = "tests"})\n' ..
+    'tools.bash({command = c.command}, {structured = true})\n' ..
+    'text(tools.test_run{action = "parse", kind = "tests", log = c.log})', TEST_RUN_CHECKS },
+  { "parse_no_rc", 'local c = json.decode(tools.test_run{action = "command", kind = "headless"})\n' ..
+    'tools.bash{command = "echo partial > \'" .. c.log .. "\'"}\n' ..
+    'text(tools.test_run{action = "parse", kind = "headless", log = c.log, stopped = "timed out after 1 s"})',
+    TEST_RUN_CHECKS },
+}
+for _, c in ipairs(TEST_RUN_CASES) do add("registry", "test_run/" .. c[1], c[2], { checks = c[3] }) end
 for i, f in ipairs(filters) do
   if not selected[i] then
     io.stderr:write("codemode_parity: the filter " .. f .. " selects no case\n")

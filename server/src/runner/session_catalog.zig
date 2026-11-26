@@ -49,6 +49,7 @@ const checks_config = @import("../codemode/checks_config.zig");
 const Check = @import("../checks/Check.zig");
 const CheckCatalog = @import("CheckCatalog.zig");
 const GitStateCatalog = @import("../git/StateCatalog.zig");
+const TestRunCatalog = @import("../codemode/TestRunCatalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const PolicyGate = @import("../policy/gate.zig");
 const ask_card = @import("ask_card.zig");
@@ -131,6 +132,7 @@ pub const SessionCatalog = struct {
     check: Check,
     check_catalog: CheckCatalog,
     git_state_catalog: GitStateCatalog,
+    test_run_catalog: TestRunCatalog,
     mcp_catalog: McpCatalog,
     plugin_catalog: PluginCatalog,
     codemode: AgentTool,
@@ -267,7 +269,13 @@ pub const SessionCatalog = struct {
             &session.codemode.env,
         );
         errdefer session.git_state_catalog.deinit();
-        session.mcp_catalog = try .init(gpa, session.git_state_catalog.catalog(), inputs.mcp_set);
+        session.test_run_catalog = try .init(
+            gpa,
+            session.git_state_catalog.catalog(),
+            &session.codemode,
+        );
+        errdefer session.test_run_catalog.deinit();
+        session.mcp_catalog = try .init(gpa, session.test_run_catalog.catalog(), inputs.mcp_set);
         errdefer session.mcp_catalog.deinit();
         assert(inputs.mcp_set.entries.len <= mcp.tools.TOTAL_TOOLS_MAX);
         const mcp_count: u32 = @intCast(inputs.mcp_set.entries.len);
@@ -391,6 +399,7 @@ pub const SessionCatalog = struct {
         session.codemode.deinit();
         session.plugin_catalog.deinit();
         session.mcp_catalog.deinit();
+        session.test_run_catalog.deinit();
         session.git_state_catalog.deinit();
         session.check_catalog.deinit();
         session.lsp_catalog.deinit();
@@ -1379,6 +1388,7 @@ const testing = std.testing;
 
 test {
     _ = GitStateCatalog;
+    _ = TestRunCatalog;
 }
 
 test "session catalog: each catalog layer marks its call ids with its own bit" {
@@ -1388,6 +1398,7 @@ test "session catalog: each catalog layer marks its call ids with its own bit" {
         scout_tool.SCOUT_BIT,
         HarnessView.REFUSED_BIT,
         GitStateCatalog.STATE_BIT,
+        TestRunCatalog.TEST_RUN_BIT,
         MCP_BIT,
         PLUGIN_BIT,
         lsp_tool.LSP_BIT,
