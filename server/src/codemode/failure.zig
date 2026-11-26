@@ -66,6 +66,8 @@ pub const Stmt = struct {
     /// Its first line, trimmed and cut to STMT_TEXT_MAX bytes.
     head: []const u8,
     effect: Effect,
+    /// Its 1-based id (sK) in the report of a kept run; 0: not shown.
+    id: u32 = 0,
     /// A table constructor in it holds always=true: it runs after an outcome stop too.
     always: bool = false,
     /// An if, while, repeat or return statement: a value it makes is read where it is made.
@@ -133,6 +135,8 @@ pub const Failure = struct {
     stopped: u32,
     /// The files that ok edits changed.
     edited: []const []const u8,
+    /// The resume line of a kept run, with its example; "": the run is not kept.
+    resume_text: []const u8 = "",
 };
 
 /// The top-level statements of `ast` with what they do when they run: the calls of the
@@ -666,12 +670,17 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
     const effects = f.not_run.len - not_run_reads;
     if (effects > 0) {
         const k = @min(effects, NOT_RUN_SHOWN);
-        try w.print("\nnot_run[{d}]{{line,code:raw}}:", .{k});
+        const ids = f.resume_text.len > 0;
+        try w.print("\nnot_run[{d}]{{{s}line,code:raw}}:", .{ k, if (ids) "id," else "" });
         var n: usize = 0;
         for (f.not_run) |st| {
             if (st.effect != .write or n == k) continue;
             n += 1;
-            try w.print("\n  {d},", .{st.line});
+            if (ids) {
+                try w.print("\n  s{d},{d},", .{ st.id, st.line });
+            } else {
+                try w.print("\n  {d},", .{st.line});
+            }
             try model_text.raw(w, st.head);
         }
         if (k < effects) try w.print(
@@ -690,6 +699,10 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
             .{f.edited.len - FILES_SHOWN},
         );
         try w.writeAll(" (applied: a retry must not redo them)");
+    }
+    if (f.resume_text.len > 0) {
+        try w.writeByte('\n');
+        try w.writeAll(f.resume_text);
     }
 }
 

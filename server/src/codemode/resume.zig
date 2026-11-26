@@ -10,7 +10,6 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast_module = @import("../lua/ast.zig");
 const Ast = ast_module.Ast;
-const TopSpan = ast_module.TopSpan;
 const NodeId = ast_module.NodeId;
 const Parser = @import("../lua/parser.zig");
 const engine = @import("../lua/engine.zig");
@@ -29,8 +28,6 @@ pub const KEEP_ARENA_MAX: usize = 64 << 20;
 pub const RESUME_MIN_REST: usize = 1024;
 /// The stop report's example holds a statement up to this many bytes.
 pub const EXAMPLE_MAX: usize = 600;
-/// The statements line names this many statements at most.
-pub const STMTS_SHOWN: u32 = 40;
 
 pub const RESUME_ALONE = "resume{} is a whole script: send resume{run=\"rN\", code=[[...]]} as " ++
     "the only statement";
@@ -49,7 +46,7 @@ const INSERT_LINE = "resume: run r{d} kept (s{d}'s outcome stopped it before s{d
 const PATCH_LINE = "For a long s{d}, oldText=[[...]], newText=[[...]] in place of code patches " ++
     "its text (it must match once from s{d} on), so s{d} is not sent again.";
 const ELSE_LINE = "If {s}, send a whole script{s}.";
-const END_LINE = "Any other codemode call drops the kept run.";
+const END_LINE = "A script that only reads keeps the run; one with effects drops it.";
 
 /// Why no run is kept.
 pub const Why = enum {
@@ -65,7 +62,7 @@ pub const Why = enum {
     pub fn text(why: Why) []const u8 {
         return switch (why) {
             .none => "no run is kept",
-            .call => "a later codemode call dropped it",
+            .call => "a later codemode call with effects dropped it",
             .fold => "a fold dropped it",
             .end => "the session ended",
             .ttl => "10 minutes passed since the stop",
@@ -528,15 +525,13 @@ pub const Stop = struct {
     insert: bool,
 };
 
-/// The statements line and the resume line of a kept run, with an example call.
+/// The resume line of a kept run, with an example call.
 pub fn stop_text(arena: Allocator, tree: *const Ast, stop: Stop) Allocator.Error![]const u8 {
     const spans = tree.top_spans.items;
     const n: u32 = @intCast(spans.len);
     assert(stop.point < n);
     assert(stop.at <= stop.point);
     var w: std.ArrayList(u8) = .empty;
-    try statements_line(&w, arena, tree.source, spans);
-    try w.append(arena, '\n');
     const id = stop.id;
     const done = try done_text(arena, stop.point);
     const before = if (stop.point == 0) "" else try arena.print(
@@ -585,40 +580,6 @@ pub fn stop_text(arena: Allocator, tree: *const Ast, stop: Stop) Allocator.Error
         );
     }
     return w.items;
-}
-
-/// "statements: s1 line 1, s2 lines 2-4, ...": the first STMTS_SHOWN, then the count left.
-fn statements_line(
-    w: *std.ArrayList(u8),
-    arena: Allocator,
-    source: []const u8,
-    spans: []const TopSpan,
-) Allocator.Error!void {
-    try w.appendSlice(arena, "statements: ");
-    var line: u32 = 1;
-    var offset: u32 = 0;
-    const shown: u32 = @intCast(@min(spans.len, STMTS_SHOWN));
-    for (spans[0..shown], 1..) |span, i| {
-        assert(span.start >= offset);
-        assert(span.end <= source.len);
-        line += @intCast(std.mem.count(u8, source[offset..span.start], "\n"));
-        const last = line + @as(
-            u32,
-            @intCast(std.mem.count(u8, source[span.start..span.end], "\n")),
-        );
-        offset = span.start;
-        if (i > 1) try w.appendSlice(arena, ", ");
-        if (last == line) {
-            try w.print(arena, "s{d} line {d}", .{ i, line });
-        } else {
-            try w.print(arena, "s{d} lines {d}-{d}", .{ i, line, last });
-        }
-    }
-    if (spans.len > shown) try w.print(
-        arena,
-        ", and {d} more through s{d}",
-        .{ spans.len - shown, spans.len },
-    );
 }
 
 /// "sA" or "sA-sB", 1-based.
