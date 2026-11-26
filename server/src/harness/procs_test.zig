@@ -630,6 +630,19 @@ test "harness procs: a long output goes to a spill file with its tail in memory"
     try testing.expect(std.mem.startsWith(u8, spilled, "1\n2\n3\n"));
 }
 
+test "harness procs: a spill file is open to its owner only (0600)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    const result = try fixture.run(.{ .command = "seq 1 40000" });
+    try testing.expect(result.spill.len > 0);
+    const stat = try Io.Dir.cwd().statFile(testing.io, result.spill, .{});
+    try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+}
+
 test "harness procs: the spill file holds the output with its secrets masked, one split between reads too" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var known: secret_mask.Known = .{};

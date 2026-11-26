@@ -45,6 +45,7 @@ pub const group_records = @import("../process/group_records.zig");
 const home_secrets = @import("../platform/secrets.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
 const proc_tree = @import("../process/proc_tree.zig");
+const spill_file = @import("spill.zig");
 
 gpa: std.mem.Allocator,
 io: Io,
@@ -505,7 +506,7 @@ const Output = struct {
         output.spill_file = Io.Dir.cwd().createFile(
             procs.io,
             output.spill_path.items,
-            .{},
+            .{ .permissions = spill_file.FILE_PERMISSIONS },
         ) catch |err| {
             if (err == error.NoSpaceLeft) output.machine = .disk_full;
             output.spill_incomplete = true;
