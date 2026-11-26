@@ -95,6 +95,9 @@ pub const ARGS_ERROR = "codemode takes one argument: code, the Lua source as a s
 /// The script languages of a call: Lua only.
 const Language = enum { lua };
 
+/// The text of a call whose `language` is not "lua".
+pub const LUA_ONLY = "codemode runs Lua only: write the code in Lua";
+
 pub const OUT_OF_MEMORY = "codemode ran out of memory; no more calls ran";
 
 /// Calls whose arguments stream at once at most; past it the oldest stream ends.
@@ -257,7 +260,7 @@ fn stream(context: *anyopaque, call: agent_tools.Call) bool {
     return true;
 }
 
-const Args = struct { code: []const u8, language: Language = .lua };
+const Args = struct { code: []const u8, language: []const u8 = @tagName(Language.lua) };
 
 fn settle_stream(
     context: *anyopaque,
@@ -429,6 +432,8 @@ fn run(
             if (done) |result| return tool.stream_result(arena, call, s, result);
         }
     }
+    _ = std.meta.stringToEnum(Language, args.language) orelse
+        return .{ .text = LUA_ONLY, .is_error = true };
     var rewind: seam.RewindCatalog = undefined;
     const catalog = if (call.rewind) |owner| joined: {
         rewind = seam.RewindCatalog.init(tool.gpa, tool.io, tool.catalog) catch return .{
