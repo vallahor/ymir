@@ -617,6 +617,11 @@ pub const Client = struct {
             position_of(data.?, request.line, request.column, request.symbol)
         else
             null;
+        if (request.route == .scout and is_positional(request.kind)) {
+            // Scout asks only at the name on the given line; it never follows a nearer guess.
+            const exact = if (position) |found| found.line + 1 == request.line else false;
+            if (!exact) return .{ .text = "", .source = .server };
+        }
         const missing = is_positional(request.kind) and position == null;
         const method = if (missing and can_search) WORKSPACE_SYMBOL_METHOD else METHODS.get(request.kind);
         var answer = answer: {
