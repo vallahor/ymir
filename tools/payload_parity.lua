@@ -453,7 +453,7 @@ local function run_arm(case, arm, port)
     fake:wait(5000)
     for line in (fs.read(fake_out) or ''):gmatch('[^\n]+') do
       local r = json.decode(line)
-      requests[#requests + 1] = {head = r.head, body = r.body}
+      requests[#requests + 1] = {head = r.head, body = r.body, answer = r.answer}
       note('request ' .. r.n .. ': answer ' .. r.answer)
     end
   else
@@ -486,7 +486,22 @@ local function run_case(case)
     got[n] = reqs
   end
   local ref, zig = got[1], got[2]
-  local r = {rows = {}, compared = 0, same = 0, approved = 0, differs = 0}
+  local r = {rows = {}, compared = 0, same = 0, approved = 0, differs = 0, void = 0}
+  -- The Anthropic fake hands its answers to connections in no fixed order (shared-port listeners). When the arms
+  -- got the answers in a different order, their histories differ for that reason alone: the case is void.
+  local function order(reqs)
+    local s = {}
+    for _, q in ipairs(reqs) do s[#s + 1] = tostring(q.answer) end
+    return table.concat(s, ',')
+  end
+  if case.wire == 'anthropic' and order(ref) ~= order(zig) then
+    r.void, r.bad = 1, true
+    r.rows[#r.rows + 1] = case.name .. ' | - | VOID | answer order | ' .. order(ref) .. ' | ' .. order(zig)
+    r.line = case.name .. ' requests ref=' .. #ref .. ' zig=' .. #zig .. ' VOID answer order: ref ' .. order(ref)
+      .. ' zig ' .. order(zig)
+    write(OUT .. '/' .. case.name .. '/result.json', json.encode(r))
+    return
+  end
   local first
   if #ref ~= #zig then
     first = 'request count: reference ' .. #ref .. ', zig ' .. #zig
@@ -526,7 +541,7 @@ table.sort(cases, function(x, y) return x.name < y.name end)
 
 -- Each case runs in its own script process: the script arena never frees, and a case stays far below its bound.
 local report = {'# Payload parity', '', 'case | request | status | part | reference | zig', '---|---|---|---|---|---'}
-local totals = {compared = 0, same = 0, approved = 0, differs = 0}
+local totals = {compared = 0, same = 0, approved = 0, differs = 0, void = 0}
 local bad = false
 for _, case in ipairs(cases) do
   if next(only) and not only[case.name] then goto next_case end
@@ -550,8 +565,8 @@ for _, case in ipairs(cases) do
   ::next_case::
 end
 report[#report + 1] = ''
-report[#report + 1] = string.format('compared %d, same %d, approved %d, differs %d', totals.compared, totals.same,
-  totals.approved, totals.differs)
+report[#report + 1] = string.format('compared %d, same %d, approved %d, differs %d, void cases %d', totals.compared,
+  totals.same, totals.approved, totals.differs, totals.void)
 fs.write(OUT .. '/report.md', table.concat(report, '\n') .. '\n')
 print(report[#report])
 os.exit(bad and 1 or 0)

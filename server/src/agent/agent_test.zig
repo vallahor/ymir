@@ -2409,6 +2409,10 @@ const RECOVERY_CUT_CALL =
     "\"id\":\"cut_read\",\"type\":\"function\",\"function\":{\"name\":\"read\"," ++
     "\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n";
 const RECOVERY_SPARE: fake.Reply = .{ .script = .{ .text = "unexpected request" } };
+const RECOVERY_NAMELESS_CALL =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1," ++
+    "\"id\":\"nameless\",\"type\":\"function\",\"function\":{\"name\":\"\"," ++
+    "\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n";
 
 fn expect_no_tool_effects(tools: *const TestTools) !void {
     try testing.expect(!tools.started.load(.acquire));
@@ -2539,8 +2543,9 @@ test "agent recovery: length discards both calls and sends the retained text" {
 }
 
 test "agent recovery: empty and malformed batches share the two-continuation cap" {
+    // A call with no name is a malformed batch; cut arguments are not (the next test).
     const empty: fake.Reply = .{ .script = .{ .deltas = 0 } };
-    const broken: fake.Reply = .{ .recorded = RECOVERY_EDIT_FRAME ++ RECOVERY_CUT_CALL ++
+    const broken: fake.Reply = .{ .recorded = RECOVERY_EDIT_FRAME ++ RECOVERY_NAMELESS_CALL ++
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: [DONE]\n\n" };
     const replies = [_]fake.Reply{ empty, broken, empty, RECOVERY_SPARE };
@@ -2566,6 +2571,37 @@ test "agent recovery: empty and malformed batches share the two-continuation cap
     try testing.expect(std.mem.find(u8, bodies[2], "tool batch was incomplete") != null);
     try expect_no_tool_history(bodies[2]);
     try expect_no_tool_effects(&tools);
+}
+
+test "agent recovery: cut arguments are kept under raw_arguments and the call does not run" {
+    const cut: fake.Reply = .{ .recorded = RECOVERY_EDIT_FRAME ++ RECOVERY_CUT_CALL ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n" };
+    const replies = [_]fake.Reply{ cut, .{ .script = .{ .text = "finished" } }, RECOVERY_SPARE };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    const written = out.written();
+    try testing.expect(std.mem.find(u8, written, "tool read {\"raw_arguments\":\"{\"}\n") != null);
+    try testing.expect(std.mem.find(u8, written, "result the arguments are not valid JSON: " ++
+        "the text ends inside an object (it may be cut off) at line 1, column 2 (byte 1 of 1), " ++
+        "near \"{\"; the call did not run\n") != null);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        written,
+        "start\ndelta finished\nend finished\ndone\n",
+    ));
+    try testing.expectEqual(@as(u32, 0), h.native.run_stats.stops);
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "tool batch was incomplete") == null);
 }
 
 test "agent recovery: a terminal request failure does not replay a completed edit" {

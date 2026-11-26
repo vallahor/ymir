@@ -1102,6 +1102,7 @@ pub fn run(
         .stats_session_path = own_db,
         .skills = &skills,
         .head = prompt.head_of(prompt_role, outcome),
+        .oracle = prompt_role == .oracle,
         .parts = .{
             .cwd = launch,
             .project_root = launch_root,

@@ -27,6 +27,7 @@ const transport = @import("../providers/transport.zig");
 const adapter = @import("../providers/adapter.zig");
 pub const Login = @import("login.zig");
 const chat = @import("../providers/chat.zig");
+const tool_args = @import("../providers/tool_args.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const OwnedInput = @import("../runner/OwnedInput.zig");
@@ -113,6 +114,10 @@ pin_cold: bool = false,
 /// The last use of the provider's cache (wall ms; 0: none) and its life then (0: not known).
 cache_used_ms: i64 = 0,
 cache_ttl_ms: i64 = 0,
+/// The last request's breakpoints lived 1 h (`cache_long_due`), and the run's folds and
+/// rewinds then: a change since rewrites the cache.
+cache_long: bool = false,
+cache_generation: [2]u32 = .{ 0, 0 },
 /// The previous request's digests, across runs: what differs from it names the cause.
 cache_seen: cache_watch.Seen = .{},
 /// The first call of the current batch has already joined its stream.
@@ -382,6 +387,8 @@ pub const Config = struct {
     rewind_plan: ?rewind_module.Plan = null,
     /// The `thinking` setting: what each request sends, in its provider's form.
     thinking: thinking_module.Level = .adaptive,
+    /// A copy of a busy main session that answers its workers' calls for it.
+    oracle: bool = false,
     /// The tools mode of the model (`tools_mode`, `tools_mode_models`, `YMIR_TOOLS`).
     tools_mode: tools_module.Mode = .all,
     /// The folders of the stream rules, in their order (`rules.zig`). Empty: no rules.
@@ -1993,6 +2000,43 @@ fn cache_touched(native: *Native, long: bool) void {
         cache_watch.CACHE_LIFE_LONG_MS
     else
         cache_watch.cache_life_ms(native.config.descriptor.wire);
+    native.cache_long = long;
+    native.cache_generation = .{ native.run_stats.folds, native.run_stats.rewinds };
+}
+
+/// Anthropic's 1 h cache. A session with live workers waits for their mail longer than the
+/// 5 min cache, so its breakpoints live 1 h from the first request with a live worker. The
+/// TTL is part of the cached entry: a request that changes it reads nothing, so 1 h stays
+/// until the cache is rewritten anyway (cold, a fold or a rewind). An oracle answers once.
+fn cache_long_due(native: *const Native) bool {
+    return long_due(.{
+        .wire = native.config.descriptor.wire,
+        .oracle = native.config.oracle,
+        .long = native.cache_long,
+        .cold = native.gap_cold_now(),
+        .generation = .{ native.run_stats.folds, native.run_stats.rewinds },
+        .long_generation = native.cache_generation,
+    }, native.notes);
+}
+
+/// What `long_due` reads besides the live workers.
+const LongFacts = struct {
+    wire: @FieldType(Descriptor, "wire"),
+    oracle: bool,
+    long: bool,
+    cold: bool,
+    generation: [2]u32,
+    long_generation: [2]u32,
+};
+
+/// The live workers are counted only for an Anthropic request of an agent that is no oracle.
+fn long_due(facts: LongFacts, children: notes_module.Sources) bool {
+    if (facts.wire != .anthropic or facts.oracle) return false;
+    if (children.vtable.live_children(children.context) > 0) return true;
+    if (!facts.long) return false;
+    const same = std.mem.eql(u32, &facts.generation, &facts.long_generation);
+    // Back to 5 min only at a request that rewrites the cache anyway.
+    return !(facts.cold or !same);
 }
 
 fn options(native: *const Native, mode: transport.Mode) transport.Options {
@@ -2255,6 +2299,7 @@ fn request_answer(
     try native.policy_notice(arena);
     try native.tooling_notice(arena, pin);
     var sent = try native.request_of(arena, pin, reminder);
+    sent.cache_long = native.cache_long_due();
     const extra = try native.request_context(arena, &sent);
     if (extra.is_error) {
         call.set_error(extra.text);
@@ -2395,7 +2440,7 @@ fn request_answer(
             if (collect.early) {
                 const first = collect.calls[0];
                 if (!std.mem.eql(u8, first.name, CODEMODE_NAME) or collect.mismatch or
-                    !std.mem.eql(u8, first.args.?, collect.pushed.items))
+                    !std.mem.eql(u8, first.streamed_args, collect.pushed.items))
                 {
                     _ = collect.cut_stream();
                 }
@@ -2407,7 +2452,7 @@ fn request_answer(
             }
             if (collect.early) {
                 // The answer ends after its streamed run, not before its tool batch.
-                const args = collect.calls[0].args.?;
+                const args = collect.calls[0].streamed_args;
                 var streamed = collect.stream_call(args);
                 streamed.show = .{ .context = native, .show_fn = show_streamed };
                 // Once the call shows, its nested calls show as they run.
@@ -2874,8 +2919,10 @@ const Slot = struct {
     /// A worker's ask that the gate posted; the batch waits for its answer after every
     /// call met the gate. Null: none.
     pending: ?*anyopaque = null,
-    /// What `check_args` decided about the call's arguments; "" when nothing.
+    /// What the answer's assembly decided about the call's arguments; "" when nothing.
     args_note: []const u8 = "",
+    /// Why the call's arguments were not JSON: the call does not run; "" when they were.
+    args_error: []const u8 = "",
     /// The first call of its answer. Once admitted, its arguments go whole to the tool's
     /// stream, so a codemode call runs and reports as a streamed run, as when it starts while
     /// the answer streams; the later calls of the answer run whole.
@@ -2944,9 +2991,8 @@ fn run_batch(native: *Native) TurnError!bool {
         const slot = &slots[count_calls];
         lanes[count_calls] = slot.lane;
         count_calls += 1;
-        const args = try notes_module.check_args(slot.arena.allocator(), slot.call.args_json);
-        slot.call.args_json = args.json;
-        slot.args_note = args.note;
+        slot.args_note = call.args_note;
+        slot.args_error = call.args_error;
     }
     native.config.secrets_refresh.run();
     // A streamed script runs already: it shows as running. Each other call shows as asked,
@@ -3552,6 +3598,11 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
         slot.refused = true;
         return false;
     }
+    // Arguments that are not JSON run nothing: the result says why.
+    if (slot.args_error.len > 0) {
+        slot.result = .{ .text = try arena.dupe(u8, slot.args_error), .is_error = true };
+        return false;
+    }
     if (native.sent_tools_mode == .codemode and !std.mem.eql(u8, slot.call.name, CODEMODE_NAME)) {
         slot.result = .{ .text = try arena.print(
             CODEMODE_ONLY_REFUSAL,
@@ -4027,6 +4078,10 @@ const Collect = struct {
         id: []const u8,
         name: []const u8,
         args: ?[]const u8 = null,
+        args_error: []const u8 = "",
+        args_note: []const u8 = "",
+        /// The arguments as they streamed: the streamed run's text; `args` is the checked form.
+        streamed_args: []const u8 = "",
         /// The argument deltas so far, kept only for the stream rules.
         streamed: std.ArrayList(u8) = .empty,
     };
@@ -4049,21 +4104,13 @@ const Collect = struct {
 
     fn complete_batch(collect: *const Collect) error{OutOfMemory}!bool {
         if (collect.calls_overflow) return false;
-        const Document = @import("../wire/document.zig");
-        const gpa = collect.native.gpa;
+        // The arguments are a JSON object already (`tool_args.check` at the call's end).
         for (collect.calls[0..collect.call_count], 0..) |call, index| {
             if (call.id.len == 0 or call.name.len == 0) return false;
             for (collect.calls[0..index]) |earlier| {
                 if (std.mem.eql(u8, earlier.id, call.id)) return false;
             }
-            const args = call.args orelse return false;
-            if (std.mem.trim(u8, args, " \t\r\n").len == 0) continue;
-            var doc = Document.parse(gpa, args) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return false,
-            };
-            defer doc.deinit(gpa);
-            if (doc.tag(.root) != .object) return false;
+            if (call.args == null) return false;
         }
         return true;
     }
@@ -4305,7 +4352,12 @@ const Collect = struct {
             },
             .tool_end => |end| {
                 for (collect.calls[0..collect.call_count]) |*call| {
-                    if (call.index == end.index) call.args = try arena.dupe(u8, end.text);
+                    if (call.index != end.index) continue;
+                    call.streamed_args = try arena.dupe(u8, end.text);
+                    const checked = try tool_args.check(arena, end.text);
+                    call.args = checked.args;
+                    call.args_error = checked.err;
+                    call.args_note = checked.note;
                 }
                 if (collect.early and collect.calls[0].index == end.index) {
                     const sent = collect.pushed.items;
@@ -4406,7 +4458,13 @@ const Collect = struct {
         for (collect.calls[0..collect.call_count]) |call| {
             try out.append(
                 arena,
-                .{ .tool_call = .{ .id = call.id, .name = call.name, .args_json = call.args.? } },
+                .{ .tool_call = .{
+                    .id = call.id,
+                    .name = call.name,
+                    .args_json = call.args.?,
+                    .args_error = call.args_error,
+                    .args_note = call.args_note,
+                } },
             );
         }
         return out.items;
@@ -4438,6 +4496,70 @@ fn offers_revert(schemas: []const types.ToolSchema) bool {
         if (std.mem.eql(u8, schema.name, "codemode")) return true;
     }
     return false;
+}
+
+/// Note sources whose live worker count is the `u32` that `context` points to.
+const CountSources = struct {
+    fn sources(live: *u32) notes_module.Sources {
+        return .{ .context = live, .vtable = &VTABLE };
+    }
+
+    const VTABLE: notes_module.Sources.VTable = .{
+        .nav = notes_module.Sources.none.vtable.nav,
+        .lesson = notes_module.Sources.none.vtable.lesson,
+        .project = notes_module.Sources.none.vtable.project,
+        .live_children = live_children,
+        .status = notes_module.Sources.none.vtable.status,
+        .focus = notes_module.Sources.none.vtable.focus,
+    };
+
+    fn live_children(context: *anyopaque) u32 {
+        const live: *u32 = @ptrCast(@alignCast(context));
+        return live.*;
+    }
+};
+
+test "agent core: the 1 h cache: on with a live worker, kept until a fold, a rewind or cold" {
+    var live: u32 = 0;
+    const children = CountSources.sources(&live);
+    var facts: LongFacts = .{
+        .wire = .anthropic,
+        .oracle = false,
+        .long = false,
+        .cold = false,
+        .generation = .{ 0, 0 },
+        .long_generation = .{ 0, 0 },
+    };
+    // No worker.
+    try std.testing.expect(!long_due(facts, children));
+    // A live worker: 1 h.
+    live = 1;
+    try std.testing.expect(long_due(facts, children));
+    // OpenAI keeps its own cache an hour.
+    var responses = facts;
+    responses.wire = .responses;
+    try std.testing.expect(!long_due(responses, children));
+    // The worker ended: a switch now would rewrite the cache.
+    facts.long = true;
+    live = 0;
+    try std.testing.expect(long_due(facts, children));
+    // A fold rewrites it anyway: back to 5 min.
+    facts.generation[0] += 1;
+    try std.testing.expect(!long_due(facts, children));
+    // A rewind does too.
+    facts.long_generation = facts.generation;
+    try std.testing.expect(long_due(facts, children));
+    facts.generation[1] += 1;
+    try std.testing.expect(!long_due(facts, children));
+    // Cold: back to 5 min.
+    facts.long_generation = facts.generation;
+    facts.cold = true;
+    try std.testing.expect(!long_due(facts, children));
+    // An oracle answers once: never 1 h.
+    facts.cold = false;
+    facts.oracle = true;
+    live = 1;
+    try std.testing.expect(!long_due(facts, children));
 }
 
 test "agent core: the guide composites C1 and C4 are on when the tools offer codemode" {
