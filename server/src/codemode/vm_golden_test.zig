@@ -105,6 +105,8 @@ const Fake = struct {
     process: bool = false,
     calls: std.ArrayList(u8) = .empty,
     results: std.ArrayList(Result) = .empty,
+    /// The last call was a test_run command: the next bash runs its command.
+    after_command: bool = false,
 
     fn catalog(fake: *Fake) catalog_module.Catalog {
         return .{ .context = fake, .vtable = &.{ .list = list, .start = start, .wait = wait } };
@@ -127,10 +129,17 @@ const Fake = struct {
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
         const number = fake.results.items.len + 1;
-        const result = if (fake.process and std.mem.eql(u8, name, "bash"))
+        const test_run = std.mem.eql(u8, name, "test_run");
+        const bash = std.mem.eql(u8, name, "bash");
+        const result = if (fake.process and test_run)
+            process_test_run(args_json)
+        else if (fake.process and bash and fake.after_command)
+            BUILT
+        else if (fake.process and bash)
             try process_answer(fake.arena, args_json)
         else
             try answer(fake.arena, name, args_json, number, structured, fake.files);
+        fake.after_command = fake.process and test_run and has(args_json, "\"command\"");
         const id: CallId = @fromBackingInt(@intCast(fake.results.items.len));
         try fake.results.append(fake.arena, result);
         return id;
@@ -359,6 +368,30 @@ const PROCESS_SPILL =
     \\@@ymir-gate 3 command - names
     \\checking
 ;
+
+/// The bash reply of process_test.odin to a command it has no case for.
+const BUILT: Result = .{
+    .text = "built",
+    .details_json = "{\"exit\":0,\"ms\":40,\"lines\":1,\"tail\":\"built\"}",
+};
+
+/// The test_run replies of process_test.odin: the runners, a command, a parse that finds no
+/// log, and the report of a failed run.
+fn process_test_run(args: []const u8) Result {
+    if (has(args, "\"runners\"")) return .{
+        .text = "{\"tests\":\"./test.sh\",\"headless\":\"sh tools/headless_check.sh\",\"gate\":" ++
+            "[\"./build.sh\",\"tests\",\"sh tools/names_check.sh\"]}",
+    };
+    if (has(args, "\"command\"")) return .{
+        .text = "{\"command\":\"./test.sh pkg\",\"timeout\":60,\"log\":\"/tmp/t.log\"}",
+    };
+    if (has(args, "noparse")) return .{ .text = "no log at /tmp/t.log", .failed = true };
+    return .{
+        .text = "{\"ok\":false,\"passed\":3,\"failed\":1,\"exit_code\":1,\"log\":\"/tmp/t.log\"," ++
+            "\"failures\":[{\"name\":\"t1\"},{\"name\":\"t2\",\"frames\":[\"f\"]}],\"leaks\":[]," ++
+            "\"text\":\"FAIL t1\\nmore detail\"}",
+    };
+}
 
 /// Bash replies from process_test.odin. A completed call can report a nonzero exit.
 fn process_answer(arena: Allocator, args: []const u8) Allocator.Error!Result {
@@ -886,6 +919,19 @@ fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
     return out;
 }
 
+/// The tools and the host tool test_run.
+fn with_test_run(arena: Allocator, tools: []const Tool) Allocator.Error![]const Tool {
+    const out = try arena.alloc(Tool, tools.len + 1);
+    @memcpy(out[0..tools.len], tools);
+    out[tools.len] = .{
+        .name = "test_run",
+        .description = "",
+        .schema_json = "{}",
+        .effect = effect_of("test_run"),
+    };
+    return out;
+}
+
 /// A case passes only with the recorded text and calls; there is no other outcome.
 fn case_passes(row: Row, text: []const u8, calls: []const u8) bool {
     return std.mem.eql(u8, row.text, text) and std.mem.eql(u8, row.calls, calls);
@@ -933,6 +979,8 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             .files = row.files,
         };
         fake.process = number >= 57 and number <= 59;
+        // The host of process_test.odin also has the tool test_run.
+        if (fake.process) fake.tools = try with_test_run(arena, fake.tools);
         var desk: Desk = .{ .fake = &fake };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(
