@@ -9496,7 +9496,9 @@ test "runner process: a helper call with computed arguments meets the policy whe
     for (cases, outputs) |case, output| {
         errdefer std.debug.print("{s}\n=> {s}\n", .{ case.script, output.text });
         try testing.expect(!output.failed);
-        try testing.expectEqualStrings(case.text, output.text);
+        // The script's result; a trace of the refused call may follow it.
+        const shown = std.mem.cut(u8, output.text, "\n\ntrace[");
+        try testing.expectEqualStrings(case.text, if (shown) |parts| parts[0] else output.text);
     }
     // No call took effect: no plan, and no spawn, cancel, resume or mail request to the host.
     const counts = [_]struct { db: @TypeOf(rig.coordination.db), sql: [:0]const u8 }{
@@ -9582,7 +9584,9 @@ test "runner process: plan_create, decision, step_done and decide meet the polic
     try rig.run_scripts(&scripts, &outputs);
     for (cases, outputs) |case, output| {
         errdefer std.debug.print("{s}\n=> {s}\n", .{ case.script, output.text });
-        try testing.expectEqualStrings(case.text, output.text);
+        // The script's result; a trace of the refused call may follow it.
+        const shown = std.mem.cut(u8, output.text, "\n\ntrace[");
+        try testing.expectEqualStrings(case.text, if (shown) |parts| parts[0] else output.text);
     }
     // No call took effect: one plan, no step done, no decision.
     const counts = [_]struct { sql: [:0]const u8, count: i64 }{
