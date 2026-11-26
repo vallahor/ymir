@@ -2593,7 +2593,11 @@ test "agent recovery: cut arguments are kept under raw_arguments and the call do
     try testing.expect(std.mem.find(u8, written, "result the arguments are not valid JSON: " ++
         "the text ends inside an object (it may be cut off) at line 1, column 2 (byte 1 of 1), " ++
         "near \"{\"; the call did not run\n") != null);
-    try testing.expect(std.mem.endsWith(u8, written, "start\ndelta finished\nend finished\ndone\n"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        written,
+        "start\ndelta finished\nend finished\ndone\n",
+    ));
     try testing.expectEqual(@as(u32, 0), h.native.run_stats.stops);
     const bodies = try h.finish_recovery();
     try testing.expectEqual(2, bodies.len);

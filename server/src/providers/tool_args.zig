@@ -51,6 +51,7 @@ pub fn check(arena: Allocator, text: []const u8) Allocator.Error!Check {
     if (read) |value| {
         lax.skip_space();
         if (lax.at < trimmed.len) {
+            // `fail` records the message and returns the error value; the text below reports it.
             lax.fail("extra text after the arguments' object") catch {};
         } else if (value != .object) {
             lax.message = "the arguments must be one JSON object";
@@ -611,7 +612,14 @@ test "tool_args: text that cannot be read is kept under raw_arguments with its e
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const bad = [_][]const u8{ BAD_CUT, BAD_COLON, BAD_QUOTE, "[1,2]", "{\"a\":1}{\"b\":2}", "{\"a\":\"x\\q" };
+    const bad = [_][]const u8{
+        BAD_CUT,
+        BAD_COLON,
+        BAD_QUOTE,
+        "[1,2]",
+        "{\"a\":1}{\"b\":2}",
+        "{\"a\":\"x\\q",
+    };
     for (bad) |text| {
         const c = try check(arena, text);
         try testing.expectEqualStrings(text, try raw_of(arena, c.args));
@@ -628,12 +636,14 @@ test "tool_args: text that cannot be read is kept under raw_arguments with its e
         "after a value (a \" inside a string must be written \\\") at line 1, column 19 " ++
         "(byte 18 of 23), near \"{\\\"command\\\":\\\"echo \\\"hi\\\"\\\"}\"; the call did not run", (try check(arena, BAD_QUOTE)).err);
     try testing.expectEqualStrings("the arguments are not valid JSON: expected ':' after the " ++
-        "key \"newText\" at line 1, column 25 (byte 24 of 25), near \"{\\\"path\\\":\\\"a.py\\\"," ++
+        "key \"newText\" at line 1, column 25 (byte 24 of 25), near " ++
+        "\"{\\\"path\\\":\\\"a.py\\\"," ++
         "\\\"newText\\\"}\"; the call did not run", (try check(arena, BAD_COLON)).err);
     try testing.expectEqualStrings("the arguments are not valid JSON: the arguments must be " ++
         "one JSON object at line 1, column 1 (byte 0 of 5), near \"[1,2]\"; the call did not run", (try check(arena, "[1,2]")).err);
     try testing.expectEqualStrings("the arguments are not valid JSON: extra text after the " ++
-        "arguments' object at line 1, column 8 (byte 7 of 14), near \"{\\\"a\\\":1}{\\\"b\\\":2}\";" ++
+        "arguments' object at line 1, column 8 (byte 7 of 14), near " ++
+        "\"{\\\"a\\\":1}{\\\"b\\\":2}\";" ++
         " the call did not run", (try check(arena, "{\"a\":1}{\"b\":2}")).err);
     try testing.expectEqualStrings("the arguments are not valid JSON: invalid escape \\q in a " ++
         "string at line 1, column 8 (byte 7 of 9), near \"{\\\"a\\\":\\\"x\\\\q\"; the call did " ++
@@ -674,7 +684,10 @@ test "tool_args: valid text is written with sorted keys, the streamed order drop
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
         "{\"newText\":\"delta\",\"oldText\":\"bravo\",\"path\":\"src/notes.txt\"}",
-        (try check(arena, "{\"path\":\"src/notes.txt\",\"oldText\":\"bravo\",\"newText\":\"delta\"}")).args,
+        (try check(
+            arena,
+            "{\"path\":\"src/notes.txt\",\"oldText\":\"bravo\",\"newText\":\"delta\"}",
+        )).args,
     );
     try testing.expectEqualStrings(
         "{\"a\":\"\u{e9}\u{1F600}\",\"b\":1}",
@@ -683,7 +696,10 @@ test "tool_args: valid text is written with sorted keys, the streamed order drop
     try testing.expectEqualStrings("{}", (try check(arena, "")).args);
     try testing.expectEqualStrings(
         "{\"f\":[1.5,100.0,1e+21,1.5e-07,0.000001,-0.0],\"o\":{\"x\":true,\"y\":null}}",
-        (try check(arena, "{\"o\":{\"y\":null,\"x\":true},\"f\":[1.5,100.0,1e21,1.5e-7,1e-6,-0.0]}")).args,
+        (try check(
+            arena,
+            "{\"o\":{\"y\":null,\"x\":true},\"f\":[1.5,100.0,1e21,1.5e-7,1e-6,-0.0]}",
+        )).args,
     );
     try testing.expectEqualStrings(
         "{\"s\":\"\\u0001\\u007f\\u00a0/<>\"}",
