@@ -38,6 +38,10 @@ pub const Pieces = std.EnumSet(Piece);
 /// session.
 pub const PASS_LINE = "Passed after the last change: no further verification of these files " ++
     "is needed here.";
+/// The pass piece's line after a clean check{}: a compile check is not the tests, so it names no
+/// next step.
+pub const CHECK_PASS_LINE = "Passed after the last change: this check does not need to run " ++
+    "again. A compile check is not the tests.";
 
 /// The bench's switch of the pieces: a comma list of words in order. A piece name turns it on,
 /// "-piece" turns it off (the set starts empty, also for a list that starts with "-piece"),

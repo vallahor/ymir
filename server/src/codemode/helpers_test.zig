@@ -522,6 +522,20 @@ const RULES = [_]Rule{
         .details = "{\"path\":\"a.zig\",\"first\":5,\"last\":7,\"total\":7,\"lines\":[\"fn " ++
             "alpha() void {\",\"    go();\",\"go\"]}",
     },
+    // The outcome pieces on a check: p.txt is clean, src/a.txt names a failure at line 12.
+    .{
+        .name = "check",
+        .has = "p.txt",
+        .text = "ok",
+        .details = "{\"outcome\":\"clean\"}",
+    },
+    .{
+        .name = "check",
+        .has = "src/a.txt",
+        .text = "src/a.txt:12:3: error: bad thing",
+        .details = "{\"outcome\":\"diagnostics\"}",
+        .failed = true,
+    },
     .{
         .name = "check",
         .has = "a.zig",
@@ -1126,6 +1140,64 @@ test "codemode helpers: a tests{} run that passed after an edit or write ends wi
     off.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.pass));
     const quiet = try codemode.run(testing.allocator, arena, catalog, "text(tests{})", off);
     try testing.expectEqualStrings("ok 0 tests", quiet.text);
+}
+
+test "codemode helpers: a clean check after a change ends with the check pass line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var numbered: std.ArrayList(u8) = .empty;
+    for (1..21) |i| try numbered.print(arena, "a {d}\n", .{i});
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.txt", .data = numbered.items });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var changed: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .tools = &WRITE_TOOLS };
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .root = root,
+        .checks = .{ .io = testing.io },
+        .outcome_changed = &changed,
+    };
+    const check = "local ok, rep = check{paths={'p.txt'}}; assert(ok, rep); text(rep)";
+    const line = "\nPassed after the last change: this check does not need to run again. " ++
+        "A compile check is not the tests.";
+    // No change in the session yet: no line.
+    const before = try codemode.run(testing.allocator, arena, fake.catalog(), check, options);
+    try testing.expectEqualStrings("ok", before.text);
+    // After a write: the check's line, not the tests' line.
+    const after = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "tools.write{path='b.txt', content='x'}; " ++ check,
+        options,
+    );
+    try testing.expect(std.mem.find(u8, after.text, "ok" ++ line) != null);
+    try testing.expect(std.mem.find(u8, after.text, outcome_pieces.PASS_LINE) == null);
+    const later = try codemode.run(testing.allocator, arena, fake.catalog(), check, options);
+    try testing.expectEqualStrings("ok" ++ line, later.text);
+    // Without the pass piece: no line.
+    var off = options;
+    off.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.pass));
+    const quiet = try codemode.run(testing.allocator, arena, fake.catalog(), check, off);
+    try testing.expectEqualStrings("ok", quiet.text);
+    // A failed check gets the source around the place it names; without the ctx piece, none.
+    const failing = "local ok, rep = check{paths={'src/a.txt'}}; assert(not ok); text(rep)";
+    const failed = try codemode.run(testing.allocator, arena, fake.catalog(), failing, options);
+    try testing.expect(std.mem.startsWith(u8, failed.text, "src/a.txt:12:3: error: bad thing"));
+    try testing.expect(
+        std.mem.find(u8, failed.text, "\n\nSource at the failures:\nsrc/a.txt:7-17\n") != null,
+    );
+    try testing.expect(std.mem.find(u8, failed.text, "    12\ta 12\n") != null);
+    var no_ctx = options;
+    no_ctx.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.ctx));
+    const bare = try codemode.run(testing.allocator, arena, fake.catalog(), failing, no_ctx);
+    try testing.expect(std.mem.startsWith(u8, bare.text, "src/a.txt:12:3: error: bad thing\n"));
+    try testing.expect(std.mem.find(u8, bare.text, "Source at the failures") == null);
 }
 
 test "codemode helpers: a failure without frames gets the frames of its log in the project" {
