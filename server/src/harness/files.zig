@@ -4216,6 +4216,66 @@ test "reference search: case regex and options" {
     }
 }
 
+// reference: src/harness/search_regression_test.odin:204
+test "reference search: bounds and catalog" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const context: Context = .{ .io = testing.io, .root = "." };
+    const maximum = 4_294_967_295;
+    const specs = [_]struct { kind: catalog.Kind, field: []const u8, minimum: u32 }{
+        .{ .kind = .grep, .field = "context", .minimum = 0 },
+        .{ .kind = .grep, .field = "limit", .minimum = 1 },
+        .{ .kind = .find, .field = "limit", .minimum = 1 },
+    };
+    const bad_values = [_][]const u8{
+        "-1", "4294967296", "9223372036854775807", "1.5", "1e100", "null", "\"2\"",
+    };
+    for (specs) |spec| {
+        const tool = catalog.TOOLS[@backingInt(spec.kind)];
+        const schema = Args.parse(arena, tool.schema_json);
+        const properties = schema.get("properties") orelse return error.TestUnexpectedResult;
+        const field = properties.object.get(spec.field) orelse return error.TestUnexpectedResult;
+        const bounds: Args = .{ .object = field.object };
+        errdefer std.debug.print("{s} {s}: expected minimum {d} and maximum {d}; got {s}\n", .{
+            tool.name, spec.field, spec.minimum, maximum, tool.schema_json,
+        });
+        try testing.expectEqual(@as(?i64, spec.minimum), bounds.int("minimum"));
+        try testing.expectEqual(@as(?i64, maximum), bounds.int("maximum"));
+        for (bad_values) |bad| {
+            const args = Args.parse(arena, try arena.print("{{\"pattern\":\"x\",{f}:{s}}}", .{
+                std.json.fmt(spec.field, .{}), bad,
+            }));
+            const route: Search = .{ .stop = .{ .io = testing.io } };
+            const result = switch (spec.kind) {
+                .grep => try grep(arena, &context, args, false, route),
+                .find => try find(arena, &context, args, false, route),
+                .read, .write, .edit, .bash, .ls => unreachable,
+            };
+            const want = try arena.print("{s} must be an integer", .{spec.field});
+            try testing.expect(result.failed);
+            try testing.expect(std.mem.find(u8, result.text, want) != null);
+        }
+    }
+    for ([_]i64{ 0, 1, maximum, maximum + 1, -1 }) |value| {
+        const args = Args.parse(arena, try arena.print("{{\"limit\":{d}}}", .{value}));
+        const valid = search_limit(args, 200, maximum) != null;
+        try testing.expectEqual(value >= 1 and value <= maximum, valid);
+    }
+    const absent = Args.parse(arena, "{}");
+    try testing.expectEqual(@as(?u32, 200), search_limit(absent, 200, maximum));
+    try testing.expectEqual(null, search_limit(
+        Args.parse(arena, "{\"limit\":null}"),
+        200,
+        maximum,
+    ));
+    const schema = Args.parse(arena, catalog.TOOLS[@backingInt(catalog.Kind.grep)].schema_json);
+    const properties = schema.get("properties") orelse return error.TestUnexpectedResult;
+    const literal = properties.object.get("literal") orelse return error.TestUnexpectedResult;
+    const kind = literal.object.get("type") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("boolean", kind.string);
+}
+
 test "harness files: a tool path is trimmed and ~ is the home" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
