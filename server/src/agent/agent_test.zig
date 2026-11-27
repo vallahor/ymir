@@ -220,6 +220,8 @@ const TestTools = struct {
     block: bool = false,
     runs: std.ArrayList(u8) = .empty,
     runs_lock: std.Io.Mutex = .init,
+    run_ids: [tools_module.CALLS_MAX][]const u8 = undefined,
+    run_count: usize = 0,
     blocked_started: std.atomic.Value(u32) = .init(0),
     started: std.atomic.Value(bool) = .init(false),
     before: u32 = 0,
@@ -344,6 +346,8 @@ const TestTools = struct {
             defer t.runs_lock.unlock(testing.io);
             t.runs.print(testing.allocator, "{s} ", .{call.name}) catch
                 return .{ .text = "out of memory", .is_error = true };
+            if (t.run_count < t.run_ids.len) t.run_ids[t.run_count] = call.id;
+            t.run_count += 1;
         }
         if (t.inner) |inner| return inner.run(arena, call, stop);
         if (call.observer) |observer| for (t.ends_fixture, 1..) |end, n| {
@@ -376,6 +380,21 @@ const TestTools = struct {
 
     fn before_writes(context: *anyopaque, _: []const tools_module.Call) void {
         from(context).before += 1;
+    }
+
+    fn expect_once(t: *const TestTools, ids: []const []const u8) error{
+        TestUnexpectedResult,
+        TestExpectedEqual,
+    }!void {
+        try testing.expectEqual(ids.len, t.run_count);
+        try testing.expect(t.run_count <= t.run_ids.len);
+        for (ids) |id| {
+            var count: u32 = 0;
+            for (t.run_ids[0..t.run_count]) |ran_id| {
+                if (std.mem.eql(u8, id, ran_id)) count += 1;
+            }
+            try testing.expectEqual(1, count);
+        }
     }
 
     fn after_writes(context: *anyopaque, _: []const tools_module.Call) void {
@@ -1362,7 +1381,7 @@ test "agent core: writes and bash keep separate hooks when they do not overlap" 
     const bash_start = std.mem.find(u8, t.runs.items, "bash ") orelse
         return error.TestUnexpectedResult;
     try testing.expect(first_edit < last_edit and last_edit < bash_start);
-    try testing.expectEqual(1, std.mem.count(u8, t.runs.items, "read "));
+    try t.expect_once(&.{ "r1", "e1", "e2", "b1" });
     // The request and admission phases still show in call order.
     try testing.expect(std.mem.startsWith(
         u8,
@@ -1456,7 +1475,7 @@ test "agent core: a mixed answer publishes and keeps its results in answer order
     const script_start = std.mem.find(u8, t.runs.items, "codemode ") orelse
         return error.TestUnexpectedResult;
     try testing.expect(edit_start < script_start);
-    try testing.expectEqual(2, std.mem.count(u8, t.runs.items, "read "));
+    try t.expect_once(&.{ "r1", "e1", "c1", "r2" });
     // The wire shows one item per call in answer order in each phase.
     const written = out.written();
     errdefer std.debug.print("output:\n{s}\n", .{written});
