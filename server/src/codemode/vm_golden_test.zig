@@ -805,6 +805,11 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
         if (has(path, f[0])) return .{ .text = f[1], .failed = true };
     }
     if (has(path, "[exit ") or std.mem.eql(u8, path, "bad.txt")) return .{ .text = "zzz\nq" };
+    // reference: src/native_eval/native_eval_test.odin:78
+    if (std.mem.eql(u8, path, "a.txt") and parsed.offset == null) return .{
+        .text = "1 0 10 99\n",
+        .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":0,\"total\":10,\"lines\":[]}",
+    };
     var content: []const u8 = FILE_DEFAULT;
     for (FILES) |f| {
         if (std.mem.eql(u8, path, f[0])) content = f[1];
@@ -1018,6 +1023,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 // Row 42: src/native_eval/native_eval_test.odin:880.
 // Row 49: src/native_eval/native_eval_test.odin:362.
 // Row 52: src/native_eval/native_eval_test.odin:909.
+// Row 54: src/native_eval/native_eval_test.odin:925.
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
     var want_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;

@@ -2098,17 +2098,58 @@ fn string_field(ev: *Eval, s: Value, k: Value, lib_value: Value) LuaFailure!Valu
 fn structured_again(ev: *Eval, runner: *Runner, call: recent_text.Call) LuaFailure!Value {
     const tool = runner.tools[call.index];
     const target: catalog_module.CallName = .decode(tool.name);
+    const args_json = try structured_read_args(ev.arena, target, call.args_json);
     const result = try nested_call(
         ev,
         runner,
         target,
-        call.args_json,
+        args_json,
         true,
         tool.effect,
         .ok,
     );
     const out = try give_result(ev, runner, target, result, .{ .structured = true });
-    return lib.arg(out, 0);
+    const data = lib.arg(out, 0);
+    if (args_json.ptr != call.args_json.ptr and data.kind == .table) {
+        try raw_read_lines(ev, data.u.t);
+    }
+    return data;
+}
+
+// reference: src/native_eval/native_eval_test.odin:925
+// An unpaged line read asks for unnumbered lines. Leave definition and range reads alone.
+fn structured_read_args(arena: Allocator, target: catalog_module.CallName, args_json: []const u8) Allocator.Error![]const u8 {
+    if (target != .builtin or target.builtin != .read) return args_json;
+    var args = try detail_object(arena, args_json);
+    if (args != .object or args.object.get("path") == null) return args_json;
+    for ([_][]const u8{ "raw", "offset", "limit", "whole", "symbol", "symbols", "kinds", "region", "outline", "body", "skeleton", "callees", "callers" }) |key| {
+        if (args.object.contains(key)) return args_json;
+    }
+    try args.object.put(arena, "raw", .{ .bool = true });
+    return std.json.Stringify.valueAlloc(arena, args, .{});
+}
+
+/// Add the line view to a reissued read that returned raw bytes, without changing those bytes.
+fn raw_read_lines(ev: *Eval, table: TableId) LuaFailure!void {
+    if (value.raw_get_str(&ev.o, table, "lines").kind != .nil) return;
+    const content = value.raw_get_str(&ev.o, table, "content");
+    if (content.kind != .string) return;
+    const bytes = try ev.arena.dupe(u8, value.as_str(&ev.o, content));
+    const lines = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var rest = bytes;
+    var index: u32 = 0;
+    while (rest.len != 0) {
+        const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+        const text = std.mem.trimEnd(u8, rest[0..end], "\r");
+        index += 1;
+        const line = try value.str_copy(&ev.o, ev.arena, text);
+        try value.raw_set(&ev.o, ev.arena, lines, value.int_value(index), line);
+        rest = if (end == rest.len) "" else rest[end + 1 ..];
+    }
+    try value.raw_set_str(&ev.o, ev.arena, table, "lines", value.table_value(lines));
+    try value.raw_set_str(&ev.o, ev.arena, table, "first", value.int_value(1));
+    try value.raw_set_str(&ev.o, ev.arena, table, "last", value.int_value(index));
+    try value.raw_set_str(&ev.o, ev.arena, table, "total", value.int_value(index));
 }
 
 /// Keeps the call of a plain text result of read, grep, bash, find or ls (string_field).
@@ -2635,12 +2676,12 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
         form.status_only = value.truthy(value.raw_get_str(&ev.o, fields.u.t, "status_only"));
     }
     const args_json = try call_args(ev, &tool, fields, &form, dropped);
+    const target: catalog_module.CallName = .decode(tool.name);
     if (tool.nested_refusal) |why| {
         if (why.len == 0) return eval.throw(ev, "[string \"ymir-prelude\"]:799: attempt to concatenate a nil value (field 'reason')");
         return eval.throw(ev, try ev.arena.print("{s}: {s}", .{ tool.name, why }));
     }
     if (mode == .handle) return begin_handle(ev, runner, tool, args_json, form);
-    const target: catalog_module.CallName = .decode(tool.name);
     const result = try nested_call(
         ev,
         runner,
@@ -3530,9 +3571,8 @@ const Link = struct {
                 };
                 return .{ .err = result.text };
             }
-            const header, const chunk = std.mem.cutScalar(u8, result.text, '\n') orelse
-                return .{ .err = result.text };
-            const size = std.fmt.parseInt(usize, header, 10) catch return .{ .err = result.text };
+            const header, const chunk = std.mem.cutScalar(u8, result.text, '\n') orelse break;
+            const size = std.fmt.parseInt(usize, header, 10) catch break;
             if (size > file_helpers.READ_WHOLE_MAX) return .{
                 .err = try file_helpers.over_whole(arena, path, size),
             };
@@ -3546,10 +3586,10 @@ const Link = struct {
 
     fn claim(context: *anyopaque, arena: Allocator, paths: []const []const u8) LuaFailure![]const u8 {
         const link: *Link = @ptrCast(@alignCast(context));
-        if (link.runner.catalog.find("claim") == null) return "";
+        if (link.runner.catalog.find("claim") == null) return "claim is not available";
         const args = try std.json.Stringify.valueAlloc(arena, .{ .action = "claim", .paths = paths }, .{});
         const result = try nested_call(link.ev, link.runner, .{ .other = "claim" }, args, false, .write, .ok);
-        if (result.failed) return result.text;
+        if (result.failed) return if (result.text.len > 0) result.text else "claim failed";
         const why = (try claim_failure(arena, result)) orelse return "";
         return if (why.len > 0) why else "claim did not grant the paths";
     }

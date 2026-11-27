@@ -96,6 +96,8 @@ const Fake = struct {
             completion
         else if (failed)
             "{\"exit\":1}"
+        else if (raw_read and std.mem.find(u8, args_json, "lines.txt") != null)
+            "{\"path\":\"lines.txt\",\"content\":\"one\\ntwo\\n\"}"
         else if (raw_read)
             "{\"path\":\"a.txt\",\"content\":\"old x\\n\"}"
         else if (std.mem.eql(u8, name, "find"))
@@ -200,9 +202,9 @@ test "codemode recent text: data fields of a plain result call its tool again as
         \\text(b.text == b and "same" or "other")
     , r.opts());
     try testing.expectEqual(7, r.fake.calls.items.len);
-    try testing.expectEqualStrings("read {\"path\":\"lines.txt\"}", r.fake.calls.items[1]);
+    try testing.expectEqualStrings("read {\"path\":\"lines.txt\",\"raw\":true}", r.fake.calls.items[1]);
     try testing.expectEqualStrings("grep {\"pattern\":\"x\"}", r.fake.calls.items[4]);
-    try testing.expectEqualStrings("read {\"path\":\"lines.txt\"}", r.fake.calls.items[3]);
+    try testing.expectEqualStrings("read {\"path\":\"lines.txt\",\"raw\":true}", r.fake.calls.items[3]);
     try testing.expectEqualStrings("bash {\"command\":\"x\"}", r.fake.calls.items[6]);
     const want = "two 2\nread {\"path\":\"lines.txt\"}\n3\n0 true bash {\"command\":\"x\"}\nsame";
     try testing.expectEqualStrings(want, r.result.text[0..@min(want.len, r.result.text.len)]);
