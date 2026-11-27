@@ -2916,6 +2916,15 @@ fn call_route(native: *const Native, name: []const u8) []const u8 {
     return name;
 }
 
+fn batch_lane(native: *const Native, name: []const u8) tools_module.Lane {
+    if (catalog.kind_of(name)) |kind| return native.tools.lane(kind);
+    const Extra = @import("../runner/model_tools.zig").Extra;
+    return switch (std.meta.stringToEnum(Extra, name) orelse return .bash) {
+        .scout => .read,
+        .check, .lsp => .bash,
+    };
+}
+
 const Slot = struct {
     call: tools_module.Call,
     route_name: ?[]const u8 = null,
@@ -2985,7 +2994,7 @@ fn run_batch(native: *Native) TurnError!bool {
                 .args_json = if (call.args_json.len > 0) call.args_json else "{}",
             },
             // Only native reads can start without waiting for earlier tree-running calls.
-            .lane = if (catalog.kind_of(call.name)) |kind| native.tools.lane(kind) else .bash,
+            .lane = native.batch_lane(call.name),
             .route_name = native.call_route(call.name),
             .first = count_calls == 0,
             .arena = .init(native.gpa),

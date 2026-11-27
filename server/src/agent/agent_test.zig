@@ -8413,6 +8413,70 @@ test "agent core: an image over 3750000 bytes keeps the refusal of its read" {
     try testing.expect(std.mem.find(u8, read.out, " (error) details ") != null);
 }
 
+const ScoutOverlap = struct {
+    first: enum { bash, scout },
+    second_started: std.Io.Event = .unset,
+    overlapped: bool = false,
+
+    fn run(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        call: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const overlap: *ScoutOverlap = @ptrCast(@alignCast(context));
+        const Kind = @TypeOf(overlap.first);
+        const kind = std.meta.stringToEnum(Kind, call.name) orelse
+            return .{ .text = "unexpected tool", .is_error = true };
+        if (kind == overlap.first) {
+            overlap.second_started.waitTimeout(testing.io, .{
+                .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake },
+            }) catch return .{ .text = "second call did not start", .is_error = true };
+            overlap.overlapped = true;
+        } else {
+            overlap.second_started.set(testing.io);
+        }
+        return .{ .text = "", .is_error = false };
+    }
+};
+
+// no reference test: git grep -n -E 'scout.*bash|bash.*scout' -- 'src/harness/*_test.odin'
+// Expected dependency: src/harness/catalog.odin:73 and src/harness/exec.odin:62–77.
+test "agent core: scout and bash run beside each other in either order" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const bash: ReferenceCall = .{ .id = "b", .name = "bash", .args =
+        \\{"command":"sleep 0.3; echo HITWORD > seen.txt"}
+    };
+    const scout: ReferenceCall = .{ .id = "s", .name = "scout", .args =
+        \\{"path":".","queries":[{"id":"h","op":"occurrences","pattern":"HITWORD"}]}
+    };
+    const batches = [_][2]ReferenceCall{ .{ bash, scout }, .{ scout, bash } };
+    const first_calls = [_]@FieldType(ScoutOverlap, "first"){ .bash, .scout };
+    for (batches, first_calls) |calls, first| {
+        const replies = [_]fake.Reply{
+            .{ .recorded = try record_reference_calls(arena, &calls) },
+            .{ .script = .{ .text = "ok" } },
+        };
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        var overlap: ScoutOverlap = .{ .first = first };
+        h.native.tools = .{ .context = &overlap, .vtable = &.{
+            .schemas = SteerTool.schemas,
+            .lane = TestTools.lane,
+            .run = ScoutOverlap.run,
+        } };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "go" });
+        try pull(&h.native, &out, null);
+        try testing.expect(overlap.overlapped);
+        try h.finish();
+    }
+}
+
 const ReferenceCall = struct { id: []const u8, name: []const u8, args: []const u8 };
 
 fn record_reference_calls(arena: std.mem.Allocator, calls: []const ReferenceCall) ![]const u8 {
