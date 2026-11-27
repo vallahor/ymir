@@ -262,6 +262,11 @@ pub fn build(b: *std.Build) void {
     parity_ledger.addPassthruArgs();
     b.step("parity_ledger", "Check the parity ledger (--scope AREA,... after --)")
         .dependOn(&parity_ledger.step);
+    // `zig build reference_tests -- BASE [REFERENCE_REPO]`: each changed test names its reference.
+    const reference_tests = script_step(b, exe, "tools/reference_tests.lua");
+    reference_tests.addPassthruArgs();
+    b.step("reference_tests", "Check the reference lines of changed tests (BASE after --)")
+        .dependOn(&reference_tests.step);
     // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
     const state_conformance = b.addRunArtifact(exe);
     state_conformance.setCwd(b.path("."));
