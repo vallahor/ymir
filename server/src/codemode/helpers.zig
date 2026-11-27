@@ -3149,12 +3149,7 @@ pub fn schema_fields(arena: Allocator, schema_json: []const u8) Allocator.Error!
 }
 
 fn parse_schema(arena: Allocator, schema_json: []const u8) Allocator.Error!Schema {
-    return std.json.parseFromSliceLeaky(
-        std.json.Value,
-        arena,
-        schema_json,
-        .{},
-    ) catch |e| switch (e) {
+    return @import("host_json.zig").parse(arena, schema_json) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .null,
     };

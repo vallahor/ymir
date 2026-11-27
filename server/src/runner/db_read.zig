@@ -152,7 +152,7 @@ fn parse_args(comptime T: type, arena: Allocator, json: []const u8) Error!T {
         return if (T == DbArgs) .{ .sql = shorthand } else .{ .id = shorthand };
     }
     if (T == DbArgs) {
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{}) catch |err|
+        const value = @import("../codemode/host_json.zig").parse(arena, input) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.BadArguments;
         if (value != .object) return error.BadArguments;
         const fields = value.object;
