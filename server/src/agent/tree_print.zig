@@ -289,6 +289,62 @@ fn run_git(io: Io, cwd: []const u8, args: []const []const u8) !void {
     if (!(try git(arena_state.allocator(), tree, argv.items)).success) return error.GitFailed;
 }
 
+// reference: src/harness/outcome_ctx_test.odin:79
+test "tree print: clean tree, edits, commits and later edits" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    try run_git(io, cwd, &.{ "init", "-q" });
+    try run_git(io, cwd, &.{ "add", "a.txt" });
+    try run_git(io, cwd, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "a" });
+    const clean = try of(gpa, io, cwd, .{});
+    try testing.expectEqual(clean.hash, (try of(gpa, io, cwd, clean)).hash);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "two\n" });
+    try testing.expect((try of(gpa, io, cwd, .{})).hash != clean.hash);
+    try tmp.dir.writeFile(io, .{ .sub_path = "new.txt", .data = "n\n" });
+    const before = try of(gpa, io, cwd, .{});
+    try run_git(io, cwd, &.{ "add", "-A" });
+    try run_git(io, cwd, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "b" });
+    try run_git(io, cwd, &.{ "log", "-1" });
+    try run_git(io, cwd, &.{"status"});
+    try testing.expectEqual(before.hash, (try of(gpa, io, cwd, before)).hash);
+    try tmp.dir.writeFile(io, .{ .sub_path = "new.txt", .data = "m\n" });
+    try testing.expect((try of(gpa, io, cwd, before)).hash != before.hash);
+}
+
+// reference: src/harness/outcome_ctx_test.odin:106
+test "tree print: a fast-forward changes the old-base hash but is not work" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    try run_git(io, cwd, &.{ "init", "-q", "-b", "main" });
+    try run_git(io, cwd, &.{ "add", "a.txt" });
+    try run_git(io, cwd, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "a" });
+    try run_git(io, cwd, &.{ "checkout", "-qb", "side" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "two\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "b\n" });
+    try run_git(io, cwd, &.{ "add", "-A" });
+    try run_git(io, cwd, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "b" });
+    try run_git(io, cwd, &.{ "checkout", "-q", "main" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dirty.txt", .data = "d\n" });
+    const before = try of(gpa, io, cwd, .{});
+    try run_git(io, cwd, &.{ "merge", "-q", "--ff-only", "side" });
+    try testing.expect((try of(gpa, io, cwd, before)).hash != before.hash);
+    try testing.expect(!try changed(gpa, io, cwd, before));
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "three\n" });
+    try testing.expect(try changed(gpa, io, cwd, before));
+    try run_git(io, cwd, &.{ "reset", "-q", "--hard", "HEAD~1" });
+    try testing.expect(!try changed(gpa, io, cwd, before));
+}
+
 test "tree print: a shell change, a new file and a removal change the git print; a commit does not" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
