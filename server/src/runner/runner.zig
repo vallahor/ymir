@@ -3683,8 +3683,9 @@ fn stats(runner: *const Runner) protocol.SessionStats {
         .cache_read = cache_read,
         .cache_write = cache_write,
     };
-    if (of.model.len > 0 or saved.has_answers) out.cost_accounting = .{
-        .reported = of.cost - of.estimated + saved.cost.reported,
+    if (of.model.len > 0 or saved.has_answers) out.cost_accounting = accounting_read(.{
+        // The cost holds the estimates: the difference is never below zero.
+        .reported = @max(0, of.cost - of.estimated) + saved.cost.reported,
         .estimated = of.estimated + saved.cost.estimated,
         .known = of.reported +| saved.cost.known,
         .estimates = of.estimates +| saved.cost.estimates,
@@ -3693,8 +3694,29 @@ fn stats(runner: *const Runner) protocol.SessionStats {
         .output_usd = 0,
         .cache_read_usd = 0,
         .cache_write_usd = 0,
-    };
+    });
     return out;
+}
+
+/// The accounting as the session reports it: no counted call, a negative count, or a negative
+/// or non-finite amount reads as one call of unknown cost and nothing else.
+fn accounting_read(of: protocol.CostAccounting) protocol.CostAccounting {
+    const counts_valid = of.known >= 0 and of.estimates >= 0 and of.unknown >= 0 and
+        of.known +| of.estimates +| of.unknown > 0;
+    const amounts_valid = of.reported >= 0 and std.math.isFinite(of.reported) and
+        of.estimated >= 0 and std.math.isFinite(of.estimated);
+    if (counts_valid and amounts_valid) return of;
+    return .{
+        .reported = 0,
+        .estimated = 0,
+        .known = 0,
+        .estimates = 0,
+        .unknown = 1,
+        .input_usd = 0,
+        .output_usd = 0,
+        .cache_read_usd = 0,
+        .cache_write_usd = 0,
+    };
 }
 
 /// The `model` and `x-ymir/state` settings of an agent with a model: JSON values. Not
@@ -5469,11 +5491,50 @@ fn queue_cancel(
             "only its author or an admin cancels a queued prompt",
         );
     }
+    // The pull of the agent's queue publishes the queue as it is. Each other entry then goes
+    // back in its order, and the queue shows the entries back so far before the held ones.
+    // The queue without the cancelled entry follows; the answer has its seq.
+    _ = try runner.publish_queue(arena);
+    const entries = runner.queue.entries.items;
+    for (1..entries.len) |back| {
+        const view = try cancel_view(arena, entries, index, back);
+        _ = try runner.publish(.@"queue.updated", runner.turn_or_null(), null, null, view, null);
+    }
     try Queue.discard(runner.writer.db, entry.id);
     runner.queue.remove(runner.gpa, index);
     runner.continuation.invalidate(.Queue_Edit);
     const seq = try runner.publish_queue(arena);
     try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+}
+
+/// The queue while a cancel puts the other entries back: the first `back` entries other than
+/// `target`, then the entries still held (the target and the others not back yet), in order.
+fn cancel_view(
+    arena: std.mem.Allocator,
+    entries: []const Queue.Entry,
+    target: usize,
+    back: usize,
+) error{OutOfMemory}![]const protocol.QueueEntry {
+    assert(target < entries.len);
+    assert(back < entries.len);
+    const out = try arena.alloc(protocol.QueueEntry, entries.len);
+    var filled: usize = 0;
+    for (entries, 0..) |*entry, index| {
+        const other = if (index < target) index else index -| 1;
+        if (index != target and other < back) {
+            out[filled] = entry.view();
+            filled += 1;
+        }
+    }
+    for (entries, 0..) |*entry, index| {
+        const other = if (index < target) index else index -| 1;
+        if (index == target or other >= back) {
+            out[filled] = entry.view();
+            filled += 1;
+        }
+    }
+    assert(filled == entries.len);
+    return out;
 }
 
 fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
