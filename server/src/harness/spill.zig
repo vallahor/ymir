@@ -24,6 +24,7 @@ else
     .fromMode(0o600);
 /// The most folder entries one prune looks at, per folder.
 const ENTRIES_MAX: u32 = 10_000;
+const PRUNE_STAMP = ".pruned";
 /// The most bytes of a call id in a spill file name.
 pub const NAME_MAX = 64;
 
@@ -189,19 +190,23 @@ fn private_folder(arena: std.mem.Allocator, io: Io, path: []const u8) bool {
     return private.own_closed_folder(path_z);
 }
 
-/// Removes the session folders in `root` whose newest file was last changed more than
-/// SPILL_DAYS before `now`, and the loose files that old. Gives the count removed; a root that
-/// does not exist has none.
+/// At most once per day, removes session folders and loose files older than SPILL_DAYS.
+/// Gives the count removed. The caller supplies its private spill root.
 pub fn prune(io: Io, root: []const u8, now: Io.Timestamp) u32 {
     if (root.len == 0) return 0;
-    var folder = Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return 0;
+    var folder = Io.Dir.cwd().openDir(io, root, .{
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch return 0;
     defer folder.close(io);
+    if (!prune_due(io, folder, now)) return 0;
     const before = now.nanoseconds - @as(i96, SPILL_DAYS) * std.time.ns_per_day;
     var entries = folder.iterate();
     var removed: u32 = 0;
     var seen: u32 = 0;
     while (seen < ENTRIES_MAX) : (seen += 1) {
         const entry = (entries.next(io) catch break) orelse break;
+        if (std.mem.eql(u8, entry.name, PRUNE_STAMP)) continue;
         const stat = folder.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
         const newest = switch (entry.kind) {
             .directory => newest_in(io, folder, entry.name, stat.mtime.nanoseconds) orelse continue,
@@ -215,6 +220,26 @@ pub fn prune(io: Io, root: []const u8, now: Io.Timestamp) u32 {
         removed += 1;
     }
     return removed;
+}
+
+fn prune_due(io: Io, folder: Io.Dir, now: Io.Timestamp) bool {
+    if (folder.statFile(io, PRUNE_STAMP, .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind == .file) {
+            if (stat.mtime.nanoseconds > now.nanoseconds - std.time.ns_per_day) return false;
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return false,
+    }
+    // Replace the stamp itself, never write through a link at its name.
+    var stamp = folder.createFileAtomic(io, PRUNE_STAMP, .{
+        .permissions = FILE_PERMISSIONS,
+        .replace = true,
+    }) catch return false;
+    defer stamp.deinit(io);
+    stamp.file.setTimestamps(io, .{ .modify_timestamp = .{ .new = now } }) catch return false;
+    stamp.replace(io) catch return false;
+    return true;
 }
 
 /// The newest change time of the entries of folder `name` in `parent`; `folder_ns` (the
@@ -255,6 +280,55 @@ test "reference: spill root refuses open folders and links" {
     try fixture.dir.symLink(io, dir, "spill-link", .{ .is_directory = true });
     try testing.expect(private_folder(arena, io, dir));
     try testing.expect(!private_folder(arena, io, link));
+}
+
+// reference: src/agent_core/spill_test.odin:37
+test "reference: spill prune keeps the mixed folder and skips the same day" {
+    const io = testing.io;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const temp = try fixture.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ temp, "spill" });
+    try testing.expect(private_folder(arena, io, root));
+    var folder = try Io.Dir.cwd().openDir(io, root, .{});
+    defer folder.close(io);
+    const now = Io.Timestamp.now(io, .real);
+    const then: Io.Timestamp = .{
+        .nanoseconds = now.nanoseconds - (SPILL_DAYS + 1) * @as(i96, std.time.ns_per_day),
+    };
+    for ([_][]const u8{ "s1/old.txt", "s2/old.txt", "s2/new.txt" }) |path| {
+        try reference_spill_file(arena, root, path);
+    }
+    for ([_][]const u8{ "s1/old.txt", "s2/old.txt", "s1" }) |path| {
+        try reference_backdate(folder, path, then);
+    }
+    _ = prune(io, root, now);
+    try testing.expectError(error.FileNotFound, folder.access(io, "s1", .{}));
+    try folder.access(io, "s2/old.txt", .{});
+    try folder.access(io, "s2/new.txt", .{});
+    try reference_spill_file(arena, root, "s3/old.txt");
+    try reference_backdate(folder, "s3/old.txt", then);
+    try reference_backdate(folder, "s3", then);
+    _ = prune(io, root, now);
+    try folder.access(io, "s3/old.txt", .{});
+}
+
+fn reference_spill_file(arena: std.mem.Allocator, root: []const u8, name: []const u8) !void {
+    const path = try std.fs.path.join(arena, &.{ root, name });
+    var spill: Spill = .{ .io = testing.io, .dir = std.fs.path.dirname(path) orelse
+        return error.MissingSpillFolder };
+    try testing.expect(try spill.write_at(arena, path, "x"));
+}
+
+fn reference_backdate(folder: Io.Dir, path: []const u8, then: Io.Timestamp) !void {
+    const io = testing.io;
+    try folder.setTimestamps(io, path, .{
+        .access_timestamp = .{ .new = then },
+        .modify_timestamp = .{ .new = then },
+    });
 }
 
 test "harness spill: the root is TMPDIR, else XDG_RUNTIME_DIR, else /tmp/ymir-out-<uid>" {
