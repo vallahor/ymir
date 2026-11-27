@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const scout_tool = @import("tool.zig");
 const tree = @import("tree.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
+const Store = @import("store.zig");
 const contains = struct {
     fn text(haystack: []const u8, needle: []const u8) bool {
         return std.mem.find(u8, haystack, needle) != null;
@@ -292,4 +293,42 @@ test "reference scout: direct scan finds Go and Rust definitions" {
         errdefer std.debug.print("wanted {q} in:\n{s}\n", .{ case.name, page.text });
         try testing.expect(found);
     }
+}
+// reference: src/harness/scout_render.odin:399
+// no reference test: grep scout_render_narrow; the prefix test stops before the read hint.
+// Approved format-slip difference: live case PROBE162docs, without the session ID.
+test "reference scout: exhausted scope shows the read hint" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const padding_bytes = 512 * 1024;
+    const padding = try arena.alloc(u8, padding_bytes);
+    @memset(padding, '\n');
+    try fixture.files(&.{
+        .{ "src/a.odin", "package a\nmarker :: 1\n" },
+        .{ "docs/a.md", try arena.print("# marker\n{s}", .{padding}) },
+        .{ "tools/t.txt", try arena.print("marker\n{s}", .{padding}) },
+    });
+    var scout = try fixture.scout();
+    var store: Store = .init(testing.allocator, "ab".*);
+    defer store.deinit();
+    store.root = scout.tree.checkout;
+    scout.store = &store;
+    scout.session = "scope";
+    const args = "{\"path\":\"docs\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\"," ++
+        "\"pattern\":\"marker\"}]}";
+    const result = try scout.call(arena, args, false);
+    try testing.expect(!result.failed);
+    const evidence, const body = std.mem.cutScalar(u8, result.text, '\n') orelse
+        return error.TestUnexpectedResult;
+    try testing.expectStringStartsWith(evidence, "Evidence s1-");
+    try testing.expectEqualStrings(
+        "h (occurrences): no_match; partial\n" ++
+            "  Stopped: source size bound; 0 files searched; " ++
+            "no match here does not establish absence. Not searched: docs/ (1 file). Next: " ++
+            "no narrower scope than docs; read known line ranges with " ++
+            "tools.read{path=\"docs\",offset=N,limit=M}\n",
+        body,
+    );
 }
