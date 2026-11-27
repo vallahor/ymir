@@ -1391,6 +1391,71 @@ test {
     _ = TestRunCatalog;
 }
 
+// reference: src/agent_core/edit_near_test.odin:19
+test "session catalog: the edit tool is unchanged when the outcome pieces are off" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+    var clock: SystemClock = .init(io);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = guard,
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{},
+        .spill_dir = try std.fs.path.join(arena, &.{ root, "spill" }),
+        .bash = "",
+    });
+    defer harness.deinit();
+    const outcome: outcome_pieces.Pieces = .empty;
+    var mcp_set = try mcp.tools.Set.build(arena, harness_tools.of(&harness), &.{});
+    var session: SessionCatalog = undefined;
+    try session.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &harness,
+        .mcp_set = &mcp_set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ root, "grammars" }),
+        .env = &.{},
+        .path_env = "",
+        .guard = guard,
+        .session = "s_edit_near_off",
+        .outcome = outcome,
+    });
+    defer session.deinit();
+    session.codemode.outcome = outcome;
+    harness.context.outcome = outcome;
+    try session.describe(.{ .form = .main, .outcome = outcome });
+    const edit = for (session.tools().schemas()) |tool| {
+        if (harness_catalog.kind_of(tool.name) == .edit) break tool;
+    } else return error.NoEditTool;
+    const native_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+        "\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" ++
+        "\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}}," ++
+        "\"required\":[\"oldText\",\"newText\"]}},\"oldText\":{\"type\":\"string\"}," ++
+        "\"newText\":{\"type\":\"string\"}},\"required\":[\"path\"]}";
+    try testing.expectEqualStrings(native_schema, edit.schema);
+    try testing.expectEqualStrings(
+        "Edit exact text; each oldText must match once. Batch edits[].",
+        edit.description,
+    );
+    try testing.expect(!harness.context.outcome.contains(.near));
+    try testing.expect(!harness.context.outcome.contains(.staged));
+}
+
 test "session catalog: each catalog layer marks its call ids with its own bit" {
     // The coordination catalog wraps the lsp catalog, and the lsp catalog wraps the harness
     // view: a shared bit sends one layer's call to another layer's slots.
