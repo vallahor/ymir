@@ -4483,8 +4483,8 @@ fn worker_wait_row(ev: *Eval, runner: *Runner, id: []const u8, got: std.json.Obj
         try row.put(arena, "status", state);
         const State = enum { ended };
         if (state == .string and std.meta.stringToEnum(State, state.string) != null) {
-            const report = if (std.mem.cut(u8, text, "\n\n")) |parts| parts[1] else "";
-            try row.put(arena, "report", .{ .string = report });
+            const report_text = if (std.mem.cut(u8, text, "\n\n")) |parts| parts[1] else "";
+            try row.put(arena, "report", .{ .string = report_text });
             if (runner.catalog.find("worker_look")) |tool| {
                 const args = try std.json.Stringify.valueAlloc(arena, .{ .action = "result", .id = run_id }, .{});
                 const result = try nested_call(ev, runner, .{ .other = "worker_look" }, args, false, tool.effect, .any);
