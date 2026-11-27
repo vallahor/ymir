@@ -257,6 +257,51 @@ const NoteStub = struct {
     }
 };
 
+// reference: src/agent_core/code_test.odin:73
+test "reference: a failed edit gets the format note until a read clears it" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    const root = try fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+    const file = try std.fs.path.join(arena, &.{ root, "a.go" });
+    const miss = try arena.print(
+        "edit 1: oldText not found in {s} (it must match exactly)",
+        .{file},
+    );
+    var stub: NoteStub = .{ .result = .{ .text = miss, .failed = true } };
+    const vtable: Catalog.VTable = .{
+        .list = NoteStub.list,
+        .start = NoteStub.start,
+        .wait = NoteStub.wait,
+    };
+    var check: Check = undefined;
+    check.io = testing.io;
+    check.root = root;
+    var admission: Admission = undefined;
+    var catalog_view: CheckCatalog = try .init(
+        testing.allocator,
+        .{ .context = &stub, .vtable = &vtable },
+        &check,
+        &admission,
+    );
+    defer catalog_view.deinit();
+    try catalog_view.keep_notes(&.{.{ .file = file, .text = "gofmt reformatted lines 2 of a.go" }});
+    const calls = catalog_view.catalog();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"path\":\"a.go\",\"oldText\":\"x\",\"newText\":\"y\"}";
+    const edit = try calls.start("edit", args, false, &stop);
+    const failed = try calls.wait(edit, arena);
+    const suffix = "\nnote: gofmt reformatted lines 2 of a.go";
+    try testing.expectEqualStrings(suffix, failed.text[failed.text.len -| suffix.len..]);
+    try testing.expectEqual(1, catalog_view.notes.count());
+    stub.result = .{ .text = "1\tpackage a" };
+    const read = try calls.start("read", "{\"path\":\"a.go\"}", false, &stop);
+    _ = try calls.wait(read, arena);
+    try testing.expectEqual(0, catalog_view.notes.count());
+}
+
 // A failed edit of a file the last check formatted gets the note once; a read clears it.
 test "checks format note: a failed edit gets the note; a read clears it" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);

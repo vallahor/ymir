@@ -27,12 +27,25 @@ const transport = @import("../providers/transport.zig");
 const adapter = @import("../providers/adapter.zig");
 pub const Login = @import("login.zig");
 const chat = @import("../providers/chat.zig");
+const anthropic_wire = @import("../providers/anthropic.zig");
 const tool_args = @import("../providers/tool_args.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const OwnedInput = @import("../runner/OwnedInput.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
-const Clock = @import("../clock.zig").Clock;
+const clock_module = @import("../clock.zig");
+const Clock = clock_module.Clock;
+const FakeClock = clock_module.FakeClock;
+const ProviderStream = @import("../providers/stream.zig").State;
+const responses_wire = @import("../providers/responses.zig");
+const Catalog = @import("../codemode/catalog.zig");
+const AgentTool = @import("../codemode/agent_tool.zig");
+const builtin = @import("builtin");
+const FixtureHarness = @import("../harness/harness.zig");
+const FixtureGuard = @import("../sandbox/guard.zig").Guard;
+const FixtureMcpSet = @import("../mcp/tools.zig").Set;
+const fixture_harness_tools = @import("../harness/agent_tools.zig");
+const FixtureSessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
 const History = @import("history.zig");
 const fold = @import("fold.zig");
 const fold_file = @import("fold_file.zig");
@@ -1789,7 +1802,7 @@ fn rewrite_skills(native: *Native) error{OutOfMemory}!void {
 }
 
 fn thinking_strip_end(native: *const Native) usize {
-    const adaptive = @import("../providers/anthropic.zig").adaptive(native.config.model);
+    const adaptive = anthropic_wire.adaptive(native.config.model);
     return fold.strip_end(native.history.items(), adaptive);
 }
 
@@ -2578,7 +2591,7 @@ fn fold_cut(
     ) else @as(@import("../runner/skill_session.zig").FoldView, .{ .messages = messages });
     const index = fold.keep_from(view.messages, 0, budget, forced);
     if (index == 0) return null;
-    const adaptive = @import("../providers/anthropic.zig").adaptive(native.config.model);
+    const adaptive = anthropic_wire.adaptive(native.config.model);
     const strip = fold.strip_end(view.messages, adaptive);
     const keep = if (view.positions.len > 0) view.positions[index].before else index;
     const keep_row = if (view.positions.len > 0) view.positions[index].row else if (index < rows.len) rows[index] else transcript.KEEP_NONE;
@@ -4732,6 +4745,489 @@ const CountSources = struct {
         return live.*;
     }
 };
+
+fn reference_responses_frame(
+    stream: *ProviderStream,
+    collect: *Collect,
+    frame: []const u8,
+) !void {
+    try stream.begin();
+    try responses_wire.parse(stream, frame);
+    for (stream.events.items) |event| try collect.take(event);
+}
+
+// reference: src/agent_core/stream_args_test.odin:8
+test "reference: Responses rules see each call's own argument view" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var clock: FakeClock = .{};
+    var native: Native = .init(testing.allocator, testing.io, clock.clock(), .{
+        .descriptor = &.{ .id = "fake", .base_url = "", .wire = .responses, .auth = .none },
+        .model = "m",
+        .session = "s1",
+        .parts = .{ .cwd = "", .date = "" },
+    });
+    defer native.deinit();
+    const rule_text = "---\nname: danger\nttsr: danger|dandan\nscope: tool\n---\nStop.";
+    const rule = (try rules_module.parse(arena, rule_text, "danger")) orelse
+        return error.MissingRule;
+    try native.rules.add(testing.allocator, rule);
+    var collect: Collect = .{ .native = &native, .arena = arena, .stream = true };
+    var stream: ProviderStream = .init(testing.allocator);
+    defer stream.deinit();
+    try reference_responses_frame(
+        &stream,
+        &collect,
+        "{\"type\":\"response.output_item.added\",\"output_index\":2," ++
+            "\"item\":{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"lsp\"," ++
+            "\"arguments\":\"\"}}",
+    );
+    try reference_responses_frame(
+        &stream,
+        &collect,
+        "{\"type\":\"response.output_item.added\",\"output_index\":7," ++
+            "\"item\":{\"type\":\"function_call\",\"call_id\":\"call_b\",\"name\":\"read\"," ++
+            "\"arguments\":\"\"}}",
+    );
+    try reference_responses_frame(
+        &stream,
+        &collect,
+        "{\"type\":\"response.function_call_arguments.delta\"," ++
+            "\"output_index\":2,\"delta\":\"dan\"}",
+    );
+    try reference_responses_frame(
+        &stream,
+        &collect,
+        "{\"type\":\"response.function_call_arguments.delta\"," ++
+            "\"output_index\":7,\"delta\":\"ger\"}",
+    );
+    try testing.expectEqual(null, collect.rule);
+    try reference_responses_frame(
+        &stream,
+        &collect,
+        "{\"type\":\"response.function_call_arguments.delta\"," ++
+            "\"output_index\":2,\"delta\":\"ger\"}",
+    );
+    try testing.expectEqual(@as(?u8, 0), collect.rule);
+    try testing.expect(native.abort_call.is_set());
+    try reference_responses_frame(
+        &stream,
+        &collect,
+        "{\"type\":\"response.function_call_arguments.done\",\"output_index\":2," ++
+            "\"arguments\":\"danger\"}",
+    );
+    try testing.expectEqual(@as(?u8, 0), collect.rule);
+    collect.rule = null;
+    native.abort_call.rearm(testing.io);
+    try reference_responses_frame(
+        &stream,
+        &collect,
+        "{\"type\":\"response.function_call_arguments.done\",\"output_index\":7," ++
+            "\"arguments\":\"danger\"}",
+    );
+    try testing.expectEqual(@as(?u8, 0), collect.rule);
+    try testing.expect(native.abort_call.is_set());
+    collect.rule = null;
+    native.abort_call.rearm(testing.io);
+    for (0..2) |_| {
+        try reference_responses_frame(
+            &stream,
+            &collect,
+            "{\"type\":\"response.function_call_arguments.done\",\"output_index\":7," ++
+                "\"arguments\":\"dan\"}",
+        );
+    }
+    try testing.expectEqual(null, collect.rule);
+    try reference_responses_frame(
+        &stream,
+        &collect,
+        "{\"type\":\"response.output_item.done\",\"output_index\":9," ++
+            "\"item\":{\"type\":\"function_call\",\"call_id\":\"call_c\",\"name\":\"lsp\"," ++
+            "\"arguments\":\"danger\"}}",
+    );
+    try testing.expectEqual(@as(?u8, 0), collect.rule);
+    collect.rule = null;
+    native.abort_call.rearm(testing.io);
+    const tail: [rules_module.WINDOW_BYTES]u8 = @splat('x');
+    try collect.watch("danger" ++ tail, true);
+    try testing.expectEqual(null, collect.rule);
+    try collect.take(.{ .text_delta = "dan" });
+    try collect.take(.{ .text_delta = "ger" });
+    try testing.expectEqualStrings("danger", collect.text.items);
+    try testing.expectEqual(null, collect.rule);
+    native.rules.rules.items[0].scope = .text;
+    collect.text.clearRetainingCapacity();
+    try collect.take(.{ .text_delta = "dan" });
+    try collect.take(.{ .text_delta = "ger" });
+    try testing.expectEqual(@as(?u8, 0), collect.rule);
+    try testing.expect(native.abort_call.is_set());
+}
+
+const OutputFixture = struct {
+    fixture: std.testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    clock: FakeClock,
+    harness: FixtureHarness,
+    set: FixtureMcpSet,
+    session: FixtureSessionCatalog,
+    native: Native,
+
+    fn init(project: *OutputFixture) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        project.fixture = std.testing.tmpDir(.{});
+        errdefer project.fixture.cleanup();
+        project.memory = .init(gpa);
+        errdefer project.memory.deinit();
+        const arena = project.memory.allocator();
+        const root = try project.fixture.dir.realPathFileAlloc(io, ".", arena);
+        project.clock = .{};
+        const guard: FixtureGuard = .{ .kind = .passthrough, .available = false };
+        const env = &.{"PATH=/usr/bin:/bin"};
+        try project.harness.init(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = project.clock.clock(),
+            .guard = guard,
+            .profiles = &.{null},
+            .root = root,
+            .home = root,
+            .env = env,
+            .spill_dir = root,
+            .bash = "/bin/bash",
+            .warm = false,
+        });
+        errdefer project.harness.deinit();
+        project.set = try .build(arena, fixture_harness_tools.of(&project.harness), &.{});
+        try project.session.start(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = project.clock.clock(),
+            .harness = &project.harness,
+            .mcp_set = &project.set,
+            .gate = .none,
+            .root = root,
+            .grammar_root = try std.fs.path.join(arena, &.{ root, "grammars" }),
+            .env = env,
+            .path_env = "/usr/bin:/bin",
+            .guard = guard,
+            .session = "s_test",
+            .stream_mode = .off,
+            .outcome = .empty,
+        });
+        project.native = .init(gpa, io, project.clock.clock(), .{
+            .descriptor = &.{ .id = "fake", .base_url = "", .wire = .responses, .auth = .none },
+            .model = "m",
+            // This agent starts without loading the runtime outcome settings.
+            .outcome = .empty,
+            .session = "s_test",
+            .parts = .{ .cwd = root, .date = "" },
+        });
+        project.native.tools = project.session.tools();
+        project.native.set_tools_mode(.all);
+    }
+
+    fn deinit(project: *OutputFixture) void {
+        project.native.deinit();
+        project.session.deinit();
+        project.harness.deinit();
+        project.memory.deinit();
+        project.fixture.cleanup();
+    }
+};
+
+// reference: src/agent_core/codemode_output_test.odin:341
+test "reference: a selected excerpt stays small in the provider request" {
+    const testing = std.testing;
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const native = &project.native;
+    const lines_max = 80;
+    const filler: [120]u8 = @splat('x');
+    var data: std.ArrayList(u8) = .empty;
+    for (0..lines_max) |index| {
+        try data.appendSlice(arena, if (index == 40)
+            "KEEP compact summary\n"
+        else
+            "BULK_ONLY_9163 " ++ filler ++ "\n");
+    }
+    try project.fixture.dir.writeFile(testing.io, .{
+        .sub_path = "context.txt",
+        .data = data.items,
+    });
+    const code = "local r=tools.read{path=\"context.txt\",offset=1,limit=80}; " ++
+        "for line in string.lines(r) do if string.find(line,\"KEEP\",1,true)" ++
+        " then text(line) end end";
+    const input = .{ .language = "lua", .code = code };
+    const args = try std.json.Stringify.valueAlloc(arena, input, .{});
+    try native.history.append(.{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+        .id = "selected-excerpt",
+        .name = AgentTool.NAME,
+        .args_json = args,
+    } }} });
+    _ = try native.run_batch();
+    const messages = native.history.items();
+    try testing.expectEqual(2, messages.len);
+    try testing.expectEqual(1, messages[1].blocks.len);
+    const block = messages[1].blocks[0];
+    try testing.expectEqual(.tool_result, std.meta.activeTag(block));
+    const result = block.tool_result;
+    try testing.expect(!result.is_error);
+    try testing.expectEqual(1, result.parts.len);
+    const part = result.parts[0];
+    try testing.expectEqual(.text, std.meta.activeTag(part));
+    const preview = part.text;
+    errdefer std.debug.print("Excerpt: {s}\n", .{preview});
+    try testing.expect(std.mem.find(u8, preview, "KEEP compact summary") != null);
+    try testing.expect(preview.len < 128);
+    var nested_starts: usize = 0;
+    for (native.queue.items) |*item| {
+        if (item.kind == .tool_start and item.d.len > 0) nested_starts += 1;
+    }
+    try testing.expectEqual(1, nested_starts);
+    const metadata = try std.json.parseFromSliceLeaky(
+        struct { code_bytes: usize, output_bytes: usize, output_complete: bool },
+        arena,
+        result.details,
+        .{ .ignore_unknown_fields = true },
+    );
+    try testing.expectEqual(code.len, metadata.code_bytes);
+    try testing.expectEqual(preview.len, metadata.output_bytes);
+    try testing.expect(metadata.output_complete);
+    const body = try excerpt_request_body(native, arena);
+    try testing.expect(std.mem.find(u8, body, "BULK_ONLY_9163") == null);
+    try testing.expect(std.mem.find(u8, body, "code_bytes") == null);
+
+    // Copy the saved result before resetting history; the tool result borrows history storage.
+    const injected = try arena.print("{s}\n{s}", .{ preview, result.details });
+    const id = try arena.dupe(u8, result.call_id);
+    try native.history.truncate(1);
+    try native.history.append(.{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = id,
+        .parts = &.{.{ .text = injected }},
+    } }} });
+    const injected_body = try excerpt_request_body(native, arena);
+    try testing.expect(std.mem.find(u8, injected_body, "code_bytes") != null);
+}
+
+fn excerpt_request_body(native: *Native, arena: Allocator) ![]const u8 {
+    const sent: types.Request = .{
+        .model = "claude-sonnet-4-6",
+        .messages = try fold.pair_calls(arena, try native.context_view(arena, true)),
+    };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try anthropic_wire.build_body(&out.writer, arena, &sent, .claude_code, .offered);
+    return out.written();
+}
+
+const RewindFixtureCatalog = struct {
+    fn list(_: *anyopaque) []const Catalog.Tool {
+        return &.{};
+    }
+
+    fn start(
+        _: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: Catalog.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) Catalog.StartError!Catalog.CallId {
+        return error.UnknownTool;
+    }
+
+    fn wait(_: *anyopaque, _: Catalog.CallId, _: Allocator) error{OutOfMemory}!Catalog.Result {
+        unreachable; // Native dispatch never admitted an underlying tool.
+    }
+};
+
+fn reference_rewind_script(native: *Native, arena: Allocator, code: []const u8) !void {
+    var codemode: AgentTool = .{
+        .gpa = native.gpa,
+        .io = native.io,
+        .catalog = .{ .context = native, .vtable = &.{
+            .list = RewindFixtureCatalog.list,
+            .start = RewindFixtureCatalog.start,
+            .wait = RewindFixtureCatalog.wait,
+        } },
+        .mode = .off,
+    };
+    defer codemode.deinit();
+    const args = try std.json.Stringify.valueAlloc(arena, .{
+        .language = "lua",
+        .code = code,
+    }, .{});
+    const result = codemode.tools().run(arena, .{
+        .id = "p673",
+        .name = CODEMODE_NAME,
+        .args_json = args,
+        .rewind = native.rewind_tools(),
+    }, &native.stop);
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try std.testing.expect(!result.is_error);
+}
+
+fn reference_rewind_result(history: *History, text: []const u8) !void {
+    try history.append(.{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = "",
+        .parts = &.{.{ .text = text }},
+    } }} });
+}
+
+// reference: src/agent_core/lua_owner_test.odin:97
+test "reference: Lua checkpoint and rewind apply after the batch" {
+    const testing = std.testing;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+    var clock: FakeClock = .{};
+    var native: Native = .init(testing.allocator, testing.io, clock.clock(), .{
+        .descriptor = &.{ .id = "fake", .base_url = "", .wire = .chat, .auth = .none },
+        .model = "m",
+        .session = "s1",
+        .parts = .{ .cwd = root, .date = "" },
+    });
+    defer native.deinit();
+    try native.history.append_text(.user, "find the bug");
+    try reference_rewind_script(&native, arena, "return tools.checkpoint{goal=\"where is it\"}");
+    try native.history.append_text(.assistant, "codemode call");
+    try reference_rewind_result(&native.history, "checkpoint set");
+    try native.rewind_after();
+    try testing.expectEqual(rewind_module.Mark{ .at = 3 }, native.rewind.mark);
+    const exploration_steps = 6;
+    for (0..exploration_steps) |index| {
+        if (index % 2 == 0) {
+            try native.history.append_text(.assistant, "a long exploration step");
+        } else {
+            try reference_rewind_result(&native.history, "a long exploration step");
+        }
+    }
+    const report = "bug at parse.odin:42";
+    try reference_rewind_script(&native, arena, "return tools.rewind{report=\"" ++ report ++ "\"}");
+    try testing.expectEqualStrings(report, native.rewind.report.items);
+    try testing.expectEqual(9, native.history.items().len);
+    try native.rewind_after();
+    const messages = native.history.items();
+    try testing.expectEqual(4, messages.len);
+    try testing.expect(std.mem.find(u8, messages[3].blocks[0].text, report) != null);
+    try testing.expectEqual(rewind_module.Mark.none, native.rewind.mark);
+}
+
+// reference: src/agent_core/run_order_test.odin:14
+test "reference: a sibling edit runs before codemode and the read" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try fixture.dir.realPathFileAlloc(io, ".", arena);
+    try fixture.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "before\n" });
+    var clock: FakeClock = .{};
+    var native_tools: FixtureHarness = undefined;
+    const guard: FixtureGuard = .{
+        .kind = .passthrough,
+        .available = false,
+    };
+    const env = &.{"PATH=/usr/bin:/bin"};
+    try native_tools.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = guard,
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = env,
+        .spill_dir = root,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer native_tools.deinit();
+    var set = try FixtureMcpSet.build(
+        arena,
+        fixture_harness_tools.of(&native_tools),
+        &.{},
+    );
+    var tools: FixtureSessionCatalog = undefined;
+    try tools.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &native_tools,
+        .mcp_set = &set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ root, "grammars" }),
+        .env = env,
+        .path_env = "/usr/bin:/bin",
+        .guard = guard,
+        .session = "s_test",
+        .stream_mode = .off,
+    });
+    defer tools.deinit();
+    var native: Native = .init(gpa, io, clock.clock(), .{
+        .descriptor = &.{ .id = "fake", .base_url = "", .wire = .chat, .auth = .none },
+        .model = "m",
+        .session = "s_test",
+        .parts = .{ .cwd = root, .date = "" },
+    });
+    defer native.deinit();
+    native.tools = tools.tools();
+    native.set_tools_mode(.all);
+    const calls = [_]types.Block{
+        .{ .tool_call = .{
+            .id = "e1",
+            .name = "edit",
+            .args_json = "{\"path\":\"a.txt\",\"oldText\":\"before\",\"newText\":\"after\"}",
+        } },
+        .{ .tool_call = .{
+            .id = "c1",
+            .name = "codemode",
+            .args_json = "{\"code\":\"return tools.bash{command='cat a.txt'}\"}",
+        } },
+        .{ .tool_call = .{
+            .id = "r1",
+            .name = "read",
+            .args_json = "{\"path\":\"a.txt\"}",
+        } },
+    };
+    try native.history.append(.{ .role = .assistant, .blocks = &calls });
+    _ = try native.run_batch();
+    const messages = native.history.items();
+    const results = messages[messages.len - 1].blocks;
+    const script = try reference_batch_result(results, "c1");
+    errdefer std.debug.print("codemode result: {s}\n", .{script});
+    try testing.expect(std.mem.find(u8, script, "after") != null);
+    try testing.expect(std.mem.find(u8, script, "before") == null);
+    try testing.expectEqual(3, results.len);
+    const edit = try reference_batch_result(results, "e1");
+    const read = try reference_batch_result(results, "r1");
+    errdefer std.debug.print("edit result: {s}\nread result: {s}\n", .{ edit, read });
+    try testing.expect(std.mem.find(u8, edit, "after\n") == null);
+    try testing.expect(std.mem.find(u8, read, "1\tafter") != null);
+}
+
+fn reference_batch_result(blocks: []const types.Block, id: []const u8) ![]const u8 {
+    for (blocks) |block| {
+        if (block != .tool_result) continue;
+        const result = block.tool_result;
+        if (!std.mem.eql(u8, result.call_id, id)) continue;
+        if (result.parts.len == 0) return error.EmptyToolResult;
+        if (result.parts[0] != .text) return error.WrongResultKind;
+        return result.parts[0].text;
+    }
+    return error.MissingToolResult;
+}
 
 test "agent core: the 1 h cache: on with a live worker, kept until a fold, a rewind or cold" {
     var live: u32 = 0;
