@@ -913,7 +913,7 @@ fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
         const o = item.object;
         const name = o.get("name").?.string;
         const nested = if (o.get("nested")) |n| n.bool else true;
-        const reason = if (o.get("reason")) |r| r.string else "not admitted";
+        const reason = if (o.get("reason")) |r| r.string else "";
         tool.* = .{
             .name = name,
             .description = if (o.get("description")) |d| d.string else "",
@@ -970,6 +970,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 // reference: src/native_eval/native_eval_test.odin:192
 // Row 9: src/native_eval/native_eval_test.odin:836.
 // Row 42: src/native_eval/native_eval_test.odin:880.
+// Row 49: src/native_eval/native_eval_test.odin:362.
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
     var want_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;

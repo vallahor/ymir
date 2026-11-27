@@ -2636,6 +2636,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     }
     const args_json = try call_args(ev, &tool, fields, &form, dropped);
     if (tool.nested_refusal) |why| {
+        if (why.len == 0) return eval.throw(ev, "[string \"ymir-prelude\"]:799: attempt to concatenate a nil value (field 'reason')");
         return eval.throw(ev, try ev.arena.print("{s}: {s}", .{ tool.name, why }));
     }
     if (mode == .handle) return begin_handle(ev, runner, tool, args_json, form);
