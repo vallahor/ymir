@@ -48,6 +48,14 @@
   the "Before handoff" list of the `zig-lang` skill on `git diff <base>...HEAD`. Report each item of the list.
 - Model-visible text: take each refusal text and the order of the argument checks from the reference lines. Compare
   the refusal and error paths with both binaries, not only the normal case.
+- Tests of ported behavior: write the reference test itself as a Zig test, with the same fixture and the same expected
+  strings byte for byte, and a comment `reference: <file>:<line>` (the file at `a0301b53d`). Write it before the fix. A
+  test with an input that the real binary never produces, or with a similar string, proves nothing. Never change an
+  expected string of a reference test to make it pass.
+- A test without a reference line needs `no reference test: <the search that showed it>`, and then the proof is the
+  output of both binaries.
+- Run `zig build reference_tests -- <base>` before handoff; the integrator reports the ledger counts (missing, differs)
+  before and after.
 - A lane is accepted when its requirement runs on the real binary in the shipped configuration (the output of both
   binaries, or a measurement), not when its tests pass. Only policy, sandbox and trust changes get an independent
   review; a review does not ask for more than the reference does.
