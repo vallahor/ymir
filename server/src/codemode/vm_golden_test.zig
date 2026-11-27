@@ -64,6 +64,7 @@ const TOOL_NAMES = [_][]const u8{
     "plan",
     "msg",
     "worker",
+    "worker_look",
     "claim",
     "check",
     "lsp",
@@ -904,6 +905,9 @@ fn control(name: []const u8, args: []const u8) ?Result {
         .details_json = "{\"run\":\"yw_r1\",\"state\":\"ended\",\"phase\":\"done\",\"reason\":\"" ++
             "pass\",\"next\":\"review\",\"since\":9,\"verdict\":\"approve\",\"verdict_by\":\"rv\"}",
     };
+    if (eql(u8, name, "worker_look") and has(args, "\"action\":\"result\"")) return .{
+        .text = "{\"result\":{\"status\":\"pass\",\"summary\":\"s\"}}",
+    };
     if (eql(u8, name, "worker") and has(args, "\"action\":\"list\"") and has(
         args,
         "\"parent\"",
@@ -1013,6 +1017,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 // Row 37: src/native_eval/native_eval_test.odin:795.
 // Row 42: src/native_eval/native_eval_test.odin:880.
 // Row 49: src/native_eval/native_eval_test.odin:362.
+// Row 52: src/native_eval/native_eval_test.odin:909.
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
     var want_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;
@@ -1044,7 +1049,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         if (fake.process) fake.tools = try with_test_run(arena, fake.tools);
         // With a ready coordinator the wait alias calls the catalog mail tool.
         // reference: src/native_eval/native_eval_test.odin:377
-        var desk: Desk = .{ .fake = &fake, .native_wait = number == 34 };
+        var desk: Desk = .{ .fake = &fake, .native_wait = number == 34 or number == 52 };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(
             testing.allocator,

@@ -2144,8 +2144,8 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             given = value.table_value(t);
         },
         .nil, .table, .string => {},
-        else => return eval.throw_at_caller(ev, try ev.arena.print(
-            "attempt to index a {s} value (local 'a')",
+        else => return eval.throw(ev, try ev.arena.print(
+            "[string \"ymir-prelude\"]:820: attempt to index a {s} value (local 'a')",
             .{value.type_name(given)},
         )),
     }
@@ -4177,6 +4177,17 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (payload.kind == .table) return lib.ret1(ev, helpers.text_result(ev, payload.u.t));
         return lib.ret1(ev, payload);
     }
+    if (native_wait and helper == .wait) {
+        const details = try detail_object(ev.arena, result.details_json);
+        const text = try value.str_copy(&ev.o, ev.arena, result.text);
+        const Outcome = enum { Timeout, timeout };
+        if (details != .object) return lib.ret1(ev, text);
+        const status = details.object.get("outcome") orelse return lib.ret1(ev, text);
+        if (status == .string and std.meta.stringToEnum(Outcome, status.string) != null) {
+            return lib.ret3(ev, NIL, NIL, text);
+        }
+        return lib.ret1(ev, text);
+    }
     // wait{mail=true} that no mail ended: nil and the text.
     if (helper == .wait and std.mem.eql(
         u8,
@@ -4396,7 +4407,8 @@ fn call_wait_tools(
             return eval.throw(ev, "wait: the worker result is not JSON");
         };
         if (got == .object) {
-            if (got.object.get(id)) |row| try rows.put(arena, id, row);
+            const row = if (got.object.get(id)) |row| row else try worker_wait_row(ev, runner, id, got.object, result.text);
+            try rows.put(arena, id, row);
             if (notice == null) notice = got.object.get("notice");
         }
     }
@@ -4405,6 +4417,47 @@ fn call_wait_tools(
         .text = "",
         .details_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = rows }, .{}),
     };
+}
+
+fn detail_object(arena: Allocator, text: []const u8) Allocator.Error!std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .null,
+    };
+}
+
+// reference: src/cm_lib/control.odin:208
+fn worker_wait_row(ev: *Eval, runner: *Runner, id: []const u8, got: std.json.ObjectMap, text: []const u8) LuaFailure!std.json.Value {
+    const arena = ev.arena;
+    var row: std.json.ObjectMap = .empty;
+    const run = got.get("run") orelse std.json.Value{ .string = id };
+    try row.put(arena, "id", run);
+    try row.put(arena, "text", .{ .string = text });
+    for ([_][]const u8{ "phase", "reason", "next", "since", "verdict", "verdict_by" }) |key| {
+        const val = got.get(key) orelse continue;
+        if (val == .string and val.string.len == 0 and std.mem.eql(u8, key, "next")) continue;
+        try row.put(arena, key, val);
+    }
+    if (got.get("state")) |state| {
+        try row.put(arena, "state", state);
+        try row.put(arena, "status", state);
+        const State = enum { ended };
+        if (state == .string and std.meta.stringToEnum(State, state.string) != null) {
+            const report = if (std.mem.cut(u8, text, "\n\n")) |parts| parts[1] else "";
+            try row.put(arena, "report", .{ .string = report });
+            if (runner.catalog.find("worker_look")) |tool| {
+                const args = try std.json.Stringify.valueAlloc(arena, .{ .action = "result", .id = run }, .{});
+                const result = try nested_call(ev, runner, .{ .other = "worker_look" }, args, false, tool.effect, .any);
+                if (!result.failed) {
+                    const look = try detail_object(arena, result.text);
+                    if (look == .object) if (look.object.get("result")) |data| {
+                        try row.put(arena, "result", data);
+                    };
+                }
+            }
+        }
+    }
+    return .{ .object = row };
 }
 
 /// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or
