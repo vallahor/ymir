@@ -2116,7 +2116,7 @@ fn structured_again(ev: *Eval, runner: *Runner, call: recent_text.Call) LuaFailu
     return data;
 }
 
-// reference: src/native_eval/native_eval_test.odin:925
+// reference: src/native_eval/native_eval_test.odin:382
 // An unpaged line read asks for unnumbered lines. Leave definition and range reads alone.
 fn structured_read_args(arena: Allocator, target: catalog_module.CallName, args_json: []const u8) Allocator.Error![]const u8 {
     if (target != .builtin or target.builtin != .read) return args_json;
@@ -4224,7 +4224,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (details != .object) return lib.ret1(ev, text);
         const status = details.object.get("outcome") orelse return lib.ret1(ev, text);
         if (status == .string and std.meta.stringToEnum(Outcome, status.string) != null) {
-            return lib.ret3(ev, NIL, NIL, text);
+            return lib.ret2(ev, NIL, text);
         }
         return lib.ret1(ev, text);
     }

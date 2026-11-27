@@ -1025,7 +1025,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 // Row 42: src/native_eval/native_eval_test.odin:880.
 // Row 49: src/native_eval/native_eval_test.odin:362.
 // Row 52: src/native_eval/native_eval_test.odin:909.
-// Row 54: src/native_eval/native_eval_test.odin:925.
+// Row 54: src/native_eval/native_eval_test.odin:382.
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
     var want_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;
@@ -1104,6 +1104,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
     try testing.expectEqual(number, passed);
 }
 
+// reference: src/native_eval/native_eval_test.odin:308
 test "codemode vm_golden: an uncaught replace_all read error names the script line" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

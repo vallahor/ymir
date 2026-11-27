@@ -187,6 +187,7 @@ test "codemode: a call returns its text, the args drop expect, prints come first
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"calls\":1") != null);
 }
 
+// reference: src/native_eval/native_eval_test.odin:382
 test "codemode recent text: data fields of a plain result call its tool again as data" {
     var r: Run = .init();
     defer r.deinit();

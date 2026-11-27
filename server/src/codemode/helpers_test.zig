@@ -1596,6 +1596,7 @@ test "codemode helpers: pick keeps the fields of each item" {
     });
 }
 
+// reference: src/native_eval/native_eval_test.odin:934
 test "codemode helpers: lines, read_json and jsonl read exact bytes" {
     try expect_cases(&.{
         .{
@@ -1808,6 +1809,7 @@ test "codemode helpers: a helper error names the line of the script call and the
     });
 }
 
+// reference: src/native_eval/native_eval_test.odin:342
 test "codemode helpers: read_lines gives the numbered lines and the lines past the end" {
     try expect_cases(&.{
         .{
@@ -3506,6 +3508,7 @@ test "codemode helpers: the caller selects the tools.wait binding" {
     }
 }
 
+// reference: src/native_eval/native_eval_test.odin:909
 test "codemode helpers: tools.wait and tools.read_mail route ids to wait_workers, else to wait" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -3546,7 +3549,7 @@ test "codemode helpers: tools.wait and tools.read_mail route ids to wait_workers
         },
         .{
             .source = "return select(2, pcall(tools.wait, true))",
-            .text = "[string \"codemode\"]:1: attempt to index a boolean value (local 'a')",
+            .text = "[string \"ymir-prelude\"]:820: attempt to index a boolean value (local 'a')",
             .seen = "",
         },
     };
