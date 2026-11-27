@@ -4305,6 +4305,48 @@ test "reference: read and grep admit an external session spill" {
     try reference_success(result, "the whole output");
 }
 
+fn reference_tool_payload(options: description.Options) !usize {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.start_with_outcome(options.outcome);
+    defer project.session.deinit();
+    try project.session.agent_tools.describe(options);
+    const schemas = @import("../agent/agent.zig").schemas_for(
+        project.session.tools().schemas(),
+        .all,
+    );
+    return @import("../agent/agent.zig").tool_payload(schemas);
+}
+
+// reference: src/agent_core/payload_size_test.odin:116
+test "reference: main and worker tool payload are each at most 3751" {
+    const main = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
+    const worker = try reference_tool_payload(.{ .form = .worker, .outcome = .empty });
+    errdefer std.debug.print("tool payload: main {d}, worker {d} (ceiling 3751)\n", .{
+        main, worker,
+    });
+    try testing.expect(main <= 3751);
+    try testing.expect(worker <= 3751);
+}
+
+// reference: src/agent_core/payload_size_test.odin:127
+test "reference: default tool payload is at most 3945 without silent pieces adding bytes" {
+    const main = try reference_tool_payload(.{ .form = .main });
+    const worker = try reference_tool_payload(.{ .form = .worker });
+    const none = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
+    errdefer std.debug.print("default tool payload: main {d}, worker {d}, none {d}\n", .{
+        main, worker, none,
+    });
+    try testing.expect(main <= 3945);
+    try testing.expect(worker <= 3945);
+    const old = try reference_tool_payload(.{
+        .form = .main,
+        .outcome = outcome_pieces.DEFAULT.differenceWith(.initMany(&.{ .@"resume", .composite })),
+    });
+    try testing.expectEqual(main, old);
+}
+
 // reference: src/agent_core/codemode_output_test.odin:286
 test "reference: codemode spill preserves the full UTF-8 output" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;

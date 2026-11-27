@@ -39,6 +39,12 @@ const ProviderStream = @import("../providers/stream.zig").State;
 const responses_wire = @import("../providers/responses.zig");
 const Catalog = @import("../codemode/catalog.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
+const builtin = @import("builtin");
+const FixtureHarness = @import("../harness/harness.zig");
+const FixtureGuard = @import("../sandbox/guard.zig").Guard;
+const FixtureMcpSet = @import("../mcp/tools.zig").Set;
+const fixture_harness_tools = @import("../harness/agent_tools.zig");
+const FixtureSessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
 const History = @import("history.zig");
 const fold = @import("fold.zig");
 const fold_file = @import("fold_file.zig");
@@ -4616,6 +4622,116 @@ test "reference: Lua checkpoint and rewind apply after the batch" {
     try testing.expectEqual(4, messages.len);
     try testing.expect(std.mem.find(u8, messages[3].blocks[0].text, report) != null);
     try testing.expectEqual(rewind_module.Mark.none, native.rewind.mark);
+}
+
+// reference: src/agent_core/run_order_test.odin:14
+test "reference: a sibling edit runs before codemode and the read" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try fixture.dir.realPathFileAlloc(io, ".", arena);
+    try fixture.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "before\n" });
+    var clock: FakeClock = .{};
+    var native_tools: FixtureHarness = undefined;
+    const guard: FixtureGuard = .{
+        .kind = .passthrough,
+        .available = false,
+    };
+    const env = &.{"PATH=/usr/bin:/bin"};
+    try native_tools.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = guard,
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = env,
+        .spill_dir = root,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer native_tools.deinit();
+    var set = try FixtureMcpSet.build(
+        arena,
+        fixture_harness_tools.of(&native_tools),
+        &.{},
+    );
+    var tools: FixtureSessionCatalog = undefined;
+    try tools.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &native_tools,
+        .mcp_set = &set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ root, "grammars" }),
+        .env = env,
+        .path_env = "/usr/bin:/bin",
+        .guard = guard,
+        .session = "s_test",
+        .stream_mode = .off,
+    });
+    defer tools.deinit();
+    var native: Native = .init(gpa, io, clock.clock(), .{
+        .descriptor = &.{ .id = "fake", .base_url = "", .wire = .chat, .auth = .none },
+        .model = "m",
+        .session = "s_test",
+        .parts = .{ .cwd = root, .date = "" },
+    });
+    defer native.deinit();
+    native.tools = tools.tools();
+    native.set_tools_mode(.all);
+    const calls = [_]types.Block{
+        .{ .tool_call = .{
+            .id = "e1",
+            .name = "edit",
+            .args_json = "{\"path\":\"a.txt\",\"oldText\":\"before\",\"newText\":\"after\"}",
+        } },
+        .{ .tool_call = .{
+            .id = "c1",
+            .name = "codemode",
+            .args_json = "{\"code\":\"return tools.bash{command='cat a.txt'}\"}",
+        } },
+        .{ .tool_call = .{
+            .id = "r1",
+            .name = "read",
+            .args_json = "{\"path\":\"a.txt\"}",
+        } },
+    };
+    try native.history.append(.{ .role = .assistant, .blocks = &calls });
+    _ = try native.run_batch();
+    const messages = native.history.items();
+    const results = messages[messages.len - 1].blocks;
+    const script = try reference_batch_result(results, "c1");
+    errdefer std.debug.print("codemode result: {s}\n", .{script});
+    try testing.expect(std.mem.find(u8, script, "after") != null);
+    try testing.expect(std.mem.find(u8, script, "before") == null);
+    try testing.expectEqual(3, results.len);
+    const edit = try reference_batch_result(results, "e1");
+    const read = try reference_batch_result(results, "r1");
+    errdefer std.debug.print("edit result: {s}\nread result: {s}\n", .{ edit, read });
+    try testing.expect(std.mem.find(u8, edit, "after\n") == null);
+    try testing.expect(std.mem.find(u8, read, "1\tafter") != null);
+}
+
+fn reference_batch_result(blocks: []const types.Block, id: []const u8) ![]const u8 {
+    for (blocks) |block| {
+        if (block != .tool_result) continue;
+        const result = block.tool_result;
+        if (!std.mem.eql(u8, result.call_id, id)) continue;
+        if (result.parts.len == 0) return error.EmptyToolResult;
+        if (result.parts[0] != .text) return error.WrongResultKind;
+        return result.parts[0].text;
+    }
+    return error.MissingToolResult;
 }
 
 test "agent core: the 1 h cache: on with a live worker, kept until a fold, a rewind or cold" {
