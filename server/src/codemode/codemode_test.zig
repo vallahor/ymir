@@ -3295,6 +3295,23 @@ test "codemode trace: a helper's failed call is a failure of its row; the script
     try expect_has(result.text, "  1,wait_for,failed,-\n  2,bash,expected fail,-\n");
 }
 
+// no reference test: git grep -n 'returned before' a0301b53d -- src (only engine.odin:316)
+test "codemode trace: an early return lists the verification not run" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    const arena = arena_state.allocator();
+    const source = "tools.bash({command='x', expect='any'}, {structured=true})\n" ++
+        (@as([74]u8, @splat('\n')))[0..] ++ "if not ok then return end\n" ++
+        "local r = tests{packages={\"src/runner\",\"src/agent\"}}\ntext(r)";
+    const result = try disk.go(arena, source, true);
+    try testing.expect(!result.failed);
+    try expect_has(result.text, "not_run[1]{line,code:raw}:\n" ++
+        "  77,local r = tests{packages={\"src/runner\",\"src/agent\"}}\n" ++
+        "why not run: the script returned before them");
+}
+
 test "codemode trace: a helper's own call without file or process effect gets no row" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
