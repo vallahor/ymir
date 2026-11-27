@@ -485,46 +485,70 @@ test "reference scout: load source first and name unread roots" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
+    const io = testing.io;
+    var checkout = testing.tmpDir(.{});
+    defer checkout.cleanup();
     const code = "package a\nmarker :: 1\n";
     const files = [_]File{
         .{ .path = "docs/a.md", .data = "# marker\n" },
         .{ .path = "src/a.odin", .data = code },
         .{ .path = "tools/t.txt", .data = "marker\n" },
     };
-    const shown = try run(
-        arena,
-        &files,
-        "{\"path\":\".\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern" ++
-            "\":\"marker\"}]}",
-        .{ .source_bytes_max = code.len + 1 },
-    );
-    try testing.expectEqual(1, shown.result.packet.queries.items.len);
-    const hits = shown.result.packet.queries.items[0];
-    try testing.expectEqual(1, hits.groups.items.len);
-    try expect_text("src/a.odin", hits.groups.items[0].path);
-    try testing.expect(hits.partial);
-    try expect_contains(try hits.stop.text(arena), "source size bound");
-    try expect_text("src", hits.focus);
-    try testing.expectEqual(2, hits.unsearched.items.len);
-    try expect_text("docs", hits.unsearched.items[0].path);
-    try testing.expectEqual(1, hits.unsearched.items[0].files);
-    try expect_text("tools", hits.unsearched.items[1].path);
-    try testing.expectEqual(1, hits.unsearched.items[1].files);
-    try expect_contains(shown.text, "unlisted matches may exist. Not searched: " ++
+    for (&files) |file| {
+        const dir = std.fs.path.dirname(file.path) orelse return error.TestUnexpectedResult;
+        try checkout.dir.createDirPath(io, dir);
+        try checkout.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    }
+    const root = try checkout.dir.realPathFileAlloc(io, ".", arena);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = checkout.dir };
+    var tree = disk.tree();
+    tree.checkout = root;
+    var finder: TreeFinder = .{ .io = io };
+    defer finder.deinit();
+    var scout: tool.Scout = .{
+        .io = io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+        .bounds = .{ .source_bytes_max = code.len + 1 },
+    };
+    const occurrence = "\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\"," ++
+        "\"pattern\":\"marker\"}]}";
+    const shown = try reference_scout(&scout, arena, "{\"path\":\".\"," ++ occurrence);
+    try expect_contains(shown, "unlisted matches may exist. Not searched: " ++
         "docs/ (1 file), tools/ (1). Next: " ++
         "tools.scout{path=\"docs\",queries={{id=\"h\",op=\"occurrences\",pattern=\"marker\"}}}\n");
-    try expect_absent(shown.text, "grep");
-    try expect_absent(shown.text, "Partial:");
-    var fixture: Fixture = undefined;
-    fixture.init(&files);
-    defer fixture.deinit();
-    fixture.scout.store = null;
-    const ran = try reference_scout(
-        &fixture.scout,
-        arena,
-        "{\"path\":\"src\",\"queries\":[" ++
-            "{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\":\"marker\"}]}",
-    );
+    try expect_absent(shown, "grep");
+    try expect_absent(shown, "Partial:");
+
+    const Packet = struct {
+        queries: []const struct {
+            groups: []const struct { path: []const u8 },
+            partial: bool,
+            stop: []const u8,
+            focus: []const u8,
+            unsearched: []const struct { path: []const u8, files: u32 },
+        },
+    };
+    const json_request = "{\"json\":true,\"path\":\".\"," ++ occurrence;
+    const encoded = try reference_scout(&scout, arena, json_request);
+    const receipt = try std.json.parseFromSliceLeaky(Packet, arena, encoded, .{
+        .ignore_unknown_fields = true,
+    });
+    try testing.expectEqual(1, receipt.queries.len);
+    const hits = receipt.queries[0];
+    try testing.expectEqual(1, hits.groups.len);
+    try testing.expect(std.mem.endsWith(u8, hits.groups[0].path, "src/a.odin"));
+    try testing.expect(hits.partial);
+    try expect_contains(hits.stop, "source size bound");
+    try expect_text(try std.fs.path.join(arena, &.{ root, "src" }), hits.focus);
+    try testing.expectEqual(2, hits.unsearched.len);
+    for ([_][]const u8{ "docs", "tools" }, hits.unsearched) |name, unsearched| {
+        try expect_text(try std.fs.path.join(arena, &.{ root, name }), unsearched.path);
+        try testing.expectEqual(1, unsearched.files);
+    }
+    const ran = try reference_scout(&scout, arena, "{\"path\":\"src\"," ++ occurrence);
     try expect_contains(ran, "2,marker,marker :: 1");
 }
 
