@@ -4159,6 +4159,7 @@ const ReferenceProject = struct {
 
     const Setup = struct {
         outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+        path: []const u8 = "/opt/homebrew/bin:/usr/bin:/bin",
     };
 
     fn start(project: *ReferenceProject) !void {
@@ -4186,8 +4187,11 @@ const ReferenceProject = struct {
             .gate = project.gate.agent_gate(),
             .root = root,
             .grammar_root = try std.fs.path.join(arena, &.{ home, "grammars" }),
-            .env = &.{"PATH=/opt/homebrew/bin:/usr/bin:/bin"},
-            .path_env = "/opt/homebrew/bin:/usr/bin:/bin",
+            .env = try arena.dupe([]const u8, &.{
+                try arena.print("PATH={s}", .{setup.path}),
+                try arena.print("HOME={s}", .{home}),
+            }),
+            .path_env = setup.path,
             .guard = .{ .kind = .passthrough, .available = false },
             .session = "s_reference",
             .policy = &project.gate,
@@ -4461,6 +4465,46 @@ test "codemode reference: native tool fields" {
         const kind = harness_catalog.kind_of(name.string);
         try testing.expectEqual(kind != null, checked.bool);
     }
+}
+
+// reference: src/agent_core/codemode_navigation_test.odin:214
+test "codemode reference: real OLS definition after edit" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const path = try testing.environ.getAlloc(arena, "PATH");
+    const config_module = @import("../lsp/config.zig");
+    const ols = try config_module.find_program(arena, testing.io, path, "ols") orelse {
+        std.debug.print("Not checked: real OLS freshness; OLS is not installed\n", .{});
+        return error.SkipZigTest;
+    };
+    try project.write("input.odin", "package fixture\n\n" ++
+        "Foo :: proc() -> int { return 11 }\nUse :: proc() -> int { return Foo() }\n");
+    const config = try std.json.Stringify.valueAlloc(arena, .{
+        .servers = .{.{ .id = "ols", .enabled = true, .include = .{"*.odin"}, .command = .{ols} }},
+    }, .{});
+    try project.write(".ymir/checks.json", config);
+    const table = try languages.merge(arena, &.{languages.DEFAULT_JSON});
+    try project.start_with(.{ .path = path }, null);
+    defer project.session.deinit();
+    project.session.set_table(&table);
+    const code = "\n" ++
+        "local before=tools.lsp{action='definition',path='input.odin',line=4,co" ++
+        "lumn=31}\n" ++
+        "assert(outcome().outcome=='Found',before)\n" ++
+        "assert(string.find(before,'return 11',1,true),before)\n" ++
+        "tools.edit{path='input.odin',oldText='return 11',newText='return 22'}\n" ++
+        "local after=tools.lsp{action='definition',path='input.odin',line=4,col" ++
+        "umn=31}\n" ++
+        "assert(outcome().outcome=='Found',after)\n" ++
+        "assert(string.find(after,'return 22',1,true),after)\n" ++
+        "assert(not string.find(after,'return 11',1,true),after)\n" ++
+        "text('real-ols-fresh-definition')\n";
+    try reference_success(
+        try project.run("real-ols-fresh", code, false),
+        "real-ols-fresh-definition",
+    );
 }
 
 // reference: src/agent_core/codemode_test.odin:93
