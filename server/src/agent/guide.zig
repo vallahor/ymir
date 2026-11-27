@@ -19,6 +19,7 @@ const phase_module = @import("guide_phase.zig");
 const composite_module = @import("guide_composite.zig");
 const types = @import("../providers/types.zig");
 const tree_print = @import("tree_print.zig");
+const helpers = @import("../codemode/helpers.zig");
 const effort_escalate = @import("effort_escalate.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const Tools = @import("tools.zig").Tools;
@@ -925,6 +926,9 @@ fn ops_of(
         if (tool_of(call) == .codemode) {
             const args = parse(arena, call.args);
             const code = if (args) |value| text_of(value, "code") else "";
+            // gate{job=ID} in a later script looks at the job a gate{} started.
+            var gate = std.mem.find(u8, code, "gate{") != null or
+                std.mem.find(u8, code, "gate(") != null;
             // A script can change files through a call the guide does not see.
             try ops.append(arena, .{ .shell = true });
             // tests{} and headless{}: test_run's command action names the call, the bash call
@@ -981,6 +985,30 @@ fn ops_of(
                     // Each run writes its own log: a rerun is never the same failure again.
                     guide.runner_runs +%= 1;
                     op.key = try arena.print("{s} {d}", .{ op.key, guide.runner_runs });
+                }
+                // gate{}: its background start verifies nothing; a look at its job that saw it
+                // end is the verification.
+                if (eql(nested.name, "bash")) {
+                    if (std.mem.find(u8, nested.args, helpers.GATE_MARK) != null) {
+                        gate = true;
+                        op = .{ .shell = true };
+                    } else if (gate and std.mem.find(u8, nested.args, "\"job\"") != null) {
+                        const ended = std.mem.find(u8, nested.text, " · exit 0 · ") != null;
+                        // Still running.
+                        if (!nested.failed and !ended) op = .{ .shell = true } else op = .{
+                            .kind = .verify,
+                            .failed = nested.failed,
+                            .declared = true,
+                            .gate = true,
+                            .key = "gate",
+                            .text = code,
+                            .scope = op.scope,
+                            .shell = true,
+                            .call = "gate{}",
+                            .loc = op.loc,
+                            .locs = op.locs,
+                        };
+                    }
                 }
                 try ops.append(arena, op);
             }
@@ -2574,6 +2602,86 @@ fn gate_batch(
     const args = try arena.print("{{\"code\":\"{s}\"}}", .{code});
     const batch = [_]Call{.{ .name = "codemode", .args = args, .nested = nested }};
     return gc_head(gc_line(try guide.turn(arena, context, &batch, false)));
+}
+
+// reference: src/agent_core/guide_test.odin:325
+test "guide: a gate seen ended with exit 0 is done; a running one verifies nothing" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try tmp.dir.createDirPath(io, ".ymir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{\"runners\":[],\"gate\":[\"make\"]}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try test_git(io, cwd, &.{ "init", "-q" });
+    try test_git(io, cwd, &.{ "add", "-A" });
+    try test_git(io, cwd, &.{ "commit", "-qm", "a" });
+    const pieces: outcome_pieces.Pieces = .initOne(.guide);
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    const context = gc_context(cwd, pieces);
+    try guide.begin(io, cwd);
+    const edit: Call = .{ .name = "edit", .args = "{\"path\":\"a.txt\"}" };
+    const start: Call = .{
+        .name = "bash",
+        .args = "{\"command\":\"echo '@@ymir-gate 1 command - make'\",\"background\":true}",
+    };
+    const wait = "{\"job\":\"j1\",\"wait\":120}";
+    const running: Call = .{
+        .name = "bash",
+        .args = wait,
+        .text = "[job j1 · running · 3 s · whole output: /x]\n",
+    };
+    const ended: Call = .{
+        .name = "bash",
+        .args = wait,
+        .text = "[job j1 · exit 0 · 9 s · whole output: /x]\n",
+    };
+    const failed: Call = .{
+        .name = "bash",
+        .args = wait,
+        .text = "[job j1 · exit 2 · 9 s · whole output: /x]\n",
+        .failed = true,
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "uno\n" });
+    const text = phase_module.TEXT;
+    // Still running: no verification.
+    try testing.expectEqualStrings(text.get(.changed), try gate_batch(
+        &guide,
+        arena,
+        context,
+        "tools.edit{}; gate{}",
+        &.{ edit, start, running },
+    ));
+    try testing.expectEqualStrings(
+        text.get(.failed),
+        try gate_batch(&guide, arena, context, "gate{job='j1'}", &.{failed}),
+    );
+    // The gate's build output.
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.out", .data = "built\n" });
+    try testing.expectEqualStrings(
+        text.get(.done),
+        try gate_batch(&guide, arena, context, "gate{job='j1'}", &.{ended}),
+    );
+    try testing.expect(guide.phase.all_verified);
+    // The next edit: only its file is changed since the last verification.
+    const testdata: Call = .{ .name = "edit", .args = "{\"path\":\"src/p/testdata/x.txt\"}" };
+    try testing.expectEqualStrings(
+        text.get(.changed),
+        try gate_batch(&guide, arena, context, "tools.edit{}", &.{testdata}),
+    );
+    try testing.expectEqual(1, guide.phase.changed.items.len);
+    try testing.expectEqualStrings("src/p/testdata/x.txt", guide.phase.changed.items[0]);
+    try testing.expect(!guide.phase.unknown);
+    // A package's declared run covers its testdata.
+    try testing.expect(guide.phase.covers("./test.sh src/p"));
+    try testing.expect(!guide.phase.covers("./test.sh src/q"));
 }
 
 // reference: src/agent_core/guide_test.odin:367
