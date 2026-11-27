@@ -466,3 +466,29 @@ test "codemode retention: exact encoded envelope" {
     try testing.expect(!test_has(details, "never retained"));
     try testing.expectEqual(0, patches.paths_len);
 }
+
+// reference: src/agent_core/codemode_retention_test.odin:61
+test "codemode retention: record and encoded byte limits" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var patches: RetainedPatches = .empty;
+    for (1..RECORDS_MAX + 2) |number| {
+        try test_patch(&patches, arena, "p", @intCast(number), .edit, "a", "x", false);
+    }
+    try testing.expect(patches.count <= RECORDS_MAX);
+    try testing.expect(patches.omitted > 0);
+    const coverage = try patches.finish(arena);
+    const envelope = try coverage.envelope(arena, patches.count, patches.omitted);
+    try testing.expect(envelope.len <= PATCH_BYTES_MAX);
+    const decoded = try test_decode(arena, envelope);
+    try testing.expectEqual(false, (try test_field(decoded, "complete")).bool);
+    const large = try test_repeat(arena, "\x01", PATCH_BYTES_MAX / 2);
+    const before = patches.count;
+    try test_patch(&patches, arena, "p", 1000, .edit, "huge", large, false);
+    try testing.expectEqual(before, patches.count);
+    try testing.expectEqual(0, patches.paths_len);
+    const unicode = try test_repeat(arena, "雪", PATCH_BYTES_MAX);
+    try test_patch(&patches, arena, "p", 1001, .edit, "huge", unicode, false);
+    try testing.expectEqual(before, patches.count);
+}
