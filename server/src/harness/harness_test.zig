@@ -2405,6 +2405,7 @@ test "harness: grep, find and read recovery fail on a file or folder they cannot
     try testing.expect(std.mem.find(u8, found.text, "local/hit.odin") != null);
 }
 
+// reference: src/harness/display_path_test.odin:11
 test "harness: a path inside the root shows relative, a path outside stays absolute" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -2423,7 +2424,21 @@ test "harness: a path inside the root shows relative, a path outside stays absol
     const root = fixture.root;
     const inside = try arena.print("{s}/src/a.odin", .{root});
     const outside = try arena.print("{s}/b.odin", .{other});
-    const Case = struct { tool: catalog.Kind, args: []const u8, want: []const u8, in_tree: bool };
+    var trees: TreeFinder = .{ .io = io };
+    defer trees.deinit();
+    const dir = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var disk: @import("../scout/tree.zig").DiskTree = .{ .io = io, .root = dir };
+    var tree = disk.tree();
+    tree.checkout = root;
+    var scout: @import("../scout/tool.zig").Scout = .{
+        .io = io,
+        .tree = tree,
+        .finder = trees.finder(),
+        .store = null,
+        .session = "",
+    };
+    const Case = struct { tool: ?catalog.Kind, args: []const u8, want: []const u8, in_tree: bool };
     const cases = [_]Case{
         .{
             .tool = .read,
@@ -2453,6 +2468,16 @@ test "harness: a path inside the root shows relative, a path outside stays absol
             .tool = .ls,
             .args = try arena.print("{{\"path\":\"{s}/gone\"}}", .{root}),
             .want = "cannot list gone: Not_Exist",
+            .in_tree = true,
+        },
+        .{
+            .tool = null,
+            .args = try arena.print(
+                "{{\"path\":\"{s}/src\",\"queries\":[" ++
+                    "{{\"id\":\"s\",\"op\":\"occurrences\",\"pattern\":\"alpha\"}}]}}",
+                .{root},
+            ),
+            .want = "src/a.odin",
             .in_tree = true,
         },
         .{
@@ -2506,19 +2531,15 @@ test "harness: a path inside the root shows relative, a path outside stays absol
     };
     var failed: u32 = 0;
     for (cases) |case| {
-        const got = fixture.harness.run(
-            arena,
-            case.tool,
-            case.args,
-            false,
-            &fixture.no_stop,
-            .direct,
-        );
-        var bad = std.mem.find(u8, got.text, case.want) == null;
-        if (case.in_tree and std.mem.find(u8, got.text, root) != null) bad = true;
+        const got = if (case.tool) |tool|
+            fixture.harness.run(arena, tool, case.args, false, &fixture.no_stop, .direct).text
+        else
+            (try scout.call(arena, case.args, false)).text;
+        var bad = case.want.len > 0 and std.mem.find(u8, got, case.want) == null;
+        if (case.in_tree and std.mem.find(u8, got, root) != null) bad = true;
         if (bad) {
             failed += 1;
-            std.debug.print("CASE {t} {s}\n---\n{s}\n===\n", .{ case.tool, case.args, got.text });
+            std.debug.print("CASE {s}: wanted {q} in {q}\n", .{ case.args, case.want, got });
         }
     }
     try testing.expectEqual(0, failed);
