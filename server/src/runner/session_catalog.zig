@@ -16,6 +16,7 @@ const Clock = @import("../clock.zig").Clock;
 const types = @import("../providers/types.zig");
 const tools_module = @import("../agent/tools.zig");
 const seam = @import("agent.zig");
+const native_agent = @import("../agent/agent.zig");
 const Harness = @import("../harness/harness.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const files = @import("../harness/files.zig");
@@ -4312,11 +4313,8 @@ fn reference_tool_payload(options: description.Options) !usize {
     try project.start_with_outcome(options.outcome);
     defer project.session.deinit();
     try project.session.agent_tools.describe(options);
-    const schemas = @import("../agent/agent.zig").schemas_for(
-        project.session.tools().schemas(),
-        .all,
-    );
-    return @import("../agent/agent.zig").tool_payload(schemas);
+    const schemas = native_agent.schemas_for(project.session.tools().schemas(), .all);
+    return native_agent.tool_payload(schemas);
 }
 
 // reference: src/agent_core/payload_size_test.odin:116
@@ -4345,6 +4343,34 @@ test "reference: default tool payload is at most 3945 without silent pieces addi
         .outcome = outcome_pieces.DEFAULT.differenceWith(.initMany(&.{ .@"resume", .composite })),
     });
     try testing.expectEqual(main, old);
+}
+
+// reference: src/agent_core/payload_size_test.odin:145
+test "reference: the tool payload omits guidance for unavailable tooling" {
+    const whole: description.Options = .{
+        .form = .main,
+        .outcome = .empty,
+        .tree_sitter = true,
+        .lsp = true,
+    };
+    const whole_size = try reference_tool_payload(whole);
+    const pieces = [_][2][]const u8{
+        .{ "", "" },
+        .{ ".go", "" },
+        .{ "", ".ts" },
+        .{ ".go", ".ts" },
+    };
+    var sizes: [pieces.len]usize = undefined;
+    for (pieces, &sizes) |piece, *size| {
+        var options = whole;
+        options.tree_sitter = piece[0].len > 0;
+        options.lsp = piece[1].len > 0;
+        size.* = try reference_tool_payload(options);
+    }
+    try testing.expect(sizes[0] < whole_size);
+    try testing.expect(sizes[0] < sizes[1]);
+    try testing.expect(sizes[0] < sizes[2]);
+    try testing.expectEqual(whole_size, sizes[3]);
 }
 
 // reference: src/agent_core/codemode_output_test.odin:286
