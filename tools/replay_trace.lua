@@ -23,8 +23,10 @@
 -- types of the wire events that name the call, and the call_stats row of that request
 -- (YMIR_RUN_STATS: tool_ms, after_ms, post_ms, ymir_ms). Per replay: the wall from turn/start to
 -- turn.completed and the load (uptime) at the start. Texts are compared after the normalisation of
--- tools/payload_parity.lua (the arm folder, the session id, ids, dates, clock times, ports, elapsed
--- times "[exit 0 · 21 ms]", the arm's notice nonces) and these masks of the replay route only:
+-- tools/payload_parity.lua (the arm folder, the session id, ids, dates, ports, elapsed times
+-- "[exit 0 · 21 ms]", the arm's notice nonces) and these masks of the replay route only:
+--   clock times "at 10:22:33" -> "at <TIME>", "<DATE>T10:22:33.000Z" -> "<DATE>T<TIME>"; a file
+--              position stays: "src/a.zig:12:34" and "a.c(583:12)" are not clock times
 --   durations  "odin: 2 folders in 0.2 s" -> "in <DUR>", also "21 ms"
 --   pids       "pid 4711" -> "pid <PID>"
 --   evidence   "Evidence s1-lo (src/runner)" -> "Evidence s<EV> (src/runner)": the scout id
@@ -166,7 +168,8 @@ local function normalise(text, literals)
   s = re.gsub(s, [=["tool_call_id":"[^"]*"]=], '"tool_call_id":"<CALL>"')
   s = re.gsub(s, [=["id":"[^"]*"]=], '"id":"<CALL>"')
   s = re.gsub(s, [=[\d{4}-\d{2}-\d{2}]=], '<DATE>')
-  s = re.gsub(s, [=[\b\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?\b]=], '<TIME>')
+  local clock = [=[((?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?)(?:Z|\b)]=]
+  s = re.gsub(s, [=[(?m)(^|[^\w:(./]|>T)]=] .. clock, '%1<TIME>')
   s = re.gsub(s, [=[(127\.0\.0\.1|localhost):\d+]=], '127.0.0.1:<PORT>')
   s = re.gsub(s, [=[\b\d+(\.\d+)? ?(ms|s)\]]=], '<ELAPSED>]')
   s = re.gsub(s, [=[\b\d+(\.\d+)? ?(ms|s)\b]=], '<DUR>')
