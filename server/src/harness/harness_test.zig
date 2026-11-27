@@ -187,6 +187,58 @@ test "harness bash tool status: progress is separate from output" {
     try testing.expect(std.mem.find(u8, result.text, "checks 1/3") == null);
 }
 
+// Occupy every ordinary slot so the next model call uses a fresh shell.
+const StatusProcs = @import("procs.zig");
+const STATUS_HOLD_COUNT = StatusProcs.SLOTS_MAX;
+
+fn hold_status_pool(shells: *StatusProcs, held: *[STATUS_HOLD_COUNT]StatusProcs.SlotId) !void {
+    const acquire_attempts_max = 200;
+    for (held) |*id| {
+        for (0..acquire_attempts_max) |_| {
+            // A merged call cannot use overflow. Its slot stays owned until take.
+            id.* = shells.submit(.{ .command = "true", .streams = .merged }) catch |err|
+                switch (err) {
+                    error.Busy => {
+                        try testing.io.sleep(.fromMilliseconds(10), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+            break;
+        } else return error.Busy;
+    }
+}
+
+// reference: src/harness/status_test.odin:96
+test "harness bash tool status: full warm pool publishes fresh progress" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const shells = fixture.harness.shells() orelse return error.TestUnexpectedResult;
+    var held: [STATUS_HOLD_COUNT]StatusProcs.SlotId = undefined;
+    try hold_status_pool(shells, &held);
+    const Fresh = struct {
+        fn publish(ptr: *anyopaque, chunk: []const u8) void {
+            const count: *u32 = @ptrCast(@alignCast(ptr));
+            if (std.mem.eql(u8, chunk, "fresh checks")) count.* += 1;
+        }
+    };
+    var count: u32 = 0;
+    const result = fixture.harness.run_with(
+        fixture.arena_state.allocator(),
+        .bash,
+        \\{"command":"printf 'fresh checks\\n' >\"$YMIR_TOOL_STATUS\"; sleep 0.5"}
+    ,
+        .{ .structured = true, .status = .{ .context = &count, .publish = Fresh.publish } },
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.details_json, "\"warm\":false") != null);
+    try testing.expectEqual(1, count);
+}
+
 test "harness bash tool status: private directories, file and late writer" {
     try skip_windows();
     var fixture: Fixture = undefined;
