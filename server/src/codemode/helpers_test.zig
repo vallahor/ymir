@@ -311,18 +311,18 @@ const RULES = [_]Rule{
     // p.jsonl and q.txt come in two pages; the second page of q.txt fails.
     .{
         .name = "read",
-        .has = "\"p.jsonl\",\"raw\":true,\"offset\":1}",
+        .has = "\"offset\":1,\"path\":\"p.jsonl\",\"raw\":true}",
         .details = "{\"path\":\"p.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n\",\"next\":3,\"next_" ++
             "byte\":9}",
     },
     .{
         .name = "read",
-        .has = "\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}",
+        .has = "\"offset\":3,\"path\":\"p.jsonl\",\"raw\":true}",
         .details = "{\"path\":\"p.jsonl\",\"content\":\"[2]\\n\"}",
     },
     .{
         .name = "read",
-        .has = "\"q.txt\",\"raw\":true,\"offset\":1}",
+        .has = "\"offset\":1,\"path\":\"q.txt\",\"raw\":true}",
         .details = "{\"path\":\"q.txt\",\"content\":\"q1\\nq2\\n\",\"next\":3,\"next_byte\":6}",
     },
     .{ .name = "read", .has = "\"q.txt\"", .text = "q.txt: read failed", .failed = true },
@@ -1582,7 +1582,8 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
             .source = "local t = {} for l, n in lines('a.txt') do t[#t+1] = n..'='..l end " ++
                 "return table.concat(t, ',')",
             .text = "1=l1,2=l2,3=l3",
-            .calls = "read {\"path\":\"a.txt\",\"raw\":true,\"offset\":1}\n",
+            .calls = "read {\"byte\":0,\"limit\":1000000000,\"offset\":1," ++
+                "\"path\":\"a.txt\",\"raw\":true}\n",
         },
         .{
             .source = "local t = {} for l in lines('x\\ny') do t[#t+1] = l end return " ++
@@ -1595,8 +1596,10 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
             .source = "local t = {} for l, n in lines('p.jsonl') do t[#t+1] = n..'='..l end " ++
                 "return table.concat(t, ',')",
             .text = "1={\"a\":1},2=,3=[2]",
-            .calls = "read {\"path\":\"p.jsonl\",\"raw\":true,\"offset\":1}\nread " ++
-                "{\"path\":\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}\n",
+            .calls = "read {\"byte\":0,\"limit\":1000000000,\"offset\":1," ++
+                "\"path\":\"p.jsonl\",\"raw\":true}\n" ++
+                "read {\"byte\":9,\"limit\":1000000000,\"offset\":3," ++
+                "\"path\":\"p.jsonl\",\"raw\":true}\n",
         },
         .{
             .source = "local j = jsonl('p.jsonl') return json.encode(j[1])..' " ++
@@ -1626,7 +1629,8 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
         .{
             .source = "return select(2, pcall(jsonl, '[exit 0]'))",
             .text = "jsonl([exit 0]): no such file",
-            .calls = "read {\"path\":\"[exit 0]\",\"raw\":true,\"offset\":1}\n",
+            .calls = "read {\"byte\":0,\"limit\":1000000000,\"offset\":1," ++
+                "\"path\":\"[exit 0]\",\"raw\":true}\n",
         },
         .{
             .source = "return select(2, pcall(lines, 5))",

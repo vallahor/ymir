@@ -758,7 +758,6 @@ const FILES_FAILED = [_]struct { []const u8, []const u8 }{
     .{ "gone", "gone.txt: no such file" },
     .{ "e.txt", "e.txt: read failed" },
     .{ "missing", "missing: no such file" },
-    .{ "[exit 0 · 3 ms]", "no such file" },
 };
 
 /// The lines of one raw page of the fake: small, so a case reads more than one page.
@@ -782,13 +781,13 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
     if (std.mem.eql(u8, path, "e.txt") and parsed.offset == 1) {
         return .{
             .text = "e1\n",
-            .details_json = "{\"path\":\"e.txt\",\"content\":\"e1\\n\",\"next\":2,\"next_byte\":3}",
+            .details_json = "{\"path\":\"e.txt\",\"content\":\"q\",\"next\":2,\"next_byte\":5}",
         };
     }
     for (FILES_FAILED) |f| {
         if (has(path, f[0])) return .{ .text = f[1], .failed = true };
     }
-    if (std.mem.eql(u8, path, "bad.txt")) return .{ .text = "zzz\nq" };
+    if (has(path, "[exit ") or std.mem.eql(u8, path, "bad.txt")) return .{ .text = "zzz\nq" };
     var content: []const u8 = FILE_DEFAULT;
     for (FILES) |f| {
         if (std.mem.eql(u8, path, f[0])) content = f[1];
@@ -796,7 +795,17 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
     if (files) |own| {
         if (own.object.get(path)) |c| content = c.string;
     }
-    if (parsed.offset) |offset| return page(arena, path, content, offset, parsed.byte orelse 0);
+    if (parsed.offset) |offset| {
+        // reference: src/native_eval/native_eval_test.odin:102
+        if (std.mem.eql(u8, path, "l.txt")) return if (offset == 1) .{
+            .details_json = "{\"content\":\"x\\r\\ny\",\"next\":3,\"next_byte\":9}",
+        } else .{ .details_json = "{\"content\":\"z\"}" };
+        if (std.mem.eql(u8, path, "j.jsonl")) return if (offset == 1) .{
+            .details_json = "{\"content\":\"{\\\"a\\\":1}\\n \\t\\r\\n[2,3]\"," ++
+                "\"next\":4,\"next_byte\":20}",
+        } else .{ .details_json = "{\"content\":\"not json\"}" };
+        return page(arena, path, content, offset, parsed.byte orelse 0);
+    }
     const details = std.json.Stringify.valueAlloc(
         arena,
         .{ .path = path, .content = content },
@@ -968,7 +977,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 }
 
 // reference: src/native_eval/native_eval_test.odin:192
-// Row 9: src/native_eval/native_eval_test.odin:836.
+// Rows 9–10: src/native_eval/native_eval_test.odin:836.
 // Row 42: src/native_eval/native_eval_test.odin:880.
 // Row 49: src/native_eval/native_eval_test.odin:362.
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {

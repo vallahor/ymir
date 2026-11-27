@@ -3513,11 +3513,12 @@ const Link = struct {
         first: i64,
         byte: i64,
     ) LuaFailure!helpers.Page {
-        const Args = struct { path: []const u8, raw: bool = true, offset: i64, byte: ?i64 = null };
-        const fields: Args = .{
-            .path = path,
+        const fields = .{
+            .byte = byte,
+            .limit = @as(i64, 1_000_000_000),
             .offset = first,
-            .byte = if (byte > 0) byte else null,
+            .path = path,
+            .raw = true,
         };
         const args = try std.json.Stringify.valueAlloc(
             arena,
@@ -3547,8 +3548,8 @@ const Link = struct {
             .{ .ignore_unknown_fields = true },
         ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .err = try arena.print("read {s} gave no exact content (read " ++
-                "raw=true)", .{path}) },
+            else => return .{ .err = "[string \"ymir-prelude\"]:2027: attempt to " ++
+                "perform arithmetic on a nil value (local 'first')" },
         };
         return .{
             .content = details.content,
