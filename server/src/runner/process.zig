@@ -552,11 +552,19 @@ pub fn run(
         session_id,
         "the session runner did not open: Project",
     );
+    const launch_resolved: ?[]const u8 = if (parsed.cwd) |cwd|
+        paths.real_path(arena, io, cwd) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        }
+    else
+        root;
+    // Resolve links before removing `..`. The lexical fallback is only a launch path.
     const launch = if (parsed.cwd) |cwd| paths.absolute(
         arena,
         os,
         current,
-        cwd,
+        launch_resolved orelse cwd,
     ) catch return fail.send(out, session_id, "the session runner did not open: Project") else root;
     // A worker's run row: its prompt, its policy chain, its security mode and its role.
     const worker_run: ?WorkerRun = if (parsed.worker)
@@ -12176,6 +12184,176 @@ fn expect_plugin_receipt(
     const reply = try host.command(arena, "demo", "hello", "{}");
     try std.testing.expect(!reply.is_error);
     try std.testing.expectEqualStrings(expected, reply.text);
+}
+
+// no reference test: git grep -n -E 'find_work_tree_root|plugins_init' PIN -- '*_test.odin'
+// expected from: the reference binary, first-valid symlink, command hello output.
+test "runner process: plugin consent at a symlink parent uses the real checkout" {
+    try test_plugin_consent_route(.symlink_parent);
+}
+
+const PluginConsentCase = enum { symlink_parent, bare, nested };
+const PLUGIN_RECEIPT_TEXT = "canonical receipt";
+
+fn test_plugin_consent_route(case: PluginConsentCase) !void {
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/nested/subdir");
+    try tmp.dir.createDir(io, "home", .default_dir);
+    try tmp.dir.createDir(io, "state", .default_dir);
+    try tmp.dir.createDir(io, "tmp", .default_dir);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", arena);
+    const state = try tmp.dir.realPathFileAlloc(io, "state", arena);
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const nested = try tmp.dir.realPathFileAlloc(io, "repo/nested", arena);
+    try test_git_init(arena, repo);
+    try test_git_init(arena, nested);
+    const receipt_root = switch (case) {
+        .symlink_parent, .nested => nested,
+        .bare => repo,
+    };
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    try test_install_consent_plugin(arena, tmp.dir, &layout, receipt_root);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("YMIR_STATE_DIR", state);
+    try env.put("TMPDIR", try tmp.dir.realPathFileAlloc(io, "tmp", arena));
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
+    const request =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/plugin/command\",\"params\":{" ++
+        "\"session\":\"s_consent\",\"plugin\":\"demo\",\"command\":\"hello\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "request.jsonl", .data = request });
+    const input = try tmp.dir.realPathFileAlloc(io, "request.jsonl", arena);
+    const checkout = switch (case) {
+        .symlink_parent => nested,
+        .bare, .nested => repo,
+    };
+    const launch = switch (case) {
+        .symlink_parent => link: {
+            try tmp.dir.symLink(io, "nested/subdir", "repo/link", .{ .is_directory = true });
+            break :link "link/..";
+        },
+        .bare => bare: {
+            // First prove the same runner can call the command with the existing receipt.
+            const accepted = try test_consent_command(arena, &env, binary, input, repo, repo, repo);
+            try std.testing.expectEqualStrings(PLUGIN_RECEIPT_TEXT, accepted orelse "");
+            try tmp.dir.deleteTree(io, "repo/.git");
+            try test_git_bare(arena, repo, &env);
+            break :bare repo;
+        },
+        .nested => nested,
+    };
+    const reply = try test_consent_command(arena, &env, binary, input, repo, checkout, launch);
+    switch (case) {
+        .symlink_parent => {
+            try std.testing.expectEqualStrings(PLUGIN_RECEIPT_TEXT, reply orelse "");
+            try test_consent_work_folder(arena, checkout, nested);
+        },
+        .bare, .nested => try std.testing.expectEqual(@as(?[]const u8, null), reply),
+    }
+}
+
+fn test_git_bare(arena: std.mem.Allocator, root: []const u8, env: *std.process.Environ.Map) !void {
+    const result = try std.process.run(arena, std.testing.io, .{
+        .argv = &.{ "/usr/bin/git", "init", "-q", "--bare", "--template=", root },
+        .environ_map = env,
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    try std.testing.expect(result.term.success());
+}
+
+fn test_install_consent_plugin(
+    arena: std.mem.Allocator,
+    dir: std.Io.Dir,
+    layout: *const paths.StateLayout,
+    root: []const u8,
+) !void {
+    const io = std.testing.io;
+    try dir.createDirPath(io, "source/demo");
+    try dir.writeFile(io, .{
+        .sub_path = "source/demo/plugin.json",
+        .data = "{\"id\":\"demo\",\"version\":\"0.1.0\",\"contract\":1,\"experimental\":true," ++
+            "\"runtime\":\"lua\",\"entry\":\"main.lua\",\"roles\":\"both\"}",
+    });
+    try dir.writeFile(io, .{
+        .sub_path = "source/demo/main.lua",
+        .data =
+        \\return function(op)
+        \\ if op == 'register' then
+        \\  return json.encode({{kind='command', id='hello', description='Hello'}})
+        \\ end
+        \\ return [[{"text":"canonical receipt"}]]
+        \\end
+        ,
+    });
+    var host = try open_session_plugins(std.testing.allocator, io, arena, .native, layout, root, null);
+    defer host.deinit();
+    try host.install(arena, try dir.realPathFileAlloc(io, "source/demo", arena), null);
+    try host.set(arena, "demo", .trust, null);
+    try host.set(arena, "demo", .enable, null);
+}
+
+fn test_consent_command(
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    binary: []const u8,
+    input: []const u8,
+    current: []const u8,
+    root: []const u8,
+    launch: []const u8,
+) !?[]const u8 {
+    const output_bytes_max = 16 * 1024;
+    const call = try std.process.run(arena, std.testing.io, .{
+        .argv = &.{
+            "/bin/sh", "-c",     "input=$1; shift; exec \"$@\" < \"$input\"", "sh",        input,       binary,
+            "--run",   "--root", root,                                        "--session", "s_consent", "--cwd",
+            launch,
+        },
+        .cwd = .{ .path = current },
+        .environ_map = env,
+        .stdout_limit = .limited(output_bytes_max),
+        .stderr_limit = .limited(output_bytes_max),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } },
+    });
+    errdefer std.debug.print("plugin runner:\n{s}\n{s}\n", .{ call.stdout, call.stderr });
+    try std.testing.expect(call.term.success());
+    const Reply = struct {
+        id: ?u32 = null,
+        result: ?struct { value: struct { text: []const u8 } } = null,
+    };
+    var lines = std.mem.tokenizeScalar(u8, call.stdout, '\n');
+    for (0..output_bytes_max) |_| {
+        const line = lines.next() orelse return error.MissingReply;
+        const reply = try codec.decode(Reply, arena, line, null);
+        if (reply.id == 1) return if (reply.result) |result| result.value.text else null;
+    }
+    return error.OutputLimit;
+}
+
+fn test_consent_work_folder(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    expected: []const u8,
+) !void {
+    var db = try sqlite.Db.open(try session.db_path(arena, root, "s_consent"), .read_only);
+    defer db.close();
+    var row = try db.prepare("SELECT json_extract(value, '$') FROM setting WHERE key = ?");
+    defer row.finalize();
+    try row.bind_text(1, Runner.WORK_DIR_KEY);
+    try std.testing.expect(try row.step());
+    try std.testing.expectEqualStrings(expected, row.column_text(0));
 }
 
 /// The earlier program's store: exactly its two tables.
