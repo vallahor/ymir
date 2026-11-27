@@ -19,7 +19,7 @@ pub const COMPACT_BYTES_MIN: u32 = 1024 * 1024;
 pub const BLOCK_BYTES_MAX: u32 = 64 * 1024;
 /// The changes of one edit call that its block shows.
 pub const BLOCK_EDITS_MAX: u32 = 64;
-/// The records of a script's `x-ymir/nested` that its patch reads; the others count as not
+/// The records of a script's `result.nestedCalls` that its patch reads; the others count as not
 /// shown.
 pub const PATCH_RECORDS_MAX: u32 = 256;
 /// The first byte of a patch line that names the file of the patch lines after it.
@@ -123,7 +123,7 @@ pub const BlockKind = enum(u8) {
 const BlockTool = enum { edit, codemode };
 /// The tools whose result has a `patch`.
 const PatchTool = enum { edit, write };
-/// The status of a record of `x-ymir/nested`.
+/// The status of a record of `result.nestedCalls`.
 const NestedStatus = enum { ok, @"error" };
 
 pub const ToolVerb = enum { read, edit, write, bash, list, shell_list, codemode, other };
@@ -554,9 +554,8 @@ pub const Timeline = struct {
                 var tool: Tool = if (detail_old == .tool) detail_old.tool else .{};
                 tool.verb = std.meta.stringToEnum(ToolVerb, fields.tool) orelse .other;
                 tool.retained = 0;
-                const nested = fields.@"x-ymir/nested";
-                if (nested == .object) {
-                    if (nested.object.get("calls")) |calls| {
+                if (retained_envelope(fields.result)) |nested| {
+                    if (nested.get("calls")) |calls| {
                         if (calls == .array) {
                             const count = @min(calls.array.items.len, std.math.maxInt(u32));
                             tool.retained = @intCast(count);
@@ -960,19 +959,25 @@ fn tool_block(scratch: Allocator, tool_name: []const u8, args: wire.Value) Alloc
     }
 }
 
+fn retained_envelope(result: wire.Value) ?std.json.ObjectMap {
+    if (result != .object) return null;
+    const nested = result.object.get("nestedCalls") orelse return null;
+    return switch (nested) {
+        .object => |object| object,
+        else => null,
+    };
+}
+
 /// The patch of a tool row (`Tool.patch`). A script's: each successful record of
-/// `x-ymir/nested` with a patch, as a path line and its patch lines; a last `\` line counts the
-/// records not shown (the server's `omitted`, the records past PATCH_RECORDS_MAX and the ones
-/// past BLOCK_BYTES_MAX). A write's or an edit's: the `patch` of its result. "": none.
+/// `result.nestedCalls` with a patch, as a path line and its patch lines. A last `\` line counts
+/// the records not shown (the server's `omitted` and the records past either size limit).
+/// A write's or an edit's: the `patch` of its result. "": none.
 fn tool_patch(
     scratch: Allocator,
     fields: wire.ToolCallData,
     starts: *PatchStarts,
 ) Allocator.Error![]const u8 {
-    switch (fields.@"x-ymir/nested") {
-        .object => |nested| return nested_patch(scratch, nested, starts),
-        else => {},
-    }
+    if (retained_envelope(fields.result)) |nested| return nested_patch(scratch, nested, starts);
     _ = std.meta.stringToEnum(PatchTool, fields.tool) orelse return "";
     const result = switch (fields.result) {
         .object => |object| object,
@@ -1523,6 +1528,7 @@ test "timeline: an edit call's block is its changes as diff lines; a codemode ca
     }
 }
 
+// no reference test: git grep -n PATCH_RECORDS_MAX a0301b53d -- 'src/*_test.odin'
 test "timeline: a tool row's patch: a script's records, a write's or an edit's result, or none" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1533,11 +1539,11 @@ test "timeline: a tool row's patch: a script's records, a write's or an edit's r
     // A script: a path line before each patch, no failed record, the omitted count last.
     _ = try apply_text(&timeline, arena,
         \\{"seq":1,"session":"s","type":"item.completed","data":{"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
-        \\ "args":{"code":"x"},"x-ymir/nested":{"calls":[
+        \\ "args":{"code":"x"},"result":{"nestedCalls":{"calls":[
         \\  {"id":"c/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},"details":{"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"}},
         \\  {"id":"c/2","name":"edit","status":"error","arguments":{"path":"x.zig"}},
         \\  {"id":"c/3","name":"write","status":"ok","arguments":{"path":"b.zig"},"details":{"patch":"@@ -0,0 +1,1 @@\n+c"}}],
-        \\ "complete":false,"omitted":1}}}}
+        \\ "complete":false,"omitted":1}}}}}
     );
     try testing.expectEqual(BlockKind.script, timeline.row(0).detail.tool.block_kind);
     const script_patch = "=a.zig\n@@ -1,1 +1,1 @@\n-a\n+b\n=b.zig\n@@ -0,0 +1,1 @@\n+c\n" ++
@@ -1574,6 +1580,7 @@ test "timeline: a tool row's patch: a script's records, a write's or an edit's r
     try testing.expectEqualStrings("", timeline.row(4).patch);
 }
 
+// no reference test: git grep -n PATCH_RECORDS_MAX a0301b53d -- 'src/*_test.odin'
 test "timeline: a script's patch counts the records past its byte limit as not shown" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1583,11 +1590,11 @@ test "timeline: a script's patch counts the records past its byte limit as not s
     const long: [BLOCK_BYTES_MAX]u8 = @splat('x');
     const event = try std.fmt.allocPrint(arena,
         \\{{"seq":1,"session":"s","type":"item.completed","data":{{"id":"i_1","kind":"tool_call","status":"completed","data":{{"tool":"codemode",
-        \\ "args":{{"code":"x"}},"x-ymir/nested":{{"calls":[
+        \\ "args":{{"code":"x"}},"result":{{"nestedCalls":{{"calls":[
         \\  {{"id":"c/1","name":"edit","status":"ok","arguments":{{"path":"a"}},"details":{{"patch":"+a\n"}}}},
         \\  {{"id":"c/2","name":"write","status":"ok","arguments":{{"path":"b"}},"details":{{"patch":"+{s}\n"}}}},
         \\  {{"id":"c/3","name":"edit","status":"ok","arguments":{{"path":"c"}},"details":{{"patch":"+c\n"}}}}],
-        \\ "complete":true,"omitted":0}}}}}}}}
+        \\ "complete":true,"omitted":0}}}}}}}}}}
     , .{&long});
     _ = try apply_text(&timeline, arena, event);
     const patch = "=a\n+a\n=c\n+c\n\\ 1 more change not shown\n";
@@ -1724,6 +1731,7 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
     );
 }
 
+// no reference test: git grep -n PATCH_RECORDS_MAX a0301b53d -- 'src/*_test.odin'
 test "timeline: the spans of a script's nested record move to the record's place in the row's patch" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1734,11 +1742,11 @@ test "timeline: the spans of a script's nested record move to the record's place
     // Record 1 has no patch: its spans go. Record 9 does not exist.
     _ = try apply_text(&timeline, arena,
         \\{"seq":1,"session":"s","type":"item.completed","data":{"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
-        \\ "args":{"code":"x"},"x-ymir/nested":{"calls":[
+        \\ "args":{"code":"x"},"result":{"nestedCalls":{"calls":[
         \\  {"id":"c/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},"details":{"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"}},
         \\  {"id":"c/2","name":"edit","status":"error","arguments":{"path":"x.zig"}},
         \\  {"id":"c/3","name":"write","status":"ok","arguments":{"path":"b.zig"},"details":{"patch":"@@ -0,0 +1,1 @@\n+c"}}],
-        \\ "complete":true},
+        \\ "complete":true}},
         \\ "x-ymir/highlight":[
         \\  {"field":"x-ymir/nested","spans":[[17,1,5]]},
         \\  {"field":"x-ymir/nested","index":1,"spans":[[0,1,1]]},

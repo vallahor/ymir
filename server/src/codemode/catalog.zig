@@ -104,6 +104,8 @@ pub const Result = struct {
     outline_read: bool = false,
     /// A script's result: the calls it made, in run order.
     nested: []const Nested = &.{},
+    /// The script's retained edit records, before fitting the parent end.
+    patch_coverage: @import("RetainedPatches.zig").Coverage = .{},
     /// A navigation line for the model ("" none): the run shows it after the script's output,
     /// never in the text the script gets.
     nav: []const u8 = "",

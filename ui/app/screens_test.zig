@@ -998,12 +998,12 @@ const patch_snapshot_json =
     \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Change them"}},
     \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"codemode",
     \\   "args":{"code":"tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}\ntools.write{path=\"b.zig\",content=\"x\"}"},
-    \\   "output":"done","x-ymir/call_id":"c_1","x-ymir/nested":{"calls":[
+    \\   "output":"done","x-ymir/call_id":"c_1","result":{"nestedCalls":{"calls":[
     \\    {"id":"c_1/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},
     \\     "details":{"patch":"@@ -1,3 +1,3 @@\n const a = 0;\n-const b = one;\n+const b = two;\n const c = 2;\n"}},
     \\    {"id":"c_1/2","name":"write","status":"ok","arguments":{"path":"b.zig"},
     \\     "details":{"patch":"@@ -0,0 +1,5 @@\n+x1\n+x2\n\\ patch cut: 3 more lines not shown\n"}}],
-    \\   "complete":false,"omitted":1}}},
+    \\   "complete":false,"omitted":1}}}},
     \\  {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","oldText":"one","newText":"two"},
     \\   "result":{"path":"a.zig","edits":1,"line":2,"patch":"@@ -1,3 +1,3 @@\n const a = 0;\n-const b = one;\n+const b = two;\n const c = 2;\n"},
     \\   "parent":"i_2","x-ymir/call_id":"c_1/1"}},

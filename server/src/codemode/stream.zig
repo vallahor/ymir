@@ -445,6 +445,7 @@ pub fn finish(
         .details_json = try arena.dupe(u8, result.details_json),
         .failed = result.failed,
         .nested = nested,
+        .patch_coverage = result.patch_coverage,
     };
 }
 
@@ -566,6 +567,7 @@ fn run_main(stream: *Stream) void {
         .stop = &stream.stop,
         .steered = stream.config.steered,
         .observer = observer,
+        .parent_call_id = stream.config.call_id,
         .io = stream.io,
         .prerun = stream.config.prerun,
         .gate = .{ .context = stream, .check = check_gate, .ended = ended_gate },

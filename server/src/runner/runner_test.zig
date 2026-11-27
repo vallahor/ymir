@@ -3039,15 +3039,20 @@ test "runner: nested script call: a script's call is its own tool item under the
     try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"alpha\",\"parent\":"));
 }
 
-test "runner: a script's nested writes and edits go on its completed tool item as x-ymir/nested" {
+// no reference test: git grep -n 'later failure' a0301b53d -- 'src/runner/*_test.odin'
+// expected from: the reference binary, cmq/retention/after_failure, completed item c1
+test "runner: the script's retained patches are in its result" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    const nested = "{\"calls\":[{\"id\":\"c1/1\",\"name\":\"edit\",\"status\":\"ok\",\"arguments" ++
-        "\":{\"path\":\"a\"},\"details\":{\"patch\":\"-a\\n+b\\n\"}}],\"complete\":true,\"omitte" ++
-        "d\":0}";
+    const nested =
+        \\{"calls":[{"id":"c1/1","name":"edit","status":"ok","arguments":{"path":"a"},
+    ++
+        \\"details":{"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"}}],"complete":true,"omitted":0}
+    ;
+    const details = "{\"nestedCalls\":" ++ nested ++ "}";
     const outputs = [_]agent_seam.Output{
         .{ .tool_start = .{ .call_id = "c1", .name = "codemode", .args = "{}" } },
-        .{ .tool_end = .{ .call_id = "c1", .output = "done", .nested = nested } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "done", .details = details } },
     };
     var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
     var options = fixture.options(fixture.root, null);
@@ -3060,8 +3065,8 @@ test "runner: a script's nested writes and edits go on its completed tool item a
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     // The completed item has the field as JSON; the started item has none.
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"x-ymir/nested\":" ++ nested));
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"x-ymir/nested\":"));
+    try testing.expectEqual(1, count(lines, "\"result\":" ++ details));
+    try testing.expectEqual(0, count(lines, "\"x-ymir/nested\":"));
 }
 
 test "runner: highlight: a streaming message gets item.updated spans at most every 100 ms; the items get x-ymir/highlight" {

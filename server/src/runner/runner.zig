@@ -1736,8 +1736,6 @@ const ToolOutput = struct {
     output: []const u8 = "",
     error_text: ?[]const u8 = null,
     details: []const u8 = "",
-    /// The `x-ymir/nested` JSON of a script.
-    nested: []const u8 = "",
 };
 
 fn publish_tool_item(
@@ -1755,7 +1753,6 @@ fn publish_tool_item(
         .args = tool.args,
         .output = out.output,
         .details = out.details,
-        .nested = out.nested,
     };
     const highlights: []const protocol.Highlight = if (runner.highlighter) |highlighter|
         try highlight.tool_highlights(highlighter, arena_state.allocator(), tool_item)
@@ -1777,7 +1774,6 @@ fn publish_tool_item(
             .parent = if (tool.parent.len > 0) tool.parent else null,
             .@"x-ymir/pending" = event_type == .@"item.started" and tool.pending,
             .@"x-ymir/call_id" = tool.call_id,
-            .@"x-ymir/nested" = .{ .json = out.nested },
             .@"x-ymir/highlight" = highlights,
         },
     };
@@ -1832,7 +1828,6 @@ fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
             .output = end.output,
             .error_text = if (end.is_error) end.output else null,
             .details = if (no_details) "{}" else end.details,
-            .nested = end.nested,
         });
     }
 }

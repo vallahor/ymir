@@ -70,6 +70,7 @@ const NIL = value.NIL;
 pub const Catalog = catalog_module.Catalog;
 pub const Tool = catalog_module.Tool;
 pub const Result = catalog_module.Result;
+const RetainedPatches = @import("RetainedPatches.zig");
 pub const Nested = catalog_module.Nested;
 
 /// A script over this many bytes is refused before the parse.
@@ -259,6 +260,8 @@ pub const Options = struct {
     script_wait_cap_ms: i64 = SCRIPT_WAIT_CAP_MS,
     /// Sees each call start and end; null: nobody.
     observer: ?catalog_module.Observer = null,
+    /// Parent tool call ID for retained edit records; empty in a stand-alone run.
+    parent_call_id: []const u8 = "",
     /// The outcome pieces on (`YMIR_OUTCOME`): without `expect` an unread failure stops
     /// nothing; without `trace` no trace; without `revert` and `composite` no mark{} and
     /// revert(m). The kept run of `resume` is the caller's: it gives no `kept`.
@@ -423,6 +426,7 @@ const Runner = struct {
     nested: std.ArrayList(catalog_module.Nested) = .empty,
     /// The bytes of the arguments and texts `nested` keeps (nested_record).
     nested_bytes: usize = 0,
+    retained_patches: RetainedPatches = .empty,
     /// The calls the observer saw start.
     observed: u32 = 0,
     /// The gate refused the last call.
@@ -2932,6 +2936,9 @@ fn begin_nested(
     else
         null;
     const number = runner.observed + 1;
+    if (runner.options.parent_call_id.len > 0 and target == .builtin) {
+        try runner.retained_patches.start(ev.arena, number, target.builtin, args_json);
+    }
     if (runner.options.observer) |observer| observer.started(
         observer.context,
         number,
@@ -3091,6 +3098,16 @@ fn record_nested(
         result.wire_details
     else
         result.details_json;
+    if (runner.options.parent_call_id.len > 0 and target == .builtin) {
+        try runner.retained_patches.end(
+            arena,
+            runner.options.parent_call_id,
+            call.number,
+            target.builtin,
+            wire_details,
+            result.failed,
+        );
+    }
     if (runner.options.observer) |observer| observer.ended(
         observer.context,
         call.number,
@@ -5668,6 +5685,7 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         .details_json = details,
         .failed = end != .done,
         .nested = runner.nested.items,
+        .patch_coverage = try runner.retained_patches.finish(arena),
     };
 }
 
