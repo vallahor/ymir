@@ -966,6 +966,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
     return writer.buffered();
 }
 
+// reference: src/native_eval/native_eval_test.odin:192
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
     var want_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;
@@ -985,11 +986,12 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             line,
             .{ .ignore_unknown_fields = true },
         );
-        var fake: Fake = .{
-            .arena = arena,
-            .tools = try tools_of(arena, row.catalog),
-            .files = row.files,
+        // The lesson signature case has no catalog entries to describe.
+        const tools: []const Tool = switch (number) {
+            18 => &.{}, // reference: src/native_eval/native_eval_test.odin:313
+            else => try tools_of(arena, row.catalog),
         };
+        var fake: Fake = .{ .arena = arena, .tools = tools, .files = row.files };
         fake.process = number >= 57 and number <= 59;
         // The host of process_test.odin also has the tool test_run.
         if (fake.process) fake.tools = try with_test_run(arena, fake.tools);
