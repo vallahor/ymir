@@ -196,6 +196,7 @@ emit_ns: std.atomic.Value(u64) = .init(0),
 // Shared with the task thread: under `mutex`.
 mutex: std.Io.Mutex = .init,
 queue: std.ArrayList(Item) = .empty,
+queue_reserved: u32 = 0,
 steers: std.ArrayList(Steer) = .empty,
 accepting_steers: bool = false,
 totals: seam.Stats = .{},
@@ -437,14 +438,17 @@ const Item = struct {
     provider_end: ?transport.Ended = null,
     /// The level of a `.note`.
     note_level: Login.Level = .info,
+    borrowed: bool = false,
 
     fn free(item: *Item, gpa: Allocator) void {
         if (item.user_input) |*input| input.deinit(gpa);
-        gpa.free(item.a);
-        gpa.free(item.b);
-        gpa.free(item.c);
-        gpa.free(item.d);
-        gpa.free(item.e);
+        if (!item.borrowed) {
+            gpa.free(item.a);
+            gpa.free(item.b);
+            gpa.free(item.c);
+            gpa.free(item.d);
+            gpa.free(item.e);
+        }
         item.* = undefined;
     }
 
@@ -1336,6 +1340,7 @@ fn run_task(native: *Native) void {
         .none => unreachable,
         .turn => {
             native.run_stats = .start(native.clock.monotonic_ns());
+            defer native.set_queue_reserve(0);
             const turned = native.turn();
             // The idle agent keeps no request for pings.
             native.keepwarm.forget();
@@ -1362,12 +1367,12 @@ fn run_task(native: *Native) void {
             );
             native.hooks.vtable.turn_end(native.hooks.context);
             const result = turned catch |err| {
-                if (err != error.FoldFailed and !native.stopped()) native.push_text(
-                    .failure,
+                if (err != error.FoldFailed and !native.stopped()) native.push_turn_failure(
                     switch (err) {
                         error.OutOfMemory => "the agent ran out of memory",
                         error.HistoryFull => "the history is full: fold or start a new session",
                         error.QueueFull => "the agent's output queue is full",
+                        error.ConcurrencyUnavailable => "the tool batch could not start",
                         error.FoldFailed => unreachable,
                     },
                 ) catch |push_err| switch (push_err) {
@@ -1393,7 +1398,7 @@ fn run_task(native: *Native) void {
     }
 }
 
-const TurnError = error{ OutOfMemory, HistoryFull, QueueFull, FoldFailed };
+const TurnError = error{ OutOfMemory, HistoryFull, QueueFull, FoldFailed, ConcurrencyUnavailable };
 
 const Continuation = enum {
     length,
@@ -2840,10 +2845,38 @@ fn call_route(native: *const Native, name: []const u8) []const u8 {
     return name;
 }
 
+const BatchLane = enum {
+    read,
+    scout,
+    write,
+    bash,
+
+    fn dependency_lane(lane: BatchLane) tools_module.Lane {
+        return switch (lane) {
+            .read, .scout => .read,
+            .write => .write,
+            .bash => .bash,
+        };
+    }
+};
+
+fn batch_lane(native: *const Native, name: []const u8) BatchLane {
+    if (catalog.kind_of(name)) |kind| return switch (native.tools.lane(kind)) {
+        .read => .read,
+        .write => .write,
+        .bash => .bash,
+    };
+    const Extra = @import("../runner/model_tools.zig").Extra;
+    return switch (std.meta.stringToEnum(Extra, name) orelse return .bash) {
+        .scout => .scout,
+        .check, .lsp => .bash,
+    };
+}
+
 const Slot = struct {
     call: tools_module.Call,
     route_name: ?[]const u8 = null,
-    lane: tools_module.Lane = .read,
+    lane: BatchLane = .read,
     result: tools_module.Result = .{ .text = History.NOT_STARTED, .is_error = true },
     allowed: bool = false,
     /// The gate refused the call: for the guide it ran nothing.
@@ -2864,9 +2897,74 @@ const Slot = struct {
     arena: std.heap.ArenaAllocator,
 };
 
-/// Runs the calls of the last answer: writes in call order with a hook before and after
-/// each batch of them, a shell call alone, the reads last and in parallel. Each call meets
-/// the gate first. The results go into the history in call order, one user message.
+const BatchResults = struct {
+    memory: std.heap.ArenaAllocator,
+    blocks: []types.Block,
+    parts: [][2]types.ResultPart,
+
+    fn init(gpa: Allocator, call_count: usize) Allocator.Error!BatchResults {
+        assert(call_count <= CALLS_MAX);
+        var memory: std.heap.ArenaAllocator = .init(gpa);
+        errdefer memory.deinit();
+        const arena = memory.allocator();
+        const blocks = try arena.alloc(types.Block, call_count);
+        const parts = try arena.alloc([2]types.ResultPart, call_count);
+        return .{ .memory = memory, .blocks = blocks, .parts = parts };
+    }
+
+    fn keep(results: *BatchResults, native: *Native, slots: []Slot) void {
+        var states: [CALLS_MAX]std.heap.ArenaAllocator.State = undefined;
+        for (slots, results.blocks, results.parts, 0..) |*slot, *block, *parts, index| {
+            const result = slot.result;
+            parts[0] = .{ .text = result.text };
+            if (slot.image) |image| parts[1] = .{ .image = image };
+            block.* = .{ .tool_result = .{
+                .call_id = slot.call.id,
+                .parts = parts[0..if (slot.image == null) 1 else 2],
+                .is_error = result.is_error,
+                .details = result.details,
+                .completed_ms = if (result.streamed) native.stream_answer_ms else null,
+                .script_calls = @intCast(result.nested.len),
+            } };
+            states[index] = slot.arena.state;
+            slot.arena.state = .init;
+        }
+        native.history.keep_results(
+            .{ .role = .user, .blocks = results.blocks },
+            results.memory.state,
+            states[0..slots.len],
+        );
+        results.memory.state = .init;
+    }
+};
+
+/// The retained history owns these views until the runner drains the failed turn.
+fn publish_raw_batch_ends(native: *Native, slots: []const Slot) void {
+    for (slots) |slot| {
+        const result = slot.result;
+        native.publish_batch_end(slot.call.name, .{
+            .kind = .tool_end,
+            .a = @constCast(slot.call.id),
+            .b = @constCast(result.text),
+            .c = @constCast(result.details),
+            .flag = result.is_error,
+            .borrowed = true,
+        });
+    }
+}
+
+/// Collect a script that started during answer streaming, without replaying it.
+fn settle_batch_stream(native: *Native, slot: *Slot) void {
+    assert(native.stream_ready);
+    const arena = slot.arena.allocator();
+    if (native.tools.settle_stream(arena, slot.call, &native.stop, false)) |result| {
+        slot.result = result;
+    }
+    native.hooks.vtable.after_writes(native.hooks.context, &.{slot.call});
+    native.stream_ready = false;
+}
+
+/// Admit the calls, run their dependency lanes, then keep their results in answer order.
 fn run_batch(native: *Native) TurnError!bool {
     const batch_ns = native.clock.monotonic_ns();
     const messages = native.history.items();
@@ -2881,12 +2979,7 @@ fn run_batch(native: *Native) TurnError!bool {
     defer {
         if (native.stream_ready) {
             assert(count_calls > 0);
-            const slot = &slots[0];
-            if (native.tools.settle_stream(slot.arena.allocator(), slot.call, &native.stop, false)) |result| {
-                slot.result = result;
-            }
-            native.hooks.vtable.after_writes(native.hooks.context, &.{slot.call});
-            native.stream_ready = false;
+            native.settle_batch_stream(&slots[0]);
         }
         if (had_stream and !saved_results and count_calls > 0) {
             const slot = &slots[0];
@@ -2901,7 +2994,6 @@ fn run_batch(native: *Native) TurnError!bool {
         native.stream_answer_ms = null;
         for (slots[0..count_calls]) |*slot| slot.arena.deinit();
     }
-    var lanes: [CALLS_MAX]tools_module.Lane = undefined;
     for (last.blocks) |block| {
         if (block != .tool_call or count_calls == CALLS_MAX) continue;
         const call = block.tool_call;
@@ -2911,17 +3003,13 @@ fn run_batch(native: *Native) TurnError!bool {
                 .name = call.name,
                 .args_json = if (call.args_json.len > 0) call.args_json else "{}",
             },
-            // A tool outside the catalog (codemode, an MCP tool) may change the tree: it
-            // runs alone. Checkpoint and rewind change no file: they go with the reads.
-            .lane = if (rewind_module.name_of(call.name) != null) .read else if (catalog.kind_of(
-                call.name,
-            )) |kind| native.tools.lane(kind) else .bash,
+            // Only native reads can start without waiting for earlier tree-running calls.
+            .lane = native.batch_lane(call.name),
             .route_name = native.call_route(call.name),
             .first = count_calls == 0,
             .arena = .init(native.gpa),
         };
         const slot = &slots[count_calls];
-        lanes[count_calls] = slot.lane;
         count_calls += 1;
         slot.args_note = call.args_note;
         slot.args_error = call.args_error;
@@ -2955,47 +3043,83 @@ fn run_batch(native: *Native) TurnError!bool {
     // A long round keeps the cache warm; its pings end with the round, before its results.
     native.ping_round_start(slots[0..count_calls]);
     defer native.ping_round_end();
-    const plan = tools_module.plan_of(lanes[0..count_calls]);
-    var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
-    // The state after the last writing step is taken once the ends went out: the results
-    // do not wait for it. A next step starts after the state of the step before it.
-    var after_calls: []const tools_module.Call = &.{};
-    errdefer if (after_calls.len > 0) native.hooks.vtable.after_writes(
+    try native.history.reserve_results();
+    var raw = try BatchResults.init(native.gpa, count_calls);
+    defer raw.memory.deinit();
+    try native.reserve_batch_ends(@intCast(count_calls));
+    defer native.set_queue_reserve(1);
+    var batch: Batch = .{};
+    const batch_slots = slots[0..count_calls];
+    var after_calls: [CALLS_MAX]tools_module.Call = undefined;
+    var after_count = native.execute_batch(batch_slots, &batch, &after_calls) catch |err| failed: {
+        // The jobs have joined without running. Keep the settled refusals and the
+        // not-started results through the same reserved path as an execution failure.
+        if (native.stream_ready) {
+            const slot = &batch_slots[0];
+            native.settle_batch_stream(slot);
+            native.mask(slot) catch {
+                slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
+            };
+        }
+        batch.failure = err;
+        break :failed 0;
+    };
+    defer if (after_count > 0) native.hooks.vtable.after_writes(
         native.hooks.context,
-        after_calls,
+        after_calls[0..after_count],
     );
-    for (plan.items()) |step| {
-        if (after_calls.len > 0) {
-            native.hooks.vtable.after_writes(native.hooks.context, after_calls);
-            after_calls = &.{};
-        }
-        const order = plan.calls_of(step);
-        if (native.stopped() and !native.stream_ready) break;
-        switch (step.kind) {
-            .writes => {
-                for (order, 0..) |index, k| calls_buffer[k] = slots[index].call;
-                native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..order.len]);
-                for (order) |index| try native.run_one(&slots[index]);
-                after_calls = calls_buffer[0..order.len];
-            },
-            .bash => {
-                // A shell command, codemode or an MCP tool may change files too: the hooks
-                // decide with the call's name.
-                calls_buffer[0] = slots[order[0]].call;
-                if (!native.stream_ready) native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..1]);
-                const ran = native.run_one(&slots[order[0]]);
-                after_calls = calls_buffer[0..1];
-                native.stream_ready = false;
-                try ran;
-            },
-            .reads => try native.run_reads(slots[0..count_calls], order),
-        }
-    }
     native.ping_round_end();
+    var ends: [CALLS_MAX]Item = undefined;
+    const result_ends = ends[0..count_calls];
+    var finished_memory: std.heap.ArenaAllocator = .init(native.gpa);
+    defer finished_memory.deinit();
+    const prepared = native.prepare_finished_batch(
+        finished_memory.allocator(),
+        last,
+        batch_slots,
+        result_ends,
+        batch.failure,
+    ) catch |err| {
+        raw.keep(native, batch_slots);
+        saved_results = true;
+        native.publish_raw_batch_ends(batch_slots);
+        return err;
+    };
+    // The internal barrier already released the dependents. These Ends have the same
+    // notes and answer order as the stored results.
+    for (batch_slots, result_ends) |slot, item| native.publish_batch_end(slot.call.name, item);
+    native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
+    if (after_count > 0) {
+        native.hooks.vtable.after_writes(native.hooks.context, after_calls[0..after_count]);
+        after_count = 0;
+    }
+    // The wire has the completed results and their patches even if the history copy fails.
+    const history_arena = native.history.arena.allocator();
+    const message = History.clone_message(history_arena, prepared.message) catch |err| {
+        raw.keep(native, batch_slots);
+        saved_results = true;
+        return err;
+    };
+    native.history.messages.appendAssumeCapacity(message);
+    saved_results = true;
+    try native.rewind_after();
+    return prepared.changed;
+}
+
+const PreparedBatch = struct { message: types.Message, changed: bool };
+
+fn prepare_finished_batch(
+    native: *Native,
+    arena: Allocator,
+    last: types.Message,
+    slots: []const Slot,
+    ends: []Item,
+    failure: ?TurnError,
+) TurnError!PreparedBatch {
+    if (failure) |err| return err;
+    const count_calls = slots.len;
+    assert(ends.len == count_calls);
     // The guide line goes after the last result's text.
-    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     var guide_calls: [CALLS_MAX]Guide.Call = undefined;
     for (slots[0..count_calls], 0..) |slot, index| {
         const nested = try arena.alloc(Guide.Call, slot.result.nested.len);
@@ -3058,7 +3182,7 @@ fn run_batch(native: *Native) TurnError!bool {
         if (notice_nonce.like(text)) break notice_nonce.make(native.io, &nonce_buffer);
     } else "";
     const blocks = try arena.alloc(types.Block, count_calls);
-    for (slots[0..count_calls], blocks, 0..) |slot, *block, index| {
+    for (slots, blocks, 0..) |slot, *block, index| {
         const final = index + 1 == count_calls;
         const last_lines = if (final) end_lines else "";
         var notes = try native.result_notes(
@@ -3090,24 +3214,20 @@ fn run_batch(native: *Native) TurnError!bool {
             .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
         } };
     }
-    // The ends go in call order with the text the model gets, after every call of the batch.
-    for (slots[0..count_calls], blocks) |*slot, block| {
-        try native.push_tool_end(slot, block.tool_result.parts[0].text);
+    var copied: u32 = 0;
+    errdefer for (ends[0..copied]) |*item| item.free(native.gpa);
+    for (slots, blocks, ends) |*slot, block, *item| {
+        item.* = try native.copy_tool_end(slot, block.tool_result.parts[0].text);
+        copied += 1;
     }
-    // The final undo snapshot and rewind are between calls, not tool execution.
-    native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
-    if (after_calls.len > 0) {
-        native.hooks.vtable.after_writes(native.hooks.context, after_calls);
-        after_calls = &.{};
-    }
-    try native.history.append(.{ .role = .user, .blocks = blocks });
-    saved_results = true;
-    try native.rewind_after();
-    for (guide_calls[0..count_calls]) |call| {
-        if (file_change(call.name)) return true;
-        for (call.nested) |nested| if (file_change(nested.name)) return true;
-    }
-    return false;
+    const changed = changed: {
+        for (guide_calls[0..count_calls]) |call| {
+            if (file_change(call.name)) break :changed true;
+            for (call.nested) |nested| if (file_change(nested.name)) break :changed true;
+        }
+        break :changed false;
+    };
+    return .{ .message = .{ .role = .user, .blocks = blocks }, .changed = changed };
 }
 
 /// A failed output publication must not discard a script that already changed state.
@@ -3607,8 +3727,7 @@ fn nested_approval(
 }
 
 /// Runs one admitted call; its start and its end show with the batch.
-fn run_one(native: *Native, slot: *Slot) TurnError!void {
-    const streamed = slot.first and native.stream_ready;
+fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
     if (native.stopped() and !streamed) return;
     if (slot.allowed) {
         var call = slot.call;
@@ -3629,7 +3748,11 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
             });
         }
         slot.result = native.run_tool(slot.arena.allocator(), call);
-        try native.mask(slot);
+        native.mask(slot) catch |err| {
+            // An unmasked result cannot be published, even when the call took effect.
+            slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
+            return err;
+        };
         native.gate.sandbox_refused(
             .{ .id = call.id, .name = call.name, .args = call.args_json },
             slot.result.text,
@@ -3638,24 +3761,183 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
     }
 }
 
-fn run_reads(native: *Native, slots: []Slot, order: []const u32) TurnError!void {
-    // One task per read; each writes only its own slot. With no free thread the Io runs the
-    // read here.
-    var group: std.Io.Group = .init;
-    for (order) |index| {
-        if (!slots[index].allowed or native.stopped()) continue;
-        // Checkpoint and rewind change the agent's own state: here, one at a time.
-        if (rewind_module.name_of(slots[index].call.name) != null) {
-            run_read(native, &slots[index]);
+const Batch = struct {
+    start: std.Io.Event = .unset,
+    shell_start: std.Io.Event = .unset,
+    abandoned: bool = false,
+    done: [CALLS_MAX]std.Io.Event = @splat(.unset),
+    mutex: std.Io.Mutex = .init,
+    failure: ?TurnError = null,
+
+    fn wait(batch: *Batch, io: std.Io, slots: []const Slot, index: u32) void {
+        const lane = slots[index].lane.dependency_lane();
+        for (slots[0..index], 0..) |*earlier, i| {
+            if (tools_module.waits_for(lane, earlier.lane.dependency_lane()))
+                batch.done[i].waitUncancelable(io);
+        }
+    }
+
+    fn finish(batch: *Batch, io: std.Io, index: u32, result: TurnError!void) void {
+        batch.mutex.lockUncancelable(io);
+        defer batch.mutex.unlock(io);
+        assert(!batch.done[index].isSet());
+        result catch |err| if (batch.failure == null) {
+            batch.failure = err;
+        };
+        batch.done[index].set(io);
+    }
+};
+
+const BATCH_READ_WORKERS_MAX = 4;
+const ReadJob = union(enum) { files: u32, scout };
+
+fn execute_batch(
+    native: *Native,
+    slots: []Slot,
+    batch: *Batch,
+    after_calls: *[CALLS_MAX]tools_module.Call,
+) std.Io.ConcurrentError!u32 {
+    // Track the mutation ranges on the turn thread for the undo hooks.
+    var mutations: [CALLS_MAX]u32 = undefined;
+    var mutation_count: u32 = 0;
+    var read_count: u32 = 0;
+    var has_scout = false;
+    var last_write: ?u32 = null;
+    var first_shell: ?u32 = null;
+    for (slots, 0..) |*slot, i| {
+        if (!slot.allowed) {
+            // A settled call has no work. Its dependents need not wait for a job.
+            batch.done[i].set(native.io);
             continue;
         }
-        group.async(native.io, run_read, .{ native, &slots[index] });
+        switch (slot.lane) {
+            .read => {
+                read_count += 1;
+                continue;
+            },
+            .scout => {
+                has_scout = true;
+                continue;
+            },
+            .write => last_write = mutation_count,
+            .bash => if (first_shell == null) {
+                first_shell = mutation_count;
+            },
+        }
+        mutations[mutation_count] = @intCast(i);
+        mutation_count += 1;
     }
-    // The turn runs on its own thread, so no Io cancel request reaches it. If one does, every
-    // read has still run when `await` returns; the request stays armed for the next point.
-    group.await(native.io) catch |err| switch (err) {
+    var jobs: std.Io.Group = .init;
+    // A serial fallback would add waits between independent calls. Start every required
+    // job behind the admission barrier, or return the spawn error before opening it.
+    defer jobs.await(native.io) catch |err| switch (err) {
         error.Canceled => native.io.recancel(),
     };
+    errdefer {
+        batch.abandoned = true;
+        batch.start.set(native.io);
+    }
+    // Each job handles one slice of the native reads.
+    for (0..@min(read_count, BATCH_READ_WORKERS_MAX)) |i| {
+        const job: ReadJob = .{ .files = @intCast(i) };
+        try jobs.concurrent(native.io, execute_reads, .{ native, slots, batch, job });
+    }
+    // The Scout job runs tree queries without waiting for a busy file reader.
+    if (has_scout) {
+        const job: ReadJob = .scout;
+        try jobs.concurrent(native.io, execute_reads, .{ native, slots, batch, job });
+    }
+    const overlap_start = if (first_shell) |first| blk: {
+        if (last_write) |last| if (first < last) break :blk first;
+        break :blk null;
+    } else null;
+    if (overlap_start) |first| {
+        // The shell job runs beside later edits, after the caller takes the first snapshot.
+        const run = mutations[first..mutation_count];
+        const streamed = run[0] == 0 and native.stream_ready;
+        try jobs.concurrent(native.io, execute_shells, .{ native, slots, batch, run, streamed });
+    }
+    batch.start.set(native.io);
+    var first: u32 = 0;
+    var after_count: u32 = 0;
+    for (0..mutation_count) |_| {
+        if (first == mutation_count) break;
+        if (after_count > 0) native.hooks.vtable.after_writes(
+            native.hooks.context,
+            after_calls[0..after_count],
+        );
+        const index = mutations[first];
+        const lane = slots[index].lane;
+        const overlap = overlap_start == first;
+        var end = first + 1;
+        if (overlap) {
+            end = mutation_count;
+        } else if (lane == .write) {
+            for (mutations[end..mutation_count]) |next| {
+                if (slots[next].lane != .write) break;
+                end += 1;
+            }
+        }
+        const run = mutations[first..end];
+        after_count = @intCast(run.len);
+        for (run, after_calls[0..after_count]) |i, *call| call.* = slots[i].call;
+        const streamed = index == 0 and native.stream_ready;
+        if (!streamed) native.hooks.vtable.before_writes(
+            native.hooks.context,
+            after_calls[0..after_count],
+        );
+        if (overlap) {
+            // Bash may still run when a later edit starts. One snapshot range covers the
+            // overlapping mutations so neither lane attributes the other's changes to a gap.
+            batch.shell_start.set(native.io);
+            for (run) |i| {
+                if (slots[i].lane == .write)
+                    batch.finish(native.io, i, native.run_one(&slots[i], false));
+            }
+        } else {
+            for (run) |i|
+                batch.finish(native.io, i, native.run_one(&slots[i], streamed and i == index));
+        }
+        if (streamed) native.stream_ready = false;
+        first = end;
+    }
+    return after_count;
+}
+
+fn execute_shells(
+    native: *Native,
+    slots: []Slot,
+    batch: *Batch,
+    run: []const u32,
+    streamed: bool,
+) void {
+    batch.shell_start.waitUncancelable(native.io);
+    for (run) |i| {
+        if (slots[i].lane != .bash) continue;
+        batch.wait(native.io, slots, i);
+        batch.finish(native.io, i, native.run_one(&slots[i], streamed and i == run[0]));
+    }
+}
+
+fn execute_reads(native: *Native, slots: []Slot, batch: *Batch, job: ReadJob) void {
+    batch.start.waitUncancelable(native.io);
+    if (batch.abandoned) return;
+    var ordinal: u32 = 0;
+    for (slots, 0..) |*slot, index| {
+        if (!slot.allowed) continue;
+        switch (job) {
+            .scout => if (slot.lane != .scout) continue,
+            .files => |worker| {
+                if (slot.lane != .read) continue;
+                defer ordinal += 1;
+                if (ordinal % BATCH_READ_WORKERS_MAX != worker) continue;
+            },
+        }
+        const i: u32 = @intCast(index);
+        batch.wait(native.io, slots, i);
+        if (!native.stopped()) native.run_read(slot);
+        batch.finish(native.io, i, {});
+    }
 }
 
 fn run_read(native: *Native, slot: *Slot) void {
@@ -3730,14 +4012,58 @@ fn push_call_start(native: *Native, call: tools_module.Call, pending: bool) Turn
 /// `text`: the result's text as the model gets it.
 fn push_tool_end(native: *Native, slot: *const Slot, text: []const u8) TurnError!void {
     native.run_stats.tool(slot.call.name, text.len, slot.result.is_error);
-    const texts = [_][]const u8{ slot.call.id, text, slot.result.details };
-    var item = try Item.copy(native.gpa, .tool_end, &texts);
-    item.flag = slot.result.is_error;
-    try native.push(item);
+    try native.push(try native.copy_tool_end(slot, text));
     native.wake.call();
 }
 
+fn copy_tool_end(native: *Native, slot: *const Slot, text: []const u8) Allocator.Error!Item {
+    const texts = [_][]const u8{ slot.call.id, text, slot.result.details };
+    var item = try Item.copy(native.gpa, .tool_end, &texts);
+    item.flag = slot.result.is_error;
+    return item;
+}
+
 // The queue
+
+fn reserve_batch_ends(native: *Native, call_count: u32) error{ OutOfMemory, QueueFull }!void {
+    assert(call_count <= CALLS_MAX);
+    native.lock();
+    defer native.unlock();
+    const reserve = call_count + 1; // Ends followed by a possible turn failure.
+    if (native.queue.items.len > QUEUE_MAX - reserve) return error.QueueFull;
+    try native.queue.ensureUnusedCapacity(native.gpa, reserve);
+    native.queue_reserved = reserve;
+}
+
+fn set_queue_reserve(native: *Native, reserve: u32) void {
+    native.lock();
+    defer native.unlock();
+    assert(reserve <= native.queue_reserved);
+    native.queue_reserved = reserve;
+}
+
+fn publish_batch_end(native: *Native, name: []const u8, item: Item) void {
+    assert(item.kind == .tool_end);
+    native.run_stats.tool(name, item.b.len, item.flag);
+    native.lock();
+    assert(native.queue_reserved > 1);
+    native.queue_reserved -= 1;
+    native.queue.appendAssumeCapacity(item);
+    native.unlock();
+    native.wake.call();
+}
+
+fn push_turn_failure(native: *Native, text: []const u8) error{ OutOfMemory, QueueFull }!void {
+    const item: Item = .{ .kind = .failure, .a = @constCast(text), .borrowed = true };
+    native.lock();
+    defer native.unlock();
+    if (native.queue_reserved > 0) {
+        native.queue_reserved -= 1;
+        native.queue.appendAssumeCapacity(item);
+    } else {
+        try native.enqueue_locked(item);
+    }
+}
 
 fn push_text(native: *Native, kind: Kind, text: []const u8) error{ OutOfMemory, QueueFull }!void {
     // push takes the copy, also when it fails.
@@ -3772,14 +4098,15 @@ fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
 /// Takes the item, even on failure. The caller holds the queue lock.
 fn enqueue_locked(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
     var owned = item;
-    if (native.queue.items.len >= QUEUE_MAX) {
+    if (native.queue.items.len >= QUEUE_MAX - native.queue_reserved) {
         owned.free(native.gpa);
         return error.QueueFull;
     }
-    native.queue.append(native.gpa, owned) catch |err| {
+    native.queue.ensureUnusedCapacity(native.gpa, native.queue_reserved + 1) catch |err| {
         owned.free(native.gpa);
         return err;
     };
+    native.queue.appendAssumeCapacity(owned);
     if (owned.kind == .message_end) native.boundary_event.reset();
 }
 
@@ -4452,6 +4779,466 @@ test "agent core: the guide composites C1 and C4 are on when the tools offer cod
 
 test "agent core: an approval item copies its five texts and frees them when a copy fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, copy_approval, .{});
+}
+
+const HeldReads = struct {
+    const COUNT = 4;
+    const WAIT: std.Io.Timeout = .{
+        .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
+    };
+
+    started: std.atomic.Value(u32) = .init(0),
+    released: std.atomic.Value(u32) = .init(0),
+    all_reading: std.Io.Event = .unset,
+    scout_started: std.Io.Event = .unset,
+
+    fn run(
+        context: *anyopaque,
+        _: Allocator,
+        call: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const held: *HeldReads = @ptrCast(@alignCast(context));
+        const Tool = enum { read, scout };
+        switch (std.meta.stringToEnum(Tool, call.name) orelse unreachable) {
+            .read => {
+                if (held.started.fetchAdd(1, .monotonic) + 1 == COUNT)
+                    held.all_reading.set(std.testing.io);
+                held.scout_started.waitTimeout(std.testing.io, WAIT) catch
+                    return .{ .text = "Scout did not start", .is_error = true };
+                _ = held.released.fetchAdd(1, .monotonic);
+            },
+            .scout => {
+                held.all_reading.waitTimeout(std.testing.io, WAIT) catch
+                    return .{ .text = "not all reads started", .is_error = true };
+                held.scout_started.set(std.testing.io);
+            },
+        }
+        return .{ .text = "" };
+    }
+};
+
+// no reference test: git grep -nE 'scout.*(batch|lane)|run_batch' -- 'src/*_test.odin'
+// The Free jobs in src/harness/exec.odin:164–175 must not wait for another Free job.
+test "agent core: Scout starts while four reads are held" {
+    const read: types.Block = .{ .tool_call = .{
+        .id = "read-1",
+        .name = "read",
+        .args_json = "{\"path\":\"seen.txt\"}",
+    } };
+    var calls: [HeldReads.COUNT + 1]types.Block = @splat(read);
+    for (calls[0..HeldReads.COUNT], [_][]const u8{ "1", "2", "3", "4" }) |*call, id|
+        call.tool_call.id = id;
+    calls[HeldReads.COUNT] = .{ .tool_call = .{
+        .id = "s",
+        .name = "scout",
+        .args_json =
+        \\{"path":".","queries":[{"id":"h","op":"occurrences","pattern":"HITWORD"}]}
+        ,
+    } };
+    var clock: @import("../clock.zig").FakeClock = .{};
+    const gpa = std.testing.allocator;
+    var native: Native = .init(gpa, std.testing.io, clock.clock(), BatchFault.config);
+    defer native.deinit();
+    var held: HeldReads = .{};
+    native.tools = .{ .context = &held, .vtable = &.{
+        .schemas = BatchFault.schemas,
+        .lane = BatchFault.lane,
+        .run = HeldReads.run,
+    } };
+    try BatchFault.seed(&native, &calls);
+    _ = try native.run_batch();
+    try std.testing.expectEqual(HeldReads.COUNT, held.released.load(.monotonic));
+}
+
+const BatchFault = struct {
+    const descriptor: Descriptor = .{
+        .id = "fake",
+        .base_url = "http://127.0.0.1",
+        .auth = .bearer,
+        .wire = .chat,
+    };
+    const config: Config = .{
+        .descriptor = &descriptor,
+        .model = "m",
+        .session = "s_test",
+        .parts = .{ .cwd = "/p", .date = "2026-11-21" },
+        .outcome = .{},
+    };
+
+    edits: u32 = 0,
+    runs: std.atomic.Value(u32) = .init(0),
+    failing: ?std.testing.FailingAllocator = null,
+
+    fn run(
+        context: *anyopaque,
+        arena: Allocator,
+        call: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const fixture: *BatchFault = @ptrCast(@alignCast(context));
+        _ = fixture.runs.fetchAdd(1, .monotonic);
+        switch (catalog.kind_of(call.name) orelse return .{ .text = "unknown" }) {
+            .edit => {
+                const text = arena.dupe(u8, "edited") catch return .{ .text = "not edited" };
+                fixture.edits += 1;
+                if (fixture.failing) |*gpa| gpa.fail_index = gpa.alloc_index;
+                return .{ .text = text };
+            },
+            .bash => return .{ .text = "(no output)" },
+            .read, .write, .grep, .find, .ls => return .{ .text = "" },
+        }
+    }
+
+    const tools: Tools.VTable = .{
+        .schemas = schemas,
+        .lane = lane,
+        .run = run,
+    };
+
+    fn schemas(_: *anyopaque) []const types.ToolSchema {
+        return &catalog.SCHEMAS;
+    }
+
+    fn lane(_: *anyopaque, kind: catalog.Kind) tools_module.Lane {
+        return catalog.lane_of(kind);
+    }
+
+    fn seed(native: *Native, blocks: []const types.Block) TurnError!void {
+        native.sent_tools_mode = .all;
+        try native.history.append(.{ .role = .assistant, .blocks = blocks });
+    }
+};
+
+// no reference test: git grep -n -E 'waits_for|run_batch' -- 'src/harness/*_test.odin'
+// A task that cannot start must not introduce the waits forbidden by exec.odin:67–77.
+test "agent core: a batch spawn failure runs no calls" {
+    const calls: []const types.Block = &.{
+        .{ .tool_call = .{ .id = "b", .name = "bash", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "r", .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "e", .name = "edit", .args_json = "{}" } },
+    };
+    for ([_]usize{ 0, 1 }) |available| {
+        var io: std.Io.Threaded = .init(std.testing.allocator, .{
+            .concurrent_limit = .limited(available),
+        });
+        defer io.deinit();
+        var clock: @import("../clock.zig").FakeClock = .{};
+        const gpa = std.testing.allocator;
+        var native: Native = .init(gpa, io.io(), clock.clock(), BatchFault.config);
+        defer native.deinit();
+        var fixture: BatchFault = .{};
+        native.tools = .{ .context = &fixture, .vtable = &BatchFault.tools };
+        try BatchFault.seed(&native, calls);
+        const result = native.run_batch();
+        try std.testing.expectEqual(0, fixture.runs.load(.monotonic));
+        try std.testing.expectError(error.ConcurrencyUnavailable, result);
+    }
+}
+
+// no reference test: git grep -nE 'run_batch|Refused' -- 'src/*_test.odin'
+// The existing gate fixture supplies the refusal; worker availability must not replace it.
+test "agent core: a denied read needs no worker to publish its refusal" {
+    const Deny = struct {
+        const TEXT = "Blocked by the test probe";
+
+        fn check(_: ?*anyopaque, _: seam.ToolCall) seam.GateResult {
+            return .{ .deny = TEXT };
+        }
+    };
+    const calls: []const types.Block = &.{.{ .tool_call = .{
+        .id = "r",
+        .name = "read",
+        .args_json = "{\"path\":\"a.zig\"}",
+    } }};
+    var io: std.Io.Threaded = .init(std.testing.allocator, .{
+        .concurrent_limit = .limited(0),
+    });
+    defer io.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var native: Native = .init(std.testing.allocator, io.io(), clock.clock(), BatchFault.config);
+    defer native.deinit();
+    var fixture: BatchFault = .{};
+    native.tools = .{ .context = &fixture, .vtable = &BatchFault.tools };
+    native.gate = .{ .check_fn = Deny.check };
+    try BatchFault.seed(&native, calls);
+    _ = try native.run_batch();
+    try std.testing.expectEqual(0, fixture.runs.load(.monotonic));
+    try std.testing.expectEqual(2, native.history.items().len);
+    const result = native.history.items()[1].blocks[0].tool_result;
+    try std.testing.expectEqualStrings(Deny.TEXT, result.parts[0].text);
+    native.running = true;
+    const wire = native.agent();
+    for (0..2) |_| {
+        const start = wire.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(start == .tool_start);
+    }
+    const end = wire.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(end == .tool_end);
+    try std.testing.expectEqualStrings("r", end.tool_end.call_id);
+    try std.testing.expectEqualStrings(Deny.TEXT, end.tool_end.output);
+    try std.testing.expect(end.tool_end.is_error);
+}
+
+// no reference test: git grep -nE 'run_batch|Refused' -- 'src/*_test.odin'
+// End order after the batch joins: src/agent_core/agent_core.odin:2313–2373.
+test "agent core: a mixed batch spawn failure keeps the settled refusal" {
+    const Gate = struct {
+        const DENIED_ID = "denied";
+        const REFUSAL = "Blocked by the test probe";
+
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            if (std.mem.eql(u8, call.id, DENIED_ID)) return .{ .deny = REFUSAL };
+            return .allow;
+        }
+    };
+    const calls: []const types.Block = &.{
+        .{ .tool_call = .{ .id = "r1", .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "r2", .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = Gate.DENIED_ID, .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "r3", .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "r4", .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "s", .name = "scout", .args_json = "{}" } },
+    };
+    const gpa = std.testing.allocator;
+    var io: std.Io.Threaded = .init(gpa, .{ .concurrent_limit = .limited(4) });
+    defer io.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var native: Native = .init(gpa, io.io(), clock.clock(), BatchFault.config);
+    defer native.deinit();
+    var fixture: BatchFault = .{};
+    native.tools = .{ .context = &fixture, .vtable = &BatchFault.tools };
+    native.gate = .{ .check_fn = Gate.check };
+    try BatchFault.seed(&native, calls);
+
+    try std.testing.expectError(error.ConcurrencyUnavailable, native.run_batch());
+    try std.testing.expectEqual(0, fixture.runs.load(.monotonic));
+    try native.push_turn_failure("the tool batch could not start");
+    native.running = true;
+    const wire = native.agent();
+    for (0..2 * calls.len) |_| {
+        const start = wire.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(start == .tool_start);
+    }
+    const results = if (native.history.items().len == 2) native.history.items()[1].blocks else &.{};
+    for (calls, 0..) |block, index| {
+        const end = wire.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(.tool_end, std.meta.activeTag(end));
+        const id = block.tool_call.id;
+        try std.testing.expectEqualStrings(id, end.tool_end.call_id);
+        const expected = if (std.mem.eql(u8, id, Gate.DENIED_ID))
+            Gate.REFUSAL
+        else
+            History.NOT_STARTED;
+        try std.testing.expectEqualStrings(expected, end.tool_end.output);
+        try std.testing.expect(end.tool_end.is_error);
+        try std.testing.expectEqual(calls.len, results.len);
+        try std.testing.expect(results[index] == .tool_result);
+        const result = results[index].tool_result;
+        try std.testing.expectEqualStrings(id, result.call_id);
+        try std.testing.expectEqualStrings(expected, result.parts[0].text);
+        try std.testing.expect(result.is_error);
+    }
+    const failure = wire.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(failure == .failure);
+}
+
+// no reference test: git grep -n -E 'waits_for|run_batch' -- 'src/harness/*_test.odin'
+// The failing allocator rejects every allocation after the edit's result is made.
+test "agent core: an allocation failure keeps the completed edit result and end" {
+    const calls: []const types.Block = &.{
+        .{ .tool_call = .{ .id = "b", .name = "bash", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "e", .name = "edit", .args_json = "{}" } },
+    };
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var fixture: BatchFault = .{ .failing = .init(std.testing.allocator, .{}) };
+    const gpa = if (fixture.failing) |*failing| failing.allocator() else unreachable;
+    var native: Native = .init(gpa, std.testing.io, clock.clock(), BatchFault.config);
+    defer native.deinit();
+    native.tools = .{ .context = &fixture, .vtable = &BatchFault.tools };
+    try BatchFault.seed(&native, calls);
+    try std.testing.expectError(error.OutOfMemory, native.run_batch());
+    try std.testing.expectEqual(1, fixture.edits);
+    try std.testing.expectEqual(2, fixture.runs.load(.monotonic));
+    try std.testing.expect(fixture.failing.?.has_induced_failure);
+    try std.testing.expectEqual(2, native.history.items().len);
+    const results = native.history.items()[1].blocks;
+    try std.testing.expectEqual(calls.len, results.len);
+    try std.testing.expectEqualStrings("e", results[1].tool_result.call_id);
+    try std.testing.expectEqualStrings("edited", results[1].tool_result.parts[0].text);
+    try std.testing.expect(!results[1].tool_result.is_error);
+    try native.push_turn_failure("the agent ran out of memory");
+    native.running = true;
+    const wire = native.agent();
+    for (0..2 * calls.len) |_| {
+        const start = wire.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(start == .tool_start);
+    }
+    for (results) |block| {
+        const end = wire.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(end == .tool_end);
+        try std.testing.expectEqualStrings(block.tool_result.call_id, end.tool_end.call_id);
+        try std.testing.expectEqualStrings(block.tool_result.parts[0].text, end.tool_end.output);
+        try std.testing.expect(!end.tool_end.is_error);
+    }
+    const failure = wire.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(failure == .failure);
+    try std.testing.expectEqualStrings("the agent ran out of memory", failure.failure.text);
+}
+
+// no reference test: git grep -nE 'nested.*(patch|edit)|run_pending' -- 'src/*_test.odin'
+// Edit fixture: src/agent_lines/nested_diff_test.odin:22. The live edit builds its hunk
+// with the header and line endings from src/harness/tools.odin:1094–1123.
+test "agent core: a history copy failure keeps the nested edit patch in the End" {
+    const Harness = @import("../harness/harness.zig");
+    const Script = @import("../codemode/catalog.zig");
+    const Edit = struct {
+        fn list(_: *anyopaque) []const Script.Tool {
+            const edit = catalog.TOOLS[@backingInt(catalog.Kind.edit)];
+            return &.{.{
+                .name = edit.name,
+                .description = edit.description,
+                .schema_json = edit.schema_json,
+                .effect = .write,
+                .fields = edit.fields,
+                .path_scoped = true,
+                .strict = true,
+            }};
+        }
+
+        fn start(
+            context: *anyopaque,
+            name: []const u8,
+            args: []const u8,
+            start_options: Script.StartOptions,
+            stop: *const std.atomic.Value(bool),
+        ) Script.StartError!Script.CallId {
+            const harness: *Harness = @ptrCast(@alignCast(context));
+            const tools = harness.tool_catalog();
+            const id = tools.start_with(name, args, start_options, stop) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.UnknownTool, error.TooManyCalls => return error.UnknownTool,
+                };
+            return @fromBackingInt(@backingInt(id));
+        }
+
+        fn wait(
+            context: *anyopaque,
+            id: Script.CallId,
+            arena: Allocator,
+        ) Allocator.Error!Script.Result {
+            const harness: *Harness = @ptrCast(@alignCast(context));
+            const result = try harness.tool_catalog().wait(@fromBackingInt(@backingInt(id)), arena);
+            return .{
+                .text = result.text,
+                .details_json = result.details_json,
+                .wire_details = result.wire_details,
+                .failed = result.failed,
+            };
+        }
+    };
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "owned.txt", .data = "old\n" });
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var shell: Harness = undefined;
+    try shell.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = try std.fs.path.join(arena, &.{ root, "spill" }),
+        .bash = "/bin/bash",
+    });
+    defer shell.deinit();
+    var script: tools_module.codemode = .{
+        .gpa = gpa,
+        .io = io,
+        .catalog = .{ .context = &shell, .vtable = &.{
+            .list = Edit.list,
+            .start = Edit.start,
+            .wait = Edit.wait,
+        } },
+        .mode = .off,
+        .outcome = .{},
+    };
+    defer script.deinit();
+    var config = BatchFault.config;
+    config.parts.cwd = root;
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    var native: Native = .init(gpa, io, clock.clock(), config);
+    defer native.deinit();
+    native.tools = script.tools();
+    native.history.arena = .init(failing.allocator());
+    // The provider answer is already owned by the caller. The first history-arena
+    // allocation will be the finished result copy, not the assistant message.
+    const args_note = "The answer assembler kept an argument note.";
+    try native.history.messages.append(gpa, .{ .role = .assistant, .blocks = &.{
+        .{ .tool_call = .{
+            .id = "root/with/slashes",
+            .name = "codemode",
+            .args_json =
+            \\{"code":"tools.edit{path='owned.txt', oldText='old', newText='new'}"}
+            ,
+            .args_note = args_note,
+        } },
+    } });
+    try std.testing.expectError(error.OutOfMemory, native.run_batch());
+    try std.testing.expect(failing.has_induced_failure);
+    const file_bytes_max = 64;
+    try std.testing.expectEqualStrings("new\n", try tmp.dir.readFileAlloc(
+        io,
+        "owned.txt",
+        arena,
+        .limited(file_bytes_max),
+    ));
+    try std.testing.expectEqual(2, native.history.items().len);
+    const result = native.history.items()[1].blocks[0].tool_result;
+    try std.testing.expect(!result.is_error);
+    try std.testing.expectEqual(1, result.script_calls);
+    native.running = true;
+    const wire = native.agent();
+    const events_max = 8;
+    const end = for (0..events_max) |_| {
+        const event = wire.next() orelse return error.TestUnexpectedResult;
+        if (event == .tool_end) {
+            if (std.mem.eql(u8, event.tool_end.call_id, result.call_id)) {
+                try std.testing.expect(!event.tool_end.is_error);
+                break event.tool_end;
+            }
+        }
+    } else return error.TestUnexpectedResult;
+    const details = end.details;
+    const field = "\"nestedCalls\":";
+    const start = std.mem.find(u8, details, field) orelse return error.TestUnexpectedResult;
+    const nested = details[start + field.len ..];
+    const expected =
+        \\{"calls":[{"arguments":{"path":"owned.txt"},
+    ++
+        \\"details":{"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"},
+    ++
+        \\"id":"root/with/slashes/1","name":"edit","status":"ok"}],
+    ++
+        \\"complete":true,"omitted":0}}
+    ;
+    try std.testing.expectEqualStrings(expected, nested);
+    // Both Ends contain the same patch. Only the prepared End has the argument note.
+    const note_line = "\n" ++ args_note;
+    try std.testing.expect(std.mem.find(u8, result.parts[0].text, note_line) == null);
+    try std.testing.expect(std.mem.find(u8, end.output, note_line) != null);
+    const next = wire.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(next == .pending);
 }
 
 const RETENTION_DESCRIPTOR: Descriptor = .{

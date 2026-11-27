@@ -17,6 +17,16 @@ messages: std.ArrayList(Message) = .empty,
 has_fold: bool = false,
 reasoning_from: u32 = 0,
 fold_skills: []const types.FoldSkill = &.{},
+/// The raw output lengths are not known before the tools run. On failure, take their arenas
+/// instead of copying that output. Reclaim them when the result is copied or discarded.
+retained: ?Retained = null,
+
+const Retained = struct {
+    index: u32,
+    storage: std.heap.ArenaAllocator.State,
+    slots: [CALLS_MAX]std.heap.ArenaAllocator.State,
+    count: u32,
+};
 
 /// The most messages the history holds; a fold runs long before this.
 pub const MESSAGES_MAX: u32 = 100_000;
@@ -28,6 +38,7 @@ pub fn init(gpa: std.mem.Allocator) History {
 }
 
 pub fn deinit(history: *History) void {
+    history.release_results();
     history.messages.deinit(history.gpa);
     history.arena.deinit();
     history.* = undefined;
@@ -35,6 +46,46 @@ pub fn deinit(history: *History) void {
 
 pub fn items(history: *const History) []const Message {
     return history.messages.items;
+}
+
+/// Reserve the batch's message before its tools run. A previous failed batch has already
+/// sent its Ends by the time this turn can begin a batch.
+pub fn reserve_results(history: *History) error{ OutOfMemory, HistoryFull }!void {
+    if (history.messages.items.len >= MESSAGES_MAX) return error.HistoryFull;
+    if (history.retained) |retained| {
+        const message = &history.messages.items[retained.index];
+        message.* = try clone_message(history.arena.allocator(), message.*);
+        history.release_results();
+    }
+    try history.messages.ensureUnusedCapacity(history.gpa, 1);
+}
+
+/// Take the raw result message and its arenas without allocating. `reserve_results` ran
+/// before the batch. The caller moves each state and does not free it again.
+pub fn keep_results(
+    history: *History,
+    message: Message,
+    storage: std.heap.ArenaAllocator.State,
+    slots: []const std.heap.ArenaAllocator.State,
+) void {
+    assert(history.retained == null);
+    assert(slots.len <= CALLS_MAX);
+    var retained: Retained = .{
+        .index = @intCast(history.messages.items.len),
+        .storage = storage,
+        .slots = undefined,
+        .count = @intCast(slots.len),
+    };
+    @memcpy(retained.slots[0..slots.len], slots);
+    history.retained = retained;
+    history.messages.appendAssumeCapacity(message);
+}
+
+fn release_results(history: *History) void {
+    const retained = history.retained orelse return;
+    retained.storage.promote(history.gpa).deinit();
+    for (retained.slots[0..retained.count]) |state| state.promote(history.gpa).deinit();
+    history.retained = null;
 }
 
 /// Appends a deep copy of `message`.
@@ -103,6 +154,7 @@ pub fn fold(
     list.appendAssumeCapacity(.{ .role = .user, .blocks = note_blocks });
     for (kept) |message| list.appendAssumeCapacity(try clone_message(arena, message));
     const fold_skills = try clone_fold_skills(arena, skills);
+    history.release_results();
     history.messages.deinit(history.gpa);
     history.arena.deinit();
     history.messages = list;
@@ -126,6 +178,7 @@ pub fn truncate(history: *History, from: usize) error{OutOfMemory}!void {
     for (history.messages.items[0..from]) |message| list.appendAssumeCapacity(
         try clone_message(next.allocator(), message),
     );
+    history.release_results();
     history.messages.deinit(history.gpa);
     history.arena.deinit();
     history.messages = list;

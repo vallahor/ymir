@@ -1789,3 +1789,64 @@ test "harness procs: shell call cost, warm and cold" {
         .{ calls, @tagName(builtin.mode), boxed_warm / 1000, boxed_cold / 1000 },
     );
 }
+
+// reference: src/harness/harness_test.odin:305
+test "harness reference: warm shell" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, "root/sub");
+    const normal_ns = 10 * std.time.ns_per_s;
+    try fixture.wait_warm(1);
+    const first = try fixture.run(.{
+        .command = "echo out; echo err >&2; cd sub; exit 4",
+        .timeout_ns = normal_ns,
+        .streams = .split,
+    });
+    try testing.expectEqualStrings("out", std.mem.trim(u8, first.output, " \t\r\n"));
+    try testing.expectEqualStrings("err", std.mem.trim(u8, first.err.output, " \t\r\n"));
+    try testing.expectEqual(4, first.end.exited);
+    try testing.expect(std.mem.endsWith(u8, first.cwd, "/sub"));
+    try fixture.wait_warm(1);
+    const second = try fixture.run(.{
+        .command = "pwd; printf 'a\nb'; echo zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz >&2",
+        .timeout_ns = normal_ns,
+        .streams = .split,
+    });
+    try testing.expect(std.mem.endsWith(u8, first.cwd, "/sub"));
+    const cwd, _ = std.mem.cutScalar(u8, second.output, '\n') orelse
+        return error.TestUnexpectedResult;
+    const suffix_bytes = 8;
+    try testing.expect(std.mem.endsWith(u8, cwd, fixture.root[fixture.root.len - suffix_bytes ..]));
+    try testing.expect(std.mem.endsWith(u8, second.output, "a\nb"));
+    try fixture.wait_warm(1);
+    const id = try fixture.procs.submit(.{
+        .command = "echo one; sleep 0.05; echo two",
+        .timeout_ns = normal_ns,
+        .streams = .split,
+    });
+    const arena = fixture.arena_state.allocator();
+    const stream_polls_max = 1000;
+    var got_output = false;
+    for (0..stream_polls_max) |_| {
+        const peek = try fixture.procs.peek(id, arena);
+        if (peek.running and peek.total > 0) got_output = true;
+        if (!peek.running) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expect(fixture.procs.wait(id, &fixture.no_stop, normal_ns, true));
+    const streamed = try fixture.procs.take(id, arena);
+    try testing.expect(got_output);
+    try testing.expect(std.mem.find(u8, streamed.output, "two") != null);
+
+    const started = Io.Timestamp.now(testing.io, .awake);
+    const timed = try fixture.run(.{
+        .command = "sleep 20",
+        .timeout_ns = 100 * std.time.ns_per_ms,
+        .streams = .split,
+    });
+    try testing.expectEqual(Procs.Stop.timeout, timed.stop);
+    try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 20);
+}

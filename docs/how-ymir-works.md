@@ -155,13 +155,13 @@ server's retry-after (`server/src/providers/recover.zig:RETRY_MAX`). A usage lim
 request. After the last retry the turn fails with the provider's error and its class.
 
 **Tool batches.** Each call has a lane (`server/src/agent/tools.zig:Lane`): bash, write or read.
-`server/src/agent/tools.zig:plan_of` orders one batch:
+`server/src/agent/tools.zig:waits_for` gives the dependencies on earlier calls:
 
-- the writes run first, one at a time, as one write batch;
-- then each bash call alone, in call order;
-- then the reads, in parallel, each on its own thread.
+- writes and edits have no dependencies, but their lane runs them one at a time;
+- native reads wait for earlier writes and edits, not for bash;
+- bash, codemode and plugins wait for all earlier calls except native reads.
 
-One hook runs before and one after each write batch and each bash call, and one runs at the end of the turn
+Hooks bracket mutations that can overlap and run once more at the end of the turn
 (`server/src/agent/tools.zig:Hooks`). File undo and secret masking attach to these hooks, so the loop does not change
 for them. File undo (`server/src/agent/file_undo.zig:Undo`) takes a snapshot of the main session's work tree before
 and after each batch of a turn that may write, into the store under `<root>/.ymir/local/snapshots`

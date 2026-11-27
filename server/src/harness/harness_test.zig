@@ -3594,3 +3594,72 @@ test "harness reference bash: background jobs wait, isolate, stop and end" {
         try testing.expectEqual(.SRCH, std.c.errno(std.c.kill(pid, @fromBackingInt(0))));
     }
 }
+
+// reference: src/harness/harness_test.odin:339
+test "harness reference: bash scratch environment" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    const scratch_relative = ".ymir/local/tmp/w1";
+    try fixture.init_with_scratch("/bin/bash", &.{null}, scratch_relative);
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const scratch = try std.fs.path.join(arena, &.{ fixture.root, scratch_relative });
+    const scratch_as_tmp = try arena.print("|{s}", .{scratch});
+    const calls = 2;
+    for (0..calls) |_| {
+        const result = fixture.bash_as(
+            \\{"command":"printf '%s|%s\n' \"$YMIR_SCRATCH\" \"${TMPDIR:-unset}\""}
+        , .direct);
+        var dir = try Io.Dir.cwd().openDir(testing.io, scratch, .{});
+        dir.close(testing.io);
+        errdefer std.debug.print("scratch call: {s}\n", .{result.text});
+        try testing.expect(std.mem.startsWith(u8, result.text, ".ymir/local/tmp/w1|"));
+        try testing.expect(std.mem.find(u8, result.text, scratch_as_tmp) == null);
+    }
+}
+
+fn reference_fresh_command(fixture: *Fixture, command: []const u8) !@import("procs.zig").Finished {
+    const shells = fixture.harness.shells() orelse return error.TestUnexpectedResult;
+    const normal_ns = 60 * std.time.ns_per_s;
+    const id = try shells.submit(.{ .command = command, .plain = true, .timeout_ns = normal_ns });
+    try testing.expect(shells.wait(id, &fixture.no_stop, normal_ns, true));
+    return shells.take(id, fixture.arena_state.allocator());
+}
+
+// reference: src/harness/harness_test.odin:362
+test "harness reference: bash commands use the warm shell" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "root/README.md",
+        .data = "one\ntwo\nthree\n",
+    });
+    _ = try reference_fresh_command(&fixture, "git init -q");
+    _ = try reference_fresh_command(&fixture, "git add README.md");
+    const commit = "git -c user.name=Test -c user.email=test@example.com " ++
+        "-c commit.gpgsign=false commit -qm fixture";
+    const committed = try reference_fresh_command(&fixture, commit);
+    try testing.expect(committed.end.success());
+    const arena = fixture.arena_state.allocator();
+    const commands = [_][]const u8{
+        "cat README.md", "pwd",   "git log -1", "head -n 2 README.md", "tail -n 1 README.md",
+        "ls",            "false",
+    };
+    for (commands) |command| {
+        const expected = try reference_fresh_command(&fixture, command);
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
+        const result = fixture.bash_as(args, .direct);
+        errdefer std.debug.print("command {s}: text {s}; details {s}\n", .{
+            command, result.text, result.details_json,
+        });
+        try testing.expect(std.mem.find(u8, result.details_json, "\"warm\":true") != null);
+        try testing.expect(std.mem.find(u8, result.details_json, "\"native\":") == null);
+        try testing.expect(std.mem.find(u8, result.details_json, "\"direct\":") == null);
+        const output = if (expected.output.len == 0) "(no output)\n" else expected.output;
+        const prefix = try arena.print("{s}[exit {d} · ", .{ output, expected.end.exited });
+        try testing.expectEqual(@import("procs.zig").Stop.none, expected.stop);
+        try testing.expect(std.mem.startsWith(u8, result.text, prefix));
+    }
+}
