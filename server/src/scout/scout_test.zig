@@ -3083,3 +3083,169 @@ test "scout tool: recall compares with the text the query read, not the file at 
         std.mem.find(u8, recalled.text, "Source: changed or unreadable since: src/a.zig") != null,
     );
 }
+
+fn retained_reference_scope(
+    _: *anyopaque,
+    _: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    return if (std.mem.endsWith(u8, path, "a.odin")) "denied" else "";
+}
+
+// reference: src/harness/scout_query_boundary_test.odin:10
+test "scout reference: retained selection, authority and staleness" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files = [_]File{
+        .{ .path = "src/a.odin", .data = "package fixture\nalpha :: proc() {\n selected := 11" ++
+            "\n _ = selected\n}\n" },
+        .{ .path = "src/z.odin", .data = "package fixture\nomega :: proc() {\n unrelated := 29" ++
+            "\n _ = unrelated\n}\n" },
+    };
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.session = "session-one";
+    const reply = try fixture.scout.call(arena, "{\"json\":true,\"path\":\"src\",\"queries\":[" ++
+        "{\"id\":\"a\",\"op\":\"symbols\",\"symbol\":\"alpha\"}," ++
+        "{\"id\":\"z\",\"op\":\"symbols\",\"symbol\":\"omega\"}],\"view\":\"compact\"}", false);
+    try testing.expect(!reply.failed);
+    const receipt = try packet_field(try decode_packet(arena, reply.text), "retention");
+    const targets = try elements(try packet_field(receipt, "targets"));
+    try testing.expectEqual(2, targets.len);
+    const id = try packet_field(receipt, "result_id");
+    const first = try packet_field(try item_at(targets, 0), "id");
+    try testing.expect(id == .string and first == .string);
+    const args = try arena.print(
+        "{{\"path\":\"src\",\"expand\":{{\"result_id\":{f},\"targets\":[{f}],\"op\":\"body\"}}," ++
+            "\"view\":\"full\"}}",
+        .{ std.json.fmt(id.string, .{}), std.json.fmt(first.string, .{}) },
+    );
+    const expanded = try fixture.scout.call(arena, args, false);
+    try testing.expect(!expanded.failed);
+    try expect_contains(expanded.text, "selected := 11");
+    try testing.expect(!has_text(expanded.text, "unrelated"));
+    for ([_][]const u8{
+        "\"json\":1",
+        "\"expand\":{\"result_id\":\"absent\",\"targets\":[\"absent\"],\"op\":\"body\",\"o" ++
+            "ffset\":-1}",
+        "\"expand\":{\"result_id\":\"absent\",\"targets\":[\"absent\"],\"op\":\"body\",\"l" ++
+            "imit\":129}",
+    }) |control| {
+        const invalid = try arena.print("{{\"path\":\"src\",{s}}}", .{control});
+        try testing.expect((try fixture.scout.call(arena, invalid, false)).failed);
+    }
+    fixture.scout.session = "session-two";
+    const other = try fixture.scout.call(arena, args, false);
+    try testing.expect(other.failed);
+    try testing.expect(!has_text(other.text, "selected :="));
+    fixture.scout.session = "session-one";
+    fixture.scout.read_scope = .{ .context = &fixture, .check = retained_reference_scope };
+    const denied = try fixture.scout.call(arena, args, false);
+    try testing.expect(denied.failed);
+    try testing.expect(!has_text(denied.text, "selected :="));
+    fixture.scout.read_scope = null;
+    files[0].data = "package fixture\nalpha :: proc() { changed := 99; _ = changed }\n";
+    const stale = try fixture.scout.call(arena, args, false);
+    try testing.expect(stale.failed);
+    try expect_contains(stale.text, "stale");
+}
+
+fn huge_read_scope(context: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    const calls: *u32 = @ptrCast(@alignCast(context));
+    if (has_text(path, "/huge")) calls.* += 1;
+    return "";
+}
+
+// reference: src/harness/scout_query_boundary_test.odin:92
+test "scout reference: orientation, targeted read and watch stop" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    for ([_]File{
+        .{ .path = "README.md", .data = "Billing fixture: source lives in src.\n" },
+        .{ .path = "AGENTS.md", .data = "Instruction fixture evidence only.\n" },
+        .{ .path = "Makefile", .data = "build:\n\todin build src\n" },
+        .{ .path = "src/a.odin", .data = "package fixture\n" ++
+            "alpha :: proc() { distinct := 17; _ = distinct }\n" },
+        .{ .path = "huge/unrelated.odin", .data = "package fixture\nNEVER_READ :: 1\n" },
+        .{ .path = "src/caller.odin", .data = "package fixture\n" ++
+            "caller :: proc() {\n alpha()\n alpha()\n}\n" },
+    }) |file| {
+        if (std.fs.path.dirname(file.path)) |parent| try temp.dir.createDirPath(io, parent);
+        try temp.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    }
+    const root = try temp.dir.realPathFileAlloc(io, ".", arena);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = temp.dir };
+    var finder: TreeFinder = .{ .io = io };
+    defer finder.deinit();
+    var scout: tool.Scout = .{
+        .io = io,
+        .tree = disk.tree(),
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+    };
+    scout.tree.checkout = root;
+    const orientation = try scout.call(arena, "{\"path\":\".\"}", false);
+    try testing.expect(!orientation.failed);
+    try expect_contains(orientation.text, "Billing fixture");
+    try expect_contains(orientation.text, "odin build src");
+    try testing.expect(!has_text(orientation.text, "NEVER_READ"));
+    var calls: u32 = 0;
+    scout.read_scope = .{ .context = &calls, .check = huge_read_scope };
+    const targeted = try scout.call(
+        arena,
+        "{\"path\":\".\",\"queries\":[{\"id\":\"a\",\"op\":\"body\",\"path\":\"src/a.o" ++
+            "din\",\"symbol\":\"alpha\"}],\"view\":\"full\"}",
+        false,
+    );
+    try testing.expect(!targeted.failed);
+    try expect_contains(targeted.text, "distinct := 17");
+    try testing.expectEqual(0, calls);
+    scout.read_scope = null;
+    const dependent = try scout.call(
+        arena,
+        "{\"json\":true,\"path\":\"src\",\"queries\":[{\"id\":\"a\",\"op\":\"symbols" ++
+            "\",\"path\":\"src/a.odin\",\"symbol\":\"alpha\"},{\"id\":\"hits\",\"op\":\"o" ++
+            "ccurrences\",\"from\":\"a\",\"path\":\"src/caller.odin\"}],\"view\":\"fu" ++
+            "ll\"}",
+        false,
+    );
+    try testing.expect(!dependent.failed);
+    try expect_contains(dependent.text, "caller.odin");
+    const parsed = try decode_packet(arena, dependent.text);
+    const hits = try item_at(try elements(try packet_field(parsed, "queries")), 1);
+    for (try elements(try packet_field(hits, "groups"))) |group| {
+        const path = try packet_field(group, "path");
+        try testing.expect(path == .string);
+        if (std.mem.endsWith(u8, path.string, "caller.odin")) {
+            try testing.expectEqual(2, (try elements(try packet_field(group, "ranges"))).len);
+        }
+    }
+    scout.read_scope = .{ .context = &calls, .check = huge_read_scope };
+    const stopped = try scout.call(
+        arena,
+        "{\"path\":\"absent\",\"queries\":[{\"id\":\"a\",\"op\":\"orient\"}],\"watch" ++
+            "\":false}",
+        false,
+    );
+    if (stopped.failed) std.debug.print("Scout failed: {s}\n", .{stopped.text});
+    try testing.expect(!stopped.failed);
+    scout.read_scope = null;
+    for ([_][]const u8{ "absent", "link", "link/a.odin" }, 0..) |path, index| {
+        if (index == 1) {
+            const dest = try std.fs.path.join(arena, &.{ root, "src" });
+            try temp.dir.symLink(io, dest, "link", .{ .is_directory = true });
+        }
+        const args = try arena.print("{{\"path\":{f}}}", .{std.json.fmt(path, .{})});
+        const missing = try scout.call(arena, args, false);
+        try testing.expect(missing.failed);
+        try expect_contains(missing.text, "non-symlink");
+    }
+}
