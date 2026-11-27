@@ -336,6 +336,34 @@ test "codemode parity replay: show a structured find" {
     try testing.expect(!result.failed);
 }
 
+// reference: src/native_eval/cm_lua_helpers_test.odin:505
+test "codemode parity replay: structured grep past the text default" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var clock = SystemClock.init(testing.io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    defer harness.deinit();
+    defer session.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, session.codemode.catalog,
+        \\local lines = {}; for i = 1, 300 do lines[i] = 'hit ' .. i end
+        \\tools.write{path='many.txt', content=table.concat(lines, '\n')}
+        \\local m = tools.grep({pattern='hit',path='many.txt'},{structured=true})
+        \\assert(#m.items==300 and not m.truncated, 'structured grep past the text default: '
+        \\    ..#m.items)
+        \\return 'ok'
+    , .{ .stop = &stop });
+    try testing.expectEqualStrings("ok", result.text);
+    try testing.expect(!result.failed);
+}
+
 test "codemode: a call returns its text, the args drop expect, prints come first" {
     var r: Run = .init();
     defer r.deinit();

@@ -3091,7 +3091,7 @@ pub fn grep(
     // json=true with the bodies: the text is the structured result's JSON.
     const json_text = !structured_asked and form == .body and args.boolean("json");
     const structured = structured_asked or json_text;
-    const default_limit = if (structured and form == .body) SHOWN_MAX else GREP_SHOWN_DEFAULT;
+    const default_limit = if (structured) SHOWN_MAX else GREP_SHOWN_DEFAULT;
     const limit = if (requested_limit == 0) default_limit else requested_limit;
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
