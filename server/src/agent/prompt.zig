@@ -811,3 +811,15 @@ test "agent prompt: the preference is read from the head of the codemode descrip
     try testing.expect(!preferred_of(&off));
     try testing.expect(!preferred_of(on[0..1]));
 }
+
+// reference: src/agent_core/guide_test.odin:450
+test "agent prompt: the guide line only under its piece; without it the same prompt" {
+    const off = head_of(.main, .empty);
+    try testing.expect(std.mem.find(u8, off, PROMPT_GUIDE) == null);
+    const on = head_of(.main, .initOne(.guide));
+    try testing.expectEqual(1, std.mem.count(u8, on, PROMPT_GUIDE));
+    const rest = try std.mem.replaceOwned(u8, testing.allocator, on, PROMPT_GUIDE, "");
+    defer testing.allocator.free(rest);
+    // The piece off: the same prompt without its line.
+    try testing.expectEqualStrings(off, rest);
+}

@@ -1095,3 +1095,80 @@ test "guide phase: the first location is a file under the folder" {
         try first_location(arena, testing.io, "../a.zig:1 src/a.zig:0", cwd),
     );
 }
+
+// reference: src/agent_core/guide_test.odin:398
+test "guide phase: the filled values: the done call as written, the failure's place, the files" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: State = .init(testing.allocator);
+    defer state.deinit();
+    state.expect = false;
+    state.mutated = true;
+    state.phase = .changed;
+    for ([_][]const u8{ "src/a.odin", "src/b.odin", "src/c.odin", "src/d.odin", "src/e.odin" }) |f|
+        try state.changed.append(testing.allocator, try testing.allocator.dupe(u8, f));
+    try state.set(&state.done_call, "tests{packages={\"src/llm\"}, names={\"test_x\"}}");
+    var line = try state.line(arena, "");
+    try testing.expectStringStartsWith(line, "Changed since the last verification: src/a.odin, " ++
+        "src/b.odin, src/c.odin and 2 more.");
+    try testing.expect(std.mem.find(u8, line, "\nlocal r = tests{packages={\"src/llm\"}, " ++
+        "names={\"test_x\"}}\n") != null);
+    state.phase = .failed;
+    try state.set(&state.fail_loc, "src/a.odin:12");
+    line = try state.line(arena, "");
+    try testing.expectStringStartsWith(line, "The verification failed at src/a.odin:12 after " ++
+        "the edits of src/a.odin");
+    try testing.expect(std.mem.find(u8, line, "if not r.ok then text(r) return end") != null);
+    state.phase = .done;
+    try testing.expectStringStartsWith(try state.line(arena, ""), "Done: tests{packages=" ++
+        "{\"src/llm\"}, names={\"test_x\"}} passed after the last edit of");
+    state.phase = .checked;
+    try testing.expectStringStartsWith(
+        try state.line(arena, ""),
+        "A verification passed after the last edit of src/a.odin",
+    );
+    state.unknown = true;
+    try state.set(&state.done_call, "");
+    // The Explore line is the same at each firing.
+    state.phase = .explore;
+    try testing.expectEqualStrings(TEXT.get(.explore), try state.line(arena, ""));
+    try testing.expectEqualStrings(TEXT.get(.explore), try state.line(arena, ""));
+    state.phase = .done;
+    try testing.expect(std.mem.find(u8, try state.line(arena, ""), "a declared check that " ++
+        "covers the changed files passed after the last edit of src/a.odin, src/b.odin, " ++
+        "src/c.odin and 2 more, and files a command changed.") != null);
+}
+
+// reference: src/agent_core/guide_test.odin:430
+test "guide phase: only a call-shaped done line becomes the verify snippet; prose the default" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const prose = "Done when: the coord tests (with new assertions for the 3 fixes) and payload " ++
+        "tests pass";
+    try testing.expectEqualStrings("", done_call(prose));
+    try testing.expectEqualStrings(
+        "tests{packages={\"src/llm\"}}",
+        done_call("Done when: `tests{packages={\"src/llm\"}}` passes."),
+    );
+    try testing.expectEqualStrings(
+        "tests{packages={\"src\"}, names={\"test_x\"}}",
+        done_call("Plan.\nDone when: tests{packages={\"src\"}, names={\"test_x\"}}\nmore"),
+    );
+    try testing.expectEqualStrings(
+        "check{paths={\"a}\"}}",
+        done_call("Done when: check{paths={\"a}\"}} passes"),
+    );
+    try testing.expectEqualStrings("tools.bash(x)", done_call("Done when: tools.bash(x)."));
+    try testing.expectEqualStrings("", done_call("Done when: tests{unclosed"));
+    var state: State = .init(testing.allocator);
+    defer state.deinit();
+    state.expect = false;
+    state.phase = .changed;
+    try state.changed.append(testing.allocator, try testing.allocator.dupe(u8, "src/a.odin"));
+    try state.set(&state.done_call, done_call(prose));
+    // No checks.json: no tests{} runner.
+    try testing.expect(std.mem.find(u8, try state.line(arena, ""), "\nlocal r = steps{{\"tests\", " ++
+        "\"<the project's test command>\"}}\n") != null);
+}
