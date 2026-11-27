@@ -364,6 +364,46 @@ test "codemode parity replay: structured grep past the text default" {
     try testing.expect(!result.failed);
 }
 
+// no reference test: git grep -E 'output cap|structured.*cut' -- 'src/native_eval/*test.odin'
+// Exact text: both binaries on the fixture in grep-cap-probe.lua.
+test "codemode parity replay: structured grep keeps the rows before the script cut" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var clock = SystemClock.init(testing.io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    defer harness.deinit();
+    defer session.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, session.codemode.catalog,
+        \\local wide = 'hit ' .. string.rep('x', 496) .. '\n'
+        \\tools.write{path='wide.txt', content=string.rep(wide, 320)}
+        \\tools.write{path='short.txt', content=string.rep('hit\n', 2100)}
+        \\local function show(label, path, limit)
+        \\  local m = tools.grep({pattern='hit',path=path,limit=limit},{structured=true})
+        \\  text(label .. ' ' .. #m.items .. ' ' .. tostring(m.truncated) .. ' '
+        \\    .. m.items[#m.items].line)
+        \\end
+        \\show('bytes', 'wide.txt')
+        \\show('lines', 'short.txt')
+        \\show('limit', 'wide.txt', 10)
+        \\show('bytes before limit', 'wide.txt', 200)
+    , .{ .stop = &stop });
+    var lines = std.mem.splitScalar(u8, result.text, '\n');
+    try testing.expectEqualStrings("bytes 101 false 101", lines.next() orelse "");
+    try testing.expectEqualStrings("lines 2000 false 2000", lines.next() orelse "");
+    try testing.expectEqualStrings("limit 10 true 10", lines.next() orelse "");
+    try testing.expectEqualStrings("bytes before limit 101 false 101", lines.next() orelse "");
+    try testing.expectEqual(@as(?[]const u8, null), lines.next());
+    try testing.expect(!result.failed);
+}
+
 test "codemode: a call returns its text, the args drop expect, prints come first" {
     var r: Run = .init();
     defer r.deinit();

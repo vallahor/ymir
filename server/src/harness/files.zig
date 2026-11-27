@@ -92,6 +92,7 @@ pub const Search = struct {
     stop: Stop,
     /// A folded hint starts with the backend that answered, without another miss hint.
     hint_from: ?Searcher.Backend = null,
+    script: bool = false,
 };
 
 const PolicyGate = @import("../policy/gate.zig");
@@ -2743,25 +2744,66 @@ fn where_hint(w: *Io.Writer, pattern: []const u8) Io.Writer.Error!void {
 /// The plain lines; when cut, the cut is said first and last, so a reader of either end sees it.
 fn write_plain(w: *Io.Writer, run: *const GrepRun, one: bool) Io.Writer.Error!void {
     const shown = run.plain.items.len;
-    if (run.line_total > shown) try w.print(
-        "[cut: {d} of {d} lines shown; the last line says more]\n",
-        .{ shown, run.line_total },
-    );
+    try write_grep_cut_head(w, shown, run.line_total);
     for (run.plain.items) |line| {
         if (line.separated) try w.writeAll("--\n");
         const mark: u8 = if (line.context) '-' else ':';
         if (!one) try w.print("{s}{c}", .{ line.path, mark });
         try w.print("{d}{c}{s}{s}\n", .{ line.line, mark, line.text, line.suffix });
     }
-    try write_grep_cut(w, run, shown);
+    try write_grep_cut(w, run, shown, run.line_total);
 }
 
-fn write_grep_cut(w: *Io.Writer, run: *const GrepRun, shown: usize) Io.Writer.Error!void {
-    if (run.line_total > shown) try w.print(
+fn write_grep_cut_head(w: *Io.Writer, shown: usize, total: u64) Io.Writer.Error!void {
+    if (total > shown) try w.print(
+        "[cut: {d} of {d} lines shown; the last line says more]\n",
+        .{ shown, total },
+    );
+}
+
+fn write_grep_cut(
+    w: *Io.Writer,
+    run: *const GrepRun,
+    shown: usize,
+    total: u64,
+) Io.Writer.Error!void {
+    if (total > shown) try w.print(
         "[{d} more lines: {d} of {d} lines shown ({d} matching lines in {d} files); narrow the " ++
             "pattern or the path, or raise limit]\n",
-        .{ run.line_total - shown, shown, run.line_total, run.total, run.files },
+        .{ total - shown, shown, total, run.total, run.files },
     );
+}
+
+const ScriptGrep = struct { items: []const GrepItem, limit_cut: bool };
+
+/// A script's structured grep reads the plain list up to the script text cap. Only the list's
+/// own limit notice sets `truncated`; the separate script cut marker does not.
+fn script_grep(run: *const GrepRun, one: bool) error{OutOfMemory}!ScriptGrep {
+    const items = run.items.items;
+    const rows = run.rows.items;
+    assert(items.len == rows.len);
+    assert(rows.len <= run.limit);
+    var plain: Io.Writer.Allocating = .init(run.arena);
+    defer plain.deinit();
+    const w = &plain.writer;
+    write_grep_cut_head(w, rows.len, run.total) catch return error.OutOfMemory;
+    const header_lines: usize = @intFromBool(run.total > rows.len);
+    for (rows) |row| {
+        if (!one) w.print("{s}:", .{row.path}) catch return error.OutOfMemory;
+        w.print("{d}:{s}\n", .{ row.line, row.text }) catch return error.OutOfMemory;
+    }
+    const footer = plain.written().len;
+    write_grep_cut(w, run, rows.len, run.total) catch return error.OutOfMemory;
+    const text = plain.written();
+    const cut = try cap.script_cut(run.arena, text, .of_text(text), "") orelse
+        return .{ .items = items, .limit_cut = run.total > rows.len };
+    const kept_lines = std.mem.count(u8, cut.kept, "\n");
+    const count = @min(items.len, kept_lines -| header_lines);
+    const limit_cut = if (footer < cut.kept.len)
+        std.mem.find(u8, cut.kept[footer..], " more lines") != null
+    else
+        false;
+    return .{ .items = items[0..count], .limit_cut = limit_cut };
 }
 
 fn write_grep_bodies(w: *Io.Writer, run: *const GrepRun) Io.Writer.Error!void {
@@ -2776,7 +2818,7 @@ fn write_grep_bodies(w: *Io.Writer, run: *const GrepRun) Io.Writer.Error!void {
             try w.print("[{d} more]\n", .{run.outside_count - run.outside.items.len});
         }
     }
-    try write_grep_cut(w, run, shown);
+    try write_grep_cut(w, run, shown, run.line_total);
 }
 
 const LUA_ESCAPE_NOTE = "; %( %. %[ are Lua pattern escapes: the search takes a regex, as " ++
@@ -3442,12 +3484,17 @@ pub fn grep(
                 .unparsed = run.unparsed.items,
                 .truncated = truncated or !shown_all,
             }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory
-        else
-            std.json.Stringify.valueAlloc(
+        else plain: {
+            const visible: ScriptGrep = if (search.script and form == .model)
+                try script_grep(&run, kind != .directory)
+            else
+                .{ .items = run.items.items, .limit_cut = !shown_all };
+            break :plain std.json.Stringify.valueAlloc(
                 arena,
-                .{ .items = run.items.items, .truncated = truncated or !shown_all },
+                .{ .items = visible.items, .truncated = truncated or visible.limit_cut },
                 .{ .emit_null_optional_fields = false },
             ) catch return error.OutOfMemory;
+        };
     }
     if (json_text) return .{ .text = details };
     return .{
