@@ -25,8 +25,8 @@ local STATUSES = { "verified", "missing", "differs", "excluded", "blocked" }
 local USAGE = "usage: ymir-server script tools/reference_tests.lua [BIN] BASE [REFERENCE_REPO]\n"
 
 local at = 1
--- A revision never starts with "/": an absolute first argument is the binary of the build step.
-if arg[1] and arg[1]:sub(1, 1) == "/" then at = 2 end
+-- The build step passes its binary first: an existing file before a second argument.
+if arg[2] and fs.exists(arg[1]) then at = 2 end
 local base, repo = arg[at], arg[at + 1]
 if not base or base == "" or arg[at + 2] then
   io.stderr:write(USAGE)
@@ -54,7 +54,8 @@ local diff_argv = { "diff", "--no-color", "--no-ext-diff", "-U0", base .. "...HE
 for _, r in ipairs(ROOTS) do diff_argv[#diff_argv + 1] = r end
 local diff = git(diff_argv)
 if diff.exit ~= 0 then
-  io.stderr:write("reference_tests: git diff " .. base .. "...HEAD: " .. (diff.stderr or "") .. "\n")
+  io.stderr:write("reference_tests: git diff " .. base .. "...HEAD: " .. (diff.stderr or "")
+    .. "\n")
   os.exit(2)
 end
 local added, order = {}, {}
