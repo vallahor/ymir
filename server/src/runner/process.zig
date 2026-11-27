@@ -619,8 +619,11 @@ pub fn run(
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
     // Read before Git resolves the tree, as at a trust (`TrustFeed.trusted`).
     const launch_read = try tree_mark(arena, io, launch);
-    const consent_root = if (launch_resolved != null) try resolved_tree(arena, io, launch) else null;
-    const launch_root = consent_root orelse launch;
+    const launch_consent_root = if (launch_resolved != null)
+        try resolved_tree(arena, io, launch)
+    else
+        null;
+    const launch_root = launch_consent_root orelse launch;
     const launch_mark = mark_at_root(launch_read, launch_root);
     const decided = try session_trust(arena, io, &layout, init.environ_map, folders.home, .{
         .worker = worker_run != null,
@@ -801,7 +804,16 @@ pub fn run(
     };
     defer mcp_live.deinit();
     try mcp_live.open();
-    // Plugin consent belongs to the launch worktree, not the scheduler's project.
+    // A worker uses its launch worktree. A main session still needs the project receipt:
+    // choosing a nested checkout for its working folder cannot grant plugin consent.
+    const consent_root = if (worker_run != null) launch_consent_root else project: {
+        if (launch_consent_root) |tree| {
+            if (std.mem.eql(u8, tree, root)) break :project root;
+        }
+        if (std.mem.eql(u8, launch, root)) break :project null;
+        const tree = (try resolved_tree(arena, io, root)) orelse break :project null;
+        break :project if (std.mem.eql(u8, tree, root)) root else null;
+    };
     // The plugin host outlives the catalog and runner that call it.
     var service_http: plugin.service.HttpTransport = .init(gpa, io);
     defer service_http.deinit();
@@ -12215,6 +12227,12 @@ test "runner process: plugin consent at a bare root ignores a stale receipt" {
     try test_plugin_consent_route(.bare);
 }
 
+// no reference test: git grep -n -E 'plugins_init|work_dir' PIN -- '*_test.odin'
+// expected from: the main binary at 8e6be849, first-valid nested; the project key is stricter.
+test "runner process: plugin consent at a nested checkout needs the project receipt" {
+    try test_plugin_consent_route(.nested);
+}
+
 const PluginConsentCase = enum { symlink_parent, bare, nested };
 const PLUGIN_RECEIPT_TEXT = "canonical receipt";
 
@@ -12321,7 +12339,8 @@ fn test_install_consent_plugin(
         \\end
         ,
     });
-    var host = try open_session_plugins(std.testing.allocator, io, arena, .native, layout, root, null);
+    const gpa = std.testing.allocator;
+    var host = try open_session_plugins(gpa, io, arena, .native, layout, root, null);
     defer host.deinit();
     try host.install(arena, try dir.realPathFileAlloc(io, "source/demo", arena), null);
     try host.set(arena, "demo", .trust, null);
@@ -12340,8 +12359,18 @@ fn test_consent_command(
     const output_bytes_max = 16 * 1024;
     const call = try std.process.run(arena, std.testing.io, .{
         .argv = &.{
-            "/bin/sh", "-c",     "input=$1; shift; exec \"$@\" < \"$input\"", "sh",        input,       binary,
-            "--run",   "--root", root,                                        "--session", "s_consent", "--cwd",
+            "/bin/sh",
+            "-c",
+            "input=$1; shift; exec \"$@\" < \"$input\"",
+            "sh",
+            input,
+            binary,
+            "--run",
+            "--root",
+            root,
+            "--session",
+            "s_consent",
+            "--cwd",
             launch,
         },
         .cwd = .{ .path = current },
