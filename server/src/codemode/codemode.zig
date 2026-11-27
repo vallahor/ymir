@@ -477,6 +477,8 @@ const Runner = struct {
     clock: Clock = .{},
     /// The top-level statements of the script, for the failure summary; empty: not known.
     statements: []const failure_module.Stmt = &.{},
+    /// The first statement held at a late pre-run refusal, not the line of the error head.
+    refused_statement: ?u32 = null,
     /// The source bytes of each top-level statement, for the executed structure; empty: not
     /// known.
     top_spans: []const ast_module.TopSpan = &.{},
@@ -1329,6 +1331,7 @@ fn stream_prerun_refused(
         s.prerun_refused = refused;
         return .{ .stop = refused };
     }
+    s.runner.refused_statement = s.ran_statements;
     s.stop_line = source_lines(source);
     const prefix = prerun_module.REFUSED ++ " ";
     const why = if (std.mem.startsWith(u8, refused, prefix)) refused[prefix.len..] else refused;
@@ -5323,11 +5326,14 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
             }
         }
     }
-    // The statement of the failed call; else the one the error names, or the last one with a call.
+    // A pre-run refusal names its first held statement. For other errors, use the failed
+    // call or the error line, with the last call as a fallback.
     if (runner.gate_call > 0 and runner.gate_call <= calls.len) failed = runner.gate_call;
     if (runner.kept_read_error) |kept| failed = kept.call;
     var at: usize = calls[calls.len - 1].stmt;
-    if (failed > 0) {
+    if (runner.refused_statement) |refused| {
+        at = refused;
+    } else if (failed > 0) {
         at = calls[failed - 1].stmt;
     } else if (failure_module.stmt_at(stmts, error_line(runner.err))) |named| {
         at = @max(at, named);
