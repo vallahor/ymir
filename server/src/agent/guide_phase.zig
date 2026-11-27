@@ -1044,10 +1044,10 @@ test "guide phase: ops of edits, shell commands and checks" {
     );
     try testing.expect((try op_of(arena, "/p", "check", "{}", false)).compile);
     try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "read", "{}", true)).kind);
-    // A declared runner's call is a declared verification, with its Lua call.
-    const tests = try op_of(arena, "/p", "tests", "{\"packages\":[\"/p/src\"]}", true);
-    try testing.expect(tests.kind == .verify and tests.declared and tests.failed);
-    try testing.expectEqualStrings("tests{packages={\"/p/src\"}}", tests.call);
+    // reference: src/agent_core/guide.odin:472
+    // test_run gives the empty op: the bash run after it is the declared verification.
+    const empty = try op_of(arena, "/p", "test_run", "{\"action\":\"command\"}", false);
+    try testing.expect(empty.kind == .other and !empty.shell and !empty.declared);
     // The gate start verifies nothing. A direct job lookup is still a shell verification.
     try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "bash", "{\"command\":\"echo '" ++
         helpers.GATE_MARK ++ " 1 command - build'\"}", false)).kind);
