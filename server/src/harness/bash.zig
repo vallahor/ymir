@@ -1661,3 +1661,201 @@ test "harness bash: a job read's facts line: its state or exit, its time and its
         try std.testing.expectEqualStrings(end, got[c.text.len..]);
     }
 }
+
+fn expect_reference_contains(
+    haystack: []const u8,
+    needle: []const u8,
+) error{TestUnexpectedResult}!void {
+    if (std.mem.find(u8, haystack, needle) != null) return;
+    std.debug.print("expected text to contain {s}\nactual: {s}\n", .{ needle, haystack });
+    return error.TestUnexpectedResult;
+}
+
+fn cap_test_numbered(arena: std.mem.Allocator, count: u32) error{OutOfMemory}![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (1..count + 1) |index| try text.print(arena, "{d:0>9}\n", .{index});
+    return text.items;
+}
+
+fn cap_test_repeat(
+    arena: std.mem.Allocator,
+    line: []const u8,
+    count: u32,
+) error{OutOfMemory}![]const u8 {
+    const text = try arena.alloc(u8, line.len * count);
+    for (0..count) |index| @memcpy(text[index * line.len ..][0..line.len], line);
+    return text;
+}
+
+fn cap_test_result(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    id: []const u8,
+    finished: Procs.Finished,
+    changed: []const []const u8,
+) error{OutOfMemory}!Result {
+    return command_end(
+        arena,
+        spill,
+        id,
+        "",
+        finished,
+        .{ .seconds = 1 },
+        .{ .structured = false },
+        "",
+        .direct,
+        changed,
+        null,
+        "",
+    );
+}
+
+// reference: src/harness/cap_test.odin:44
+test "harness reference cap: exact limit stays whole" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var spill: Spill = .{ .io = testing.io, .dir = dir };
+    const text = try cap_test_repeat(arena, "é", cap.CAP / 2);
+    try testing.expectEqualStrings(text, try cap.cap_text(arena, text, "/x/y.txt"));
+    var finished = split_finished(text, "", "");
+    finished.end = .{ .exited = 0 };
+    finished.ms = 5;
+    const result = try cap_test_result(arena, &spill, "toolu_small", finished, &.{});
+    const want = try arena.print("{s}\n[exit 0 · 5 ms]\n", .{text});
+    try testing.expectEqualStrings(want, result.text);
+    var contents = tmp.dir.iterate();
+    try testing.expectEqual(null, try contents.next(testing.io));
+}
+
+// reference: src/harness/cap_test.odin:60
+test "harness reference cap: spill keeps both streams and diagnostic facts" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var spill: Spill = .{ .io = testing.io, .dir = dir };
+    const numbered = try cap_test_numbered(arena, 2000);
+    const tail_error = "src/x.odin:12:3: error: boom\nFAILED 1 test\n";
+    const out = try std.mem.concat(arena, u8, &.{
+        numbered, "src/mid.odin:5:1: error: in the middle\n", numbered, tail_error,
+    });
+    const errs = try cap_test_repeat(arena, "warning line\n", 2000);
+    var finished = split_finished(out, errs, "");
+    finished.ms = 1200;
+    const result = try cap_test_result(arena, &spill, "toolu_build", finished, &.{"a.odin"});
+    var contents = tmp.dir.iterate();
+    const entry = (try contents.next(testing.io)) orelse return error.TestUnexpectedResult;
+    const path = try std.fs.path.join(arena, &.{ dir, entry.name });
+    try testing.expect(result.text.len < cap.CAP + 1000);
+    const facts = std.mem.find(u8, result.text, "[exit 1 · 1.2 s]") orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(facts > 0);
+    const tail = std.mem.find(u8, result.text, tail_error) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(tail > 0 and tail < facts);
+    try expect_reference_contains(result.text, "bytes cut (lines 4130–");
+    const marker = try arena.print("; whole output: {s} — read/grep it]", .{path});
+    try testing.expectEqual(2, std.mem.count(u8, result.text, marker));
+    try expect_reference_contains(result.text[facts..], "[changed: a.odin]\n[errors: 2]\n" ++
+        "  src/mid.odin:5:1 error: in the middle\n  src/x.odin:12:3 error: boom\n");
+    const whole = try tmp.dir.readFileAlloc(testing.io, entry.name, arena, .limited(100_000));
+    try testing.expectEqualStrings(try arena.print("{s}[stderr]\n{s}", .{ out, errs }), whole);
+}
+
+// reference: src/harness/cap_test.odin:109
+test "harness reference cap: stderr uses the unused share" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var spill: Spill = .{ .io = testing.io, .dir = dir };
+    const errs = try cap_test_repeat(arena, "k.c:2:1: error: boom\n", 200);
+    const stderr = try cap_test_result(arena, &spill, "a", split_finished("", errs, ""), &.{});
+    const prefix = try arena.print("[stderr]\n{s}[exit 1", .{errs});
+    try testing.expectStringStartsWith(stderr.text, prefix);
+    const out: [10_000]u8 = @splat('o');
+    const small: [1_000]u8 = @splat('e');
+    var finished = split_finished(&out, &small, "");
+    finished.end = .{ .exited = 0 };
+    const both = try cap_test_result(arena, &spill, "b", finished, &.{});
+    const want = try arena.print("{s}\n[stderr]\n{s}\n[exit 0 · 1 ms]\n", .{ &out, &small });
+    try testing.expectEqualStrings(want, both.text);
+    const big = try cap_test_repeat(arena, "e234567890123456789012345678901234567890\n", 1500);
+    const bytes = try cap_test_result(arena, &spill, "c", split_finished("", big, ""), &.{});
+    try testing.expect(bytes.text.len > cap.CAP - 100 and bytes.text.len < cap.CAP + 300);
+    const lines = try cap_test_numbered(arena, 4400);
+    const page = try cap_test_result(arena, &spill, "e", split_finished("", lines, ""), &.{});
+    try expect_reference_contains(page.text, "000004400\n");
+    try testing.expect(std.mem.count(u8, page.text, "\n") < 2010);
+}
+// reference: src/harness/harness_test.odin:492
+test "harness reference bash: fresh shell times out after closing its streams" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var clock: @import("../clock.zig").SystemClock = .init(io);
+    var shells: Procs = undefined;
+    try shells.start(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = "/tmp",
+        .env = &.{"PATH=/bin:/usr/bin"},
+        .spill_dir = "",
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer shells.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var call: status.Call = .{};
+    const start = std.Io.Timestamp.now(io, .awake);
+    const id = try shells.submit(.{ .command = "exec >&- 2>&-; sleep 20" });
+    const stack = (try wait_foreground(
+        arena,
+        &shells,
+        id,
+        &stop,
+        .{ .seconds = 0.2 },
+        io,
+        &call,
+        null,
+    )) orelse return error.TestUnexpectedResult;
+    const stopped = try shells.take(id, arena);
+    try testing.expectEqual(.timeout, stopped.stop);
+    try testing.expect(stopped.end == .signaled);
+    if (builtin.os.tag == .macos)
+        try testing.expectStringStartsWith(stack, "stack of sleep (pid ");
+    try testing.expect(start.untilNow(io, .awake).toMilliseconds() < 5000);
+    const next = try shells.submit(.{ .command = "echo hi; exit 3" });
+    const next_stack = (try wait_foreground(
+        arena,
+        &shells,
+        next,
+        &stop,
+        .{ .seconds = 10 },
+        io,
+        &call,
+        null,
+    )) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("", next_stack);
+    const ended = try shells.take(next, arena);
+    try testing.expectEqualStrings("hi\n", ended.output);
+    try testing.expectEqual(3, exit_code(ended.end));
+    try testing.expectEqual(.none, ended.stop);
+}

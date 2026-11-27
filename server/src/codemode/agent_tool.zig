@@ -270,7 +270,39 @@ fn stream(context: *anyopaque, call: agent_tools.Call) bool {
     return true;
 }
 
-const Args = struct { code: []const u8, language: []const u8 = @tagName(Language.lua) };
+const ArgsSource = enum { direct, streamed };
+const ArgsDecodeError = std.json.ParseError(std.json.Scanner);
+
+// The accepted stream's final arguments supply only the code, even when the evaluator
+// declines to run incrementally. Reference: src/agent_core/cm_stream.odin:180–192.
+const StreamArgs = struct {
+    code: []const u8,
+
+    fn decode(arena: Allocator, json: []const u8) ArgsDecodeError!StreamArgs {
+        return std.json.parseFromSliceLeaky(StreamArgs, arena, json, .{
+            .ignore_unknown_fields = true,
+        });
+    }
+};
+
+const Args = struct {
+    code: []const u8,
+    language: std.json.Value = .{ .string = @tagName(Language.lua) },
+
+    fn decode(arena: Allocator, json: []const u8, source: ArgsSource) ArgsDecodeError!Args {
+        return switch (source) {
+            .direct => std.json.parseFromSliceLeaky(Args, arena, json, .{}),
+            .streamed => .{ .code = (try StreamArgs.decode(arena, json)).code },
+        };
+    }
+
+    fn selected_language(args: Args) ?Language {
+        return switch (args.language) {
+            .string => |name| std.meta.stringToEnum(Language, name),
+            .null, .bool, .integer, .float, .number_string, .array, .object => null,
+        };
+    }
+};
 
 fn settle_stream(
     context: *anyopaque,
@@ -284,7 +316,7 @@ fn settle_stream(
     const s = slot.stream.?;
     if (accepted) {
         if (s.config.mode == .on) {
-            const args = std.json.parseFromSliceLeaky(Args, arena, call.args_json, .{}) catch null;
+            const args = StreamArgs.decode(arena, call.args_json) catch null;
             const same = if (args) |parsed|
                 !resume_module.is_resume(parsed.code) and s.matches(parsed.code)
             else
@@ -551,12 +583,8 @@ fn run_script(
 ) agent_tools.Result {
     const streamed = tool.find_stream(call.id);
     defer if (streamed) |slot| tool.end_stream(slot);
-    const args = std.json.parseFromSliceLeaky(
-        Args,
-        arena,
-        call.args_json,
-        .{},
-    ) catch |e| switch (e) {
+    const args_source: ArgsSource = if (streamed == null) .direct else .streamed;
+    const args = Args.decode(arena, call.args_json, args_source) catch |e| switch (e) {
         error.OutOfMemory => return .{ .text = OUT_OF_MEMORY, .is_error = true },
         else => {
             if (streamed) |slot| {
@@ -588,8 +616,8 @@ fn run_script(
             if (done) |result| return tool.stream_result(arena, call, s, result);
         }
     }
-    _ = std.meta.stringToEnum(Language, args.language) orelse
-        return .{ .text = LUA_ONLY, .is_error = true };
+    // Only the direct entry selects a language from the arguments.
+    _ = args.selected_language() orelse return .{ .text = LUA_ONLY, .is_error = true };
     var rewind: seam.RewindCatalog = undefined;
     const catalog = if (call.rewind) |owner| joined: {
         rewind = seam.RewindCatalog.init(tool.gpa, tool.io, tool.catalog) catch return .{
