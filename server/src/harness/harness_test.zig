@@ -239,6 +239,42 @@ test "harness bash tool status: full warm pool publishes fresh progress" {
     try testing.expectEqual(1, count);
 }
 
+// reference: src/harness/status_test.odin:120
+test "harness bash tool status: each warm and fresh call has a new path" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var previous: []const u8 = "";
+    const calls_count = 4;
+    for (0..calls_count) |index| {
+        const shells = fixture.harness.shells() orelse return error.TestUnexpectedResult;
+        var held: [STATUS_HOLD_COUNT]StatusProcs.SlotId = undefined;
+        if (index == 2) try hold_status_pool(shells, &held);
+        const result = fixture.bash_as(
+            \\{"command":"/usr/bin/printenv YMIR_TOOL_STATUS"}
+        ,
+            .direct,
+        );
+        if (index == 2) {
+            try testing.expect(std.mem.find(u8, result.details_json, "\"warm\":false") != null);
+            for (held) |id| shells.cancel(id, .interrupt);
+            const arena = fixture.arena_state.allocator();
+            for (held) |id| {
+                try testing.expect(shells.wait(id, &fixture.no_stop, std.time.ns_per_s, true));
+                _ = try shells.take(id, arena);
+            }
+        }
+        const split = std.mem.cutScalar(u8, result.text, '\n') orelse
+            return error.TestUnexpectedResult;
+        const path = split[0];
+        try testing.expect(path.len > 0);
+        try testing.expect(!std.mem.eql(u8, path, previous));
+        try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, path, .{}));
+        previous = path;
+    }
+}
+
 test "harness bash tool status: private directories, file and late writer" {
     try skip_windows();
     var fixture: Fixture = undefined;
