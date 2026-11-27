@@ -8241,3 +8241,1014 @@ test "runner coordination: backlog{} adds, marks done or blocked; an answer or a
         &stop,
     )).failed);
 }
+// reference: src/agent_core/query_test.odin:30
+const QueryFixture = struct {
+    tmp: testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    runner: Coordination,
+    main_db: sqlite.Db,
+    clock: clock_module.FakeClock = .{},
+    root: []const u8,
+    empty_context: u8 = 0,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn init(fixture: *QueryFixture) !void {
+        fixture.tmp = testing.tmpDir(.{});
+        errdefer fixture.tmp.cleanup();
+        fixture.memory = .init(testing.allocator);
+        errdefer fixture.memory.deinit();
+        const arena = fixture.memory.allocator();
+        const dir = fixture.tmp.dir;
+        const io = testing.io;
+        try dir.createDirPath(io, "repo");
+        try dir.writeFile(io, .{ .sub_path = "repo/a.txt", .data = "x\n" });
+        fixture.root = try dir.realPathFileAlloc(io, "repo", arena);
+        for ([_][]const []const u8{
+            &.{ "init", "-q", "-b", "main" },                    &.{ "config", "user.name", "t" },
+            &.{ "config", "user.email", "t@t" },                 &.{ "add", "-A" },
+            &.{ "commit", "-q", "--allow-empty", "-m", "init" },
+        }) |args| _ = try RetainedFixture.git_line(arena, fixture.root, args);
+        try dir.createDirPath(io, "repo/.ymir/local/sessions/s_one");
+        try dir.createDirPath(io, "repo/.ymir/local/sessions/s_two");
+        const main_path = try fixture.path("repo/.ymir/local/sessions/s_one/session.db");
+        var refusal: store.Refusal = .{};
+        fixture.clock = .{};
+        try fixture.runner.open(testing.allocator, io, fixture.clock.clock(), .{
+            .project_db = try fixture.path("repo/.ymir/local/project.db"),
+            .planner_db = try fixture.path("planner.db"),
+            .session_db = main_path,
+            .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = fixture.root },
+        });
+        errdefer fixture.runner.deinit();
+        try fixture.seed_project(&refusal);
+        try fixture.seed_other_session(&refusal);
+        fixture.main_db = try store.open(.session, main_path, .read_write, &refusal);
+        errdefer fixture.main_db.close();
+        try fixture.seed_main_session(&refusal);
+        try fixture.seed_planner();
+        fixture.empty_context = 0;
+        fixture.stop = .init(false);
+        _ = try fixture.runner.catalog(.{
+            .context = &fixture.empty_context,
+            .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+        });
+    }
+
+    fn path(fixture: *QueryFixture, relative: []const u8) Allocator.Error![:0]const u8 {
+        const arena = fixture.memory.allocator();
+        const base = std.fs.path.dirname(fixture.root) orelse return error.OutOfMemory;
+        return arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ base, relative }), 0);
+    }
+
+    fn seed_project(fixture: *QueryFixture, refusal: *store.Refusal) !void {
+        const project = fixture.runner.db;
+        const gpa = testing.allocator;
+        try store.ensure(project, schema.in_place.lesson, refusal);
+        try db_module.run_put(project, gpa, &.{
+            .id = "yw_a",
+            .name = "p7-sup",
+            .parent = "s_one",
+            .cwd = fixture.root,
+            .plan = 7,
+            .step = 1,
+            .state = .done,
+            .task = "the task",
+            .model = "m/x",
+            .agent = .worker,
+            .cost = 0.5,
+            .input = 10,
+            .output = 2,
+            .@"error" = "it broke",
+            .wt_branch = "ymir/yw_a",
+            .wt_path = "/w/a",
+            .created_ms = 5,
+            .ended_ms = 9,
+        }, "s_one", "the answer");
+        try db_module.run_put(project, gpa, &.{
+            .id = "yw_b",
+            .parent = "yw_a",
+            .cwd = fixture.root,
+            .state = .running,
+            .created_ms = 6,
+        }, "s_one", "");
+        try project.exec(
+            \\INSERT INTO event (at,run,kind,text) VALUES (1,'yw_a','done','ok');
+            \\INSERT INTO mail (at,sender,recipient,text) VALUES
+            \\ (1,'yw_b','yw_a','hi'), (3,'yw_a','sup:s_one','done');
+            \\INSERT INTO setting (key,value,at) VALUES ('k','1',1);
+            \\INSERT INTO kv (key,value) VALUES ('bus','x');
+            \\INSERT INTO lesson (topic,slug,title,md_path) VALUES ('odin','a','A lesson','a.md');
+        );
+        try store.ensure(project, schema.in_place.run_result, refusal);
+        try store.ensure(project, schema.in_place.run_test, refusal);
+        try store.ensure(project, schema.in_place.run_test_run, refusal);
+        try project.exec(
+            \\INSERT OR REPLACE INTO run_result (run,at,data) VALUES
+            \\ ('yw_a',9,'{"status":"pass","summary":"done"}');
+            \\INSERT INTO run_test (run,at,data) VALUES
+            \\ ('yw_a',8,'{"kind":"tests","ok":true,"exit":0,"passed":3}');
+        );
+        try db_module.run_put(project, gpa, &.{
+            .id = "yw_x",
+            .name = "x-secret",
+            .parent = "s_two",
+            .cwd = fixture.root,
+            .plan = 9,
+            .step = 1,
+            .state = .running,
+            .task = "secret task",
+            .created_ms = 7,
+        }, "s_two", "secret answer");
+        try project.exec(
+            \\INSERT INTO event (at,run,kind,text) VALUES (2,'yw_x','start','secret event');
+            \\INSERT INTO mail (at,sender,recipient,text) VALUES
+            \\ (2,'yw_x','sup:s_two','secret mail');
+            \\INSERT OR REPLACE INTO run_result (run,at,data) VALUES
+            \\ ('yw_x',9,'{"status":"pass","summary":"secret"}');
+        );
+    }
+
+    fn seed_other_session(fixture: *QueryFixture, refusal: *store.Refusal) !void {
+        const other_path = try fixture.path("repo/.ymir/local/sessions/s_two/session.db");
+        var other = try store.open(.session, other_path, .read_write, refusal);
+        defer other.close();
+        try store.ensure(other, schema.in_place.agent_message, refusal);
+        try other.exec(
+            \\INSERT INTO agent_message (at,data) VALUES (1,'{"role":"user"}');
+            \\INSERT INTO setting (key,value,at) VALUES ('model','"secret"',1);
+        );
+    }
+
+    fn seed_main_session(fixture: *QueryFixture, refusal: *store.Refusal) !void {
+        const transcript = @import("../agent/transcript.zig");
+        const rows = try transcript.rows_of(
+            fixture.memory.allocator(),
+            .{ .role = .assistant, .blocks = &.{} },
+            null,
+            .{ .answer = .{
+                .model = "m/x",
+                .stop = .end_turn,
+                .cost = .unknown,
+                .usage = .{ .input = 3, .output = 4, .cache_read = 1 },
+            } },
+            1,
+        );
+        try testing.expectEqual(1, rows.len);
+        const session = fixture.main_db;
+        try store.ensure(session, schema.in_place.agent_message, refusal);
+        var statement = try session.prepare(
+            "INSERT INTO agent_message (at,data) VALUES (1,?),(2,?)",
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, rows[0]);
+        // This fixture supplies the stored tool name without adding an assistant tool call.
+        try statement.bind_text(2,
+            \\{"role":"toolResult","content":[],"toolCallId":"c1","toolName":"read","isError":true}
+        );
+        _ = try statement.step();
+        try session.exec("INSERT INTO setting (key,value,at) VALUES ('model','\"m/x\"',1)");
+    }
+
+    fn seed_planner(fixture: *QueryFixture) !void {
+        const planner_db = fixture.runner.planner_db;
+        {
+            var statement = try planner_db.prepare(
+                \\INSERT INTO plan (id,cwd,session,title,state,created,updated) VALUES
+                \\ (7,?1,'s_one','Plan seven',0,1,1)
+            );
+            defer statement.finalize();
+            try statement.bind_text(1, fixture.root);
+            _ = try statement.step();
+        }
+        try planner_db.exec(
+            \\INSERT INTO step (plan,n,title,state,who,updated) VALUES
+            \\ (7,1,'Step one',2,'yw_a',1), (7,2,'Step two',0,'',1);
+            \\INSERT INTO criterion (plan,n,k,text,pass) VALUES (7,1,1,'check{} clean',1);
+            \\INSERT INTO entry (plan,n,kind,verdict,body,author,created) VALUES
+            \\ (7,1,0,0,'the brief','sup',1);
+            \\INSERT INTO decision (plan,n,what,why,evidence,author,created,updated) VALUES
+            \\ (7,1,'use x','faster','bench','main',1,1);
+        );
+        {
+            var statement = try planner_db.prepare(
+                \\INSERT INTO plan (id,cwd,session,title,state,created,updated) VALUES
+                \\ (8,?1,'s_two','Plan eight',0,1,1), (9,?1,'s_two','Plan nine',0,2,2)
+            );
+            defer statement.finalize();
+            try statement.bind_text(1, fixture.root);
+            _ = try statement.step();
+        }
+        try planner_db.exec(
+            \\INSERT INTO step (plan,n,title,state,who,updated) VALUES
+            \\ (8,1,'Secret step',1,'yw_x',1), (9,1,'Shared step',1,'yw_x',2);
+            \\INSERT INTO entry (plan,n,kind,verdict,body,author,created) VALUES
+            \\ (8,1,1,0,'secret report','yw_x',3), (9,1,2,1,'looks right','yw_a',4);
+        );
+    }
+
+    fn deinit(fixture: *QueryFixture) void {
+        fixture.main_db.close();
+        fixture.runner.deinit();
+        fixture.memory.deinit();
+        fixture.tmp.cleanup();
+    }
+
+    fn worker(fixture: *QueryFixture) void {
+        fixture.runner.coordinator.caller = .{
+            .id = "yw_a",
+            .session = "yw_a",
+            .cwd = fixture.root,
+            .plan = 7,
+            .role = .worker,
+        };
+    }
+
+    fn run(fixture: *QueryFixture, source: []const u8) !catalog_module.Result {
+        const catalog_under_test = fixture.runner.coord.catalog();
+        return codemode.run(
+            testing.allocator,
+            fixture.memory.allocator(),
+            catalog_under_test,
+            source,
+            .{ .stop = &fixture.stop, .coordination = fixture.runner.helpers() },
+        );
+    }
+
+    fn db(fixture: *QueryFixture, args: []const u8) Allocator.Error!catalog_module.Result {
+        return helper_call(&fixture.runner, fixture.memory.allocator(), .db, args, &fixture.stop);
+    }
+};
+
+const QueryReferenceCase = struct { code: []const u8, want: []const u8, bad: bool = false };
+
+fn expect_query_reference(fixture: *QueryFixture, cases: []const QueryReferenceCase) !void {
+    var pass = true;
+    for (cases) |case| {
+        const result = try fixture.run(case.code);
+        const has_expected = std.mem.find(u8, result.text, case.want) != null;
+        if (result.failed == case.bad and has_expected) continue;
+        pass = false;
+        std.debug.print("\ncase: {s}\nwant (failed={}): {s}\ngot (failed={}): {s}\n", .{
+            case.code, case.bad, case.want, result.failed, result.text,
+        });
+    }
+    try testing.expect(pass);
+}
+
+fn expect_query_both(fixture: *QueryFixture, cases: []const QueryReferenceCase) !void {
+    var pass = true;
+    expect_query_reference(fixture, cases) catch |err| switch (err) {
+        error.TestUnexpectedResult => pass = false,
+        else => return err,
+    };
+    fixture.worker();
+    expect_query_reference(fixture, cases) catch |err| switch (err) {
+        error.TestUnexpectedResult => pass = false,
+        else => return err,
+    };
+    try testing.expect(pass);
+}
+
+const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
+    .{
+        .code = "local r=query{from=\"runs\", where={state=\"done\", plan=7}, " ++
+            "select={\"id\",\"state\",\"cost\",\"plan.title\"}, order=\"-created\", " ++
+            "limit=2}; text(fmt(\"%d %s %s %s %s\", r.count, r.rows[1].id, " ++
+            "r.rows[1].state, r.rows[1].cost, r.rows[1][\"plan.title\"]))",
+        .want = "1 yw_a done 0.5 Plan seven",
+    },
+    .{
+        .code = "local r=query{from=\"runs\", where={[\"plan.title\"]={like=\"Plan%\"}}, " ++
+            "select=\"id\"}; text(#r.rows .. \" \" .. r.rows[1].id)",
+        .want = "1 yw_a",
+    },
+    .{
+        .code = "local r=query{from=\"runs\", where={parent=\"yw_a\"}, " ++
+            "select={\"id\",\"parent.name\"}}; text(r.rows[1][\"parent.name\"])",
+        .want = "p7-sup",
+    },
+    .{
+        .code = "local r=query{from=\"runs\", count=true}; text(r.rows[1].count)",
+        .want = "2",
+    },
+    .{
+        .code = "local r=query{from=\"runs\", group=\"state\", order=\"state\"}; " ++
+            "text(fmt(\"%s %d %s\", r.rows[1].state, r.rows[1].count, " ++
+            "r.rows[2].state))",
+        .want = "done 1 running",
+    },
+    .{
+        .code = "local r=query{from=\"steps\", where={plan=7, " ++
+            "state={[\"in\"]={\"done\",\"blocked\"}}}}; text(fmt(\"%d %s %s\", " ++
+            "#r.rows, r.rows[1].state, r.rows[1].who))",
+        .want = "1 done yw_a",
+    },
+    .{
+        .code = "local r=query{from=\"steps\", where={who={null=false}, " ++
+            "[\"who.state\"]=\"done\"}, select={\"n\",\"who.name\"}}; " ++
+            "text(r.rows[1][\"who.name\"])",
+        .want = "p7-sup",
+    },
+    .{
+        .code = "local r=query{from=\"messages\", of=\"s_one\", " ++
+            "select={\"n\",\"role\",\"tool\",\"error\",\"input\"}, order=\"n\"}; " ++
+            "text(fmt(\"%s %d %s %s\", r.rows[1].role, r.rows[1].input, " ++
+            "r.rows[2].tool, r.rows[2].error))",
+        .want = "assistant 3 read 1",
+    },
+    .{
+        .code = "local r=query{from=\"runs\", select=\"id\", limit=1}; " ++
+            "text(tostring(r.more) .. \" \" .. #r.rows)",
+        .want = "true 1",
+    },
+    .{
+        .code = "text(query{from=\"kv\"})",
+        .want = "key\tvalue\nbus\tx",
+    },
+};
+
+const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
+    .{
+        .code = "query{from=\"run\"}",
+        .want = "query: unknown entity run; entities: runs,",
+        .bad = true,
+    },
+    .{
+        .code = "query{from=\"runs\", select={\"cots\"}}",
+        .want = "query: unknown field cots in runs; fields: id,",
+        .bad = true,
+    },
+    .{
+        .code = "query{from=\"runs\", where={plan=\"7\"}}",
+        .want = "query: runs.plan takes an integer; got text \"7\"",
+        .bad = true,
+    },
+    .{
+        .code = "query{from=\"runs\", where={plan={eq=7}}}",
+        .want = "query: unknown operator eq on runs.plan",
+        .bad = true,
+    },
+    .{
+        .code = "query{from=\"runs\", sql=\"SELECT 1\"}",
+        .want = "sql",
+        .bad = true,
+    },
+    .{
+        .code = "query{where={plan=7}}",
+        .want = "from",
+        .bad = true,
+    },
+};
+
+// reference: src/agent_core/query_test.odin:143
+test "query reference: helper accepts and refuses the pinned requests" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var pass = true;
+    expect_query_reference(&fixture, &QUERY_REFERENCE_GOOD) catch |err| switch (err) {
+        error.TestUnexpectedResult => pass = false,
+        else => return err,
+    };
+    expect_query_reference(&fixture, &QUERY_REFERENCE_BAD) catch |err| switch (err) {
+        error.TestUnexpectedResult => pass = false,
+        else => return err,
+    };
+    try testing.expect(pass);
+}
+
+const QUERY_REFERENCE_DB = [_]QueryReferenceCase{
+    .{
+        .code = "text(db{sql=\"SELECT id FROM run WHERE id = 'yw_x'\"}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT count(*) AS n FROM mail WHERE text LIKE " ++
+            "'secret%'\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT count(*) AS n FROM event WHERE run = 'yw_x'\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+            "= 8\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM entry WHERE " ++
+            "body LIKE 'secret%'\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT count(*) AS n FROM main.run WHERE id = " ++
+            "'yw_x'\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM " ++
+            "main.plan\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM MAIN /* x */ " ++
+            ". \\\"plan\\\"\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "local r=db{name=\"planner\", sql=\"SELECT id FROM plan ORDER BY id\"}; " ++
+            "text(r.rows[1].id .. \" \" .. r.rows[2].id .. \" \" .. r.count)",
+        .want = "7 9 2",
+    },
+    .{
+        .code = "text(db{sql=\"WITH x AS (SELECT * FROM main.mail) SELECT count(*) AS " ++
+            "n FROM x WHERE text LIKE 'secret%'\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "db{sql=\"SELECT * FROM session\"}",
+        .want = "session is not readable here",
+        .bad = true,
+    },
+    .{
+        .code = "db{sql=\"SELECT count(*) AS n FROM session\"}",
+        .want = "session is not readable here",
+        .bad = true,
+    },
+    .{
+        .code = "db{sql=\"SELECT count(*) FROM share\"}",
+        .want = "share is not readable here (it holds credentials)",
+        .bad = true,
+    },
+    .{
+        .code = "text(db{sql=\"SELECT count(*) AS n FROM sqlite_temp_master\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "local ok, r = pcall(db, {sql=\"SELECT name FROM pragma_table_list " ++
+            "WHERE name = 'session'\"}); text(ok and tostring(r.count) or \"0\")",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT count(*) AS n FROM main.mail NATURAL JOIN " ++
+            "(SELECT 'sup:s_two' AS recipient)\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT '--' AS c, count(*) AS n FROM main.run\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT '/*' AS c, count(*) AS n FROM main.mail\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+            "IN (SELECT 7 WHERE 'src/main.odin' != '')\"}.rows[1].n)",
+        .want = "1",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan AS " ++
+            "remain WHERE remain.id > 0\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "db{name=\"s_two\", sql=\"SELECT * FROM setting\"}",
+        .want = "s_two is not of your session tree",
+        .bad = true,
+    },
+    .{
+        .code = "db{name=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
+        .want = "s_two is not of your session tree",
+        .bad = true,
+    },
+};
+
+// reference: src/agent_core/query_test.odin:217
+test "query reference: session scope case 14" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[0..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:218
+test "query reference: session scope case 15" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[1..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:219
+test "query reference: session scope case 16" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[2..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:220
+test "query reference: session scope case 17" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[3..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:221
+test "query reference: session scope case 18" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[4..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:223
+test "query reference: session scope case 19" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[5..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:224
+test "query reference: session scope case 20" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[6..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:225
+test "query reference: session scope case 21" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[7..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:226
+test "query reference: session scope case 22" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[8..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:227
+test "query reference: session scope case 23" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[9..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:228
+test "query reference: session scope case 24" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[10..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:229
+test "query reference: session scope case 25" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[11..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:230
+test "query reference: session scope case 26" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[12..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:231
+test "query reference: session scope case 27" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[13..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:232
+test "query reference: session scope case 28" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[14..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:233
+test "query reference: session scope case 29" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[15..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:235
+test "query reference: session scope case 30" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[16..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:236
+test "query reference: session scope case 31" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[17..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:237
+test "query reference: session scope case 32" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[18..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:238
+test "query reference: session scope case 33" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[19..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:239
+test "query reference: session scope case 34" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[20..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:244
+test "query reference: session scope case 38" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[21..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:245
+test "query reference: session scope case 39" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_DB[22..][0..1]);
+}
+
+const QUERY_REFERENCE_MAP = [_]struct {
+    name: []const u8,
+    database: enum { project, session, planner },
+    table: []const u8,
+    derived: bool = false,
+    fields: []const struct { name: []const u8, column: []const u8, json_path: bool = false },
+    relations: []const []const u8 = &.{},
+}{
+    .{
+        .name = "runs",
+        .database = .project,
+        .table = "run",
+        .fields = &.{
+            .{ .name = "id", .column = "id" },
+            .{ .name = "name", .column = "name" },
+            .{ .name = "state", .column = "state" },
+            .{ .name = "parent", .column = "parent" },
+            .{ .name = "supervisor", .column = "supervisor" },
+            .{ .name = "created", .column = "created" },
+            .{ .name = "ended", .column = "ended" },
+            .{ .name = "plan", .column = "data", .json_path = true },
+            .{ .name = "step", .column = "data", .json_path = true },
+            .{ .name = "task", .column = "data", .json_path = true },
+            .{ .name = "model", .column = "data", .json_path = true },
+            .{ .name = "agent", .column = "data", .json_path = true },
+            .{ .name = "cost", .column = "data", .json_path = true },
+            .{ .name = "input", .column = "data", .json_path = true },
+            .{ .name = "output", .column = "data", .json_path = true },
+            .{ .name = "error", .column = "data", .json_path = true },
+            .{ .name = "branch", .column = "data", .json_path = true },
+            .{ .name = "worktree", .column = "data", .json_path = true },
+            .{ .name = "answer", .column = "answer" },
+        },
+        .relations = &.{ "plan.id", "parent.id" },
+    },
+    .{
+        .name = "events",
+        .database = .project,
+        .table = "event",
+        .fields = &.{
+            .{ .name = "seq", .column = "seq" },
+            .{ .name = "at", .column = "at" },
+            .{ .name = "run", .column = "run" },
+            .{ .name = "kind", .column = "kind" },
+            .{ .name = "text", .column = "text" },
+        },
+        .relations = &.{"run.id"},
+    },
+    .{
+        .name = "mail",
+        .database = .project,
+        .table = "mail",
+        .fields = &.{
+            .{ .name = "id", .column = "id" },
+            .{ .name = "at", .column = "at" },
+            .{ .name = "sender", .column = "sender" },
+            .{ .name = "recipient", .column = "recipient" },
+            .{ .name = "text", .column = "text" },
+            .{ .name = "urgent", .column = "urgent" },
+            .{ .name = "call", .column = "call" },
+            .{ .name = "reply_to", .column = "reply_to" },
+            .{ .name = "read", .column = "read" },
+            .{ .name = "delivered", .column = "delivered" },
+        },
+        .relations = &.{ "sender.id", "recipient.id", "reply_to.id" },
+    },
+    .{
+        .name = "messages",
+        .database = .session,
+        .table = "agent_message",
+        .fields = &.{
+            .{ .name = "n", .column = "n" },
+            .{ .name = "at", .column = "at" },
+            .{ .name = "role", .column = "data", .json_path = true },
+            .{ .name = "model", .column = "data", .json_path = true },
+            .{ .name = "tool", .column = "data", .json_path = true },
+            .{ .name = "error", .column = "data", .json_path = true },
+            .{ .name = "stop", .column = "data", .json_path = true },
+            .{ .name = "input", .column = "data", .json_path = true },
+            .{ .name = "output", .column = "data", .json_path = true },
+            .{ .name = "cache_read", .column = "data", .json_path = true },
+        },
+    },
+    .{
+        .name = "settings",
+        .database = .project,
+        .table = "setting",
+        .fields = &.{
+            .{ .name = "key", .column = "key" },
+            .{ .name = "value", .column = "value" },
+            .{ .name = "author", .column = "author" },
+            .{ .name = "at", .column = "at" },
+        },
+    },
+    .{
+        .name = "session_settings",
+        .database = .session,
+        .table = "setting",
+        .fields = &.{
+            .{ .name = "key", .column = "key" },
+            .{ .name = "value", .column = "value" },
+            .{ .name = "author", .column = "author" },
+            .{ .name = "at", .column = "at" },
+        },
+    },
+    .{
+        .name = "kv",
+        .database = .project,
+        .table = "kv",
+        .fields = &.{
+            .{ .name = "key", .column = "key" },
+            .{ .name = "value", .column = "value" },
+        },
+    },
+    .{
+        .name = "lessons",
+        .database = .project,
+        .table = "lesson",
+        .fields = &.{
+            .{ .name = "id", .column = "id" },
+            .{ .name = "topic", .column = "topic" },
+            .{ .name = "title", .column = "title" },
+            .{ .name = "symptom", .column = "symptom" },
+            .{ .name = "cause", .column = "cause" },
+            .{ .name = "fix", .column = "fix" },
+            .{ .name = "paths", .column = "paths" },
+            .{ .name = "created", .column = "created" },
+            .{ .name = "updated", .column = "updated" },
+            .{ .name = "verified_commit", .column = "verified_commit" },
+        },
+    },
+    .{
+        .name = "plans",
+        .database = .planner,
+        .table = "plan",
+        .fields = &.{
+            .{ .name = "id", .column = "id" },
+            .{ .name = "title", .column = "title" },
+            .{ .name = "summary", .column = "summary" },
+            .{ .name = "state", .column = "state" },
+            .{ .name = "session", .column = "session" },
+            .{ .name = "cwd", .column = "cwd" },
+            .{ .name = "created", .column = "created" },
+            .{ .name = "updated", .column = "updated" },
+        },
+    },
+    .{
+        .name = "steps",
+        .database = .planner,
+        .table = "step",
+        .fields = &.{
+            .{ .name = "plan", .column = "plan" },
+            .{ .name = "n", .column = "n" },
+            .{ .name = "title", .column = "title" },
+            .{ .name = "summary", .column = "summary" },
+            .{ .name = "state", .column = "state" },
+            .{ .name = "who", .column = "who" },
+            .{ .name = "brief", .column = "brief" },
+            .{ .name = "updated", .column = "updated" },
+        },
+        .relations = &.{ "plan.id", "who.id" },
+    },
+    .{
+        .name = "criteria",
+        .database = .planner,
+        .table = "criterion",
+        .fields = &.{
+            .{ .name = "plan", .column = "plan" },
+            .{ .name = "n", .column = "n" },
+            .{ .name = "k", .column = "k" },
+            .{ .name = "text", .column = "text" },
+            .{ .name = "pass", .column = "pass" },
+            .{ .name = "note", .column = "note" },
+        },
+        .relations = &.{"plan.id"},
+    },
+    .{
+        .name = "entries",
+        .database = .planner,
+        .table = "entry",
+        .fields = &.{
+            .{ .name = "id", .column = "id" },
+            .{ .name = "plan", .column = "plan" },
+            .{ .name = "n", .column = "n" },
+            .{ .name = "kind", .column = "kind" },
+            .{ .name = "verdict", .column = "verdict" },
+            .{ .name = "body", .column = "body" },
+            .{ .name = "author", .column = "author" },
+            .{ .name = "created", .column = "created" },
+        },
+        .relations = &.{ "plan.id", "author.id" },
+    },
+    .{
+        .name = "decisions",
+        .database = .planner,
+        .table = "decision",
+        .fields = &.{
+            .{ .name = "id", .column = "id" },
+            .{ .name = "plan", .column = "plan" },
+            .{ .name = "n", .column = "n" },
+            .{ .name = "what", .column = "what" },
+            .{ .name = "why", .column = "why" },
+            .{ .name = "evidence", .column = "evidence" },
+            .{ .name = "result", .column = "result" },
+            .{ .name = "author", .column = "author" },
+            .{ .name = "created", .column = "created" },
+        },
+        .relations = &.{ "plan.id", "author.id" },
+    },
+    .{
+        .name = "plan_runs",
+        .database = .planner,
+        .table = "plan_runs",
+        .derived = true,
+        .fields = &.{
+            .{ .name = "plan", .column = "plan" },
+            .{ .name = "step", .column = "step" },
+            .{ .name = "run", .column = "run" },
+            .{ .name = "role", .column = "role" },
+            .{ .name = "at", .column = "at" },
+            .{ .name = "state", .column = "state" },
+        },
+        .relations = &.{ "plan.id", "run.id" },
+    },
+    .{
+        .name = "plan_sessions",
+        .database = .planner,
+        .table = "plan_sessions",
+        .derived = true,
+        .fields = &.{
+            .{ .name = "plan", .column = "plan" },
+            .{ .name = "session", .column = "session" },
+            .{ .name = "role", .column = "role" },
+            .{ .name = "at", .column = "at" },
+        },
+        .relations = &.{"plan.id"},
+    },
+    .{
+        .name = "reports",
+        .database = .project,
+        .table = "run_result",
+        .fields = &.{
+            .{ .name = "run", .column = "run" },
+            .{ .name = "at", .column = "at" },
+            .{ .name = "status", .column = "data", .json_path = true },
+            .{ .name = "summary", .column = "data", .json_path = true },
+        },
+        .relations = &.{"run.id"},
+    },
+    .{
+        .name = "checks",
+        .database = .project,
+        .table = "run_test",
+        .fields = &.{
+            .{ .name = "run", .column = "run" },
+            .{ .name = "at", .column = "at" },
+            .{ .name = "kind", .column = "data", .json_path = true },
+            .{ .name = "ok", .column = "data", .json_path = true },
+            .{ .name = "exit", .column = "data", .json_path = true },
+            .{ .name = "passed", .column = "data", .json_path = true },
+        },
+        .relations = &.{"run.id"},
+    },
+};
+
+// reference: src/agent_core/query_test.odin:100
+test "query reference: every mapped field and relation reads the migrated schema" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.memory.allocator();
+    const entity_names_max = 64;
+    var passed = true;
+    for (QUERY_REFERENCE_MAP) |entity| {
+        const database = switch (entity.database) {
+            .project => fixture.runner.db,
+            .session => fixture.main_db,
+            .planner => fixture.runner.planner_db,
+        };
+        if (!entity.derived) {
+            for (entity.fields) |field| {
+                var column = try database.prepare(
+                    "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 LIMIT 1",
+                );
+                defer column.finalize();
+                try column.bind_text(1, entity.table);
+                try column.bind_text(2, field.column);
+                if (try column.step()) continue;
+                passed = false;
+                std.debug.print("{s}.{s}: no column {s} in {s}\n", .{
+                    entity.name, field.name, field.column, entity.table,
+                });
+            }
+        }
+        var names_storage: [entity_names_max][]const u8 = undefined;
+        var names: std.ArrayList([]const u8) = .initBuffer(&names_storage);
+        for (entity.fields) |field| try names.appendBounded(field.name);
+        try names.appendSliceBounded(entity.relations);
+        const arguments = try std.json.Stringify.valueAlloc(arena, .{
+            .from = entity.name,
+            .select = names.items,
+            .limit = 200,
+            .of = if (entity.database == .session) @as(?[]const u8, "s_one") else null,
+        }, .{ .emit_null_optional_fields = false });
+        const result = try fixture.runner.query(arena, arguments);
+        if (result.failed) {
+            std.debug.print("{s}: {s}\n", .{ entity.name, result.text });
+            passed = false;
+            continue;
+        }
+        const details = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            result.details_json,
+            .{},
+        );
+        if (details != .object) return error.TestUnexpectedResult;
+        const rows = details.object.get("rows") orelse return error.TestUnexpectedResult;
+        if (rows != .array) return error.TestUnexpectedResult;
+        if (rows.array.items.len == 0) {
+            std.debug.print("{s}: no rows: {s}\n", .{ entity.name, result.text });
+            passed = false;
+        }
+        for (entity.fields) |field| {
+            if (!field.json_path) continue;
+            for (rows.array.items) |row| {
+                if (row != .object) return error.TestUnexpectedResult;
+                const value = row.object.get(field.name) orelse continue;
+                if (value != .null) break;
+            } else {
+                std.debug.print("{s}.{s}: no non-null value: {s}\n", .{
+                    entity.name, field.name, result.text,
+                });
+                passed = false;
+            }
+        }
+    }
+    try testing.expect(passed);
+}
