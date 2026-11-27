@@ -976,7 +976,8 @@ fn body_start(declaration: ts.Node, after: u32) ?u32 {
 /// Bounded single-line label or signature. The ellipsis never splits a UTF-8 rune.
 const MetadataText = struct {
     const BYTES_MAX = 160;
-    buffer: [BYTES_MAX + "…".len]u8 = undefined,
+    // A pending space is written before the limit check, including at the limit.
+    buffer: [BYTES_MAX + 1 + "…".len]u8 = undefined,
     length: u32 = 0,
     space: bool = false,
     cut: bool = false,
@@ -988,7 +989,12 @@ const MetadataText = struct {
                 out.space = out.length > 0;
                 continue;
             }
-            if (out.length + @intFromBool(out.space) >= BYTES_MAX) {
+            if (out.space) {
+                out.buffer[out.length] = ' ';
+                out.length += 1;
+                out.space = false;
+            }
+            if (out.length >= BYTES_MAX) {
                 out.cut = true;
                 if (byte & 0xc0 == 0x80) {
                     while (out.length > 0) {
@@ -996,16 +1002,7 @@ const MetadataText = struct {
                         if (out.buffer[out.length] & 0xc0 != 0x80) break;
                     }
                 }
-                if (out.space and out.length < BYTES_MAX) {
-                    out.buffer[out.length] = ' ';
-                    out.length += 1;
-                }
                 break;
-            }
-            if (out.space) {
-                out.buffer[out.length] = ' ';
-                out.length += 1;
-                out.space = false;
             }
             out.buffer[out.length] = byte;
             out.length += 1;
@@ -1020,6 +1017,25 @@ const MetadataText = struct {
         return arena.dupe(u8, out.buffer[0..out.length]);
     }
 };
+
+// no reference test: git grep -n -e squash -e SIG_MAX a0301b53d -- 'src/*_test.odin'
+// expected from: the reference binary, zig-315c-r2 call 3
+test "syntax finder: a signature keeps the space at the byte limit" {
+    const gpa = std.testing.allocator;
+    const source = "@(private)\npublish_item :: proc(r: ^Runner, type: api.Event_Type, " ++
+        "id: string, kind: api.Item_Kind, status: api.Item_Status, data: any, " ++
+        "author: Maybe(api.Author) = nil) -> i64 ";
+    var metadata: MetadataText = .{};
+    metadata.append(source);
+    const signature = try metadata.finish(gpa);
+    defer gpa.free(signature);
+    try std.testing.expectEqualStrings(
+        "@(private) publish_item :: proc(r: ^Runner, type: api.Event_Type, id: string, " ++
+            "kind: api.Item_Kind, status: api.Item_Status, data: any, " ++
+            "author: Maybe(api.Author) …",
+        signature,
+    );
+}
 
 /// The comment nodes above one item that `doc_row` follows at most.
 const DOC_COMMENTS_MAX: u32 = 256;
