@@ -454,6 +454,54 @@ const Fixture = struct {
     }
 };
 
+// reference: src/agent_core/search_index_test.odin:11
+test "reference search: lesson index through the caller" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "repo/docs/lessons");
+    const top = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const init = try std.process.run(arena, io, .{
+        .argv = &.{ "git", "init", "-q" },
+        .cwd = .{ .path = top },
+    });
+    if (init.term != .exited or init.term.exited != 0) return error.SkipZigTest;
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/docs/lessons/folds.md",
+        .data = "# Fold brief\nA worker keeps its task across a fold.\n",
+    });
+    try tmp.dir.createDirPath(io, "state");
+    const state = try tmp.dir.realPathFileAlloc(io, "state", arena);
+    const path = try arena.printSentinel("{s}{c}project.db", .{ state, std.fs.path.sep }, 0);
+    var refusal: store_module.Refusal = .{};
+    var db = try store_module.open(.project, path, .read_write, &refusal);
+    defer db.close();
+    const place: Place = .{ .gpa = testing.allocator, .io = io, .db = db, .top = top, .now_ms = 0 };
+    const args = "{\"query\":\"fold brief\",\"in\":[\"lessons\"]}";
+    const matched = try search_answer(arena, place, args);
+    errdefer std.debug.print("search text: {s}\nsearch details: {s}\n", .{
+        matched.text, matched.details_json,
+    });
+    try testing.expect(!matched.failed);
+    const Response = struct { items: []const struct { path: []const u8, source: []const u8 } };
+    const answer = try std.json.parseFromSliceLeaky(Response, arena, matched.details_json, .{
+        .ignore_unknown_fields = true,
+    });
+    try testing.expectEqual(1, answer.items.len);
+    try testing.expectEqualStrings("docs/lessons/folds.md", answer.items[0].path);
+    try testing.expectEqualStrings("lessons", answer.items[0].source);
+    for ([_][]const u8{
+        "{\"query\":\"quokka ranking\",\"in\":\"vault\"}",
+        "{\"query\":\"x\",\"in\":[\"nowhere\"]}",
+        "{\"query\":\"  \"}",
+    }) |invalid| {
+        try testing.expect((try search_answer(arena, place, invalid)).failed);
+    }
+}
+
 test "lesson calls: search{} finds a lesson; its line names the source and the file" {
     var fixture: Fixture = undefined;
     try fixture.init();
