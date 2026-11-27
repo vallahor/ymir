@@ -984,6 +984,57 @@ fn render_query(
         try w.writeByte('\n');
     }
 }
+// reference: src/harness/scout_followup_test.odin:64
+test "reference scout: quote narrow and continue follow-up calls" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var text: Writer.Allocating = .init(arena);
+    try lua_string(&text.writer, "a\"b\\c\n\u{2028}\x1b");
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\n\\226\\128\\168\\027\"", text.written());
+    text.clearRetainingCapacity();
+    const request = try std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        "{\"path\":\".\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\":\"x\"}," ++
+            "{\"id\":\"b\",\"op\":\"body\",\"from\":\"h\"}," ++
+            "{\"id\":\"c\",\"op\":\"occurrences\",\"from\":\"b\"}," ++
+            "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"y\",\"path\":\"docs\"}]," ++
+            "\"view\":\"full\"}",
+        .{},
+    );
+    try narrow(&text.writer, arena, request, &.{ .id = "b", .op = .body, .focus = "src" });
+    try std.testing.expectEqualStrings(
+        "tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\",pattern=\"x\"}," ++
+            "{from=\"h\",id=\"b\",op=\"body\"}},view=\"full\"}",
+        text.written(),
+    );
+    text.clearRetainingCapacity();
+    const file_args = "{\"path\":\"big.odin\",\"queries\":[" ++
+        "{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\":\"x\"}]}";
+    const file = try std.json.parseFromSliceLeaky(JsonValue, arena, file_args, .{});
+    try narrow(&text.writer, arena, file, &.{ .id = "h", .op = .occurrences, .focus = "big.odin" });
+    try std.testing.expectStringStartsWith(text.written(), "no narrower scope than big.odin");
+    text.clearRetainingCapacity();
+    const run_args = "{\"path\":\"src\",\"investigation_id\":\"scout:i\",\"run\":[\"h\"]}";
+    const investigation = try std.json.parseFromSliceLeaky(JsonValue, arena, run_args, .{});
+    const spec_args = "{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\":\"x\",\"offset\":0}";
+    const spec = try std.json.parseFromSliceLeaky(JsonValue, arena, spec_args, .{});
+    try continuation(&text.writer, arena, investigation, "h", 9, .{
+        .id = "scout:i",
+        .mode = .{ .run = .{
+            .names = &.{"h"},
+            .executed = &.{"h"},
+            .next_specs = &.{spec},
+        } },
+    });
+    try std.testing.expectEqualStrings(
+        "tools.scout{investigation_id=\"scout:i\",path=\"src\",queries=" ++
+            "{{id=\"h\",offset=9,op=\"occurrences\",pattern=\"x\"}},run={\"h\"}}",
+        text.written(),
+    );
+}
+
 const ESCAPED_ROOT = "/outside/quo\"ted\\root";
 const ESCAPED_FILE = "/file\"with\\tab\t.zig";
 const ESCAPED_ALIASES: packet_module.PathAliases = .{
