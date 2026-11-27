@@ -607,8 +607,10 @@ fn native_claim(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
-    const args = parse_args(Coordinator.ClaimArgs, arena, args_json) catch |err|
-        return bad_args(arena, .claim, err);
+    const args = parse_args(Coordinator.ClaimArgs, arena, args_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .text = "claim: the arguments are not JSON", .failed = true },
+    };
     const caller = coordination.coordinator.caller;
     switch (caller.role) {
         .consultant, .oracle => return .{ .text = "claim refused: read-only role", .failed = true },
