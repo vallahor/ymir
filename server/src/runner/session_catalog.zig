@@ -4157,7 +4157,15 @@ const ReferenceProject = struct {
         project.stop = .init(false);
     }
 
+    const Setup = struct {
+        outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+    };
+
     fn start(project: *ReferenceProject) !void {
+        return project.start_with(.{});
+    }
+
+    fn start_with(project: *ReferenceProject, setup: Setup) !void {
         const arena = project.memory.allocator();
         const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
         const home = try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena);
@@ -4184,6 +4192,7 @@ const ReferenceProject = struct {
             .session = "s_reference",
             .policy = &project.gate,
             .checks = config,
+            .outcome = setup.outcome,
         });
     }
 
@@ -4365,6 +4374,61 @@ test "codemode reference: removed explore tool" {
     try testing.expect(direct.is_error);
     const nested = try project.run("removed-explore", "return tools.explore{}", false);
     try testing.expect(nested.is_error);
+}
+
+// reference: src/agent_core/tool_catalog_test.odin:174
+test "codemode reference: native tool fields" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.txt", "alpha\n");
+    try project.start_with(.{ .outcome = .empty });
+    defer project.session.deinit();
+    const code = "\n" ++
+        "\t\tlocal f = 'bogus'\n" ++
+        "\t\tlocal args = {path='a.txt'}; args[f] = 1\n" ++
+        "\t\tlocal noted = tools.read(args)\n" ++
+        "\t\tassert(string.find(noted, 'alpha', 1, true), noted)\n" ++
+        "\t\tassert(string.find(noted, '(ignored unknown field bogus; fields: b" ++
+        "ody, callees, callers', 1, true), noted)\n" ++
+        "\t\tlocal plain = tools.read{path='a.txt'}\n" ++
+        "\t\tassert(not string.find(plain, 'ignored unknown field', 1, true), p" ++
+        "lain)\n" ++
+        "\t\tlocal w = {path='b.txt', content='beta'}; w.mode = 'x'\n" ++
+        "\t\tassert(string.find(tools.write(w), '(ignored unknown field mode; f" ++
+        "ields: content, path)', 1, true))\n" ++
+        "\t\tlocal ok, err = pcall(tools.edit, {oldText='alpha', newText='gamma" ++
+        "'})\n" ++
+        "\t\tassert(not ok and string.find(err, 'edit: path is required; fields" ++
+        ": edits, newText, oldText, path', 1, true), err)\n" ++
+        "\t\tassert(string.find(tools.read{path='a.txt'}, 'alpha', 1, true))\n" ++
+        "\t\tlocal typo = {pth='a.txt', oldText='alpha', newText='delta'}\n" ++
+        "\t\tassert(string.find(tools.edit(typo), '(took pth as path)', 1, true))\n" ++
+        "\t\tlocal s = {path='.'}; s[f] = 1\n" ++
+        "\t\tok, err = pcall(tools.scout, s)\n" ++
+        "\t\tassert(not ok and string.find(err, 'unknown scout control: bogus'," ++
+        " 1, true), err)\n" ++
+        "\t\treturn 'native fields checked'\n" ++
+        "\t";
+    const result = try project.run("native-fields", code, true);
+    try reference_success(result, "native fields checked");
+    try testing.expectEqualStrings("delta\n", try project.read("a.txt"));
+    try testing.expectEqualStrings("beta", try project.read("b.txt"));
+    const arena = project.memory.allocator();
+    const exposed = try project.run("native-fields", "return json.encode(TOOL_CATALOG)", true);
+    try testing.expect(!exposed.is_error);
+    const items = try std.json.parseFromSliceLeaky(std.json.Value, arena, exposed.text, .{});
+    try testing.expect(items == .array);
+    try testing.expect(items.array.items.len > 0);
+    for (items.array.items) |item| {
+        try testing.expect(item == .object);
+        const name = item.object.get("name") orelse return error.MissingName;
+        const checked = item.object.get("fields") orelse return error.MissingFields;
+        try testing.expect(name == .string);
+        try testing.expect(checked == .bool);
+        const kind = harness_catalog.kind_of(name.string);
+        try testing.expectEqual(kind != null, checked.bool);
+    }
 }
 
 // reference: src/agent_core/codemode_test.odin:93
