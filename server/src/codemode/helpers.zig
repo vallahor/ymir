@@ -768,7 +768,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .refs = lua_refs,
     .where = lua_where,
     .read_all = null,
-    .read_json = lua_read_json,
+    .read_json = null,
     .jsonl = lua_jsonl,
     .fmt = null,
     .signature = lua_signature,
@@ -1636,15 +1636,6 @@ const Call = struct {
         return path;
     }
 
-    /// The exact bytes of a file; an error names the helper and the path.
-    fn whole(c: Call, path_value: Value) LuaFailure![]const u8 {
-        const path = try c.path_of(path_value);
-        const read = try c.context.read_file(c.ev, path);
-        if (read.binary) return c.failf("{s}({s}): is a binary file", .{ c.name(), path });
-        if (read.err.len > 0) return c.failf("{s}({s}): {s}", .{ c.name(), path, read.err });
-        return read.content;
-    }
-
     /// A cursor over the pages of a file, at its first page; an error names the helper and the
     /// path.
     fn cursor(c: Call, path_value: Value) LuaFailure!TableId {
@@ -2122,25 +2113,6 @@ fn lua_line_next(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
         ev.builtin_lua,
     ) orelse return lib.ret1(ev, NIL);
     return lib.ret2(ev, line, get(ev, t, "n"));
-}
-
-/// read_json(path): the file's JSON value.
-fn lua_read_json(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const content = try c.whole(lib.arg(args, 0));
-    const path = try text_of(ev, lib.arg(args, 0));
-    if (content.len > file_helpers.READ_WHOLE_MAX) return c.failf(
-        "read_json({s}): the file is {s}, over the 1 MiB one JSON value takes; nothing " ++
-            "decoded. A file of JSON lines: for v in jsonl(path) do ... end; any file: " ++
-            "for l, n in lines(path) do ... end; a part of one big value: " ++
-            "tools.bash{{command=\"jq ...\"}}",
-        .{ path, try @import("../lua/host.zig").size_text(ev, content.len) },
-    );
-    const s = try value.str_copy(&ev.o, ev.arena, content);
-    return switch (try json.decode_text(ev, s, s.n)) {
-        .ok => |v| lib.ret1(ev, v),
-        .err => |m| c.failf("read_json({s}): {s}", .{ path, m }),
-    };
 }
 
 /// jsonl(path): a table of the JSON values of the lines that are not blank, read page by page.

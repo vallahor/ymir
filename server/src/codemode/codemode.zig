@@ -1768,6 +1768,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         }
     }
     try lib.set_fn(ev, ev.globals, "read_all", lua_read_all);
+    try lib.set_fn(ev, ev.globals, "read_json", lua_read_json);
     try lib.set_fn(ev, ev.globals, "replace_all", lua_replace_all);
     try lib.set_fn(ev, ev.globals, "lsp", lua_lsp);
     try lib.set_fn(ev, ev.globals, "edit_files", lua_edit_files);
@@ -2031,16 +2032,28 @@ fn effects_load(
     arena: Allocator,
     path: []const u8,
 ) support_io.Effects.Error!support_io.Loaded {
-    const ev: *Eval = @ptrCast(@alignCast(context));
+    return read_whole(@ptrCast(@alignCast(context)), arena, path, .bytes);
+}
+
+const WholeRead = enum { bytes, text };
+
+/// Each page is a counted read; append its contents without trimming them.
+fn read_whole(
+    ev: *Eval,
+    arena: Allocator,
+    path: []const u8,
+    form: WholeRead,
+) LuaFailure!support_io.Loaded {
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     var data: std.ArrayList(u8) = .empty;
+    // A page either ends the loop or advances toward the whole-read byte limit.
     while (true) {
         const args = try std.json.Stringify.valueAlloc(ev.arena, .{
+            .byte = data.items.len,
+            .bytes = if (form == .bytes) @as(?bool, true) else null,
             .path = path,
             .whole = true,
-            .byte = data.items.len,
-            .bytes = true,
-        }, .{});
+        }, .{ .emit_null_optional_fields = false });
         const result = try nested_call(
             ev,
             link.runner,
@@ -2054,8 +2067,13 @@ fn effects_load(
         const header, const chunk = std.mem.cutScalar(u8, result.text, '\n') orelse
             return .{ .fail = result.text };
         const size = std.fmt.parseInt(usize, header, 10) catch return .{ .fail = result.text };
+        const max = harness_files.RAW_BYTES_MAX;
+        if (size > max or chunk.len > max - data.items.len) return .{
+            .fail = try arena.print("{s}: whole read exceeds {d} bytes", .{ path, max }),
+        };
+        if (chunk.len == 0) break;
         try data.appendSlice(arena, chunk);
-        if (chunk.len == 0 or data.items.len >= size) break;
+        if (data.items.len >= size) break;
     }
     return .{ .data = data.items };
 }
@@ -3862,7 +3880,7 @@ fn tool_error(ev: *Eval, name: []const u8, text: []const u8) LuaFailure {
     return eval.throw(ev, text);
 }
 
-/// The exact bytes of a file for the helpers, as read_all reads them.
+/// A raw text read for helpers that consume a text file.
 fn read_file(ev: *Eval, path: []const u8) LuaFailure!file_helpers.Read {
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     return Link.read(&link, ev.arena, path);
@@ -3885,21 +3903,52 @@ fn lua_read_all(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             .{helpers.path_shown(ev, p)},
         ),
     );
-    const path = value.as_str(&ev.o, p);
+    const path = try ev.arena.dupe(u8, value.as_str(&ev.o, p));
     if (std.mem.startsWith(u8, path, "[exit ")) {
         return eval.throw_at_caller(ev, try helpers.exit_line_text(ev.arena, path));
     }
-    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
-    const read = try Link.read(&link, ev.arena, path);
-    if (read.binary) return eval.throw_at_caller(
-        ev,
-        try ev.arena.print("read_all({s}): is a binary file", .{path}),
-    );
-    if (read.err.len > 0) return eval.throw_at_caller(
-        ev,
-        try ev.arena.print("read_all({s}): {s}", .{ path, read.err }),
-    );
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, read.content));
+    return switch (try read_whole(ev, ev.arena, path, .bytes)) {
+        .data => |bytes| lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, bytes)),
+        .fail => |reason| eval.throw_at_caller(
+            ev,
+            try ev.arena.print("read_all({s}): {s}", .{ path, reason }),
+        ),
+    };
+}
+
+/// read_json(path): the file's JSON value, read as text.
+fn lua_read_json(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const raise: *const fn (*Eval, []const u8) LuaFailure =
+        if (ev.builtin_lua) eval.throw_at_caller else eval.throw;
+    const p = lib.arg(args, 0);
+    if (p.kind != .string or p.n == 0) return raise(ev, try ev.arena.print(
+        "read_json({s}): a path string is required",
+        .{helpers.path_shown(ev, p)},
+    ));
+    const path = try ev.arena.dupe(u8, value.as_str(&ev.o, p));
+    if (std.mem.startsWith(u8, path, "[exit ")) {
+        return raise(ev, try helpers.exit_line_text(ev.arena, path));
+    }
+    const content = switch (try read_whole(ev, ev.arena, path, .text)) {
+        .data => |data| data,
+        .fail => |reason| return raise(ev, try ev.arena.print(
+            "read_json({s}): {s}",
+            .{ path, reason },
+        )),
+    };
+    if (content.len > file_helpers.READ_WHOLE_MAX) return raise(ev, try ev.arena.print(
+        "read_json({s}): the file is {s}, over the 1 MiB one JSON value takes; nothing " ++
+            "decoded. A file of JSON lines: for v in jsonl(path) do ... end; any file: " ++
+            "for l, n in lines(path) do ... end; a part of one big value: " ++
+            "tools.bash{{command=\"jq ...\"}}",
+        .{ path, try lua_host.size_text(ev, content.len) },
+    ));
+    const s = try value.str_copy(&ev.o, ev.arena, content);
+    return switch (try json.decode_text(ev, s, s.n)) {
+        .ok => |v| lib.ret1(ev, v),
+        .err => |m| raise(ev, try ev.arena.print("read_json({s}): {s}", .{ path, m })),
+    };
 }
 
 fn lua_replace_all(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
@@ -5021,7 +5070,10 @@ fn structured_value(
     try value.raw_set_str(&ev.o, ev.arena, outcome, "ok", value.bool_value(!result.failed));
     const items = value.raw_get_str(&ev.o, t, "items").kind != .nil;
     const items_read = kept == .read and items;
-    if (kept == .find or kept == .ls) try add_path_list(ev, t, result.text);
+    if (kept == .find or kept == .ls) {
+        try add_path_list(ev, t, result.text);
+        ev.o.tables.items(.meta)[@backingInt(t)] = .text;
+    }
     if (!items_read and value.raw_get_str(&ev.o, t, "text").kind == .nil) {
         try value.raw_set_str(
             &ev.o,

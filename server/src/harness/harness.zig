@@ -275,6 +275,7 @@ fn run_prepared(
         .searcher = if (scoped.library_root == null) &harness.search else null,
         .stop = .after_ms(context.io, stop, files.SEARCH_MS_MAX),
         .refs_scan = options.bash_purpose == .refs_scan,
+        .script = presentation == .script,
     };
     // A tool that can change files: fff's index rescans before its next search.
     switch (kind) {
