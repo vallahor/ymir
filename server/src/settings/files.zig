@@ -671,6 +671,44 @@ test "settings files: layers and precedence" {
     try testing.expectEqual(@as(u64, 0), loaded.stamps.get(.session).size);
 }
 
+// reference: src/state/codemode_preference_test.odin:6
+test "settings files: codemode preference survives a save and reopen" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    const path = "settings.json";
+    const files: Files = .{ .global = path };
+    const initial = try load(arena, io, tmp.dir, files, .untrusted);
+    try testing.expect(try layers.codemode_preferred(arena, &initial.stack));
+    const cases = [_]struct { []const u8, bool }{
+        .{ "{}", true },
+        .{ "{\"codemode_preferred\":42}", true },
+        .{ "{\"codemode_preferred\":true}", true },
+        .{ "{\"codemode_preferred\":false}", false },
+        .{ "{\"theme_ui\":\"targino\",\"theme_code\":\"file:Custom.json\"," ++
+            "\"codemode_preferred\":false}", false },
+    };
+    // no reference test: theme IDs belong to the client, not the server settings schema.
+    for (cases) |case| {
+        try put_file(tmp.dir, path, case[0]);
+        const loaded = try load(arena, io, tmp.dir, files, .untrusted);
+        const effective = try layers.codemode_preferred(arena, &loaded.stack);
+        try testing.expectEqual(case[1], effective);
+        const refusal = try write(arena, io, tmp.dir, path, .global, &.{.{
+            .key = "codemode_preferred",
+            .value = if (effective) "true" else "false",
+        }});
+        try testing.expectEqual(null, refusal);
+        _ = memory.reset(.free_all);
+        const reopened = try load(arena, io, tmp.dir, files, .untrusted);
+        try testing.expectEqual(case[1], try layers.codemode_preferred(arena, &reopened.stack));
+        _ = memory.reset(.free_all);
+    }
+}
+
 test "settings files: worker context survives reopen without setting the global scope" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
