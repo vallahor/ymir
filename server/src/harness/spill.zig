@@ -242,20 +242,19 @@ fn prune_due(io: Io, folder: Io.Dir, now: Io.Timestamp) bool {
     return true;
 }
 
-/// The newest change time of the entries of folder `name` in `parent`; `folder_ns` (the
-/// folder's own time) when it is empty; null when the folder does not open.
+/// The newest change time of the folder and its entries; null when it does not open.
 fn newest_in(io: Io, parent: Io.Dir, name: []const u8, folder_ns: i96) ?i96 {
     var folder = parent.openDir(io, name, .{ .iterate = true }) catch return null;
     defer folder.close(io);
-    var newest: ?i96 = null;
+    var newest = folder_ns;
     var entries = folder.iterate();
     var seen: u32 = 0;
     while (seen < ENTRIES_MAX) : (seen += 1) {
         const entry = (entries.next(io) catch return null) orelse break;
         const stat = folder.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
-        newest = @max(newest orelse stat.mtime.nanoseconds, stat.mtime.nanoseconds);
+        newest = @max(newest, stat.mtime.nanoseconds);
     }
-    return newest orelse folder_ns;
+    return newest;
 }
 
 const testing = std.testing;
@@ -348,6 +347,7 @@ test "harness spill: the root is TMPDIR, else XDG_RUNTIME_DIR, else /tmp/ymir-ou
     try testing.expectEqualStrings("/var/t/ymir-out", try root_path(arena, &env, "/var/t"));
 }
 
+// reference: src/agent_core/spill_test.odin:37
 test "harness spill: the session folder is <temp>/ymir-out/<session>; the prune removes a folder whose newest file is older than SPILL_DAYS" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -370,7 +370,7 @@ test "harness spill: the session folder is <temp>/ymir-out/<session>; the prune 
     try testing.expectEqualStrings(recent, std.fs.path.dirname(path).?);
     try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(path), "c1_3-"));
     try testing.expect(std.mem.endsWith(u8, path, ".txt"));
-    // A folder whose newest file is eight days old, with an older file in it.
+    // Only the old folder and both its files are old. The recent folder keeps its aged file.
     const now = Io.Timestamp.now(io, .real);
     const old = try session_folder(arena, root, "s_old");
     var old_spill: Spill = .{ .io = io, .dir = old };
@@ -385,6 +385,9 @@ test "harness spill: the session folder is <temp>/ymir-out/<session>; the prune 
             } },
         );
     }
+    const aged: Io.Timestamp = .{ .nanoseconds = now.nanoseconds - 8 * std.time.ns_per_day };
+    try reference_backdate(Io.Dir.cwd(), old, aged);
+    try reference_backdate(Io.Dir.cwd(), path, aged);
     try testing.expectEqual(@as(u32, 1), prune(io, root, now));
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, old, .{}));
     try testing.expectEqualStrings(
