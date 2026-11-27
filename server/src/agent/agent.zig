@@ -3858,8 +3858,8 @@ fn push_tool_end(native: *Native, slot: *const Slot, text: []const u8) TurnError
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
     const result = &slot.result;
-    const nested = try nested_patches(arena_state.allocator(), slot.call.id, result.nested);
-    const texts = [_][]const u8{ slot.call.id, text, result.details, nested };
+    const details = try transcript_details(arena_state.allocator(), slot.call, result.*);
+    const texts = [_][]const u8{ slot.call.id, text, details };
     var item = try Item.copy(native.gpa, .tool_end, &texts);
     item.flag = slot.result.is_error;
     try native.push(item);
@@ -4581,4 +4581,125 @@ test "agent core: the guide composites C1 and C4 are on when the tools offer cod
 
 test "agent core: an approval item copies its five texts and frees them when a copy fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, copy_approval, .{});
+}
+
+const RETENTION_DESCRIPTOR: Descriptor = .{
+    .id = "fake",
+    .base_url = "http://127.0.0.1",
+    .auth = .bearer,
+    .wire = .chat,
+};
+
+fn retention_test_agent(clock: Clock) Native {
+    return .init(std.testing.allocator, std.testing.io, clock, .{
+        .descriptor = &RETENTION_DESCRIPTOR,
+        .model = "m",
+        .session = "s_test",
+        .parts = .{ .cwd = "/p", .date = "2026-11-21" },
+    });
+}
+
+const RetentionRunFixture = struct {
+    const codemode = @import("../codemode/codemode.zig");
+    const api = @import("../codemode/catalog.zig");
+    const EDIT: codemode.Tool = .{
+        .name = "edit",
+        .description = "",
+        .schema_json = "{}",
+        .effect = .write,
+    };
+    cancel: std.atomic.Value(bool) = .init(false),
+    stop_after_edit: bool,
+
+    fn list(_: *anyopaque) []const codemode.Tool {
+        return &.{EDIT};
+    }
+
+    fn start(
+        _: *anyopaque,
+        name: []const u8,
+        _: []const u8,
+        _: api.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) api.StartError!api.CallId {
+        if (catalog.kind_of(name) != .edit) return error.UnknownTool;
+        return @fromBackingInt(0);
+    }
+
+    fn wait(_: *anyopaque, _: api.CallId, _: Allocator) Allocator.Error!codemode.Result {
+        return .{
+            .text = "child output",
+            .details_json = "{\"patch\":\"exact earlier success\"}",
+        };
+    }
+
+    fn started(_: *anyopaque, _: u32, _: []const u8, _: []const u8) void {}
+
+    fn ended(
+        context: *anyopaque,
+        _: u32,
+        _: []const u8,
+        _: []const u8,
+        _: []const u8,
+        _: bool,
+    ) void {
+        const fixture: *RetentionRunFixture = @ptrCast(@alignCast(context));
+        if (fixture.stop_after_edit) fixture.cancel.store(true, .release);
+    }
+};
+
+// reference: src/agent_core/codemode_retention_test.odin:258
+test "codemode retention: keeps an earlier patch after failure and cancel" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var native = retention_test_agent(clock.clock());
+    defer native.deinit();
+    for ([_]bool{ false, true }) |stop| {
+        var fixture: RetentionRunFixture = .{ .stop_after_edit = stop };
+        const call = "tools.edit{path=\"a\",oldText=\"a\",newText=\"b\"}; ";
+        const script = if (stop)
+            call ++ "while true do end"
+        else
+            call ++ "error(\"later failure\")";
+        const result = try RetentionRunFixture.codemode.run(gpa, arena, .{
+            .context = &fixture,
+            .vtable = &.{
+                .list = RetentionRunFixture.list,
+                .start = RetentionRunFixture.start,
+                .wait = RetentionRunFixture.wait,
+            },
+        }, script, .{
+            .stop = &fixture.cancel,
+            .observer = .{
+                .context = &fixture,
+                .started = RetentionRunFixture.started,
+                .ended = RetentionRunFixture.ended,
+            },
+        });
+        var slot: Slot = .{
+            .arena = .init(gpa),
+            .call = .{ .id = "p", .name = "codemode", .args_json = "" },
+            .result = .{
+                .text = result.text,
+                .details = result.details_json,
+                .nested = result.nested,
+                .is_error = result.failed,
+            },
+        };
+        defer slot.arena.deinit();
+        try push_tool_end(&native, &slot, result.text);
+        try testing.expectEqual(1, native.queue.items.len);
+        const end = native.queue.items[0].output().tool_end;
+        try testing.expect(end.is_error);
+        const exact_patch = "\"patch\":\"exact earlier success\"";
+        try testing.expect(std.mem.find(u8, end.details, exact_patch) != null);
+        try testing.expect(std.mem.find(u8, end.details, "\"complete\":true") != null);
+        const message = if (stop) "cancelled" else "later failure";
+        try testing.expect(std.mem.find(u8, end.output, message) != null);
+        native.clear_queue();
+    }
 }

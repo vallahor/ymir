@@ -400,6 +400,7 @@ fn wire_role_at(
     return .plain;
 }
 
+// no reference test: git grep -n nestedCalls a0301b53d -- src/*highlight*_test.odin
 test "highlight items: a script's code, a read's rows, an edit's patch and a script's nested patches" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -445,15 +446,15 @@ test "highlight items: a script's code, a read's rows, an edit's patch and a scr
 
     // Record 0 has no grammar (.unknown), record 1 failed; record 2 gets index 2.
     const nested =
-        \\{"calls":[
+        \\{"nestedCalls":{"calls":[
         \\{"status":"ok","arguments":{"path":"a.unknown"},"details":{"patch":"+x\n"}},
         \\{"status":"error","arguments":{"path":"a.lua"},"details":{"patch":"+local a\n"}},
-        \\{"status":"ok","arguments":{"path":"b.lua"},"details":{"patch":"+local b\n"}}]}
+        \\{"status":"ok","arguments":{"path":"b.lua"},"details":{"patch":"+local b\n"}}]}}
     ;
     const script_end = try highlight.tool_highlights(
         &highlighter,
         arena,
-        .{ .tool = "codemode", .args = "{\"code\":\"\"}", .nested = nested },
+        .{ .tool = "codemode", .args = "{\"code\":\"\"}", .details = nested },
     );
     try testing.expectEqual(1, script_end.len);
     try testing.expectEqual(.@"x-ymir/nested", script_end[0].field);

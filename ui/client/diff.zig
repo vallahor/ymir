@@ -357,6 +357,7 @@ test "vcs/diff: split file sections including metadata and count only hunk lines
     try std.testing.expectError(error.BadPatch, files(state.allocator(), "diff --git ?", 1));
 }
 
+// no reference test: git grep -n recorded_files a0301b53d -- 'src/*_test.odin'
 test "recorded changes: file order, grouped parts, and only recorded successes" {
     const testing = std.testing;
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -375,10 +376,10 @@ test "recorded changes: file order, grouped parts, and only recorded successes" 
         \\ {"id":"change","kind":"file_change","status":"completed","data":{"path":"a",
         \\  "kind":"modify","diff":"--- a/a\n+++ b/a\n@@ -2 +2 @@\n-old\n+new"}},
         \\ {"id":"script","kind":"tool_call","status":"failed","data":{"tool":"codemode",
-        \\  "x-ymir/nested":{"omitted":1,"calls":[
+        \\  "result":{"nestedCalls":{"omitted":1,"calls":[
         \\   {"status":"ok","arguments":{"path":"z"},"details":{"patch":"@@ -2 +0,0 @@\n-cut"}},
         \\   {"status":"error","arguments":{"path":"ignored"},"details":{"patch":"+no"}},
-        \\   {"status":"ok","arguments":{"path":"z"},"details":{"patch":"@@ -2 +2 @@\n-x\n+y"}}]},
+        \\   {"status":"ok","arguments":{"path":"z"},"details":{"patch":"@@ -2 +2 @@\n-x\n+y"}}]}},
         \\  "x-ymir/highlight":[{"field":"x-ymir/nested","index":2,"spans":[[16,1,1]]}]}},
         \\ {"id":"child","kind":"tool_call","status":"completed","data":{
         \\  "tool":"edit","parent":"script",
