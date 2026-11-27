@@ -492,3 +492,21 @@ test "codemode retention: record and encoded byte limits" {
     try test_patch(&patches, arena, "p", 1001, .edit, "huge", unicode, false);
     try testing.expectEqual(before, patches.count);
 }
+
+// reference: src/agent_core/codemode_retention_test.odin:82
+test "codemode retention: missing source and unfinished calls" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var patches: RetainedPatches = .empty;
+    try patches.end(arena, "p", 1, .edit, "{\"patch\":\"exact\"}", false);
+    try patches.start(arena, 2, .write, "{\"path\":\"unfinished\"}");
+    try patches.start(arena, 3, .write, "{\"path\":\"missing\"}");
+    try patches.end(arena, "p", 3, .write, "{}", false);
+    const coverage = try patches.finish(arena);
+    const details = try coverage.append_to(arena, "p", "", "{\"calls\":3,\"ms\":0}", false);
+    try testing.expectEqual(0, patches.count);
+    const envelope = try test_field(try test_decode(arena, details), "nestedCalls");
+    try testing.expectEqual(false, (try test_field(envelope, "complete")).bool);
+    try testing.expect(test_has(details, "\"omitted\":3"));
+}
