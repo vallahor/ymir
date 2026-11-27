@@ -3239,6 +3239,9 @@ test "session catalog: a job argument allocation failure leaves no admitted call
     for (&harness.calls) |*call| try testing.expect(!call.used);
 }
 
+// no reference test: git grep -n "project's tests runner" a0301b53d -- 'src/*_test.odin'
+// gives only shell_hint_test.odin:38 (a direct run, no tests{} call before it).
+// fixture: the runner words follow src/harness/bash_known.odin:113-121 (equal second word).
 test "session catalog: tests do not consume the runner hint for direct bash" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -3251,7 +3254,7 @@ test "session catalog: tests do not consume the runner hint for direct bash" {
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const checks: checks_config.Config = .{ .runners = &.{.{
         .id = "tests",
-        .run = &.{ "printf", "1..0\n" },
+        .run = &.{ "echo", "1..0" },
         .format = "tap",
     }} };
     var clock: FakeClock = .{ .wall = 1 };
@@ -3291,7 +3294,7 @@ test "session catalog: tests do not consume the runner hint for direct bash" {
     try testing.expect(std.mem.find(u8, ran.text, "ok 0 tests") != null);
     try testing.expect(std.mem.find(u8, ran.text, hint) == null);
 
-    const direct = "text(tools.bash{command=\"printf '1..0\\n'\"})";
+    const direct = "text(tools.bash{command=\"echo 1..0\"})";
     const first = try codemode_module.run(gpa, arena, view.catalog(), direct, options);
     try testing.expect(!first.failed);
     try testing.expect(std.mem.find(u8, first.text, hint) != null);
