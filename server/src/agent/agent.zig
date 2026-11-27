@@ -2921,11 +2921,30 @@ fn call_route(native: *const Native, name: []const u8) []const u8 {
     return name;
 }
 
-fn batch_lane(native: *const Native, name: []const u8) tools_module.Lane {
-    if (catalog.kind_of(name)) |kind| return native.tools.lane(kind);
+const BatchLane = enum {
+    read,
+    scout,
+    write,
+    bash,
+
+    fn dependency_lane(lane: BatchLane) tools_module.Lane {
+        return switch (lane) {
+            .read, .scout => .read,
+            .write => .write,
+            .bash => .bash,
+        };
+    }
+};
+
+fn batch_lane(native: *const Native, name: []const u8) BatchLane {
+    if (catalog.kind_of(name)) |kind| return switch (native.tools.lane(kind)) {
+        .read => .read,
+        .write => .write,
+        .bash => .bash,
+    };
     const Extra = @import("../runner/model_tools.zig").Extra;
     return switch (std.meta.stringToEnum(Extra, name) orelse return .bash) {
-        .scout => .read,
+        .scout => .scout,
         .check, .lsp => .bash,
     };
 }
@@ -2933,7 +2952,7 @@ fn batch_lane(native: *const Native, name: []const u8) tools_module.Lane {
 const Slot = struct {
     call: tools_module.Call,
     route_name: ?[]const u8 = null,
-    lane: tools_module.Lane = .read,
+    lane: BatchLane = .read,
     result: tools_module.Result = .{ .text = History.NOT_STARTED, .is_error = true },
     allowed: bool = false,
     /// The gate refused the call: for the guide it ran nothing.
@@ -3851,8 +3870,9 @@ const Batch = struct {
     failure: ?TurnError = null,
 
     fn wait(batch: *Batch, io: std.Io, slots: []const Slot, index: u32) void {
+        const lane = slots[index].lane.dependency_lane();
         for (slots[0..index], 0..) |*earlier, i| {
-            if (tools_module.waits_for(slots[index].lane, earlier.lane))
+            if (tools_module.waits_for(lane, earlier.lane.dependency_lane()))
                 batch.done[i].waitUncancelable(io);
         }
     }
@@ -3869,6 +3889,7 @@ const Batch = struct {
 };
 
 const BATCH_READ_WORKERS_MAX = 4;
+const ReadJob = union(enum) { files: u32, scout };
 
 fn execute_batch(
     native: *Native,
@@ -3880,12 +3901,17 @@ fn execute_batch(
     var mutations: [CALLS_MAX]u32 = undefined;
     var mutation_count: u32 = 0;
     var read_count: u32 = 0;
+    var has_scout = false;
     var last_write: ?u32 = null;
     var first_shell: ?u32 = null;
     for (slots, 0..) |*slot, i| {
         switch (slot.lane) {
             .read => {
                 read_count += 1;
+                continue;
+            },
+            .scout => {
+                has_scout = true;
                 continue;
             },
             .write => last_write = mutation_count,
@@ -3908,8 +3934,13 @@ fn execute_batch(
     }
     // Each job handles one slice of the native reads.
     for (0..@min(read_count, BATCH_READ_WORKERS_MAX)) |i| {
-        const worker: u32 = @intCast(i);
-        try jobs.concurrent(native.io, execute_reads, .{ native, slots, batch, worker });
+        const job: ReadJob = .{ .files = @intCast(i) };
+        try jobs.concurrent(native.io, execute_reads, .{ native, slots, batch, job });
+    }
+    // The Scout job runs tree queries without waiting for a busy file reader.
+    if (has_scout) {
+        const job: ReadJob = .scout;
+        try jobs.concurrent(native.io, execute_reads, .{ native, slots, batch, job });
     }
     const overlap_start = if (first_shell) |first| blk: {
         if (last_write) |last| if (first < last) break :blk first;
@@ -3983,15 +4014,19 @@ fn execute_shells(
     }
 }
 
-fn execute_reads(native: *Native, slots: []Slot, batch: *Batch, worker: u32) void {
+fn execute_reads(native: *Native, slots: []Slot, batch: *Batch, job: ReadJob) void {
     batch.start.waitUncancelable(native.io);
     if (batch.abandoned) return;
     var ordinal: u32 = 0;
     for (slots, 0..) |*slot, index| {
-        if (slot.lane != .read) continue;
-        defer ordinal += 1;
-        // Each worker takes its own slice of the reads.
-        if (ordinal % BATCH_READ_WORKERS_MAX != worker) continue;
+        switch (job) {
+            .scout => if (slot.lane != .scout) continue,
+            .files => |worker| {
+                if (slot.lane != .read) continue;
+                defer ordinal += 1;
+                if (ordinal % BATCH_READ_WORKERS_MAX != worker) continue;
+            },
+        }
         const i: u32 = @intCast(index);
         batch.wait(native.io, slots, i);
         if (slot.allowed and !native.stopped()) native.run_read(slot);
@@ -4843,6 +4878,76 @@ test "agent core: the guide composites C1 and C4 are on when the tools offer cod
 test "agent core: an approval item copies its five texts and frees them when a copy fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, copy_approval, .{});
 }
+const HeldReads = struct {
+    const COUNT = 4;
+    const WAIT: std.Io.Timeout = .{
+        .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
+    };
+
+    started: std.atomic.Value(u32) = .init(0),
+    released: std.atomic.Value(u32) = .init(0),
+    all_reading: std.Io.Event = .unset,
+    scout_started: std.Io.Event = .unset,
+
+    fn run(
+        context: *anyopaque,
+        _: Allocator,
+        call: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const held: *HeldReads = @ptrCast(@alignCast(context));
+        const Tool = enum { read, scout };
+        switch (std.meta.stringToEnum(Tool, call.name) orelse unreachable) {
+            .read => {
+                if (held.started.fetchAdd(1, .monotonic) + 1 == COUNT)
+                    held.all_reading.set(std.testing.io);
+                held.scout_started.waitTimeout(std.testing.io, WAIT) catch
+                    return .{ .text = "Scout did not start", .is_error = true };
+                _ = held.released.fetchAdd(1, .monotonic);
+            },
+            .scout => {
+                held.all_reading.waitTimeout(std.testing.io, WAIT) catch
+                    return .{ .text = "not all reads started", .is_error = true };
+                held.scout_started.set(std.testing.io);
+            },
+        }
+        return .{ .text = "" };
+    }
+};
+
+// no reference test: git grep -nE 'scout.*(batch|lane)|run_batch' -- 'src/*_test.odin'
+// The Free jobs in src/harness/exec.odin:164–175 must not wait for another Free job.
+test "agent core: Scout starts while four reads are held" {
+    const read: types.Block = .{ .tool_call = .{
+        .id = "read-1",
+        .name = "read",
+        .args_json = "{\"path\":\"seen.txt\"}",
+    } };
+    var calls: [HeldReads.COUNT + 1]types.Block = @splat(read);
+    for (calls[0..HeldReads.COUNT], [_][]const u8{ "1", "2", "3", "4" }) |*call, id|
+        call.tool_call.id = id;
+    calls[HeldReads.COUNT] = .{ .tool_call = .{
+        .id = "s",
+        .name = "scout",
+        .args_json =
+        \\{"path":".","queries":[{"id":"h","op":"occurrences","pattern":"HITWORD"}]}
+        ,
+    } };
+    var clock: @import("../clock.zig").FakeClock = .{};
+    const gpa = std.testing.allocator;
+    var native: Native = .init(gpa, std.testing.io, clock.clock(), BatchFault.config);
+    defer native.deinit();
+    var held: HeldReads = .{};
+    native.tools = .{ .context = &held, .vtable = &.{
+        .schemas = BatchFault.schemas,
+        .lane = BatchFault.lane,
+        .run = HeldReads.run,
+    } };
+    try BatchFault.seed(&native, &calls);
+    _ = try native.run_batch();
+    try std.testing.expectEqual(HeldReads.COUNT, held.released.load(.monotonic));
+}
+
 const BatchFault = struct {
     const descriptor: Descriptor = .{
         .id = "fake",
