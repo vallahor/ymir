@@ -918,3 +918,65 @@ test "test run tool: reference run did not run" {
         try testing.expect(std.mem.startsWith(u8, summary, "FAIL"));
     }
 }
+const EXAMPLE_PREFIX = ", e.g. ";
+
+/// The reference fixtures are not in a repository. The build's temporary folder can be.
+fn runner_example_fixture(arena: Allocator) !testing.TmpDir {
+    const io = testing.io;
+    const windows = @import("builtin").os.tag == .windows;
+    const parent_path = try testing.environ.getAlloc(arena, if (windows) "USERPROFILE" else "HOME");
+    const parent = try std.Io.Dir.openDirAbsolute(io, parent_path, .{});
+    errdefer parent.close(io);
+    const name_bytes: u32 = 12;
+    var random: [name_bytes]u8 = undefined;
+    io.random(&random);
+    var name: [std.base64.url_safe.Encoder.calcSize(name_bytes)]u8 = undefined;
+    _ = std.base64.url_safe.Encoder.encode(&name, &random);
+    try parent.createDir(io, &name, if (windows) .default_dir else .fromMode(0o700));
+    errdefer parent.deleteDir(io, &name) catch |err| std.debug.print(
+        "could not remove runner example fixture: {s}\n",
+        .{@errorName(err)},
+    );
+    const dir = try parent.openDir(io, &name, .{ .follow_symlinks = false });
+    return .{ .dir = dir, .parent_dir = parent, .sub_path = name };
+}
+
+// reference: src/agent_core/test_run_test.odin:343
+test "test run tool: reference runner example from language settings" {
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const io = testing.io;
+    var fixture = try runner_example_fixture(arena);
+    defer fixture.cleanup();
+    try fixture.dir.createDirPath(io, "cs");
+    try fixture.dir.writeFile(io, .{ .sub_path = "cs/app.csproj", .data = "x\n" });
+    const folder = try fixture.dir.realPathFileAlloc(io, "cs", arena);
+    const languages = @import("../settings/languages.zig");
+    const custom: languages.Table = .{ .entries = &.{
+        .{ .id = "cs", .fields = &.{
+            .{ .key = "markers", .value = "[\"*.csproj\"]" },
+            .{ .key = "test", .value = "{\"run\":[\"dotnet\",\"test\"]}" },
+        } },
+        .{ .id = "go", .fields = &.{
+            .{ .key = "markers", .value = "[\"go.mod\"]" },
+            .{ .key = "test", .value = "{\"run\":[\"go\",\"test\"],\"format\":\"gotest\"}" },
+        } },
+    } };
+    var config: checks_config.Config = .{ .io = io, .launch = folder, .languages = custom };
+    const answer = try config.example(arena);
+    try testing.expectEqualStrings(EXAMPLE_PREFIX ++
+        "{\"runners\":[{\"id\":\"tests\",\"run\":[\"dotnet\",\"test\"]}]}", answer);
+    config.languages = .{};
+    try testing.expectEqualStrings("", try config.example(arena));
+    config.languages = custom;
+    const headless = try call(
+        arena,
+        .{ .io = io, .checks = config, .log_dir = "", .root = folder },
+        "{\"action\":\"command\",\"kind\":\"headless\"}",
+    );
+    try testing.expect(headless.failed);
+    try testing.expect(std.mem.find(u8, headless.text, "e.g.") == null);
+    config.languages = try languages.merge(arena, &.{});
+    try testing.expectEqualStrings("", try config.example(arena));
+}
