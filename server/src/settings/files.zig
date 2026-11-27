@@ -671,6 +671,107 @@ test "settings files: layers and precedence" {
     try testing.expectEqual(@as(u64, 0), loaded.stamps.get(.session).size);
 }
 
+// reference: src/state/codemode_preference_test.odin:6
+test "settings files: codemode preference survives a save and reopen" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    const path = "settings.json";
+    const files: Files = .{ .global = path };
+    const initial = try load(arena, io, tmp.dir, files, .untrusted);
+    try testing.expect(try layers.codemode_preferred(arena, &initial.stack));
+    const cases = [_]struct { []const u8, bool }{
+        .{ "{}", true },
+        .{ "{\"codemode_preferred\":42}", true },
+        .{ "{\"codemode_preferred\":true}", true },
+        .{ "{\"codemode_preferred\":false}", false },
+        .{ "{\"theme_ui\":\"targino\",\"theme_code\":\"file:Custom.json\"," ++
+            "\"codemode_preferred\":false}", false },
+    };
+    // no reference test: theme IDs belong to the client, not the server settings schema.
+    for (cases) |case| {
+        try put_file(tmp.dir, path, case[0]);
+        const loaded = try load(arena, io, tmp.dir, files, .untrusted);
+        const effective = try layers.codemode_preferred(arena, &loaded.stack);
+        try testing.expectEqual(case[1], effective);
+        const refusal = try write(arena, io, tmp.dir, path, .global, &.{.{
+            .key = "codemode_preferred",
+            .value = if (effective) "true" else "false",
+        }});
+        try testing.expectEqual(null, refusal);
+        _ = memory.reset(.free_all);
+        const reopened = try load(arena, io, tmp.dir, files, .untrusted);
+        try testing.expectEqual(case[1], try layers.codemode_preferred(arena, &reopened.stack));
+        _ = memory.reset(.free_all);
+    }
+}
+
+fn expect_default_mode(dir: std.Io.Dir, fixture: []const u8) !void {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const path = "settings.json";
+    try put_file(dir, path, fixture);
+    const loaded = try load(arena, testing.io, dir, .{ .global = path }, .untrusted);
+    const effective = try layers.merge(arena, &loaded.stack, "mode");
+    try testing.expectEqual(Layer.default, effective.from);
+    try testing.expectEqualStrings("\"auto\"", effective.value orelse return error.MissingMode);
+}
+
+// reference: src/state/compatibility_test.odin:11
+test "settings files: state round trip with a future mode keeps the default" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try expect_default_mode(tmp.dir, "{\"mode\":\"future_mode\"}");
+}
+
+// reference: src/state/state_test.odin:367
+test "settings files: state round trip saves search and keeps default mode" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    const path = "settings.json";
+    try expect_default_mode(tmp.dir, "{}");
+    const refusal = try write(arena, io, tmp.dir, path, .global, &.{.{
+        .key = "search",
+        .value = "\"rg\"",
+    }});
+    try testing.expectEqual(null, refusal);
+    _ = memory.reset(.free_all);
+    const reopened = try load(arena, io, tmp.dir, .{ .global = path }, .untrusted);
+    try testing.expectEqual(.rg, try layers.search_order(arena, &reopened.stack));
+    const effective = try layers.merge(arena, &reopened.stack, "mode");
+    try testing.expectEqualStrings("\"auto\"", effective.value orelse return error.MissingMode);
+}
+
+// reference: src/state/state_test.odin:457
+test "settings files: state round trip with a missing or numeric mode keeps the default" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try expect_default_mode(tmp.dir, "{}");
+    try expect_default_mode(tmp.dir, "{\"mode\":9}");
+}
+
+// reference: src/state/state_test.odin:490
+test "settings files: state round trip with an unknown mode keeps the default" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try expect_default_mode(tmp.dir, "{\"mode\":\"x\"}");
+}
+
+// reference: src/state/state_test.odin:522
+test "settings files: state round trip with a null mode keeps the default" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try expect_default_mode(tmp.dir, "{\"mode\":null}");
+}
+
 test "settings files: worker context survives reopen without setting the global scope" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
