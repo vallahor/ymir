@@ -5821,6 +5821,84 @@ test "agent core: a fold note ends with the codemode digest, not a block the sum
     try h.finish();
 }
 
+// reference: src/agent_core/fold_codemode_test.odin:83
+test "reference contract: two folds keep one codemode digest" {
+    const head = "[codemode] your scripts before this fold:";
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "" } },
+        .{ .script = .{ .text = "model summary: no block\n\n" ++ head ++
+            "\n- 99 calls:\n  bogus()" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    h.native.config.model = "fake/m";
+    h.native.config.session = "s1";
+    h.native.set_fold_at(2000);
+    h.native.set_fold_keep(800);
+    const history = &h.native.history;
+    try history.append_text(.user, "work");
+    try fold_fixture_pair(history, "c1", "{\"code\":\"first()\"}", "{\"calls\":6,\"ms\":1}", 6);
+    const pad = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    const pad_four = pad ++ pad ++ pad ++ pad;
+    const pad_full = pad_four ++ pad_four;
+    for (0..20) |index| {
+        const line = try arena.print("done {d} " ++ pad_full, .{index});
+        try history.append_text(.assistant, line);
+    }
+    // The idle agent's normal compact entry point uses the same fold as the threshold path.
+    const agent = h.native.agent();
+    const first = try agent.compact(arena);
+    try testing.expect(first == .changed);
+    try testing.expectEqual(1, h.native.folds);
+    const note = history.items()[0].blocks[0].text;
+    try testing.expect(std.mem.endsWith(u8, note, head ++ "\n- 6 calls:\n  first()"));
+
+    try fold_fixture_pair(history, "c2", "{\"code\":\"second()\"}", "{\"calls\":9,\"ms\":1}", 9);
+    for (0..20) |index| {
+        const line = try arena.print("ok {d} " ++ pad_full, .{index});
+        try history.append_text(.assistant, line);
+    }
+    const second = try agent.compact(arena);
+    try testing.expect(second == .changed);
+    try testing.expectEqual(2, h.native.folds);
+    const second_note = history.items()[0].blocks[0].text;
+    try testing.expectEqual(1, std.mem.count(u8, second_note, head));
+    try testing.expect(std.mem.find(u8, second_note, "model summary: no block") != null);
+    try testing.expect(std.mem.find(u8, second_note, "bogus") == null);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        second_note,
+        head ++ "\n- 9 calls:\n  second()\n- 6 calls:\n  first()",
+    ));
+    try h.finish();
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[1], head) == null);
+}
+
+fn fold_fixture_pair(
+    history: *@import("history.zig"),
+    id: []const u8,
+    args: []const u8,
+    details: []const u8,
+    calls: u32,
+) error{ OutOfMemory, HistoryFull }!void {
+    try history.append(.{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+        .id = id,
+        .name = "codemode",
+        .args_json = args,
+    } }} });
+    try history.append(.{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = id,
+        .parts = &.{.{ .text = "ok" }},
+        .details = details,
+        .script_calls = calls,
+    } }} });
+}
+
 test "agent core: a refused edit does not put file content in the fold note" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool_name = "edit", .tool_args =
