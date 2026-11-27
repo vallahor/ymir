@@ -305,6 +305,26 @@ const RULES = [_]Rule{
     },
     .{
         .name = "read",
+        .has = "\"limit\":2,\"offset\":1,\"path\":\"a.txt\",\"raw\":true",
+        .details = "{\"content\":\"l1\\nl2\\r\\n\",\"last\":2,\"next\":3,\"total\":3}",
+    },
+    .{
+        .name = "read",
+        .has = "\"limit\":1,\"offset\":3,\"path\":\"a.txt\",\"raw\":true",
+        .details = "{\"content\":\"l3\\n\",\"last\":3,\"total\":3}",
+    },
+    .{
+        .name = "read",
+        .has = "\"limit\":1,\"offset\":5,\"path\":\"a.txt\",\"raw\":true",
+        .details = "{\"content\":\"\",\"last\":4,\"total\":3}",
+    },
+    .{
+        .name = "read",
+        .has = "\"limit\":2,\"offset\":2,\"path\":\"a.txt\",\"raw\":true",
+        .details = "{\"content\":\"l2\\r\\nl3\\n\",\"last\":3,\"total\":3}",
+    },
+    .{
+        .name = "read",
         .has = "\"a.txt\"",
         .details = "{\"path\":\"a.txt\",\"content\":\"l1\\nl2\\r\\nl3\\n\"}",
     },
@@ -1793,7 +1813,9 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
         .{
             .source = "return read_lines{path='a.txt', lines={3, '1-2', 5}}",
             .text = "     1\tl1\n     2\tl2\n     3\tl3\n[past the end (3 lines): 5]",
-            .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n",
+            .calls = "read {\"limit\":2,\"offset\":1,\"path\":\"a.txt\",\"raw\":true}\n" ++
+                "read {\"limit\":1,\"offset\":3,\"path\":\"a.txt\",\"raw\":true}\n" ++
+                "read {\"limit\":1,\"offset\":5,\"path\":\"a.txt\",\"raw\":true}\n",
         },
         .{
             .source = "return read_lines{path='a.txt', lines=' 2 - 3 '}",
@@ -1850,7 +1872,7 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
                 "lines=1}) text(read_lines{path='missing', lines=2})",
             .text = "[tool error: read]\nmissing: no such file\n" ++
                 "summary: call 1 failed (line 1): read missing; 0 ok; 2 not run (2 read-only)",
-            .calls = "read {\"path\":\"missing\",\"raw\":true}\n",
+            .calls = "read {\"limit\":1,\"offset\":1,\"path\":\"missing\",\"raw\":true}\n",
         },
         // A direct read failure still permits independent reads.
         .{

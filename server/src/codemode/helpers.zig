@@ -2250,84 +2250,93 @@ fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
         try ranges.append(ev.arena, try read_range(c, want));
     }
     std.mem.sort([2]i64, ranges.items, {}, first_less);
-    var merged: std.ArrayList([2]i64) = .empty;
-    for (ranges.items) |r| {
-        if (merged.items.len > 0 and r[0] <= merged.items[merged.items.len - 1][1] + 1) {
-            const last = &merged.items[merged.items.len - 1];
-            last[1] = @max(last[1], r[1]);
-        } else {
-            try merged.append(ev.arena, r);
-        }
-    }
-    // lines={} asks for no line: no read, an empty result.
-    if (merged.items.len == 0) {
-        const result = try new_table(ev);
-        try put(ev, result, "path", path);
-        try put(ev, result, "items", value.table_value(try new_list(ev)));
-        try put(ev, result, "missing", value.table_value(try new_list(ev)));
-        try put_text(ev, result, "text", "");
-        return lib.ret1(ev, text_result(ev, result));
-    }
     var count: i64 = 0;
-    for (merged.items) |r| count += r[1] - r[0] + 1;
-    if (count > READ_LINES_MAX) return c.failf(
-        "read_lines: more than {d} lines; ask for fewer",
-        .{READ_LINES_MAX},
-    );
-    // The exact bytes once: the raw read gives the whole file. A failed read is the read's
-    // own tool error.
-    const read = try c.context.read_file(ev, try c.path_of(path));
-    if (read.binary) {
-        return c.failf("read_lines({s}): is a binary file", .{value.as_str(&ev.o, path)});
+    var last: i64 = 0;
+    for (ranges.items) |r| {
+        if (r[1] <= last) continue;
+        const first = @max(r[0], last + 1);
+        const length = r[1] - first + 1;
+        if (length > READ_LINES_MAX - count) return c.failf(
+            "read_lines: more than {d} lines; ask for fewer",
+            .{READ_LINES_MAX},
+        );
+        count += length;
+        last = r[1];
     }
-    if (read.err.len > 0) return c.context.tool_error(ev, .read, read.err);
-    var all: std.ArrayList([]const u8) = .empty;
-    var it: LineIter = .{ .s = read.content };
-    while (it.next()) |line| try all.append(ev.arena, line);
-    const total: i64 = @intCast(all.items.len);
     const items = try new_list(ev);
     const missing = try new_list(ev);
     var out: std.ArrayList(u8) = .empty;
     var past: std.ArrayList(u8) = .empty;
-    for (merged.items) |r| {
-        var n = r[0];
-        while (n <= r[1]) : (n += 1) {
-            if (n <= total) {
-                const line = all.items[@intCast(n - 1)];
+    var total = NIL;
+    last = 0;
+    for (ranges.items) |r| {
+        if (r[1] <= last) continue;
+        const first = @max(r[0], last + 1);
+        const page = try line_span_page(c, path, first, r[1]);
+        if (page.total.kind != .nil) total = page.total;
+        var it: LineIter = .{ .s = page.content };
+        var n = first;
+        while (true) {
+            if (it.next()) |line| {
                 if (out.items.len > 0) try out.append(ev.arena, '\n');
                 try out.print(ev.arena, "{d:>6}\t{s}", .{ @as(u64, @intCast(n)), line });
                 const item = try new_table(ev);
                 try put(ev, item, "line", value.int_value(n));
                 try put_text(ev, item, "text", line);
-                try set_at(
-                    ev,
-                    items,
-                    @intCast(value.raw_len(&ev.o, items) + 1),
-                    value.table_value(item),
-                );
+                try set_at(ev, items, @intCast(value.raw_len(&ev.o, items) + 1), value.table_value(item));
             } else {
                 if (past.items.len > 0) try past.appendSlice(ev.arena, ", ");
                 try past.print(ev.arena, "{d}", .{n});
-                try set_at(
-                    ev,
-                    missing,
-                    @intCast(value.raw_len(&ev.o, missing) + 1),
-                    value.int_value(n),
-                );
+                try set_at(ev, missing, @intCast(value.raw_len(&ev.o, missing) + 1), value.int_value(n));
             }
+            if (n == r[1]) break;
+            n += 1;
         }
+        last = r[1];
     }
     if (past.items.len > 0) {
         if (out.items.len > 0) try out.append(ev.arena, '\n');
-        try out.print(ev.arena, "[past the end ({d} lines): {s}]", .{ total, past.items });
+        try out.appendSlice(ev.arena, "[past the end");
+        if (total.kind == .int) try out.print(ev.arena, " ({d} lines)", .{total.u.i});
+        try out.print(ev.arena, ": {s}]", .{past.items});
     }
     const result = try new_table(ev);
     try put(ev, result, "path", path);
     try put(ev, result, "items", value.table_value(items));
-    try put(ev, result, "total", value.int_value(total));
+    try put(ev, result, "total", total);
     try put(ev, result, "missing", value.table_value(missing));
     try put_text(ev, result, "text", out.items);
     return lib.ret1(ev, text_result(ev, result));
+}
+
+const SpanPage = struct { content: []const u8, total: Value };
+
+// reference: src/cm_lib/tools.odin:1080
+fn line_span_page(c: Call, path: Value, first: i64, last: i64) LuaFailure!SpanPage {
+    const ev = c.ev;
+    const fields = try new_table(ev);
+    try put(ev, fields, "path", path);
+    try put(ev, fields, "offset", value.int_value(first));
+    try put(ev, fields, "limit", value.int_value(last - first + 1));
+    try put(ev, fields, "raw", value.TRUE);
+    const page = try c.call_tool("read", value.table_value(fields), true);
+    if (!value.truthy(try get_field(ev, page, "ok"))) {
+        const failure = try text_of(ev, try get_field(ev, page, "text"));
+        return c.context.tool_error(ev, .read, failure);
+    }
+    const content = try get_field(ev, page, "content");
+    if (content.kind != .string) return c.fail("read_lines: read gave no exact content");
+    const next = try get_field(ev, page, "next");
+    const end = try get_field(ev, page, "last");
+    if (next.kind == .int and end.kind == .int and end.u.i < last) return c.failf(
+        "read_lines: incomplete page; ask for fewer lines near {d}",
+        .{next.u.i},
+    );
+    var total = try get_field(ev, page, "total");
+    if (total.kind == .nil and next.kind == .nil and end.kind == .int and end.u.i >= first) {
+        total = end;
+    }
+    return .{ .content = try text_of(ev, content), .total = total };
 }
 
 fn read_range(c: Call, item: Value) LuaFailure![2]i64 {

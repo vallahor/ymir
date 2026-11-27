@@ -767,7 +767,12 @@ const PAGE_LINES: u32 = 2;
 /// content. The files of the case come before FILES. With offset it gives a page of PAGE_LINES
 /// lines; the first page of e.txt reads and the next fails.
 fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Error!Result {
-    const Args = struct { path: []const u8 = "", offset: ?u64 = null, byte: ?u64 = null };
+    const Args = struct {
+        path: []const u8 = "",
+        offset: ?u64 = null,
+        byte: ?u64 = null,
+        limit: ?u32 = null,
+    };
     const parsed = std.json.parseFromSliceLeaky(
         Args,
         arena,
@@ -804,7 +809,7 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
             .details_json = "{\"content\":\"{\\\"a\\\":1}\\n \\t\\r\\n[2,3]\"," ++
                 "\"next\":4,\"next_byte\":20}",
         } else .{ .details_json = "{\"content\":\"not json\"}" };
-        return page(arena, path, content, offset, parsed.byte orelse 0);
+        return page(arena, path, content, offset, parsed.byte orelse 0, parsed.limit);
     }
     const details = std.json.Stringify.valueAlloc(
         arena,
@@ -821,6 +826,7 @@ fn page(
     content: []const u8,
     first: u64,
     byte: u64,
+    limit: ?u32,
 ) Allocator.Error!Result {
     var start: usize = @min(byte, content.len);
     if (byte == 0) {
@@ -830,16 +836,29 @@ fn page(
         }
     }
     var end = start;
-    for (0..PAGE_LINES) |_| {
+    const span = byte == 0 and limit != null and limit.? <= 400;
+    const page_lines = if (span) @min(limit.?, 5) else PAGE_LINES;
+    var kept: u64 = 0;
+    for (0..page_lines) |_| {
         if (end >= content.len) break;
         end = if (std.mem.findScalarPos(u8, content, end, '\n')) |e| e + 1 else content.len;
+        kept += 1;
     }
     const more = end < content.len;
-    const Page = struct { path: []const u8, content: []const u8, next: ?u64, next_byte: ?usize };
+    const Page = struct {
+        path: []const u8,
+        content: []const u8,
+        last: u64,
+        total: ?u64,
+        next: ?u64,
+        next_byte: ?usize,
+    };
     const fields: Page = .{
         .path = path,
         .content = content[start..end],
-        .next = if (more) first + PAGE_LINES else null,
+        .last = first + kept - 1,
+        .total = if (span) std.mem.count(u8, content, "\n") else null,
+        .next = if (more) first + kept else null,
         .next_byte = if (more) end else null,
     };
     const details = std.json.Stringify.valueAlloc(
@@ -978,6 +997,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 
 // reference: src/native_eval/native_eval_test.odin:192
 // Rows 9–10: src/native_eval/native_eval_test.odin:836.
+// Rows 23, 28, 36: src/native_eval/native_eval_test.odin:342.
 // Row 42: src/native_eval/native_eval_test.odin:880.
 // Row 49: src/native_eval/native_eval_test.odin:362.
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
