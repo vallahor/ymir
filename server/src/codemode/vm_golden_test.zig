@@ -520,7 +520,9 @@ fn answer(
         .text = "bash failed",
         .failed = true,
     };
-    if (eql(u8, name, "read") and has(args, "\"raw\":true")) return raw(arena, args, files);
+    if (eql(u8, name, "read") and (has(args, "\"raw\":true") or has(args, "\"whole\":true"))) {
+        return raw(arena, args, files);
+    }
     if (eql(u8, name, "read") and structured and has(args, "\"a.txt\"")) return .{
         .text = "a.txt: 10 lines",
         .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":10,\"total\":10,\"lines\":[\"l" ++
@@ -767,7 +769,12 @@ const PAGE_LINES: u32 = 2;
 /// content. The files of the case come before FILES. With offset it gives a page of PAGE_LINES
 /// lines; the first page of e.txt reads and the next fails.
 fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Error!Result {
-    const Args = struct { path: []const u8 = "", offset: ?u64 = null, byte: ?u64 = null };
+    const Args = struct {
+        path: []const u8 = "",
+        offset: ?u64 = null,
+        byte: ?u64 = null,
+        whole: bool = false,
+    };
     const parsed = std.json.parseFromSliceLeaky(
         Args,
         arena,
@@ -794,6 +801,10 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
     }
     if (files) |own| {
         if (own.object.get(path)) |c| content = c.string;
+    }
+    if (parsed.whole) {
+        const from = @min(parsed.byte orelse 0, content.len);
+        return .{ .text = try arena.print("{d}\n{s}", .{ content.len, content[from..] }) };
     }
     if (parsed.offset) |offset| return page(arena, path, content, offset, parsed.byte orelse 0);
     const details = std.json.Stringify.valueAlloc(

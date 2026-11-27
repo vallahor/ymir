@@ -85,7 +85,10 @@ const Fake = struct {
         errdefer fake.gpa.free(call);
         try fake.calls.append(fake.gpa, call);
         const failed = std.mem.find(u8, args_json, "\"fail\":true") != null or stop.load(.acquire);
-        const raw_read = std.mem.eql(u8, name, "read") and std.mem.find(
+        const target: catalog_module.CallName = .decode(name);
+        const is_read = target == .builtin and target.builtin == .read;
+        const whole_read = is_read and std.mem.find(u8, args_json, "\"whole\":true") != null;
+        const raw_read = is_read and std.mem.find(
             u8,
             args_json,
             "\"raw\":true",
@@ -112,7 +115,7 @@ const Fake = struct {
             "{\"items\":[1,2,3],\"truncated\":false}"
         else
             "{\"n\":1}";
-        const text = try fake.gpa.dupe(u8, call);
+        const text = try fake.gpa.dupe(u8, if (whole_read and !failed) "6\nold x\n" else call);
         errdefer fake.gpa.free(text);
         const id: CallId = @fromBackingInt(@intCast(fake.pending.items.len));
         const wire = if (structured and std.mem.eql(u8, name, "grep"))
@@ -170,6 +173,109 @@ const Run = struct {
         return .{ .stop = &r.stop };
     }
 };
+
+const FileHarness = @import("../harness/harness.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
+
+const SessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
+const McpSet = @import("../mcp/tools.zig").Set;
+
+fn file_catalog(
+    harness: *FileHarness,
+    session: *SessionCatalog,
+    mcp_set: *McpSet,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    clock: *SystemClock,
+) error{ OutOfMemory, SystemResources, FixtureSetupFailed }!void {
+    try harness.init(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = root,
+        .bash = "/bin/bash",
+    });
+    errdefer harness.deinit();
+    const tools = @import("../harness/agent_tools.zig").of(harness);
+    mcp_set.* = try .build(arena, tools, &.{});
+    session.start(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = clock.clock(),
+        .harness = harness,
+        .mcp_set = mcp_set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try arena.print("{s}/grammar-cache", .{root}),
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = .{ .kind = .passthrough, .available = false },
+        .session = "s_replay",
+    }) catch |err| {
+        std.debug.print("Fixture setup failed: {t}\n", .{err});
+        return error.FixtureSetupFailed;
+    };
+}
+
+// reference: src/native_eval/cm_lua_helpers_test.odin:93
+test "codemode parity replay: read all large files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const line = "界\n";
+    const repeats = 1_000_000;
+    const big = try arena.alloc(u8, 1 + repeats * line.len + "END".len);
+    big[0] = 'a';
+    for (0..repeats) |at| @memcpy(big[1 + at * line.len ..][0..line.len], line);
+    @memcpy(big[1 + repeats * line.len ..], "END");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "big.txt", .data = big });
+    const huge = try arena.alloc(u8, (8 << 20) + 1);
+    @memset(huge, 'x');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "huge.txt", .data = huge });
+    var clock = SystemClock.init(testing.io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    defer harness.deinit();
+    defer session.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const opts: codemode.Options = .{ .stop = &stop };
+    const catalog = session.codemode.catalog;
+    const pages = try codemode.run(
+        testing.allocator,
+        arena,
+        catalog,
+        "return #read_all('big.txt')",
+        opts,
+    );
+    try testing.expectEqualStrings("4000004", pages.text);
+    try testing.expectEqual(4, pages.nested.len);
+    const result = try codemode.run(testing.allocator, arena, catalog,
+        \\local s=read_all('big.txt'); assert(#s==4000004, #s)
+        \\assert(s:sub(1,4)=='a界' and s:sub(-4)=='\nEND' and s:sub(2,9)=='界\n界\n')
+        \\local ok,e=pcall(string.gsub,s,'界',''); assert(not ok and
+        \\    e:find('3.8 MiB, over the 1 MiB of one pattern call',1,true) and
+        \\    e:find('s:sub(1048577, 2097152), ... (4 parts)',1,true), e)
+        \\local ok,e=pcall(read_all,'huge.txt'); assert(not ok and
+        \\    e:find('8388609 bytes, over the 8388608 of read_all, nothing read',1,true) and
+        \\    e:find('lines(path)',1,true), e)
+        \\local n,last=0,nil; for l,k in lines('big.txt') do n=k; last=l end;
+        \\assert(n==1000001 and last=='END', n)
+        \\assert(#s:upper()==4000004 and s:upper():sub(-3)=='END' and s:reverse():sub(1,4)=='DNE\n')
+        \\return 'ok'
+    , opts);
+    try testing.expectEqualStrings("ok", result.text);
+    try testing.expect(!result.failed);
+}
 
 test "codemode: a call returns its text, the args drop expect, prints come first" {
     var r: Run = .init();
