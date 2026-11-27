@@ -1079,6 +1079,7 @@ test "ymir db: memory keeps the latest key, exact originals, Unicode case, pins 
     );
 }
 
+// reference: src/store/memory_test.odin:117
 test "ymir db: memory fixture measurement: 20 bounded previews over 2001 rows" {
     var t = try TestHome.init();
     defer t.deinit();
@@ -1087,27 +1088,30 @@ test "ymir db: memory fixture measurement: 20 bounded previews over 2001 rows" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try db.begin_immediate();
-    for (0..2000) |i| {
-        var question: [16]u8 = undefined;
-        try ask_log_put(db, .{
-            .at = @intCast(i),
-            .cwd = "/bench",
-            .key = "",
-            .question = try std.mem.print(&question, "q-{d}", .{i}),
-            .answer = "ordinary answer",
-        }, "s");
-    }
     const giant = try arena.alloc(u8, 2 << 19);
-    for (0..1 << 19) |i| @memcpy(giant[2 * i ..][0..2], "é");
-    try ask_log_put(db, .{
-        .at = 2001,
-        .cwd = "/bench",
-        .key = "giant",
-        .question = "giant",
-        .answer = giant,
-    }, "s");
-    try db.commit();
+    {
+        try db.begin_immediate();
+        errdefer db.rollback();
+        for (0..2000) |i| {
+            var question: [16]u8 = undefined;
+            try ask_log_put(db, .{
+                .at = @intCast(i),
+                .cwd = "/bench",
+                .key = "",
+                .question = try std.mem.print(&question, "q-{d}", .{i}),
+                .answer = "ordinary answer",
+            }, "s");
+        }
+        for (0..1 << 19) |i| @memcpy(giant[2 * i ..][0..2], "é");
+        try ask_log_put(db, .{
+            .at = 2001,
+            .cwd = "/bench",
+            .key = "giant",
+            .question = "giant",
+            .answer = giant,
+        }, "s");
+        try db.commit();
+    }
     const measure = @import("build_options").memory_timing;
     const start = if (measure) std.Io.Timestamp.now(testing.io, .awake);
     const found = try memory_find(db, arena, "/bench", "", 20);

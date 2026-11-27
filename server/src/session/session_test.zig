@@ -108,13 +108,15 @@ test "session: a failed commit leaves the connection lock once and the next appe
     try writer.db.exec("CREATE TABLE scratch (n INTEGER PRIMARY KEY)");
     // A write statement stepped and not ended, as the agent thread's RETURNING insert between
     // its step and its finalize: SQLite refuses a COMMIT of the connection while it is active.
-    var active = try writer.db.prepare("INSERT INTO scratch DEFAULT VALUES RETURNING n");
-    try testing.expect(try active.step());
-    try testing.expectError(
-        error.Store,
-        writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
-    );
-    active.finalize();
+    {
+        var active = try writer.db.prepare("INSERT INTO scratch DEFAULT VALUES RETURNING n");
+        defer active.finalize();
+        try testing.expect(try active.step());
+        try testing.expectError(
+            error.Store,
+            writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
+        );
+    }
     try testing.expectEqual(
         @as(i64, 1),
         try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),

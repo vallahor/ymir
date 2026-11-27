@@ -1047,8 +1047,8 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
             std.log.warn(warning, .{ run.id, err });
             if (mark_needed) return err;
         };
+        try scheduler.db.commit();
     }
-    try scheduler.db.commit();
     // The rings follow the commit: a ring before the rows is a lost wake.
     if (scheduler.options.ring) |r| {
         r.ring(run.parent);

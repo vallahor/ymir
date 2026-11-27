@@ -339,8 +339,8 @@ fn commit_rounds(db: sqlite.Db, failed: *u32) void {
             failed.* += 1;
             continue;
         };
-        // `commit` leaves the connection lock also when it fails.
         db.commit() catch {
+            db.rollback();
             failed.* += 1;
         };
     }
@@ -376,7 +376,12 @@ test "message log: a row insert on the shared connection never fails a commit of
 
 const InsertLockProbe = struct {
     const DatabaseHandle = @FieldType(sqlite.Db, "handle");
-    const TraceCallback = *const fn (c_uint, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) c_int;
+    const TraceCallback = *const fn (
+        c_uint,
+        ?*anyopaque,
+        ?*anyopaque,
+        ?*anyopaque,
+    ) callconv(.c) c_int;
     extern fn sqlite3_trace_v2(DatabaseHandle, c_uint, TraceCallback, *InsertLockProbe) c_int;
     extern fn sqlite3_db_mutex(DatabaseHandle) ?*anyopaque;
     extern fn sqlite3_mutex_try(?*anyopaque) c_int;
@@ -424,7 +429,12 @@ test "message log: the connection stays locked at the returning row" {
     defer db.close();
     var message_log: MessageLog = .{ .db = db, .has_rows_table = true };
     const trace = InsertLockProbe.sqlite3_trace_v2;
-    try testing.expectEqual(0, trace(db.handle, InsertLockProbe.SQLITE_TRACE_ROW, InsertLockProbe.on_row, &probe));
+    try testing.expectEqual(0, trace(
+        db.handle,
+        InsertLockProbe.SQLITE_TRACE_ROW,
+        InsertLockProbe.on_row,
+        &probe,
+    ));
     {
         const thread = try std.Thread.spawn(.{}, InsertLockProbe.observe, .{&probe});
         defer thread.join();
@@ -436,6 +446,7 @@ test "message log: the connection stays locked at the returning row" {
     try testing.expectEqual(InsertLockProbe.SQLITE_BUSY, probe.result);
 }
 
+// no reference test: git grep -n -E "10000.message" a0301b53d -- 'src/*_test.odin'
 test "message log: metric: load 10k messages" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -463,22 +474,25 @@ test "message log: metric: load 10k messages" {
         .{},
         6,
     );
-    try db.begin_immediate();
-    for (0..MESSAGES / 2) |_| {
-        _ = message_log.log().append_fn.?(
-            &message_log,
-            5,
-            user[0],
-            0,
-        ) orelse return error.NotStored;
-        _ = message_log.log().append_fn.?(
-            &message_log,
-            6,
-            answer[0],
-            0,
-        ) orelse return error.NotStored;
+    {
+        try db.begin_immediate();
+        errdefer db.rollback();
+        for (0..MESSAGES / 2) |_| {
+            _ = message_log.log().append_fn.?(
+                &message_log,
+                5,
+                user[0],
+                0,
+            ) orelse return error.NotStored;
+            _ = message_log.log().append_fn.?(
+                &message_log,
+                6,
+                answer[0],
+                0,
+            ) orelse return error.NotStored;
+        }
+        try db.commit();
     }
-    try db.commit();
     const start = std.Io.Timestamp.now(testing.io, .awake);
     const loaded = try load(arena, &message_log);
     const elapsed = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;
