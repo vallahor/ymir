@@ -172,9 +172,10 @@ const Fake = struct {
 /// answer depends on the helper and the argument text.
 const Desk = struct {
     fake: *Fake,
+    native_wait: bool = false,
 
     fn coordination(desk: *Desk) helpers.Coordination {
-        return .{ .context = desk, .call = call };
+        return .{ .context = desk, .call = call, .native_wait = desk.native_wait };
     }
 
     fn call(
@@ -967,6 +968,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 }
 
 // reference: src/native_eval/native_eval_test.odin:192
+// Row 9: src/native_eval/native_eval_test.odin:836.
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
     var want_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;
@@ -986,8 +988,6 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             line,
             .{ .ignore_unknown_fields = true },
         );
-        // Row 9 also pins both caught arithmetic errors.
-        // reference: src/native_eval/native_eval_test.odin:836
         // These signature cases have no catalog entries to describe.
         const tools: []const Tool = switch (number) {
             18 => &.{}, // reference: src/native_eval/native_eval_test.odin:313
@@ -998,7 +998,9 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         fake.process = number >= 57 and number <= 59;
         // The host of process_test.odin also has the tool test_run.
         if (fake.process) fake.tools = try with_test_run(arena, fake.tools);
-        var desk: Desk = .{ .fake = &fake };
+        // With a ready coordinator the wait alias calls the catalog mail tool.
+        // reference: src/native_eval/native_eval_test.odin:377
+        var desk: Desk = .{ .fake = &fake, .native_wait = number == 34 };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(
             testing.allocator,
