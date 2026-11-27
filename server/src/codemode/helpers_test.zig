@@ -3877,7 +3877,6 @@ test "codemode helpers: git blame gives runs of one commit for lines and symbols
     var stop: std.atomic.Value(bool) = .init(false);
     var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
     const options = try git_options(arena, root, &stop);
-    const missing = "%!(MISSING ARGUMENT)%!(MISSING CLOSE BRACE)";
     const committed = [_]Case{
         .{
             .source = "return git{blame={path='src/a.go'}}",
@@ -3944,10 +3943,12 @@ test "codemode helpers: git blame gives runs of one commit for lines and symbols
                 "#b.items, i.path, i.line, i.last, #i.commit, i.author, i.date, i.subject}, '|')",
             .text = "src/a.go|4|12|9|parse_args|function|1|src/a.go|4|12|7|ymir|2000-01-01|init",
         },
+        // reference: src/git/blame_test.odin:67
+        // The reference tests the prefix; lesson 96 keeps the intended full text from blame:47.
         .{
             .source = "return select(2, pcall(git, {blame={path='src/a.go', symbol='nope'}}))",
-            .text = "blame: \"nope\" is not in src/a.go (git" ++ missing ++ "lame=" ++ missing ++
-                "ath=..., from=, to=} takes lines)",
+            .text = "blame: \"nope\" is not in src/a.go " ++
+                "(git{blame={path=..., from=, to=}} takes lines)",
         },
         .{
             .source = "return select(2, pcall(git, " ++
