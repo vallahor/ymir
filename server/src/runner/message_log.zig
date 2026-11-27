@@ -37,6 +37,11 @@ fn insert(
     ctx_window: u64,
 ) sqlite.Error!?i64 {
     const db = message_log.db;
+    // The runner's line thread writes events on this connection too. Its COMMIT fails while
+    // the RETURNING statement below is active (between its step and its finalize), so the
+    // connection lock is held until the statement ends.
+    db.lock();
+    defer db.unlock();
     if (!message_log.has_rows_table) {
         // An existing table stays as it is, so a file with another definition text keeps
         // its rows.
@@ -318,6 +323,130 @@ test "message log: rows go in with their window and come back in order; a bad ro
     try testing.expectError(error.BadRow, load(arena, &message_log));
 }
 
+/// The rows of the commit race test: enough for many interleavings of the two threads.
+const RACE_ROWS: u32 = 4000;
+
+/// The runner's line thread: one event transaction after another on the shared connection.
+/// Counts the commits that fail.
+fn commit_rounds(db: sqlite.Db, failed: *u32) void {
+    for (0..RACE_ROWS) |_| {
+        db.begin_immediate() catch {
+            failed.* += 1;
+            continue;
+        };
+        db.exec("INSERT INTO scratch DEFAULT VALUES") catch {
+            db.rollback();
+            failed.* += 1;
+            continue;
+        };
+        db.commit() catch {
+            db.rollback();
+            failed.* += 1;
+        };
+    }
+}
+
+// no reference test: git -C odin/ymir grep -n "agent_message" a0301b53d -- 'src/*_test.odin'
+// has no test of two threads on one connection (the reference agent has its own connection,
+// agent_core/session.odin:30).
+test "message log: a row insert on the shared connection never fails a commit of another thread" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var db = try memory_db(true);
+    defer db.close();
+    try db.exec("CREATE TABLE scratch (n INTEGER PRIMARY KEY)");
+    var message_log: MessageLog = .{ .db = db };
+    const user = try transcript.rows_of(
+        arena_state.allocator(),
+        .{ .role = .user, .blocks = &.{.{ .text = "one" }} },
+        null,
+        .{},
+        5,
+    );
+    var failed: u32 = 0;
+    const thread = try std.Thread.spawn(.{}, commit_rounds, .{ db, &failed });
+    var stored: u32 = 0;
+    for (0..RACE_ROWS) |_| {
+        if (message_log.log().append_fn.?(&message_log, 5, user[0], 0) != null) stored += 1;
+    }
+    thread.join();
+    try testing.expectEqual(RACE_ROWS, stored);
+    try testing.expectEqual(@as(u32, 0), failed);
+}
+
+const InsertLockProbe = struct {
+    const DatabaseHandle = @FieldType(sqlite.Db, "handle");
+    const TraceCallback = *const fn (
+        c_uint,
+        ?*anyopaque,
+        ?*anyopaque,
+        ?*anyopaque,
+    ) callconv(.c) c_int;
+    extern fn sqlite3_trace_v2(DatabaseHandle, c_uint, TraceCallback, *InsertLockProbe) c_int;
+    extern fn sqlite3_db_mutex(DatabaseHandle) ?*anyopaque;
+    extern fn sqlite3_mutex_try(?*anyopaque) c_int;
+
+    const SQLITE_TRACE_ROW: c_uint = 4;
+    const SQLITE_OK: c_int = 0;
+    const SQLITE_BUSY: c_int = 5;
+    const WAIT_SECONDS_MAX = 5;
+    const timeout: std.Io.Timeout = .{
+        .duration = .{ .raw = .fromSeconds(WAIT_SECONDS_MAX), .clock = .awake },
+    };
+
+    db: sqlite.Db,
+    row_active: std.Io.Event = .unset,
+    checked: std.Io.Event = .unset,
+    wait_failed: bool = false,
+    result: c_int = -1,
+
+    fn on_row(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+        const probe: *InsertLockProbe = @ptrCast(@alignCast(context orelse return 0));
+        // At RETURNING's row, drop only sqlite3_step's recursive lock and restore it before
+        // returning to SQLite. The other thread only probes the mutex; it cannot run SQL here.
+        probe.db.unlock();
+        defer probe.db.lock();
+        probe.row_active.set(testing.io);
+        probe.checked.waitTimeout(testing.io, timeout) catch {
+            probe.wait_failed = true;
+        };
+        return 0;
+    }
+
+    // The observer tests whether the runner could enter the connection at the RETURNING row.
+    fn observe(probe: *InsertLockProbe) void {
+        defer probe.checked.set(testing.io);
+        probe.row_active.waitTimeout(testing.io, timeout) catch return;
+        probe.result = sqlite3_mutex_try(sqlite3_db_mutex(probe.db.handle));
+        if (probe.result == SQLITE_OK) probe.db.unlock();
+    }
+};
+
+// no reference test: git grep -n 'RETURNING' a0301b53d -- 'src/*_test.odin'
+test "message log: the connection stays locked at the returning row" {
+    var db = try memory_db(true);
+    var probe: InsertLockProbe = .{ .db = db };
+    defer db.close();
+    var message_log: MessageLog = .{ .db = db, .has_rows_table = true };
+    const trace = InsertLockProbe.sqlite3_trace_v2;
+    try testing.expectEqual(0, trace(
+        db.handle,
+        InsertLockProbe.SQLITE_TRACE_ROW,
+        InsertLockProbe.on_row,
+        &probe,
+    ));
+    {
+        const thread = try std.Thread.spawn(.{}, InsertLockProbe.observe, .{&probe});
+        defer thread.join();
+        const row = try message_log.insert(5, "{\"role\":\"user\",\"content\":[]}", 0);
+        try testing.expectEqual(@as(?i64, 1), row);
+    }
+    try testing.expect(probe.row_active.isSet());
+    try testing.expect(!probe.wait_failed);
+    try testing.expectEqual(InsertLockProbe.SQLITE_BUSY, probe.result);
+}
+
+// no reference test: git grep -n -E "10000.message" a0301b53d -- 'src/*_test.odin'
 test "message log: metric: load 10k messages" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -345,22 +474,25 @@ test "message log: metric: load 10k messages" {
         .{},
         6,
     );
-    try db.begin_immediate();
-    for (0..MESSAGES / 2) |_| {
-        _ = message_log.log().append_fn.?(
-            &message_log,
-            5,
-            user[0],
-            0,
-        ) orelse return error.NotStored;
-        _ = message_log.log().append_fn.?(
-            &message_log,
-            6,
-            answer[0],
-            0,
-        ) orelse return error.NotStored;
+    {
+        try db.begin_immediate();
+        errdefer db.rollback();
+        for (0..MESSAGES / 2) |_| {
+            _ = message_log.log().append_fn.?(
+                &message_log,
+                5,
+                user[0],
+                0,
+            ) orelse return error.NotStored;
+            _ = message_log.log().append_fn.?(
+                &message_log,
+                6,
+                answer[0],
+                0,
+            ) orelse return error.NotStored;
+        }
+        try db.commit();
     }
-    try db.commit();
     const start = std.Io.Timestamp.now(testing.io, .awake);
     const loaded = try load(arena, &message_log);
     const elapsed = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;

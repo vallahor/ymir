@@ -179,16 +179,19 @@ fn object_count(db: Db) OpenError!i64 {
 /// same time: the emptiness is checked again under the write lock.
 fn create(db: Db, s: schema.Schema, refusal: *Refusal) OpenError!void {
     try db.begin_immediate();
-    errdefer db.rollback();
-    if (try object_count(db) != 0) {
-        db.rollback();
-        const version = try db.user_version();
-        refusal.found = version;
-        return check_version(s, version);
+    {
+        errdefer db.rollback();
+        if (try object_count(db) == 0) {
+            for (s.objects) |object| try db.exec(object.sql);
+            try db.set_user_version(s.version);
+            try db.commit();
+            return;
+        }
     }
-    for (s.objects) |object| try db.exec(object.sql);
-    try db.set_user_version(s.version);
-    try db.commit();
+    db.rollback();
+    const version = try db.user_version();
+    refusal.found = version;
+    return check_version(s, version);
 }
 
 /// True when `object` exists with the known definition; false when it is missing.

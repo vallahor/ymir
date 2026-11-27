@@ -436,7 +436,7 @@ pub const Db = struct {
     }
 
     /// Locks the connection and starts a write transaction. End it with `commit` or
-    /// `rollback`, which unlock.
+    /// `rollback`. On an error from `commit`, the caller must still roll back.
     pub fn begin_immediate(db: Db) Error!void {
         db.lock();
         db.exec("BEGIN IMMEDIATE") catch |err| {
@@ -445,12 +445,10 @@ pub const Db = struct {
         };
     }
 
+    /// Unlocks on success only. On error, `rollback` cleans up and unlocks once.
     pub fn commit(db: Db) Error!void {
-        defer db.unlock();
-        db.exec("COMMIT") catch |err| {
-            db.rollback_open();
-            return err;
-        };
+        try db.exec("COMMIT");
+        db.unlock();
     }
 
     pub fn rollback(db: Db) void {

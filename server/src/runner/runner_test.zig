@@ -6091,6 +6091,7 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
     try testing.expect(!main.busy());
 }
 
+// reference: src/agent_core/oracle_test.odin:21
 test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; main ends the cycle" {
     const gpa = testing.allocator;
     const worker_db = @import("../workers/db.zig");
@@ -6249,6 +6250,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
         defer db.close();
         try store.ensure(db, schema.in_place.agent_message, &refusal);
         try db.begin_immediate();
+        errdefer db.rollback();
         try testing.expectEqual(
             @as(u32, 1),
             try oracle_seed.write(arena, main.writer.db, db, note.params.row, T0),

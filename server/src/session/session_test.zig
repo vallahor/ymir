@@ -96,6 +96,33 @@ test "session: the writer lock refuses a second writer before it writes a byte" 
     try testing.expectEqualSlices(u8, before[1], after[1]);
 }
 
+// no reference test: git -C odin/ymir grep -n "COMMIT" a0301b53d -- 'src/*_test.odin' has no test
+// of a failed COMMIT in the runner's publish (runner.odin:402-425 leaves the lock once).
+test "session: a failed commit leaves the connection lock once and the next append goes in" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    try writer.db.exec("CREATE TABLE scratch (n INTEGER PRIMARY KEY)");
+    // A write statement stepped and not ended, as the agent thread's RETURNING insert between
+    // its step and its finalize: SQLite refuses a COMMIT of the connection while it is active.
+    {
+        var active = try writer.db.prepare("INSERT INTO scratch DEFAULT VALUES RETURNING n");
+        defer active.finalize();
+        try testing.expect(try active.step());
+        try testing.expectError(
+            error.Store,
+            writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
+        );
+    }
+    try testing.expectEqual(
+        @as(i64, 1),
+        try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
+    );
+}
+
 test "session: an append after a row written outside the writer goes on after the last seq" {
     var dir = try TestDir.init();
     defer dir.deinit();

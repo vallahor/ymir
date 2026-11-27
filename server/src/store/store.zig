@@ -80,6 +80,26 @@ fn file_digest(path: []const u8) ![32]u8 {
     return digest;
 }
 
+// no reference test: git grep -n 'RETURNING' a0301b53d -- 'src/*_test.odin'
+test "store: a failed commit leaves the connection lock once" {
+    var db = try Db.open(":memory:", .read_write_create);
+    defer db.close();
+    try db.exec("CREATE TABLE scratch (n INTEGER PRIMARY KEY)");
+    var refusal: Refusal = .{};
+    const object = schema.in_place.agent_message;
+    {
+        var active = try db.prepare("INSERT INTO scratch DEFAULT VALUES RETURNING n");
+        defer active.finalize();
+        try testing.expect(try active.step());
+        try testing.expectError(error.Busy, ensure(db, object, &refusal));
+    }
+    try ensure(db, object, &refusal);
+    var row = try db.prepare("INSERT INTO agent_message (at, data) VALUES (1, '{}') RETURNING n");
+    defer row.finalize();
+    try testing.expect(try row.step());
+    try testing.expectEqual(1, row.column_int(0));
+}
+
 test "store: each schema creates on an empty folder at its version" {
     var dir: TestDir = .init();
     defer dir.deinit();
@@ -550,6 +570,7 @@ test "store: two threads write and read one connection without a lock and withou
     try testing.expectEqual(@as(u32, 0), fails.load(.monotonic));
 }
 
+// reference: src/store/open_race_test.odin:120
 test "store: a rolled-back transaction on one thread undoes no single write of another" {
     var dir: TestDir = .init();
     defer dir.deinit();
@@ -571,12 +592,13 @@ test "store: a rolled-back transaction on one thread undoes no single write of a
         }
         fn transaction(conn: Db, i: u32) !void {
             try conn.begin_immediate();
-            inserts(conn, i) catch |err| {
+            errdefer conn.rollback();
+            try inserts(conn, i);
+            if (i % 2 == 0) {
+                try conn.commit();
+            } else {
                 conn.rollback();
-                return err;
-            };
-            if (i % 2 == 0) return conn.commit();
-            conn.rollback();
+            }
         }
         fn inserts(conn: Db, i: u32) !void {
             var insert = try conn.prepare("INSERT INTO t (who, n) VALUES ('tx', ?)");
@@ -619,6 +641,7 @@ test "store: a rolled-back transaction on one thread undoes no single write of a
     try testing.expectEqual(@as(i64, 3 * (rounds / 2)), try count_rows(db, "tx"));
 }
 
+// reference: src/store/open_race_test.odin:219
 test "store: a read held under the connection lock sees one generation while another thread rewrites the rows" {
     var dir: TestDir = .init();
     defer dir.deinit();
@@ -672,10 +695,8 @@ test "store: a read held under the connection lock sees one generation while ano
         }
         fn rewrite(conn: Db, generation: i64) !void {
             try conn.begin_immediate();
-            rows(conn, generation) catch |err| {
-                conn.rollback();
-                return err;
-            };
+            errdefer conn.rollback();
+            try rows(conn, generation);
             try conn.commit();
         }
         fn rows(conn: Db, generation: i64) !void {

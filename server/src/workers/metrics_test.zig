@@ -180,6 +180,7 @@ test "workers metrics: review pair at 100 slots, actor and store parts" {
         "and notices {d:.3} us", .{ SLOTS, total, in_actor, total - in_actor });
 }
 
+// no reference test: git grep -ni "terminal.history" a0301b53d -- 'src/*_test.odin'
 test "workers metrics: terminal history does not slow a start" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -190,6 +191,7 @@ test "workers metrics: terminal history does not slow a start" {
     for ([_]*Samples{ &empty, &full }, 0..) |samples, pass| {
         if (pass == 1) {
             try t.db.begin_immediate();
+            errdefer t.db.rollback();
             var id_buffer: [32]u8 = undefined;
             for (0..HISTORY) |i| {
                 var run: Run = .{

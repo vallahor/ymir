@@ -8355,6 +8355,8 @@ test "runner process: an empty table in a coordination helper gives the referenc
         "claim: the arguments are not JSON\n"));
 }
 
+// reference: src/agent_core/workers_test.odin:959
+// This fixture gives the caller a running row before it claims.
 test "runner process: claim{} in a worker's codemode call claims through kv bus, after the field check" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -8364,6 +8366,13 @@ test "runner process: claim{} in a worker's codemode call claims through kv bus,
     const arena = rig.arena_state.allocator();
     const root = rig.root;
     const coordination = &rig.coordination;
+    try worker_db.run_put(
+        coordination.db,
+        testing.allocator,
+        &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running },
+        "s_1",
+        null,
+    );
 
     const SCRIPT =
         \\local a = tostring(claim{pths={'a'}})
