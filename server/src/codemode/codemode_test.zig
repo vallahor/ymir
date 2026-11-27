@@ -2519,6 +2519,41 @@ test "codemode stream on: a stop with no effect yet runs the call whole" {
     }
 }
 
+test "codemode stream on: one complete argument object checks names before output" {
+    // no reference test: git grep -n 'nosuch_tool' -- 'src/*_test.odin'
+    // expected from: the reference binary, unknown tool in mode ask with a policy layer.
+    var r: Run = .init();
+    defer r.deinit();
+    var context: u8 = 0;
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .prerun = .{ .context = &context, .check = refuse_deny },
+        .probe = .{ .context = &context, .layered = always_layered },
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"text('BEFORE')\\ntext(tools.nosuch_tool{path='x'})\\ntext('AFTER')\"}";
+    const call: agent_tools.Call = .{ .id = "u1", .name = "codemode", .args_json = args };
+    try testing.expect(tools.stream(call));
+    const stream = tool.streams[0].stream orelse return error.MissingStream;
+    // Inspect the bytes available to the evaluator before join, independent of scheduling.
+    try testing.expectEqual(0, stream.published);
+    const result = tools.run(r.arena.allocator(), call, &r.stop);
+    try testing.expect(result.is_error);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    try testing.expectEqualStrings(
+        "[script error]\n" ++
+            "[string \"codemode\"]:2: attempt to call a nil value (field 'nosuch_tool')\n" ++
+            "no code ran: the check before the run found it\n" ++
+            "hint: there is no tool \"nosuch_tool\": ALL_TOOLS lists the tools, " ++
+            "signature(name) shows a call's fields.\n" ++
+            ">    2 | text(tools.nosuch_tool{path='x'})",
+        result.text,
+    );
+}
+
 test "codemode stream on: an interrupt keeps the effects that ran and runs nothing more" {
     var r: Run = .init();
     defer r.deinit();

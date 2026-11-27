@@ -797,7 +797,8 @@ pub fn feed(stream: *Stream, delta: []const u8) Allocator.Error!void {
     try stream.prefetch();
 }
 
-/// `on` mode: publish complete lines early, but do not release the last batch on JSON EOF.
+/// `on` mode: publish complete lines from incomplete arguments. The closing delta waits
+/// for `join` to admit the whole source so the pre-run checks see it before its statements run.
 fn feed_run(stream: *Stream, delta: []const u8) Allocator.Error!void {
     if (stream.decoder.state == .done) return;
     stream.pending.clearRetainingCapacity();
@@ -811,6 +812,7 @@ fn feed_run(stream: *Stream, delta: []const u8) Allocator.Error!void {
     }
     // Only this thread writes `code`, in the capacity reserved at the start: it never moves.
     stream.code.appendSliceAssumeCapacity(stream.pending.items);
+    if (stream.decoder.state == .done) return;
     const line_end = if (std.mem.findScalarLast(u8, stream.code.items, '\n')) |i| i + 1 else 0;
     // A resume call waits for its whole arguments: none of it runs here (the call runs
     // whole at its end).
