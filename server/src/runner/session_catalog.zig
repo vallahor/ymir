@@ -4467,6 +4467,45 @@ test "codemode reference: native tool fields" {
     }
 }
 
+// reference: src/agent_core/codemode_navigation_test.odin:167
+test "codemode reference: missing read recovery and lock" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.fixture.dir.createDirPath(testing.io, "repo/.git");
+    try project.fixture.dir.createDirPath(testing.io, "repo/local");
+    try project.write(
+        "remote.odin",
+        "package p\nRemote :: proc() -> int { return 7654 }\n",
+    );
+    try project.start();
+    defer project.session.deinit();
+    const recover = "\n" ++
+        "local r=tools.read({path='local/guess.odin',symbol='Remote'},{structur" ++
+        "ed=true})\n" ++
+        "assert(r.recovery.missing_path=='local/guess.odin')\n" ++
+        "assert(r.items[1].path=='remote.odin' and string.find(r.items[1].text," ++
+        "'7654',1,true))\n" ++
+        "local t=tools.read{path='local/guess.odin',symbol='Remote'}\n" ++
+        "assert(string.find(t,'does not exist',1,true) and string.find(t,'remot" ++
+        "e.odin',1,true))\n" ++
+        "text('recovery-script-continued')\n";
+    try reference_success(
+        try project.run("recover-read", recover, false),
+        "recovery-script-continued",
+    );
+    const arena = project.memory.allocator();
+    const remote = try project.fixture.dir.realPathFileAlloc(testing.io, "repo/remote.odin", arena);
+    project.gate.resolver.secrets = .{ .items = &.{.{ .path = remote, .tree = false }} };
+    const locked = "\n" ++
+        "local ok,why=pcall(tools.read,{path='local/guess.odin',symbol='Remote'})\n" ++
+        "assert(not ok and string.find(why,'recovery search',1,true) and string" ++
+        ".find(why,'blocked',1,true),why)\n" ++
+        "assert(not string.find(why,'7654',1,true))\n" ++
+        "text('recovery-scope-locked')\n";
+    try reference_success(try project.run("lock-recovery", locked, false), "recovery-scope-locked");
+}
+
 // reference: src/agent_core/codemode_navigation_test.odin:214
 test "codemode reference: real OLS definition after edit" {
     var project: ReferenceProject = undefined;
