@@ -570,3 +570,60 @@ test "codemode retention: nested end replaces oversized details atomically" {
     ));
     try testing.expectEqual(0, patches.omitted);
 }
+
+// reference: src/agent_core/codemode_retention_test.odin:151
+test "codemode retention: live end size is independent of retained coverage" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const padding = try test_repeat(arena, "x", FRAME_BYTES_MAX);
+    const oversize = try test_repeat(arena, "x", PATCH_BYTES_MAX + 1);
+    const cases = [_]struct { Tool, []const u8, bool, u16, u32 }{
+        .{ .read, "", false, 0, 0 },
+        .{ .bash, "", false, 0, 0 },
+        .{ .edit, "+failed", true, 0, 0 },
+        .{ .write, "", false, 0, 0 },
+        .{ .edit, "+retained", false, 1, 0 },
+        .{ .write, oversize, false, 0, 1 },
+    };
+    for (cases) |case| {
+        const name, const patch, const failed, const count, const omitted = case;
+        var patches: RetainedPatches = .empty;
+        try patches.start(arena, 1, name, "{\"path\":\"exact.txt\"}");
+        const details = try arena.print("{{\"patch\":{s},\"unrelated\":{s}}}", .{
+            try test_quote(arena, patch), try test_quote(arena, padding),
+        });
+        try patches.end(arena, "p", 1, name, details, failed);
+        try testing.expectEqual(count, patches.count);
+        try testing.expectEqual(omitted, patches.omitted);
+        try testing.expectEqual(0, patches.paths_len);
+        const label = @tagName(name);
+        const frame = try test_nested_frame(arena, "p/1", label, "result", details, failed, "p");
+        try testing.expect(frame.len > 0 and frame.len <= FRAME_BYTES_MAX);
+        try testing.expect(!test_has(frame, padding));
+        const decoded = try test_decode(arena, frame);
+        try testing.expectEqual(failed, (try test_field(decoded, "isError")).bool);
+        try testing.expectEqual(omitted, patches.omitted);
+        try testing.expectEqualStrings("", try test_nested_frame(
+            arena,
+            "p/1",
+            label,
+            padding,
+            details,
+            failed,
+            "p",
+        ));
+        try testing.expectEqual(omitted, patches.omitted);
+        const coverage = try patches.finish(arena);
+        const parent = try coverage.append_to(arena, "p", "", "{\"calls\":1,\"ms\":0}", false);
+        const envelope = try test_field(try test_decode(arena, parent), "nestedCalls");
+        try testing.expectEqual(omitted == 0, (try test_field(envelope, "complete")).bool);
+        try testing.expect(test_has(parent, try arena.print("\"omitted\":{d}", .{omitted})));
+        const calls = (try test_field(envelope, "calls")).array.items;
+        try testing.expectEqual(count, calls.len);
+        if (calls.len == 1) {
+            const result = try test_field(calls[0], "details");
+            try testing.expectEqualStrings(patch, (try test_field(result, "patch")).string);
+        }
+    }
+}
