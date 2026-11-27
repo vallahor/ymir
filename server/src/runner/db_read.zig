@@ -741,9 +741,11 @@ fn read_path(
     const kind = try file_kind(source, arena, file);
     switch (kind) {
         .project, .planner => {
-            if (area == .state and !std.mem.eql(u8, file, project) and
-                !std.mem.eql(u8, file, planner)) return state_file_refusal(arena, path);
             const scoped: ScopedKind = if (kind == .project) .project else .planner;
+            const registered = if (scoped == .project) project else planner;
+            // The admitted file is canonical and has one link. Match the store's file name,
+            // not a schema or basename that a different file can share.
+            if (!std.mem.eql(u8, file, registered)) return error.UnregisteredFile;
             var workspace = try sqlite.Db.open_workspace();
             defer workspace.close();
             try budget.install(workspace);
@@ -1865,6 +1867,95 @@ test "db read: external files cannot alias state or disclose credentials" {
         const rejected = try db(place, testing.io, arena, args, &stop, .{});
         try testing.expect(rejected.failed);
     }
+}
+
+// no reference test: git grep -n db_query a0301b53d -- 'src/*_test.odin'
+// Refusal bytes: main 8e6be849, db_read.zig:133 and :517–520.
+test "db read: require the registered project file" {
+    try expect_registered_file(
+        .project,
+        "project.db",
+        \\CREATE TABLE run(id TEXT, supervisor TEXT, plan TEXT);
+        \\CREATE TABLE setting(key TEXT, value TEXT);
+        \\INSERT INTO setting VALUES ('k', 'registered');
+    ,
+        "UPDATE setting SET value='other project'",
+        "SELECT value FROM setting",
+        "value\nregistered\n(1 row)",
+    );
+}
+
+// no reference test: git grep -n db_query a0301b53d -- 'src/*_test.odin'
+// Refusal bytes: main 8e6be849, db_read.zig:133 and :517–520.
+test "db read: require the registered planner file" {
+    try expect_registered_file(
+        .planner,
+        "planner.db",
+        \\CREATE TABLE plan(id INTEGER PRIMARY KEY, session TEXT, title TEXT);
+        \\CREATE TABLE step(plan INTEGER, who TEXT);
+        \\CREATE TABLE entry(plan INTEGER, author TEXT);
+        \\CREATE TABLE decision(plan INTEGER, author TEXT);
+        \\INSERT INTO plan VALUES (1, 's_1', 'registered');
+    ,
+        "UPDATE plan SET title='other project'",
+        "SELECT title FROM plan",
+        "title\nregistered\n(1 row)",
+    );
+}
+
+fn expect_registered_file(
+    kind: ScopedKind,
+    basename: []const u8,
+    seed: [:0]const u8,
+    change: [:0]const u8,
+    sql: []const u8,
+    expected: []const u8,
+) !void {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try tmp.dir.createDirPath(io, ".ymir/local");
+    const registered = try std.fs.path.join(arena, &.{ ".ymir/local", basename });
+    var project = try fixture_db(tmp.dir, arena, ".ymir/local/project.db");
+    defer project.close();
+    if (kind == .planner) try project.exec("CREATE TABLE run(id, supervisor, plan)");
+    var planner = switch (kind) {
+        .project => try sqlite.Db.open_workspace(),
+        .planner => try fixture_db(tmp.dir, arena, registered),
+    };
+    defer planner.close();
+    const active = if (kind == .project) project else planner;
+    try active.exec(seed);
+    var other = try fixture_db(tmp.dir, arena, basename);
+    defer other.close();
+    try other.exec(seed);
+    try other.exec(change);
+    const place: Query.Place = .{
+        .project = project,
+        .planner = planner,
+        .session = "",
+        .caller = .{
+            .id = "sup:s_1",
+            .session = "s_1",
+            .cwd = try tmp.dir.realPathFileAlloc(io, ".", arena),
+        },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const own_args = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{ registered, sql });
+    const own = try db(place, io, arena, own_args, &stop, .{});
+    try testing.expectEqualStrings(expected, own.text);
+    try testing.expect(!own.failed);
+
+    const other_args = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{ basename, sql });
+    const refused = try db(place, io, arena, other_args, &stop, .{});
+    try testing.expectEqualStrings(
+        "db: not a readable SQLite file of this project or checkout",
+        refused.text,
+    );
+    try testing.expect(refused.failed);
 }
 
 fn expect_db(place: Query.Place, arena: Allocator, json: []const u8, expected: []const u8) !void {
