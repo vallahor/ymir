@@ -219,7 +219,7 @@ const MARKS_PER_READ_MAX: u32 = 64;
 
 // The socket holds the command until the process thread records the group identity.
 const FRESH_SCRIPT = "IFS= read -r -d '' streams && IFS= read -r -d '' cmd || exit 125; " ++
-    "exec 2>&1 3>&- </dev/null; exec \"$0\" -c \"$cmd\"";
+    "exec 2>&1 3>&- </dev/null; exec \"$0\" -c '" ++ SHELL_ENV ++ "'\"$cmd\"";
 
 pub const SlotId = enum(u32) { _ };
 pub const Stop = outcome.Stop;
