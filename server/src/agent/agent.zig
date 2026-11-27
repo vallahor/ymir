@@ -46,6 +46,7 @@ const ScoutStore = @import("../scout/store.zig");
 const prompt = @import("prompt.zig");
 const mention = @import("mention.zig");
 const tools_module = @import("tools.zig");
+const RetainedPatches = @import("../codemode/RetainedPatches.zig");
 const catalog = @import("../harness/catalog.zig");
 const Keepwarm = @import("keepwarm.zig");
 const cache_watch = @import("cache_watch.zig");
@@ -544,83 +545,6 @@ pub fn mask_result(
     }
     masked.nested = nested;
     return masked;
-}
-
-/// The bytes of a script's `x-ymir/nested` field. It holds whole records only; the others are
-/// counted in `omitted`.
-pub const NESTED_BYTES_MAX: u32 = 64 * 1024;
-/// The bytes the field keeps free for its end: `],"complete":...,"omitted":N}`.
-const NESTED_TAIL_BYTES: u32 = 64;
-
-const NestedArguments = struct { path: ?[]const u8 = null };
-const NestedDetails = struct { patch: []const u8 };
-const NestedRecord = struct {
-    id: []const u8,
-    name: []const u8,
-    status: tools_module.Nested.Status,
-    arguments: NestedArguments,
-    details: ?NestedDetails = null,
-};
-
-/// The writes and edits of a script, as the `x-ymir/nested` JSON of its tool item:
-/// `{calls: [{id, name, status, arguments: {path}, details: {patch}}], complete, omitted}`.
-/// `call_id` is the script's call; a nested call's id is `call_id/number`. A call whose patch
-/// the record dropped, and each call after the first one that does not fit in NESTED_BYTES_MAX,
-/// count in `omitted`. "": the script wrote and edited nothing.
-pub fn nested_patches(
-    arena: Allocator,
-    call_id: []const u8,
-    nested: []const tools_module.Nested,
-) error{OutOfMemory}![]const u8 {
-    var records: std.ArrayList(u8) = .empty;
-    var shown: u32 = 0;
-    var omitted: u32 = 0;
-    var full = false;
-    for (nested) |call| {
-        const kind = catalog.kind_of(call.name) orelse continue;
-        switch (kind) {
-            .write, .edit => {},
-            .read, .bash, .grep, .find, .ls => continue,
-        }
-        if (full or call.patch_omitted) {
-            omitted += 1;
-            continue;
-        }
-        const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        const parsed = std.json.parseFromSliceLeaky(
-            NestedArguments,
-            arena,
-            call.args_json,
-            parse_options,
-        );
-        const arguments = parsed catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => NestedArguments{},
-        };
-        const record: NestedRecord = .{
-            .id = try arena.print("{s}/{d}", .{ call_id, call.number }),
-            .name = call.name,
-            .status = if (call.failed) .@"error" else .ok,
-            .arguments = arguments,
-            .details = if (call.failed) null else .{ .patch = call.patch },
-        };
-        const encode: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
-        const text = std.json.Stringify.valueAlloc(arena, record, encode) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        if (records.items.len + text.len + 1 + NESTED_TAIL_BYTES > NESTED_BYTES_MAX) {
-            full = true;
-            omitted += 1;
-            continue;
-        }
-        if (shown > 0) try records.append(arena, ',');
-        try records.appendSlice(arena, text);
-        shown += 1;
-    }
-    if (shown + omitted == 0) return "";
-    const complete = if (omitted == 0) "true" else "false";
-    const format = "{{\"calls\":[{s}],\"complete\":{s},\"omitted\":{d}}}";
-    return arena.print(format, .{ records.items, complete, omitted });
 }
 
 pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
@@ -3152,7 +3076,8 @@ fn run_batch(native: *Native) TurnError!bool {
         after_count = 0;
     }
     // The wire has the completed results and their patches even if the history copy fails.
-    const message = History.clone_message(native.history.arena.allocator(), prepared.message) catch |err| {
+    const history_arena = native.history.arena.allocator();
+    const message = History.clone_message(history_arena, prepared.message) catch |err| {
         raw.keep(native, batch_slots);
         saved_results = true;
         return err;
@@ -3265,7 +3190,7 @@ fn prepare_finished_batch(
             .call_id = slot.call.id,
             .parts = parts,
             .is_error = slot.result.is_error,
-            .details = try transcript_details(arena, slot.call, slot.result),
+            .details = slot.result.details,
             .completed_ms = if (slot.result.streamed) native.stream_answer_ms else null,
             .script_calls = @intCast(slot.result.nested.len),
             .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
@@ -3300,7 +3225,7 @@ fn keep_stream_result(native: *Native, slot: *Slot, arena: Allocator) TurnError!
             .call_id = id,
             .parts = &part,
             .is_error = result.is_error,
-            .details = try transcript_details(arena, slot.call, result),
+            .details = result.details,
             .completed_ms = if (result.streamed) native.stream_answer_ms else null,
             .script_calls = @intCast(result.nested.len),
             .file_calls = try script_file_calls(arena, result.nested, native.config.secrets),
@@ -3308,18 +3233,6 @@ fn keep_stream_result(native: *Native, slot: *Slot, arena: Allocator) TurnError!
     }
     if (open.len > 0) try native.history.append(.{ .role = .user, .blocks = blocks[0..open.len] });
     try native.rewind_after();
-}
-
-fn transcript_details(arena: Allocator, call: tools_module.Call, result: tools_module.Result) Allocator.Error![]const u8 {
-    const base = result.details;
-    if (!std.mem.eql(u8, call.name, CODEMODE_NAME)) return base;
-    if (base.len < 2 or base[0] != '{' or base[base.len - 1] != '}') return base;
-    const patches = try nested_patches(arena, call.id, result.nested);
-    return arena.print("{s}{s}\"nestedCalls\":{s}}}", .{
-        base[0 .. base.len - 1],
-        if (base.len > 2) "," else "",
-        if (patches.len > 0) patches else "{\"calls\":[],\"complete\":true,\"omitted\":0}",
-    });
 }
 
 fn file_change(name: []const u8) bool {
@@ -3438,36 +3351,6 @@ fn append_reminder(native: *Native, text: []const u8) TurnError!void {
 /// call's number.
 const SCRIPT_CALL_ID_MAX = 256;
 
-/// Shows each call a script runs as its own tool item under the call that runs the script,
-/// while the script runs. Lives on the stack of one tool run.
-const SCRIPT_END_BYTES_MAX = 64 * 1024;
-const OMITTED_DETAILS = "{\"nestedCalls\":{\"calls\":[],\"complete\":false,\"omitted\":1}}";
-
-/// Count a quoted field in the nested execution frame, not in the client's tool item.
-fn quoted_bytes(bytes: []const u8) usize {
-    var size: usize = 2;
-    var i: usize = 0;
-    while (i < bytes.len and size <= SCRIPT_END_BYTES_MAX) {
-        const byte = bytes[i];
-        i += 1;
-        switch (byte) {
-            '"', '\\', '\n', '\r', '\t' => size += 2,
-            0...8, 11, 12, 14...31 => size += 6,
-            32...33, 35...91, 93...127 => size += 1,
-            else => {
-                const len = std.unicode.utf8ByteSequenceLength(byte) catch 0;
-                if (len > 1 and len <= bytes.len - (i - 1) and
-                    std.unicode.utf8ValidateSlice(bytes[i - 1 ..][0..len]))
-                {
-                    i += len - 1;
-                    size += len;
-                } else size += 3; // One replacement rune for an invalid byte.
-            },
-        }
-    }
-    return size;
-}
-
 const ScriptCalls = struct {
     native: *Native,
     /// The id of the call that runs the script.
@@ -3555,33 +3438,26 @@ const ScriptCalls = struct {
             text,
             native.config.secrets,
         ) catch |err| return calls.drop(number, err);
-        var masked_details = details_json;
-        if (details_json.len > 0) {
-            masked_details = (secret_mask.mask_json(
+        const masked_details = if (details_json.len > 0) masked: {
+            const masked = secret_mask.mask_json(
                 arena,
                 details_json,
                 native.config.secrets,
-            ) catch |err| return calls.drop(number, err)).text;
-        }
-        // Keep details atomic. An end that still cannot fit leaves the child open.
-        const frame_head = "{\"type\":\"tool_execution_end\",\"toolCallId\":" ++
-            ",\"toolName\":" ++ ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":" ++
-            "}],\"details\":";
-        const suffix = "},\"isError\":" ++ "}";
-        const status = if (failed) "true" else "false";
-        const parent_key = ",\"parentToolCallId\":";
-        const parent_size = if (calls.parent.len == 0) 0 else parent_key.len +
-            quoted_bytes(calls.parent);
-        const fixed = frame_head.len + quoted_bytes(id) + quoted_bytes(name) +
-            quoted_bytes(masked_text.text) + suffix.len + status.len + parent_size;
-        const room = SCRIPT_END_BYTES_MAX -| fixed;
-        if (masked_details.len == 0) masked_details = "{}";
-        if (masked_details.len > room) masked_details = OMITTED_DETAILS;
-        if (masked_details.len > room) return;
+            ) catch |err| return calls.drop(number, err);
+            break :masked masked.text;
+        } else details_json;
+        const shown_details = RetainedPatches.nested_details(
+            id,
+            name,
+            masked_text.text,
+            masked_details,
+            failed,
+            calls.parent,
+        ) orelse return;
         var item = Item.copy(
             native.gpa,
             .tool_end,
-            &.{ id, masked_text.text, masked_details },
+            &.{ id, masked_text.text, shown_details },
         ) catch |err| return calls.drop(number, err);
         item.flag = failed;
         native.push(item) catch |err| return calls.drop(number, err);
@@ -4123,11 +3999,7 @@ fn push_tool_end(native: *Native, slot: *const Slot, text: []const u8) TurnError
 }
 
 fn copy_tool_end(native: *Native, slot: *const Slot, text: []const u8) Allocator.Error!Item {
-    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-    defer arena_state.deinit();
-    const result = &slot.result;
-    const nested = try nested_patches(arena_state.allocator(), slot.call.id, result.nested);
-    const texts = [_][]const u8{ slot.call.id, text, result.details, nested };
+    const texts = [_][]const u8{ slot.call.id, text, slot.result.details };
     var item = try Item.copy(native.gpa, .tool_end, &texts);
     item.flag = slot.result.is_error;
     return item;
@@ -4890,6 +4762,7 @@ test "agent core: the guide composites C1 and C4 are on when the tools offer cod
 test "agent core: an approval item copies its five texts and frees them when a copy fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, copy_approval, .{});
 }
+
 const HeldReads = struct {
     const COUNT = 4;
     const WAIT: std.Io.Timeout = .{
@@ -5160,7 +5033,8 @@ test "agent core: a history copy failure keeps the nested edit patch in the End"
             stop: *const std.atomic.Value(bool),
         ) Script.StartError!Script.CallId {
             const harness: *Harness = @ptrCast(@alignCast(context));
-            const id = harness.tool_catalog().start_with(name, args, start_options, stop) catch |err|
+            const tools = harness.tool_catalog();
+            const id = tools.start_with(name, args, start_options, stop) catch |err|
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.UnknownTool, error.TooManyCalls => return error.UnknownTool,
@@ -5168,7 +5042,11 @@ test "agent core: a history copy failure keeps the nested edit patch in the End"
             return @fromBackingInt(@backingInt(id));
         }
 
-        fn wait(context: *anyopaque, id: Script.CallId, arena: Allocator) Allocator.Error!Script.Result {
+        fn wait(
+            context: *anyopaque,
+            id: Script.CallId,
+            arena: Allocator,
+        ) Allocator.Error!Script.Result {
             const harness: *Harness = @ptrCast(@alignCast(context));
             const result = try harness.tool_catalog().wait(@fromBackingInt(@backingInt(id)), arena);
             return .{
@@ -5245,21 +5123,154 @@ test "agent core: a history copy failure keeps the nested edit patch in the End"
     native.running = true;
     const wire = native.agent();
     const events_max = 8;
-    const nested = for (0..events_max) |_| {
+    const details = for (0..events_max) |_| {
         const event = wire.next() orelse return error.TestUnexpectedResult;
         if (event == .tool_end) {
             if (std.mem.eql(u8, event.tool_end.call_id, result.call_id)) {
                 try std.testing.expect(!event.tool_end.is_error);
-                break event.tool_end.nested;
+                break event.tool_end.details;
             }
         }
     } else return error.TestUnexpectedResult;
+    const field = "\"nestedCalls\":";
+    const start = std.mem.find(u8, details, field) orelse return error.TestUnexpectedResult;
+    const nested = details[start + field.len ..];
     const expected =
-        \\{"calls":[{"id":"root/with/slashes/1","name":"edit","status":"ok",
+        \\{"calls":[{"arguments":{"path":"owned.txt"},
     ++
-        \\"arguments":{"path":"owned.txt"},"details":{"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"}}],
+        \\"details":{"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"},
     ++
-        \\"complete":true,"omitted":0}
+        \\"id":"root/with/slashes/1","name":"edit","status":"ok"}],
+    ++
+        \\"complete":true,"omitted":0}}
     ;
     try std.testing.expectEqualStrings(expected, nested);
+}
+
+const RETENTION_DESCRIPTOR: Descriptor = .{
+    .id = "fake",
+    .base_url = "http://127.0.0.1",
+    .auth = .bearer,
+    .wire = .chat,
+};
+
+fn retention_test_agent(clock: Clock) Native {
+    return .init(std.testing.allocator, std.testing.io, clock, .{
+        .descriptor = &RETENTION_DESCRIPTOR,
+        .model = "m",
+        .session = "s_test",
+        .parts = .{ .cwd = "/p", .date = "2026-11-21" },
+    });
+}
+
+const RetentionRunFixture = struct {
+    const codemode = @import("../codemode/codemode.zig");
+    const api = @import("../codemode/catalog.zig");
+    const EDIT: codemode.Tool = .{
+        .name = "edit",
+        .description = "",
+        .schema_json = "{}",
+        .effect = .write,
+    };
+    cancel: std.atomic.Value(bool) = .init(false),
+    stop_after_edit: bool,
+
+    fn list(_: *anyopaque) []const codemode.Tool {
+        return &.{EDIT};
+    }
+
+    fn start(
+        _: *anyopaque,
+        name: []const u8,
+        _: []const u8,
+        _: api.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) api.StartError!api.CallId {
+        if (catalog.kind_of(name) != .edit) return error.UnknownTool;
+        return @fromBackingInt(0);
+    }
+
+    fn wait(_: *anyopaque, _: api.CallId, _: Allocator) Allocator.Error!codemode.Result {
+        return .{
+            .text = "child output",
+            .details_json = "{\"patch\":\"exact earlier success\"}",
+        };
+    }
+
+    fn started(_: *anyopaque, _: u32, _: []const u8, _: []const u8) void {}
+
+    fn ended(
+        context: *anyopaque,
+        _: u32,
+        _: []const u8,
+        _: []const u8,
+        _: []const u8,
+        _: bool,
+    ) void {
+        const fixture: *RetentionRunFixture = @ptrCast(@alignCast(context));
+        if (fixture.stop_after_edit) fixture.cancel.store(true, .release);
+    }
+};
+
+// reference: src/agent_core/codemode_retention_test.odin:258
+test "codemode retention: keeps an earlier patch after failure and cancel" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var native = retention_test_agent(clock.clock());
+    defer native.deinit();
+    for ([_]bool{ false, true }) |stop| {
+        var fixture: RetentionRunFixture = .{ .stop_after_edit = stop };
+        const call = "tools.edit{path=\"a\",oldText=\"a\",newText=\"b\"}; ";
+        const script = if (stop)
+            call ++ "while true do end"
+        else
+            call ++ "error(\"later failure\")";
+        const result = try RetentionRunFixture.codemode.run(gpa, arena, .{
+            .context = &fixture,
+            .vtable = &.{
+                .list = RetentionRunFixture.list,
+                .start = RetentionRunFixture.start,
+                .wait = RetentionRunFixture.wait,
+            },
+        }, script, .{
+            .stop = &fixture.cancel,
+            .parent_call_id = "p",
+            .observer = .{
+                .context = &fixture,
+                .started = RetentionRunFixture.started,
+                .ended = RetentionRunFixture.ended,
+            },
+        });
+        var slot: Slot = .{
+            .arena = .init(gpa),
+            .call = .{ .id = "p", .name = "codemode", .args_json = "" },
+            .result = .{
+                .text = result.text,
+                .details = try result.patch_coverage.append_to(
+                    arena,
+                    "p",
+                    result.text,
+                    result.details_json,
+                    result.failed,
+                ),
+                .nested = result.nested,
+                .is_error = result.failed,
+            },
+        };
+        defer slot.arena.deinit();
+        try push_tool_end(&native, &slot, result.text);
+        try testing.expectEqual(1, native.queue.items.len);
+        const end = native.queue.items[0].output().tool_end;
+        try testing.expect(end.is_error);
+        const exact_patch = "\"patch\":\"exact earlier success\"";
+        try testing.expect(std.mem.find(u8, end.details, exact_patch) != null);
+        try testing.expect(std.mem.find(u8, end.details, "\"complete\":true") != null);
+        const message = if (stop) "cancelled" else "later failure";
+        try testing.expect(std.mem.find(u8, end.output, message) != null);
+        native.clear_queue();
+    }
 }

@@ -4105,3 +4105,272 @@ test "spec tests: a tests{} and a bash call on another thread race the start 200
     project.tool.spec.join(testing.io);
     try testing.expect(!racer.failed.load(.monotonic));
 }
+const ReferenceProject = struct {
+    memory: std.heap.ArenaAllocator,
+    fixture: testing.TmpDir,
+    clock: FakeClock = .{ .wall = 5 },
+    harness: Harness,
+    gate: PolicyGate,
+    set: mcp.tools.Set,
+    session: SessionCatalog,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn init(project: *ReferenceProject, mode: @import("../policy/layers.zig").Mode) !void {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        project.memory = .init(gpa);
+        errdefer project.memory.deinit();
+        project.fixture = testing.tmpDir(.{});
+        errdefer project.fixture.cleanup();
+        const arena = project.memory.allocator();
+        // Keep missing-file guesses inside this synthetic tree, not the build checkout.
+        try project.fixture.dir.createDirPath(io, ".git");
+        try project.fixture.dir.createDirPath(io, "home");
+        try project.fixture.dir.createDirPath(io, "repo");
+        const root = try project.fixture.dir.realPathFileAlloc(io, "repo", arena);
+        const home = try project.fixture.dir.realPathFileAlloc(io, "home", arena);
+        const spill = try std.fs.path.join(arena, &.{ home, "spill" });
+        const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+        var policy = try Policy.load(gpa, &.{}, .{
+            .workspace = root,
+            .project = root,
+            .home = home,
+        });
+        policy.mode = mode;
+        project.clock = .{ .wall = 5 };
+        project.gate = .init(gpa, io, policy, .main, project.clock.clock());
+        errdefer project.gate.deinit();
+        try project.harness.init(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = project.clock.clock(),
+            .guard = guard,
+            .profiles = &.{null},
+            .root = root,
+            .home = home,
+            .env = &.{"PATH=/opt/homebrew/bin:/usr/bin:/bin"},
+            .spill_dir = spill,
+            .bash = "/bin/bash",
+        });
+        errdefer project.harness.deinit();
+        project.set = try .build(arena, harness_tools.of(&project.harness), &.{});
+        project.stop = .init(false);
+    }
+
+    fn start(project: *ReferenceProject) !void {
+        const arena = project.memory.allocator();
+        const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
+        const home = try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena);
+        var config: checks_config.Config = .{};
+        const checks_path = try std.fs.path.join(arena, &.{ root, ".ymir/checks.json" });
+        if (Io.Dir.cwd().access(testing.io, checks_path, .{})) |_| {
+            config = .{ .io = testing.io, .files = try arena.dupe([]const u8, &.{checks_path}) };
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        try project.session.start(.{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .clock = project.clock.clock(),
+            .harness = &project.harness,
+            .mcp_set = &project.set,
+            .gate = project.gate.agent_gate(),
+            .root = root,
+            .grammar_root = try std.fs.path.join(arena, &.{ home, "grammars" }),
+            .env = &.{"PATH=/opt/homebrew/bin:/usr/bin:/bin"},
+            .path_env = "/opt/homebrew/bin:/usr/bin:/bin",
+            .guard = .{ .kind = .passthrough, .available = false },
+            .session = "s_reference",
+            .policy = &project.gate,
+            .checks = config,
+        });
+    }
+
+    fn deinit(project: *ReferenceProject) void {
+        project.harness.deinit();
+        project.gate.deinit();
+        project.fixture.cleanup();
+        project.memory.deinit();
+    }
+
+    fn write(project: *ReferenceProject, path: []const u8, data: []const u8) !void {
+        const arena = project.memory.allocator();
+        const target = try std.fs.path.join(arena, &.{ "repo", path });
+        if (std.fs.path.dirname(target)) |parent| {
+            try project.fixture.dir.createDirPath(testing.io, parent);
+        }
+        try project.fixture.dir.writeFile(testing.io, .{ .sub_path = target, .data = data });
+    }
+
+    fn read(project: *ReferenceProject, path: []const u8) ![]const u8 {
+        const arena = project.memory.allocator();
+        const target = try std.fs.path.join(arena, &.{ "repo", path });
+        const BYTES_MAX = 2 * 1024 * 1024;
+        return project.fixture.dir.readFileAlloc(testing.io, target, arena, .limited(BYTES_MAX));
+    }
+
+    fn run(
+        project: *ReferenceProject,
+        id: []const u8,
+        code: []const u8,
+        explicit_language: bool,
+    ) !tools_module.Result {
+        const arena = project.memory.allocator();
+        const args = if (explicit_language)
+            try std.json.Stringify.valueAlloc(arena, .{ .language = "lua", .code = code }, .{})
+        else
+            try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{});
+        return project.session.tools().run(arena, .{
+            .id = id,
+            .name = "codemode",
+            .args_json = args,
+        }, &project.stop);
+    }
+};
+
+fn reference_contains(actual: []const u8, expected: []const u8) !void {
+    if (std.mem.find(u8, actual, expected) == null) {
+        std.debug.print("Expected fragment:\n{s}\nActual text:\n{s}\n", .{ expected, actual });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn reference_success(result: tools_module.Result, expected: []const u8) !void {
+    try reference_contains(result.text, expected);
+    try testing.expect(!result.is_error);
+}
+fn reference_finite_corpus(index: ?usize) !void {
+    const cases = [_]struct { code: []const u8, edited: bool = false }{
+        .{ .code = "local a=tools.read{path='input.txt'}; " ++
+            "local b=tools.grep{pattern='alpha',path='input.txt'}; " ++
+            "assert(string.find(a,'alpha',1,true)); assert(string.find(b,'alpha',1,true)); " ++
+            "return 'ok'" },
+        .{ .code = "local v=json.decode('[{\"n\":2},{\"n\":3}]'); " ++
+            "local n=0; for _,x in ipairs(v) do n=n+x.n end; assert(n==5); return 'ok'" },
+        .{
+            .code = "local s=tools.read{path='input.txt'}; " ++
+                "if string.find(s,'alpha',1,true) then " ++
+                "tools.edit{path='input.txt',oldText='alpha',newText='ALPHA'} end; return 'ok'",
+            .edited = true,
+        },
+        .{ .code = "local ok=pcall(function() tools.read{path='absent.txt'} end); " ++
+            "assert(not ok); return 'ok'" },
+    };
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.start();
+    defer project.session.deinit();
+    for (cases, 0..) |case, case_index| {
+        if (index) |selected| {
+            if (selected != case_index) continue;
+        }
+        try project.write("input.txt", "alpha\nbeta\n");
+        const result = try project.run("corpus", case.code, false);
+        try testing.expectEqualStrings("ok", result.text);
+        try testing.expect(!result.is_error);
+        try testing.expectEqualStrings(
+            if (case.edited) "ALPHA\nbeta\n" else "alpha\nbeta\n",
+            try project.read("input.txt"),
+        );
+        try testing.expectError(error.FileNotFound, project.read("absent.txt"));
+    }
+}
+
+// reference: src/agent_core/codemode_navigation_test.odin:15
+test "codemode reference: missing read path spelling" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/gui/app_md_view.odin", "package gui\n");
+    try project.start();
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
+    const missing = "src/gui/app_md_source.odin";
+    for ([_]bool{ false, true }) |absolute| {
+        const entered = if (absolute)
+            try std.fs.path.join(arena, &.{ root, "./" ++ missing })
+        else
+            "./" ++ missing;
+        const quoted = try std.json.Stringify.valueAlloc(arena, entered, .{});
+        for ([_][]const u8{ "false", "true" }) |structured| {
+            const code = try arena.print(
+                "text(tools.read{{path=\"src/gui/app_md_view.odin\"}}); " ++
+                    "tools.read({{path={s}}},{{structured={s}}}); " ++
+                    "tools.read{{path=\"never.odin\"}}",
+                .{ quoted, structured },
+            );
+            const result = try project.run("read-missing", code, false);
+            try testing.expect(result.is_error);
+            try reference_contains(result.text, "cannot read " ++ missing ++ ": ");
+            try reference_contains(result.text, "Nearest folder that exists: src/gui.");
+            try reference_contains(result.text, "Close names there: app_md_view.odin");
+            try reference_contains(result.text, "\nsummary: call 2 failed (line 1): read " ++
+                missing ++ "; 1 ok (1 read-only); 0 not run\ncalls[1]{n,status,tool,arg:raw}:" ++
+                "\n  3,failed,read,never.odin");
+            if (!absolute) try testing.expect(std.mem.find(u8, result.text, root) == null);
+        }
+    }
+    const path = try std.fs.path.join(arena, &.{ root, "src/gui/app_md_view.odin" });
+    const quoted = try std.json.Stringify.valueAlloc(arena, path, .{});
+    const code = try arena.print(
+        "text(tools.read({{path={s}, outline=true}},{{structured=true}}).path)",
+        .{quoted},
+    );
+    const result = try project.run("read-outline", code, false);
+    const got = std.mem.trim(u8, result.text, " \t\r\n");
+    try testing.expectEqualStrings("src/gui/app_md_view.odin", got);
+    try testing.expect(!result.is_error);
+}
+
+// reference: src/agent_core/tool_catalog_test.odin:232
+test "codemode reference: structured scout tree" {
+    var project: ReferenceProject = undefined;
+    try project.init(.read_only);
+    defer project.deinit();
+    try project.write("src/visible.py", "def visible(): pass\n");
+    try project.start();
+    defer project.session.deinit();
+    const code = "\n\tlocal r=tools.scout({path='src',mode='tree'}, {structured=true})\n" ++
+        "\tassert(type(r.items)=='table' and #r.items==1)\n" ++
+        "\tassert(r.items[1].path=='visible.py' and type(r.text)=='string')\n" ++
+        "\treturn 'structured scout without a format argument'\n" ++
+        "\t";
+    const result = try project.run("scout-structured", code, false);
+    try reference_success(result, "structured scout without a format argument");
+}
+
+// reference: src/agent_core/tool_catalog_test.odin:219
+test "codemode reference: removed explore tool" {
+    var project: ReferenceProject = undefined;
+    try project.init(.read_only);
+    defer project.deinit();
+    try project.start();
+    defer project.session.deinit();
+    const direct = project.session.tools().run(project.memory.allocator(), .{
+        .id = "",
+        .name = "explore",
+        .args_json = "{}",
+    }, &project.stop);
+    try reference_contains(direct.text, "no tool");
+    try testing.expect(direct.is_error);
+    const nested = try project.run("removed-explore", "return tools.explore{}", false);
+    try testing.expect(nested.is_error);
+}
+
+// reference: src/agent_core/codemode_test.odin:100
+test "codemode reference: finite corpus read and grep" {
+    try reference_finite_corpus(0);
+}
+
+// reference: src/agent_core/codemode_test.odin:104
+test "codemode reference: finite corpus JSON" {
+    try reference_finite_corpus(1);
+}
+
+// reference: src/agent_core/codemode_test.odin:112
+test "codemode reference: finite corpus caught failure" {
+    try reference_finite_corpus(3);
+}

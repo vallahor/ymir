@@ -611,6 +611,7 @@ fn run_script(
         .stop = stop,
         .steered = call.steered,
         .observer = call.observer,
+        .parent_call_id = call.id,
         .io = tool.io,
         .prerun = codemode.Prerun.bind(tool.prerun, call.id),
         .gate = .{
@@ -692,7 +693,7 @@ fn result_with_details(
     return .{
         .text = text,
         .is_error = result.failed,
-        .details = details,
+        .details = try result.patch_coverage.append_to(arena, id, text, details, result.failed),
         .nested = result.nested,
     };
 }
