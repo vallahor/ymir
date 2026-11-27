@@ -1143,3 +1143,36 @@ test "scout display: use aliases in Lua call roots before escaping" {
     const pattern = "pattern=\"/outside/quo\\\"ted\\\\root/file\\\"with\\\\tab\\t.zig\"";
     try testing.expect(std.mem.find(u8, rendered, pattern) != null);
 }
+
+// reference: src/harness/scout_occurrence_render_test.odin:30
+test "scout reference: render an orient directory once" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const Fixture = struct {
+        queries: []const struct {
+            id: []const u8,
+            op: Op,
+            status: packet_module.Status,
+            groups: []const struct { path: []const u8, kind: @import("tree.zig").Kind },
+        },
+    };
+    const input = try std.json.parseFromSliceLeaky(
+        Fixture,
+        arena,
+        @embedFile("testdata/orient-directory.json"),
+        .{},
+    );
+    try std.testing.expectEqual(2, input.queries.len);
+    var packet: Packet = .{};
+    for (input.queries) |q| {
+        try std.testing.expect(q.groups.len <= 3);
+        var result: QueryResult = .{ .id = q.id, .op = q.op, .status = q.status };
+        for (q.groups) |g| try result.groups.append(arena, .{ .path = g.path, .kind = g.kind });
+        try packet.queries.append(arena, result);
+    }
+    try std.testing.expectEqualStrings(
+        "o (orient): ok\n  src/c/\n    a.odin\n    b.odin\none (files): ok\n  src/c/a.odin\n",
+        try render(arena, &packet, .null),
+    );
+}
