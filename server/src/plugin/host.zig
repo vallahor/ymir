@@ -1143,6 +1143,18 @@ pub fn has_context_hook(host: *Host, hook: ContextHook) bool {
     return false;
 }
 
+/// An active provider or context plugin owns the answer; do not ask it to fill an empty stop.
+pub fn owns_answer(host: *Host, provider: []const u8) bool {
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    for (host.registry.entries) |entry| switch (entry.descriptor) {
+        .provider => |registered| if (std.mem.eql(u8, registered.id, provider)) return true,
+        .context => return true,
+        .tool, .command, .limit => {},
+    };
+    return false;
+}
+
 /// Invokes the phase in plugin id order. On success, `text` is the joined note.
 pub fn fold_context(
     host: *Host,

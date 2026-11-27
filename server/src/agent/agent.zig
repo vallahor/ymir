@@ -2375,9 +2375,11 @@ fn request_answer(
                 }
             }
             const blocks = mapped_blocks orelse try collect.blocks(arena);
-            if (blocks.len > 0) {
-                try native.history.append(.{ .role = .assistant, .blocks = blocks });
-                appended_answer = true;
+            try native.history.append(.{ .role = .assistant, .blocks = blocks });
+            appended_answer = true;
+            if (collect.call_count == 0 and !collect.started) {
+                try native.push(.{ .kind = .message_start });
+                collect.started = true;
             }
             if (collect.early) {
                 // The answer ends after its streamed run, not before its tool batch.
@@ -3976,6 +3978,12 @@ const Collect = struct {
             return .{ .continuation = .{ .reason = .broken, .progress = progress } };
         }
         if (collect.call_count == 0 and !progress) {
+            // An active provider or context plugin can end with no text.
+            // See src/agent_core/agent_core.odin:1313,1716-1717.
+            const native = collect.native;
+            if (native.fold_plugins) |host| {
+                if (host.owns_answer(native.config.descriptor.id)) return .{ .batch = 0 };
+            }
             return .{ .continuation = .{ .reason = .empty, .progress = false } };
         }
         return .{ .batch = collect.call_count };
