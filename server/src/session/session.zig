@@ -207,7 +207,10 @@ pub const Writer = struct {
         assert(params.type.durable());
         var event = params;
         writer.db.begin_immediate() catch return error.Store;
-        errdefer writer.db.rollback();
+        // `commit` ends the transaction and leaves the connection lock also when it fails:
+        // the rollback runs only before it, so the lock is left once (a second leave aborts).
+        var in_transaction = true;
+        errdefer if (in_transaction) writer.db.rollback();
         // Another writer cannot hold the lock, but a seq past `last_seq` (a file changed
         // while no runner held it) must not break the insert: after a failed insert the
         // table's last seq is read, and the insert goes on after it once.
@@ -247,6 +250,7 @@ pub const Writer = struct {
             codec.encode(&writer.scratch.writer, item) catch return error.Store;
             writer.insert_item(seq, item.id, item.kind) catch return error.Store;
         }
+        in_transaction = false;
         writer.db.commit() catch return error.Store;
         writer.last_seq = seq;
         return seq;
