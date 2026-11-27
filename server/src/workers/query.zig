@@ -1756,8 +1756,8 @@ test "query map: rules 17: limit at its max" {
     try expect_good(GOOD[16]);
 }
 
-/// project.db and planner.db files with the run and step columns that `run` reads for the
-/// caller's step; the session database is in memory.
+/// project.db and planner.db files with the run, plan and step columns that `run` reads for the
+/// caller's plan and step; the session database is in memory.
 const TestPlace = struct {
     tmp: testing.TmpDir,
     project: sqlite.Db,
@@ -1782,7 +1782,8 @@ const TestPlace = struct {
             0,
         ), .read_write_create);
         errdefer fixture.planner.close();
-        try fixture.planner.exec("CREATE TABLE step (plan, n, who, state)");
+        try fixture.planner.exec("CREATE TABLE step (plan, n, who, state);" ++
+            "CREATE TABLE plan (id, cwd, session, state, updated)");
     }
 
     fn deinit(fixture: *TestPlace) void {
