@@ -510,3 +510,38 @@ test "codemode retention: missing source and unfinished calls" {
     try testing.expectEqual(false, (try test_field(envelope, "complete")).bool);
     try testing.expect(test_has(details, "\"omitted\":3"));
 }
+
+// reference: src/agent_core/codemode_retention_test.odin:102
+test "codemode retention: parent frame budget and oversized base" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const parent = "parent\"\x01雪";
+    const original = "{\"calls\":2,\"ms\":3}";
+    for ([_]isize{ 0, 20, 180, 500, -1 }) |spare| {
+        var patches: RetainedPatches = .empty;
+        try test_patch(&patches, arena, parent, 1, .edit, "a", "first", false);
+        try test_patch(&patches, arena, parent, 2, .edit, "b", "second", false);
+        const base_len = frame_bytes(parent, "codemode", "", true, "") + original.len;
+        const padding: usize = @intCast(@as(isize, @intCast(FRAME_BYTES_MAX - base_len)) - spare);
+        const text = try test_repeat(arena, "x", padding);
+        const coverage = try patches.finish(arena);
+        const details = try coverage.append_to(arena, parent, text, original, true);
+        const frame_len = frame_bytes(parent, "codemode", text, true, "") + details.len;
+        if (spare < 0) {
+            try testing.expectEqual(FRAME_BYTES_MAX + 1, frame_len);
+            try testing.expectEqualStrings(original, details);
+        } else {
+            try testing.expect(frame_len <= FRAME_BYTES_MAX);
+            if (spare <= 20) try testing.expectEqualStrings(original, details);
+            if (spare == 180) {
+                try testing.expect(test_has(details, "\"complete\":false"));
+                try testing.expect(!test_has(details, "\"patch\":\"second\""));
+            }
+            if (spare == 500) try testing.expect(test_has(details, "\"patch\":\"second\""));
+        }
+        const frame = try test_frame(arena, parent, "codemode", text, details, true, "");
+        const decoded = try test_decode(arena, frame);
+        try testing.expectEqual(true, (try test_field(decoded, "isError")).bool);
+    }
+}
