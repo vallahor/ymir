@@ -3753,3 +3753,51 @@ test "scout reference: orientation, targeted read and watch stop" {
         try expect_contains(missing.text, "non-symlink");
     }
 }
+
+// reference: src/harness/scout_query_test.odin:9
+test "scout reference: composed query" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = &.{File{
+        .path = "src/fixture.odin",
+        .data = "package fixture\nalpha :: proc() {\n marker := 11\n _ = marker\n}\n" ++
+            @as([80]u8, @splat('\n')) ++ "omega :: proc() {\n marker := 29\n _ = marker\n}\n",
+    }};
+    var fixture: Fixture = undefined;
+    fixture.init(files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const request = "{\"json\":true,\"path\":\"src\",\"queries\":[" ++
+        "{\"id\":\"map\",\"op\":\"orient\"}," ++
+        "{\"id\":\"a\",\"op\":\"symbols\",\"symbol\":\"alpha\"}," ++
+        "{\"id\":\"body\",\"op\":\"body\",\"from\":\"a\"}," ++
+        "{\"id\":\"z\",\"op\":\"body\",\"symbol\":\"omega\"}," ++
+        "{\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"marker\"}],\"view\":\"full\"}";
+    const reply = try fixture.scout.call(arena, request, false);
+    try testing.expect(!reply.failed);
+    const packet = try decode_packet(arena, reply.text);
+    const queries = try elements(try packet_field(packet, "queries"));
+    try testing.expectEqual(5, queries.len);
+    const expected = [_][]const u8{
+        "marker := 11", "marker := 29", "\"coverage\":\"text", "\"retention\"",
+    };
+    for (expected) |s|
+        try expect_contains(reply.text, s);
+    try testing.expectEqual(2, (try elements(try packet_field(
+        try packet_field(packet, "collection"),
+        "ranges",
+    ))).len);
+    const indices = [_]usize{ 2, 3 };
+    const markers = [_][]const u8{ "marker := 11", "marker := 29" };
+    for (indices, [_]i64{ 2, 86 }, [_]i64{ 5, 89 }, markers) |index, first, last, marker| {
+        const groups = try elements(try packet_field(try item_at(queries, index), "groups"));
+        const ranges = try elements(try packet_field(try item_at(groups, 0), "ranges"));
+        const span = try item_at(ranges, 0);
+        try testing.expectEqual(Value{ .integer = first }, try packet_field(span, "first"));
+        try testing.expectEqual(Value{ .integer = last }, try packet_field(span, "last"));
+        const source = try packet_field(span, "text");
+        try testing.expect(source == .string);
+        try expect_contains(source.string, marker);
+    }
+}
