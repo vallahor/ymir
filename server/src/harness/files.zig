@@ -286,9 +286,8 @@ fn oversized_read(
         "..., offset=N, limit=M}}", .{ shown_path, size, RAW_BYTES_MAX });
 }
 
-/// Where a raw page starts: its first line and, when not 0, the byte where that line starts (the
-/// `next_byte` of the page before), so the read skips no lines.
-const PageStart = struct { first: u64, byte: u64 };
+/// A page starts at a line, or at the byte given by the page before it.
+const PageStart = struct { first: u64, byte: ?u64 = null };
 
 /// Show a path without changing the bytes read from it.
 pub fn display_read(
@@ -303,10 +302,108 @@ pub fn display_read(
     return display(context, full);
 }
 
-/// A raw page: the whole lines from line `first`, at most `limit` lines and RAW_PAGE_BYTES_MAX
-/// bytes, as the file holds them (line ends included). The details name the page's first and
-/// last line and, while the file goes on, `next` and `next_byte`: the first line of the next
-/// page and the byte where it starts. The file is read as a stream, so its size has no limit.
+const RawPage = struct {
+    last: u64,
+    total: ?u64,
+    byte_after: u64,
+    content: []const u8,
+    at_end: bool,
+    added_line_end: bool,
+
+    fn text(page: RawPage, arena: std.mem.Allocator, first: u64) error{OutOfMemory}![]const u8 {
+        if (page.total) |total| return arena.print("{d} {d} {d} {d}\n{s}", .{
+            first, page.last, total, page.byte_after, page.content,
+        });
+        return arena.print("{d} {d} -1 {d}\n{s}", .{
+            first, page.last, page.byte_after, page.content,
+        });
+    }
+};
+
+const RawPageError = error{ OutOfMemory, ReadFailed, LineTooLong, BinaryFile };
+const RAW_SCAN_BYTES_MAX = std.math.maxInt(i64);
+
+// reference: src/harness/read.odin:18
+// A read without a starting byte counts to EOF; a byte continuation stops at the page end.
+fn scan_raw_page(
+    arena: std.mem.Allocator,
+    reader: *Io.Reader,
+    chunk: []u8,
+    start: PageStart,
+    limit: u32,
+) RawPageError!RawPage {
+    assert(start.first >= 1);
+    assert(limit >= 1);
+    assert(chunk.len > 0);
+    var content: std.ArrayList(u8) = .empty;
+    var base: u64 = start.byte orelse 0;
+    var line_count = if (start.byte != null) start.first - 1 else 0;
+    var last = start.first - 1;
+    var byte_after = base;
+    var kept_start: usize = 0;
+    var scan_left: u64 = RAW_SCAN_BYTES_MAX;
+    var seen_line_bytes = false;
+    var full = false;
+    var at_end = false;
+    var total: ?u64 = null;
+    var added_line_end = false;
+    scan: while (scan_left > 0) {
+        const want: usize = @intCast(@min(scan_left, chunk.len));
+        const count = try reader.readSliceShort(chunk[0..want]);
+        const bytes = chunk[0..count];
+        const seen = base - (start.byte orelse 0);
+        const prefix = bytes[0..@min(bytes.len, READ_BINARY_PROBE -| seen)];
+        if (std.mem.findScalar(u8, prefix, 0) != null) return error.BinaryFile;
+        const eof = count < want;
+        var pos: usize = 0;
+        while (pos < count or (eof and seen_line_bytes)) {
+            const end = pos + (std.mem.findScalar(u8, bytes[pos..], '\n') orelse count - pos);
+            const part = bytes[pos..end];
+            const line = line_count + 1;
+            var keep = !full and line >= start.first and line - start.first < limit;
+            if (keep and part.len + 1 > RAW_PAGE_BYTES_MAX - content.items.len) {
+                if (line == start.first) return error.LineTooLong;
+                content.shrinkRetainingCapacity(kept_start);
+                full = true;
+                keep = false;
+                if (start.byte != null) break :scan;
+            }
+            if (keep) try content.appendSlice(arena, part);
+            seen_line_bytes = seen_line_bytes or part.len > 0;
+            if (end == count and (!eof or !seen_line_bytes)) break;
+            line_count = line;
+            if (keep) {
+                try content.append(arena, '\n');
+                last = line;
+                byte_after = base + @min(end + 1, count);
+                added_line_end = end == count;
+            }
+            kept_start = content.items.len;
+            seen_line_bytes = false;
+            pos = end + 1;
+            if (start.byte != null and line >= start.first and line - start.first + 1 >= limit) {
+                at_end = eof and pos >= count;
+                break :scan;
+            }
+        }
+        if (eof) {
+            at_end = last == line_count or line_count < start.first;
+            total = line_count;
+            break;
+        }
+        scan_left -= count;
+        base += count;
+    } else return error.ReadFailed;
+    return .{
+        .last = last,
+        .total = total,
+        .byte_after = byte_after,
+        .content = content.items,
+        .at_end = at_end,
+        .added_line_end = added_line_end,
+    };
+}
+
 fn read_raw_page(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -316,78 +413,27 @@ fn read_raw_page(
     limit: u32,
     structured: bool,
 ) error{OutOfMemory}!Result {
-    const first = start.first;
-    assert(first >= 1);
-    assert(limit >= 1);
     const shown_path = try display_read(arena, context, full);
-    var buffer: [RAW_PAGE_BUFFER_BYTES]u8 = undefined;
-    var file_reader = file.reader(context.io, &buffer);
-    const reader = &file_reader.interface;
-    var byte: u64 = start.byte;
-    if (byte > 0) {
-        file_reader.seekTo(byte) catch return page_failed(arena, shown_path, null);
-    } else {
-        // The lines before the page; the end of the file ends the loop.
-        var line: u64 = 1;
-        while (line < first) : (line += 1) {
-            byte += reader.discardDelimiterInclusive('\n') catch |err| switch (err) {
-                error.EndOfStream => break,
-                error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
-            };
-        }
+    var chunk: [RAW_PAGE_BUFFER_BYTES]u8 = undefined;
+    var file_reader = file.reader(context.io, &.{});
+    if (start.byte) |byte| {
+        if (byte > 0) file_reader.seekTo(byte) catch return page_failed(arena, shown_path, null);
     }
-    var content: std.Io.Writer.Allocating = .init(arena);
-    var count: u32 = 0;
-    var at_end = false;
-    while (count < limit) {
-        _ = reader.peekByte() catch |err| switch (err) {
-            error.EndOfStream => {
-                at_end = true;
-                break;
-            },
+    const page = scan_raw_page(arena, &file_reader.interface, &chunk, start, limit) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
             error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
+            error.BinaryFile => return fail(arena, "{s} is a binary file", .{shown_path}),
+            error.LineTooLong => return fail(
+                arena,
+                "{s}: line {d} is over the {d} bytes of a page",
+                .{ shown_path, start.first, RAW_PAGE_BYTES_MAX },
+            ),
         };
-        const kept = content.written().len;
-        const room = RAW_PAGE_BYTES_MAX -| kept;
-        _ = reader.streamDelimiterLimit(
-            &content.writer,
-            '\n',
-            .limited(room),
-        ) catch |err| switch (err) {
-            error.StreamTooLong => {
-                if (count == 0) return fail(
-                    arena,
-                    "{s}: line {d} is over the {d} bytes of a page",
-                    .{ shown_path, first, RAW_PAGE_BYTES_MAX },
-                );
-                // The line goes to the next page.
-                content.shrinkRetainingCapacity(kept);
-                break;
-            },
-            error.WriteFailed => return error.OutOfMemory,
-            error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
-        };
-        count += 1;
-        _ = reader.takeByte() catch |err| switch (err) {
-            error.EndOfStream => {
-                at_end = true;
-                break;
-            },
-            error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
-        };
-        content.writer.writeByte('\n') catch return error.OutOfMemory;
-    }
-    if (!at_end) {
-        if (reader.peekByte()) |_| {} else |err| switch (err) {
-            error.EndOfStream => at_end = true,
-            error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
-        }
-    }
-    const bytes = content.written();
-    if (first == 1 and try is_binary(arena, bytes))
+    const exact = page.content[0 .. page.content.len - @intFromBool(page.added_line_end)];
+    if (start.first == 1 and try is_binary(arena, exact))
         return fail(arena, "{s} is a binary file", .{shown_path});
-    const last = first + count - 1;
-    const Page = struct {
+    const Details = struct {
         path: []const u8,
         content: []const u8,
         first: u64,
@@ -395,22 +441,15 @@ fn read_raw_page(
         next: ?u64,
         next_byte: ?u64,
     };
-    const page: Page = .{
+    const details = if (!structured) "" else std.json.Stringify.valueAlloc(arena, Details{
         .path = shown_path,
-        .content = bytes,
-        .first = first,
-        .last = last,
-        .next = if (at_end) null else last + 1,
-        .next_byte = if (at_end) null else byte + bytes.len,
-    };
-    const details = if (!structured) "" else std.json.Stringify.valueAlloc(
-        arena,
-        page,
-        .{ .emit_null_optional_fields = false },
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    return .{ .text = bytes, .details_json = details };
+        .content = exact,
+        .first = start.first,
+        .last = page.last,
+        .next = if (page.at_end) null else page.last + 1,
+        .next_byte = if (page.at_end) null else page.byte_after,
+    }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
+    return .{ .text = try page.text(arena, start.first), .details_json = details };
 }
 
 /// The failure of a raw page whose read failed.
@@ -912,15 +951,17 @@ pub fn read(
     if (raw) {
         if (args.int("offset")) |offset| {
             const first: u64 = if (offset < 1) 1 else @intCast(offset);
-            const byte = args.int("byte") orelse 0;
-            const start: u64 = if (byte < 1) 0 else @intCast(byte);
+            const start: ?u64 = if (args.get("byte") != null)
+                @intCast(@max(0, args.int("byte") orelse 0))
+            else
+                null;
             return read_raw_page(
                 arena,
                 context,
                 full,
                 file,
                 .{ .first = first, .byte = start },
-                count_arg(args, "limit", RAW_PAGE_LINES_MAX, RAW_PAGE_LINES_MAX),
+                count_arg(args, "limit", READ_LINES_MAX, RAW_PAGE_LINES_MAX),
                 structured,
             );
         }
@@ -4079,6 +4120,61 @@ test "harness files: a ranged folder read keeps the folder refusal" {
         "or find{pattern=\"dir/**/*.ext\"}", root.text);
 }
 
+// reference: src/harness/bounded_read_test.odin:160
+test "harness reference: raw page text has exact line and byte boundaries" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("fixture", "a\r\n\nb\nlast");
+    const cases = [_]struct { request: []const u8, expected: []const u8 }{
+        .{
+            .request = "{\"path\":\"fixture\",\"raw\":true,\"offset\":2,\"limit\":3}",
+            .expected = "2 4 4 10\n\nb\nlast\n",
+        },
+        .{
+            .request = "{\"path\":\"fixture\",\"raw\":true,\"offset\":3,\"limit\":1,\"byte\":4}",
+            .expected = "3 3 -1 6\nb\n",
+        },
+        .{
+            .request = "{\"path\":\"fixture\",\"raw\":true,\"offset\":4,\"limit\":10,\"byte\":6}",
+            .expected = "4 4 4 10\nlast\n",
+        },
+    };
+    for (cases) |case| {
+        const page = try fixture.call(read, case.request, false);
+        try testing.expectEqualStrings(case.expected, page.text);
+    }
+    const arena = fixture.arena_state.allocator();
+    const line_count = 15_000;
+    const line_bytes = 100;
+    const whole_bytes_max = 1 << 20;
+    const page_bytes_max = whole_bytes_max - 64;
+    const per = @divFloor(page_bytes_max, line_bytes);
+    const data = try arena.alloc(u8, line_count * line_bytes);
+    @memset(data, 'x');
+    for (0..line_count) |index| data[(index + 1) * line_bytes - 1] = '\n';
+    try fixture.put("fixture", data);
+    const large = try fixture.call(
+        read,
+        "{\"path\":\"fixture\",\"raw\":true,\"offset\":1,\"limit\":1073741824}",
+        false,
+    );
+    const header = try arena.print("1 {d} 15000 {d}\n", .{ per, per * line_bytes });
+    try testing.expect(std.mem.startsWith(u8, large.text, header));
+    try testing.expect(large.text.len <= whole_bytes_max);
+    const line = try arena.alloc(u8, whole_bytes_max);
+    @memset(line, 'y');
+    try fixture.put("fixture", line);
+    const over = try fixture.call(
+        read,
+        "{\"path\":\"fixture\",\"raw\":true,\"offset\":1,\"limit\":10}",
+        false,
+    );
+    try testing.expect(over.failed);
+    try testing.expect(std.mem.find(u8, over.text, "line 1 is over") != null);
+}
+
+// reference: src/harness/read.odin:18
 test "harness files: a raw read with offset gives a page of whole lines and the next page's line" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -4089,7 +4185,7 @@ test "harness files: a raw read with offset gives a page of whole lines and the 
         "{\"path\":\"a.txt\",\"raw\":true,\"offset\":1,\"limit\":2}",
         true,
     );
-    try testing.expectEqualStrings("one\r\ntwo\n", first.text);
+    try testing.expectEqualStrings("1 2 3 9\none\r\ntwo\n", first.text);
     try testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"one\\r\\ntwo\\n\"," ++
         "\"first\":1,\"last\":2,\"next\":3,\"next_byte\":9}", first.details_json);
     // The last page has no next; byte starts the page there with no skipped lines.
@@ -4143,13 +4239,17 @@ test "harness files: a raw read with offset gives a page of whole lines and the 
         "{\"path\":\"big.txt\",\"raw\":true,\"offset\":1}",
         false,
     );
-    try testing.expectEqual(half.len + 1, big_first.text.len);
+    const first_header = try arena.print("1 1 2 {d}\n", .{half.len + 1});
+    try testing.expect(std.mem.startsWith(u8, big_first.text, first_header));
+    try testing.expectEqual(first_header.len + half.len + 1, big_first.text.len);
     const big_second = try fixture.call(
         read,
         "{\"path\":\"big.txt\",\"raw\":true,\"offset\":2}",
         true,
     );
-    try testing.expectEqual(half.len + 1, big_second.text.len);
+    const second_header = try arena.print("2 2 2 {d}\n", .{2 * (half.len + 1)});
+    try testing.expect(std.mem.startsWith(u8, big_second.text, second_header));
+    try testing.expectEqual(second_header.len + half.len + 1, big_second.text.len);
     try testing.expect(std.mem.endsWith(u8, big_second.details_json, "\"first\":2,\"last\":2}"));
     // One line over the page bytes, a binary file and a missing file fail.
     const long = try arena.alloc(u8, RAW_PAGE_BYTES_MAX + 1);
@@ -4183,7 +4283,7 @@ test "harness files: a raw read with offset gives a page of whole lines and the 
             "{\"path\":\"long2.txt\",\"raw\":true,\"offset\":1}",
             structured,
         );
-        try testing.expectEqualStrings("a\n", before.text);
+        try testing.expectEqualStrings("1 1 2 2\na\n", before.text);
     }
     // A line that fills the page with its line end fits.
     const full = try arena.alloc(u8, RAW_PAGE_BYTES_MAX - 1);
@@ -4191,7 +4291,9 @@ test "harness files: a raw read with offset gives a page of whole lines and the 
     try fixture.put("full.txt", try std.mem.concat(arena, u8, &.{ full, "\n" }));
     const fits = try fixture.call(read, "{\"path\":\"full.txt\",\"raw\":true,\"offset\":1}", false);
     try testing.expect(!fits.failed);
-    try testing.expectEqual(RAW_PAGE_BYTES_MAX, fits.text.len);
+    const full_header = try arena.print("1 1 1 {d}\n", .{RAW_PAGE_BYTES_MAX});
+    try testing.expect(std.mem.startsWith(u8, fits.text, full_header));
+    try testing.expectEqual(full_header.len + RAW_PAGE_BYTES_MAX, fits.text.len);
     try fixture.put("b.bin", "a\x00b");
     const binary = try fixture.call(read, "{\"path\":\"b.bin\",\"raw\":true,\"offset\":1}", true);
     try testing.expectEqualStrings("b.bin is a binary file", binary.text);

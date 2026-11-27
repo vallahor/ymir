@@ -3504,7 +3504,7 @@ const Link = struct {
         return .{ .content = details.content };
     }
 
-    /// One raw page: the whole lines from line `first` (`byte` > 0: where that line starts).
+    /// Consume the page details, not the internal read text with its continuation header.
     fn read_page(
         link: *Link,
         arena: Allocator,
