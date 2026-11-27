@@ -472,7 +472,12 @@ fn near_names(
         const path = try std.fs.path.join(arena, &.{ dir, entry.name });
         if (std.fs.path.isAbsolute(rel(path, cwd))) continue;
         if (try read_refusal(arena, gate, path) != null) continue;
-        const data = folder.readFileAlloc(io, entry.name, arena, .limited(NEAR_FILE_BYTES_MAX)) catch |err|
+        const data = folder.readFileAlloc(
+            io,
+            entry.name,
+            arena,
+            .limited(NEAR_FILE_BYTES_MAX),
+        ) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
@@ -498,7 +503,8 @@ fn near_names(
         count += 1;
         if (count > 1) try out.appendSlice(arena, ", ");
         const place = places.items[at];
-        try out.print(arena, "{s} ({s}:{d})", .{ names.items[at], rel(place.path, cwd), place.line });
+        const at_path = rel(place.path, cwd);
+        try out.print(arena, "{s} ({s}:{d})", .{ names.items[at], at_path, place.line });
     }
     return out.items;
 }
@@ -512,7 +518,12 @@ fn owner_dir(
     dir: []const u8,
     owner: []const u8,
 ) Allocator.Error!?[]const u8 {
-    const source = std.Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(SOURCE_BYTES_MAX)) catch |err|
+    const source = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        file,
+        arena,
+        .limited(SOURCE_BYTES_MAX),
+    ) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
@@ -607,7 +618,10 @@ test "checks report: near names in the error file's folder or the folder of the 
         .{ "p/a.odin", "package p\n\nimport wh \"../wh\"\nimport \"core:fmt\"\n\n" ++
             "helper :: proc() {}\n\nrun :: proc() {\n\thelpr()\n}\n" },
         .{ "p/b.odin", "package p\n\nimport \"../wh\"\n" },
-        .{ "wh/actor.odin", "package wh\n\nState :: enum {a}\nRun :: struct {}\nzzz :: proc() {}\n" },
+        .{
+            "wh/actor.odin",
+            "package wh\n\nState :: enum {a}\nRun :: struct {}\nzzz :: proc() {}\n",
+        },
         // another extension: not a candidate
         .{ "wh/notes.txt", "Run_Stat :: 1\n" },
     };
