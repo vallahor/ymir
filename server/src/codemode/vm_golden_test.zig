@@ -969,6 +969,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 
 // reference: src/native_eval/native_eval_test.odin:192
 // Row 9: src/native_eval/native_eval_test.odin:836.
+// Row 42: src/native_eval/native_eval_test.odin:880.
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
     var want_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;

@@ -3331,7 +3331,7 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
     // The codemode catalog gives scout its discovery schema and guide, not the provider ones.
     const scout = std.mem.eql(u8, tool.name, "scout");
     try report.print(arena, "tools.{s}(args:", .{tool.name});
-    const schema_json = if (scout) help.SCOUT_QUERY_SCHEMA else tool.schema_json;
+    const schema_json = if (scout) scout_schema(tool) else tool.schema_json;
     try schema_type(arena, try parse_schema(arena, schema_json), 0, report);
     try report.appendSlice(arena, ", options?:{structured?:boolean}) -> string (default) | ");
     if (help.STRUCTURED.get(tool.name)) |structured| {
@@ -3348,7 +3348,10 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
     // the call alone.
     const ToolInfo = enum { scout, worker, msg, plan, claim, read_link, decisions };
     if (std.meta.stringToEnum(ToolInfo, tool.name)) |info| {
-        const description = if (info == .scout) help.SCOUT_QUERY_GUIDE else tool.description;
+        const description = if (info == .scout and shipped_scout(tool))
+            help.SCOUT_QUERY_GUIDE
+        else
+            tool.description;
         try report.print(arena, "\n{s}", .{description});
         if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);
     }
@@ -3442,12 +3445,21 @@ fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.
     try put(ev, data, "variants", value.table_value(variants));
 }
 
+// Only the shipped receiver needs a more detailed discovery form than its call schema.
+fn shipped_scout(tool: catalog_module.Tool) bool {
+    return std.mem.eql(u8, tool.schema_json, @import("../scout/tool.zig").SCHEMA);
+}
+
+fn scout_schema(tool: catalog_module.Tool) []const u8 {
+    return if (shipped_scout(tool)) help.SCOUT_QUERY_SCHEMA else tool.schema_json;
+}
+
 fn tool_arguments(ev: *Eval, data: TableId, name: []const u8, tool: catalog_module.Tool, args_of: bool, report: *Report) LuaFailure!bool {
     const target = catalog_module.CallName.decode(tool.name);
     const scout = target == .scout;
     const schema = try parse_schema(
         ev.arena,
-        if (scout) help.SCOUT_QUERY_SCHEMA else tool.schema_json,
+        if (scout) scout_schema(tool) else tool.schema_json,
     );
     const fields = try schema_fields_of(ev.arena, schema) orelse return false;
     const source = if (scout) "scout discovery schema" else if (args_of)
