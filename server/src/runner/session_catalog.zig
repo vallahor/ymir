@@ -4158,6 +4158,10 @@ const ReferenceProject = struct {
     }
 
     fn start(project: *ReferenceProject) !void {
+        try project.start_with_session("s_reference");
+    }
+
+    fn start_with_session(project: *ReferenceProject, session: []const u8) !void {
         const arena = project.memory.allocator();
         const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
         const home = try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena);
@@ -4181,7 +4185,7 @@ const ReferenceProject = struct {
             .env = &.{"PATH=/opt/homebrew/bin:/usr/bin:/bin"},
             .path_env = "/opt/homebrew/bin:/usr/bin:/bin",
             .guard = .{ .kind = .passthrough, .available = false },
-            .session = "s_reference",
+            .session = session,
             .policy = &project.gate,
             .checks = config,
         });
@@ -4373,4 +4377,51 @@ test "codemode reference: finite corpus JSON" {
 // reference: src/agent_core/codemode_test.odin:112
 test "codemode reference: finite corpus caught failure" {
     try reference_finite_corpus(3);
+}
+
+// reference: src/agent_core/scout_query_acceptance_test.odin:33
+test "scout reference: normal codemode acceptance" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const fixture_files = [_]struct { []const u8, []const u8 }{
+        .{ "README.md", @embedFile("testdata/scout_query/README.md") },
+        .{ "AGENTS.md", @embedFile("testdata/scout_query/AGENTS.md") },
+        .{ "Makefile", @embedFile("testdata/scout_query/Makefile") },
+        .{ "build.sh", @embedFile("testdata/scout_query/build.sh") },
+        .{
+            "src/pricing/pricing.odin",
+            @embedFile("testdata/scout_query/src/pricing/pricing.odin"),
+        },
+        .{
+            "src/pricing/callers.odin",
+            @embedFile("testdata/scout_query/src/pricing/callers.odin"),
+        },
+        .{ "src/pricing/other.odin", @embedFile("testdata/scout_query/src/pricing/other.odin") },
+        .{
+            "services/reporting/reporting.odin",
+            @embedFile("testdata/scout_query/services/reporting/reporting.odin"),
+        },
+        .{
+            "services/reporting/README.md",
+            @embedFile("testdata/scout_query/services/reporting/README.md"),
+        },
+        .{
+            "services/reporting/AGENTS.md",
+            @embedFile("testdata/scout_query/services/reporting/AGENTS.md"),
+        },
+        .{ "duplicate/pricing.odin", @embedFile("testdata/scout_query/duplicate/pricing.odin") },
+        .{ "tests/pricing_test.odin", @embedFile("testdata/scout_query/tests/pricing_test.odin") },
+    };
+    for (fixture_files) |file| try project.write(file[0], file[1]);
+    try project.start_with_session("scout-query-acceptance");
+    defer project.session.deinit();
+    const result = try project.run(
+        "scout-query-acceptance",
+        @embedFile("testdata/scout_query/acceptance.lua"),
+        false,
+    );
+    try project.write("acceptance-receipt.jsonl", result.text);
+    try reference_success(result, "scout-query-normal-acceptance");
 }
