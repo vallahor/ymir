@@ -73,6 +73,8 @@ pub const Options = struct {
     revert: bool = false,
     /// The codemode takes expect=: the C9 snippet uses it.
     expect: bool = true,
+    /// The edit takes near=LINE: C1 gives one edits entry per failing line, each with near=.
+    near: bool = false,
 };
 
 /// The composite of the phase's signal (its introduction, a line feed, its filled snippet), or
@@ -177,7 +179,8 @@ fn named(state: *const State) []const u8 {
 const Fill = struct { path: []const u8, edit: []const u8, offset: []const u8, limit: u64 };
 
 /// C1's values: the file, the edit's fields (one oldText, or one edits entry per failing line;
-/// a repeated line is left out), the read's offset and limit past the last failing line.
+/// with near= when that piece is on, else a repeated line is left out), the read's offset and
+/// limit past the last failing line.
 fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfMemory}!Fill {
     const found = fail_file(state);
     const path = if (found.path.len > 0) found.path else "<the failing file>";
@@ -196,7 +199,7 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
         if (old.len == 0) continue;
         var repeated = false;
         for (olds[0..count]) |seen| repeated = repeated or std.mem.eql(u8, seen, old);
-        if (repeated) continue;
+        if (repeated and !options.near) continue;
         olds[count] = old;
         ats[count] = loc.line;
         count += 1;
@@ -220,6 +223,8 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
                     "\n  {{oldText=[=[{s}]=], newText=[=[<the fix>]=]",
                     .{old},
                 ) catch return error.OutOfMemory;
+                if (options.near) w.print(", near={d}", .{ats[index]}) catch
+                    return error.OutOfMemory;
                 w.writeAll(if (index + 1 < count) "}," else "}}") catch return error.OutOfMemory;
             }
         },

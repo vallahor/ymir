@@ -276,6 +276,7 @@ pub fn turn(
         .cwd = context.cwd,
         .revert = context.revert,
         .expect = state.expect,
+        .near = guide.pieces.contains(.near),
     };
     const composites = guide.pieces.contains(.composite);
     var line: []const u8 = undefined;
@@ -2770,6 +2771,39 @@ test "guide: C1 at a failed compile check, once per check; the same place again 
     line = try gc_batch(&off, arena, gc_context(cwd, loose), &.{ GC_EDIT, try gc_check(arena, 3) });
     try testing.expect(has(line, "fix from this output") and !has(line, GC_C1));
     try testing.expectEqual(0, off.phase.shown.items.len);
+}
+
+// reference: src/agent_core/guide_test.odin:535
+test "guide: C1 fills one edits entry with near= per failing line of the file the check names" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try gc_fixture(&tmp, false);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/b.odin", .data = "package a\n\nw := 1\n" });
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const pieces: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .near, .composite });
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    const failed: Call = .{
+        .name = "check",
+        .args = "{\"paths\":[\"src\"]}",
+        .text = "src/a.odin:3:5: error: x\nsrc/a.odin:3:9: error: x2\nsrc/b.odin:3:1: error: w\n" ++
+            "src/a.odin:9:1: error: z\n\nSource at the failures:\nsrc/a.odin:5-9\n     5\t\n",
+        .failed = true,
+    };
+    const line = try gc_batch(&guide, arena, gc_context(cwd, pieces), &.{ GC_EDIT, failed });
+    try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
+        "src/a.odin. " ++ GC_C1 ++ "\nlocal p = \"src/a.odin\"\nlocal m = mark{}\n" ++
+        "tools.edit{path=p, edits={\n" ++
+        "  {oldText=[=[x := old_name(1)]=], newText=[=[<the fix>]=], near=3},\n" ++
+        "  {oldText=[=[z := 3]=], newText=[=[<the fix>]=], near=9}}}\n" ++
+        "local ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
+        "text(tools.read{path=p, offset=1, limit=14}); revert(m) return end\n" ++
+        "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
+        "if not r.ok then text(r) end" ++ GC_WHY, line);
+    try testing.expectEqualStrings("src/a.odin:3\nsrc/a.odin:9", guide.phase.fail_locs);
 }
 
 // reference: src/agent_core/guide_test.odin:554
