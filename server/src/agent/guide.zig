@@ -1428,6 +1428,371 @@ fn lua_string(arena: Allocator, block: []const u8, name: []const u8) error{OutOf
 // Tests
 
 const testing = std.testing;
+// reference: src/agent_core/guide_hint_test.odin:18
+fn guide_hint_batch(
+    guide: *Guide,
+    arena: *std.heap.ArenaAllocator,
+    context: Context,
+    calls: []const Call,
+) ![]const u8 {
+    // The parent call id and ordinals have already been resolved in Call.nested.
+    const line = try turn_batch(guide, arena, context, &.{script_of(calls)});
+    return if (std.mem.startsWith(u8, line, PREFIX)) line[PREFIX.len..] else line;
+}
+
+const HINT_CONTEXT: Context = .{ .io = testing.io, .cwd = "/w" };
+
+fn expect_no_hint_prefix(prefix: []const u8, line: []const u8) !void {
+    if (std.mem.startsWith(u8, line, prefix)) {
+        std.debug.print("unexpected prefix {s}:\n{s}\n", .{ prefix, line });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn expect_hint_fragment(fragment: []const u8, line: []const u8) !void {
+    if (std.mem.find(u8, line, fragment) == null) {
+        std.debug.print("expected fragment:\n{s}\nactual:\n{s}\n", .{ fragment, line });
+        return error.TestUnexpectedResult;
+    }
+}
+
+// reference: src/agent_core/guide_hint_test.odin:44
+test "guide hint reference wait" {
+    var a: Guide = .init(testing.allocator);
+    defer a.deinit();
+    var b: Guide = .init(testing.allocator);
+    defer b.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const wait = "If this command waits for a job or a file: " ++
+        "wait_for returns as soon as the line " ++
+        "appears and stops at its timeout; a fixed sleep always waits the whole time.";
+    const file = try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
+        .name = "bash",
+        .args = "{\"command\":\"sleep 30; tail -5 run.log\"}",
+    }});
+    const prefix = wait ++ "\nlocal r = wait_for{path=\"<the file it waits for>\", " ++
+        "match=\"<the line that means done>\", seconds=120}";
+    try testing.expectEqualStrings(prefix, file[0..@min(prefix.len, file.len)]);
+    const job = try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
+        .name = "bash",
+        .args = "{\"command\":\"nohup ./run.sh > log 2>&1 & sleep 300\"}",
+    }});
+    try expect_hint_fragment("background=true", job);
+    try expect_hint_fragment(
+        "wait_for{job=j, match=\"<the line that means done>\", seconds=300}",
+        job,
+    );
+    try expect_no_hint_prefix(wait, try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
+        .name = "bash",
+        .args = "{\"command\":\"sleep 60\"}",
+    }}));
+    try expect_no_hint_prefix(wait, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{.{
+        .name = "bash",
+        .args = "{\"command\":\"sleep 2 && ls\"}",
+    }}));
+    try expect_no_hint_prefix(wait, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{.{
+        .name = "bash",
+        .args = "{\"command\":\"time_sleep 30\"}",
+    }}));
+    try expect_no_hint_prefix(wait, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{
+        .{ .name = "edit", .args = "{\"path\":\"/w/a.txt\"}" },
+        .{ .name = "bash", .args = "{\"command\":\"sleep 30\"}" },
+    }));
+}
+
+// reference: src/agent_core/guide_hint_test.odin:61
+test "guide hint reference workers" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const status: Call = .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"yw_1\"}" };
+    const prefix = "If you check several workers: worker_activity{} without an id " ++
+        "gives one line " ++
+        "per running worker of yours, in one call. It only reads.";
+    const single = try guide_hint_batch(&guide, &arena, HINT_CONTEXT, &.{status});
+    try expect_no_hint_prefix(prefix, single);
+    try expect_no_hint_prefix(prefix, try guide_hint_batch(&guide, &arena, HINT_CONTEXT, &.{
+        status, status,
+    }));
+    try expect_no_hint_prefix(prefix, try guide_hint_batch(&guide, &arena, HINT_CONTEXT, &.{
+        .{ .name = "worker", .args = "{\"action\":\"start\",\"id\":\"yw_1\"}" },
+        .{ .name = "worker", .args = "{\"action\":\"start\",\"id\":\"yw_2\"}" },
+    }));
+    try testing.expectEqualStrings(prefix ++ "\ntext(worker_activity{})", try guide_hint_batch(
+        &guide,
+        &arena,
+        HINT_CONTEXT,
+        &.{
+            status, .{ .name = "worker", .args = "{\"action\":\"activity\",\"id\":\"yw_2\"}" },
+        },
+    ));
+}
+
+const BODY_HITS = "src/a.odin:3:x := old_name(1)  [in x 3-3]\n" ++
+    "src/a.odin:9:z := old_name(2)  [in z 8-10]\nsrc/b.odin:4:y := old_name  [in y 4-5]\n";
+const BODY_GREP: Call = .{
+    .name = "grep",
+    .args = "{\"pattern\":\"old_name\",\"path\":\"src\"}",
+    .text = BODY_HITS,
+};
+
+// reference: src/agent_core/guide_hint_test.odin:111
+test "guide hint reference body" {
+    var a: Guide = .init(testing.allocator);
+    defer a.deinit();
+    var c: Guide = .init(testing.allocator);
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const prefix = "If the next step reads these definitions: " ++
+        "one call reads them by name. A grep with " ++
+        "body=true returns the definitions with its matches, in the same call; reads change " ++
+        "nothing.";
+    const two = "\ntext(tools.read{path=\"src/a.odin\", symbols={\"x\", \"z\"}})";
+    try testing.expectEqualStrings(prefix ++ two ++
+        "\ntext(tools.read{path=\"src/b.odin\", symbols={\"y\"}})", try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{BODY_GREP}));
+    try testing.expectEqualStrings(prefix ++ "\ntext(tools.read{path=\"src/a.odin\", symbols={\"x\"}})", try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
+        .name = "grep",
+        .args = "{\"pattern\":\"n\",\"path\":\"src/a.odin\"}",
+        .text = "3:x := n  [in x 3-3]\n",
+    }}));
+    const table: Call = .{ .name = BODY_GREP.name, .args = BODY_GREP.args, .text = "summary: 2 occurrences of old_name in 1 file\nshown: all\n" ++
+        "\"src/a.odin\"[2]{line,role,enclosing,text:raw}:\n" ++
+        "  3,ref,x,x := old_name(1)\n  9,ref,z,z := old_name(2)\n" };
+    try testing.expectEqualStrings(prefix ++ two, try guide_hint_batch(&c, &arena, HINT_CONTEXT, &.{table}));
+    var b: Guide = .init(testing.allocator);
+    defer b.deinit();
+    _ = try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{.{ .name = "read" }});
+    // reference: src/agent_core/guide_hint_test.odin:124
+    const no = [_]Call{
+        .{ .name = "grep", .args = "{\"pattern\":\"old_name\",\"path\":\"src\",\"body\":true}", .text = BODY_HITS },
+        .{ .name = "grep", .args = "{\"pattern\":\"old_name\",\"path\":\"src\",\"expand\":\"definition\"}", .text = BODY_HITS },
+        .{ .name = "grep", .args = "{\"pattern\":\"n\",\"path\":\"src\"}", .text = BODY_HITS ++ "src/c.odin:1:n  [in w 1-1]\n" },
+        .{ .name = "grep", .args = "{\"pattern\":\"n\",\"path\":\"src\"}", .text = "src/a.odin:3:n\n" },
+    };
+    for (no) |call| try expect_no_hint_prefix(prefix, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{call}));
+    try expect_no_hint_prefix(prefix, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{
+        BODY_GREP, .{ .name = "read", .args = "{\"path\":\"src/a.odin\"}" },
+    }));
+}
+
+// reference: src/agent_core/guide_hint_test.odin:134
+const GUIDE_SEARCH_HITS = "summary: 5 occurrences of retry in 3 files\nshown: all\n" ++
+    "\"src/a.odin\"[2]{line,role,enclosing,text:raw}:\n  3,ref,x,retry()\n  9,ref,z,retry()\n" ++
+    "\"src/b.odin\"[2]:\n  4,ref,y,retry()\n  7,ref,w,retry()\n" ++
+    "\"src/c.odin\"[1]:\n  2,ref,v,retry()\n";
+
+// reference: src/agent_core/guide_hint_test.odin:140
+test "guide hint reference search" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var a: Guide = .init(testing.allocator);
+    defer a.deinit();
+    var two: Guide = .init(testing.allocator);
+    defer two.deinit();
+    const grep: Call = .{
+        .name = "grep",
+        .args = "{\"pattern\":\"retry\",\"path\":\"src\"}",
+        .text = GUIDE_SEARCH_HITS,
+    };
+    const prefix = "Hits in";
+    const intro = ", shown as lines. If you will read the code around them: " ++
+        "one call returns each hit with the whole " ++
+        "definition it is in, so there are no offsets to work out. It only reads. Limit: the " ++
+        "result has a size budget; a long body is cut at a line, later bodies are left out, " ++
+        "and the result says so.";
+    try testing.expectEqualStrings("Hits in 3 files" ++ intro ++
+        "\ntext(tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\",pattern=\"retry\"}," ++
+        "{id=\"b\",op=\"body\",from=\"h\"}},view=\"full\"})", try guide_hint_batch(
+        &a,
+        &arena,
+        HINT_CONTEXT,
+        &.{grep},
+    ));
+    try expect_no_hint_prefix(prefix, try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{grep}));
+    try testing.expectEqualStrings("Hits in 4 files" ++ intro ++
+        "\ntext(tools.scout{path=\"src\",queries={{id=\"h1\",op=\"occurrences\",path=\"src\"," ++
+        "pattern=\"retry\"},{id=\"b1\",op=\"body\",from=\"h1\"},{id=\"h2\",op=\"occurrences\"," ++
+        "path=\"src/net\",pattern=\"send_all\"},{id=\"b2\",op=\"body\",from=\"h2\"}},view=\"full\"})", try guide_hint_batch(&two, &arena, HINT_CONTEXT, &.{ grep, .{
+        .name = "grep",
+        .args = "{\"pattern\":\"send_all\",\"path\":\"src/net\"}",
+        .text = "summary: 3 occurrences of send_all in 1 file\n",
+    } }));
+    // reference: src/agent_core/guide_hint_test.odin:150
+    const no = [_]Call{
+        .{ .name = "grep", .args = "{\"pattern\":\"retry|again\",\"path\":\"src\"}", .text = GUIDE_SEARCH_HITS },
+        .{ .name = grep.name, .args = grep.args, .text = "summary: 2 occurrences of retry in 1 file\n" },
+        .{ .name = grep.name, .args = grep.args, .text = "summary: 41 occurrences of retry in 9 files\n" },
+        .{ .name = "grep", .args = "{\"pattern\":\"retry\",\"path\":\"src\",\"expand\":\"definition\"}", .text = GUIDE_SEARCH_HITS },
+    };
+    for (no) |call| {
+        var b: Guide = .init(testing.allocator);
+        defer b.deinit();
+        try expect_no_hint_prefix(prefix, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{call}));
+    }
+    var b: Guide = .init(testing.allocator);
+    defer b.deinit();
+    try expect_no_hint_prefix(prefix, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{
+        grep, .{ .name = "read", .args = "{\"path\":\"src/a.odin\"}" },
+    }));
+    var scouted: Guide = .init(testing.allocator);
+    defer scouted.deinit();
+    _ = try guide_hint_batch(&scouted, &arena, HINT_CONTEXT, &.{.{
+        .name = "scout",
+        .text = "Evidence s1-ab (scope: src; files as of now).",
+    }});
+    try expect_no_hint_prefix(prefix, try guide_hint_batch(&scouted, &arena, HINT_CONTEXT, &.{grep}));
+    var explored: Guide = .init(testing.allocator);
+    defer explored.deinit();
+    try testing.expectEqualStrings("", try explored.hint(arena.allocator(), HINT_CONTEXT, &.{grep}, true));
+}
+
+// reference: src/agent_core/guide_hint_test.odin:219
+test "guide hint reference edits" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var a: Guide = .init(testing.allocator);
+    defer a.deinit();
+    const hint_text = "If these edits are one change repeated in several files " ++
+        "(a call replaced, plus " ++
+        "the line it needs, such as an import): one edit_files call reads each file once, " ++
+        "applies the steps in order and writes it once. Nothing is written when expect " ++
+        "differs from the total. Limit: an insert is a whole line next to the statement of " ++
+        "the first match of its regex (last=true: the last); a file without a match is not " ++
+        "changed and is listed in missing.";
+    const one: Call = .{ .name = "edit", .args = "{\"path\":\"/w/src/a.c\",\"oldText\":\"old(\",\"newText\":\"new(\"}" };
+    const two: Call = .{ .name = "edit", .args = "{\"path\":\"/w/src/a.c\"," ++
+        "\"oldText\":\"#include <a.h>\",\"newText\":\"#include <a.h>\\n#include <b.h>\"}" };
+    const other: Call = .{ .name = "edit", .args = "{\"path\":\"/w/src/b.c\",\"oldText\":\"old(\",\"newText\":\"new(\"}" };
+    try testing.expect(!has(try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{one}), hint_text));
+    try testing.expect(!has(try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{ one, two }), hint_text));
+    const line = try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{ one, two, other });
+    try expect_hint_fragment(hint_text, line);
+    try expect_hint_fragment("local r = tools.grep({pattern=\"old(\", path=\"<folder>\", literal=true}, " ++
+        "{structured=true})", line);
+    try expect_hint_fragment("text(edit_files{paths=r.paths, steps={{find=\"old(\", with=\"new(\"}, " ++
+        "{insert=\"#include <b.h>\", after=\"<a regex of the line it follows>\", last=true}}})", line);
+    try testing.expect(!has(line, "dry=true"));
+    try testing.expect(!has(line, "unless"));
+    const pair = [_]Call{ one, other };
+    try expect_hint_fragment("{insert=\"<the line to add>\"", try guide_hint_batch(&a, &arena, HINT_CONTEXT, &pair));
+    try testing.expect(!has(try guide_hint_batch(&a, &arena, HINT_CONTEXT, &pair), hint_text));
+    var b: Guide = .init(testing.allocator);
+    defer b.deinit();
+    try testing.expect(!has(try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{one}), hint_text));
+    const copied = try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{
+        .{ .name = "grep", .args = "{\"pattern\":\"old(\",\"path\":\"/w/src\",\"literal\":true," ++
+            "\"glob\":\"*.c\",\"ignoreCase\":true}" },
+        other,
+    });
+    try expect_hint_fragment(hint_text, copied);
+    try expect_hint_fragment("local r = tools.grep({pattern=\"old(\", path=\"src\", literal=true, " ++
+        "glob=\"*.c\", ignoreCase=true}, {structured=true})", copied);
+    var c: Guide = .init(testing.allocator);
+    defer c.deinit();
+    var failed = one;
+    failed.failed = true;
+    _ = try guide_hint_batch(&c, &arena, HINT_CONTEXT, &.{failed});
+    try testing.expect(!has(try guide_hint_batch(&c, &arena, HINT_CONTEXT, &.{other}), hint_text));
+    var d: Guide = .init(testing.allocator);
+    defer d.deinit();
+    try testing.expectEqualStrings("", try d.hint_edits(arena.allocator(), HINT_CONTEXT, &pair, true));
+    d.phase.phase = .failed;
+    d.failed = true;
+    try testing.expectEqualStrings("", try d.hint_edits(arena.allocator(), HINT_CONTEXT, &pair, false));
+    try testing.expectEqual(0, d.fired.get(.edits));
+    var e: Guide = .init(testing.allocator);
+    defer e.deinit();
+    var replace = script_of(&.{
+        .{ .name = "write", .args = "{\"path\":\"/w/src/a.c\"}" },
+        .{ .name = "write", .args = "{\"path\":\"/w/src/b.c\"}" },
+    });
+    replace.args = "{\"code\":\"replace_all{find=\\\"old(\\\",with=\\\"new(\\\"," ++
+        "glob=\\\"src/*.c\\\"}\"}";
+    try testing.expect(!has(try turn_batch(&e, &arena, HINT_CONTEXT, &.{replace}), hint_text));
+    const again = try guide_hint_batch(&e, &arena, HINT_CONTEXT, &.{ two, .{
+        .name = "edit",
+        .args = "{\"path\":\"/w/src/b.c\",\"oldText\":\"#include <a.h>\"," ++
+            "\"newText\":\"#include <a.h>\\n#include <b.h>\"}",
+    } });
+    try expect_hint_fragment("{find=\"old(\", with=\"new(\"}, {insert=\"#include <b.h>\"", again);
+    var f: Guide = .init(testing.allocator);
+    defer f.deinit();
+    var bulk = script_of(&.{});
+    bulk.args = "{\"code\":\"edit_files{paths={'a'},steps={{insert='x'}}}\"}";
+    _ = try turn_batch(&f, &arena, HINT_CONTEXT, &.{bulk});
+    try testing.expect(!has(try guide_hint_batch(&f, &arena, HINT_CONTEXT, &pair), hint_text));
+}
+
+fn guide_hint_read(arena: Allocator, path: []const u8) !Call {
+    return .{ .name = "read", .args = try arena.print("{{\"path\":\"{s}\"}}", .{path}) };
+}
+
+// reference: src/agent_core/guide_hint_test.odin:273
+test "guide hint reference tests" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(cwd);
+    try tmp.dir.createDir(testing.io, "src", .default_dir);
+    for ([_][]const u8{ "a", "b", "c" }) |stem| {
+        var name: [32]u8 = undefined;
+        const source = try std.mem.print(&name, "src/{s}.odin", .{stem});
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = source, .data = "package a\n" });
+        const sibling = try std.mem.print(&name, "src/{s}_test.odin", .{stem});
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = sibling, .data = "package a\n" });
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/n.odin", .data = "package a\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/big.py", .data = "x = 1\n" });
+    const py_line = "x = 1\n";
+    var big: [401 * py_line.len]u8 = undefined;
+    for (0..401) |i| @memcpy(big[i * py_line.len ..][0..py_line.len], py_line);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/test_big.py", .data = &big });
+    const context: Context = .{ .io = testing.io, .cwd = cwd };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var input: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer input.deinit();
+    const args = input.allocator();
+    var a: Guide = .init(testing.allocator);
+    defer a.deinit();
+    const full_path = try args.print("{s}/src/a.odin", .{cwd});
+    const read_a = try guide_hint_read(args, "src/a.odin");
+    const read_b = try guide_hint_read(args, "src/b.odin");
+    const read_test = try guide_hint_read(args, "src/a_test.odin");
+    const prefix = "If you will change";
+    try testing.expectEqualStrings("If you will change a.odin: its tests are in src/a_test.odin. " ++
+        "One call reads them with your next reads; read alone later, they cost a round. " ++
+        "Reads change nothing.\ntext(tools.read{path=\"src/a_test.odin\"})\n<your next reads>", try guide_hint_batch(&a, &arena, context, &.{try guide_hint_read(args, full_path)}));
+    try expect_no_hint_prefix(prefix, try guide_hint_batch(&a, &arena, context, &.{read_b}));
+    var py: Guide = .init(testing.allocator);
+    defer py.deinit();
+    const outline = "\ntext(tools.read{path=\"src/test_big.py\", outline=true})\n<your next reads>";
+    const py_result = try guide_hint_batch(&py, &arena, context, &.{
+        try guide_hint_read(args, "src/big.py"),
+    });
+    try testing.expectEqualStrings(outline, py_result[py_result.len -| outline.len..]);
+    const no = [_][]const Call{
+        &.{ read_a, read_test },
+        &.{try guide_hint_read(args, "src/n.odin")},
+        &.{ read_a, read_b, try guide_hint_read(args, "src/c.odin") },
+    };
+    for (no) |calls| {
+        var n: Guide = .init(testing.allocator);
+        defer n.deinit();
+        try expect_no_hint_prefix(prefix, try guide_hint_batch(&n, &arena, context, calls));
+    }
+    var e: Guide = .init(testing.allocator);
+    defer e.deinit();
+    _ = try guide_hint_batch(&e, &arena, context, &.{.{ .name = "edit", .args = "{\"path\":\"src/n.odin\",\"oldText\":\"a\",\"newText\":\"b\"}" }});
+    try expect_no_hint_prefix(prefix, try guide_hint_batch(&e, &arena, context, &.{read_a}));
+    var r: Guide = .init(testing.allocator);
+    defer r.deinit();
+    _ = try guide_hint_batch(&r, &arena, context, &.{read_test});
+    try expect_no_hint_prefix(prefix, try guide_hint_batch(&r, &arena, context, &.{read_a}));
+}
 
 /// One batch's guide text, with a fresh arena per batch.
 fn run_batch(
