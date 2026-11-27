@@ -627,3 +627,26 @@ test "codemode retention: live end size is independent of retained coverage" {
         }
     }
 }
+
+// reference: src/agent_core/codemode_retention_test.odin:192
+test "codemode retention: exact envelope byte boundary keeps whole records" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var patches: RetainedPatches = .empty;
+    try test_patch(&patches, arena, "p", 1, .edit, "a", "x", false);
+    const first = try patches.finish(arena);
+    const overhead = (try first.envelope(arena, 1, 0)).len - 1;
+    patches = .empty;
+    const patch = try test_repeat(arena, "x", PATCH_BYTES_MAX - overhead);
+    try test_patch(&patches, arena, "p", 1, .edit, "a", patch, false);
+    const exact = try patches.finish(arena);
+    try testing.expectEqual(PATCH_BYTES_MAX, (try exact.envelope(arena, 1, 0)).len);
+    try test_patch(&patches, arena, "p", 2, .edit, "b", "second", false);
+    try testing.expectEqual(1, patches.count);
+    const coverage = try patches.finish(arena);
+    const details = try coverage.append_to(arena, "p", "", "{\"calls\":2,\"ms\":0}", false);
+    const envelope = try test_field(try test_decode(arena, details), "nestedCalls");
+    try testing.expectEqual(0, (try test_field(envelope, "calls")).array.items.len);
+    try testing.expect(test_has(details, "\"omitted\":2"));
+}
