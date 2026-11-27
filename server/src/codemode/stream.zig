@@ -895,6 +895,29 @@ fn started(stream: *const Stream, name: []const u8, args: []const u8) bool {
 }
 
 const testing = std.testing;
+// reference: src/codemode/prefetch_bench_test.odin:11
+test "reference contract: parse the prefetch workload" {
+    const source = "local p=\"src/\" .. \"main.odin\"; text(tools.read{path=p});" ++
+        " text(tools.grep{path=\"src\",pattern=\"proc\"})";
+    const rounds = 1000;
+    const gpa = testing.allocator;
+    var parser: Parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    var count: usize = 0;
+    for (0..rounds) |_| {
+        try testing.expect(try parser.parse(source, .{}));
+        var memory: std.heap.ArenaAllocator = .init(gpa);
+        defer memory.deinit();
+        count += (try prerun_module.literal_calls(memory.allocator(), &parser.ast)).len;
+    }
+    const elapsed = start.durationTo(std.Io.Timestamp.now(testing.io, .awake));
+    try @import("../metric.zig").line(
+        "Prefetch extraction cost: {d:.3} us, candidates {d} (1000 iterations)",
+        .{ @as(f64, @floatFromInt(elapsed.nanoseconds)) / 1e6, count / rounds },
+    );
+}
 
 fn decode_in_pieces(text: []const u8, piece: usize) !struct { code: []u8, state: Decoder.State } {
     var decoder: Decoder = .{};
