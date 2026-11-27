@@ -47,6 +47,16 @@ const Fixture = struct {
         profiles: []const ?Profile,
         scratch_path: []const u8,
     ) !void {
+        return fixture.init_at_root(bash_path, profiles, scratch_path, null);
+    }
+
+    fn init_at_root(
+        fixture: *Fixture,
+        bash_path: []const u8,
+        profiles: []const ?Profile,
+        scratch_path: []const u8,
+        shared_root: ?[]const u8,
+    ) !void {
         const io = testing.io;
         fixture.system = .init(io);
         fixture.no_stop = .init(false);
@@ -62,7 +72,7 @@ const Fixture = struct {
             io,
             try fixture.tmp.dir.realPathFileAlloc(io, ".", arena),
         );
-        fixture.root = try std.fs.path.join(arena, &.{ base, "root" });
+        fixture.root = shared_root orelse try std.fs.path.join(arena, &.{ base, "root" });
         const home = try std.fs.path.join(arena, &.{ base, "home" });
         const env = try arena.dupe(
             []const u8,
@@ -3414,4 +3424,173 @@ test "harness bash: stdout and stderr share one cap; a stream's unused share goe
     , .direct);
     try testing.expect(std.mem.find(u8, lines.text, "000004400\n") != null);
     try testing.expect(std.mem.count(u8, lines.text, "\n") < 2010);
+}
+// reference: src/harness/harness_test.odin:339
+test "harness reference bash: two calls get scratch without changing TMPDIR" {
+    try skip_windows();
+    const io = testing.io;
+    const relative = ".ymir/local/tmp/w1";
+    var fixture: Fixture = undefined;
+    try fixture.init_with_scratch("/bin/bash", &.{null}, relative);
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const scratch = try std.fs.path.join(arena, &.{ fixture.root, relative });
+    try Io.Dir.cwd().deleteDir(io, scratch);
+    const not_temp = try arena.print("|{s}", .{scratch});
+    const args =
+        \\{"command":"printf '%s|%s\n' \"$YMIR_SCRATCH\" \"${TMPDIR:-unset}\""}
+    ;
+    for (0..2) |_| {
+        const result = fixture.bash_as(args, .direct);
+        var made = try Io.Dir.cwd().openDir(io, scratch, .{});
+        made.close(io);
+        try testing.expectStringStartsWith(result.text, ".ymir/local/tmp/w1|");
+        try testing.expect(std.mem.find(u8, result.text, not_temp) == null);
+    }
+}
+fn expect_reference_contains(
+    haystack: []const u8,
+    needle: []const u8,
+) error{TestUnexpectedResult}!void {
+    if (std.mem.find(u8, haystack, needle) != null) return;
+    std.debug.print("expected text to contain {s}\nactual: {s}\n", .{ needle, haystack });
+    return error.TestUnexpectedResult;
+}
+
+fn reference_bg_start(fixture: *Fixture, args: []const u8, timed: bool) ![]const u8 {
+    const result = fixture.bash_as(args, .direct);
+    const arena = fixture.arena_state.allocator();
+    try testing.expect(!result.failed);
+    try expect_reference_contains(result.text, "started background job");
+    try testing.expectEqualStrings("running", try background_detail(arena, result, "state"));
+    const id = try background_detail(arena, result, "job");
+    for ([_][]const u8{ "}", ", wait=60}", ", kill=true}" }) |suffix| {
+        const want = try arena.print("bash{{job=\"{s}\"{s}", .{ id, suffix });
+        try expect_reference_contains(result.text, want);
+    }
+    try testing.expect(std.mem.find(u8, result.text, "%!(") == null);
+    try expect_reference_contains(result.text, if (timed)
+        "Its timeout is 0.3 s; wait does not extend it."
+    else
+        "It has no timeout.");
+    return id;
+}
+
+fn reference_bg_read(
+    fixture: *Fixture,
+    id: []const u8,
+    options: []const u8,
+) !catalog.Result {
+    const arena = fixture.arena_state.allocator();
+    const args = try arena.print("{{\"job\":\"{s}\"{s}}}", .{ id, options });
+    return fixture.bash_as(args, .direct);
+}
+
+fn reference_bg_pids(arena: std.mem.Allocator, path: []const u8) ![2]i32 {
+    const io = testing.io;
+    const polls_max = 250;
+    for (0..polls_max) |_| {
+        const data = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64)) catch |err|
+            switch (err) {
+                error.FileNotFound => "",
+                else => return err,
+            };
+        var lines = std.mem.tokenizeScalar(u8, data, '\n');
+        const first = lines.next();
+        const second = lines.next();
+        if (first != null and second != null and std.mem.endsWith(u8, data, "\n")) {
+            try testing.expect(lines.next() == null);
+            return .{
+                try std.fmt.parseInt(i32, first.?, 10),
+                try std.fmt.parseInt(i32, second.?, 10),
+            };
+        }
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
+// reference: src/harness/bg_test.odin:16
+test "harness reference bash: background jobs wait, isolate, stop and end" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    var session_ended = false;
+    defer if (session_ended) {
+        fixture.arena_state.deinit();
+        fixture.tmp.cleanup();
+    } else fixture.deinit();
+    var other: Fixture = undefined;
+    try other.init_at_root("/bin/bash", &.{null}, "", fixture.root);
+    defer other.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    const shells = fixture.harness.shells() orelse return error.TestUnexpectedResult;
+    const start = Io.Timestamp.now(io, .awake);
+    const job = try reference_bg_start(&fixture,
+        \\{"command":"echo one; sleep 0.3; echo two; exit 3","background":true}
+    , false);
+    try testing.expect(start.untilNow(io, .awake).toMilliseconds() < 2000);
+    const waited = try reference_bg_read(&fixture, job, ",\"wait\":10");
+    try testing.expect(waited.failed);
+    try expect_reference_contains(waited.text, "one\ntwo\n[job ");
+    try expect_reference_contains(waited.text, "exit 3");
+    try testing.expectEqualStrings("ended", try background_detail(arena, waited, "state"));
+    try testing.expectEqualStrings("one\ntwo", try background_detail(arena, waited, "tail"));
+    const unknown = try reference_bg_read(&other, job, "");
+    try testing.expect(unknown.failed);
+    try expect_reference_contains(unknown.text, "no background job");
+    try expect_reference_contains(unknown.text, "jobs: none");
+
+    const path = try std.fs.path.join(arena, &.{ fixture.root, "pids" });
+    const command = try arena.print("sleep 600 & echo $! >> {s}; echo $$ >> {s}; wait", .{
+        path, path,
+    });
+    const args = try std.json.Stringify.valueAlloc(arena, .{
+        .command = command,
+        .background = true,
+    }, .{});
+    const stopped = try reference_bg_start(&fixture, args, false);
+    const pids = try reference_bg_pids(arena, path);
+    const running = try reference_bg_read(&fixture, stopped, "");
+    try testing.expect(!running.failed);
+    try testing.expectEqualStrings("running", try background_detail(arena, running, "state"));
+    var numbers: [StatusProcs.SLOTS_MAX]u32 = undefined;
+    for (shells.running_job_numbers(&numbers)) |number| {
+        const owned = shells.find_job(number) orelse return error.TestUnexpectedResult;
+        if (owned != .slot) return error.TestUnexpectedResult;
+        shells.cancel(owned.slot, .interrupt);
+    }
+    const cancelled = try reference_bg_read(&fixture, stopped, ",\"wait\":5");
+    try testing.expect(cancelled.failed);
+    try testing.expectEqualStrings("cancelled", try background_detail(arena, cancelled, "state"));
+    try expect_reference_contains(cancelled.text, "cancelled");
+    for (pids) |pid| {
+        try testing.expectEqual(.SRCH, std.c.errno(std.c.kill(pid, @fromBackingInt(0))));
+    }
+
+    const killed = try reference_bg_start(&fixture,
+        \\{"command":"sleep 600","background":true}
+    , false);
+    const killed_end = try reference_bg_read(&fixture, killed, ",\"kill\":true");
+    try testing.expect(killed_end.failed);
+    try testing.expectEqualStrings("cancelled", try background_detail(arena, killed_end, "state"));
+    const late = try reference_bg_start(&fixture,
+        \\{"command":"sleep 600","background":true,"timeout":0.3}
+    , true);
+    const timed = try reference_bg_read(&fixture, late, ",\"wait\":10");
+    try testing.expect(timed.failed);
+    try testing.expectEqualStrings("timeout", try background_detail(arena, timed, "state"));
+    try expect_reference_contains(timed.text, "timed out after 0.3 s");
+
+    try Io.Dir.cwd().deleteFile(io, path);
+    _ = try reference_bg_start(&fixture, args, false);
+    const last_pids = try reference_bg_pids(arena, path);
+    var all: [StatusProcs.JOB_NUMBERS_MAX]u32 = undefined;
+    try testing.expectEqual(5, shells.job_numbers(&all).len);
+    fixture.harness.deinit();
+    session_ended = true;
+    for (last_pids) |pid| {
+        try testing.expectEqual(.SRCH, std.c.errno(std.c.kill(pid, @fromBackingInt(0))));
+    }
 }
