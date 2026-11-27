@@ -73,6 +73,7 @@ const Item = struct {
 const Page = struct {
     text: []const u8,
     counts: struct { files: u32, measured_files: u32 },
+    retrieval: struct { io_bytes: u32 },
     items: []const Item,
 };
 
@@ -157,5 +158,62 @@ test "reference scout: tree skips and unknown lines" {
             try testing.expectEqual(0, row.measured_files);
             try testing.expect(row.@"error".len != 0);
         }
+    }
+}
+
+const SOURCE_BYTES_MAX = 16 * 1024 * 1024;
+
+fn fixture_scope(user: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    const root: *const []const u8 = @ptrCast(@alignCast(user));
+    return if (tree.relative(root.*, path) != null) "" else "denied";
+}
+
+// reference: src/harness/scout_scan_io_test.odin:93
+test "reference scout: ignore semantics and shared total IO" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try f.files(&.{
+        .{ ".git/HEAD", "ref: refs/heads/main\n" },
+        .{ ".git/info/exclude", "excluded.py\n" },
+        .{ ".gitignore", "hidden.py\n" },
+        .{ ".ignore", "other.py\n" },
+        .{ ".rgignore", "rg.py\n" },
+        .{ "hidden.py", "pass\n" },
+        .{ "excluded.py", "pass\n" },
+        .{ "other.py", "pass\n" },
+        .{ "rg.py", "pass\n" },
+        .{ "visible.py", "def visible(): pass\n" },
+    });
+    var receiver = try f.scout();
+    receiver.read_scope = .{ .context = @ptrCast(&receiver.tree.checkout), .check = fixture_scope };
+    receiver.bounds.source_bytes_max = SOURCE_BYTES_MAX;
+    const request = "{\"json\":true}";
+    const p = try scan_page(f.arena(), &receiver, request);
+    const expected = "excluded.py\n".len + "hidden.py\n".len + "other.py\n".len +
+        "rg.py\n".len + "def visible(): pass\n".len;
+    errdefer std.debug.print("expected {d} IO bytes, got {d}\n{s}", .{
+        expected, p.retrieval.io_bytes, p.text,
+    });
+    try testing.expectEqual(1, p.counts.files);
+    try testing.expectEqual(expected, p.retrieval.io_bytes);
+    receiver.bounds.source_bytes_max = expected - 1;
+    const short = try scan_page(f.arena(), &receiver, request);
+    try testing.expect(short.retrieval.io_bytes <= expected - 1);
+    try testing.expectEqual(0, short.counts.measured_files);
+
+    try f.tmp.dir.deleteFile(testing.io, ".git/HEAD");
+    try f.tmp.dir.deleteFile(testing.io, ".git/info/exclude");
+    try f.tmp.dir.deleteDir(testing.io, ".git/info");
+    try f.tmp.dir.deleteDir(testing.io, ".git");
+    try f.put(".git", "gitdir: control\n");
+    try f.put("control/commondir", "../common\n");
+    try f.put("common/info/exclude", "excluded.py\n");
+    receiver.bounds.source_bytes_max = SOURCE_BYTES_MAX;
+    const worktree = try scan_page(f.arena(), &receiver, request);
+    errdefer std.debug.print("expected no excluded.py row, got:\n{s}", .{worktree.text});
+    try testing.expect(worktree.retrieval.io_bytes <= SOURCE_BYTES_MAX);
+    for (worktree.items) |row| {
+        try testing.expect(!std.mem.eql(u8, "excluded.py", row.path));
     }
 }
