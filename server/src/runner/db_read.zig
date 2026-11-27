@@ -470,6 +470,17 @@ fn materialize(
         try destination.exec(try arena.printSentinel("INSERT INTO main.\"{s}\" {s}", .{
             rule.name, select_sql,
         }, 0));
+        // reference: src/store/query.odin:382-405 inserts each scoped row, so a copy without
+        // rows has no sequence row. A bulk insert of no row writes a zero row: remove it.
+        assert(columns.sequence_key_end != null);
+        var empty = try destination.prepare(try arena.print(
+            "DELETE FROM main.sqlite_sequence WHERE name=?1 AND " ++
+                "NOT EXISTS (SELECT 1 FROM main.\"{s}\")",
+            .{rule.name},
+        ));
+        defer empty.finalize();
+        try empty.bind_text(1, rule.name);
+        _ = try empty.step();
     } else {
         try copy_rows(destination, source, arena, rule.name, select_sql);
     }
@@ -658,7 +669,8 @@ fn read_db(
         .project, .planner => scoped: {
             try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
             connection.limit_value_bytes(VALUE_BYTES_MAX);
-            try snapshot(connection, place, arena, if (target == .planner) .planner else .project, args);
+            const kind: ScopedKind = if (target == .planner) .planner else .project;
+            try snapshot(connection, place, arena, kind, args);
             break :scoped .snapshot;
         },
         .session => session: {
@@ -749,7 +761,9 @@ fn read_path(
             return execute_db(workspace, io, arena, args, .snapshot, failing);
         },
         .session => {
-            if (!try tree_session_file(place, source, file)) return outside_session_file(arena, path);
+            if (!try tree_session_file(place, source, file)) {
+                return outside_session_file(arena, path);
+            }
             return execute_db(source, io, arena, args, .session, failing);
         },
         .external => {
@@ -764,13 +778,20 @@ fn read_path(
 
 fn outside_session_file(arena: Allocator, path: []const u8) Error!Result {
     const parent = std.fs.path.dirname(path) orelse path;
-    return .{ .text = try arena.print("db: {s} is not of your session tree (your session and " ++
-        "its runs); its conversation is not readable here", .{std.fs.path.basename(parent)}), .failed = true };
+    return .{
+        .text = try arena.print("db: {s} is not of your session tree (your session and " ++
+            "its runs); its conversation is not readable here", .{std.fs.path.basename(parent)}),
+        .failed = true,
+    };
 }
 
 fn state_file_refusal(arena: Allocator, path: []const u8) Error!Result {
-    return .{ .text = try arena.print("db: {s} is one of ymir's own files that db{{}} does not " ++
-        "read (it reads project, planner and the session.db files of your session tree)", .{path}), .failed = true };
+    return .{
+        .text = try arena.print("db: {s} is one of ymir's own files that db{{}} does not " ++
+            "read (it reads project, planner and the session.db files of " ++
+            "your session tree)", .{path}),
+        .failed = true,
+    };
 }
 
 fn execute_db(

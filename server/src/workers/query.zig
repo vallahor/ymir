@@ -886,7 +886,8 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
             if (builder.from == .plan_sessions and has_field(where, .session)) return;
             try out.writeAll(" AND t.plan = ?");
             try builder.bind(.{ .integer = caller.plan });
-            if (worker_caller(caller) and (builder.from == .criteria or builder.from == .entries) and
+            const has_step = builder.from == .criteria or builder.from == .entries;
+            if (worker_caller(caller) and has_step and
                 builder.step != 0 and
                 !has_field(where, .n))
             {
@@ -964,7 +965,8 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
     var sql: Writer.Allocating = .init(arena);
     try sql.writer.writeAll("WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
         "), tree(id) AS (SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
-        "SELECT id FROM main.run WHERE supervisor IN root UNION SELECT ?1 UNION SELECT ?2) SELECT ");
+        "SELECT id FROM main.run WHERE supervisor IN root UNION SELECT ?1 UNION SELECT ?2) " ++
+        "SELECT ");
     try builder.bind(.{ .string = builder.caller.id });
     try builder.bind(.{ .string = builder.caller.session });
     try projections(builder, &sql.writer, selection.names[0..selection.len]);

@@ -9230,6 +9230,21 @@ test "query reference: session scope case 35" {
     try expect_query_both(&fixture, QUERY_REFERENCE_HIDDEN[34..][0..1]);
 }
 
+// reference: src/store/query.odin:382 (the copy inserts only scoped rows)
+// no reference test: git grep -n "sqlite_sequence" a0301b53d -- 'src/*_test.odin'
+// (its one case has scoped mail)
+// expected from: the reference binary, codemode_parity case registry/cmq/scope/35 (no scoped mail)
+test "query reference: session scope case 35 with no scoped mail" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.runner.db.exec("DELETE FROM mail WHERE sender <> 'yw_x'");
+    const cases = [_]QueryReferenceCase{
+        .{ .code = QUERY_REFERENCE_HIDDEN[34].code, .want = "nil" },
+    };
+    try expect_query_both(&fixture, &cases);
+}
+
 // reference: src/agent_core/query_test.odin:258
 fn expect_query_no_leak(fixture: *QueryFixture, who: []const u8) !void {
     const project = [_][]const u8{
