@@ -2013,6 +2013,74 @@ test "scout reference: deny child metadata regardless of the source budget" {
     try testing.expect(std.mem.find(u8, page.text, "secret.py") == null);
 }
 
+// reference: src/harness/scout_scan_io_test.odin:93
+test "scout reference: share source bytes with ignore files and resolve a linked worktree" {
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git/info");
+    const files = [_]struct { path: []const u8, data: []const u8 }{
+        .{ .path = ".git/HEAD", .data = "ref: refs/heads/main\n" },
+        .{ .path = ".git/info/exclude", .data = "excluded.py\n" },
+        .{ .path = ".gitignore", .data = "hidden.py\n" },
+        .{ .path = ".ignore", .data = "other.py\n" },
+        .{ .path = ".rgignore", .data = "rg.py\n" },
+        .{ .path = "hidden.py", .data = "pass\n" },
+        .{ .path = "excluded.py", .data = "pass\n" },
+        .{ .path = "other.py", .data = "pass\n" },
+        .{ .path = "rg.py", .data = "pass\n" },
+        .{ .path = "visible.py", .data = "def visible(): pass\n" },
+    };
+    for (files) |file| try tmp.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
+    var tree = disk.tree();
+    var root: ScoutReferenceScan.Root = .{
+        .path = try tmp.dir.realPathFileAlloc(io, ".", arena),
+    };
+    tree.checkout = root.path;
+    tree.read_scope = .{ .context = &root, .check = ScoutReferenceScan.inside };
+    var finder: line_finder.LineFinder = .{};
+    const bounds: Bounds = .{};
+    var ctx: @import("followup.zig").Context = .{
+        .io = io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .bounds = bounds,
+        .semantic = null,
+        .store = null,
+        .session = "s_reference",
+        .library_roots = &.{},
+    };
+    const full = try reference_inventory(arena, &ctx, .{});
+    try testing.expectEqual(1, full.counts.files);
+    const want = "excluded.py\n".len + "hidden.py\n".len + "other.py\n".len + "rg.py\n".len +
+        "def visible(): pass\n".len;
+    try testing.expectEqual(want, full.retrieval.io_bytes);
+
+    ctx.bounds.source_bytes_max = want - 1;
+    const short = try reference_inventory(arena, &ctx, .{});
+    try testing.expect(short.retrieval.io_bytes <= want - 1);
+    try testing.expectEqual(0, short.counts.measured_files);
+
+    try tmp.dir.deleteFile(io, ".git/HEAD");
+    try tmp.dir.deleteFile(io, ".git/info/exclude");
+    try tmp.dir.deleteDir(io, ".git/info");
+    try tmp.dir.deleteDir(io, ".git");
+    try tmp.dir.createDirPath(io, "control");
+    try tmp.dir.createDirPath(io, "common/info");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: control\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "control/commondir", .data = "../common\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "common/info/exclude", .data = "excluded.py\n" });
+    ctx.bounds = bounds;
+    const linked = try reference_inventory(arena, &ctx, .{});
+    try testing.expect(linked.retrieval.io_bytes <= bounds.source_bytes_max);
+    for (linked.items) |item| try testing.expect(!std.mem.eql(u8, item.path, "excluded.py"));
+}
+
 fn reference_inventory(
     arena: Allocator,
     ctx: *const @import("followup.zig").Context,
