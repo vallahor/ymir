@@ -4305,6 +4305,43 @@ fn reference_success(result: tools_module.Result, expected: []const u8) !void {
     try reference_contains(result.text, expected);
     try testing.expect(!result.is_error);
 }
+// reference: src/agent_core/code_outline_test.odin:62
+test "codemode reference: refs counts identifier uses and reports unsearched files" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/a.odin", "package a\n\nhelper :: proc() {}\n\nuse :: proc() {\n" ++
+        "\thelper() // helper\n\tf := helper\n\t_ = \"helper\"\n}\n");
+    try project.write("src/b.py", "def helper():\n    pass\n\n# helper\nhelper()\n");
+    try project.write("src/c.ts", "export function run() {\n  return helper('helper')\n}\n");
+    try project.write("src/notes.txt", "helper\n");
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.run("cm-refs", "local r=refs{name=\"helper\", path=\"src\"}; " ++
+        "for _,it in ipairs(r.items) do " ++
+        "text(fmt(\"#%s:%d:%d %s %s\", it.path, it.line, it.col, it.kind, it.symbol or \"\")) " ++
+        "end; text(fmt(\"#%d %s %s files=%d\", #r.items, r.items[1].kind, " ++
+        "r.skipped[1], r.files))", true);
+    for ([_][]const u8{
+        "#src/a.odin:3:1 definition",
+        "#src/a.odin:6:2 use use",
+        "#src/a.odin:7:7 use use",
+        "#6 definition src/notes.txt files=3",
+    }) |want| try reference_success(result, want);
+    const notes_script = "text(refs{name=\"helper\", path=\"src/notes.txt\"})";
+    const notes = try project.run("cm-refs", notes_script, true);
+    try reference_success(notes, "reference scan unavailable, not searched: src/notes.txt");
+    try reference_success(notes, "not proof of absent references");
+    const single = try project.run("cm-refs", "local r=refs{name=\"helper\", " ++
+        "path=\"src/a.odin\"}; text(r.source); text(r)", true);
+    try testing.expect(!single.is_error);
+    try testing.expect(std.mem.startsWith(u8, single.text, "lsp\n3 references in 1 file") or
+        std.mem.startsWith(u8, single.text, "tree-sitter\nrefs of helper"));
+    const invalid = try project.run("cm-refs", "refs{name=\"a b\"}", true);
+    try testing.expect(invalid.is_error);
+    try reference_contains(invalid.text, "name is one identifier");
+}
+
 // reference: src/agent_core/code_outline_test.odin:100
 test "codemode reference: where groups hits and rejects a literal before calls run" {
     var project: ReferenceProject = undefined;

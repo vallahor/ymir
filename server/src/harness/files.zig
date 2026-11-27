@@ -14,6 +14,7 @@ const unicode_print = @import("../lua/support/unicode_print.zig");
 const rules = @import("../policy/rules.zig");
 const read_defs = @import("read_defs.zig");
 const Finder = @import("../scout/finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const missing_path = @import("missing.zig");
 const hit_role = @import("hit_role.zig");
@@ -92,6 +93,7 @@ pub const Search = struct {
     stop: Stop,
     /// A folded hint starts with the backend that answered, without another miss hint.
     hint_from: ?Searcher.Backend = null,
+    refs_scan: bool = false,
 };
 
 const PolicyGate = @import("../policy/gate.zig");
@@ -2340,6 +2342,9 @@ const GrepRun = struct {
     outside_count: u32 = 0,
     /// expand: the files with a match whose references refs cannot read (read_defs.refs_skip).
     unparsed: std.ArrayList([]const u8) = .empty,
+    refs: std.ArrayList(GrepItem) = .empty,
+    refs_files: u32 = 0,
+    refs_partial: bool = false,
     total: u64 = 0,
     files: u64 = 0,
     /// The plain lines: matches and their context, shown or not.
@@ -2600,6 +2605,82 @@ const MapHit = struct {
     /// The line without its outer blanks, cut at GREP_MAP_TEXT bytes with a last "…".
     text: []const u8,
 };
+
+pub const REFS_FILES_MAX: u32 = 200;
+const REF_TEXT_BYTES_MAX: usize = 160;
+
+/// The internal refs helper supplies its escaped word pattern, not an arbitrary regex.
+fn refs_name(arena: std.mem.Allocator, pattern: []const u8) error{OutOfMemory}![]const u8 {
+    if (pattern.len <= 4 or !std.mem.startsWith(u8, pattern, "\\b") or
+        !std.mem.endsWith(u8, pattern, "\\b")) return "";
+    const word = pattern[2 .. pattern.len - 2];
+    if (std.mem.findScalar(u8, word, '\\') == null) return word;
+    return std.mem.replaceOwned(u8, arena, word, "\\$", "$");
+}
+
+fn refs_line_text(line: []const u8) []const u8 {
+    if (line.len <= REF_TEXT_BYTES_MAX) return line;
+    var end = REF_TEXT_BYTES_MAX;
+    while (end > 0 and (line[end] & 0xC0) == 0x80) end -= 1;
+    return line[0..end];
+}
+
+fn add_named_refs(
+    run: *GrepRun,
+    scratch: std.mem.Allocator,
+    file: GrepFile,
+    name: []const u8,
+    available: bool,
+) error{OutOfMemory}!void {
+    if (run.files > REFS_FILES_MAX) {
+        run.refs_partial = true;
+        return;
+    }
+    const scanned = if (available and !has_nul(file.data))
+        try TreeFinder.named_refs(run.finder, scratch, file.full, file.data, name)
+    else
+        null;
+    const found = scanned orelse {
+        try run.unparsed.append(run.arena, file.shown);
+        return;
+    };
+    run.refs_files += 1;
+    run.refs_partial = run.refs_partial or found.partial;
+    if (found.rows.len == 0) return;
+    const defs = try read_defs.file_defs_stamped(
+        scratch,
+        run.finder,
+        file.full,
+        file.data,
+        file.stamp,
+    );
+    const entries = if (defs) |value| value.entries else &.{};
+    for (found.rows) |row| {
+        const start = row.byte - (row.col - 1);
+        const end = std.mem.findScalarPos(u8, file.data, row.byte, '\n') orelse file.data.len;
+        const line = std.mem.trim(u8, file.data[start..end], " \t\r\n\x0b\x0c");
+        const owner = read_defs.innermost(entries, row.line, false);
+        try run.refs.append(run.arena, .{
+            .path = file.shown,
+            .line = row.line,
+            .col = row.col,
+            .text = try run.arena.dupe(u8, refs_line_text(line)),
+
+            .symbol = if (owner) |entry|
+                if (row.kind == .definition and entry.first == row.line)
+                    null
+                else
+                    try run.arena.dupe(u8, entry.name)
+            else
+                null,
+            .kind = switch (row.kind) {
+                .definition => .definition,
+                .call => .call,
+                .use => .use,
+            },
+        });
+    }
+}
 
 /// The top-level alternatives of a regex: the `|` outside `[]`, `()` and escapes, plus one.
 fn grep_alternatives(pattern: []const u8) u32 {
@@ -3235,6 +3316,7 @@ pub fn grep(
         files = &single;
     }
 
+    const reference_name = if (search.refs_scan) try refs_name(arena, pattern) else "";
     var run: GrepRun = .{
         .arena = arena,
         .finder = finder,
@@ -3334,7 +3416,7 @@ pub fn grep(
             try std.mem.concat(arena, u8, &.{ prefix, file })
         else
             try display_read(arena, context, full);
-        if (form == .definition) {
+        if (form == .definition and !search.refs_scan) {
             if (try read_defs.refs_skip(scratch, context, finder, file_full) != null)
                 try run.unparsed.append(arena, shown_path);
         }
@@ -3349,6 +3431,13 @@ pub fn grep(
             .source_lines = source.items,
             .grammar = finder.language(file_full) != null,
         };
+        if (search.refs_scan) try add_named_refs(
+            &run,
+            scratch,
+            searched,
+            reference_name,
+            (loaded catch null) != null and fits,
+        );
         switch (form) {
             .model => try run.add_rows(scratch, searched),
             .plain, .definition, .body => try run.add_lines(scratch, searched),
@@ -3437,10 +3526,15 @@ pub fn grep(
             try run.bodies.?.json(arena, run.outside.items)
         else if (form == .definition)
             std.json.Stringify.valueAlloc(arena, .{
-                .items = run.items.items,
+                .items = if (search.refs_scan) run.refs.items else run.items.items,
                 .outside = run.outside.items,
                 .unparsed = run.unparsed.items,
-                .truncated = truncated or !shown_all,
+                .reference_files = if (search.refs_scan) run.refs_files else null,
+                .candidate_files = if (search.refs_scan) run.files else null,
+                .truncated = truncated or if (search.refs_scan)
+                    run.refs_partial
+                else
+                    !shown_all,
             }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory
         else
             std.json.Stringify.valueAlloc(

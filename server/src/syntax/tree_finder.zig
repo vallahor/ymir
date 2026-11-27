@@ -510,6 +510,15 @@ fn grammar_calls(
 ) Allocator.Error!?[]const finder_module.CallRef {
     const parsed = finder_state.open(grammar, data, null) orelse return null;
     defer finder_state.close(parsed);
+    return captured_calls(arena, parsed, data, null);
+}
+
+fn captured_calls(
+    arena: Allocator,
+    parsed: Parsed,
+    data: []const u8,
+    word: ?[]const u8,
+) Allocator.Error!?[]const finder_module.CallRef {
     if (std.mem.findScalar(Role, parsed.roles, .call) == null) return null;
     const cursor = parsed.worker.cursor;
     ts.ts_query_cursor_exec(cursor, parsed.query, ts.ts_tree_root_node(parsed.tree));
@@ -530,9 +539,13 @@ fn grammar_calls(
         }
         if (!call) continue;
         if (name) |node| {
+            const shown = ts.text(node, data);
+            if (word) |wanted| {
+                if (!std.mem.eql(u8, shown, wanted)) continue;
+            }
             if (!predicates_pass(parsed.query, match, data)) continue;
             try calls.append(arena, .{
-                .name = ts.text(node, data),
+                .name = shown,
                 .line = ts.ts_node_start_point(node).row + 1,
                 .byte = ts.ts_node_start_byte(node),
             });
@@ -1331,6 +1344,84 @@ fn walk_refs(
         }
     }
     for (out, lists) |*found, list| found.* = list.items;
+}
+
+pub const NamedRef = struct {
+    line: u32,
+    col: u32,
+    byte: u32,
+    kind: Kind,
+
+    pub const Kind = enum { definition, call, use };
+};
+
+pub const NamedRefs = struct { rows: []const NamedRef, partial: bool };
+
+/// Identifier leaves in source order. Only explicit call captures are calls here.
+pub fn named_refs(
+    source: Finder,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+    name: []const u8,
+) Allocator.Error!?NamedRefs {
+    if (source.vtable != &VTABLE) return null;
+    const owner: *TreeFinder = @ptrCast(@alignCast(source.context));
+    const grammar = owner.grammar_of(path) orelse return null;
+    const parsed = owner.open(grammar, data, null) orelse return null;
+    defer owner.close(parsed);
+    const defs = try outline(arena, parsed, data, null, false) orelse return null;
+    const calls = (try captured_calls(arena, parsed, data, name)) orelse &.{};
+    return try walk_named_refs(arena, parsed, data, name, defs, calls);
+}
+
+fn walk_named_refs(
+    arena: Allocator,
+    parsed: Parsed,
+    data: []const u8,
+    name: []const u8,
+    defs: []const Item,
+    calls: []const finder_module.CallRef,
+) Allocator.Error!NamedRefs {
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(parsed.tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var definition_rows: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (defs) |item| {
+        const spelling = data[item.name_start..item.name_end];
+        if (std.mem.eql(u8, spelling, name)) try definition_rows.put(arena, item.first_row, {});
+    }
+    var rows: std.ArrayList(NamedRef) = .empty;
+    var call_index: usize = 0;
+    for (0..NODES_MAX) |_| {
+        const node = ts.ts_tree_cursor_current_node(&cursor);
+        const kind = ts.kind(node);
+        const opaque_node = std.mem.find(u8, kind, "comment") != null or
+            std.mem.find(u8, kind, "string") != null or std.mem.eql(u8, kind, "heredoc_body");
+        if (!opaque_node) {
+            if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+            if (ts.ts_node_is_named(node) and std.mem.eql(u8, ts.text(node, data), name)) {
+                const byte = ts.ts_node_start_byte(node);
+                const point = ts.ts_node_start_point(node);
+                while (call_index < calls.len and calls[call_index].byte < byte) call_index += 1;
+                const called = call_index < calls.len and calls[call_index].byte == byte;
+                try rows.append(arena, .{
+                    .line = point.row + 1,
+                    .col = point.column + 1,
+                    .byte = byte,
+                    .kind = if (called) .call else if (definition_rows.contains(point.row))
+                        .definition
+                    else
+                        .use,
+                });
+                if (rows.items.len == REFS_MAX) break;
+            }
+        }
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor))
+                return .{ .rows = rows.items, .partial = false };
+        }
+    }
+    return .{ .rows = rows.items, .partial = true };
 }
 
 fn is_definition_name(items: []const Item, start: u32) bool {
