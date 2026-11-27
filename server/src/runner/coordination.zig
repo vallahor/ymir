@@ -8913,12 +8913,372 @@ test "query reference: session scope case 39" {
     try expect_query_both(&fixture, QUERY_REFERENCE_DB[22..][0..1]);
 }
 
+const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
+    .{
+        .code = "text(query{from=\"runs\", where={id=\"yw_x\"}}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(query{from=\"runs\", count=true}.rows[1].count)",
+        .want = "2",
+    },
+    .{
+        .code = "text(query{from=\"events\", where={run=\"yw_x\"}}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(query{from=\"mail\", where={sender=\"yw_x\"}}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(query{from=\"mail\", where={recipient=\"sup:s_two\"}}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(query{from=\"reports\", where={run=\"yw_x\"}}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(query{from=\"plans\", where={id=8}}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(query{from=\"steps\", where={plan=8}}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(query{from=\"entries\", where={plan=8}}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(query{from=\"plan_runs\", where={plan=8}}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(query{from=\"steps\", where={plan=9, who=\"yw_x\"}, " ++
+            "select={\"plan\",\"who.task\"}}.rows[1][\"who.task\"] or \"hidden\")",
+        .want = "hidden",
+    },
+    .{
+        .code = "query{from=\"messages\", of=\"s_two\"}",
+        .want = "query: of=s_two is not of your session tree",
+        .bad = true,
+    },
+    .{
+        .code = "query{from=\"session_settings\", of=\"yw_x\"}",
+        .want = "query: of=yw_x is not of your session tree",
+        .bad = true,
+    },
+    .{
+        .code = "text(db{sql=\"SELECT id FROM run WHERE id = 'yw_x'\"}.count)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT count(*) AS n FROM mail WHERE text LIKE " ++
+            "'secret%'\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT count(*) AS n FROM event WHERE run = 'yw_x'\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+            "= 8\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM entry WHERE " ++
+            "body LIKE 'secret%'\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT count(*) AS n FROM main.run WHERE id = " ++
+            "'yw_x'\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM " ++
+            "main.plan\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM MAIN /* x */ " ++
+            ". \\\"plan\\\"\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "local r=db{name=\"planner\", sql=\"SELECT id FROM plan ORDER BY id\"}; " ++
+            "text(r.rows[1].id .. \" \" .. r.rows[2].id .. \" \" .. r.count)",
+        .want = "7 9 2",
+    },
+    .{
+        .code = "text(db{sql=\"WITH x AS (SELECT * FROM main.mail) SELECT count(*) AS " ++
+            "n FROM x WHERE text LIKE 'secret%'\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "db{sql=\"SELECT * FROM session\"}",
+        .want = "session is not readable here",
+        .bad = true,
+    },
+    .{
+        .code = "db{sql=\"SELECT count(*) AS n FROM session\"}",
+        .want = "session is not readable here",
+        .bad = true,
+    },
+    .{
+        .code = "db{sql=\"SELECT count(*) FROM share\"}",
+        .want = "share is not readable here (it holds credentials)",
+        .bad = true,
+    },
+    .{
+        .code = "text(db{sql=\"SELECT count(*) AS n FROM sqlite_temp_master\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "local ok, r = pcall(db, {sql=\"SELECT name FROM pragma_table_list " ++
+            "WHERE name = 'session'\"}); text(ok and tostring(r.count) or \"0\")",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT count(*) AS n FROM main.mail NATURAL JOIN " ++
+            "(SELECT 'sup:s_two' AS recipient)\"}.rows[1].n)",
+        .want = "0",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT '--' AS c, count(*) AS n FROM main.run\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "text(db{sql=\"SELECT '/*' AS c, count(*) AS n FROM main.mail\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+            "IN (SELECT 7 WHERE 'src/main.odin' != '')\"}.rows[1].n)",
+        .want = "1",
+    },
+    .{
+        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan AS " ++
+            "remain WHERE remain.id > 0\"}.rows[1].n)",
+        .want = "2",
+    },
+    .{
+        .code = "local r=db{sql=\"SELECT seq FROM sqlite_sequence WHERE name = " ++
+            "'mail'\"}; text(tostring(r.rows[1] and r.rows[1].seq))",
+        .want = "2",
+    },
+    .{
+        .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_x\", " ++
+            "role=\"worker\"}, select={\"run\",\"at\"}}; text(r.count .. \" \" .. " ++
+            "tostring(r.rows[1].at))",
+        .want = "1 nil",
+    },
+    .{
+        .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_a\"}, " ++
+            "select={\"run\",\"at\"}}; text(tostring(r.rows[1].at ~= nil))",
+        .want = "true",
+    },
+    .{
+        .code = "db{name=\"s_two\", sql=\"SELECT * FROM setting\"}",
+        .want = "s_two is not of your session tree",
+        .bad = true,
+    },
+    .{
+        .code = "db{name=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
+        .want = "s_two is not of your session tree",
+        .bad = true,
+    },
+    .{
+        .code = "text(query{from=\"plans\", where={id=9}}.rows[1].title)",
+        .want = "Plan nine",
+    },
+    .{
+        .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_x\", " ++
+            "role=\"worker\"}, " ++
+            "select={\"run\",\"role\",\"state\",\"step\",\"run.task\"}}; " ++
+            "text(r.rows[1].role .. \" \" .. r.rows[1].state .. \" \" .. " ++
+            "r.rows[1].step .. \" \" .. tostring(r.rows[1][\"run.task\"]))",
+        .want = "worker running 1 nil",
+    },
+    .{
+        .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_a\"}}; " ++
+            "text(r.rows[1].role)",
+        .want = "reviewer",
+    },
+    .{
+        .code = "local r=query{from=\"plan_runs\", where={run=\"yw_a\"}, order=\"plan\", " ++
+            "group=\"plan\"}; text(r.rows[1].plan .. \" \" .. r.rows[2].plan)",
+        .want = "7 9",
+    },
+    .{
+        .code = "local r=query{from=\"plan_sessions\", where={plan=9}, order=\"role\"}; " ++
+            "text(r.rows[1].session .. \" \" .. r.rows[1].role .. \" \" .. " ++
+            "r.rows[2].session .. \" \" .. r.rows[2].role)",
+        .want = "s_two owner s_one worked",
+    },
+    .{
+        .code = "text(query{from=\"plan_sessions\", where={plan=7}}.rows[1].session)",
+        .want = "s_one",
+    },
+    .{
+        .code = "text(query{from=\"entries\", where={plan=9}}.rows[1].author)",
+        .want = "yw_a",
+    },
+    .{
+        .code = "text(query{from=\"settings\"}.scope)",
+        .want = "scope: project-wide",
+    },
+};
+
+const QUERY_REFERENCE_MAIN = [_]QueryReferenceCase{
+    .{
+        .code = "text(query{from=\"steps\"}.scope)",
+        .want = "scope: your session tree; plan 7 (yours)",
+    },
+    .{
+        .code = "text(query{from=\"steps\"}.count)",
+        .want = "2",
+    },
+    .{
+        .code = "text(query{from=\"steps\", where={plan=9}}.scope)",
+        .want = "scope: your session tree",
+    },
+    .{
+        .code = "text(query{from=\"steps\", where={plan=\"mine\"}}.count)",
+        .want = "2",
+    },
+    .{
+        .code = "text(query{from=\"mail\"}.scope)",
+        .want = "to or from sup:s_one (yours)",
+    },
+    .{
+        .code = "text(query{from=\"mail\"}.rows[1].text)",
+        .want = "done",
+    },
+    .{
+        .code = "text(query{from=\"mail\"}.count)",
+        .want = "1",
+    },
+    .{
+        .code = "text(query{from=\"mail\", where={recipient=\"yw_a\"}}.count)",
+        .want = "1",
+    },
+    .{
+        .code = "text(query{from=\"events\"}.count)",
+        .want = "1",
+    },
+    .{
+        .code = "local r=query{from=\"kv\"}; text(r.text)",
+        .want = "scope: your session tree\nkey\tvalue\nbus\tx",
+    },
+};
+
+const QUERY_REFERENCE_WORKER = [_]QueryReferenceCase{
+    .{
+        .code = "text(query{from=\"entries\"}.scope)",
+        .want = "scope: your session tree; plan 7 step 1 (yours)",
+    },
+    .{
+        .code = "text(query{from=\"entries\"}.count)",
+        .want = "1",
+    },
+    .{
+        .code = "text(query{from=\"entries\", where={plan=9}, select=\"body\"}.rows[1].body)",
+        .want = "looks right",
+    },
+    .{
+        .code = "text(query{from=\"steps\"}.count)",
+        .want = "2",
+    },
+    .{
+        .code = "text(query{from=\"criteria\", where={n=\"mine\"}}.count)",
+        .want = "1",
+    },
+    .{
+        .code = "text(query{from=\"events\"}.scope)",
+        .want = "run yw_a (yours)",
+    },
+    .{
+        .code = "text(query{from=\"mail\"}.count)",
+        .want = "2",
+    },
+    .{
+        .code = "text(query{from=\"mail\", where={sender=\"me\"}}.rows[1].recipient)",
+        .want = "sup:s_one",
+    },
+    .{
+        .code = "text(query{from=\"mail\", where={recipient=\"me\"}}.count)",
+        .want = "1",
+    },
+    .{
+        .code = "text(query{from=\"runs\", where={id=\"me\"}}.rows[1].name)",
+        .want = "p7-sup",
+    },
+};
+
 // reference: src/agent_core/query_test.odin:240
 test "query reference: session scope case 35" {
     var fixture: QueryFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     try expect_query_both(&fixture, QUERY_REFERENCE_HIDDEN[34..][0..1]);
+}
+
+// reference: src/agent_core/query_test.odin:258
+fn expect_query_no_leak(fixture: *QueryFixture, who: []const u8) !void {
+    const project = [_][]const u8{
+        "SELECT text FROM main.mail FULL JOIN (SELECT 1 AS text WHERE 0) USING (text)",
+        "SELECT id, answer FROM main.run FULL JOIN " ++
+            "(SELECT 1 AS id, 2 AS answer WHERE 0) USING (id, answer)",
+        "SELECT id, title FROM session FULL JOIN " ++
+            "(SELECT 1 AS id, 2 AS title WHERE 0) USING (id, title)",
+        "SELECT token FROM share FULL JOIN (SELECT 1 AS token WHERE 0) USING (token)",
+        "SELECT hex(substr(data, 1, 16)) AS h, length(data) AS len " ++
+            "FROM sqlite_dbpage WHERE pgno = 1",
+        "SELECT name FROM dbstat LIMIT 3",
+        "SELECT id FROM temp.ymir_scope",
+    };
+    const planner_queries = [_][]const u8{
+        "SELECT title FROM main.plan FULL JOIN (SELECT 1 AS title WHERE 0) USING (title)",
+        "SELECT title FROM step NATURAL JOIN (SELECT 8 AS plan)",
+    };
+    const arena = fixture.memory.allocator();
+    var pass = true;
+    const queries_by_database = [_][]const []const u8{ &project, &planner_queries };
+    for ([_][]const u8{ "project", "planner" }, queries_by_database) |name, queries| {
+        for (queries) |sql| {
+            const result = try fixture.db(try arena.print(
+                "{{\"name\":\"{s}\",\"sql\":\"{s}\"}}",
+                .{ name, sql },
+            ));
+            for ([_][]const u8{ "secret", "yw_x", "s_two", "Plan eight", "Secret step" }) |marker| {
+                if (std.mem.find(u8, result.text, marker) == null) continue;
+                pass = false;
+                std.debug.print("{s}: {s}: {s} leaks: {s}\n", .{ who, sql, marker, result.text });
+            }
+        }
+    }
+    try testing.expect(pass);
+}
+
+// reference: src/agent_core/query_test.odin:185
+test "query reference: session scope for main and worker" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_no_leak(&fixture, "main");
+    try expect_query_reference(&fixture, &QUERY_REFERENCE_HIDDEN);
+    try expect_query_reference(&fixture, &QUERY_REFERENCE_MAIN);
+    fixture.worker();
+    try expect_query_no_leak(&fixture, "worker");
+    try expect_query_reference(&fixture, &QUERY_REFERENCE_HIDDEN);
+    try expect_query_reference(&fixture, &QUERY_REFERENCE_WORKER);
 }
 
 // reference: src/agent_core/query_test.odin:351
