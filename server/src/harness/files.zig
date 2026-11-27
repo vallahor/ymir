@@ -7481,3 +7481,133 @@ test "harness files: a search root or a folder read that does not open fails as 
     try testing.expect(symbol.failed);
     try testing.expectEqualStrings("cannot read d000: Permission_Denied", symbol.text);
 }
+
+// reference: src/harness/harness_test.odin:415
+test "harness reference: search tools" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/a.odin", "foo :: 1\nbar :: foo\n");
+    try fixture.put(".git/x.odin", "foo\n");
+    const walked = try fixture.search(
+        grep,
+        "{\"pattern\":\"fo+\",\"limit\":200,\"expand\":\"none\"}",
+        false,
+    );
+    try testing.expect(!walked.failed);
+    try testing.expect(std.mem.find(u8, walked.text, "src/a.odin:1:foo :: 1") != null);
+    try testing.expect(std.mem.find(u8, walked.text, "src/a.odin:2:bar :: foo") != null);
+    try testing.expect(std.mem.find(u8, walked.text, ".git") == null);
+    const missing = try fixture.search(grep, "{\"pattern\":\"nothing-here\",\"limit\":200}", false);
+    try testing.expect(!missing.failed);
+    try testing.expectEqualStrings("No matches", missing.text);
+    const paths_result = try fixture.search(find, "{\"pattern\":\"*.odin\",\"limit\":1000}", false);
+    try testing.expectEqualStrings(
+        "summary: 1 file in 1 folder\n\"src/\"[1]: a.odin\n",
+        paths_result.text,
+    );
+
+    const arena = fixture.arena_state.allocator();
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    const path_env = try testing.environ.getAlloc(arena, "PATH");
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => "",
+        else => |rest| return rest,
+    };
+    try searcher.configure(.{
+        .order = .builtin,
+        .rg = "rg",
+        .path_env = path_env,
+        .fff = .{ .override = library },
+    });
+    try testing.expectEqual(Searcher.Backend.builtin, searcher.order.load(.acquire).backends()[0]);
+    const search: Search = .{ .searcher = &searcher, .stop = .{ .io = testing.io } };
+    const bar_args = Args.parse(arena, "{\"pattern\":\"bar\"}");
+    const bar = try grep(arena, &fixture.context, bar_args, false, search);
+    errdefer std.debug.print("bar: {s}\n", .{bar.text});
+    try testing.expect(std.mem.find(u8, bar.text, "\"src/a.odin\"[1]{") != null);
+    try testing.expect(std.mem.find(u8, bar.text, "\n  2,") != null);
+    try testing.expect(std.mem.find(u8, bar.text, "\n  2,1,") == null);
+    try testing.expect(std.mem.find(u8, bar.text, ",bar :: foo\n") != null);
+    const absolute = try arena.print(
+        "{{\"pattern\":\"foo\",\"path\":\"{s}/src/a.odin\",\"expand\":\"none\"}}",
+        .{fixture.context.root},
+    );
+    for ([_]Searcher.Order{ .rg, .builtin, .fff }) |order| {
+        searcher.order.store(order, .release);
+        for ([_][]const u8{
+            "{\"pattern\":\"foo\",\"path\":\"src/a.odin\",\"expand\":\"none\"}", absolute,
+        }) |args| {
+            const parsed = Args.parse(arena, args);
+            const result = try grep(arena, &fixture.context, parsed, false, search);
+            errdefer std.debug.print("{t} {s}: {s}\n", .{ order, args, result.text });
+            try testing.expect(std.mem.endsWith(u8, result.text, "1:foo :: 1\n2:bar :: foo\n"));
+            try testing.expect(std.mem.find(u8, result.text, "a.odin:") == null);
+        }
+    }
+}
+
+// reference: src/harness/harness_test.odin:459
+test "harness reference: indexed search" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.context.root;
+    const git = try std.process.run(arena, testing.io, .{
+        .argv = &.{ "git", "init", "-q" },
+        .cwd = .{ .path = root },
+    });
+    try testing.expectEqual(0, git.term.exited);
+    try fixture.put("src/a.odin", "foo :: 1\nbar :: foo\n");
+    try fixture.put("top.txt", "foo here\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, root);
+    defer searcher.deinit();
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => |rest| return rest,
+    };
+    const path_env = try testing.environ.getAlloc(arena, "PATH");
+    try searcher.configure(.{
+        .order = .fff,
+        .rg = "rg",
+        .path_env = path_env,
+        .fff = .{ .override = library },
+    });
+    const scope = try std.fs.path.join(arena, &.{ root, "src" });
+    const stop = Stop.after_ms(testing.io, null, 20_000);
+    const search: Search = .{ .searcher = &searcher, .stop = stop };
+    const literal_args = try arena.print(
+        "{{\"pattern\":\"foo\",\"path\":\"{s}\",\"limit\":200,\"expand\":\"none\"}}",
+        .{scope},
+    );
+    const parsed = Args.parse(arena, literal_args);
+    const fff_grep = try grep(arena, &fixture.context, parsed, false, search);
+    errdefer std.debug.print("indexed grep: {s}\n{s}\n", .{ fff_grep.text, fff_grep.details_json });
+    try testing.expect(std.mem.find(u8, fff_grep.details_json, "\"search\":\"fff\"") != null);
+    try testing.expect(std.mem.find(u8, fff_grep.text, "src/a.odin:1:foo :: 1") != null);
+    try testing.expect(std.mem.find(u8, fff_grep.text, "src/a.odin:2:bar :: foo") != null);
+    try testing.expect(std.mem.find(u8, fff_grep.text, "top.txt") == null);
+
+    const regex: Searcher.Query = .{ .grep = .{
+        .pattern = "ba.",
+        .literal = false,
+        .ignore_case = false,
+    } };
+    try testing.expect(try searcher.by_fff(arena, root, regex, 200, stop) == null);
+    searcher.order.store(.rg, .release);
+    for ([_][]const u8{ root, scope }) |folder| {
+        const args = try arena.print(
+            "{{\"pattern\":\"ba.\",\"path\":\"{s}\",\"limit\":200,\"expand\":\"none\"}}",
+            .{folder},
+        );
+        const result = try grep(arena, &fixture.context, Args.parse(arena, args), false, search);
+        try testing.expect(!result.failed);
+        try testing.expect(std.mem.startsWith(u8, result.text, "src/a.odin:2:"));
+    }
+    searcher.order.store(.fff, .release);
+    const find_args = Args.parse(arena, "{\"pattern\":\"*.odin\",\"limit\":1000}");
+    const listing = try find(arena, &fixture.context, find_args, false, search);
+    try testing.expect(std.mem.find(u8, listing.details_json, "\"search\":\"fff\"") == null);
+}
