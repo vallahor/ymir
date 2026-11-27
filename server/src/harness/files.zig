@@ -3872,6 +3872,350 @@ const Fixture = struct {
     }
 };
 
+fn reference_search(
+    fixture: *Fixture,
+    searcher: *Searcher,
+    comptime tool: Fixture.SearchTool,
+    args: []const u8,
+) error{OutOfMemory}!Result {
+    const arena = fixture.arena_state.allocator();
+    return tool(arena, &fixture.context, Args.parse(arena, args), false, .{
+        .searcher = searcher,
+        .stop = .after_ms(testing.io, null, 20_000),
+    });
+}
+
+// reference: src/harness/search_regression_test.odin:18
+test "reference search: scope and failure contract" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("Case Space/Keep.odin", "syntax.Kind\n.Comment\nsyntax_color\n");
+    try fixture.put("Case Space/drop.txt", "syntax_color\n");
+    try fixture.put("Other/Outside.odin", "syntax_color\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    const path_env = try testing.environ.getAlloc(arena, "PATH");
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => "",
+        else => return err,
+    };
+    try searcher.configure(.{ .path_env = path_env, .fff = .{ .override = library } });
+    for ([_]Searcher.Order{ .rg, .builtin, .fff }) |backend| {
+        searcher.set_order(backend);
+        for ([_][]const u8{ "Case Space", "Case Space/Keep.odin" }, 0..) |path, index| {
+            const args = try arena.print(
+                "{{\"pattern\":\"syntax.Kind|\\\\.Comment|syntax_color\",\"path\":{f}," ++
+                    "\"glob\":\"*.odin\",\"expand\":\"none\"}}",
+                .{std.json.fmt(path, .{})},
+            );
+            const r = try reference_search(&fixture, &searcher, grep, args);
+            const line = if (index == 1) "2:.Comment" else "Keep.odin:2:.Comment";
+            errdefer std.debug.print("expected {q}, got {q}\n", .{ line, r.text });
+            try testing.expect(!r.failed);
+            try testing.expect(std.mem.find(u8, r.text, line) != null);
+            try testing.expect(std.mem.find(u8, r.text, "drop.txt") == null);
+            try testing.expect(std.mem.find(u8, r.text, "Outside.odin") == null);
+        }
+        const checks = [_]struct {
+            tool: catalog.Kind,
+            args: []const u8,
+            want: []const u8,
+        }{
+            .{ .tool = .grep, .args =
+            \\{"pattern":"nothing-here","path":"Case Space","glob":"*.odin"}
+            , .want = "No matches" },
+            .{ .tool = .grep, .args =
+            \\{"pattern":"syntax_color","path":"Case Space","glob":"*.none"}
+            , .want = "No matches" },
+            .{ .tool = .find, .args =
+            \\{"pattern":"*.none","path":"Case Space"}
+            , .want = "No files" },
+            .{ .tool = .find, .args =
+            \\{"pattern":"*.odin","path":"Case Space"}
+            , .want = "\"Case Space/\"[1]: Keep.odin" },
+        };
+        for (checks) |check_case| {
+            const r = if (check_case.tool == .find)
+                try reference_search(&fixture, &searcher, find, check_case.args)
+            else
+                try reference_search(&fixture, &searcher, grep, check_case.args);
+            try testing.expect(!r.failed);
+            try testing.expect(std.mem.find(u8, r.text, check_case.want) != null);
+            if (check_case.tool == .find) {
+                try testing.expect(std.mem.find(u8, r.text, "Outside.odin") == null);
+            }
+        }
+        const missing = "{\"pattern\":\"*\",\"path\":\"missing-root\"}";
+        for ([_]Result{
+            try reference_search(&fixture, &searcher, grep, missing),
+            try reference_search(&fixture, &searcher, find, missing),
+        }) |r| {
+            try testing.expect(r.failed);
+            try testing.expect(std.mem.find(u8, r.text, "missing-root") != null);
+            try testing.expect(std.mem.find(u8, r.text, "verify the path") != null);
+            try testing.expect(std.mem.find(u8, r.text, "No matches") == null);
+            try testing.expect(std.mem.find(u8, r.text, "No files") == null);
+        }
+        const file = try reference_search(&fixture, &searcher, find,
+            \\{"pattern":"*.odin","path":"Case Space/Keep.odin"}
+        );
+        try testing.expect(file.failed);
+        try testing.expect(std.mem.find(u8, file.text, "not a directory") != null);
+    }
+    searcher.set_order(.rg);
+    const bad = try reference_search(&fixture, &searcher, grep,
+        \\{"pattern":"[","path":"Case Space","glob":"*.odin"}
+    );
+    try testing.expect(bad.failed);
+    try testing.expect(std.mem.find(u8, bad.text, "search failed (exit 2)") != null);
+    try testing.expect(std.mem.find(u8, bad.text, "rg") == null);
+    var launch_failure: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer launch_failure.deinit();
+    launch_failure.rg = "/nonexistent/ymir-search-regression-rg";
+    const fallback = try reference_search(&fixture, &launch_failure, grep,
+        \\{"pattern":"syntax_color","path":"Case Space","glob":"*.odin"}
+    );
+    try testing.expect(!fallback.failed);
+    try testing.expect(std.mem.find(u8, fallback.text, "Keep.odin") != null);
+    var no_rg: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer no_rg.deinit();
+    try no_rg.configure(.{ .path_env = fixture.context.root, .order = .rg });
+    const r = try reference_search(&fixture, &no_rg, grep,
+        \\{"pattern":"syntax_color","path":"Case Space","glob":"*.odin","expand":"none"}
+    );
+    try testing.expect(!r.failed);
+    try testing.expectEqualStrings("Case Space/Keep.odin:3:syntax_color\n", r.text);
+    try testing.expect(std.mem.find(u8, r.details_json, "\"search\":\"odin\"") != null);
+}
+
+// reference: src/harness/search_regression_test.odin:129
+test "reference search: wildcard directory fallback" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("scope*wild/keep.txt", "needle\n");
+    try fixture.put("scopeOtherwild/outside.txt", "needle\n");
+    const scope = try std.fs.path.join(arena, &.{ fixture.context.root, "scope*wild" });
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    const path_env = try testing.environ.getAlloc(arena, "PATH");
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => "",
+        else => return err,
+    };
+    try searcher.configure(.{ .path_env = path_env, .fff = .{ .override = library } });
+    const query: Searcher.Query = .{
+        .grep = .{ .pattern = "needle", .literal = false, .ignore_case = false },
+    };
+    const stop: Stop = .after_ms(testing.io, null, 20_000);
+    try testing.expectEqual(null, try searcher.by_fff(arena, scope, query, 200, stop));
+    const grep_args = "{\"pattern\":\"needle\",\"path\":\"scope*wild\",\"expand\":\"none\"}";
+    searcher.set_order(.rg);
+    const baseline = try reference_search(&fixture, &searcher, grep, grep_args);
+    try testing.expect(!baseline.failed);
+    try testing.expect(std.mem.find(u8, baseline.text, "keep.txt:1:needle") != null);
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", baseline.details_json);
+    searcher.set_order(.fff);
+    const selected = try reference_search(&fixture, &searcher, grep, grep_args);
+    try testing.expect(!selected.failed);
+    try testing.expect(std.mem.find(u8, selected.text, "keep.txt:1:needle") != null);
+    try testing.expect(std.mem.find(u8, selected.text, "outside.txt") == null);
+    try testing.expect(std.mem.find(u8, baseline.text, "outside.txt") == null);
+
+    try testing.expectEqual(null, try searcher.by_fff(arena, scope, .list, 1000, stop));
+    const dir: Context = .{ .io = testing.io, .root = scope };
+    searcher.set_order(.rg);
+    const find_args = Args.parse(arena, "{\"pattern\":\"*.txt\"}");
+    const find_baseline = try find(arena, &dir, find_args, false, .{
+        .searcher = &searcher,
+        .stop = stop,
+    });
+    try testing.expect(!find_baseline.failed);
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", find_baseline.details_json);
+    try testing.expectEqualStrings(
+        "summary: 1 file in 1 folder\n\"./\"[1]: keep.txt\n",
+        find_baseline.text,
+    );
+    searcher.set_order(.fff);
+    const listed = try reference_search(&fixture, &searcher, find,
+        \\{"pattern":"*.txt","path":"scope*wild"}
+    );
+    try testing.expect(!listed.failed);
+    try testing.expect(std.mem.find(u8, listed.text, "keep.txt") != null);
+    try testing.expect(std.mem.find(u8, listed.text, "outside.txt") == null);
+}
+
+// reference: src/harness/search_regression_test.odin:176
+test "reference search: reject NUL before dispatch" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    const cases = [_]struct { is_find: bool = false, field: []const u8, args: []const u8 }{
+        .{ .field = "pattern", .args = "{\"pattern\":\"lower\\u0000missing\"}" },
+        .{ .field = "pattern", .args = "{\"pattern\":\"lower\\u0000missing\",\"literal\":true}" },
+        .{ .field = "path", .args = "{\"pattern\":\"lower\",\"path\":\".\\u0000missing\"}" },
+        .{ .field = "glob", .args = "{\"pattern\":\"lower\",\"glob\":\"*.odin\\u0000missing\"}" },
+        .{ .is_find = true, .field = "pattern", .args = "{\"pattern\":\"*.odin\\u0000missing\"}" },
+        .{
+            .is_find = true,
+            .field = "path",
+            .args = "{\"pattern\":\"*.odin\",\"path\":\".\\u0000missing\"}",
+        },
+    };
+    for ([_]Searcher.Order{ .fff, .rg, .builtin }) |order| {
+        searcher.set_order(order);
+        for (cases) |case| {
+            const result = if (case.is_find)
+                try reference_search(&fixture, &searcher, find, case.args)
+            else
+                try reference_search(&fixture, &searcher, grep, case.args);
+            const wanted = try arena.print("{s} must not contain NUL bytes", .{case.field});
+            errdefer std.debug.print("{t} {s}: expected {q}, got {q}\n", .{
+                order, case.args, wanted, result.text,
+            });
+            try testing.expect(result.failed);
+            try testing.expect(std.mem.find(u8, result.text, wanted) != null);
+        }
+    }
+}
+
+// reference: src/harness/search_regression_test.odin:240
+test "reference search: case regex and options" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("case.txt", "lower\nLOWER\nSpace WORD\n\nliteral.dot\nliteralXdot\n_AZaz09\n");
+    try fixture.put("second.txt", "other\n");
+    var selected: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer selected.deinit();
+    var rg: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer rg.deinit();
+    const path = try testing.environ.getAlloc(arena, "PATH");
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => null,
+        else => return err,
+    };
+    try selected.configure(.{ .path_env = path, .order = .fff, .fff = .{ .override = library } });
+    try rg.configure(.{ .path_env = path, .order = .rg });
+    try testing.expectEqual(Searcher.Backend.fff, selected.order.load(.acquire).backends()[0]);
+    const stop: Stop = .after_ms(testing.io, null, 20_000);
+    const unsupported: Searcher.Query = .{
+        .grep = .{ .pattern = "\\S+", .literal = false, .ignore_case = true },
+    };
+    const unsupported_result =
+        try selected.by_fff(arena, fixture.context.root, unsupported, 200, stop);
+    try testing.expectEqual(null, unsupported_result);
+    const cases = [_]struct { pattern: []const u8, literal: bool = false, plain: bool = false }{
+        .{ .pattern = "lower", .plain = true },
+        .{ .pattern = "LOWER", .plain = true },
+        .{ .pattern = "_AZaz09", .plain = true },
+        .{ .pattern = "\\D+" },
+        .{ .pattern = "\\S+" },
+        .{ .pattern = "\\W+" },
+        .{ .pattern = "literal.dot", .literal = true },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |ignore_case| {
+            const args = try arena.print(
+                "{{\"pattern\":{f},\"ignoreCase\":{},\"literal\":{},\"expand\":\"none\"}}",
+                .{ std.json.fmt(case.pattern, .{}), ignore_case, case.literal },
+            );
+            const baseline = try reference_search(&fixture, &rg, grep, args);
+            try testing.expect(!baseline.failed);
+            try testing.expectEqualStrings("{\"search\":\"rg\"}", baseline.details_json);
+            const query: Searcher.Query = .{ .grep = .{
+                .pattern = case.pattern,
+                .ignore_case = ignore_case,
+                .literal = case.literal,
+            } };
+            const direct = try selected.by_fff(arena, fixture.context.root, query, 200, stop);
+            const supported = !ignore_case and (case.plain or case.literal);
+            if (!supported) try testing.expectEqual(null, direct);
+            if (supported and library != null) try testing.expect(direct != null);
+            const result = try reference_search(&fixture, &selected, grep, args);
+            errdefer std.debug.print("{s}: rg {q}, fff order {q}\n", .{
+                args, baseline.text, result.text,
+            });
+            try testing.expect(!result.failed);
+            if (direct != null) {
+                try testing.expectEqualStrings("{\"search\":\"fff\"}", result.details_json);
+            }
+            const case_lines = 7;
+            for (1..case_lines + 1) |line| {
+                const marker = try arena.print("case.txt:{d}:", .{line});
+                try testing.expectEqual(
+                    std.mem.find(u8, baseline.text, marker) != null,
+                    std.mem.find(u8, result.text, marker) != null,
+                );
+            }
+        }
+    }
+    const limited = "{\"pattern\":\"literal\",\"limit\":1,\"expand\":\"none\"}";
+    const walked = try fixture.search(grep, limited, false);
+    try testing.expect(std.mem.startsWith(u8, walked.text, "[cut: 1 of 2 lines shown;"));
+    try testing.expect(std.mem.find(u8, walked.text, "(2 matching lines in 1 files)") != null);
+    if (library != null) {
+        const result = try reference_search(&fixture, &selected, grep, limited);
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings("{\"search\":\"fff\"}", result.details_json);
+        try testing.expectEqualStrings(
+            "[cut: 1 of 2 lines shown; the last line says more]\ncase.txt:5:literal.dot\n" ++
+                "[1 more lines: 1 of 2 lines shown (2 matching lines in 1 files); " ++
+                "narrow the pattern or the path, or raise limit]\n",
+            result.text,
+        );
+    }
+    for ([_]*Searcher{ &selected, &rg }) |searcher| {
+        const checks = [_]struct { options: []const u8, want: []const u8, absent: []const u8 = "" }{
+            .{
+                .options = "{\"pattern\":\"LOWER\",\"ignoreCase\":true}",
+                .want = "\n  1,ref,lower\n",
+            },
+            .{
+                .options = "{\"pattern\":\"\\\\S+\",\"ignoreCase\":true,\"expand\":\"none\"}",
+                .want = "case.txt:2:LOWER",
+            },
+            .{
+                .options = "{\"pattern\":\"literal.dot\",\"literal\":true}",
+                .want = "literal.dot",
+                .absent = "literalXdot",
+            },
+            .{
+                .options = "{\"pattern\":\"LOWER\",\"context\":1}",
+                .want = "Space WORD",
+                .absent = "literal.dot",
+            },
+            .{
+                .options = "{\"pattern\":\".\",\"limit\":1}",
+                .want = "\nshown: 1 of ",
+                .absent = "\n  2,",
+            },
+        };
+        for (checks) |case| {
+            const result = try reference_search(&fixture, searcher, grep, case.options);
+            errdefer std.debug.print("expected {q}, got {q}\n", .{ case.want, result.text });
+            try testing.expect(!result.failed);
+            try testing.expect(std.mem.find(u8, result.text, case.want) != null);
+            if (case.absent.len != 0) {
+                try testing.expect(std.mem.find(u8, result.text, case.absent) == null);
+            }
+        }
+        const find_args = "{\"pattern\":\"*.txt\",\"limit\":1}";
+        const result = try reference_search(&fixture, searcher, find, find_args);
+        try testing.expect(!result.failed);
+        const summary = "\nshown: 1 of 2 files (limit=2 shows all)\n";
+        try testing.expect(std.mem.find(u8, result.text, summary) != null);
+    }
+}
+
 test "harness files: a tool path is trimmed and ~ is the home" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
