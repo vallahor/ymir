@@ -277,6 +277,65 @@ test "codemode parity replay: read all large files" {
     try testing.expect(!result.failed);
 }
 
+// no reference test: git grep 'text(.*tools.find\|text(fs)\|text(f)' -- 'src/*_test.odin'
+// expected from: the reference binary, rand-ref-c call 1 (before the agent guide line)
+test "codemode parity replay: show a structured find" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    for ([_][]const u8{
+        ".artifacts", ".git", ".pi",      ".ymir", "assets", "build", "data", "docs",
+        "examples",   "src",  "testdata", "tools",
+    }) |folder| try tmp.dir.createDir(testing.io, folder, .default_dir);
+    for ([_][]const u8{
+        ".gitignore", "AGENTS.md", "README.md", "build.sh", "build_hot_reload.sh",
+        "check.sh",   "test.sh",
+    }) |name| try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "" });
+    const List = struct { folder: []const u8, names: []const []const u8 };
+    for ([_]List{ .{ .folder = "data/jev/calibration-20261108-r1", .names = &.{
+        "analysis-body", "execution-calibration", "execution-validation",
+    } }, .{ .folder = "docs/bench/jev-compact-tool-simulation-20261108", .names = &.{
+        "diagnostic-offline", "diagnostic", "dispatch",  "lifecycle",      "offline",
+        "prepare",            "privacy",    "prototype", "repair-offline",
+    } } }) |list| {
+        try tmp.dir.createDirPath(testing.io, list.folder);
+        for (list.names) |name| try tmp.dir.writeFile(testing.io, .{
+            .sub_path = try arena.print("{s}/{s}.js", .{ list.folder, name }),
+            .data = "",
+        });
+    }
+    var clock = SystemClock.init(testing.io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    defer harness.deinit();
+    defer session.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, session.codemode.catalog,
+        \\local f=tools.find({path=".",pattern="*.js"},{structured=true})
+        \\text(f)
+        \\text(tools.ls{path="."})
+    , .{ .stop = &stop });
+    try testing.expectEqualStrings(
+        "summary: 12 files in 2 folders\n" ++
+            "\"data/jev/calibration-20261108-r1/\"[3]: " ++
+            "analysis-body.js,execution-calibration.js,execution-validation.js\n" ++
+            "\"docs/bench/jev-compact-tool-simulation-20261108/\"[9]: " ++
+            "diagnostic-offline.js,diagnostic.js,dispatch.js,lifecycle.js,offline.js," ++
+            "prepare.js,privacy.js,prototype.js,repair-offline.js\n\n" ++
+            "dirs[12]: .artifacts,.git,.pi,.ymir,assets,build,data,docs," ++
+            "examples,src,testdata,tools\n" ++
+            "files[7]: .gitignore,AGENTS.md,README.md,build.sh," ++
+            "build_hot_reload.sh,check.sh,test.sh\n",
+        result.text,
+    );
+    try testing.expect(!result.failed);
+}
+
 test "codemode: a call returns its text, the args drop expect, prints come first" {
     var r: Run = .init();
     defer r.deinit();

@@ -5037,7 +5037,10 @@ fn structured_value(
     try value.raw_set_str(&ev.o, ev.arena, outcome, "ok", value.bool_value(!result.failed));
     const items = value.raw_get_str(&ev.o, t, "items").kind != .nil;
     const items_read = kept == .read and items;
-    if (kept == .find or kept == .ls) try add_path_list(ev, t, result.text);
+    if (kept == .find or kept == .ls) {
+        try add_path_list(ev, t, result.text);
+        ev.o.tables.items(.meta)[@backingInt(t)] = .text;
+    }
     if (!items_read and value.raw_get_str(&ev.o, t, "text").kind == .nil) {
         try value.raw_set_str(
             &ev.o,
