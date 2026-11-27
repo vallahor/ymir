@@ -1893,16 +1893,6 @@ test "codemode helpers: around reads a window around each match" {
             .text = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}",
         },
         .{
-            .source = "return select(2, pcall(around, {path='a.zig', pattern='near', before={}}))",
-            .text = "[string \"codemode\"]:1: attempt to perform arithmetic on a table value " ++
-                "(local 'before')",
-        },
-        .{
-            .source = "local ok, e = pcall(function()\n" ++
-                "  return around{path='a.zig', pattern='near', after='x'}\nend) return e",
-            .text = "[string \"codemode\"]:2: attempt to add a 'number' with a 'string'",
-        },
-        .{
             .source = "return around{path='a.zig', pattern='none', after={}}",
             .text = "No matches",
         },

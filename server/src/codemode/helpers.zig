@@ -2368,7 +2368,12 @@ fn window_count(ev: *Eval, v: Value, comptime before: bool) LuaFailure!Value {
     else
         try ev.arena.print("attempt to perform arithmetic on a {s} value (local '" ++ name ++
             "')", .{value.type_name(v)});
-    return eval.throw_at_caller(ev, msg);
+    // This arithmetic fails inside the helper, not at the script's call site.
+    const AROUND_ARITHMETIC_LINE = 891;
+    return eval.throw(ev, try ev.arena.print(
+        "[string \"ymir-prelude\"]:{d}: {s}",
+        .{ AROUND_ARITHMETIC_LINE, msg },
+    ));
 }
 
 /// Grep one file without expansion. Only a numeric prefix before the first colon names a hit.

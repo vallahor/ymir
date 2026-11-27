@@ -986,6 +986,8 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             line,
             .{ .ignore_unknown_fields = true },
         );
+        // Row 9 also pins both caught arithmetic errors.
+        // reference: src/native_eval/native_eval_test.odin:836
         // These signature cases have no catalog entries to describe.
         const tools: []const Tool = switch (number) {
             18 => &.{}, // reference: src/native_eval/native_eval_test.odin:313
