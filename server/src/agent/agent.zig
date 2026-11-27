@@ -195,6 +195,7 @@ emit_ns: std.atomic.Value(u64) = .init(0),
 // Shared with the task thread: under `mutex`.
 mutex: std.Io.Mutex = .init,
 queue: std.ArrayList(Item) = .empty,
+queue_reserved: u32 = 0,
 steers: std.ArrayList(Steer) = .empty,
 accepting_steers: bool = false,
 totals: seam.Stats = .{},
@@ -436,14 +437,17 @@ const Item = struct {
     provider_end: ?transport.Ended = null,
     /// The level of a `.note`.
     note_level: Login.Level = .info,
+    borrowed: bool = false,
 
     fn free(item: *Item, gpa: Allocator) void {
         if (item.user_input) |*input| input.deinit(gpa);
-        gpa.free(item.a);
-        gpa.free(item.b);
-        gpa.free(item.c);
-        gpa.free(item.d);
-        gpa.free(item.e);
+        if (!item.borrowed) {
+            gpa.free(item.a);
+            gpa.free(item.b);
+            gpa.free(item.c);
+            gpa.free(item.d);
+            gpa.free(item.e);
+        }
         item.* = undefined;
     }
 
@@ -1412,6 +1416,7 @@ fn run_task(native: *Native) void {
         .none => unreachable,
         .turn => {
             native.run_stats = .start(native.clock.monotonic_ns());
+            defer native.set_queue_reserve(0);
             const turned = native.turn();
             // The idle agent keeps no request for pings.
             native.keepwarm.forget();
@@ -1438,8 +1443,7 @@ fn run_task(native: *Native) void {
             );
             native.hooks.vtable.turn_end(native.hooks.context);
             const result = turned catch |err| {
-                if (err != error.FoldFailed and !native.stopped()) native.push_text(
-                    .failure,
+                if (err != error.FoldFailed and !native.stopped()) native.push_turn_failure(
                     switch (err) {
                         error.OutOfMemory => "the agent ran out of memory",
                         error.HistoryFull => "the history is full: fold or start a new session",
@@ -2950,6 +2954,60 @@ const Slot = struct {
     arena: std.heap.ArenaAllocator,
 };
 
+const BatchResults = struct {
+    memory: std.heap.ArenaAllocator,
+    blocks: []types.Block,
+    parts: [][2]types.ResultPart,
+
+    fn init(gpa: Allocator, call_count: usize) Allocator.Error!BatchResults {
+        assert(call_count <= CALLS_MAX);
+        var memory: std.heap.ArenaAllocator = .init(gpa);
+        errdefer memory.deinit();
+        const arena = memory.allocator();
+        const blocks = try arena.alloc(types.Block, call_count);
+        const parts = try arena.alloc([2]types.ResultPart, call_count);
+        return .{ .memory = memory, .blocks = blocks, .parts = parts };
+    }
+
+    fn keep(results: *BatchResults, native: *Native, slots: []Slot) void {
+        var states: [CALLS_MAX]std.heap.ArenaAllocator.State = undefined;
+        for (slots, results.blocks, results.parts, 0..) |*slot, *block, *parts, index| {
+            const result = slot.result;
+            parts[0] = .{ .text = result.text };
+            if (slot.image) |image| parts[1] = .{ .image = image };
+            block.* = .{ .tool_result = .{
+                .call_id = slot.call.id,
+                .parts = parts[0..if (slot.image == null) 1 else 2],
+                .is_error = result.is_error,
+                .details = result.details,
+                .completed_ms = if (result.streamed) native.stream_answer_ms else null,
+                .script_calls = @intCast(result.nested.len),
+            } };
+            states[index] = slot.arena.state;
+            slot.arena.state = .init;
+        }
+        native.history.keep_results(
+            .{ .role = .user, .blocks = results.blocks },
+            results.memory.state,
+            states[0..slots.len],
+        );
+        results.memory.state = .init;
+        // These views borrow the retained message. This turn fails after the Ends; the runner
+        // drains them before a new turn can fold, reload or replace the retained results.
+        for (slots) |slot| {
+            const result = slot.result;
+            native.publish_batch_end(slot.call.name, .{
+                .kind = .tool_end,
+                .a = @constCast(slot.call.id),
+                .b = @constCast(result.text),
+                .c = @constCast(result.details),
+                .flag = result.is_error,
+                .borrowed = true,
+            });
+        }
+    }
+};
+
 /// Admit the calls, run their dependency lanes, then keep their results in answer order.
 fn run_batch(native: *Native) TurnError!bool {
     const batch_ns = native.clock.monotonic_ns();
@@ -3034,6 +3092,11 @@ fn run_batch(native: *Native) TurnError!bool {
     // A long round keeps the cache warm; its pings end with the round, before its results.
     native.ping_round_start(slots[0..count_calls]);
     defer native.ping_round_end();
+    try native.history.reserve_results();
+    var raw = try BatchResults.init(native.gpa, count_calls);
+    defer raw.memory.deinit();
+    try native.reserve_batch_ends(@intCast(count_calls));
+    defer native.set_queue_reserve(1);
     var batch: Batch = .{};
     const batch_slots = slots[0..count_calls];
     var after_calls: [CALLS_MAX]tools_module.Call = undefined;
@@ -3042,8 +3105,45 @@ fn run_batch(native: *Native) TurnError!bool {
         native.hooks.context,
         after_calls[0..after_count],
     );
-    if (batch.failure) |err| return err;
     native.ping_round_end();
+    var ends: [CALLS_MAX]Item = undefined;
+    const result_ends = ends[0..count_calls];
+    const prepared = native.prepare_finished_batch(
+        last,
+        batch_slots,
+        result_ends,
+        batch.failure,
+    ) catch |err| {
+        raw.keep(native, batch_slots);
+        saved_results = true;
+        return err;
+    };
+    // The internal barrier already released the dependents. These Ends have the same
+    // notes and answer order as the stored results.
+    for (batch_slots, result_ends) |slot, item| native.publish_batch_end(slot.call.name, item);
+    native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
+    if (after_count > 0) {
+        native.hooks.vtable.after_writes(native.hooks.context, after_calls[0..after_count]);
+        after_count = 0;
+    }
+    native.history.messages.appendAssumeCapacity(prepared.message);
+    saved_results = true;
+    try native.rewind_after();
+    return prepared.changed;
+}
+
+const PreparedBatch = struct { message: types.Message, changed: bool };
+
+fn prepare_finished_batch(
+    native: *Native,
+    last: types.Message,
+    slots: []const Slot,
+    ends: []Item,
+    failure: ?TurnError,
+) TurnError!PreparedBatch {
+    if (failure) |err| return err;
+    const count_calls = slots.len;
+    assert(ends.len == count_calls);
     // The guide line goes after the last result's text.
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
@@ -3110,7 +3210,7 @@ fn run_batch(native: *Native) TurnError!bool {
         if (notice_nonce.like(text)) break notice_nonce.make(native.io, &nonce_buffer);
     } else "";
     const blocks = try arena.alloc(types.Block, count_calls);
-    for (slots[0..count_calls], blocks, 0..) |slot, *block, index| {
+    for (slots, blocks, 0..) |slot, *block, index| {
         const final = index + 1 == count_calls;
         const last_lines = if (final) end_lines else "";
         var notes = try native.result_notes(
@@ -3142,24 +3242,24 @@ fn run_batch(native: *Native) TurnError!bool {
             .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
         } };
     }
-    // The internal completion barrier has already released dependents. Wire ends carry
-    // the same notes and answer order as the stored results.
-    for (batch_slots, blocks) |*slot, block| {
-        try native.push_tool_end(slot, block.tool_result.parts[0].text);
+    const message = try History.clone_message(native.history.arena.allocator(), .{
+        .role = .user,
+        .blocks = blocks,
+    });
+    var copied: u32 = 0;
+    errdefer for (ends[0..copied]) |*item| item.free(native.gpa);
+    for (slots, blocks, ends) |*slot, block, *item| {
+        item.* = try native.copy_tool_end(slot, block.tool_result.parts[0].text);
+        copied += 1;
     }
-    native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
-    if (after_count > 0) {
-        native.hooks.vtable.after_writes(native.hooks.context, after_calls[0..after_count]);
-        after_count = 0;
-    }
-    try native.history.append(.{ .role = .user, .blocks = blocks });
-    saved_results = true;
-    try native.rewind_after();
-    for (guide_calls[0..count_calls]) |call| {
-        if (file_change(call.name)) return true;
-        for (call.nested) |nested| if (file_change(nested.name)) return true;
-    }
-    return false;
+    const changed = changed: {
+        for (guide_calls[0..count_calls]) |call| {
+            if (file_change(call.name)) break :changed true;
+            for (call.nested) |nested| if (file_change(nested.name)) break :changed true;
+        }
+        break :changed false;
+    };
+    return .{ .message = message, .changed = changed };
 }
 
 /// A failed output publication must not discard a script that already changed state.
@@ -3729,7 +3829,11 @@ fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
             });
         }
         slot.result = native.run_tool(slot.arena.allocator(), call);
-        try native.mask(slot);
+        native.mask(slot) catch |err| {
+            // An unmasked result cannot be published, even when the call took effect.
+            slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
+            return err;
+        };
         native.gate.sandbox_refused(
             .{ .id = call.id, .name = call.name, .args = call.args_json },
             slot.result.text,
@@ -3967,6 +4071,11 @@ fn push_call_start(native: *Native, call: tools_module.Call, pending: bool) Turn
 /// `text`: the result's text as the model gets it.
 fn push_tool_end(native: *Native, slot: *const Slot, text: []const u8) TurnError!void {
     native.run_stats.tool(slot.call.name, text.len, slot.result.is_error);
+    try native.push(try native.copy_tool_end(slot, text));
+    native.wake.call();
+}
+
+fn copy_tool_end(native: *Native, slot: *const Slot, text: []const u8) Allocator.Error!Item {
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
     const result = &slot.result;
@@ -3974,11 +4083,50 @@ fn push_tool_end(native: *Native, slot: *const Slot, text: []const u8) TurnError
     const texts = [_][]const u8{ slot.call.id, text, result.details, nested };
     var item = try Item.copy(native.gpa, .tool_end, &texts);
     item.flag = slot.result.is_error;
-    try native.push(item);
-    native.wake.call();
+    return item;
 }
 
 // The queue
+
+fn reserve_batch_ends(native: *Native, call_count: u32) error{ OutOfMemory, QueueFull }!void {
+    assert(call_count <= CALLS_MAX);
+    native.lock();
+    defer native.unlock();
+    const reserve = call_count + 1; // Ends followed by a possible turn failure.
+    if (native.queue.items.len > QUEUE_MAX - reserve) return error.QueueFull;
+    try native.queue.ensureUnusedCapacity(native.gpa, reserve);
+    native.queue_reserved = reserve;
+}
+
+fn set_queue_reserve(native: *Native, reserve: u32) void {
+    native.lock();
+    defer native.unlock();
+    assert(reserve <= native.queue_reserved);
+    native.queue_reserved = reserve;
+}
+
+fn publish_batch_end(native: *Native, name: []const u8, item: Item) void {
+    assert(item.kind == .tool_end);
+    native.run_stats.tool(name, item.b.len, item.flag);
+    native.lock();
+    assert(native.queue_reserved > 1);
+    native.queue_reserved -= 1;
+    native.queue.appendAssumeCapacity(item);
+    native.unlock();
+    native.wake.call();
+}
+
+fn push_turn_failure(native: *Native, text: []const u8) error{ OutOfMemory, QueueFull }!void {
+    const item: Item = .{ .kind = .failure, .a = @constCast(text), .borrowed = true };
+    native.lock();
+    defer native.unlock();
+    if (native.queue_reserved > 0) {
+        native.queue_reserved -= 1;
+        native.queue.appendAssumeCapacity(item);
+    } else {
+        try native.enqueue_locked(item);
+    }
+}
 
 fn push_text(native: *Native, kind: Kind, text: []const u8) error{ OutOfMemory, QueueFull }!void {
     // push takes the copy, also when it fails.
@@ -4013,14 +4161,15 @@ fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
 /// Takes the item, even on failure. The caller holds the queue lock.
 fn enqueue_locked(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
     var owned = item;
-    if (native.queue.items.len >= QUEUE_MAX) {
+    if (native.queue.items.len >= QUEUE_MAX - native.queue_reserved) {
         owned.free(native.gpa);
         return error.QueueFull;
     }
-    native.queue.append(native.gpa, owned) catch |err| {
+    native.queue.ensureUnusedCapacity(native.gpa, native.queue_reserved + 1) catch |err| {
         owned.free(native.gpa);
         return err;
     };
+    native.queue.appendAssumeCapacity(owned);
     if (owned.kind == .message_end) native.boundary_event.reset();
 }
 
@@ -4694,7 +4843,6 @@ test "agent core: the guide composites C1 and C4 are on when the tools offer cod
 test "agent core: an approval item copies its five texts and frees them when a copy fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, copy_approval, .{});
 }
-
 const BatchFault = struct {
     const descriptor: Descriptor = .{
         .id = "fake",
@@ -4712,6 +4860,7 @@ const BatchFault = struct {
 
     edits: u32 = 0,
     runs: std.atomic.Value(u32) = .init(0),
+    failing: ?std.testing.FailingAllocator = null,
 
     fn run(
         context: *anyopaque,
@@ -4725,6 +4874,7 @@ const BatchFault = struct {
             .edit => {
                 const text = arena.dupe(u8, "edited") catch return .{ .text = "not edited" };
                 fixture.edits += 1;
+                if (fixture.failing) |*gpa| gpa.fail_index = gpa.alloc_index;
                 return .{ .text = text };
             },
             .bash => return .{ .text = "(no output)" },
@@ -4776,4 +4926,47 @@ test "agent core: a batch spawn failure runs no calls" {
         try std.testing.expectEqual(0, fixture.runs.load(.monotonic));
         try std.testing.expectError(error.ConcurrencyUnavailable, result);
     }
+}
+
+// no reference test: git grep -n -E 'waits_for|run_batch' -- 'src/harness/*_test.odin'
+// The failing allocator rejects every allocation after the edit's result is made.
+test "agent core: an allocation failure keeps the completed edit result and end" {
+    const calls: []const types.Block = &.{
+        .{ .tool_call = .{ .id = "b", .name = "bash", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "e", .name = "edit", .args_json = "{}" } },
+    };
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var fixture: BatchFault = .{ .failing = .init(std.testing.allocator, .{}) };
+    const gpa = if (fixture.failing) |*failing| failing.allocator() else unreachable;
+    var native: Native = .init(gpa, std.testing.io, clock.clock(), BatchFault.config);
+    defer native.deinit();
+    native.tools = .{ .context = &fixture, .vtable = &BatchFault.tools };
+    try BatchFault.seed(&native, calls);
+    try std.testing.expectError(error.OutOfMemory, native.run_batch());
+    try std.testing.expectEqual(1, fixture.edits);
+    try std.testing.expectEqual(2, fixture.runs.load(.monotonic));
+    try std.testing.expect(fixture.failing.?.has_induced_failure);
+    try std.testing.expectEqual(2, native.history.items().len);
+    const results = native.history.items()[1].blocks;
+    try std.testing.expectEqual(calls.len, results.len);
+    try std.testing.expectEqualStrings("e", results[1].tool_result.call_id);
+    try std.testing.expectEqualStrings("edited", results[1].tool_result.parts[0].text);
+    try std.testing.expect(!results[1].tool_result.is_error);
+    try native.push_turn_failure("the agent ran out of memory");
+    native.running = true;
+    const wire = native.agent();
+    for (0..2 * calls.len) |_| {
+        const start = wire.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(start == .tool_start);
+    }
+    for (results) |block| {
+        const end = wire.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(end == .tool_end);
+        try std.testing.expectEqualStrings(block.tool_result.call_id, end.tool_end.call_id);
+        try std.testing.expectEqualStrings(block.tool_result.parts[0].text, end.tool_end.output);
+        try std.testing.expect(!end.tool_end.is_error);
+    }
+    const failure = wire.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(failure == .failure);
+    try std.testing.expectEqualStrings("the agent ran out of memory", failure.failure.text);
 }
