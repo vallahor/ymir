@@ -1000,17 +1000,27 @@ const Fixture = struct {
     arena_state: std.heap.ArenaAllocator,
 
     fn init(fixture: *Fixture) !void {
+        try fixture.init_empty();
+        errdefer fixture.deinit();
+        try fixture.put_examples();
+    }
+
+    fn init_empty(fixture: *Fixture) !void {
         fixture.* = .{
             .tmp = testing.tmpDir(.{}),
             .trees = .{ .io = testing.io },
             .arena_state = .init(testing.allocator),
         };
+        errdefer fixture.deinit();
         const length = try fixture.tmp.dir.realPath(testing.io, &fixture.root_buffer);
         fixture.context = .{
             .io = testing.io,
             .root = fixture.root_buffer[0..length],
             .finder = fixture.trees.finder(),
         };
+    }
+
+    fn put_examples(fixture: *Fixture) !void {
         try fixture.put("src/a/a.zig",
             \\const std = @import("std");
             \\
@@ -1194,6 +1204,50 @@ test "harness explore: a request without a known name gives no block" {
         "",
         try first_block(arena, &fixture.context, "Fix missing_name.", "", null),
     );
+}
+
+// reference: src/harness/explore_test.odin:112
+test "reference read and explore: handoff shows uses, tests and a callers script" {
+    var fixture: Fixture = undefined;
+    try fixture.init_empty();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("src/h/h.odin", "package h\n\nLIMIT :: 4\n\n" ++
+        "clamp_it :: proc(n: int) -> int {\n\treturn min(n, LIMIT)\n}\n\n" ++
+        "top :: proc(n: int) -> int {\n\treturn clamp_it(n) * 2 // \"top\"\n}\n");
+    try fixture.put("src/h/h_test.odin", "package h\n\nimport \"core:testing\"\n\n" ++
+        "test_top :: proc(t: ^testing.T) {\n\tx := 1\n\ttesting.expect(t, top(x) == 2)\n}\n");
+    const body = try block(arena, &fixture.context, ".", &.{"top"}, &.{}, null, .handoff);
+    const wants = [_][]const u8{
+        "src/h/h.odin:9-11 function top (tests: src/h/h_test.odin)\n",
+        "Definitions those bodies use (one level, read now; a long body shows its first lines):\n",
+        "src/h/h.odin:5-7 function clamp_it\n5: clamp_it :: proc(n: int) -> int {\n" ++
+            "6: \treturn min(n, LIMIT)\n7: }\n",
+        "All lines of src/h/h_test.odin that hold these names, each under the first line of " ++
+            "its test:\n5: test_top :: proc(t: ^testing.T) {\n" ++
+            "7: \ttesting.expect(t, top(x) == 2)\n",
+        "edit in your first script",
+    };
+    for (wants) |want| {
+        errdefer std.debug.print("wanted {q} in:\n{s}\n", .{ want, body });
+        try testing.expect(std.mem.find(u8, body, want) != null);
+    }
+    errdefer std.debug.print("handoff:\n{s}\n", .{body});
+    try testing.expect(std.mem.find(u8, body, "function LIMIT") == null);
+    const repeated: [40][]const u8 = @splat("\tx += 1\n");
+    const start = [_][]const u8{"package h\n\nlong_one :: proc() {\n"};
+    const end = [_][]const u8{"}\n"};
+    const long_source = try std.mem.concat(arena, u8, &(start ++ repeated ++ end));
+    try fixture.put("src/h/long.odin", long_source);
+    const long = try block(arena, &fixture.context, ".", &.{"long_one"}, &.{}, null, .handoff);
+    {
+        errdefer std.debug.print("wanted line 42 in:\n{s}\n", .{long});
+        try testing.expect(std.mem.find(u8, long, "42: \tx += 1\n") != null);
+    }
+    try testing.expect(std.mem.find(u8, body, "tools.grep") == null);
+    try testing.expect(std.mem.endsWith(u8, body, "text(refs{name=\"top\",path=\"src/h\"})\n"));
+    const first = try block(arena, &fixture.context, ".", &.{"top"}, &.{}, null, .next);
+    try testing.expect(std.mem.find(u8, first, wants[1]) == null);
 }
 
 test "harness explore: the start section holds the bodies, what they use, the test lines and a refs call" {

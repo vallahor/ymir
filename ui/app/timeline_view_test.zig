@@ -360,6 +360,7 @@ test "timeline_view: a new user mark width at the same width and measure wraps t
     try testing.expectEqual(0, view.stats.rows_laid_out);
 }
 
+// no reference test: git grep -n PatchStarts a0301b53d -- 'src/*_test.odin'
 test "timeline_view: the cache after deltas, new rows, Enter and a parent's patch equals a fresh layout" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -406,9 +407,9 @@ test "timeline_view: the cache after deltas, new rows, Enter and a parent's patc
     // did not change.
     try apply(&timeline, arena,
         \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"codemode","args":{"code":"edit(a)"},
-        \\ "output":"done","x-ymir/call_id":"c_1","x-ymir/nested":{"calls":[
+        \\ "output":"done","x-ymir/call_id":"c_1","result":{"nestedCalls":{"calls":[
         \\  {"id":"c_1/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},
-        \\   "details":{"patch":"@@ -1 +1 @@\n-one\n+two\n"}}],"complete":true,"omitted":0}}}}
+        \\   "details":{"patch":"@@ -1 +1 @@\n-one\n+two\n"}}],"complete":true,"omitted":0}}}}}
     );
     try view.build(gpa, &timeline, layout);
     try testing.expectEqual(2, view.stats.rows_laid_out);
