@@ -619,7 +619,8 @@ pub fn run(
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
     // Read before Git resolves the tree, as at a trust (`TrustFeed.trusted`).
     const launch_read = try tree_mark(arena, io, launch);
-    const launch_root = try launch_tree(arena, io, launch);
+    const consent_root = if (launch_resolved != null) try resolved_tree(arena, io, launch) else null;
+    const launch_root = consent_root orelse launch;
     const launch_mark = mark_at_root(launch_read, launch_root);
     const decided = try session_trust(arena, io, &layout, init.environ_map, folders.home, .{
         .worker = worker_run != null,
@@ -804,11 +805,12 @@ pub fn run(
     // The plugin host outlives the catalog and runner that call it.
     var service_http: plugin.service.HttpTransport = .init(gpa, io);
     defer service_http.deinit();
-    var plugins = try open_session_plugins(gpa, io, arena, os, &layout, launch_root, .{
+    var plugin_host = try open_session_plugins(gpa, io, arena, os, &layout, consent_root, .{
         .transport = service_http.transport(),
         .credentials = .of_environ(init.environ_map),
     });
-    defer plugins.deinit();
+    defer plugin_host.deinit();
+    const plugins = if (consent_root != null) &plugin_host else null;
     // The user's question card of ask_user{}: before the coordination that points at it.
     var question_card: AskCard = .init(gpa, io);
     defer question_card.deinit();
@@ -909,7 +911,7 @@ pub fn run(
     var reload_slot: ReloadSlot = .init(gpa, io);
     defer reload_slot.deinit();
     // The plugin swap and the MCP swap take turns with the catalogs' lists.
-    mcp_live.host = &plugins;
+    mcp_live.host = plugins;
     if (coordinated) {
         coordination.coordinator.skills = &skills;
         try coordination.coordinator.workers_routes(
@@ -941,7 +943,7 @@ pub fn run(
         .allowlist = &session_tools.allowlist,
         .auto_download = try settings_layers.auto_download(arena, &loaded.stack),
         .session = session_id,
-        .plugins = &plugins,
+        .plugins = plugins,
         .coordination = if (coordinated) &coordination else null,
         .skills = &skills,
         .reload = &reload_slot,
@@ -970,11 +972,11 @@ pub fn run(
     session_catalog.codemode.workspace.?.git_env = &git_env;
     session_catalog.codemode.outcome = outcome;
     session_tools.harness.context.outcome = outcome;
-    {
+    if (plugins) |host| {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
         var refused: plugin.Host.Diagnostics = .{};
-        plugins.reload(scratch.allocator(), &refused) catch |err| switch (err) {
+        host.reload(scratch.allocator(), &refused) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |refusal| std.log.warn(
                 "plugins: no plugin loads: {s}",
@@ -1069,7 +1071,7 @@ pub fn run(
         .db = if (worker_run != null) open_worker_db(arena, root, .read_only) else null,
         .id = session_id,
         .env = &keys.env,
-        .registry = &plugins.registry,
+        .registry = &plugin_host.registry,
         .chatgpt = &chatgpt,
         .claude_login = &claude_login,
         .model = worker_model,
@@ -1162,8 +1164,8 @@ pub fn run(
     models.set_fold_at(try settings_layers.context_at(arena, &loaded.stack));
     models.set_fold_keep(try settings_layers.context_keep(arena, &loaded.stack));
     models.hooks = undo.hooks();
-    models.registry = &plugins.registry;
-    models.fold_plugins = &plugins;
+    models.registry = &plugin_host.registry;
+    models.fold_plugins = plugins;
     models.keys = &keys;
     models.chatgpt = &chatgpt;
     models.claude_login = &claude_login;
@@ -1222,7 +1224,7 @@ pub fn run(
     var backend_agent: claude_module.BackendAgent = .{
         .native = models.agent(),
         .claude = &claude_agent,
-        .registry = &plugins.registry,
+        .registry = &plugin_host.registry,
     };
     if (coordinated) coordination.agent = backend_agent.agent();
     if (coordinated) coordination.shells = session_tools.harness.shells();
@@ -1242,7 +1244,7 @@ pub fn run(
     const runner_out = if (worker_run != null) &discard.writer else out;
     // A session asks its limit plugins after each model call; a worker run's usage goes to the
     // host, whose limit route decides on it.
-    var limit_route: limit_module.PluginsRoute = .{ .plugins = &plugins };
+    var limit_route: limit_module.PluginsRoute = .{ .plugins = &plugin_host };
     var trust_feed: TrustFeed = .{
         .arena = arena,
         .io = io,
@@ -1278,7 +1280,7 @@ pub fn run(
         .clock = system_clock.clock(),
         .root = root,
         .session = session_id,
-        .plugins = &plugins,
+        .plugins = &plugin_host,
         .keys = &keys,
         .transport = service_http.transport(),
         .claude_login = &claude_login,
@@ -1298,7 +1300,7 @@ pub fn run(
         .reload = reload_feed.sink(),
         .db_path = session_db,
         .worker = worker_run != null,
-        .plugins = &plugins,
+        .plugins = plugins,
         .backend = backend orelse first_backend(
             if (start_model.len > 0) start_model else init.environ_map.get("YMIR_MODEL") orelse "",
             worker_run != null,
@@ -1306,7 +1308,7 @@ pub fn run(
         // A worker run and an oracle keep the backend of their source.
         .backend_sink = if (prompt_role == .main) backend_agent.backend_sink() else .none,
         .home = folders.home,
-        .limit = if (worker_run == null) limit_route.hook() else null,
+        .limit = if (worker_run == null and plugins != null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
         .gate = gate.user_gate(),
         .undo = &undo,
@@ -3978,15 +3980,21 @@ fn open_session_plugins(
     arena: std.mem.Allocator,
     os: paths.Os,
     layout: *const paths.StateLayout,
-    launch_root: []const u8,
+    root: ?[]const u8,
     services: ?plugin.service.Services,
 ) paths.Error!plugin.Host {
+    // The built-in catalog and account usage still need an empty registry when consent is off.
+    const consent_root = root orelse return .init(gpa, io, .{
+        .root = "",
+        .plugins_dir = "",
+        .store_path = "",
+    });
     const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
     for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
     return .init(gpa, io, .{
         .plugins_dir = try layout.file(arena, os, plugin.Host.PLUGINS_FOLDER),
         .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
-        .root = launch_root,
+        .root = consent_root,
         .built_in_providers = built_in,
         .services = services,
     });
@@ -3998,8 +4006,17 @@ fn launch_tree(
     io: std.Io,
     launch: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
-    return trust.tree_root(arena, io, launch) catch |err| switch (err) {
-        error.NoTreeRoot => launch,
+    return (try resolved_tree(arena, io, launch)) orelse launch;
+}
+
+/// A missing worktree may still have a launch path, but it has no consent key.
+fn resolved_tree(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    folder: []const u8,
+) std.mem.Allocator.Error!?[]const u8 {
+    return trust.tree_root(arena, io, folder) catch |err| switch (err) {
+        error.NoTreeRoot => null,
         error.OutOfMemory => return error.OutOfMemory,
     };
 }
@@ -12190,6 +12207,12 @@ fn expect_plugin_receipt(
 // expected from: the reference binary, first-valid symlink, command hello output.
 test "runner process: plugin consent at a symlink parent uses the real checkout" {
     try test_plugin_consent_route(.symlink_parent);
+}
+
+// reference: src/project/project_test.odin:102
+// The reference rejects the bare root even with a receipt from before it became bare.
+test "runner process: plugin consent at a bare root ignores a stale receipt" {
+    try test_plugin_consent_route(.bare);
 }
 
 const PluginConsentCase = enum { symlink_parent, bare, nested };
