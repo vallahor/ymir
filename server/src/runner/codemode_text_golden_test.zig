@@ -23,8 +23,92 @@ const paths = @import("../platform/paths.zig");
 
 const GOLDEN = @embedFile("../codemode/testdata/codemode_text/golden.jsonl");
 
+const LONG_LINE_PART = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-";
+const LONG_LINE_4 = LONG_LINE_PART ++ LONG_LINE_PART ++ LONG_LINE_PART ++ LONG_LINE_PART;
+const LONG_LINE_8 = LONG_LINE_4 ++ LONG_LINE_4;
+const LONG_LINE_16 = LONG_LINE_8 ++ LONG_LINE_8;
+
+const GOLDEN_TREE = [_]struct { path: []const u8, text: []const u8 }{
+    .{ .path = "data/long.txt", .text = "short line\n" ++
+        LONG_LINE_16 ++ LONG_LINE_16 ++ "\nlast line\n" },
+    .{ .path = "docs/notes.md", .text = "# Notes\n\nparse_args takes the flags.\n" ++
+        "TODO: more flags\n" },
+    .{ .path = "src/a.go", .text = "package a\n\n// parse_args reads the flags.\nfunc " ++
+        "parse_args(argv []string) int {\n\tcount := 0\n\tfor _, arg := " ++
+        "range argv {\n\t\tif arg != \"\" {\n\t\t\tcount += 1\n\t\t}\n\t}\n\treturn " ++
+        "count\n}\n\nfunc main() {\n\t_ = parse_args([]string{\"-v\", " ++
+        "\"x\"})\n}\n" },
+    .{ .path = "src/b.go", .text = "package a\n\nfunc helper() int {\n" ++
+        "\treturn parse_args(nil)\n}\n" },
+};
+
+const GOLDEN_CASES = [_]struct { name: []const u8, code: []const u8 }{
+    .{ .name = "empty", .code = "local x = 1" },
+    .{ .name = "text_string", .code = "text(\"hello\")" },
+    .{ .name = "text_values", .code = "text(nil); text(42); text(1.5); text(true); " ++
+        "text({a=1, b={2, 3}, c=\"x\"})" },
+    .{ .name = "text_toon", .code = "text({{name=\"a\", n=1}, {name=\"b,c\", n=2}, " ++
+        "{name=\"\", n=-3}})" },
+    .{ .name = "text_mixed_array", .code = "text({{name=\"a\"}, {name=\"b\", extra=true}})" },
+    .{ .name = "print_console", .code = "print(\"one\"); print(\"two\", 3)" },
+    .{ .name = "return_only", .code = "return {ok=true, list={1, 2}}" },
+    .{ .name = "text_and_return", .code = "text(\"head\"); return \"tail\"" },
+    .{ .name = "text_non_utf8", .code = "text(\"a\\xffb\")" },
+    .{ .name = "read_page", .code = "text(tools.read{path=\"src/a.go\"})" },
+    .{ .name = "read_range", .code = "text(tools.read{path=\"src/a.go\", offset=4, limit=3})" },
+    .{ .name = "read_past_end", .code = "text(tools.read{path=\"src/b.go\", offset=40, limit=2})" },
+    .{ .name = "read_long_line", .code = "text(tools.read{path=\"data/long.txt\"})" },
+    .{ .name = "read_outline", .code = "text(tools.read{path=\"src/a.go\", outline=true})" },
+    .{ .name = "read_outline_folder", .code = "text(tools.read{path=\"src\", outline=true})" },
+    .{ .name = "read_symbol", .code = "text(tools.read{path=\"src/a.go\", " ++
+        "symbol=\"parse_args\"})" },
+    .{ .name = "read_missing", .code = "text(tools.read{path=\"src/none.go\"})" },
+    .{ .name = "grep_default", .code = "text(tools.grep{pattern=\"parse_args\", path=\"src\"})" },
+    .{ .name = "grep_text_search", .code = "text(tools.grep{pattern=\"TODO\", path=\".\"})" },
+    .{ .name = "grep_none", .code = "text(tools.grep{pattern=\"no_such_name\", path=\"src\"})" },
+    .{ .name = "grep_literal_hint", .code = "text(tools.grep{pattern=\"a|b\", literal=true, " ++
+        "path=\"src\"})" },
+    .{ .name = "grep_plain", .code = "text(tools.grep{pattern=\"parse_args\", path=\"src\"," ++
+        " expand=\"none\"})" },
+    .{ .name = "grep_context", .code = "text(tools.grep{pattern=\"count\", path=\"src/a.go\"," ++
+        " context=1})" },
+    .{ .name = "grep_definition", .code = "text(tools.grep{pattern=\"parse_args\", path=\"src\"," ++
+        " expand=\"definition\"})" },
+    .{ .name = "find", .code = "text(tools.find{pattern=\"*.go\", path=\".\"})" },
+    .{ .name = "find_limit", .code = "text(tools.find{pattern=\"*\", path=\".\", limit=2})" },
+    .{ .name = "ls", .code = "text(tools.ls{path=\".\"})" },
+    .{ .name = "bash", .code = "text(tools.bash{command=\"echo hi; printf 'a\\tb\\n'\"})" },
+    .{ .name = "bash_exit", .code = "text(tools.bash({command=\"echo out; echo err >&2;" ++
+        " exit 3\"}, {structured=false}))" },
+    .{ .name = "edit", .code = "text(tools.edit{path=\"src/b.go\", " ++
+        "oldText=\"helper\", newText=\"helper_two\"})" },
+    .{ .name = "write_new", .code = "text(tools.write{path=\"src/c.go\", " ++
+        "content=\"package a\\n\\nconst c = 1\\n\"})" },
+    .{ .name = "edit_then_read", .code = "tools.edit{path=\"src/a.go\", oldText=\"count := 0\"," ++
+        " newText=\"count := 1\"}; t" ++
+        "ext(tools.read{path=\"src/a.go\", offset=5, " ++
+        "limit=1})" },
+    .{ .name = "syntax_error", .code = "text(\"a\"" },
+    .{ .name = "script_error", .code = "local t = nil\ntext(t.x)" },
+    .{ .name = "unknown_global", .code = "text(lenn(\"x\"))" },
+    .{ .name = "tool_error", .code = "tools.edit{path=\"src/b.go\", oldText=\"return\", " ++
+        "newText=\"return 0 +\"}\ntoo" ++
+        "ls.read{path=\"src/none.go" ++
+        "\"}\ntools.edit{path=\"src/a.go\", oldText=\"main\", " ++
+        "newText=\"main2\"}" },
+    .{ .name = "expect_fail", .code = "tools.read{path=\"src/none.go\", expect=\"fail\"}; " ++
+        "tools.edit{path=\"src/a.go\", oldText=\"func " ++
+        "main()\", newText=\"func main2()\"}" },
+    .{ .name = "bash_secret", .code = "text(tools.bash{command=\"echo " ++
+        "password=abcd1234efgh5678; echo " ++
+        "ghp_0123456789abcdefghij0123\"})" },
+    .{ .name = "big_output", .code = "for i = 1, 3000 do print(\"line \" .. i) end" },
+    .{ .name = "tool_error_caught", .code = "local ok, e = pcall(tools.read, " ++
+        "{path=\"src/none.go\"}); text(tostring(ok))" },
+};
+
 /// The number of cases in the golden file.
-const CASES = 40;
+const CASES = GOLDEN_CASES.len;
 
 const Case = struct {
     name: []const u8,
@@ -1274,30 +1358,65 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
     try testing.expect(std.mem.startsWith(u8, got.text, expected));
 }
 
+// reference: src/agent_core/cm_text_golden_test.odin:122
 test "codemode text golden: each case gives the recorded provider text and is_error" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
     var tree_arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer tree_arena.deinit();
-    const head = try std.json.parseFromSliceLeaky(
+    const memory = tree_arena.allocator();
+    const head = lines.next() orelse return error.MissingGoldenTree;
+    const stored = try std.json.parseFromSliceLeaky(
         struct { tree: std.json.Value },
-        tree_arena.allocator(),
-        lines.next().?,
+        memory,
+        head,
         .{},
     );
+    try testing.expectEqual(.object, std.meta.activeTag(stored.tree));
+    var tree: std.json.ObjectMap = .{};
+    for (GOLDEN_TREE) |file| {
+        const recorded = stored.tree.object.get(file.path) orelse return error.MissingGoldenFile;
+        try testing.expectEqual(.string, std.meta.activeTag(recorded));
+        try testing.expectEqualStrings(file.text, recorded.string);
+        try tree.put(memory, file.path, .{ .string = file.text });
+    }
+    try testing.expectEqual(GOLDEN_TREE.len, stored.tree.object.count());
+    var expected: std.StringHashMapUnmanaged(Case) = .empty;
+    for (0..CASES) |_| {
+        const line = lines.next() orelse return error.MissingGoldenCase;
+        const case = try std.json.parseFromSliceLeaky(Case, memory, line, .{});
+        if (expected.contains(case.name)) return error.DuplicateGoldenCase;
+        try expected.put(memory, case.name, case);
+    }
+    try testing.expectEqualStrings("", lines.rest());
+    var output: std.Io.Writer.Allocating = .init(memory);
+    defer output.deinit();
+    const header = .{ .tree = std.json.Value{ .object = tree } };
+    try std.json.Stringify.value(header, .{}, &output.writer);
+    try output.writer.writeByte('\n');
     var count: u32 = 0;
     var failed: u32 = 0;
     var later: u32 = 0;
     var want_buffer: [WINDOW_BYTES_MAX]u8 = undefined;
     var got_buffer: [WINDOW_BYTES_MAX]u8 = undefined;
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
+    for (GOLDEN_CASES) |input| {
         count += 1;
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const case = try std.json.parseFromSliceLeaky(Case, arena, line, .{});
-        const got = try run_case(arena, head.tree.object, case.code, "/usr/bin:/bin:/usr/sbin:/sbin");
+        const case = expected.get(input.name) orelse {
+            std.debug.print("{s}: no golden\n", .{input.name});
+            return error.MissingGoldenCase;
+        };
+        try testing.expectEqualStrings(input.code, case.code);
+        const got = try run_case(arena, tree, input.code, "/usr/bin:/bin:/usr/sbin:/sbin");
+        try std.json.Stringify.value(Case{
+            .name = input.name,
+            .code = input.code,
+            .text = got.text,
+            .is_error = got.is_error,
+        }, .{}, &output.writer);
+        try output.writer.writeByte('\n');
         const gap = LATER.get(case.name);
         const same_error = got.is_error == case.is_error;
         const diff = std.mem.findDiff(u8, case.text, got.text);
@@ -1338,4 +1457,8 @@ test "codemode text golden: each case gives the recorded provider text and is_er
     );
     try testing.expectEqual(@as(u32, CASES), count);
     try testing.expectEqual(@as(u32, 0), failed);
+    // Check regeneration in a private fixture, never against the checked-in golden.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "golden.jsonl", .data = output.written() });
 }
