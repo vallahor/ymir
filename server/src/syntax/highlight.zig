@@ -826,8 +826,6 @@ pub const ToolItem = struct {
     output: []const u8 = "",
     /// The result JSON.
     details: []const u8 = "",
-    /// The `x-ymir/nested` JSON of a script.
-    nested: []const u8 = "",
 };
 
 /// The highlights of a tool item, all within one Budget. A field whose file has no grammar
@@ -871,7 +869,8 @@ pub fn tool_highlights(
             }
         },
     };
-    const nested = object_of(arena, item.nested) orelse return out.items;
+    const details = object_of(arena, item.details) orelse return out.items;
+    const nested = inner_object(details, "nestedCalls") orelse return out.items;
     const calls = switch (nested.get("calls") orelse return out.items) {
         .array => |array| array.items,
         else => return out.items,

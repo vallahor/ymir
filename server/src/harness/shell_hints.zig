@@ -480,6 +480,53 @@ pub fn habit_of(
 
 const testing = std.testing;
 
+// reference: src/harness/nav_hint_test.odin:115
+test "reference read and explore: shell navigation hints" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const cases = [_]struct { command: []const u8, want: []const u8 }{
+        .{
+            .command = "sed -n 3,8p src/a.odin",
+            .want = "hint: read{path=\"src/a.odin\", offset=3, limit=6}",
+        },
+        .{
+            .command = "sed -n '3,8p' py/b.py 2>/dev/null",
+            .want = "read{path=\"py/b.py\", offset=3, limit=6}",
+        },
+        .{ .command = "cat py/b.py", .want = "hint: read{path=\"py/b.py\"}" },
+        .{
+            .command = "ls src; head -20 src/a.odin",
+            .want = "hint: read{path=\"src/a.odin\", limit=20}",
+        },
+        .{
+            .command = "tail -n 5 py/b.py",
+            .want = "hint: read{path=\"py/b.py\", offset=N, limit=5}",
+        },
+        .{
+            .command = "grep -rn 'foo' src --include=*.odin | head",
+            .want = "hint: grep{pattern=..., path=\"src\", glob=\"*.odin\"}",
+        },
+        .{ .command = "cat notes.txt", .want = "" },
+        .{ .command = "head -5 README", .want = "" },
+        .{ .command = "grep -rn foo src --include=*.txt", .want = "" },
+        .{ .command = "grep -n foo src/a.odin", .want = "" },
+        .{ .command = "ls src", .want = "" },
+        .{ .command = "cat a.odin b.odin", .want = "" },
+    };
+    for (cases) |case| {
+        const got = try bash_nav(arena, case.command);
+        errdefer std.debug.print("{s}: wanted {q}, got {q}\n", .{ case.command, case.want, got });
+        if (case.want.len == 0) {
+            try testing.expectEqualStrings("", got);
+        } else {
+            try testing.expect(std.mem.find(u8, got, case.want) != null);
+            try testing.expect(std.mem.findScalar(u8, got, '\n') == null);
+            try testing.expect(got.len <= 160);
+        }
+    }
+}
+
 test "shell hints: a bash read or search of code files names its read or grep call" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
