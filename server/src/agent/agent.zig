@@ -3011,21 +3011,23 @@ const BatchResults = struct {
             states[0..slots.len],
         );
         results.memory.state = .init;
-        // These views borrow the retained message. This turn fails after the Ends; the runner
-        // drains them before a new turn can fold, reload or replace the retained results.
-        for (slots) |slot| {
-            const result = slot.result;
-            native.publish_batch_end(slot.call.name, .{
-                .kind = .tool_end,
-                .a = @constCast(slot.call.id),
-                .b = @constCast(result.text),
-                .c = @constCast(result.details),
-                .flag = result.is_error,
-                .borrowed = true,
-            });
-        }
     }
 };
+
+/// The retained history owns these views until the runner drains the failed turn.
+fn publish_raw_batch_ends(native: *Native, slots: []const Slot) void {
+    for (slots) |slot| {
+        const result = slot.result;
+        native.publish_batch_end(slot.call.name, .{
+            .kind = .tool_end,
+            .a = @constCast(slot.call.id),
+            .b = @constCast(result.text),
+            .c = @constCast(result.details),
+            .flag = result.is_error,
+            .borrowed = true,
+        });
+    }
+}
 
 /// Admit the calls, run their dependency lanes, then keep their results in answer order.
 fn run_batch(native: *Native) TurnError!bool {
@@ -3127,7 +3129,10 @@ fn run_batch(native: *Native) TurnError!bool {
     native.ping_round_end();
     var ends: [CALLS_MAX]Item = undefined;
     const result_ends = ends[0..count_calls];
+    var finished_memory: std.heap.ArenaAllocator = .init(native.gpa);
+    defer finished_memory.deinit();
     const prepared = native.prepare_finished_batch(
+        finished_memory.allocator(),
         last,
         batch_slots,
         result_ends,
@@ -3135,6 +3140,7 @@ fn run_batch(native: *Native) TurnError!bool {
     ) catch |err| {
         raw.keep(native, batch_slots);
         saved_results = true;
+        native.publish_raw_batch_ends(batch_slots);
         return err;
     };
     // The internal barrier already released the dependents. These Ends have the same
@@ -3145,7 +3151,13 @@ fn run_batch(native: *Native) TurnError!bool {
         native.hooks.vtable.after_writes(native.hooks.context, after_calls[0..after_count]);
         after_count = 0;
     }
-    native.history.messages.appendAssumeCapacity(prepared.message);
+    // The wire has the completed results and their patches even if the history copy fails.
+    const message = History.clone_message(native.history.arena.allocator(), prepared.message) catch |err| {
+        raw.keep(native, batch_slots);
+        saved_results = true;
+        return err;
+    };
+    native.history.messages.appendAssumeCapacity(message);
     saved_results = true;
     try native.rewind_after();
     return prepared.changed;
@@ -3155,6 +3167,7 @@ const PreparedBatch = struct { message: types.Message, changed: bool };
 
 fn prepare_finished_batch(
     native: *Native,
+    arena: Allocator,
     last: types.Message,
     slots: []const Slot,
     ends: []Item,
@@ -3164,9 +3177,6 @@ fn prepare_finished_batch(
     const count_calls = slots.len;
     assert(ends.len == count_calls);
     // The guide line goes after the last result's text.
-    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     var guide_calls: [CALLS_MAX]Guide.Call = undefined;
     for (slots[0..count_calls], 0..) |slot, index| {
         const nested = try arena.alloc(Guide.Call, slot.result.nested.len);
@@ -3261,10 +3271,6 @@ fn prepare_finished_batch(
             .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
         } };
     }
-    const message = try History.clone_message(native.history.arena.allocator(), .{
-        .role = .user,
-        .blocks = blocks,
-    });
     var copied: u32 = 0;
     errdefer for (ends[0..copied]) |*item| item.free(native.gpa);
     for (slots, blocks, ends) |*slot, block, *item| {
@@ -3278,7 +3284,7 @@ fn prepare_finished_batch(
         }
         break :changed false;
     };
-    return .{ .message = message, .changed = changed };
+    return .{ .message = .{ .role = .user, .blocks = blocks }, .changed = changed };
 }
 
 /// A failed output publication must not discard a script that already changed state.
@@ -5124,4 +5130,136 @@ test "agent core: an allocation failure keeps the completed edit result and end"
     const failure = wire.next() orelse return error.TestUnexpectedResult;
     try std.testing.expect(failure == .failure);
     try std.testing.expectEqualStrings("the agent ran out of memory", failure.failure.text);
+}
+
+// no reference test: git grep -nE 'nested.*(patch|edit)|run_pending' -- 'src/*_test.odin'
+// Edit fixture: src/agent_lines/nested_diff_test.odin:22. The live edit builds its hunk
+// with the header and line endings from src/harness/tools.odin:1094–1123.
+test "agent core: a history copy failure keeps the nested edit patch in the End" {
+    const Harness = @import("../harness/harness.zig");
+    const Script = @import("../codemode/catalog.zig");
+    const Edit = struct {
+        fn list(_: *anyopaque) []const Script.Tool {
+            const edit = catalog.TOOLS[@backingInt(catalog.Kind.edit)];
+            return &.{.{
+                .name = edit.name,
+                .description = edit.description,
+                .schema_json = edit.schema_json,
+                .effect = .write,
+                .fields = edit.fields,
+                .path_scoped = true,
+                .strict = true,
+            }};
+        }
+
+        fn start(
+            context: *anyopaque,
+            name: []const u8,
+            args: []const u8,
+            start_options: Script.StartOptions,
+            stop: *const std.atomic.Value(bool),
+        ) Script.StartError!Script.CallId {
+            const harness: *Harness = @ptrCast(@alignCast(context));
+            const id = harness.tool_catalog().start_with(name, args, start_options, stop) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.UnknownTool, error.TooManyCalls => return error.UnknownTool,
+                };
+            return @fromBackingInt(@backingInt(id));
+        }
+
+        fn wait(context: *anyopaque, id: Script.CallId, arena: Allocator) Allocator.Error!Script.Result {
+            const harness: *Harness = @ptrCast(@alignCast(context));
+            const result = try harness.tool_catalog().wait(@fromBackingInt(@backingInt(id)), arena);
+            return .{
+                .text = result.text,
+                .details_json = result.details_json,
+                .wire_details = result.wire_details,
+                .failed = result.failed,
+            };
+        }
+    };
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "owned.txt", .data = "old\n" });
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var shell: Harness = undefined;
+    try shell.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = try std.fs.path.join(arena, &.{ root, "spill" }),
+        .bash = "/bin/bash",
+    });
+    defer shell.deinit();
+    var script: tools_module.codemode = .{
+        .gpa = gpa,
+        .io = io,
+        .catalog = .{ .context = &shell, .vtable = &.{
+            .list = Edit.list,
+            .start = Edit.start,
+            .wait = Edit.wait,
+        } },
+        .mode = .off,
+        .outcome = .{},
+    };
+    defer script.deinit();
+    var config = BatchFault.config;
+    config.parts.cwd = root;
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    var native: Native = .init(gpa, io, clock.clock(), config);
+    defer native.deinit();
+    native.tools = script.tools();
+    native.history.arena = .init(failing.allocator());
+    // The provider answer is already owned by the caller. The first history-arena
+    // allocation will be the finished result copy, not the assistant message.
+    try native.history.messages.append(gpa, .{ .role = .assistant, .blocks = &.{
+        .{ .tool_call = .{ .id = "root/with/slashes", .name = "codemode", .args_json =
+        \\{"code":"tools.edit{path='owned.txt', oldText='old', newText='new'}"}
+        } },
+    } });
+    try std.testing.expectError(error.OutOfMemory, native.run_batch());
+    try std.testing.expect(failing.has_induced_failure);
+    const file_bytes_max = 64;
+    try std.testing.expectEqualStrings("new\n", try tmp.dir.readFileAlloc(
+        io,
+        "owned.txt",
+        arena,
+        .limited(file_bytes_max),
+    ));
+    try std.testing.expectEqual(2, native.history.items().len);
+    const result = native.history.items()[1].blocks[0].tool_result;
+    try std.testing.expect(!result.is_error);
+    try std.testing.expectEqual(1, result.script_calls);
+    native.running = true;
+    const wire = native.agent();
+    const events_max = 8;
+    const nested = for (0..events_max) |_| {
+        const event = wire.next() orelse return error.TestUnexpectedResult;
+        if (event == .tool_end) {
+            if (std.mem.eql(u8, event.tool_end.call_id, result.call_id)) {
+                try std.testing.expect(!event.tool_end.is_error);
+                break event.tool_end.nested;
+            }
+        }
+    } else return error.TestUnexpectedResult;
+    const expected =
+        \\{"calls":[{"id":"root/with/slashes/1","name":"edit","status":"ok",
+    ++
+        \\"arguments":{"path":"owned.txt"},"details":{"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"}}],
+    ++
+        \\"complete":true,"omitted":0}
+    ;
+    try std.testing.expectEqualStrings(expected, nested);
 }
