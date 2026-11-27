@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Finder = @import("../scout/finder.zig");
 const Gate = @import("../runner/agent.zig").Gate;
 const line_finder = @import("../scout/line_finder.zig");
+const read_defs = @import("../harness/read_defs.zig");
 const DIAGNOSTICS_MAX = 60;
 const RAW_LINES_MAX = 30;
 const NOT_RAN_LINES_MAX = 10;
@@ -12,6 +13,12 @@ const SOURCE_BYTES_MAX = 1024 * 1024;
 const SKIPPED_MAX = 8;
 /// The most signature bytes in a diagnostic's `[in ...]` context.
 const SIGNATURE_BRIEF_MAX = 80;
+/// The near names in a hint.
+const NEAR_MAX = 3;
+/// The files of a folder read for the near names.
+const NEAR_FILES_MAX = 300;
+/// A larger file gives no near names.
+const NEAR_FILE_BYTES_MAX = 4 << 20;
 const SPACE = &std.ascii.whitespace;
 const Severity = enum { @"error", warning, note, issue };
 
@@ -30,6 +37,8 @@ pub const State = struct {
     clean: std.StringArrayHashMapUnmanaged(u32) = .empty,
     definitions: std.StringHashMapUnmanaged([]const Finder.Def) = .empty,
     missing: []const u8 = "",
+    /// The top-level names near `missing`, as the hint shows them; "" when none.
+    near: []const u8 = "",
 
     pub fn finish(state: *const State, arena: Allocator, writer: *std.ArrayList(u8)) Allocator.Error!void {
         for (state.clean.keys(), state.clean.values()) |id, count| try writer.print(
@@ -37,7 +46,15 @@ pub const State = struct {
             "{s}: {d} {s} without problems\n",
             .{ id, count, if (count == 1) "folder" else "folders" },
         );
-        if (state.missing.len > 0) try writer.print(arena, "hint: \"{s}\" is not declared: lsp symbols query={s} or grep pattern={s} finds a renamed or moved declaration\n", .{ state.missing, state.missing, state.missing });
+        if (state.missing.len == 0) return;
+        try writer.print(arena, "hint: \"{s}\" is not declared: lsp symbols query={s} or grep " ++
+            "pattern={s} finds a renamed or moved declaration", .{
+            state.missing,
+            state.missing,
+            state.missing,
+        });
+        if (state.near.len > 0) try writer.print(arena, "; near names: {s}", .{state.near});
+        try writer.append(arena, '\n');
     }
 };
 
@@ -133,7 +150,20 @@ fn write_line(arena: Allocator, writer: *std.ArrayList(u8), state: *State, job: 
         }
         if (state.missing.len == 0) {
             const missing = undeclared_name(diagnostic.message);
-            if (missing.len > 0) state.missing = try arena.dupe(u8, missing);
+            if (missing.len > 0) {
+                state.missing = try arena.dupe(u8, missing);
+                const owner = undeclared_owner(diagnostic.message);
+                state.near = try near_names(
+                    arena,
+                    job.io,
+                    job.finder,
+                    job.gate,
+                    state.missing,
+                    owner,
+                    file,
+                    job.cwd,
+                );
+            }
         }
     }
     try writer.print(arena, " {t}: {s}\n", .{ diagnostic.severity, diagnostic.message });
@@ -258,10 +288,26 @@ fn lint_finding(diagnostic: Diagnostic) bool {
         (end == text.len or text[end] == ' ' or text[end] == ':');
 }
 
+/// The name an "undeclared" error is about (Odin, Go, TypeScript, Rust, Python, C): "" for
+/// other errors.
 fn undeclared_name(text: []const u8) []const u8 {
-    for ([_][]const u8{ "Undeclared name: ", "undefined: ", "Cannot find name ", "cannot find value ", "cannot find function ", "Undefined name ", "use of undeclared identifier " }) |prefix| {
+    const prefixes = [_][]const u8{
+        "Undeclared name: ",             "undefined: ",           "Cannot find name ",
+        "cannot find value ",            "cannot find function ", "Undefined name ",
+        "use of undeclared identifier ", "is not defined",        "is not declared by ",
+    };
+    // The prefixes from here name the name before them (Python: name 'x' is not defined;
+    // Odin: 'X' is not declared by 'pkg').
+    const before_from = 7;
+    for (prefixes, 0..) |prefix, index| {
         const at = std.mem.find(u8, text, prefix) orelse continue;
-        const name = std.mem.trimStart(u8, text[at + prefix.len ..], " '\"`‘");
+        const before = index >= before_from;
+        var name = std.mem.trim(u8, if (before) text[0..at] else text[at + prefix.len ..], SPACE);
+        if (before) {
+            const bare = std.mem.trimEnd(u8, name, "'`\"");
+            if (std.mem.findLastAny(u8, bare, "'`\" ")) |quote| name = name[quote + 1 ..];
+        }
+        name = std.mem.trimStart(u8, name, "'`\"‘");
         var end: usize = 0;
         while (end < name.len and (std.ascii.isAlphanumeric(name[end]) or name[end] == '_' or name[end] == '.')) : (end += 1) {}
         if (end > 0) return name[0..end];
@@ -379,6 +425,234 @@ test "an error line names its definition with a signature brief" {
             "a.c:2:1: [in function bare] error: two\n" ++
             "a.c:3:1: [in function long_one: " ++ long[0..79] ++ "…] error: three\n",
         writer.items,
+    );
+}
+
+/// The package an undeclared name was looked up in, when the error names one (Odin: 'X' is
+/// not declared by 'pkg'): "pkg", else "".
+fn undeclared_owner(text: []const u8) []const u8 {
+    const marker = "is not declared by ";
+    const at = std.mem.find(u8, text, marker) orelse return "";
+    const owner = std.mem.trim(u8, text[at + marker.len ..], "'`\" ");
+    var end: usize = 0;
+    while (end < owner.len and (std.ascii.isAlphanumeric(owner[end]) or owner[end] == '_')) {
+        end += 1;
+    }
+    return owner[0..end];
+}
+
+/// Up to NEAR_MAX top-level definitions near `name` (an edit distance, or one name that holds
+/// the other) in the folder `name` belongs to: the folder of `file`, or with `owner` the folder
+/// that `file` imports as `owner` (a relative import path). Only files with the extension of
+/// `file` count; a file outside `cwd` or one the read gate refuses is not read. "" when none.
+fn near_names(
+    arena: Allocator,
+    io: std.Io,
+    finder: ?Finder,
+    gate: Gate,
+    name: []const u8,
+    owner: []const u8,
+    file: []const u8,
+    cwd: []const u8,
+) Allocator.Error![]const u8 {
+    // Another package's name, its folder unknown (Go: undefined: pkg.Name).
+    if (owner.len == 0 and std.mem.findScalar(u8, name, '.') != null) return "";
+    var dir = std.fs.path.dirname(file) orelse ".";
+    if (owner.len > 0) dir = try owner_dir(arena, io, file, dir, owner) orelse return "";
+    const extension = std.fs.path.extension(file);
+    var folder = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return "";
+    defer folder.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var places: std.ArrayList(struct { path: []const u8, line: u32 }) = .empty;
+    var entries = folder.iterate();
+    for (0..NEAR_FILES_MAX) |_| {
+        const entry = (entries.next(io) catch break) orelse break;
+        if (entry.kind != .file) continue;
+        if (!std.mem.eql(u8, std.fs.path.extension(entry.name), extension)) continue;
+        const path = try std.fs.path.join(arena, &.{ dir, entry.name });
+        if (std.fs.path.isAbsolute(rel(path, cwd))) continue;
+        if (try read_refusal(arena, gate, path) != null) continue;
+        const data = folder.readFileAlloc(
+            io,
+            entry.name,
+            arena,
+            .limited(NEAR_FILE_BYTES_MAX),
+        ) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+        const found = if (finder) |known| try known.defs(arena, path, data) else null;
+        const definitions = found orelse if (line_finder.syntax_of(path)) |syntax|
+            try line_finder.defs(arena, syntax, data)
+        else
+            &.{};
+        for (definitions) |definition| {
+            if (definition.depth != 0 or std.mem.eql(u8, definition.name, name)) continue;
+            try names.append(arena, definition.name);
+            try places.append(arena, .{ .path = path, .line = definition.first });
+        }
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var shown: [NEAR_MAX][]const u8 = undefined;
+    var count: usize = 0;
+    next: for (try nearest(arena, names.items, name, 2 * NEAR_MAX)) |at| {
+        if (count == NEAR_MAX) break;
+        for (shown[0..count]) |seen| if (std.mem.eql(u8, seen, names.items[at])) continue :next;
+        shown[count] = names.items[at];
+        count += 1;
+        if (count > 1) try out.appendSlice(arena, ", ");
+        const place = places.items[at];
+        const at_path = rel(place.path, cwd);
+        try out.print(arena, "{s} ({s}:{d})", .{ names.items[at], at_path, place.line });
+    }
+    return out.items;
+}
+
+/// The folder that `file` imports as `owner` with a relative path (import alias "../pkg" or
+/// import "../pkg"), or null.
+fn owner_dir(
+    arena: Allocator,
+    io: std.Io,
+    file: []const u8,
+    dir: []const u8,
+    owner: []const u8,
+) Allocator.Error!?[]const u8 {
+    const source = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        file,
+        arena,
+        .limited(SOURCE_BYTES_MAX),
+    ) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, SPACE);
+        if (!std.mem.startsWith(u8, line, "import")) continue;
+        const open = std.mem.findScalar(u8, line, '"') orelse continue;
+        const close = std.mem.findScalarLast(u8, line, '"') orelse continue;
+        if (close <= open) continue;
+        const path = line[open + 1 .. close];
+        var alias = std.mem.trim(u8, line["import".len..open], SPACE);
+        if (alias.len == 0) {
+            alias = path[if (std.mem.findLastAny(u8, path, "/:")) |at| at + 1 else 0..];
+        }
+        if (!std.mem.eql(u8, alias, owner) or std.mem.findScalar(u8, path, ':') != null) continue;
+        return try std.fs.path.resolve(arena, &.{ dir, path });
+    }
+    return null;
+}
+
+/// Up to `count_max` indices of `names` near `query` (its part after the last `.`, in any
+/// case), the nearest first: an edit distance of at most 2 or a third of its length; a name
+/// that holds the other (3 bytes or more) counts as distance 1. Equal distances keep their order.
+fn nearest(
+    arena: Allocator,
+    names: []const []const u8,
+    query_in: []const u8,
+    count_max: usize,
+) Allocator.Error![]const u32 {
+    const dot = std.mem.findScalarLast(u8, query_in, '.');
+    const query = try std.ascii.allocLowerString(arena, query_in[if (dot) |at| at + 1 else 0..]);
+    const score_max = @max(2, @divFloor(query.len, 3));
+    const Hit = struct {
+        at: u32,
+        score: usize,
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return a.score < b.score;
+        }
+    };
+    var hits: std.ArrayList(Hit) = .empty;
+    for (names, 0..) |raw, index| {
+        const name = try std.ascii.allocLowerString(arena, try read_defs.plain_name(arena, raw));
+        var score = read_defs.name_distance(name, query);
+        if (query.len >= 3) {
+            const holds = std.mem.find(u8, name, query) != null or
+                (name.len >= 3 and std.mem.find(u8, query, name) != null);
+            if (holds) score = @min(score, 1);
+        }
+        if (score <= score_max) try hits.append(arena, .{ .at = @intCast(index), .score = score });
+    }
+    // std.mem.sort is stable: equal distances keep the file order.
+    std.mem.sort(Hit, hits.items, {}, Hit.less);
+    const out = try arena.alloc(u32, @min(hits.items.len, count_max));
+    for (out, hits.items[0..out.len]) |*at, hit| at.* = hit.at;
+    return out;
+}
+
+// reference: src/checks/checks_test.odin:14
+test "checks report: the undeclared name of an error, per checker's wording" {
+    const cases = [_][2][]const u8{
+        .{ "Undeclared name: helpr", "helpr" },
+        .{ "undefined: fooBar", "fooBar" },
+        .{ "Cannot find name 'widget'.", "widget" },
+        .{ "cannot find value `x_y` in this scope", "x_y" },
+        .{ "Undefined name `os`", "os" },
+        .{ "name 'spam' is not defined", "spam" },
+        .{ "use of undeclared identifier 'q'", "q" },
+        .{ "'Run_State' is not declared by 'worker_host'", "Run_State" },
+        .{ "Cannot assign to 'x'", "" },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case[1], undeclared_name(case[0]));
+    try std.testing.expectEqualStrings(
+        "worker_host",
+        undeclared_owner("'Run_State' is not declared by 'worker_host'"),
+    );
+    try std.testing.expectEqualStrings("", undeclared_owner("Undeclared name: helpr"));
+}
+
+// reference: src/checks/checks_test.odin:34
+test "checks report: near names in the error file's folder or the folder of the named package" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "p");
+    try tmp.dir.createDirPath(io, "wh");
+    const files = [_][2][]const u8{
+        .{ "p/a.odin", "package p\n\nimport wh \"../wh\"\nimport \"core:fmt\"\n\n" ++
+            "helper :: proc() {}\n\nrun :: proc() {\n\thelpr()\n}\n" },
+        .{ "p/b.odin", "package p\n\nimport \"../wh\"\n" },
+        .{
+            "wh/actor.odin",
+            "package wh\n\nState :: enum {a}\nRun :: struct {}\nzzz :: proc() {}\n",
+        },
+        // another extension: not a candidate
+        .{ "wh/notes.txt", "Run_Stat :: 1\n" },
+    };
+    for (files) |entry| try tmp.dir.writeFile(io, .{ .sub_path = entry[0], .data = entry[1] });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const a = try std.fs.path.join(arena, &.{ root, "p/a.odin" });
+    const b = try std.fs.path.join(arena, &.{ root, "p/b.odin" });
+    const Case = struct { name: []const u8, owner: []const u8, file: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "helpr", .owner = "", .file = a, .want = "helper (p/a.odin:6)" },
+        .{
+            .name = "Run_State",
+            .owner = "wh",
+            .file = a,
+            .want = "State (wh/actor.odin:3), Run (wh/actor.odin:4)",
+        },
+        // import without alias
+        .{
+            .name = "Run_State",
+            .owner = "wh",
+            .file = b,
+            .want = "State (wh/actor.odin:3), Run (wh/actor.odin:4)",
+        },
+        // a collection import: its folder is not known here
+        .{ .name = "Run_State", .owner = "fmt", .file = a, .want = "" },
+        .{ .name = "wh.helpr", .owner = "", .file = a, .want = "" },
+        .{ .name = "qqqqqq", .owner = "", .file = a, .want = "" },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(
+        case.want,
+        try near_names(arena, io, null, .{}, case.name, case.owner, case.file, root),
     );
 }
 

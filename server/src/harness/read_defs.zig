@@ -376,7 +376,7 @@ fn nearest(arena: Allocator, all: []const Entry, symbol: []const u8) Allocator.E
 const NEAREST_BYTES_MAX: usize = 64;
 
 /// The edit distance of the first NEAREST_BYTES_MAX bytes of `a` and `b`.
-fn name_distance(a_in: []const u8, b_in: []const u8) usize {
+pub fn name_distance(a_in: []const u8, b_in: []const u8) usize {
     const a = a_in[0..@min(a_in.len, NEAREST_BYTES_MAX)];
     const b = b_in[0..@min(b_in.len, NEAREST_BYTES_MAX)];
     var row: [NEAREST_BYTES_MAX + 1]usize = undefined;
@@ -396,7 +396,7 @@ fn name_distance(a_in: []const u8, b_in: []const u8) usize {
 
 /// A heading name without inline Markdown: `code`, [text](url), [text][ref], ![alt](src),
 /// *em* and **strong** give their text, and a closing " ##" goes. Other names stay.
-fn plain_name(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+pub fn plain_name(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
     if (std.mem.findAny(u8, name, "`*[") == null and !std.mem.endsWith(u8, name, "#"))
         return name;
     var out: std.ArrayList(u8) = try .initCapacity(arena, name.len);

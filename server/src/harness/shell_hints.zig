@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const line_finder = @import("../scout/line_finder.zig");
 const checks_config = @import("../codemode/checks_config.zig");
+const bash_known = @import("bash_known.zig");
 
 /// The files the last bash calls wrote with >, for a later call that reads one back.
 pub const LOGS_MAX: u32 = 8;
@@ -123,7 +124,7 @@ pub const Shell = struct {
         }
         if (checks.runners.len == 0 and checks.files.len == 0) return "";
         const config = try checks.reread(arena);
-        const line = try runner_line(arena, command, config.runners);
+        const line = try runner_line(arena, command, config.runners, &checks.languages);
         if (line.len == 0) return "";
         shell.mutex.lockUncancelable(io);
         defer shell.mutex.unlock(io);
@@ -134,64 +135,24 @@ pub const Shell = struct {
 };
 
 /// The line for a bash run of the project's tests or headless runner (checks.json): the helper
-/// that runs it and returns the failures as data. The command's words start with the runner's
-/// words before its first placeholder; the words after them at `{args}` are its packages or
-/// scripts. "" none.
+/// that runs it and returns the failures as data, with the command's arguments that are not
+/// flags as its packages or scripts (bash_known.known_command). "" none.
 pub fn runner_line(
     arena: Allocator,
     command: []const u8,
     runners: []const checks_config.Runner,
+    table: *const @import("../settings/languages.zig").Table,
 ) Allocator.Error![]const u8 {
-    var start: usize = 0;
-    var segments: u32 = 0;
-    while (segments < PARTS_MAX) : (segments += 1) {
-        const segment = segment_end(command, start);
-        const words = try nav_words(arena, command[start..segment.end]);
-        for (runners) |runner| {
-            const kind = std.meta.stringToEnum(checks_config.Kind, runner.id) orelse continue;
-            const items = runner_items(words, runner.run) orelse continue;
-            return runner_text(arena, kind, items);
-        }
-        if (segment.width == 0) break;
-        start = segment.end + segment.width;
-    }
-    return "";
+    const known = try bash_known.known_command(arena, command, table, .{ .runners = runners });
+    if (known.kind != .tests) return "";
+    const headless = if (known.format) |format| format == .headless else false;
+    if (!known.runner and !headless) return "";
+    return runner_text(arena, if (headless) .headless else .tests, known.items);
 }
 
-/// Where a command segment ends: at `end`, the first `&&`, `||`, `;`, `|` or newline outside
-/// quotes, `width` bytes long; width 0: the segment ends with the command.
+/// Where a command segment ends: `end`, `width` bytes long; width 0: the segment ends with the
+/// command.
 const SegmentEnd = struct { end: usize, width: usize };
-
-fn segment_end(command: []const u8, start: usize) SegmentEnd {
-    assert(start <= command.len);
-    var quote: u8 = 0;
-    var i = start;
-    while (i < command.len) : (i += 1) {
-        const c = command[i];
-        if (quote != 0) {
-            if (c == quote) {
-                quote = 0;
-            } else if (quote == '"' and c == '\\') {
-                i += 1;
-            }
-            continue;
-        }
-        switch (c) {
-            '\'', '"' => quote = c,
-            '\\' => i += 1,
-            ';', '\n' => return .{ .end = i, .width = 1 },
-            '&' => {
-                if (i + 1 < command.len and command[i + 1] == '&') return .{ .end = i, .width = 2 };
-            },
-            '|' => return .{ .end = i, .width = if (i + 1 < command.len and command[i + 1] == '|')
-                2
-            else
-                1 },
-            else => {},
-        }
-    }
-    return .{ .end = command.len, .width = 0 };
-}
 
 /// Where a bash_nav segment ends: at the first `&&`, `||`, `;`, `|` or newline from `start`,
 /// quotes or not, as the reference split does (nav_hint.odin:72); width 0: the command ends.
@@ -208,21 +169,6 @@ fn split_end(command: []const u8, start: usize) SegmentEnd {
         }
     }
     return .{ .end = command.len, .width = 0 };
-}
-
-/// The packages or scripts of `words` when they run `run`; null: another command.
-fn runner_items(words: []const []const u8, run: []const []const u8) ?[]const []const u8 {
-    const fixed = for (run, 0..) |word, index| {
-        if (std.mem.findScalar(u8, word, '{') != null) break index;
-    } else run.len;
-    if (fixed == 0 or words.len < fixed) return null;
-    for (run[0..fixed], words[0..fixed]) |want, word| {
-        if (!std.mem.eql(u8, want, word)) return null;
-    }
-    if (fixed == run.len or !std.mem.eql(u8, run[fixed], "{args}")) return &.{};
-    var end = fixed;
-    while (end < words.len and !std.mem.startsWith(u8, words[end], "-")) end += 1;
-    return words[fixed..end];
 }
 
 fn runner_text(
@@ -723,28 +669,81 @@ test "shell hints: a run of the project's tests runner names tests{} with its pa
         .{ .id = "headless", .run = &.{ "./headless.sh", "{args}" } },
         .{ .id = "lint", .run = &.{"golint"} },
     };
+    const table: @import("../settings/languages.zig").Table = .{};
     try testing.expectEqualStrings(
-        "hint: this is the project's tests runner: tests{packages={\"./a\",\"./b\"}} runs it " ++
+        "hint: this is the project's tests runner: tests{packages={\"./a\",\"./b\",\"TestX\"}} " ++
+            "runs it " ++
             "and returns the failures as data (name, path, line, message) with its exit",
-        try runner_line(arena, "cd x && go test ./a ./b -run TestX", &runners),
+        try runner_line(arena, "cd x && go test ./a ./b -run TestX", &runners, &table),
     );
     try testing.expectEqualStrings(
         "hint: this is the project's tests runner: tests{} runs it and returns the failures as " ++
             "data (name, path, line, message) with its exit",
-        try runner_line(arena, "GOFLAGS=-v go test", &runners),
+        try runner_line(arena, "GOFLAGS=-v go test", &runners, &table),
     );
     try testing.expectEqualStrings(
         "hint: this is the project's headless runner: headless{scripts={\"smoke\"}} runs it and " ++
             "returns the failures as data (name, path, line, message) with its exit",
-        try runner_line(arena, "./headless.sh smoke", &runners),
+        try runner_line(arena, "./headless.sh smoke", &runners, &table),
     );
     // Another command, another runner id, a runner without a fixed word: none.
-    try testing.expectEqualStrings("", try runner_line(arena, "go build ./...", &runners));
-    try testing.expectEqualStrings("", try runner_line(arena, "golint", &runners));
+    try testing.expectEqualStrings("", try runner_line(arena, "go build ./...", &runners, &table));
+    try testing.expectEqualStrings("", try runner_line(arena, "golint", &runners, &table));
     try testing.expectEqualStrings(
         "",
-        try runner_line(arena, "anything", &.{.{ .id = "tests", .run = &.{"{args}"} }}),
+        try runner_line(arena, "anything", &.{.{ .id = "tests", .run = &.{"{args}"} }}, &table),
     );
+}
+
+// reference: src/agent_core/shell_hint_test.odin:12
+test "shell hints: the habit lines once per kind; the runner line names the packages, once" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"./t.sh\",\"{items}\"]," ++
+            "\"dirs\":[\"src\"]}]}",
+    });
+    const file = try tmp.dir.realPathFileAlloc(io, ".ymir/checks.json", arena);
+    var checks = (try checks_config.load(arena, io, &.{file})).config;
+    checks.io = io;
+    checks.files = &.{file};
+    var shell: Shell = .{};
+    try testing.expectEqualStrings(
+        "",
+        try shell.hint(io, arena, "make > /tmp/b.log 2>&1", false, checks),
+    );
+    const log = try shell.hint(io, arena, "tail -20 /tmp/b.log", false, checks);
+    try testing.expect(std.mem.startsWith(u8, log, "hint: no log file needed"));
+    try testing.expect(std.mem.find(u8, log, "structured=true") != null);
+    // once per kind
+    try testing.expectEqualStrings(
+        "",
+        try shell.hint(io, arena, "cmd > x.txt; cat x.txt", false, checks),
+    );
+    // a failed call still gets it
+    const pipe = try shell.hint(io, arena, "make 2>&1 | tail -5", true, checks);
+    try testing.expect(std.mem.startsWith(u8, pipe, "hint: | tail hides the exit"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        try shell.hint(io, arena, "make; echo $?", false, checks),
+        "hint: echo $? is not needed",
+    ));
+    // a failed run gets the known block instead
+    try testing.expectEqualStrings("", try shell.hint(io, arena, "./t.sh pk", true, checks));
+    const run = try shell.hint(io, arena, "./t.sh pk", false, checks);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        run,
+        "hint: this is the project's tests runner: tests{packages={\"pk\"}} runs it",
+    ));
+    try testing.expectEqualStrings("", try shell.hint(io, arena, "./t.sh pk", false, checks));
+    try testing.expectEqualStrings("", try shell.hint(io, arena, "git status", false, checks));
 }
 
 test "shell hints: the runner line comes once per shell, for a call that worked and has no habit line" {
@@ -763,9 +762,10 @@ test "shell hints: the runner line comes once per shell, for a call that worked 
         comptime HABIT_TEXT.get(.pipe_tail),
         try shell.hint(testing.io, arena, "zig build test 2>&1 | tail", false, checks),
     );
-    const line = try shell.hint(testing.io, arena, "zig build test", false, checks);
-    try testing.expect(
-        std.mem.startsWith(u8, line, "hint: this is the project's tests runner: tests{} runs it"),
+    try testing.expectEqualStrings(
+        "hint: this is the project's tests runner: tests{packages={\"test\"}} runs it and " ++
+            "returns the failures as data (name, path, line, message) with its exit",
+        try shell.hint(testing.io, arena, "zig build test", false, checks),
     );
     try testing.expectEqualStrings(
         "",
