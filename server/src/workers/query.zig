@@ -962,10 +962,9 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         selection.len = @intCast(entity.shown.len);
     }
     var sql: Writer.Allocating = .init(arena);
-    try sql.writer.writeAll("WITH root(id) AS (SELECT COALESCE(NULLIF((SELECT supervisor " ++
-        "FROM main.run WHERE id=?1),''),?2)), tree(id) AS (SELECT id FROM root UNION SELECT " ++
-        "'sup:'||id FROM root UNION SELECT id FROM main.run WHERE supervisor IN root UNION " ++
-        "SELECT ?1 UNION SELECT ?2) SELECT ");
+    try sql.writer.writeAll("WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
+        "), tree(id) AS (SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
+        "SELECT id FROM main.run WHERE supervisor IN root UNION SELECT ?1 UNION SELECT ?2) SELECT ");
     try builder.bind(.{ .string = builder.caller.id });
     try builder.bind(.{ .string = builder.caller.session });
     try projections(builder, &sql.writer, selection.names[0..selection.len]);
@@ -1104,16 +1103,22 @@ pub fn bind(statement: sqlite.Statement, arguments: []const Value) sqlite.Error!
     }
 }
 
+/// The trusted caller's address (?1) names a main or an oracle's source, or a worker.
+pub fn tree_root_sql(comptime database: []const u8) []const u8 {
+    return "CASE WHEN substr(?1,1,4)='sup:' THEN substr(?1,5) ELSE " ++
+        "coalesce(nullif((SELECT supervisor FROM " ++ database ++
+        ".run WHERE id=?1),''),?1) END";
+}
+
 pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
     if (std.mem.eql(u8, id, place.caller.session)) return true;
     if (std.mem.eql(u8, id, place.caller.id)) return true;
     var statement = try place.project.prepare("WITH root(id) AS (SELECT " ++
-        "COALESCE(NULLIF((SELECT supervisor FROM run WHERE id=?2),''),?3)) SELECT 1 " ++
-        "WHERE ?1 IN root OR EXISTS (SELECT 1 FROM run WHERE id=?1 AND supervisor IN root)");
+        (comptime tree_root_sql("main")) ++ ") SELECT 1 WHERE ?2 IN root OR " ++
+        "EXISTS (SELECT 1 FROM main.run WHERE id=?2 AND supervisor IN root)");
     defer statement.finalize();
-    try statement.bind_text(1, id);
-    try statement.bind_text(2, place.caller.id);
-    try statement.bind_text(3, place.caller.session);
+    try statement.bind_text(1, place.caller.id);
+    try statement.bind_text(2, id);
     return statement.step();
 }
 

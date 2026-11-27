@@ -8913,6 +8913,30 @@ test "query reference: session scope case 39" {
     try expect_query_both(&fixture, QUERY_REFERENCE_DB[22..][0..1]);
 }
 
+// reference: src/agent_core/query_test.odin:351
+test "query reference: oracle tree includes its own session and its main" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const Query = @import("../workers/query.zig");
+    fixture.runner.coordinator.caller = .{
+        .id = "sup:s_one",
+        .session = "s_orc",
+        .cwd = fixture.root,
+        .role = .oracle,
+    };
+    const place = fixture.runner.coordinator.query_place();
+    var pass = true;
+    for ([_][]const u8{ "s_one", "sup:s_one", "s_orc", "yw_a", "yw_x", "s_two" }, 0..) |id, i| {
+        const want = i < 4;
+        const got = try Query.tree_id(place, id);
+        if (got == want) continue;
+        pass = false;
+        std.debug.print("oracle scope {s}: want {}, got {}\n", .{ id, want, got });
+    }
+    try testing.expect(pass);
+}
+
 const QUERY_REFERENCE_MAP = [_]struct {
     name: []const u8,
     database: enum { project, session, planner },
