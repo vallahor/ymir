@@ -5738,3 +5738,74 @@ test "codemode call_what: a call's path shows relative to the run's folder, as a
     const args = "{\"path\":\"./foo.lua\",\"action\":\"x\"}";
     try testing.expectEqualStrings("foo.lua x", try call_what(arena, .{ .root = root }, args));
 }
+const AdmissionFixture = struct {
+    starts: u32 = 0,
+
+    fn list(_: *anyopaque) []const Tool {
+        return &.{.{ .name = "echo", .description = "", .schema_json = "{}", .effect = .read }};
+    }
+
+    fn start(
+        context: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: catalog_module.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!catalog_module.CallId {
+        const fixture: *AdmissionFixture = @ptrCast(@alignCast(context));
+        fixture.starts += 1;
+        return @fromBackingInt(0);
+    }
+
+    fn wait(_: *anyopaque, _: catalog_module.CallId, _: Allocator) Allocator.Error!Result {
+        return .{ .text = "" };
+    }
+};
+
+// reference: src/codemode/lua_jobs_test.odin:150
+test "reference contract: expired or cancelled calls admit no jobs" {
+    const testing = std.testing;
+    const Mode = enum { zero_deadline, expired_deadline, cancelled };
+    const io = testing.io;
+    for (std.enums.values(Mode)) |mode| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fixture: AdmissionFixture = .{};
+        var cancelled: std.atomic.Value(bool) = .init(mode == .cancelled);
+        const now = Clock.now_ms(io);
+        var runner: Runner = .{
+            .arena = arena,
+            .catalog = .{
+                .context = &fixture,
+                .vtable = &.{
+                    .list = AdmissionFixture.list,
+                    .start = AdmissionFixture.start,
+                    .wait = AdmissionFixture.wait,
+                },
+            },
+            .options = .{ .stop = &cancelled, .io = io },
+            .tools = AdmissionFixture.list(&fixture),
+            .clock = .{ .io = io, .deadline = switch (mode) {
+                .zero_deadline => 0,
+                .expired_deadline => now - 1000,
+                .cancelled => now + 60_000,
+            } },
+            .revert = null,
+        };
+        var ev: Eval = undefined;
+        try ev.init(arena, .{ .ctx = &runner, .vtable = &HOST_VTABLE });
+        try testing.expectError(
+            error.LuaError,
+            nested_call(&ev, &runner, .decode("echo"), "{}", false, .read, .ok),
+        );
+        try testing.expect(ev.stopped);
+        const expected: Stop = if (mode == .cancelled) .cancelled else .timed_out;
+        try testing.expectEqual(@as(?Stop, expected), runner.stop);
+        try testing.expectEqual(0, runner.observed);
+        try testing.expectEqual(0, fixture.starts);
+        try testing.expectEqual(0, runner.handle_arg_bytes);
+        try testing.expectEqual(0, runner.handles.len);
+        try testing.expectEqualStrings("", runner.err);
+    }
+}

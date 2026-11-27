@@ -301,3 +301,39 @@ test "the cells stop at the TOON depth limit" {
     try std.testing.expect(try cells(&ev, &out, t, t, &first, host.TOON_DEPTH_MAX));
     try std.testing.expect(!try cells(&ev, &out, t, t, &first, host.TOON_DEPTH_MAX + 1));
 }
+
+// reference: src/toon/encode_test.odin:127
+test "reference contract: TOON rejects an encoded surrogate" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    var ev: Eval = undefined;
+    try test_eval(memory.allocator(), &ev, &sink.writer);
+    var output: Out = .empty;
+    const string = try value.str_copy(&ev.o, ev.arena, "a\xed\xa0\x80b");
+    try std.testing.expectEqual(false, try write_value(&ev, &output, string));
+}
+
+// reference: src/toon/encode_test.odin:134
+test "reference contract: TOON numbers" {
+    const cases = [_]struct { number: f64, expected: []const u8 }{
+        .{ .number = 1e6, .expected = "1000000" },
+        .{ .number = 1e-6, .expected = "0.000001" },
+        .{ .number = 1e-7, .expected = "1e-7" },
+        .{ .number = 1e21, .expected = "1e+21" },
+        .{ .number = 1.5e300, .expected = "1.5e+300" },
+        .{ .number = -0.0, .expected = "0" },
+        .{ .number = 0.30000000000000004, .expected = "0.30000000000000004" },
+        .{ .number = 123.456, .expected = "123.456" },
+        .{ .number = -2.5e-8, .expected = "-2.5e-8" },
+        .{ .number = 1e20, .expected = "100000000000000000000" },
+    };
+    const gpa = std.testing.allocator;
+    var output: Out = .empty;
+    defer output.deinit(gpa);
+    for (cases) |case| {
+        output.clearRetainingCapacity();
+        try write_float(gpa, &output, case.number);
+        try std.testing.expectEqualStrings(case.expected, output.items);
+    }
+}

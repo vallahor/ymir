@@ -182,3 +182,26 @@ test "capability: credential names are refused, other names are not" {
         refusal.line,
     );
 }
+
+// reference: src/cm_lib/capability_test.odin:33
+test "reference contract: capability credential names" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const profile: Profile = .{ .cwd = "" };
+    const credentials = [_][]const u8{
+        "MY_API_KEY", "GITHUB_TOKEN", "APIKEY",       "DB_PASSWORD",  "AWS_SECRET_ACCESS_KEY",
+        "OAUTH",      "TOKENS",       "X_SESSION_ID", "github_token",
+    };
+    for (credentials) |name| {
+        const refusal = try check(arena, profile, .env, name);
+        try std.testing.expect(refusal.line.len != 0);
+    }
+    const other = [_][]const u8{
+        "GIT_AUTHOR_NAME", "KEYBOARD", "PATH", "HOME", "SESSION", "TOKENIZER",
+    };
+    for (other) |name| {
+        const refusal = try check(arena, profile, .env, name);
+        try std.testing.expectEqualStrings("", refusal.line);
+    }
+}
