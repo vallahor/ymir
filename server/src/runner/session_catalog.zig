@@ -4267,9 +4267,16 @@ fn reference_finite_corpus(index: ?usize) !void {
             if (selected != case_index) continue;
         }
         try project.write("input.txt", "alpha\nbeta\n");
-        const result = try project.run("corpus", case.code, false);
+        // This fixture calls the evaluator without the agent's trace and result footer.
+        const result = try @import("../codemode/codemode.zig").run(
+            testing.allocator,
+            project.memory.allocator(),
+            project.session.codemode.catalog,
+            case.code,
+            .{ .stop = &project.stop, .io = testing.io },
+        );
         try testing.expectEqualStrings("ok", result.text);
-        try testing.expect(!result.is_error);
+        try testing.expect(!result.failed);
         try testing.expectEqualStrings(
             if (case.edited) "ALPHA\nbeta\n" else "alpha\nbeta\n",
             try project.read("input.txt"),
@@ -4358,6 +4365,11 @@ test "codemode reference: removed explore tool" {
     try testing.expect(direct.is_error);
     const nested = try project.run("removed-explore", "return tools.explore{}", false);
     try testing.expect(nested.is_error);
+}
+
+// reference: src/agent_core/codemode_test.odin:93
+test "codemode reference: finite corpus" {
+    try reference_finite_corpus(null);
 }
 
 // reference: src/agent_core/codemode_test.odin:100
