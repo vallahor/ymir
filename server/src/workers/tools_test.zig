@@ -1668,8 +1668,9 @@ test "workers tools: query projects typed fields and scopes related rows" {
     const related = try query(&rig,
         \\{"from":"steps","select":["state","plan.title","who.name"]}
     );
+    // reference: src/project_db/query_map_test.odin:182
     try testing.expectEqualStrings(
-        "scope: your session tree\nstate\tplan.title\twho.name\n" ++
+        "scope: your session tree; plan 1 (yours)\nstate\tplan.title\twho.name\n" ++
             "active\tship\tbuild\ntodo\tship\tNULL\n(2 rows)",
         related.text,
     );
@@ -1687,8 +1688,9 @@ test "workers tools: query projects typed fields and scopes related rows" {
     const grouped = try query(&rig,
         \\{"from":"steps","group":"plan.title"}
     );
+    // reference: src/project_db/query_map_test.odin:182
     try testing.expectEqualStrings(
-        "scope: your session tree\nplan.title\tcount\nship\t2\n(1 row)",
+        "scope: your session tree; plan 1 (yours)\nplan.title\tcount\nship\t2\n(1 row)",
         grouped.text,
     );
     const membership = try query(&rig,
