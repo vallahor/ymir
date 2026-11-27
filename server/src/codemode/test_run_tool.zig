@@ -842,3 +842,79 @@ test "test run tool: a log outside the spill folder is not a test_run log" {
     try testing.expect(!is_log_of("/s/spill", "/s/spill/../x.txt"));
     try testing.expect(!is_log_of("", "/s/spill/tests-1.txt"));
 }
+fn expect_fragment(fragment: []const u8, actual: []const u8) !void {
+    if (std.mem.find(u8, actual, fragment) != null) return;
+    std.debug.print("expected fragment: {s}\nactual text: {s}\n", .{ fragment, actual });
+    return error.TestUnexpectedResult;
+}
+
+// reference: src/agent_core/test_run_test.odin:139
+test "test run tool: reference run did not run" {
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const io = testing.io;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    try fixture.dir.createDirPath(io, ".ymir");
+    try fixture.dir.writeFile(io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"./run-tests\",\"{args}\"]," ++
+            "\"format\":\"lines\"}]}",
+    });
+    const root = try fixture.dir.realPathFileAlloc(io, ".", arena);
+    const checks_file = try std.fs.path.join(arena, &.{ root, ".ymir/checks.json" });
+    try fixture.dir.createDirPath(io, "spill");
+    const spill = try std.fs.path.join(arena, &.{ root, "spill" });
+    const context: Context = .{
+        .io = io,
+        .checks = .{ .io = io, .files = &.{checks_file}, .launch = root },
+        .log_dir = spill,
+        .root = root,
+    };
+    const cases = [_]struct {
+        output: []const u8,
+        rc: []const u8 = "",
+        stopped: []const u8 = "",
+        want: []const u8,
+    }{
+        .{
+            .output = "sh: ./run-tests: not found\n",
+            .rc = "127",
+            .want = "not started: command not found (exit 127)",
+        },
+        .{
+            .output = "sh: ./run-tests: Permission denied\n",
+            .rc = "126",
+            .want = "not started: permission denied or not executable (exit 126)",
+        },
+        .{ .output = "about to die\n", .rc = "137", .want = "killed by signal SIGKILL (exit 137)" },
+        .{ .output = "slow test\n", .stopped = "command timed out after 1 s", .want = "timed out" },
+        .{ .output = "slow test\n", .stopped = "cancelled", .want = "interrupted" },
+    };
+    for (cases, 0..) |case, index| {
+        const path = try arena.print("spill/nr-{d}.txt", .{index});
+        try fixture.dir.writeFile(io, .{ .sub_path = path, .data = case.output });
+        if (case.rc.len > 0) try fixture.dir.writeFile(io, .{
+            .sub_path = try arena.print("{s}.rc", .{path}),
+            .data = case.rc,
+        });
+        const log = try std.fs.path.join(arena, &.{ root, path });
+        const args = try arena.print("{{\"action\":\"parse\",\"kind\":\"tests\",\"log\":{s}," ++
+            "\"stopped\":{s}}}", .{ try quoted(arena, log), try quoted(arena, case.stopped) });
+        const result = try call(arena, context, args);
+        try testing.expect(!result.failed);
+        const report = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.text, .{});
+        try testing.expect(report == .object);
+        const status = field_of(report.object, "ok") orelse return error.MissingReportStatus;
+        try testing.expect(status == .bool);
+        try testing.expectEqual(false, status.bool);
+        const summary = text_of(report.object, "text");
+        try expect_fragment(try arena.print("did not run: {s}", .{case.want}), summary);
+        try expect_fragment("command: ./run-tests", summary);
+        try expect_fragment(std.mem.trim(u8, case.output, " \t\r\n"), summary);
+        try testing.expect(std.mem.find(u8, summary, "0 errors") == null);
+        try testing.expect(std.mem.find(u8, summary, "no problems") == null);
+        try testing.expect(std.mem.startsWith(u8, summary, "FAIL"));
+    }
+}
