@@ -4372,6 +4372,11 @@ test "codemode reference: finite corpus" {
     try reference_finite_corpus(null);
 }
 
+// reference: src/agent_core/codemode_test.odin:108
+test "codemode reference: finite corpus conditional edit" {
+    try reference_finite_corpus(2);
+}
+
 // reference: src/agent_core/codemode_test.odin:100
 test "codemode reference: finite corpus read and grep" {
     try reference_finite_corpus(0);
