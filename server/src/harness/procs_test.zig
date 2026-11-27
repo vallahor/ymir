@@ -543,6 +543,70 @@ test "harness procs: a new environment reaches the next shell; the warm shell of
     try testing.expectEqualStrings("unset path\n", unset.output);
 }
 
+fn run_fresh_editor_probe(fixture: *Fixture, command: []const u8) !Procs.Finished {
+    try fixture.wait_warm(2);
+    var held: [Procs.SLOTS_MAX]Procs.SlotId = undefined;
+    var count: u32 = 0;
+    defer for (held[0..count]) |id| fixture.procs.cancel(id, .interrupt);
+    for (&held) |*id| {
+        id.* = try fixture.procs.submit(.{
+            .command = "sleep 40",
+            .streams = .split,
+            .keep_group = true,
+        });
+        count += 1;
+    }
+    const result = try fixture.run(.{
+        .command = command,
+        .timeout_ns = WAIT_NS,
+        .streams = .split,
+        .keep_group = true,
+    });
+    const arena = fixture.arena_state.allocator();
+    for (held) |id| fixture.procs.cancel(id, .interrupt);
+    for (held) |id| {
+        try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, true));
+        _ = try fixture.procs.take(id, arena);
+    }
+    count = 0;
+    try testing.expect(result.fresh);
+    return result;
+}
+
+// reference: src/harness/pool_env_test.odin:14
+test "harness procs: warm and fresh shells do not wait for an editor" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    const commit = "git init -q . && git -c user.name=t -c user.email=t@t.invalid " ++
+        "-c core.editor=vi commit -q --allow-empty; echo code=$?";
+    const env = "echo $GIT_EDITOR $EDITOR $VISUAL $PAGER $GIT_PAGER $GIT_TERMINAL_PROMPT; " ++
+        "EDITOR=mine; echo $EDITOR";
+    const start = Io.Timestamp.now(io, .awake);
+    try fixture.wait_warm(1);
+    const warm = try fixture.run(.{ .command = commit, .timeout_ns = WAIT_NS, .streams = .split });
+    try testing.expect(!warm.fresh);
+    try testing.expect(std.mem.find(u8, warm.output, "code=1") != null);
+    try testing.expect(std.mem.find(u8, warm.err.output, "empty commit message") != null);
+    const fresh = try run_fresh_editor_probe(&fixture, commit);
+    try testing.expectEqual(Procs.Stop.none, fresh.stop);
+    try testing.expect(std.mem.find(u8, fresh.output, "code=1") != null);
+    try testing.expect(std.mem.find(u8, fresh.output, "empty commit message") != null);
+    try testing.expect(start.untilNow(io, .awake).toNanoseconds() < 10 * std.time.ns_per_s);
+    try fixture.wait_warm(1);
+    const warm_env = try fixture.run(.{
+        .command = env,
+        .timeout_ns = 10 * std.time.ns_per_s,
+        .streams = .split,
+    });
+    try testing.expectEqualStrings("true true true cat cat 0\nmine\n", warm_env.output);
+    const fresh_env = try run_fresh_editor_probe(&fixture, env);
+    try testing.expectEqualStrings("true true true cat cat 0\nmine\n", fresh_env.output);
+}
+
 test "harness procs: a time limit, an interrupt and a missing program" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

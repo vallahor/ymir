@@ -4570,6 +4570,175 @@ fn disk(fixture: *Fixture, path: []const u8) ![]const u8 {
     );
 }
 
+fn expect_edit_text(text: []const u8, part: []const u8) !void {
+    if (std.mem.find(u8, text, part) != null) return;
+    std.debug.print("expected substring {q}, got {q}\n", .{ part, text });
+    return error.TestUnexpectedResult;
+}
+
+// reference: src/harness/edit_batch_test.odin:12
+test "harness edit: ambiguity shows exact context for a retry" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.context.outcome = .empty;
+    const arena = fixture.arena_state.allocator();
+    const first_disk = "left\nsame\nright\nother\nsame\nend\n";
+    const cases = [_][5][]const u8{
+        .{ first_disk, "same", ":2:1", ":5:1", "     1\tleft\n     2\tsame\n     3\tright" },
+        .{
+            "one\nsame\npair\nend\nother\nsame\npair\nstop\n",
+            "same\npair",
+            ":2:1",
+            ":6:1",
+            "     2\tsame\n     3\tpair",
+        },
+        .{ "banana\n", "ana", ":1:2", ":1:4", "     1\tbanana" },
+        .{ "é猫é猫\n", "猫", ":1:3", ":1:8", "     1\té猫é猫" },
+        .{ "a\na\na\na\na\n", "a", ":1:1", ":3:1", "Partial output" },
+        .{ "head\n\nend\n\n", "\n", ":1:5", ":2:1", "     2\t\n" },
+    };
+    for (cases) |case| {
+        try fixture.put("file.txt", case[0]);
+        const args = try json(arena, .{
+            .path = "file.txt",
+            .oldText = case[1],
+            .newText = "replacement",
+        });
+        const result = try fixture.call(edit, args, false);
+        try testing.expect(result.failed);
+        try expect_edit_text(result.text, "more than once");
+        try expect_edit_text(result.text, "Expand oldText with exact surrounding context " ++
+            "until it is unique");
+        try expect_edit_text(result.text, try arena.print("file.txt{s}", .{case[2]}));
+        try expect_edit_text(result.text, try arena.print("file.txt{s}", .{case[3]}));
+        try expect_edit_text(result.text, case[4]);
+        try expect_edit_text(result.text, "original disk bytes");
+        try expect_edit_text(result.text, "Nothing from this call was written");
+        try testing.expectEqualStrings(case[0], try disk(&fixture, "file.txt"));
+    }
+    try fixture.put("file.txt", first_disk);
+    const retry = try fixture.call(edit,
+        \\{"path":"file.txt","oldText":"left\nsame\nright","newText":"left\nchanged\nright"}
+    , false);
+    try testing.expect(!retry.failed);
+    try testing.expectEqualStrings(
+        "left\nchanged\nright\nother\nsame\nend\n",
+        try disk(&fixture, "file.txt"),
+    );
+    // The repeated-edit diagnostic includes a lead line before the bounded context.
+    const lead = "edit 1: oldText is found more than once in file.txt. " ++
+        "Expand oldText with exact surrounding context until it is unique.";
+    const many_disk = try arena.alloc(u8, 10_000);
+    @memset(many_disk, 'a');
+    const many = try edit_match.repeated(arena, many_disk, "aa", 1, "file.txt", false);
+    try testing.expectEqual(edit_match.AMBIGUITY_CANDIDATES, std.mem.count(u8, many, "file.txt:"));
+    try testing.expect(std.mem.find(u8, many, "file.txt:1:4") == null);
+    try expect_edit_text(many, "No exhaustive count");
+    var huge: ["é猫".len * 10_000]u8 = undefined;
+    for (0..10_000) |index| @memcpy(huge[index * "é猫".len ..][0.."é猫".len], "é猫");
+    const huge_disk = try arena.print(
+        "{s}Target{s}\n{s}Target{s}",
+        .{ &huge, &huge, &huge, &huge },
+    );
+    const clipped = try edit_match.repeated(arena, huge_disk, "Target", 1, "file.txt", false);
+    const hint = clipped[lead.len..];
+    try testing.expect(std.unicode.utf8ValidateSlice(hint));
+    try testing.expect(hint.len <= edit_match.AMBIGUITY_BYTES);
+    try expect_edit_text(hint, "line clipped");
+    try expect_edit_text(hint, "Target");
+    try testing.expect(std.mem.count(u8, hint, "\t") <= edit_match.AMBIGUITY_LINES);
+    try expect_edit_text(hint, "Partial output");
+    var huge_path: ["猫".len * 2000]u8 = undefined;
+    for (0..2000) |index| @memcpy(huge_path[index * "猫".len ..][0.."猫".len], "猫");
+    const long_path = try edit_match.repeated(arena, "aa", "a", 1, &huge_path, false);
+    const tail = long_path[lead.len - "file.txt".len + huge_path.len ..];
+    try testing.expect(std.unicode.utf8ValidateSlice(tail));
+    try testing.expect(tail.len <= edit_match.AMBIGUITY_BYTES);
+    try expect_edit_text(tail, "Partial output");
+    try fixture.put("file.txt", "disk original\n");
+    const staged = try fixture.call(edit,
+        \\{"path":"file.txt","edits":[{"oldText":"disk original","newText":"staged\nstaged"},
+    ++
+        \\{"oldText":"staged","newText":"changed"}]}
+    , false);
+    try testing.expect(staged.failed);
+    try expect_edit_text(staged.text, "file.txt:1:1");
+    try expect_edit_text(staged.text, "file.txt:2:1");
+    try expect_edit_text(staged.text, "     1\tstaged");
+    try expect_edit_text(staged.text, "NOT current disk bytes");
+    try expect_edit_text(staged.text, "rebuild the full batch");
+    try testing.expect(std.mem.find(u8, staged.text, "original disk bytes") == null);
+    try expect_edit_text(staged.text, "Nothing from this call was written");
+    try testing.expectEqualStrings("disk original\n", try disk(&fixture, "file.txt"));
+}
+
+// reference: src/harness/edit_batch_test.odin:66
+test "harness edit: batch diagnostics use original disk bytes" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.context.outcome = .empty;
+    const cases = [_]struct {
+        original: []const u8,
+        args: []const u8,
+        want: []const u8,
+        absent: []const u8,
+    }{
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},
+        ++
+            \\{"oldText":"X","newText":"B"}]}
+        , .want = "after earlier staged edits", .absent = "newText occurs" },
+        .{ .original = "value := 1\n", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"1","newText":"2"},
+        ++
+            \\{"oldText":"value:=2","newText":"value := 3"}]}
+        , .want = "value := 1", .absent = "value := 2" },
+        .{ .original = "A\nB\n", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"C"},
+        ++
+            \\{"oldText":"X","newText":"B"}]}
+        , .want = "does not prove this edit was applied", .absent = "probably applied" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B B"},
+        ++
+            \\{"oldText":"B","newText":"C"}]}
+        , .want = "NOT current disk bytes", .absent = "the file there now" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},
+        ++
+            \\{"oldText":"","newText":"C"}]}
+        , .want = "oldText is empty", .absent = "already" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},{"oldText":"X"}]}
+        , .want = "invalid edit arguments", .absent = "already" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[]}
+        , .want = "no edits", .absent = "already" },
+    };
+    for (cases) |case| {
+        try fixture.put("file.txt", case.original);
+        const result = try fixture.call(edit, case.args, false);
+        try testing.expect(result.failed);
+        try expect_edit_text(result.text, case.want);
+        try testing.expect(std.mem.find(u8, result.text, case.absent) == null);
+        try expect_edit_text(
+            result.text,
+            "Nothing from this call was written to the target file.",
+        );
+        try testing.expectEqualStrings(case.original, try disk(&fixture, "file.txt"));
+    }
+    const chained = try fixture.call(edit,
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},
+    ++
+        \\{"oldText":"B","newText":"C"}]}
+    , false);
+    try testing.expect(!chained.failed);
+    try testing.expectEqualStrings("C", try disk(&fixture, "file.txt"));
+}
+
+// reference: src/harness/edit_retry_test.odin:11
 test "harness edit: a missing oldText gets the hint, the near lines and a retry that applies as sent" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -4601,6 +4770,12 @@ test "harness edit: a missing oldText gets the hint, the near lines and a retry 
     try testing.expectEqualStrings("Edited f.txt (1 change)", again.text);
     try testing.expectEqualStrings("a\nfoo(1)\nbar(4)\nc\n", try disk(&fixture, "f.txt"));
     try fixture.put("f.txt", file);
+    fixture.context.outcome = .empty;
+    const disabled = try fixture.call(edit,
+        \\{"path":"f.txt","oldText":"foo(1)\nbar(3)\n","newText":"foo(1)\nbar(4)\n"}
+    , false);
+    try testing.expect(std.mem.find(u8, disabled.text, "If the file lines") == null);
+    fixture.context.outcome = .initOne(.near);
     // No close line: no retry.
     const far = try fixture.call(
         edit,
@@ -4682,11 +4857,13 @@ test "harness edit: a single miss gives the retry only with near" {
     }
 }
 
+// reference: src/harness/edit_near_test.odin:22
 test "harness edit: near=LINE picks the match of a repeated oldText closest to the line" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
+    fixture.context.outcome = .initOne(.near);
     const two = try near_lines(arena, 30, &.{ 2, 20 });
     const args = "{{\"path\":\"f.txt\",\"oldText\":\"x = 1\",\"newText\":\"x = 2\",\"near\":{d}}}";
     // Each of two matches.
@@ -4696,9 +4873,16 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
         (try fixture.call(edit, try arena.print(args, .{3}), false)).text,
     );
     try testing.expect(std.mem.startsWith(u8, try disk(&fixture, "f.txt"), "l1\nx = 2\nl3\n"));
+    const tail = two["l1\nx = 1\n".len..];
+    try testing.expectEqualStrings(
+        try arena.print("l1\nx = 2\n{s}", .{tail}),
+        try disk(&fixture, "f.txt"),
+    );
     try fixture.put("f.txt", two);
-    _ = try fixture.call(edit, try arena.print(args, .{18}), false);
+    const second = try fixture.call(edit, try arena.print(args, .{18}), false);
+    try testing.expect(!second.failed);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l1\nx = 1\n") != null);
+    try testing.expectStringStartsWith(try disk(&fixture, "f.txt"), "l1\nx = 1\n");
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l19\nx = 2\nl21\n") != null);
     // A tie fails.
     try fixture.put("f.txt", two);
@@ -4706,16 +4890,22 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     try testing.expect(
         std.mem.startsWith(u8, tie.text, "edit 1: oldText is found more than once in f.txt."),
     );
+    try testing.expect(tie.failed);
+    try expect_edit_text(tie.text, "Expand oldText");
     try testing.expectEqualStrings(two, try disk(&fixture, "f.txt"));
     // The closest match more than 40 lines away fails; 40 lines away is picked.
     const far = try near_lines(arena, 120, &.{ 2, 100 });
     try fixture.put("f.txt", far);
-    try testing.expect((try fixture.call(edit, try arena.print(args, .{50}), false)).failed);
+    const beyond = try fixture.call(edit, try arena.print(args, .{50}), false);
+    try testing.expect(beyond.failed);
+    try expect_edit_text(beyond.text, "oldText is found more than once");
+    try testing.expectEqualStrings(far, try disk(&fixture, "f.txt"));
     try testing.expect(!(try fixture.call(edit, try arena.print(args, .{42}), false)).failed);
     try testing.expect(std.mem.startsWith(u8, try disk(&fixture, "f.txt"), "l1\nx = 2\n"));
     // One match: near is not read, however far.
     try fixture.put("f.txt", try near_lines(arena, 10, &.{5}));
     try testing.expect(!(try fixture.call(edit, try arena.print(args, .{1000}), false)).failed);
+    try expect_edit_text(try disk(&fixture, "f.txt"), "l4\nx = 2\nl6\n");
     // In a batch, near counts the lines after the earlier edits: the matches move to 11 and 19.
     try fixture.put("f.txt", try near_lines(arena, 20, &.{ 2, 10 }));
     const batch = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"l1\\n\"," ++
@@ -4724,6 +4914,16 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     try testing.expectEqualStrings("Edited f.txt (2 changes)", batch.text);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "a\nx = 2\nl3\n") != null);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l9\nx = 1\n") != null);
+    try fixture.put("f.txt", two);
+    fixture.context.outcome = .empty;
+    const disabled = try fixture.call(edit, try arena.print(args, .{3}), false);
+    const plain = try fixture.call(edit,
+        \\{"path":"f.txt","oldText":"x = 1","newText":"x = 2"}
+    , false);
+    try testing.expect(disabled.failed);
+    try expect_edit_text(disabled.text, "oldText is found more than once");
+    try testing.expectEqualStrings(plain.text, disabled.text);
+    try testing.expectEqualStrings(two, try disk(&fixture, "f.txt"));
     // A repeat in the text after earlier edits: its candidates are no disk places.
     try fixture.put("f.txt", "disk original\n");
     const staged = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"disk " ++
@@ -4732,6 +4932,109 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     try testing.expect(std.mem.find(u8, staged.text, "f.txt:1:1\n     1\tstaged\n") != null);
     try testing.expect(std.mem.find(u8, staged.text, "NOT current disk bytes") != null);
     try testing.expectEqualStrings("disk original\n", try disk(&fixture, "f.txt"));
+}
+
+// reference: src/harness/edit_staged_test.odin:12
+test "harness edit: staged fallback leaves ordinary replies unchanged" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const original = "a\nx = 1\nb\nc\n";
+    const two =
+        \\{"path":"f.txt","edits":[{"oldText":"b\n","newText":"b\nx = 1\n"},
+    ++
+        \\{"oldText":"x = 1\n","newText":"x = 2\n"}]}
+    ;
+    const matched = "Edited f.txt (2 changes); edit 2 matched the original text; " ++
+        "applied after edit 1";
+    fixture.context.outcome = .initOne(.staged);
+    try fixture.put("f.txt", original);
+    const applied = try fixture.call(edit, two, false);
+    try testing.expect(!applied.failed);
+    try testing.expectEqualStrings(matched, applied.text);
+    try testing.expectEqualStrings("a\nx = 2\nb\nx = 1\nc\n", try disk(&fixture, "f.txt"));
+    try fixture.put("f.txt", original);
+    const three = try fixture.call(edit,
+        \\{"path":"f.txt","edits":[{"oldText":"c\n","newText":"c\nx = 1\n"},
+    ++
+        \\{"oldText":"b\n","newText":"B\n"},{"oldText":"x = 1\n","newText":"x = 2\n"}]}
+    , false);
+    try testing.expectEqualStrings(
+        "Edited f.txt (3 changes); edit 3 matched the original text; applied after edits 1-2",
+        three.text,
+    );
+    try testing.expectEqualStrings("a\nx = 2\nB\nc\nx = 1\n", try disk(&fixture, "f.txt"));
+    try fixture.put("f.txt", original);
+    fixture.context.outcome = .empty;
+    const off = try fixture.call(edit, two, false);
+    try testing.expect(off.failed);
+    try expect_edit_text(off.text, "edit 2: oldText is found more than once");
+    try testing.expectEqualStrings(original, try disk(&fixture, "f.txt"));
+    const plain =
+        \\{"path":"f.txt","edits":[{"oldText":"a\n","newText":"A\n"},
+    ++
+        \\{"oldText":"c\n","newText":"C\n"}]}
+    ;
+    const plain_off = try fixture.call(edit, plain, false);
+    try fixture.put("f.txt", original);
+    fixture.context.outcome = .initOne(.staged);
+    const plain_on = try fixture.call(edit, plain, false);
+    try testing.expectEqualStrings(plain_off.text, plain_on.text);
+    try testing.expectEqualStrings("A\nx = 1\nb\nC\n", try disk(&fixture, "f.txt"));
+    const overlap = [_][]const u8{
+        \\{"path":"f.txt","edits":[{"oldText":"x = 1\n","newText":"y\nx = 1\n"},
+        ++
+            \\{"oldText":"a\nx = 1\n","newText":"z\n"}]}
+        ,
+        \\{"path":"f.txt","edits":[{"oldText":"x = 1\nb\n","newText":"x = 1\nb\nx = 1\n"},
+        ++
+            \\{"oldText":"x = 1\n","newText":"x = 2\n"}]}
+        ,
+    };
+    for (overlap) |args| {
+        try fixture.put("f.txt", original);
+        fixture.context.outcome = .empty;
+        const want = try fixture.call(edit, args, false);
+        fixture.context.outcome = .initOne(.staged);
+        const got = try fixture.call(edit, args, false);
+        try testing.expect(got.failed);
+        try expect_edit_text(got.text, "edit 2: oldText");
+        try testing.expectEqualStrings(want.text, got.text);
+        try testing.expectEqualStrings(original, try disk(&fixture, "f.txt"));
+    }
+    const many_disk = "x = 1\nb\nx = 1\n";
+    try fixture.put("f.txt", many_disk);
+    fixture.context.outcome = .empty;
+    const want = try fixture.call(edit, two, false);
+    fixture.context.outcome = .initOne(.staged);
+    const many = try fixture.call(edit, two, false);
+    try testing.expect(many.failed);
+    try expect_edit_text(many.text, "edit 2: oldText is found more than once");
+    try testing.expectEqualStrings(want.text, many.text);
+    try testing.expectEqualStrings(many_disk, try disk(&fixture, "f.txt"));
+    const lines = try near_lines(fixture.arena_state.allocator(), 30, &.{ 2, 20 });
+    const both =
+        \\{"path":"f.txt","edits":[{"oldText":"l18\n","newText":"x = 1\n"},
+    ++
+        \\{"oldText":"x = 1","newText":"x = 2","near":19}]}
+    ;
+    try fixture.put("f.txt", lines);
+    fixture.context.outcome = .initOne(.near);
+    const near_only = try fixture.call(edit, both, false);
+    try testing.expect(near_only.failed);
+    try expect_edit_text(near_only.text, "oldText is found more than once");
+    fixture.context.outcome = .initMany(&.{ .near, .staged });
+    const combined = try fixture.call(edit, both, false);
+    try testing.expectEqualStrings(matched, combined.text);
+    const combined_disk = try disk(&fixture, "f.txt");
+    try testing.expectStringStartsWith(combined_disk, "l1\nx = 1\n");
+    try expect_edit_text(combined_disk, "l17\nx = 1\nl19\nx = 2\nl21\n");
+    try fixture.put("f.txt", lines);
+    fixture.context.outcome = .initOne(.staged);
+    const staged_only = try fixture.call(edit, both, false);
+    try testing.expect(staged_only.failed);
+    try expect_edit_text(staged_only.text, "oldText is found more than once");
+    try testing.expectEqualStrings(lines, try disk(&fixture, "f.txt"));
 }
 
 test "harness edit: an edits item written against the original file applies there" {
@@ -4857,6 +5160,39 @@ test "harness edit: the edit tool takes near at the top and in each edits item" 
     try testing.expect(std.mem.endsWith(u8, tool.description, " near=LINE picks the match " ++
         "closest to that line. An edits item written against the original file applies there " ++
         "when it overlaps no earlier item."));
+}
+
+// reference: src/harness/notice_test.odin:13
+test "harness files: selected search backend appears only in details" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("src/a.txt", "needle\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .order = .rg, .rg = "/nonexistent/rg-missing" });
+    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) };
+    const listing = try find(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"*.txt"}
+    ), false, search);
+    const matches = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"needle"}
+    ), false, search);
+    for ([_]Result{ listing, matches }) |result| {
+        try testing.expect(!result.failed);
+        try testing.expect(std.mem.find(u8, result.text, "search") == null);
+        try testing.expect(std.mem.find(u8, result.text, "available") == null);
+    }
+    try expect_edit_text(matches.text, "\n\"src/a.txt\"[1]{");
+    try testing.expectEqualStrings(
+        "summary: 1 file in 1 folder\n\"src/\"[1]: a.txt\n",
+        listing.text,
+    );
+    for ([_]Result{ listing, matches }) |result| {
+        try expect_edit_text(result.details_json, "\"search\":");
+        try expect_edit_text(result.details_json, "\"wanted\":\"rg\"");
+    }
 }
 
 test "harness files: grep falls back to the walk when the selected rg cannot start" {
