@@ -67,6 +67,7 @@ pub const Helper = enum {
     lesson,
     // flow
     outcome,
+    wait_mail,
     // coordination (the Coordination interface)
     wait,
     start,
@@ -405,6 +406,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &.{ "ids", "mail", "seconds", "call", "timeout" },
         .usage = "wait{ids?, mail?, seconds?}",
         .returns = "the runs or mail that ended the wait",
+    },
+    .wait_mail = .{
+        .fields = &.{ "seconds", "call", "timeout" },
+        .usage = "wait_mail{seconds?, call?} or wait_mail(seconds)",
+        .returns = "mail text, or nil and the text after the time",
     },
     // The scheduler also takes the caller's policy override.
     .start = .{
@@ -782,6 +788,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .lessons = lua_lessons,
     .lesson = lua_lesson,
     .outcome = null,
+    .wait_mail = null,
     .wait = null,
     .start = null,
     .plan = null,

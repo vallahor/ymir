@@ -3872,6 +3872,410 @@ const Fixture = struct {
     }
 };
 
+fn reference_search(
+    fixture: *Fixture,
+    searcher: *Searcher,
+    comptime tool: Fixture.SearchTool,
+    args: []const u8,
+) error{OutOfMemory}!Result {
+    const arena = fixture.arena_state.allocator();
+    return tool(arena, &fixture.context, Args.parse(arena, args), false, .{
+        .searcher = searcher,
+        .stop = .after_ms(testing.io, null, 20_000),
+    });
+}
+
+// reference: src/harness/search_regression_test.odin:18
+test "reference search: scope and failure contract" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("Case Space/Keep.odin", "syntax.Kind\n.Comment\nsyntax_color\n");
+    try fixture.put("Case Space/drop.txt", "syntax_color\n");
+    try fixture.put("Other/Outside.odin", "syntax_color\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    const path_env = try testing.environ.getAlloc(arena, "PATH");
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => "",
+        else => return err,
+    };
+    try searcher.configure(.{ .path_env = path_env, .fff = .{ .override = library } });
+    for ([_]Searcher.Order{ .rg, .builtin, .fff }) |backend| {
+        searcher.set_order(backend);
+        for ([_][]const u8{ "Case Space", "Case Space/Keep.odin" }, 0..) |path, index| {
+            const args = try arena.print(
+                "{{\"pattern\":\"syntax.Kind|\\\\.Comment|syntax_color\",\"path\":{f}," ++
+                    "\"glob\":\"*.odin\",\"expand\":\"none\"}}",
+                .{std.json.fmt(path, .{})},
+            );
+            const r = try reference_search(&fixture, &searcher, grep, args);
+            const line = if (index == 1) "2:.Comment" else "Keep.odin:2:.Comment";
+            errdefer std.debug.print("expected {q}, got {q}\n", .{ line, r.text });
+            try testing.expect(!r.failed);
+            try testing.expect(std.mem.find(u8, r.text, line) != null);
+            try testing.expect(std.mem.find(u8, r.text, "drop.txt") == null);
+            try testing.expect(std.mem.find(u8, r.text, "Outside.odin") == null);
+        }
+        const checks = [_]struct {
+            tool: catalog.Kind,
+            args: []const u8,
+            want: []const u8,
+        }{
+            .{ .tool = .grep, .args =
+            \\{"pattern":"nothing-here","path":"Case Space","glob":"*.odin"}
+            , .want = "No matches" },
+            .{ .tool = .grep, .args =
+            \\{"pattern":"syntax_color","path":"Case Space","glob":"*.none"}
+            , .want = "No matches" },
+            .{ .tool = .find, .args =
+            \\{"pattern":"*.none","path":"Case Space"}
+            , .want = "No files" },
+            .{ .tool = .find, .args =
+            \\{"pattern":"*.odin","path":"Case Space"}
+            , .want = "\"Case Space/\"[1]: Keep.odin" },
+        };
+        for (checks) |check_case| {
+            const r = if (check_case.tool == .find)
+                try reference_search(&fixture, &searcher, find, check_case.args)
+            else
+                try reference_search(&fixture, &searcher, grep, check_case.args);
+            try testing.expect(!r.failed);
+            try testing.expect(std.mem.find(u8, r.text, check_case.want) != null);
+            if (check_case.tool == .find) {
+                try testing.expect(std.mem.find(u8, r.text, "Outside.odin") == null);
+            }
+        }
+        const missing = "{\"pattern\":\"*\",\"path\":\"missing-root\"}";
+        for ([_]Result{
+            try reference_search(&fixture, &searcher, grep, missing),
+            try reference_search(&fixture, &searcher, find, missing),
+        }) |r| {
+            try testing.expect(r.failed);
+            try testing.expect(std.mem.find(u8, r.text, "missing-root") != null);
+            try testing.expect(std.mem.find(u8, r.text, "verify the path") != null);
+            try testing.expect(std.mem.find(u8, r.text, "No matches") == null);
+            try testing.expect(std.mem.find(u8, r.text, "No files") == null);
+        }
+        const file = try reference_search(&fixture, &searcher, find,
+            \\{"pattern":"*.odin","path":"Case Space/Keep.odin"}
+        );
+        try testing.expect(file.failed);
+        try testing.expect(std.mem.find(u8, file.text, "not a directory") != null);
+    }
+    searcher.set_order(.rg);
+    const bad = try reference_search(&fixture, &searcher, grep,
+        \\{"pattern":"[","path":"Case Space","glob":"*.odin"}
+    );
+    try testing.expect(bad.failed);
+    try testing.expect(std.mem.find(u8, bad.text, "search failed (exit 2)") != null);
+    try testing.expect(std.mem.find(u8, bad.text, "rg") == null);
+    var launch_failure: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer launch_failure.deinit();
+    launch_failure.rg = "/nonexistent/ymir-search-regression-rg";
+    const fallback = try reference_search(&fixture, &launch_failure, grep,
+        \\{"pattern":"syntax_color","path":"Case Space","glob":"*.odin"}
+    );
+    try testing.expect(!fallback.failed);
+    try testing.expect(std.mem.find(u8, fallback.text, "Keep.odin") != null);
+    var no_rg: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer no_rg.deinit();
+    try no_rg.configure(.{ .path_env = fixture.context.root, .order = .rg });
+    const r = try reference_search(&fixture, &no_rg, grep,
+        \\{"pattern":"syntax_color","path":"Case Space","glob":"*.odin","expand":"none"}
+    );
+    try testing.expect(!r.failed);
+    try testing.expectEqualStrings("Case Space/Keep.odin:3:syntax_color\n", r.text);
+    try testing.expect(std.mem.find(u8, r.details_json, "\"search\":\"odin\"") != null);
+}
+
+// reference: src/harness/search_regression_test.odin:129
+test "reference search: wildcard directory fallback" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("scope*wild/keep.txt", "needle\n");
+    try fixture.put("scopeOtherwild/outside.txt", "needle\n");
+    const scope = try std.fs.path.join(arena, &.{ fixture.context.root, "scope*wild" });
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    const path_env = try testing.environ.getAlloc(arena, "PATH");
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => "",
+        else => return err,
+    };
+    try searcher.configure(.{ .path_env = path_env, .fff = .{ .override = library } });
+    const query: Searcher.Query = .{
+        .grep = .{ .pattern = "needle", .literal = false, .ignore_case = false },
+    };
+    const stop: Stop = .after_ms(testing.io, null, 20_000);
+    try testing.expectEqual(null, try searcher.by_fff(arena, scope, query, 200, stop));
+    const grep_args = "{\"pattern\":\"needle\",\"path\":\"scope*wild\",\"expand\":\"none\"}";
+    searcher.set_order(.rg);
+    const baseline = try reference_search(&fixture, &searcher, grep, grep_args);
+    try testing.expect(!baseline.failed);
+    try testing.expect(std.mem.find(u8, baseline.text, "keep.txt:1:needle") != null);
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", baseline.details_json);
+    searcher.set_order(.fff);
+    const selected = try reference_search(&fixture, &searcher, grep, grep_args);
+    try testing.expect(!selected.failed);
+    try testing.expect(std.mem.find(u8, selected.text, "keep.txt:1:needle") != null);
+    try testing.expect(std.mem.find(u8, selected.text, "outside.txt") == null);
+    try testing.expect(std.mem.find(u8, baseline.text, "outside.txt") == null);
+
+    try testing.expectEqual(null, try searcher.by_fff(arena, scope, .list, 1000, stop));
+    const dir: Context = .{ .io = testing.io, .root = scope };
+    searcher.set_order(.rg);
+    const find_args = Args.parse(arena, "{\"pattern\":\"*.txt\"}");
+    const find_baseline = try find(arena, &dir, find_args, false, .{
+        .searcher = &searcher,
+        .stop = stop,
+    });
+    try testing.expect(!find_baseline.failed);
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", find_baseline.details_json);
+    try testing.expectEqualStrings(
+        "summary: 1 file in 1 folder\n\"./\"[1]: keep.txt\n",
+        find_baseline.text,
+    );
+    searcher.set_order(.fff);
+    const listed = try reference_search(&fixture, &searcher, find,
+        \\{"pattern":"*.txt","path":"scope*wild"}
+    );
+    try testing.expect(!listed.failed);
+    try testing.expect(std.mem.find(u8, listed.text, "keep.txt") != null);
+    try testing.expect(std.mem.find(u8, listed.text, "outside.txt") == null);
+}
+
+// reference: src/harness/search_regression_test.odin:176
+test "reference search: reject NUL before dispatch" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    const cases = [_]struct { is_find: bool = false, field: []const u8, args: []const u8 }{
+        .{ .field = "pattern", .args = "{\"pattern\":\"lower\\u0000missing\"}" },
+        .{ .field = "pattern", .args = "{\"pattern\":\"lower\\u0000missing\",\"literal\":true}" },
+        .{ .field = "path", .args = "{\"pattern\":\"lower\",\"path\":\".\\u0000missing\"}" },
+        .{ .field = "glob", .args = "{\"pattern\":\"lower\",\"glob\":\"*.odin\\u0000missing\"}" },
+        .{ .is_find = true, .field = "pattern", .args = "{\"pattern\":\"*.odin\\u0000missing\"}" },
+        .{
+            .is_find = true,
+            .field = "path",
+            .args = "{\"pattern\":\"*.odin\",\"path\":\".\\u0000missing\"}",
+        },
+    };
+    for ([_]Searcher.Order{ .fff, .rg, .builtin }) |order| {
+        searcher.set_order(order);
+        for (cases) |case| {
+            const result = if (case.is_find)
+                try reference_search(&fixture, &searcher, find, case.args)
+            else
+                try reference_search(&fixture, &searcher, grep, case.args);
+            const wanted = try arena.print("{s} must not contain NUL bytes", .{case.field});
+            errdefer std.debug.print("{t} {s}: expected {q}, got {q}\n", .{
+                order, case.args, wanted, result.text,
+            });
+            try testing.expect(result.failed);
+            try testing.expect(std.mem.find(u8, result.text, wanted) != null);
+        }
+    }
+}
+
+// reference: src/harness/search_regression_test.odin:240
+test "reference search: case regex and options" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("case.txt", "lower\nLOWER\nSpace WORD\n\nliteral.dot\nliteralXdot\n_AZaz09\n");
+    try fixture.put("second.txt", "other\n");
+    var selected: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer selected.deinit();
+    var rg: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer rg.deinit();
+    const path = try testing.environ.getAlloc(arena, "PATH");
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => null,
+        else => return err,
+    };
+    try selected.configure(.{ .path_env = path, .order = .fff, .fff = .{ .override = library } });
+    try rg.configure(.{ .path_env = path, .order = .rg });
+    try testing.expectEqual(Searcher.Backend.fff, selected.order.load(.acquire).backends()[0]);
+    const stop: Stop = .after_ms(testing.io, null, 20_000);
+    const unsupported: Searcher.Query = .{
+        .grep = .{ .pattern = "\\S+", .literal = false, .ignore_case = true },
+    };
+    const unsupported_result =
+        try selected.by_fff(arena, fixture.context.root, unsupported, 200, stop);
+    try testing.expectEqual(null, unsupported_result);
+    const cases = [_]struct { pattern: []const u8, literal: bool = false, plain: bool = false }{
+        .{ .pattern = "lower", .plain = true },
+        .{ .pattern = "LOWER", .plain = true },
+        .{ .pattern = "_AZaz09", .plain = true },
+        .{ .pattern = "\\D+" },
+        .{ .pattern = "\\S+" },
+        .{ .pattern = "\\W+" },
+        .{ .pattern = "literal.dot", .literal = true },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |ignore_case| {
+            const args = try arena.print(
+                "{{\"pattern\":{f},\"ignoreCase\":{},\"literal\":{},\"expand\":\"none\"}}",
+                .{ std.json.fmt(case.pattern, .{}), ignore_case, case.literal },
+            );
+            const baseline = try reference_search(&fixture, &rg, grep, args);
+            try testing.expect(!baseline.failed);
+            try testing.expectEqualStrings("{\"search\":\"rg\"}", baseline.details_json);
+            const query: Searcher.Query = .{ .grep = .{
+                .pattern = case.pattern,
+                .ignore_case = ignore_case,
+                .literal = case.literal,
+            } };
+            const direct = try selected.by_fff(arena, fixture.context.root, query, 200, stop);
+            const supported = !ignore_case and (case.plain or case.literal);
+            if (!supported) try testing.expectEqual(null, direct);
+            if (supported and library != null) try testing.expect(direct != null);
+            const result = try reference_search(&fixture, &selected, grep, args);
+            errdefer std.debug.print("{s}: rg {q}, fff order {q}\n", .{
+                args, baseline.text, result.text,
+            });
+            try testing.expect(!result.failed);
+            if (direct != null) {
+                try testing.expectEqualStrings("{\"search\":\"fff\"}", result.details_json);
+            }
+            const case_lines = 7;
+            for (1..case_lines + 1) |line| {
+                const marker = try arena.print("case.txt:{d}:", .{line});
+                try testing.expectEqual(
+                    std.mem.find(u8, baseline.text, marker) != null,
+                    std.mem.find(u8, result.text, marker) != null,
+                );
+            }
+        }
+    }
+    const limited = "{\"pattern\":\"literal\",\"limit\":1,\"expand\":\"none\"}";
+    const walked = try fixture.search(grep, limited, false);
+    try testing.expect(std.mem.startsWith(u8, walked.text, "[cut: 1 of 2 lines shown;"));
+    try testing.expect(std.mem.find(u8, walked.text, "(2 matching lines in 1 files)") != null);
+    if (library != null) {
+        const result = try reference_search(&fixture, &selected, grep, limited);
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings("{\"search\":\"fff\"}", result.details_json);
+        try testing.expectEqualStrings(
+            "[cut: 1 of 2 lines shown; the last line says more]\ncase.txt:5:literal.dot\n" ++
+                "[1 more lines: 1 of 2 lines shown (2 matching lines in 1 files); " ++
+                "narrow the pattern or the path, or raise limit]\n",
+            result.text,
+        );
+    }
+    for ([_]*Searcher{ &selected, &rg }) |searcher| {
+        const checks = [_]struct { options: []const u8, want: []const u8, absent: []const u8 = "" }{
+            .{
+                .options = "{\"pattern\":\"LOWER\",\"ignoreCase\":true}",
+                .want = "\n  1,ref,lower\n",
+            },
+            .{
+                .options = "{\"pattern\":\"\\\\S+\",\"ignoreCase\":true,\"expand\":\"none\"}",
+                .want = "case.txt:2:LOWER",
+            },
+            .{
+                .options = "{\"pattern\":\"literal.dot\",\"literal\":true}",
+                .want = "literal.dot",
+                .absent = "literalXdot",
+            },
+            .{
+                .options = "{\"pattern\":\"LOWER\",\"context\":1}",
+                .want = "Space WORD",
+                .absent = "literal.dot",
+            },
+            .{
+                .options = "{\"pattern\":\".\",\"limit\":1}",
+                .want = "\nshown: 1 of ",
+                .absent = "\n  2,",
+            },
+        };
+        for (checks) |case| {
+            const result = try reference_search(&fixture, searcher, grep, case.options);
+            errdefer std.debug.print("expected {q}, got {q}\n", .{ case.want, result.text });
+            try testing.expect(!result.failed);
+            try testing.expect(std.mem.find(u8, result.text, case.want) != null);
+            if (case.absent.len != 0) {
+                try testing.expect(std.mem.find(u8, result.text, case.absent) == null);
+            }
+        }
+        const find_args = "{\"pattern\":\"*.txt\",\"limit\":1}";
+        const result = try reference_search(&fixture, searcher, find, find_args);
+        try testing.expect(!result.failed);
+        const summary = "\nshown: 1 of 2 files (limit=2 shows all)\n";
+        try testing.expect(std.mem.find(u8, result.text, summary) != null);
+    }
+}
+
+// reference: src/harness/search_regression_test.odin:204
+test "reference search: bounds and catalog" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const context: Context = .{ .io = testing.io, .root = "." };
+    const maximum = 4_294_967_295;
+    const specs = [_]struct { kind: catalog.Kind, field: []const u8, minimum: u32 }{
+        .{ .kind = .grep, .field = "context", .minimum = 0 },
+        .{ .kind = .grep, .field = "limit", .minimum = 1 },
+        .{ .kind = .find, .field = "limit", .minimum = 1 },
+    };
+    const bad_values = [_][]const u8{
+        "-1", "4294967296", "9223372036854775807", "1.5", "1e100", "null", "\"2\"",
+    };
+    for (specs) |spec| {
+        const tool = catalog.TOOLS[@backingInt(spec.kind)];
+        const schema = Args.parse(arena, tool.schema_json);
+        const properties = schema.get("properties") orelse return error.TestUnexpectedResult;
+        const field = properties.object.get(spec.field) orelse return error.TestUnexpectedResult;
+        const bounds: Args = .{ .object = field.object };
+        errdefer std.debug.print("{s} {s}: expected minimum {d} and maximum {d}; got {s}\n", .{
+            tool.name, spec.field, spec.minimum, maximum, tool.schema_json,
+        });
+        try testing.expectEqual(@as(?i64, spec.minimum), bounds.int("minimum"));
+        try testing.expectEqual(@as(?i64, maximum), bounds.int("maximum"));
+        for (bad_values) |bad| {
+            const args = Args.parse(arena, try arena.print("{{\"pattern\":\"x\",{f}:{s}}}", .{
+                std.json.fmt(spec.field, .{}), bad,
+            }));
+            const route: Search = .{ .stop = .{ .io = testing.io } };
+            const result = switch (spec.kind) {
+                .grep => try grep(arena, &context, args, false, route),
+                .find => try find(arena, &context, args, false, route),
+                .read, .write, .edit, .bash, .ls => unreachable,
+            };
+            const want = try arena.print("{s} must be an integer", .{spec.field});
+            try testing.expect(result.failed);
+            try testing.expect(std.mem.find(u8, result.text, want) != null);
+        }
+    }
+    for ([_]i64{ 0, 1, maximum, maximum + 1, -1 }) |value| {
+        const args = Args.parse(arena, try arena.print("{{\"limit\":{d}}}", .{value}));
+        const valid = search_limit(args, 200, maximum) != null;
+        try testing.expectEqual(value >= 1 and value <= maximum, valid);
+    }
+    const absent = Args.parse(arena, "{}");
+    try testing.expectEqual(@as(?u32, 200), search_limit(absent, 200, maximum));
+    try testing.expectEqual(null, search_limit(
+        Args.parse(arena, "{\"limit\":null}"),
+        200,
+        maximum,
+    ));
+    const schema = Args.parse(arena, catalog.TOOLS[@backingInt(catalog.Kind.grep)].schema_json);
+    const properties = schema.get("properties") orelse return error.TestUnexpectedResult;
+    const literal = properties.object.get("literal") orelse return error.TestUnexpectedResult;
+    const kind = literal.object.get("type") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("boolean", kind.string);
+}
+
 test "harness files: a tool path is trimmed and ~ is the home" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -4570,6 +4974,175 @@ fn disk(fixture: *Fixture, path: []const u8) ![]const u8 {
     );
 }
 
+fn expect_edit_text(text: []const u8, part: []const u8) !void {
+    if (std.mem.find(u8, text, part) != null) return;
+    std.debug.print("expected substring {q}, got {q}\n", .{ part, text });
+    return error.TestUnexpectedResult;
+}
+
+// reference: src/harness/edit_batch_test.odin:12
+test "harness edit: ambiguity shows exact context for a retry" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.context.outcome = .empty;
+    const arena = fixture.arena_state.allocator();
+    const first_disk = "left\nsame\nright\nother\nsame\nend\n";
+    const cases = [_][5][]const u8{
+        .{ first_disk, "same", ":2:1", ":5:1", "     1\tleft\n     2\tsame\n     3\tright" },
+        .{
+            "one\nsame\npair\nend\nother\nsame\npair\nstop\n",
+            "same\npair",
+            ":2:1",
+            ":6:1",
+            "     2\tsame\n     3\tpair",
+        },
+        .{ "banana\n", "ana", ":1:2", ":1:4", "     1\tbanana" },
+        .{ "é猫é猫\n", "猫", ":1:3", ":1:8", "     1\té猫é猫" },
+        .{ "a\na\na\na\na\n", "a", ":1:1", ":3:1", "Partial output" },
+        .{ "head\n\nend\n\n", "\n", ":1:5", ":2:1", "     2\t\n" },
+    };
+    for (cases) |case| {
+        try fixture.put("file.txt", case[0]);
+        const args = try json(arena, .{
+            .path = "file.txt",
+            .oldText = case[1],
+            .newText = "replacement",
+        });
+        const result = try fixture.call(edit, args, false);
+        try testing.expect(result.failed);
+        try expect_edit_text(result.text, "more than once");
+        try expect_edit_text(result.text, "Expand oldText with exact surrounding context " ++
+            "until it is unique");
+        try expect_edit_text(result.text, try arena.print("file.txt{s}", .{case[2]}));
+        try expect_edit_text(result.text, try arena.print("file.txt{s}", .{case[3]}));
+        try expect_edit_text(result.text, case[4]);
+        try expect_edit_text(result.text, "original disk bytes");
+        try expect_edit_text(result.text, "Nothing from this call was written");
+        try testing.expectEqualStrings(case[0], try disk(&fixture, "file.txt"));
+    }
+    try fixture.put("file.txt", first_disk);
+    const retry = try fixture.call(edit,
+        \\{"path":"file.txt","oldText":"left\nsame\nright","newText":"left\nchanged\nright"}
+    , false);
+    try testing.expect(!retry.failed);
+    try testing.expectEqualStrings(
+        "left\nchanged\nright\nother\nsame\nend\n",
+        try disk(&fixture, "file.txt"),
+    );
+    // The repeated-edit diagnostic includes a lead line before the bounded context.
+    const lead = "edit 1: oldText is found more than once in file.txt. " ++
+        "Expand oldText with exact surrounding context until it is unique.";
+    const many_disk = try arena.alloc(u8, 10_000);
+    @memset(many_disk, 'a');
+    const many = try edit_match.repeated(arena, many_disk, "aa", 1, "file.txt", false);
+    try testing.expectEqual(edit_match.AMBIGUITY_CANDIDATES, std.mem.count(u8, many, "file.txt:"));
+    try testing.expect(std.mem.find(u8, many, "file.txt:1:4") == null);
+    try expect_edit_text(many, "No exhaustive count");
+    var huge: ["é猫".len * 10_000]u8 = undefined;
+    for (0..10_000) |index| @memcpy(huge[index * "é猫".len ..][0.."é猫".len], "é猫");
+    const huge_disk = try arena.print(
+        "{s}Target{s}\n{s}Target{s}",
+        .{ &huge, &huge, &huge, &huge },
+    );
+    const clipped = try edit_match.repeated(arena, huge_disk, "Target", 1, "file.txt", false);
+    const hint = clipped[lead.len..];
+    try testing.expect(std.unicode.utf8ValidateSlice(hint));
+    try testing.expect(hint.len <= edit_match.AMBIGUITY_BYTES);
+    try expect_edit_text(hint, "line clipped");
+    try expect_edit_text(hint, "Target");
+    try testing.expect(std.mem.count(u8, hint, "\t") <= edit_match.AMBIGUITY_LINES);
+    try expect_edit_text(hint, "Partial output");
+    var huge_path: ["猫".len * 2000]u8 = undefined;
+    for (0..2000) |index| @memcpy(huge_path[index * "猫".len ..][0.."猫".len], "猫");
+    const long_path = try edit_match.repeated(arena, "aa", "a", 1, &huge_path, false);
+    const tail = long_path[lead.len - "file.txt".len + huge_path.len ..];
+    try testing.expect(std.unicode.utf8ValidateSlice(tail));
+    try testing.expect(tail.len <= edit_match.AMBIGUITY_BYTES);
+    try expect_edit_text(tail, "Partial output");
+    try fixture.put("file.txt", "disk original\n");
+    const staged = try fixture.call(edit,
+        \\{"path":"file.txt","edits":[{"oldText":"disk original","newText":"staged\nstaged"},
+    ++
+        \\{"oldText":"staged","newText":"changed"}]}
+    , false);
+    try testing.expect(staged.failed);
+    try expect_edit_text(staged.text, "file.txt:1:1");
+    try expect_edit_text(staged.text, "file.txt:2:1");
+    try expect_edit_text(staged.text, "     1\tstaged");
+    try expect_edit_text(staged.text, "NOT current disk bytes");
+    try expect_edit_text(staged.text, "rebuild the full batch");
+    try testing.expect(std.mem.find(u8, staged.text, "original disk bytes") == null);
+    try expect_edit_text(staged.text, "Nothing from this call was written");
+    try testing.expectEqualStrings("disk original\n", try disk(&fixture, "file.txt"));
+}
+
+// reference: src/harness/edit_batch_test.odin:66
+test "harness edit: batch diagnostics use original disk bytes" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.context.outcome = .empty;
+    const cases = [_]struct {
+        original: []const u8,
+        args: []const u8,
+        want: []const u8,
+        absent: []const u8,
+    }{
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},
+        ++
+            \\{"oldText":"X","newText":"B"}]}
+        , .want = "after earlier staged edits", .absent = "newText occurs" },
+        .{ .original = "value := 1\n", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"1","newText":"2"},
+        ++
+            \\{"oldText":"value:=2","newText":"value := 3"}]}
+        , .want = "value := 1", .absent = "value := 2" },
+        .{ .original = "A\nB\n", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"C"},
+        ++
+            \\{"oldText":"X","newText":"B"}]}
+        , .want = "does not prove this edit was applied", .absent = "probably applied" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B B"},
+        ++
+            \\{"oldText":"B","newText":"C"}]}
+        , .want = "NOT current disk bytes", .absent = "the file there now" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},
+        ++
+            \\{"oldText":"","newText":"C"}]}
+        , .want = "oldText is empty", .absent = "already" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},{"oldText":"X"}]}
+        , .want = "invalid edit arguments", .absent = "already" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[]}
+        , .want = "no edits", .absent = "already" },
+    };
+    for (cases) |case| {
+        try fixture.put("file.txt", case.original);
+        const result = try fixture.call(edit, case.args, false);
+        try testing.expect(result.failed);
+        try expect_edit_text(result.text, case.want);
+        try testing.expect(std.mem.find(u8, result.text, case.absent) == null);
+        try expect_edit_text(
+            result.text,
+            "Nothing from this call was written to the target file.",
+        );
+        try testing.expectEqualStrings(case.original, try disk(&fixture, "file.txt"));
+    }
+    const chained = try fixture.call(edit,
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},
+    ++
+        \\{"oldText":"B","newText":"C"}]}
+    , false);
+    try testing.expect(!chained.failed);
+    try testing.expectEqualStrings("C", try disk(&fixture, "file.txt"));
+}
+
+// reference: src/harness/edit_retry_test.odin:11
 test "harness edit: a missing oldText gets the hint, the near lines and a retry that applies as sent" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -4601,6 +5174,12 @@ test "harness edit: a missing oldText gets the hint, the near lines and a retry 
     try testing.expectEqualStrings("Edited f.txt (1 change)", again.text);
     try testing.expectEqualStrings("a\nfoo(1)\nbar(4)\nc\n", try disk(&fixture, "f.txt"));
     try fixture.put("f.txt", file);
+    fixture.context.outcome = .empty;
+    const disabled = try fixture.call(edit,
+        \\{"path":"f.txt","oldText":"foo(1)\nbar(3)\n","newText":"foo(1)\nbar(4)\n"}
+    , false);
+    try testing.expect(std.mem.find(u8, disabled.text, "If the file lines") == null);
+    fixture.context.outcome = .initOne(.near);
     // No close line: no retry.
     const far = try fixture.call(
         edit,
@@ -4682,11 +5261,13 @@ test "harness edit: a single miss gives the retry only with near" {
     }
 }
 
+// reference: src/harness/edit_near_test.odin:22
 test "harness edit: near=LINE picks the match of a repeated oldText closest to the line" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
+    fixture.context.outcome = .initOne(.near);
     const two = try near_lines(arena, 30, &.{ 2, 20 });
     const args = "{{\"path\":\"f.txt\",\"oldText\":\"x = 1\",\"newText\":\"x = 2\",\"near\":{d}}}";
     // Each of two matches.
@@ -4696,9 +5277,16 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
         (try fixture.call(edit, try arena.print(args, .{3}), false)).text,
     );
     try testing.expect(std.mem.startsWith(u8, try disk(&fixture, "f.txt"), "l1\nx = 2\nl3\n"));
+    const tail = two["l1\nx = 1\n".len..];
+    try testing.expectEqualStrings(
+        try arena.print("l1\nx = 2\n{s}", .{tail}),
+        try disk(&fixture, "f.txt"),
+    );
     try fixture.put("f.txt", two);
-    _ = try fixture.call(edit, try arena.print(args, .{18}), false);
+    const second = try fixture.call(edit, try arena.print(args, .{18}), false);
+    try testing.expect(!second.failed);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l1\nx = 1\n") != null);
+    try testing.expectStringStartsWith(try disk(&fixture, "f.txt"), "l1\nx = 1\n");
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l19\nx = 2\nl21\n") != null);
     // A tie fails.
     try fixture.put("f.txt", two);
@@ -4706,16 +5294,22 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     try testing.expect(
         std.mem.startsWith(u8, tie.text, "edit 1: oldText is found more than once in f.txt."),
     );
+    try testing.expect(tie.failed);
+    try expect_edit_text(tie.text, "Expand oldText");
     try testing.expectEqualStrings(two, try disk(&fixture, "f.txt"));
     // The closest match more than 40 lines away fails; 40 lines away is picked.
     const far = try near_lines(arena, 120, &.{ 2, 100 });
     try fixture.put("f.txt", far);
-    try testing.expect((try fixture.call(edit, try arena.print(args, .{50}), false)).failed);
+    const beyond = try fixture.call(edit, try arena.print(args, .{50}), false);
+    try testing.expect(beyond.failed);
+    try expect_edit_text(beyond.text, "oldText is found more than once");
+    try testing.expectEqualStrings(far, try disk(&fixture, "f.txt"));
     try testing.expect(!(try fixture.call(edit, try arena.print(args, .{42}), false)).failed);
     try testing.expect(std.mem.startsWith(u8, try disk(&fixture, "f.txt"), "l1\nx = 2\n"));
     // One match: near is not read, however far.
     try fixture.put("f.txt", try near_lines(arena, 10, &.{5}));
     try testing.expect(!(try fixture.call(edit, try arena.print(args, .{1000}), false)).failed);
+    try expect_edit_text(try disk(&fixture, "f.txt"), "l4\nx = 2\nl6\n");
     // In a batch, near counts the lines after the earlier edits: the matches move to 11 and 19.
     try fixture.put("f.txt", try near_lines(arena, 20, &.{ 2, 10 }));
     const batch = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"l1\\n\"," ++
@@ -4724,6 +5318,16 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     try testing.expectEqualStrings("Edited f.txt (2 changes)", batch.text);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "a\nx = 2\nl3\n") != null);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l9\nx = 1\n") != null);
+    try fixture.put("f.txt", two);
+    fixture.context.outcome = .empty;
+    const disabled = try fixture.call(edit, try arena.print(args, .{3}), false);
+    const plain = try fixture.call(edit,
+        \\{"path":"f.txt","oldText":"x = 1","newText":"x = 2"}
+    , false);
+    try testing.expect(disabled.failed);
+    try expect_edit_text(disabled.text, "oldText is found more than once");
+    try testing.expectEqualStrings(plain.text, disabled.text);
+    try testing.expectEqualStrings(two, try disk(&fixture, "f.txt"));
     // A repeat in the text after earlier edits: its candidates are no disk places.
     try fixture.put("f.txt", "disk original\n");
     const staged = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"disk " ++
@@ -4732,6 +5336,109 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     try testing.expect(std.mem.find(u8, staged.text, "f.txt:1:1\n     1\tstaged\n") != null);
     try testing.expect(std.mem.find(u8, staged.text, "NOT current disk bytes") != null);
     try testing.expectEqualStrings("disk original\n", try disk(&fixture, "f.txt"));
+}
+
+// reference: src/harness/edit_staged_test.odin:12
+test "harness edit: staged fallback leaves ordinary replies unchanged" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const original = "a\nx = 1\nb\nc\n";
+    const two =
+        \\{"path":"f.txt","edits":[{"oldText":"b\n","newText":"b\nx = 1\n"},
+    ++
+        \\{"oldText":"x = 1\n","newText":"x = 2\n"}]}
+    ;
+    const matched = "Edited f.txt (2 changes); edit 2 matched the original text; " ++
+        "applied after edit 1";
+    fixture.context.outcome = .initOne(.staged);
+    try fixture.put("f.txt", original);
+    const applied = try fixture.call(edit, two, false);
+    try testing.expect(!applied.failed);
+    try testing.expectEqualStrings(matched, applied.text);
+    try testing.expectEqualStrings("a\nx = 2\nb\nx = 1\nc\n", try disk(&fixture, "f.txt"));
+    try fixture.put("f.txt", original);
+    const three = try fixture.call(edit,
+        \\{"path":"f.txt","edits":[{"oldText":"c\n","newText":"c\nx = 1\n"},
+    ++
+        \\{"oldText":"b\n","newText":"B\n"},{"oldText":"x = 1\n","newText":"x = 2\n"}]}
+    , false);
+    try testing.expectEqualStrings(
+        "Edited f.txt (3 changes); edit 3 matched the original text; applied after edits 1-2",
+        three.text,
+    );
+    try testing.expectEqualStrings("a\nx = 2\nB\nc\nx = 1\n", try disk(&fixture, "f.txt"));
+    try fixture.put("f.txt", original);
+    fixture.context.outcome = .empty;
+    const off = try fixture.call(edit, two, false);
+    try testing.expect(off.failed);
+    try expect_edit_text(off.text, "edit 2: oldText is found more than once");
+    try testing.expectEqualStrings(original, try disk(&fixture, "f.txt"));
+    const plain =
+        \\{"path":"f.txt","edits":[{"oldText":"a\n","newText":"A\n"},
+    ++
+        \\{"oldText":"c\n","newText":"C\n"}]}
+    ;
+    const plain_off = try fixture.call(edit, plain, false);
+    try fixture.put("f.txt", original);
+    fixture.context.outcome = .initOne(.staged);
+    const plain_on = try fixture.call(edit, plain, false);
+    try testing.expectEqualStrings(plain_off.text, plain_on.text);
+    try testing.expectEqualStrings("A\nx = 1\nb\nC\n", try disk(&fixture, "f.txt"));
+    const overlap = [_][]const u8{
+        \\{"path":"f.txt","edits":[{"oldText":"x = 1\n","newText":"y\nx = 1\n"},
+        ++
+            \\{"oldText":"a\nx = 1\n","newText":"z\n"}]}
+        ,
+        \\{"path":"f.txt","edits":[{"oldText":"x = 1\nb\n","newText":"x = 1\nb\nx = 1\n"},
+        ++
+            \\{"oldText":"x = 1\n","newText":"x = 2\n"}]}
+        ,
+    };
+    for (overlap) |args| {
+        try fixture.put("f.txt", original);
+        fixture.context.outcome = .empty;
+        const want = try fixture.call(edit, args, false);
+        fixture.context.outcome = .initOne(.staged);
+        const got = try fixture.call(edit, args, false);
+        try testing.expect(got.failed);
+        try expect_edit_text(got.text, "edit 2: oldText");
+        try testing.expectEqualStrings(want.text, got.text);
+        try testing.expectEqualStrings(original, try disk(&fixture, "f.txt"));
+    }
+    const many_disk = "x = 1\nb\nx = 1\n";
+    try fixture.put("f.txt", many_disk);
+    fixture.context.outcome = .empty;
+    const want = try fixture.call(edit, two, false);
+    fixture.context.outcome = .initOne(.staged);
+    const many = try fixture.call(edit, two, false);
+    try testing.expect(many.failed);
+    try expect_edit_text(many.text, "edit 2: oldText is found more than once");
+    try testing.expectEqualStrings(want.text, many.text);
+    try testing.expectEqualStrings(many_disk, try disk(&fixture, "f.txt"));
+    const lines = try near_lines(fixture.arena_state.allocator(), 30, &.{ 2, 20 });
+    const both =
+        \\{"path":"f.txt","edits":[{"oldText":"l18\n","newText":"x = 1\n"},
+    ++
+        \\{"oldText":"x = 1","newText":"x = 2","near":19}]}
+    ;
+    try fixture.put("f.txt", lines);
+    fixture.context.outcome = .initOne(.near);
+    const near_only = try fixture.call(edit, both, false);
+    try testing.expect(near_only.failed);
+    try expect_edit_text(near_only.text, "oldText is found more than once");
+    fixture.context.outcome = .initMany(&.{ .near, .staged });
+    const combined = try fixture.call(edit, both, false);
+    try testing.expectEqualStrings(matched, combined.text);
+    const combined_disk = try disk(&fixture, "f.txt");
+    try testing.expectStringStartsWith(combined_disk, "l1\nx = 1\n");
+    try expect_edit_text(combined_disk, "l17\nx = 1\nl19\nx = 2\nl21\n");
+    try fixture.put("f.txt", lines);
+    fixture.context.outcome = .initOne(.staged);
+    const staged_only = try fixture.call(edit, both, false);
+    try testing.expect(staged_only.failed);
+    try expect_edit_text(staged_only.text, "oldText is found more than once");
+    try testing.expectEqualStrings(lines, try disk(&fixture, "f.txt"));
 }
 
 test "harness edit: an edits item written against the original file applies there" {
@@ -4857,6 +5564,39 @@ test "harness edit: the edit tool takes near at the top and in each edits item" 
     try testing.expect(std.mem.endsWith(u8, tool.description, " near=LINE picks the match " ++
         "closest to that line. An edits item written against the original file applies there " ++
         "when it overlaps no earlier item."));
+}
+
+// reference: src/harness/notice_test.odin:13
+test "harness files: selected search backend appears only in details" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("src/a.txt", "needle\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .order = .rg, .rg = "/nonexistent/rg-missing" });
+    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) };
+    const listing = try find(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"*.txt"}
+    ), false, search);
+    const matches = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"needle"}
+    ), false, search);
+    for ([_]Result{ listing, matches }) |result| {
+        try testing.expect(!result.failed);
+        try testing.expect(std.mem.find(u8, result.text, "search") == null);
+        try testing.expect(std.mem.find(u8, result.text, "available") == null);
+    }
+    try expect_edit_text(matches.text, "\n\"src/a.txt\"[1]{");
+    try testing.expectEqualStrings(
+        "summary: 1 file in 1 folder\n\"src/\"[1]: a.txt\n",
+        listing.text,
+    );
+    for ([_]Result{ listing, matches }) |result| {
+        try expect_edit_text(result.details_json, "\"search\":");
+        try expect_edit_text(result.details_json, "\"wanted\":\"rg\"");
+    }
 }
 
 test "harness files: grep falls back to the walk when the selected rg cannot start" {

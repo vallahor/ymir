@@ -436,7 +436,7 @@ fn write_json(
         try w.beginObject();
         if (resolved.model.len > 0) {
             try w.objectField("model");
-            try w.write(resolved.model);
+            try write_model_string(&w, resolved.model);
         }
         if (thinking.len > 0) {
             try w.objectField("thinking");
@@ -445,4 +445,33 @@ fn write_json(
         try w.endObject();
     }
     try w.endObject();
+}
+
+fn write_model_string(w: *std.json.Stringify, model: []const u8) std.Io.Writer.Error!void {
+    try w.beginWriteRaw();
+    try w.writer.writeByte('"');
+    const bytes_max = model.len;
+    var run_start: usize = 0;
+    var cursor: usize = 0;
+    while (cursor < bytes_max) {
+        if (valid_utf8_width(model[cursor..])) |width| {
+            cursor += width;
+            continue;
+        }
+        // An invalid byte contributes one replacement character, including a truncated tail.
+        try std.json.Stringify.encodeJsonStringChars(model[run_start..cursor], .{}, w.writer);
+        try w.writer.writeAll("\u{fffd}");
+        cursor += 1;
+        run_start = cursor;
+    }
+    try std.json.Stringify.encodeJsonStringChars(model[run_start..], .{}, w.writer);
+    try w.writer.writeByte('"');
+    w.endWriteRaw();
+}
+
+fn valid_utf8_width(bytes: []const u8) ?u3 {
+    const width = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return null;
+    if (width > bytes.len) return null;
+    _ = std.unicode.utf8Decode(bytes[0..width]) catch return null;
+    return width;
 }

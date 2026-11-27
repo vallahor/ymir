@@ -73,6 +73,15 @@ pub const LspTool = struct {
         args_json: []const u8,
         structured: bool,
     ) Allocator.Error!Result {
+        return tool.call_with(arena, args_json, .{ .structured = structured });
+    }
+
+    fn call_with(
+        tool: *LspTool,
+        arena: Allocator,
+        args_json: []const u8,
+        options: catalog_module.StartOptions,
+    ) Allocator.Error!Result {
         const args = std.json.parseFromSliceLeaky(
             Args,
             arena,
@@ -84,15 +93,15 @@ pub const LspTool = struct {
                 try arena.print("lsp: the arguments do not fit ({t}); {s}", .{ err, USAGE }),
             ),
         };
-        var result = try tool.respond(arena, args, structured);
+        var result = try tool.respond(arena, args, options);
         // The first answer of a session names the servers (one line), so a later server= is a
         // known name.
         if (!tool.client.introduced.swap(true, .acq_rel)) {
-            const options = tool.client.options;
+            const client_options = tool.client.options;
             const line = try config_module.servers_line(
                 arena,
-                options.io,
-                options.path_env,
+                client_options.io,
+                client_options.path_env,
                 tool.table,
             );
             result.text = try arena.print("{s}\n({s})", .{ result.text, line });
@@ -104,7 +113,7 @@ pub const LspTool = struct {
         tool: *LspTool,
         arena: Allocator,
         args: Args,
-        structured: bool,
+        options: catalog_module.StartOptions,
     ) Allocator.Error!Result {
         const kind = std.meta.stringToEnum(Kind, args.action) orelse {
             return failure(
@@ -129,6 +138,7 @@ pub const LspTool = struct {
         });
         if (answer.failed) {
             var result = failure(answer.text);
+            if (options.script) result.details_json = try navigation_facts(arena, answer);
             if (answer.fallback_path.len > 0) result.nav = try arena.print(
                 "Syntax-only fallback: tools.read{{path={f},outline=true}} (bounded to this file). " ++
                     "This is not semantic references or passing diagnostics.",
@@ -136,13 +146,45 @@ pub const LspTool = struct {
             );
             return result;
         }
-        const details = if (structured) try std.json.Stringify.valueAlloc(arena, .{
+        const details = if (options.structured) try std.json.Stringify.valueAlloc(arena, .{
             .text = answer.text,
             .source = @tagName(answer.source),
             .items = answer.items,
             .truncated = answer.truncated,
         }, .{}) else "";
-        return .{ .text = answer.text, .details_json = details };
+        return .{
+            .text = answer.text,
+            .details_json = if (options.script and !options.structured)
+                try navigation_facts(arena, answer)
+            else
+                details,
+        };
+    }
+
+    const NavigationOutcome = enum { Found, Empty, Failed, Timeout };
+
+    fn navigation_facts(arena: Allocator, answer: client_module.Answer) Allocator.Error![]const u8 {
+        const outcome: NavigationOutcome = switch (answer.outcome) {
+            .timeout => .Timeout,
+            .unavailable, .startup, .failed => .Failed,
+            .answered => if (answer.failed) .Failed else if (answer.items.len == 0)
+                .Empty
+            else
+                .Found,
+        };
+        const Facts = struct {
+            outcome: NavigationOutcome,
+            count: usize,
+            navigation: ?struct { items: []const client_module.Item, truncated: bool } = null,
+        };
+        return std.json.Stringify.valueAlloc(arena, Facts{
+            .outcome = outcome,
+            .count = if (outcome == .Found) answer.items.len else 0,
+            .navigation = if (outcome == .Found)
+                .{ .items = answer.items, .truncated = answer.truncated }
+            else
+                null,
+        }, .{ .emit_null_optional_fields = false });
     }
 
     /// Scout's semantic seam over this tool's client.
@@ -346,7 +388,7 @@ pub const LspCatalog = struct {
             slot.result = if (stop.load(.acquire))
                 failure("interrupted")
             else
-                try lsp_catalog.tool.call(slot.memory.allocator(), args_json, options.structured);
+                try lsp_catalog.tool.call_with(slot.memory.allocator(), args_json, options);
             if (stop.load(.acquire)) slot.result.nav = "";
             slot.used = true;
             return @fromBackingInt(LSP_BIT | @as(u32, @intCast(index)));

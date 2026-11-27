@@ -446,6 +446,218 @@ pub fn sleep_hint(arena: Allocator, command: []const u8, live: u32) Allocator.Er
 
 const testing = std.testing;
 
+const ReferenceHintCall = struct {
+    name: []const u8,
+    args: []const u8,
+    text: []const u8 = "ok",
+    count: u32 = 1,
+    want: ?[]const u8 = null,
+};
+
+// reference: src/agent_core/hint_test.odin:13
+test "codemode reference: each direct call pattern hints once" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const hint_text = std.EnumArray(Pattern, []const u8).init(.{
+        .edit_check = "hint: next time in one codemode script: tools.edit{...}; " ++
+            "local ok,o=check{paths={p}}",
+        .check_test = "hint: next time in one codemode script: local ok,o=check{paths={p}}; " ++
+            "text(ok and tools.bash{command=\"<test>\"} or o)",
+        .send_wait = "hint: only when blocked or asked to wait: send then wait_workers in one " ++
+            "codemode script; main delegates and stays available",
+        .claim_edit = "hint: next time in one codemode script: claim{paths={p}}; " ++
+            "tools.edit{path=p,...}; check{paths={p}}",
+        .grep_read = "hint: next time in one codemode script: text(around{path=p,pattern=...}) " ++
+            "reads each grep hit with context",
+        .step_next = "hint: next time in one codemode script: local s=step_done{step=n}; " ++
+            "then the next step's first call",
+        .read_chain = "hint: one read-only call per request costs a round trip each; batch the " ++
+            "next reads in one codemode script",
+    });
+    const fixture_1 = [_]ReferenceHintCall{
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"a\",\"newText\":\"b\"}",
+            .want = "",
+        },
+        .{
+            .name = "check",
+            .args = "{\"paths\":[\"/w/src/a.odin\"]}",
+            .want = hint_text.get(.edit_check),
+        },
+        .{
+            .name = "bash",
+            .args = "{\"command\":\"./test.sh agent_core\"}",
+            .want = hint_text.get(.check_test),
+        },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\"}",
+        },
+        .{
+            .name = "check",
+            .args = "{\"paths\":[\"src/a.odin\"]}",
+            .want = "",
+        },
+    };
+    const fixture_2 = [_]ReferenceHintCall{
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\"}",
+        },
+        .{
+            .name = "check",
+            .args = "{\"paths\":[\"src/b.odin\"]}",
+            .want = "",
+        },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\"}",
+        },
+        .{
+            .name = "codemode",
+            .args = "{\"code\":\"text(1)\"}",
+        },
+        .{
+            .name = "check",
+            .args = "{\"paths\":[\"src/a.odin\"]}",
+            .want = "",
+        },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\"}",
+            .count = 2,
+        },
+        .{
+            .name = "check",
+            .args = "{\"paths\":[\"src/a.odin\"]}",
+            .want = "",
+        },
+        .{
+            .name = "msg",
+            .args = "{\"action\":\"send\",\"to\":\"yw_1\",\"text\":\"x\"}",
+        },
+        .{
+            .name = "worker",
+            .args = "{\"action\":\"wait\",\"id\":\"yw_1\"}",
+            .want = hint_text.get(.send_wait),
+        },
+        .{
+            .name = "claim",
+            .args = "{\"action\":\"claim\",\"paths\":[\"src/\"]}",
+        },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"src/x.odin\"}",
+            .want = hint_text.get(.claim_edit),
+        },
+        .{
+            .name = "grep",
+            .args = "{\"pattern\":\"x\"}",
+            .text = "src/x.odin:3:x",
+        },
+        .{
+            .name = "read",
+            .args = "{\"path\":\"src/y.odin\"}",
+            .want = "",
+        },
+        .{
+            .name = "grep",
+            .args = "{\"pattern\":\"x\"}",
+            .text = "src/x.odin:3:x",
+        },
+        .{
+            .name = "read",
+            .args = "{\"path\":\"src/x.odin\"}",
+            .want = hint_text.get(.grep_read),
+        },
+        .{
+            .name = "plan",
+            .args = "{\"action\":\"step\",\"step\":1,\"state\":\"done\"}",
+        },
+        .{
+            .name = "read",
+            .args = "{\"path\":\"src/z.odin\"}",
+            .want = hint_text.get(.step_next),
+        },
+        .{
+            .name = "plan",
+            .args = "{\"action\":\"step\",\"step\":2,\"state\":\"done\"}",
+        },
+        .{
+            .name = "read",
+            .args = "{\"path\":\"src/z.odin\"}",
+            .want = "",
+        },
+    };
+    const fixture_3 = [_]ReferenceHintCall{
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\"}",
+        },
+        .{
+            .name = "codemode",
+            .args = "{\"code\":\"check{paths={'src/a.odin'}}\"}",
+            .want = "",
+        },
+    };
+    const fixture_4 = [_]ReferenceHintCall{
+        .{
+            .name = "ls",
+            .args = "{\"path\":\"src\"}",
+            .want = "",
+        },
+        .{
+            .name = "read",
+            .args = "{\"path\":\"src/a.odin\"}",
+            .want = hint_text.get(.read_chain),
+        },
+        .{
+            .name = "lsp",
+            .args = "{\"action\":\"symbols\",\"path\":\"src/a.odin\"}",
+            .want = "",
+        },
+    };
+    const fixture_5 = [_]ReferenceHintCall{
+        .{
+            .name = "read",
+            .args = "{\"path\":\"src/a.odin\"}",
+        },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\"}",
+        },
+        .{
+            .name = "read",
+            .args = "{\"path\":\"src/b.odin\"}",
+            .want = "",
+        },
+    };
+    const fixtures = [_][]const ReferenceHintCall{
+        &fixture_1, &fixture_2, &fixture_3, &fixture_4, &fixture_5,
+    };
+    for (fixtures) |fixture| {
+        var chain: Chain = .{};
+        for (fixture) |item| {
+            const got = try chain.next(memory.allocator(), .{
+                .name = item.name,
+                .args_json = item.args,
+                .text = item.text,
+                .is_error = false,
+            }, item.count);
+            if (item.want) |want| {
+                try testing.expectEqualStrings(want, got);
+                try testing.expect(got.len <= 130);
+            }
+        }
+    }
+    for (std.enums.values(Pattern)) |pattern| {
+        const line = PATTERN_TEXT.get(pattern);
+        try testing.expect(line.len <= 130);
+        try testing.expect(std.mem.startsWith(u8, line, "hint: "));
+    }
+}
+
 test "notes: a chain of two direct calls gets its hint once; a batch or an error clears the chain" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

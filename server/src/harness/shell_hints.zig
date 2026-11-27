@@ -480,6 +480,53 @@ pub fn habit_of(
 
 const testing = std.testing;
 
+// reference: src/agent_core/shell_hint_test.odin:11
+test "codemode reference: shell hints" {
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    try fixture.dir.createDir(io, ".ymir", .default_dir);
+    const path = ".ymir/checks.json";
+    try fixture.dir.writeFile(io, .{ .sub_path = path, .data =
+        \\{"runners":[{"id":"tests","run":["./t.sh","{items}"],"dirs":["src"]}]}
+    });
+    const checks: checks_config.Config = .{
+        .io = io,
+        .files = &.{try fixture.dir.realPathFileAlloc(io, path, arena)},
+    };
+    var shell: Shell = .{};
+    const log = "hint: no log file needed: local r=tools.bash({command=...},{structured=true}) " ++
+        "gives r.exit, r.tail and r.spill (the whole output when cut: for l in " ++
+        "lines(r.spill) do ... end); a chain that stops at the first failure: " ++
+        "steps{{name, command}, ...}";
+    const pipe = "hint: | tail hides the exit (the pipe gives tail's) and drops what is above " ++
+        "it: tools.bash({command=...},{structured=true}) gives r.exit, r.tail (the last " ++
+        "30 lines) and r.spill (the whole output when cut)";
+    const echo = "hint: echo $? is not needed: the result has the exit ([exit N]; r.exit with " ++
+        "tools.bash(args,{structured=true})), and steps{{name, command}, ...} " ++
+        "names the step that failed";
+    const runner_hint = "hint: this is the project's tests runner: tests{packages={\"pk\"}} " ++
+        "runs it and returns the failures as data (name, path, line, message) with its exit";
+    const cases = [_]struct { command: []const u8, failed: bool = false, want: []const u8 }{
+        .{ .command = "make > /tmp/b.log 2>&1", .want = "" },
+        .{ .command = "tail -20 /tmp/b.log", .want = log },
+        .{ .command = "cmd > x.txt; cat x.txt", .want = "" },
+        .{ .command = "make 2>&1 | tail -5", .failed = true, .want = pipe },
+        .{ .command = "make; echo $?", .want = echo },
+        .{ .command = "./t.sh pk", .failed = true, .want = "" },
+        .{ .command = "./t.sh pk", .want = runner_hint },
+        .{ .command = "./t.sh pk", .want = "" },
+        .{ .command = "git status", .want = "" },
+    };
+    for (cases) |case| {
+        const got = try shell.hint(io, arena, case.command, case.failed, checks);
+        try testing.expectEqualStrings(case.want, got);
+    }
+}
+
 // reference: src/harness/nav_hint_test.odin:115
 test "reference read and explore: shell navigation hints" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -12,6 +12,19 @@ pub fn harness(kind: Kind) ToolSchema {
 pub fn edit(near: bool, staged: bool) ToolSchema {
     return EDIT[@intFromBool(near)][@intFromBool(staged)];
 }
+// reference: src/agent_core/edit_near_test.odin:10
+test "model tools: near adds two fields and extends the edit description" {
+    const near = edit(true, false);
+    try std.testing.expectEqual(
+        2,
+        std.mem.count(u8, near.schema, "\"near\":{\"type\":\"integer\""),
+    );
+    try std.testing.expectEqualStrings(
+        "Edit exact text; each oldText must match once. Batch edits[]." ++
+            " near=LINE picks the match closest to that line.",
+        near.description,
+    );
+}
 
 const EDIT_TEXT = "Edit exact text; each oldText must match once. Batch edits[].";
 const EDIT_NEAR = " near=LINE picks the match closest to that line.";
