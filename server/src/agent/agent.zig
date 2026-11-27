@@ -1444,6 +1444,7 @@ fn run_task(native: *Native) void {
                         error.OutOfMemory => "the agent ran out of memory",
                         error.HistoryFull => "the history is full: fold or start a new session",
                         error.QueueFull => "the agent's output queue is full",
+                        error.ConcurrencyUnavailable => "the tool batch could not start",
                         error.FoldFailed => unreachable,
                     },
                 ) catch |push_err| switch (push_err) {
@@ -1469,7 +1470,7 @@ fn run_task(native: *Native) void {
     }
 }
 
-const TurnError = error{ OutOfMemory, HistoryFull, QueueFull, FoldFailed };
+const TurnError = error{ OutOfMemory, HistoryFull, QueueFull, FoldFailed, ConcurrencyUnavailable };
 
 const Continuation = enum {
     length,
@@ -3036,7 +3037,7 @@ fn run_batch(native: *Native) TurnError!bool {
     var batch: Batch = .{};
     const batch_slots = slots[0..count_calls];
     var after_calls: [CALLS_MAX]tools_module.Call = undefined;
-    var after_count = native.execute_batch(batch_slots, &batch, &after_calls);
+    var after_count = try native.execute_batch(batch_slots, &batch, &after_calls);
     defer if (after_count > 0) native.hooks.vtable.after_writes(
         native.hooks.context,
         after_calls[0..after_count],
@@ -3738,6 +3739,9 @@ fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
 }
 
 const Batch = struct {
+    start: std.Io.Event = .unset,
+    shell_start: std.Io.Event = .unset,
+    abandoned: bool = false,
     done: [CALLS_MAX]std.Io.Event = @splat(.unset),
     mutex: std.Io.Mutex = .init,
     failure: ?TurnError = null,
@@ -3767,32 +3771,53 @@ fn execute_batch(
     slots: []Slot,
     batch: *Batch,
     after_calls: *[CALLS_MAX]tools_module.Call,
-) u32 {
-    var readers: std.Io.Group = .init;
-    // Each worker handles one slice of the native reads. The turn still owns admission,
-    // the write lane, and result publication.
-    var read_count: u32 = 0;
-    for (slots) |*slot| {
-        if (slot.lane == .read) read_count += 1;
-    }
-    var workers: u32 = 0;
-    for (0..@min(read_count, BATCH_READ_WORKERS_MAX)) |i| {
-        const worker: u32 = @intCast(i);
-        readers.concurrent(native.io, execute_reads, .{ native, slots, batch, worker }) catch
-            break;
-        workers += 1;
-    }
+) std.Io.ConcurrentError!u32 {
     // Track the mutation ranges on the turn thread for the undo hooks.
     var mutations: [CALLS_MAX]u32 = undefined;
     var mutation_count: u32 = 0;
+    var read_count: u32 = 0;
     var last_write: ?u32 = null;
+    var first_shell: ?u32 = null;
     for (slots, 0..) |*slot, i| {
-        if (slot.lane == .read) continue;
-        const index: u32 = @intCast(i);
-        mutations[mutation_count] = index;
-        if (slot.lane == .write) last_write = mutation_count;
+        switch (slot.lane) {
+            .read => {
+                read_count += 1;
+                continue;
+            },
+            .write => last_write = mutation_count,
+            .bash => if (first_shell == null) {
+                first_shell = mutation_count;
+            },
+        }
+        mutations[mutation_count] = @intCast(i);
         mutation_count += 1;
     }
+    var jobs: std.Io.Group = .init;
+    // A serial fallback would add waits between independent calls. Start every required
+    // job behind the admission barrier, or return the spawn error before opening it.
+    defer jobs.await(native.io) catch |err| switch (err) {
+        error.Canceled => native.io.recancel(),
+    };
+    errdefer {
+        batch.abandoned = true;
+        batch.start.set(native.io);
+    }
+    // Each job handles one slice of the native reads.
+    for (0..@min(read_count, BATCH_READ_WORKERS_MAX)) |i| {
+        const worker: u32 = @intCast(i);
+        try jobs.concurrent(native.io, execute_reads, .{ native, slots, batch, worker });
+    }
+    const overlap_start = if (first_shell) |first| blk: {
+        if (last_write) |last| if (first < last) break :blk first;
+        break :blk null;
+    } else null;
+    if (overlap_start) |first| {
+        // The shell job runs beside later edits, after the caller takes the first snapshot.
+        const run = mutations[first..mutation_count];
+        const streamed = run[0] == 0 and native.stream_ready;
+        try jobs.concurrent(native.io, execute_shells, .{ native, slots, batch, run, streamed });
+    }
+    batch.start.set(native.io);
     var first: u32 = 0;
     var after_count: u32 = 0;
     for (0..mutation_count) |_| {
@@ -3803,7 +3828,7 @@ fn execute_batch(
         );
         const index = mutations[first];
         const lane = slots[index].lane;
-        const overlap = lane == .bash and if (last_write) |last| first < last else false;
+        const overlap = overlap_start == first;
         var end = first + 1;
         if (overlap) {
             end = mutation_count;
@@ -3824,51 +3849,19 @@ fn execute_batch(
         if (overlap) {
             // Bash may still run when a later edit starts. One snapshot range covers the
             // overlapping mutations so neither lane attributes the other's changes to a gap.
-            native.execute_overlapping(slots, batch, run, streamed, workers);
-        } else {
+            batch.shell_start.set(native.io);
             for (run) |i| {
-                native.run_ready_reads(slots, batch, i, workers);
-                batch.finish(native.io, i, native.run_one(&slots[i], streamed and i == index));
+                if (slots[i].lane == .write)
+                    batch.finish(native.io, i, native.run_one(&slots[i], false));
             }
+        } else {
+            for (run) |i|
+                batch.finish(native.io, i, native.run_one(&slots[i], streamed and i == index));
         }
         if (streamed) native.stream_ready = false;
         first = end;
     }
-    native.run_ready_reads(slots, batch, @intCast(slots.len), workers);
-    readers.await(native.io) catch |err| switch (err) {
-        error.Canceled => native.io.recancel(),
-    };
-    for (batch.done[0..slots.len]) |*end| assert(end.isSet());
     return after_count;
-}
-
-fn execute_overlapping(
-    native: *Native,
-    slots: []Slot,
-    batch: *Batch,
-    run: []const u32,
-    streamed: bool,
-    workers: u32,
-) void {
-    // Run the shell lane beside later edits; the shell still waits for each earlier edit.
-    var shells: std.Io.Group = .init;
-    shells.concurrent(native.io, execute_shells, .{ native, slots, batch, run, streamed }) catch {
-        for (run) |i| {
-            native.run_ready_reads(slots, batch, i, workers);
-            batch.finish(native.io, i, native.run_one(&slots[i], streamed and i == run[0]));
-        }
-        return;
-    };
-    for (run) |i| {
-        if (slots[i].lane == .write) {
-            native.run_ready_reads(slots, batch, i, workers);
-            batch.finish(native.io, i, native.run_one(&slots[i], false));
-        }
-    }
-    native.run_ready_reads(slots, batch, @intCast(slots.len), workers);
-    shells.await(native.io) catch |err| switch (err) {
-        error.Canceled => native.io.recancel(),
-    };
 }
 
 fn execute_shells(
@@ -3878,6 +3871,7 @@ fn execute_shells(
     run: []const u32,
     streamed: bool,
 ) void {
+    batch.shell_start.waitUncancelable(native.io);
     for (run) |i| {
         if (slots[i].lane != .bash) continue;
         batch.wait(native.io, slots, i);
@@ -3886,6 +3880,8 @@ fn execute_shells(
 }
 
 fn execute_reads(native: *Native, slots: []Slot, batch: *Batch, worker: u32) void {
+    batch.start.waitUncancelable(native.io);
+    if (batch.abandoned) return;
     var ordinal: u32 = 0;
     for (slots, 0..) |*slot, index| {
         if (slot.lane != .read) continue;
@@ -3896,17 +3892,6 @@ fn execute_reads(native: *Native, slots: []Slot, batch: *Batch, worker: u32) voi
         batch.wait(native.io, slots, i);
         if (slot.allowed and !native.stopped()) native.run_read(slot);
         batch.finish(native.io, i, {});
-    }
-}
-
-fn run_ready_reads(native: *Native, slots: []Slot, batch: *Batch, before: u32, workers: u32) void {
-    var ordinal: u32 = 0;
-    for (slots[0..before], 0..) |*slot, index| {
-        if (slot.lane != .read) continue;
-        defer ordinal += 1;
-        if (ordinal % BATCH_READ_WORKERS_MAX < workers or batch.done[index].isSet()) continue;
-        if (slot.allowed and !native.stopped()) native.run_read(slot);
-        batch.finish(native.io, @intCast(index), {});
     }
 }
 
@@ -4708,4 +4693,87 @@ test "agent core: the guide composites C1 and C4 are on when the tools offer cod
 
 test "agent core: an approval item copies its five texts and frees them when a copy fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, copy_approval, .{});
+}
+
+const BatchFault = struct {
+    const descriptor: Descriptor = .{
+        .id = "fake",
+        .base_url = "http://127.0.0.1",
+        .auth = .bearer,
+        .wire = .chat,
+    };
+    const config: Config = .{
+        .descriptor = &descriptor,
+        .model = "m",
+        .session = "s_test",
+        .parts = .{ .cwd = "/p", .date = "2026-11-21" },
+        .outcome = .{},
+    };
+
+    edits: u32 = 0,
+    runs: std.atomic.Value(u32) = .init(0),
+
+    fn run(
+        context: *anyopaque,
+        arena: Allocator,
+        call: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const fixture: *BatchFault = @ptrCast(@alignCast(context));
+        _ = fixture.runs.fetchAdd(1, .monotonic);
+        switch (catalog.kind_of(call.name) orelse return .{ .text = "unknown" }) {
+            .edit => {
+                const text = arena.dupe(u8, "edited") catch return .{ .text = "not edited" };
+                fixture.edits += 1;
+                return .{ .text = text };
+            },
+            .bash => return .{ .text = "(no output)" },
+            .read, .write, .grep, .find, .ls => return .{ .text = "" },
+        }
+    }
+
+    const tools: Tools.VTable = .{
+        .schemas = schemas,
+        .lane = lane,
+        .run = run,
+    };
+
+    fn schemas(_: *anyopaque) []const types.ToolSchema {
+        return &catalog.SCHEMAS;
+    }
+
+    fn lane(_: *anyopaque, kind: catalog.Kind) tools_module.Lane {
+        return catalog.lane_of(kind);
+    }
+
+    fn seed(native: *Native, blocks: []const types.Block) TurnError!void {
+        native.sent_tools_mode = .all;
+        try native.history.append(.{ .role = .assistant, .blocks = blocks });
+    }
+};
+
+// no reference test: git grep -n -E 'waits_for|run_batch' -- 'src/harness/*_test.odin'
+// A task that cannot start must not introduce the waits forbidden by exec.odin:67–77.
+test "agent core: a batch spawn failure runs no calls" {
+    const calls: []const types.Block = &.{
+        .{ .tool_call = .{ .id = "b", .name = "bash", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "r", .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "e", .name = "edit", .args_json = "{}" } },
+    };
+    for ([_]usize{ 0, 1 }) |available| {
+        var io: std.Io.Threaded = .init(std.testing.allocator, .{
+            .concurrent_limit = .limited(available),
+        });
+        defer io.deinit();
+        var clock: @import("../clock.zig").FakeClock = .{};
+        const gpa = std.testing.allocator;
+        var native: Native = .init(gpa, io.io(), clock.clock(), BatchFault.config);
+        defer native.deinit();
+        var fixture: BatchFault = .{};
+        native.tools = .{ .context = &fixture, .vtable = &BatchFault.tools };
+        try BatchFault.seed(&native, calls);
+        const result = native.run_batch();
+        try std.testing.expectEqual(0, fixture.runs.load(.monotonic));
+        try std.testing.expectError(error.ConcurrencyUnavailable, result);
+    }
 }
