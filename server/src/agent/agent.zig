@@ -27,6 +27,7 @@ const transport = @import("../providers/transport.zig");
 const adapter = @import("../providers/adapter.zig");
 pub const Login = @import("login.zig");
 const chat = @import("../providers/chat.zig");
+const anthropic_wire = @import("../providers/anthropic.zig");
 const tool_args = @import("../providers/tool_args.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
@@ -1796,7 +1797,7 @@ fn rewrite_skills(native: *Native) error{OutOfMemory}!void {
 }
 
 fn thinking_strip_end(native: *const Native) usize {
-    const adaptive = @import("../providers/anthropic.zig").adaptive(native.config.model);
+    const adaptive = anthropic_wire.adaptive(native.config.model);
     return fold.strip_end(native.history.items(), adaptive);
 }
 
@@ -2583,7 +2584,7 @@ fn fold_cut(
     ) else @as(@import("../runner/skill_session.zig").FoldView, .{ .messages = messages });
     const index = fold.keep_from(view.messages, 0, budget, forced);
     if (index == 0) return null;
-    const adaptive = @import("../providers/anthropic.zig").adaptive(native.config.model);
+    const adaptive = anthropic_wire.adaptive(native.config.model);
     const strip = fold.strip_end(view.messages, adaptive);
     const keep = if (view.positions.len > 0) view.positions[index].before else index;
     const keep_row = if (view.positions.len > 0) view.positions[index].row else if (index < rows.len) rows[index] else transcript.KEEP_NONE;
@@ -4527,6 +4528,165 @@ test "reference: Responses rules see each call's own argument view" {
     try collect.take(.{ .text_delta = "ger" });
     try testing.expectEqual(@as(?u8, 0), collect.rule);
     try testing.expect(native.abort_call.is_set());
+}
+
+const OutputFixture = struct {
+    fixture: std.testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    clock: FakeClock,
+    harness: FixtureHarness,
+    set: FixtureMcpSet,
+    session: FixtureSessionCatalog,
+    native: Native,
+
+    fn init(project: *OutputFixture) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        project.fixture = std.testing.tmpDir(.{});
+        errdefer project.fixture.cleanup();
+        project.memory = .init(gpa);
+        errdefer project.memory.deinit();
+        const arena = project.memory.allocator();
+        const root = try project.fixture.dir.realPathFileAlloc(io, ".", arena);
+        project.clock = .{};
+        const guard: FixtureGuard = .{ .kind = .passthrough, .available = false };
+        const env = &.{"PATH=/usr/bin:/bin"};
+        try project.harness.init(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = project.clock.clock(),
+            .guard = guard,
+            .profiles = &.{null},
+            .root = root,
+            .home = root,
+            .env = env,
+            .spill_dir = root,
+            .bash = "/bin/bash",
+            .warm = false,
+        });
+        errdefer project.harness.deinit();
+        project.set = try .build(arena, fixture_harness_tools.of(&project.harness), &.{});
+        try project.session.start(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = project.clock.clock(),
+            .harness = &project.harness,
+            .mcp_set = &project.set,
+            .gate = .none,
+            .root = root,
+            .grammar_root = try std.fs.path.join(arena, &.{ root, "grammars" }),
+            .env = env,
+            .path_env = "/usr/bin:/bin",
+            .guard = guard,
+            .session = "s_test",
+            .stream_mode = .off,
+            .outcome = .empty,
+        });
+        project.native = .init(gpa, io, project.clock.clock(), .{
+            .descriptor = &.{ .id = "fake", .base_url = "", .wire = .responses, .auth = .none },
+            .model = "m",
+            // This agent starts without loading the runtime outcome settings.
+            .outcome = .empty,
+            .session = "s_test",
+            .parts = .{ .cwd = root, .date = "" },
+        });
+        project.native.tools = project.session.tools();
+        project.native.set_tools_mode(.all);
+    }
+
+    fn deinit(project: *OutputFixture) void {
+        project.native.deinit();
+        project.session.deinit();
+        project.harness.deinit();
+        project.memory.deinit();
+        project.fixture.cleanup();
+    }
+};
+
+// reference: src/agent_core/codemode_output_test.odin:341
+test "reference: a selected excerpt stays small in the provider request" {
+    const testing = std.testing;
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const native = &project.native;
+    const lines_max = 80;
+    const filler: [120]u8 = @splat('x');
+    var data: std.ArrayList(u8) = .empty;
+    for (0..lines_max) |index| {
+        try data.appendSlice(arena, if (index == 40)
+            "KEEP compact summary\n"
+        else
+            "BULK_ONLY_9163 " ++ filler ++ "\n");
+    }
+    try project.fixture.dir.writeFile(testing.io, .{
+        .sub_path = "context.txt",
+        .data = data.items,
+    });
+    const code = "local r=tools.read{path=\"context.txt\",offset=1,limit=80}; " ++
+        "for line in string.lines(r) do if string.find(line,\"KEEP\",1,true)" ++
+        " then text(line) end end";
+    const input = .{ .language = "lua", .code = code };
+    const args = try std.json.Stringify.valueAlloc(arena, input, .{});
+    try native.history.append(.{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+        .id = "selected-excerpt",
+        .name = AgentTool.NAME,
+        .args_json = args,
+    } }} });
+    _ = try native.run_batch();
+    const messages = native.history.items();
+    try testing.expectEqual(2, messages.len);
+    try testing.expectEqual(1, messages[1].blocks.len);
+    const block = messages[1].blocks[0];
+    try testing.expectEqual(.tool_result, std.meta.activeTag(block));
+    const result = block.tool_result;
+    try testing.expect(!result.is_error);
+    try testing.expectEqual(1, result.parts.len);
+    const part = result.parts[0];
+    try testing.expectEqual(.text, std.meta.activeTag(part));
+    const preview = part.text;
+    errdefer std.debug.print("Excerpt: {s}\n", .{preview});
+    try testing.expect(std.mem.find(u8, preview, "KEEP compact summary") != null);
+    try testing.expect(preview.len < 128);
+    var nested_starts: usize = 0;
+    for (native.queue.items) |*item| {
+        if (item.kind == .tool_start and item.d.len > 0) nested_starts += 1;
+    }
+    try testing.expectEqual(1, nested_starts);
+    const metadata = try std.json.parseFromSliceLeaky(
+        struct { code_bytes: usize, output_bytes: usize, output_complete: bool },
+        arena,
+        result.details,
+        .{ .ignore_unknown_fields = true },
+    );
+    try testing.expectEqual(code.len, metadata.code_bytes);
+    try testing.expectEqual(preview.len, metadata.output_bytes);
+    try testing.expect(metadata.output_complete);
+    const body = try excerpt_request_body(native, arena);
+    try testing.expect(std.mem.find(u8, body, "BULK_ONLY_9163") == null);
+    try testing.expect(std.mem.find(u8, body, "code_bytes") == null);
+
+    // Copy the saved result before resetting history; the tool result borrows history storage.
+    const injected = try arena.print("{s}\n{s}", .{ preview, result.details });
+    const id = try arena.dupe(u8, result.call_id);
+    try native.history.truncate(1);
+    try native.history.append(.{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = id,
+        .parts = &.{.{ .text = injected }},
+    } }} });
+    const injected_body = try excerpt_request_body(native, arena);
+    try testing.expect(std.mem.find(u8, injected_body, "code_bytes") != null);
+}
+
+fn excerpt_request_body(native: *Native, arena: Allocator) ![]const u8 {
+    const sent: types.Request = .{
+        .model = "claude-sonnet-4-6",
+        .messages = try fold.pair_calls(arena, try native.context_view(arena, true)),
+    };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try anthropic_wire.build_body(&out.writer, arena, &sent, .claude_code, .offered);
+    return out.written();
 }
 
 const RewindFixtureCatalog = struct {
