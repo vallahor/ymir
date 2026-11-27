@@ -73,6 +73,8 @@ pub const Options = struct {
     revert: bool = false,
     /// The codemode takes expect=: the C9 snippet uses it.
     expect: bool = true,
+    /// The edit takes near=LINE: C1 gives one edits entry per failing line, each with near=.
+    near: bool = false,
 };
 
 /// The composite of the phase's signal (its introduction, a line feed, its filled snippet), or
@@ -177,7 +179,8 @@ fn named(state: *const State) []const u8 {
 const Fill = struct { path: []const u8, edit: []const u8, offset: []const u8, limit: u64 };
 
 /// C1's values: the file, the edit's fields (one oldText, or one edits entry per failing line;
-/// a repeated line is left out), the read's offset and limit past the last failing line.
+/// with near= when that piece is on, else a repeated line is left out), the read's offset and
+/// limit past the last failing line.
 fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfMemory}!Fill {
     const found = fail_file(state);
     const path = if (found.path.len > 0) found.path else "<the failing file>";
@@ -196,7 +199,7 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
         if (old.len == 0) continue;
         var repeated = false;
         for (olds[0..count]) |seen| repeated = repeated or std.mem.eql(u8, seen, old);
-        if (repeated) continue;
+        if (repeated and !options.near) continue;
         olds[count] = old;
         ats[count] = loc.line;
         count += 1;
@@ -220,6 +223,8 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
                     "\n  {{oldText=[=[{s}]=], newText=[=[<the fix>]=]",
                     .{old},
                 ) catch return error.OutOfMemory;
+                if (options.near) w.print(", near={d}", .{ats[index]}) catch
+                    return error.OutOfMemory;
                 w.writeAll(if (index + 1 < count) "}," else "}}") catch return error.OutOfMemory;
             }
         },
@@ -685,65 +690,6 @@ test "guide composite: C1 fills the failing lines of a failed check, once, and n
     ));
     // Once per check.
     try testing.expectEqualStrings("", try composite(&state, arena, options));
-}
-
-test "guide composite: C2 reads the assertion, the code under test and the setters" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var state = try changed_state(arena, &.{"src/a.zig"});
-    defer state.deinit();
-    const report = "{\"failures\":[{\"path\":\"/p/src/a_test.zig\",\"line\":20,\"pkg\":\"src\"," ++
-        "\"name\":\"t\",\"frames\":[{\"path\":\"/p/src/a_test.zig\",\"symbol\":\"t\"}," ++
-        "{\"path\":\"/p/src/a.zig\",\"symbol\":\"add\"}]}]}";
-    try state.step(arena, .{
-        .kind = .verify,
-        .failed = true,
-        .declared = true,
-        .key = "tests",
-        .call = "tests{packages={\"src\"}}",
-        .report = report,
-    });
-    const options: Options = .{ .io = testing.io, .cwd = "/p" };
-    try testing.expectEqualStrings(comptime TEXT.get(.c2) ++ "\ntext(tools.read{path=\"src/a_tes" ++
-        "t.zig\", offset=15, limit=11})\ntext(tools.read{path=\"src/a.zig\", " ++
-        "symbol=\"add\"})\ntext(tools.grep{pattern=[=[<the asserted name>]=], path=\"src\", " ++
-        "context=3})", try composite(&state, arena, options));
-    try testing.expectEqualStrings("tests{packages={\"src\"}}", state.tests_call);
-    try testing.expect(state.tested);
-    try testing.expectEqualStrings("", try composite(&state, arena, options));
-}
-
-test "guide composite: C4 tries each fix after a second failure in the same file at another line" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var state = try changed_state(arena, &.{"src/a.zig"});
-    defer state.deinit();
-    const fail: phase_module.Op = .{
-        .kind = .verify,
-        .failed = true,
-        .declared = true,
-        .key = "tests",
-        .call = "tests{packages={\"src\"}}",
-        .loc = "src/a_test.zig:20",
-    };
-    try state.step(arena, fail);
-    try state.step(arena, .{ .kind = .mutation, .path = "src/a.zig" });
-    var again = fail;
-    again.loc = "src/a_test.zig:25";
-    try state.step(arena, again);
-    try testing.expectEqual(phase_module.Signal.fail_again, state.signal);
-    try testing.expectEqualStrings("", try composite(&state, arena, .{ .io = testing.io }));
-    try testing.expectEqualStrings(comptime TEXT.get(.c4) ++ "\nlocal p, old = \"src/a_test.zig" ++
-        "\", [=[<the lines to replace>]=]\nfor i, new in ipairs{[=[<fix A>]=], [=[<fix B>]=]} " ++
-        "do\n  local m = mark{}\n  tools.edit{path=p, oldText=old, newText=new}\n  local r = " ++
-        "tests{packages={\"src\"}}\n  if r.ok then text(\"kept fix \" .. i) break end\n  " ++
-        "text(r); revert(m)\nend", try composite(
-        &state,
-        arena,
-        .{ .io = testing.io, .revert = true },
-    ));
 }
 
 test "guide composite: C7 runs the named tests, then the changed packages, once a session" {

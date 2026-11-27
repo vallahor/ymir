@@ -515,6 +515,41 @@ fn runner_call(
     return out.written();
 }
 
+/// The runners of test_run's `kind` argument.
+const RunnerKind = enum { tests, headless };
+
+/// The tests{} or headless{} call of test_run's command action: tests{packages={...},
+/// names={...}}, each list only when not empty; empty for another kind or arguments that are
+/// not JSON.
+pub fn test_run_call(arena: Allocator, args_json: []const u8) error{OutOfMemory}![]const u8 {
+    const value = std.json.parseFromSliceLeaky(Value, arena, args_json, .{}) catch return "";
+    if (value != .object) return "";
+    const kind_value = value.object.get("kind") orelse return "";
+    if (kind_value != .string) return "";
+    const kind = std.meta.stringToEnum(RunnerKind, kind_value.string) orelse return "";
+    const items = switch (kind) {
+        .tests => "packages",
+        .headless => "scripts",
+    };
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    var written: u32 = 0;
+    w.print("{t}{{", .{kind}) catch return error.OutOfMemory;
+    for ([_][2][]const u8{ .{ "args", items }, .{ "names", "names" } }) |pair| {
+        const list = value.object.get(pair[0]) orelse continue;
+        if (list != .array or list.array.items.len == 0) continue;
+        if (written > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.print("{s}=", .{pair[1]}) catch return error.OutOfMemory;
+        write_lua(arena, w, list, 0) catch |err| switch (err) {
+            error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+            error.TooDeep => return "",
+        };
+        written += 1;
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+    return out.written();
+}
+
 /// A helper call as Lua, NAME{...}; empty when the arguments are not JSON.
 fn lua_call(
     arena: Allocator,
@@ -1009,10 +1044,10 @@ test "guide phase: ops of edits, shell commands and checks" {
     );
     try testing.expect((try op_of(arena, "/p", "check", "{}", false)).compile);
     try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "read", "{}", true)).kind);
-    // A declared runner's call is a declared verification, with its Lua call.
-    const tests = try op_of(arena, "/p", "tests", "{\"packages\":[\"/p/src\"]}", true);
-    try testing.expect(tests.kind == .verify and tests.declared and tests.failed);
-    try testing.expectEqualStrings("tests{packages={\"/p/src\"}}", tests.call);
+    // reference: src/agent_core/guide.odin:472
+    // test_run gives the empty op: the bash run after it is the declared verification.
+    const empty = try op_of(arena, "/p", "test_run", "{\"action\":\"command\"}", false);
+    try testing.expect(empty.kind == .other and !empty.shell and !empty.declared);
     // The gate start verifies nothing. A direct job lookup is still a shell verification.
     try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "bash", "{\"command\":\"echo '" ++
         helpers.GATE_MARK ++ " 1 command - build'\"}", false)).kind);
@@ -1059,4 +1094,81 @@ test "guide phase: the first location is a file under the folder" {
         "",
         try first_location(arena, testing.io, "../a.zig:1 src/a.zig:0", cwd),
     );
+}
+
+// reference: src/agent_core/guide_test.odin:398
+test "guide phase: the filled values: the done call as written, the failure's place, the files" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: State = .init(testing.allocator);
+    defer state.deinit();
+    state.expect = false;
+    state.mutated = true;
+    state.phase = .changed;
+    for ([_][]const u8{ "src/a.odin", "src/b.odin", "src/c.odin", "src/d.odin", "src/e.odin" }) |f|
+        try state.changed.append(testing.allocator, try testing.allocator.dupe(u8, f));
+    try state.set(&state.done_call, "tests{packages={\"src/llm\"}, names={\"test_x\"}}");
+    var line = try state.line(arena, "");
+    try testing.expectStringStartsWith(line, "Changed since the last verification: src/a.odin, " ++
+        "src/b.odin, src/c.odin and 2 more.");
+    try testing.expect(std.mem.find(u8, line, "\nlocal r = tests{packages={\"src/llm\"}, " ++
+        "names={\"test_x\"}}\n") != null);
+    state.phase = .failed;
+    try state.set(&state.fail_loc, "src/a.odin:12");
+    line = try state.line(arena, "");
+    try testing.expectStringStartsWith(line, "The verification failed at src/a.odin:12 after " ++
+        "the edits of src/a.odin");
+    try testing.expect(std.mem.find(u8, line, "if not r.ok then text(r) return end") != null);
+    state.phase = .done;
+    try testing.expectStringStartsWith(try state.line(arena, ""), "Done: tests{packages=" ++
+        "{\"src/llm\"}, names={\"test_x\"}} passed after the last edit of");
+    state.phase = .checked;
+    try testing.expectStringStartsWith(
+        try state.line(arena, ""),
+        "A verification passed after the last edit of src/a.odin",
+    );
+    state.unknown = true;
+    try state.set(&state.done_call, "");
+    // The Explore line is the same at each firing.
+    state.phase = .explore;
+    try testing.expectEqualStrings(TEXT.get(.explore), try state.line(arena, ""));
+    try testing.expectEqualStrings(TEXT.get(.explore), try state.line(arena, ""));
+    state.phase = .done;
+    try testing.expect(std.mem.find(u8, try state.line(arena, ""), "a declared check that " ++
+        "covers the changed files passed after the last edit of src/a.odin, src/b.odin, " ++
+        "src/c.odin and 2 more, and files a command changed.") != null);
+}
+
+// reference: src/agent_core/guide_test.odin:430
+test "guide phase: only a call-shaped done line becomes the verify snippet; prose the default" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const prose = "Done when: the coord tests (with new assertions for the 3 fixes) and payload " ++
+        "tests pass";
+    try testing.expectEqualStrings("", done_call(prose));
+    try testing.expectEqualStrings(
+        "tests{packages={\"src/llm\"}}",
+        done_call("Done when: `tests{packages={\"src/llm\"}}` passes."),
+    );
+    try testing.expectEqualStrings(
+        "tests{packages={\"src\"}, names={\"test_x\"}}",
+        done_call("Plan.\nDone when: tests{packages={\"src\"}, names={\"test_x\"}}\nmore"),
+    );
+    try testing.expectEqualStrings(
+        "check{paths={\"a}\"}}",
+        done_call("Done when: check{paths={\"a}\"}} passes"),
+    );
+    try testing.expectEqualStrings("tools.bash(x)", done_call("Done when: tools.bash(x)."));
+    try testing.expectEqualStrings("", done_call("Done when: tests{unclosed"));
+    var state: State = .init(testing.allocator);
+    defer state.deinit();
+    state.expect = false;
+    state.phase = .changed;
+    try state.changed.append(testing.allocator, try testing.allocator.dupe(u8, "src/a.odin"));
+    try state.set(&state.done_call, done_call(prose));
+    // No checks.json: no tests{} runner.
+    try testing.expect(std.mem.find(u8, try state.line(arena, ""), "\nlocal r = steps{{\"tests\", " ++
+        "\"<the project's test command>\"}}\n") != null);
 }

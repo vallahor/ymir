@@ -19,6 +19,7 @@ const phase_module = @import("guide_phase.zig");
 const composite_module = @import("guide_composite.zig");
 const types = @import("../providers/types.zig");
 const tree_print = @import("tree_print.zig");
+const helpers = @import("../codemode/helpers.zig");
 const effort_escalate = @import("effort_escalate.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const Tools = @import("tools.zig").Tools;
@@ -275,10 +276,12 @@ pub fn turn(
         .cwd = context.cwd,
         .revert = context.revert,
         .expect = state.expect,
+        .near = guide.pieces.contains(.near),
     };
     const composites = guide.pieces.contains(.composite);
     var line: []const u8 = undefined;
-    const resumed = composites and state.phase == .failed and
+    const resumed = composites and guide.pieces.contains(.@"resume") and
+        state.phase == .failed and
         try composite_module.c1_resume(state, arena, options, context.results);
     if (resumed) {
         // The failed check stopped a kept run: its resume line holds the C1 fix; the head alone
@@ -925,9 +928,31 @@ fn ops_of(
         if (tool_of(call) == .codemode) {
             const args = parse(arena, call.args);
             const code = if (args) |value| text_of(value, "code") else "";
+            // gate{job=ID} in a later script looks at the job a gate{} started.
+            var gate = std.mem.find(u8, code, "gate{") != null or
+                std.mem.find(u8, code, "gate(") != null;
             // A script can change files through a call the guide does not see.
             try ops.append(arena, .{ .shell = true });
+            // tests{} and headless{}: test_run's command action names the call, the bash call
+            // after it is the run, and the parse action's report goes to that run.
+            var prev: []const u8 = "";
+            var pending: []const u8 = "";
             for (call.nested) |nested| {
+                defer prev = nested.name;
+                if (eql(nested.name, "test_run")) {
+                    if (std.mem.find(u8, nested.args, "\"command\"") != null) {
+                        pending = try phase_module.test_run_call(arena, nested.args);
+                    } else if (nested.text.len > 0 and ops.items.len > 0 and
+                        ops.items[ops.items.len - 1].declared)
+                    {
+                        const run = &ops.items[ops.items.len - 1];
+                        run.report = nested.text;
+                        // The report decides: a structured call does not raise the run's exit.
+                        if (parse(arena, nested.text)) |value| if (field(value, "ok")) |ok| {
+                            if (ok == .bool and !ok.bool) run.failed = true;
+                        };
+                    }
+                }
                 if (nested.refused) {
                     try ops.append(arena, .{});
                     continue;
@@ -949,6 +974,10 @@ fn ops_of(
                     op.loc = own.loc;
                     op.locs = own.locs;
                 }
+                if (op.kind == .verify and eql(nested.name, "bash") and eql(prev, "test_run")) {
+                    op.declared = true;
+                    op.call = pending;
+                }
                 if (runner) {
                     op.report = nested.text;
                     // The runner's command is the scope: a run covers a package only when its
@@ -958,6 +987,30 @@ fn ops_of(
                     // Each run writes its own log: a rerun is never the same failure again.
                     guide.runner_runs +%= 1;
                     op.key = try arena.print("{s} {d}", .{ op.key, guide.runner_runs });
+                }
+                // gate{}: its background start verifies nothing; a look at its job that saw it
+                // end is the verification.
+                if (eql(nested.name, "bash")) {
+                    if (std.mem.find(u8, nested.args, helpers.GATE_MARK) != null) {
+                        gate = true;
+                        op = .{ .shell = true };
+                    } else if (gate and std.mem.find(u8, nested.args, "\"job\"") != null) {
+                        const ended = std.mem.find(u8, nested.text, " · exit 0 · ") != null;
+                        // Still running.
+                        if (!nested.failed and !ended) op = .{ .shell = true } else op = .{
+                            .kind = .verify,
+                            .failed = nested.failed,
+                            .declared = true,
+                            .gate = true,
+                            .key = "gate",
+                            .text = code,
+                            .scope = op.scope,
+                            .shell = true,
+                            .call = "gate{}",
+                            .loc = op.loc,
+                            .locs = op.locs,
+                        };
+                    }
                 }
                 try ops.append(arena, op);
             }
@@ -1886,43 +1939,9 @@ test "guide: a hint replaces the phase line; a refused nested call is no change"
     try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
 }
 
-/// A codemode script that edits src/a.zig and runs tests{}: the runner's report fails `name`;
-/// its bash call's output names src/a.zig at `at`. `outside`: a frame is in the code under test.
-fn tests_batch(
-    arena: Allocator,
-    cwd: []const u8,
-    name: []const u8,
-    at: u32,
-    outside: bool,
-) error{OutOfMemory}![]const Call {
-    const assertion = "{{\"path\":\"src/a_test.zig\",\"line\":12,\"symbol\":\"{s}\"}}";
-    const frames = if (outside) try arena.print(
-        "[" ++ assertion ++ ",{{\"path\":\"src/a.zig\",\"line\":3,\"symbol\":\"old_name\"}}]",
-        .{name},
-    ) else try arena.print("[" ++ assertion ++ "]", .{name});
-    const report = try arena.print("{{\"ok\":false,\"failures\":[{{\"name\":\"a.{s}\",\"pkg\":" ++
-        "\"a\",\"path\":\"src/a_test.zig\",\"line\":12,\"frames\":{s}}}]," ++
-        "\"command\":\"./test.sh src {s}\",\"output\":\"src/a.zig:{d}: FAIL\"}}", .{
-        name, frames, name, at,
-    });
-    const nested = try arena.dupe(Call, &.{
-        .{ .name = "edit", .args = try arena.print("{{\"path\":\"{s}/src/a.zig\"}}", .{cwd}) },
-        .{
-            .name = "tests",
-            .args = try arena.print("{{\"packages\":[\"src\"],\"names\":[\"{s}\"]}}", .{name}),
-            .text = report,
-            .failed = true,
-        },
-    });
-    return arena.dupe(Call, &.{
-        .{ .name = "codemode", .args = "{\"code\":\"check\"}", .nested = nested },
-    });
-}
-
-// A tests{} run writes its runner output to a new log on each run, so its failure has no
-// place and a rerun is a new failure: no Hard step, no C4 (reference guide.odin:242-248,
-// guide_composite.odin:231-238).
-test "guide: a failed tests{} run in a script fails at the first place of its runner's output" {
+// A structured tests{} call does not raise: its report decides the failure (the reference's
+// guide, lines 264-270), and the failed line comes after the edits.
+test "guide: a test_run report with ok false fails the run before it when the run did not fail" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1930,133 +1949,34 @@ test "guide: a failed tests{} run in a script fails at the first place of its ru
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, ".ymir");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{}" });
-    try tmp.dir.createDirPath(testing.io, "src");
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/a.zig",
-        .data = "const a = 1;\n\nconst x = old_name(1);\n\n\n\nconst y = other(2);\n\n" ++
-            "const z = 3;\n",
-    });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a_test.zig", .data = "const a = 1;\n" });
-    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    const context: Context = .{ .io = testing.io, .cwd = cwd, .revert = true };
-    const why = "\n" ++ phase_module.WHY ++ phase_module.WHY_EXPECT ++ ".";
-    // The first failure: no place, then C2 reads the assertion and the code under test.
-    var batch = try tests_batch(arena, cwd, "test_x", 3, true);
-    var line = try guide.turn(arena, context, batch, false);
-    try testing.expectEqualStrings(PREFIX ++ "The verification failed after the " ++
-        "edits of src/a.zig. " ++ comptime composite_module.TEXT.get(.c2) ++ "\ntext(tools.read" ++
-        "{path=\"src/a_test.zig\", offset=7, limit=11})\ntext(tools.read{path=\"src/a.zig\", " ++
-        "symbol=\"old_name\"})\ntext(tools.grep{pattern=[=[<the asserted name>]=], " ++
-        "path=\"src\", context=3})" ++ why, line);
-    try testing.expectEqualStrings(
-        "tests{packages={\"src\"}, names={\"test_x\"}}",
-        guide.phase.tests_call,
-    );
-    // The same test again: a new failure, no Hard step and no C4; C2 is shown: the loose line.
-    const c2 = comptime composite_module.TEXT.get(.c2);
-    const c4 = comptime composite_module.TEXT.get(.c4);
-    batch = try tests_batch(arena, cwd, "test_x", 7, true);
-    line = try guide.turn(arena, context, batch, false);
-    const failed = "The verification failed after the edits of src/a.zig. Next, one call: fix " ++
-        "from this output";
-    try testing.expect(std.mem.find(u8, line, failed) != null);
-    try testing.expect(std.mem.find(u8, line, "Hard step") == null);
-    try testing.expect(std.mem.find(u8, line, c2) == null);
-    try testing.expect(std.mem.find(u8, line, c4) == null);
-    // The same line again is not repeated.
-    batch = try tests_batch(arena, cwd, "test_x", 9, true);
-    line = try guide.turn(arena, context, batch, false);
-    try testing.expectEqualStrings("", line);
-    // Every frame in the test file: no C2, so the same loose line, not repeated.
-    batch = try tests_batch(arena, cwd, "test_y", 3, false);
-    line = try guide.turn(arena, context, batch, false);
-    try testing.expectEqualStrings("", line);
-    try testing.expectEqual(1, guide.phase.shown.items.len);
-}
-
-test "guide: a failed tests{} report after a passed check is the latest verification" {
-    var guide: Guide = .init(testing.allocator);
-    defer guide.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, ".ymir");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{}" });
     try tmp.dir.createDirPath(testing.io, "src");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.zig", .data = "const a = 1;\n" });
     const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    const context: Context = .{ .io = testing.io, .cwd = cwd, .revert = true };
-    const edit: Call = .{
+    const context: Context = .{ .io = testing.io, .cwd = cwd };
+    // The script's record: test_run's command action, the run, test_run's parse action.
+    const nested = [_]Call{ .{
         .name = "edit",
         .args = try arena.print("{{\"path\":\"{s}/src/a.zig\"}}", .{cwd}),
-    };
-    const check: Call = .{ .name = "check", .args = "{\"paths\":[\"src\"]}", .text = "clean" };
-    const args = "{\"packages\":[\"src\"],\"names\":[\"test_x\"]}";
-    const failed = [_]Call{ edit, check, .{
-        .name = "tests",
-        .args = args,
-        .text = "{\"ok\":false,\"failures\":[{\"name\":\"a.test_x\",\"pkg\":\"a\"," ++
-            "\"path\":\"src/a_test.zig\",\"line\":12}],\"command\":\"./test.sh src test_x\"," ++
-            "\"output\":\"FAIL\"}",
-        .failed = true,
+    }, .{
+        .name = "test_run",
+        .args = "{\"action\":\"command\",\"args\":[\"src\"],\"kind\":\"tests\",\"names\":[]}",
+    }, .{
+        .name = "bash",
+        .args = "{\"command\":\"./test.sh src > /tmp/out/tests-1.txt 2>&1\"}",
+    }, .{
+        .name = "test_run",
+        .args = "{\"action\":\"parse\",\"args\":[\"src\"],\"kind\":\"tests\"}",
+        .text = "{\"ok\":false,\"kind\":\"tests\",\"failed\":1}",
     } };
-    const script = "{\"code\":\"check\"}";
-    const first = [_]Call{.{ .name = "codemode", .args = script, .nested = &failed }};
-    const line = try guide.turn(arena, context, &first, false);
+    const batch = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"x\"}", .nested = &nested }};
+    const line = try guide.turn(arena, context, &batch, false);
     try testing.expectEqual(phase_module.Phase.failed, guide.phase.phase);
-    const failed_head = PREFIX ++ comptime phase_module.TEXT.get(.failed);
-    try testing.expect(std.mem.startsWith(u8, line, failed_head));
-    try testing.expect(std.mem.find(u8, line, phase_module.TEXT.get(.checked)) == null);
-    // The same run passes: the latest result again.
-    const passed = [_]Call{ edit, check, .{
-        .name = "tests",
-        .args = args,
-        .text = "{\"ok\":true,\"failures\":[],\"command\":\"./test.sh src test_x\"," ++
-            "\"output\":\"\"}",
-    } };
-    const second = [_]Call{.{ .name = "codemode", .args = script, .nested = &passed }};
-    _ = try guide.turn(arena, context, &second, false);
-    try testing.expect(guide.phase.phase == .checked or guide.phase.phase == .done);
-}
-
-test "guide: a passing tests{} run covers the changed files only when its command names them" {
-    var guide: Guide = .init(testing.allocator);
-    defer guide.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, ".ymir");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{}" });
-    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena.allocator());
-    const context: Context = .{ .io = testing.io, .cwd = cwd };
-    const write = [_]Call{.{ .name = "write", .args = "{\"path\":\"file.txt\"}" }};
-    // The arguments name the package, but the runner's command does not: a pass, not done.
-    const bare = [_]Call{.{
-        .name = "tests",
-        .args = "{\"packages\":[\".\"]}",
-        .text = "{\"ok\":true,\"failures\":[],\"command\":\"/usr/bin/true\"}",
-    }};
-    const script = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"x\"}", .nested = &bare }};
-    _ = try guide.turn(arena.allocator(), context, &write, false);
-    const passed = try guide.turn(arena.allocator(), context, &script, false);
-    try testing.expectEqualStrings(PREFIX ++ "A verification passed after the last edit of " ++
-        "file.txt. If it covers the request, answer; else run the one that does, once.", passed);
-    try testing.expectEqual(phase_module.Phase.checked, guide.phase.phase);
-    // The command names the folder of file.txt: the pass covers the change.
-    const named = [_]Call{.{
-        .name = "tests",
-        .args = "{\"packages\":[\".\"]}",
-        .text = "{\"ok\":true,\"failures\":[],\"command\":\"go test .\"}",
-    }};
-    const run = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"y\"}", .nested = &named }};
-    _ = try guide.turn(arena.allocator(), context, &write, false);
-    _ = try guide.turn(arena.allocator(), context, &run, false);
-    try testing.expectEqual(phase_module.Phase.done, guide.phase.phase);
+    try testing.expectEqualStrings("tests{packages={\"src\"}}", guide.phase.tests_call);
+    try testing.expectEqualStrings(PREFIX ++ "The verification failed after the edits of " ++
+        "src/a.zig. Next, one call: fix from this output, then rerun the same verification " ++
+        "and the wider one only if it passes:\n<the fix>\nlocal r = steps{{\"tests\", " ++
+        "\"<the project's test command>\"}}\nif not r.ok then text(r) return end\n" ++
+        phase_module.WHY ++ phase_module.WHY_EXPECT ++ ".", line);
 }
 
 test "guide: test_file knows test names and folders" {
@@ -2333,4 +2253,686 @@ test "guide: without the composite and expect pieces the loose line without the 
     try testing.expectEqualStrings("", try off.turn(arena.allocator(), context, &check, false));
     // The effort escalation still reads the batch.
     try testing.expectEqual(effort_escalate.Outcome.failed, off.outcome);
+}
+
+// Reference tests of the phase guide: the fixtures and expected strings of the reference's guide
+// tests, each named by its file and line.
+
+/// A test batch's guide line without its prefix (and without a context block before it).
+fn gc_line(line_in: []const u8) []const u8 {
+    var line = line_in;
+    if (std.mem.startsWith(u8, line, "[ymir context]")) {
+        if (std.mem.find(u8, line, "\n" ++ PREFIX)) |at| line = line[at + 1 ..];
+    }
+    return if (std.mem.startsWith(u8, line, PREFIX)) line[PREFIX.len..] else line;
+}
+
+/// One codemode call `{"code":"check"}` with these nested calls; its guide line without the
+/// prefix.
+fn gc_batch(
+    guide: *Guide,
+    arena: Allocator,
+    context: Context,
+    nested: []const Call,
+) error{OutOfMemory}![]const u8 {
+    var texts = [_][]const u8{""};
+    var with = context;
+    with.results = &texts;
+    const batch = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"check\"}", .nested = nested }};
+    return gc_line(try guide.turn(arena, with, &batch, false));
+}
+
+/// The head of a guide line: the phase TEXT it starts with, or the line.
+fn gc_head(line: []const u8) []const u8 {
+    for (std.enums.values(phase_module.Phase)) |phase| {
+        const head = phase_module.TEXT.get(phase);
+        if (head.len > 0 and std.mem.startsWith(u8, line, head)) return head;
+    }
+    return line;
+}
+
+fn gc_fixture(tmp: *testing.TmpDir, with_checks: bool) !void {
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/a.odin",
+        .data = "package a\n\nx := old_name(1)\n\n\n\ny := other(2)\n\nz := 3\n",
+    });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a_test.odin", .data = "package a\n" });
+    if (with_checks) {
+        try tmp.dir.createDirPath(testing.io, ".ymir");
+        try tmp.dir.writeFile(testing.io, .{
+            .sub_path = ".ymir/checks.json",
+            .data = "{\"runners\":[]}",
+        });
+    }
+}
+
+/// A guide with these pieces; its context in `cwd` (mark{} and revert(m) with the composites).
+fn gc_guide(pieces: outcome_pieces.Pieces) Guide {
+    var guide: Guide = .init(testing.allocator);
+    guide.pieces = pieces;
+    return guide;
+}
+
+fn gc_context(cwd: []const u8, pieces: outcome_pieces.Pieces) Context {
+    return .{ .io = testing.io, .cwd = cwd, .revert = outcome_pieces.revert_on(pieces) };
+}
+
+const GC_EDIT: Call = .{ .name = "edit", .args = "{\"path\":\"src/a.odin\"}" };
+const GC_EDIT_TEST: Call = .{ .name = "edit", .args = "{\"path\":\"src/a_test.odin\"}" };
+const GC_WHY = "\n" ++ phase_module.WHY ++ phase_module.WHY_EXPECT ++ ".";
+const GC_C1 = composite_module.TEXT.get(.c1);
+const GC_C4 = composite_module.TEXT.get(.c4);
+const GC_C7 = composite_module.TEXT.get(.c7);
+const GC_C9 = composite_module.TEXT.get(.c9);
+
+fn gc_check(arena: Allocator, line: u32) error{OutOfMemory}!Call {
+    if (line == 0) return .{ .name = "check", .args = "{\"paths\":[\"src\"]}", .text = "clean" };
+    return .{
+        .name = "check",
+        .args = "{\"paths\":[\"src\"]}",
+        .text = try arena.print("src/a.odin:{d}:5: error: x", .{line}),
+        .failed = true,
+    };
+}
+
+fn has(text: []const u8, part: []const u8) bool {
+    return std.mem.find(u8, text, part) != null;
+}
+
+// reference: src/agent_core/guide_test.odin:113
+test "guide: an MCP call without annotations is a change; read-only and repeated idempotent not" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const schema = types.ToolSchema;
+    const catalog = [_]schema{
+        .{ .name = "mcp__s__plain", .description = "", .schema = "{}", .guide_role = .mcp_write },
+        .{ .name = "mcp__s__look", .description = "", .schema = "{}", .guide_role = .mcp_read },
+        .{ .name = "mcp__s__put", .description = "", .schema = "{}", .guide_role = .mcp_idempotent },
+    };
+    const context: Context = .{ .io = testing.io, .schemas = &catalog };
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const Case = struct { name: []const u8, args: []const u8, kind: phase_module.OpKind };
+    for ([_]Case{
+        .{ .name = "mcp__s__plain", .args = "{}", .kind = .mutation },
+        .{ .name = "mcp__s__plain", .args = "{}", .kind = .mutation },
+        .{ .name = "mcp__s__look", .args = "{}", .kind = .other },
+        .{ .name = "mcp__s__put", .args = "{\"k\":1}", .kind = .mutation },
+        .{ .name = "mcp__s__put", .args = "{\"k\":1}", .kind = .other },
+        .{ .name = "mcp__s__put", .args = "{\"k\":2}", .kind = .mutation },
+    }) |case| {
+        const op = try guide.operation(arena, context, .{ .name = case.name, .args = case.args });
+        try testing.expectEqual(case.kind, op.kind);
+    }
+    const failed = try guide.operation(arena, context, .{
+        .name = "mcp__s__plain",
+        .args = "{}",
+        .failed = true,
+    });
+    try testing.expect(failed.kind == .verify and failed.failed);
+    const read = try guide.operation(arena, context, .{ .name = "read", .args = "{}" });
+    try testing.expectEqual(phase_module.OpKind.other, read.kind);
+}
+
+// reference: src/agent_core/guide_test.odin:288
+test "guide: a script's nested edit counts in its batch; a declared run is done when it names ." {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{\"runners\":[]}" });
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const pieces: outcome_pieces.Pieces = .initOne(.guide);
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    const context = gc_context(cwd, pieces);
+    try testing.expect(guide.pieces.contains(.guide));
+    try guide.begin(testing.io, cwd);
+    const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"a.txt\"}" }};
+    const calls = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"tools.edit{}\"}", .nested = &edit }};
+    const line = try guide.turn(arena, context, &calls, false);
+    try testing.expectEqualStrings(
+        try arena.print("{s}{s}", .{ PREFIX, try guide.phase.line(arena, "") }),
+        line,
+    );
+    try testing.expect(guide.phase.phase == .changed);
+    // tests{} is test_run's command, the bash run, test_run's parse: without a done key, a
+    // declared runner's pass is done when its command names the changed file's folder (a.txt:
+    // ".")
+    for ([_][]const u8{ "./test.sh p", "./test.sh ." }, 0..) |cmd, k| {
+        const nested = [_]Call{
+            .{ .name = "test_run", .args = "{}" },
+            .{ .name = "bash", .args = try arena.print("{{\"command\":\"{s}\"}}", .{cmd}) },
+            .{ .name = "test_run", .args = "{}" },
+        };
+        const run = [_]Call{.{
+            .name = "codemode",
+            .args = "{\"code\":\"tests{packages={'p'}}\"}",
+            .nested = &nested,
+        }};
+        const want = phase_module.TEXT.get(if (k == 0) .checked else .done);
+        const got = try guide.turn(arena, context, &run, false);
+        try testing.expectEqualStrings(want, gc_head(gc_line(got)));
+    }
+}
+
+/// One codemode call with this code and these nested calls; the head of its guide line.
+fn gate_batch(
+    guide: *Guide,
+    arena: Allocator,
+    context: Context,
+    code: []const u8,
+    nested: []const Call,
+) error{OutOfMemory}![]const u8 {
+    const args = try arena.print("{{\"code\":\"{s}\"}}", .{code});
+    const batch = [_]Call{.{ .name = "codemode", .args = args, .nested = nested }};
+    return gc_head(gc_line(try guide.turn(arena, context, &batch, false)));
+}
+
+// reference: src/agent_core/guide_test.odin:325
+test "guide: a gate seen ended with exit 0 is done; a running one verifies nothing" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try tmp.dir.createDirPath(io, ".ymir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{\"runners\":[],\"gate\":[\"make\"]}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try test_git(io, cwd, &.{ "init", "-q" });
+    try test_git(io, cwd, &.{ "add", "-A" });
+    try test_git(io, cwd, &.{ "commit", "-qm", "a" });
+    const pieces: outcome_pieces.Pieces = .initOne(.guide);
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    const context = gc_context(cwd, pieces);
+    try guide.begin(io, cwd);
+    const edit: Call = .{ .name = "edit", .args = "{\"path\":\"a.txt\"}" };
+    const start: Call = .{
+        .name = "bash",
+        .args = "{\"command\":\"echo '@@ymir-gate 1 command - make'\",\"background\":true}",
+    };
+    const wait = "{\"job\":\"j1\",\"wait\":120}";
+    const running: Call = .{
+        .name = "bash",
+        .args = wait,
+        .text = "[job j1 · running · 3 s · whole output: /x]\n",
+    };
+    const ended: Call = .{
+        .name = "bash",
+        .args = wait,
+        .text = "[job j1 · exit 0 · 9 s · whole output: /x]\n",
+    };
+    const failed: Call = .{
+        .name = "bash",
+        .args = wait,
+        .text = "[job j1 · exit 2 · 9 s · whole output: /x]\n",
+        .failed = true,
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "uno\n" });
+    const text = phase_module.TEXT;
+    // Still running: no verification.
+    try testing.expectEqualStrings(text.get(.changed), try gate_batch(
+        &guide,
+        arena,
+        context,
+        "tools.edit{}; gate{}",
+        &.{ edit, start, running },
+    ));
+    try testing.expectEqualStrings(
+        text.get(.failed),
+        try gate_batch(&guide, arena, context, "gate{job='j1'}", &.{failed}),
+    );
+    // The gate's build output.
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.out", .data = "built\n" });
+    try testing.expectEqualStrings(
+        text.get(.done),
+        try gate_batch(&guide, arena, context, "gate{job='j1'}", &.{ended}),
+    );
+    try testing.expect(guide.phase.all_verified);
+    // The next edit: only its file is changed since the last verification.
+    const testdata: Call = .{ .name = "edit", .args = "{\"path\":\"src/p/testdata/x.txt\"}" };
+    try testing.expectEqualStrings(
+        text.get(.changed),
+        try gate_batch(&guide, arena, context, "tools.edit{}", &.{testdata}),
+    );
+    try testing.expectEqual(1, guide.phase.changed.items.len);
+    try testing.expectEqualStrings("src/p/testdata/x.txt", guide.phase.changed.items[0]);
+    try testing.expect(!guide.phase.unknown);
+    // A package's declared run covers its testdata.
+    try testing.expect(guide.phase.covers("./test.sh src/p"));
+    try testing.expect(!guide.phase.covers("./test.sh src/q"));
+}
+
+// reference: src/agent_core/guide_test.odin:367
+test "guide: the line after a change holds the filled one-call template; guide off: no line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var guide = gc_guide(.empty);
+    defer guide.deinit();
+    const script = "{\"code\":\"tools.edit{}\"}";
+    const plain = [_]Call{.{ .name = "codemode", .args = script }};
+    // The piece off: no line.
+    try testing.expectEqualStrings("", try guide.turn(arena, gc_context(cwd, .empty), &plain, false));
+    try testing.expect(!guide.mutated);
+    const tpl: outcome_pieces.Pieces = .initMany(&.{ .guide, .tpl });
+    guide.pieces = tpl;
+    try guide.begin(testing.io, cwd);
+    // The first firing.
+    try testing.expectEqualStrings(
+        PREFIX ++ comptime phase_module.TEXT.get(.explore),
+        try guide.turn(arena, gc_context(cwd, tpl), &plain, false),
+    );
+    const edit_a = [_]Call{.{ .name = "edit", .args = "{\"path\":\"a.txt\"}" }};
+    var line = try guide.turn(arena, gc_context(cwd, tpl), &.{.{
+        .name = "codemode",
+        .args = script,
+        .nested = &edit_a,
+    }}, false);
+    try testing.expectStringStartsWith(line, PREFIX ++
+        "Changed since the last verification: a.txt. Next, one call");
+    try testing.expect(has(line, "\nlocal r = steps{{\"tests\", \"<the project's test command>\"}}" ++
+        "\nif not r.ok then text(r); text(tools.read{path=\"a.txt\", " ++
+        "offset=<first failing line - 5>, limit=11}) end\n"));
+    try testing.expect(has(line, phase_module.WHY ++ ".") and !has(line, phase_module.WHY_EXPECT));
+    const full: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .composite });
+    guide.pieces = full;
+    const edit_b = [_]Call{.{ .name = "edit", .args = "{\"path\":\"b.txt\"}" }};
+    line = try guide.turn(arena, gc_context(cwd, full), &.{.{
+        .name = "codemode",
+        .args = script,
+        .nested = &edit_b,
+    }}, false);
+    try testing.expectStringStartsWith(line, PREFIX ++
+        "Changed since the last verification: a.txt, b.txt.");
+    try testing.expect(has(line, phase_module.WHY_EXPECT ++ "."));
+}
+
+// reference: src/agent_core/guide_test.odin:512
+test "guide: C1 at a failed compile check, once per check; the same place again is the hard step" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try gc_fixture(&tmp, false);
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const pieces: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .composite });
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    const context = gc_context(cwd, pieces);
+    var line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, try gc_check(arena, 3) });
+    try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
+        "src/a.odin. " ++ GC_C1 ++ "\nlocal p = \"src/a.odin\"\nlocal m = mark{}\n" ++
+        "tools.edit{path=p, oldText=[=[x := old_name(1)]=], newText=[=[<the fix>]=]}\n" ++
+        "local ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
+        "text(tools.read{path=p, offset=1, limit=11}); revert(m) return end\n" ++
+        "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
+        "if not r.ok then text(r) end" ++ GC_WHY, line);
+    // C1 shown for this check; a check gets no C4.
+    line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, try gc_check(arena, 7) });
+    try testing.expect(has(line, "fix from this output") and !has(line, GC_C1) and
+        !has(line, GC_C4));
+    // The same place again.
+    try testing.expectEqualStrings(
+        phase_module.TEXT.get(.hard),
+        try gc_batch(&guide, arena, context, &.{ GC_EDIT, try gc_check(arena, 7) }),
+    );
+    try testing.expectEqual(1, guide.phase.shown.items.len);
+    // Composite off: the loose line.
+    const loose = outcome_pieces.DEFAULT.differenceWith(.initOne(.composite));
+    var off = gc_guide(loose);
+    defer off.deinit();
+    line = try gc_batch(&off, arena, gc_context(cwd, loose), &.{ GC_EDIT, try gc_check(arena, 3) });
+    try testing.expect(has(line, "fix from this output") and !has(line, GC_C1));
+    try testing.expectEqual(0, off.phase.shown.items.len);
+}
+
+// reference: src/agent_core/guide_test.odin:535
+test "guide: C1 fills one edits entry with near= per failing line of the file the check names" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try gc_fixture(&tmp, false);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/b.odin", .data = "package a\n\nw := 1\n" });
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const pieces: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .near, .composite });
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    const failed: Call = .{
+        .name = "check",
+        .args = "{\"paths\":[\"src\"]}",
+        .text = "src/a.odin:3:5: error: x\nsrc/a.odin:3:9: error: x2\nsrc/b.odin:3:1: error: w\n" ++
+            "src/a.odin:9:1: error: z\n\nSource at the failures:\nsrc/a.odin:5-9\n     5\t\n",
+        .failed = true,
+    };
+    const line = try gc_batch(&guide, arena, gc_context(cwd, pieces), &.{ GC_EDIT, failed });
+    try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
+        "src/a.odin. " ++ GC_C1 ++ "\nlocal p = \"src/a.odin\"\nlocal m = mark{}\n" ++
+        "tools.edit{path=p, edits={\n" ++
+        "  {oldText=[=[x := old_name(1)]=], newText=[=[<the fix>]=], near=3},\n" ++
+        "  {oldText=[=[z := 3]=], newText=[=[<the fix>]=], near=9}}}\n" ++
+        "local ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
+        "text(tools.read{path=p, offset=1, limit=14}); revert(m) return end\n" ++
+        "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
+        "if not r.ok then text(r) end" ++ GC_WHY, line);
+    try testing.expectEqualStrings("src/a.odin:3\nsrc/a.odin:9", guide.phase.fail_locs);
+}
+
+// reference: src/agent_core/guide_test.odin:554
+test "guide: C7 after a passing check when no edit is pending, once a session; after done's line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try gc_fixture(&tmp, true);
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const pieces: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .composite });
+    const context = gc_context(cwd, pieces);
+    const verifies = "Next, one call that verifies";
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    var line = try gc_batch(&guide, arena, context, &.{GC_EDIT});
+    try testing.expect(has(line, verifies) and !has(line, GC_C9));
+    try guide.phase.set(&guide.phase.done_call, "tests{packages={\"src\"}, names={\"test_x\"}}");
+    // Mid-implementation: the batch edited a code file.
+    line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, try gc_check(arena, 0) });
+    try testing.expect(guide.phase.signal == .compile_pass and has(line, verifies) and
+        !has(line, GC_C7));
+    // A check-only batch after the edits.
+    line = try gc_batch(&guide, arena, context, &.{try gc_check(arena, 0)});
+    try testing.expectEqualStrings("Changed since the last verification: src/a.odin. " ++ GC_C7 ++
+        "\nlocal r = tests{packages={\"src\"}, names={\"test_x\"}}\ntext(r)\n" ++
+        "if r.ok then text(tests{packages={\"src\"}}) end" ++ GC_WHY, line);
+    line = try gc_batch(&guide, arena, context, &.{try gc_check(arena, 0)});
+    try testing.expect(has(line, verifies) and !has(line, GC_C7));
+    // Another check.
+    const lib: Call = .{ .name = "check", .args = "{\"paths\":[\"lib\"]}", .text = "clean" };
+    line = try gc_batch(&guide, arena, context, &.{lib});
+    try testing.expect(guide.phase.signal == .compile_pass and !has(line, GC_C7));
+    // An edit of a test file with the check: C7 in the same batch; the named tests run the
+    // changed package whole: no wider step.
+    var whole = gc_guide(pieces);
+    defer whole.deinit();
+    try whole.phase.set(&whole.phase.done_call, "tests{packages={\"src\", \"lib\"}}");
+    line = try gc_batch(&whole, arena, context, &.{ GC_EDIT_TEST, try gc_check(arena, 0) });
+    try testing.expectStringEndsWith(line, "\nlocal r = tests{packages={\"src\", \"lib\"}}\n" ++
+        "text(r)" ++ GC_WHY);
+    // The done key is the check: the done line, then C7.
+    var done = gc_guide(pieces);
+    defer done.deinit();
+    try done.phase.set(&done.phase.done_key, "check");
+    try done.phase.set(&done.phase.done_call, "check{paths={\"src\"}}");
+    line = try gc_batch(&done, arena, context, &.{ GC_EDIT, try gc_check(arena, 0) });
+    try testing.expectEqual(phase_module.Phase.done, done.phase.phase);
+    try testing.expectEqualStrings("Done: check{paths={\"src\"}} passed after the last edit of " ++
+        "src/a.odin. Next: the steps the request still asks for, then answer; a wider run " ++
+        "repeats a passed check and costs a round trip.\n" ++ GC_C7 ++
+        "\nlocal r = tests{<the tests that cover the changed files>}\ntext(r)\n" ++
+        "if r.ok then text(tests{packages={\"src\"}}) end", line);
+}
+
+// reference: src/agent_core/guide_test.odin:646
+test "guide: C9 when every changed file is a test file and no tests ran; once; with expect only" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try gc_fixture(&tmp, true);
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const pieces: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .composite });
+    const context = gc_context(cwd, pieces);
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    var line = try gc_batch(&guide, arena, context, &.{GC_EDIT_TEST});
+    try testing.expectEqualStrings("Changed since the last verification: src/a_test.odin. " ++
+        GC_C9 ++ "\ntests{packages={\"src\"}, names={\"<the new test>\"}, expect=\"fail\"}\n" ++
+        "tools.edit{path=\"<the file with the bug>\", oldText=[=[<the buggy lines>]=], " ++
+        "newText=[=[<the fix>]=]}\ntext(tests{packages={\"src\"}, names={\"<the new test>\"}})" ++
+        GC_WHY, line);
+    line = try gc_batch(&guide, arena, context, &.{GC_EDIT_TEST});
+    try testing.expect(has(line, "Next, one call that verifies") and !has(line, GC_C9));
+    var named = gc_guide(pieces);
+    defer named.deinit();
+    try named.phase.set(&named.phase.done_call, "tests{packages={\"src\"}, names={\"test_new\"}}");
+    line = try gc_batch(&named, arena, context, &.{GC_EDIT_TEST});
+    try testing.expect(has(line, "\ntests{packages={\"src\"}, names={\"test_new\"}, " ++
+        "expect=\"fail\"}\n") and has(line, "\ntext(tests{packages={\"src\"}, " ++
+        "names={\"test_new\"}})\n"));
+    // Expect off.
+    const no_expect: outcome_pieces.Pieces = .initMany(&.{ .guide, .composite });
+    var bare = gc_guide(no_expect);
+    defer bare.deinit();
+    line = try gc_batch(&bare, arena, gc_context(cwd, no_expect), &.{GC_EDIT_TEST});
+    try testing.expect(!has(line, GC_C9));
+    // A non-test file changed.
+    var mixed = gc_guide(pieces);
+    defer mixed.deinit();
+    line = try gc_batch(&mixed, arena, context, &.{ GC_EDIT, GC_EDIT_TEST });
+    try testing.expect(!has(line, GC_C9));
+    for ([_][]const u8{ "src/a_test.odin", "test_a.py", "a.test.ts", "tests/x.c", "src/spec/x.rb" }) |path|
+        try testing.expect(test_file(path));
+    for ([_][]const u8{ "src/a.odin", "src/latest.go", "contest/a.c" }) |path|
+        try testing.expect(!test_file(path));
+}
+
+// reference: src/agent_core/guide_test.odin:719
+test "guide: C1 in a kept run's resume line; the guide line is its head alone; resume off: C1" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try gc_fixture(&tmp, false);
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const report = "check failed\nresume: run r2 kept (s2's outcome stopped it before s3). If a " ++
+        "fix lets s3-s4 run unchanged: one call resume{run=\"r2\", code=[[...]]} runs your " ++
+        "code, then s3-s4 with the kept locals; s1-s2 do not run again and their effects stay. " ++
+        "Repeat s2 in the code when it checks the fix. If s3-s4 must change, send a whole " ++
+        "script that does not repeat s1-s2. A script that only reads keeps the run; one with " ++
+        "effects drops it.\nresume{run=\"r2\", code=[[check{paths={\"src\"}}]]}\nnot_run[2]";
+    for ([_]bool{ true, false }) |on| {
+        const base: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .composite });
+        const pieces = if (on) base.unionWith(.initOne(.@"resume")) else base;
+        var guide = gc_guide(pieces);
+        defer guide.deinit();
+        var texts = [_][]const u8{report};
+        var context = gc_context(cwd, pieces);
+        context.results = &texts;
+        const nested = [_]Call{ GC_EDIT, try gc_check(arena, 3) };
+        const line = try guide.turn(arena, context, &.{.{
+            .name = "codemode",
+            .args = "{\"code\":\"check\"}",
+            .nested = &nested,
+        }}, false);
+        try testing.expectEqual(1, guide.phase.shown.items.len);
+        if (!on) {
+            try testing.expect(has(line, GC_C1));
+            try testing.expectEqualStrings(report, texts[0]);
+            continue;
+        }
+        try testing.expectEqualStrings(PREFIX ++ "The verification failed at src/a.odin:3 after " ++
+            "the edits of src/a.odin.", line);
+        try testing.expect(has(texts[0], "resume: run r2 kept (the failed check at s2 stopped " ++
+            "it before s3). If the fix changes only the lines the check names:"));
+        try testing.expect(has(texts[0], "\nresume{run=\"r2\", code=[[do\nlocal m = mark{}\n" ++
+            "tools.edit{path=\"src/a.odin\", oldText=[=[x := old_name(1)]=], " ++
+            "newText=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\n" ++
+            "if not ok then text(rep); text(tools.read{path=\"src/a.odin\", offset=1, " ++
+            "limit=11}); revert(m); return end\nend]]}\nnot_run[2]"));
+        try testing.expect(!has(texts[0], "Repeat s2"));
+    }
+}
+
+// reference: src/agent_core/guide_test.odin:750
+test "guide: a write outside the checkout is no change; a hidden pipe pass is no verification" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const context: Context = .{ .io = testing.io, .cwd = cwd };
+    const other = try guide.operation(arena, context, .{
+        .name = "write",
+        .args = "{\"path\":\"/elsewhere/out.jsonl\"}",
+    });
+    try testing.expectEqual(phase_module.OpKind.other, other.kind);
+    const inside = try guide.operation(arena, context, .{
+        .name = "write",
+        .args = try arena.print("{{\"path\":\"{s}/src/a.odin\"}}", .{cwd}),
+    });
+    try testing.expectEqualStrings("src/a.odin", inside.path);
+    const Case = struct { command: []const u8, failed: bool, kind: phase_module.OpKind };
+    for ([_]Case{
+        .{ .command = "./test.sh src | head", .failed = false, .kind = .other },
+        .{ .command = "./test.sh src | head", .failed = true, .kind = .verify },
+        .{ .command = "set -o pipefail; ./test.sh src | head", .failed = false, .kind = .verify },
+        .{ .command = "./build.sh || exit 1", .failed = false, .kind = .verify },
+        .{ .command = "grep -E 'a|b' src/a.odin", .failed = false, .kind = .verify },
+    }) |case| {
+        var args: Writer.Allocating = .init(arena);
+        std.json.Stringify.value(.{ .command = case.command }, .{}, &args.writer) catch
+            return error.OutOfMemory;
+        const op = try guide.operation(arena, context, .{
+            .name = "bash",
+            .args = args.written(),
+            .failed = case.failed,
+        });
+        try testing.expectEqual(case.kind, op.kind);
+    }
+}
+
+/// tests{} in the reference record: test_run's command action, the bash run, test_run's parse
+/// action with the report.
+fn gc_run(arena: Allocator, name: []const u8, at: u32, outside: bool) error{OutOfMemory}![3]Call {
+    const frames = if (outside)
+        "[{\"path\":\"src/a_test.odin\",\"line\":12,\"symbol\":\"test_x\"}," ++
+            "{\"path\":\"src/a.odin\",\"line\":3,\"symbol\":\"old_name\"}]"
+    else
+        "[{\"path\":\"src/a_test.odin\",\"line\":12,\"symbol\":\"test_y\"}]";
+    return .{ .{
+        .name = "test_run",
+        .args = try arena.print("{{\"action\":\"command\",\"kind\":\"tests\",\"args\":[\"src\"]," ++
+            "\"names\":[\"{s}\"]}}", .{name}),
+        .text = "{}",
+    }, .{
+        .name = "bash",
+        .args = try arena.print("{{\"command\":\"./test.sh src {s}\"}}", .{name}),
+        .text = try arena.print("src/a.odin:{d}: FAIL", .{at}),
+        .failed = true,
+    }, .{
+        .name = "test_run",
+        .args = "{\"action\":\"parse\",\"kind\":\"tests\",\"log\":\"l\"}",
+        .text = try arena.print("{{\"ok\":false,\"failures\":[{{\"name\":\"a.{s}\"," ++
+            "\"pkg\":\"a\",\"path\":\"src/a_test.odin\",\"line\":12,\"frames\":{s}}}]}}", .{ name, frames }),
+    } };
+}
+
+// reference: src/agent_core/guide_test.odin:592
+test "guide: C2 at a failed test; C4 when the same test fails again after a fix in the file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try gc_fixture(&tmp, true);
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const pieces: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .composite });
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    const context = gc_context(cwd, pieces);
+    var x = try gc_run(arena, "test_x", 3, true);
+    var line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, x[0], x[1], x[2] });
+    try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
+        "src/a.odin. " ++ (comptime composite_module.TEXT.get(.c2)) ++
+        "\ntext(tools.read{path=\"src/a_test.odin\", offset=7, limit=11})\n" ++
+        "text(tools.read{path=\"src/a.odin\", symbol=\"old_" ++
+        "name\"})\ntext(tools.grep{pattern=[=[<the asserted name>]=], path=\"src\", context=3})" ++
+        GC_WHY, line);
+    try testing.expectEqualStrings(
+        "tests{packages={\"src\"}, names={\"test_x\"}}",
+        guide.phase.tests_call,
+    );
+    // The same test after a fix, at another line of the file.
+    x = try gc_run(arena, "test_x", 7, true);
+    line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, x[0], x[1], x[2] });
+    try testing.expectEqualStrings("The verification failed at src/a.odin:7 after the edits of " ++
+        "src/a.odin. " ++ GC_C4 ++ "\nlocal p, old = \"src/a.odin\", " ++
+        "[=[<the lines to replace>]=]\nfor i, new in ipairs{[=[<fix A>]=], [=[<fix B>]=]} do\n" ++
+        "  local m = mark{}\n  " ++
+        "tools.edit{path=p, oldText=old, newText=new}\n  local r = tests{packages={\"src\"}, " ++
+        "names={\"test_x\"}}\n  if r.ok then text(\"kept fix \" .. i) break end\n  text(r); " ++
+        "revert(m)\nend" ++ GC_WHY, line);
+    // C4 shown for this file, C2 for this test: the loose line.
+    x = try gc_run(arena, "test_x", 9, true);
+    line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, x[0], x[1], x[2] });
+    const c2 = composite_module.TEXT.get(.c2);
+    try testing.expect(has(line, "fix from this output") and !has(line, c2) and !has(line, GC_C4));
+    // Every frame in the test file.
+    const y = try gc_run(arena, "test_y", 3, false);
+    line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, y[0], y[1], y[2] });
+    try testing.expect(has(line, "fix from this output") and !has(line, c2));
+    try testing.expectEqual(2, guide.phase.shown.items.len);
+}
+
+// reference: src/agent_core/guide_test.odin:625
+test "guide: a passed check, then a tests{} report that failed: the latest verification failed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try gc_fixture(&tmp, true);
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const pieces: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .composite });
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    const context = gc_context(cwd, pieces);
+    const cmd: Call = .{
+        .name = "test_run",
+        .args = "{\"action\":\"command\",\"kind\":\"tests\",\"args\":[\"src\"]," ++
+            "\"names\":[\"test_x\"]}",
+        .text = "{}",
+    };
+    const run: Call = .{
+        .name = "bash",
+        .args = "{\"command\":\"./test.sh src test_x\"}",
+        .text = "FAIL",
+    };
+    var rep: Call = .{
+        .name = "test_run",
+        .args = "{\"action\":\"parse\",\"kind\":\"tests\",\"log\":\"l\"}",
+        .text = "{\"ok\":false,\"failures\":[{\"name\":\"a.test_x\",\"pkg\":\"a\"," ++
+            "\"path\":\"src/a_test.odin\",\"line\":12}]}",
+    };
+    const check = try gc_check(arena, 0);
+    var line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, check, cmd, run, rep });
+    try testing.expectEqual(phase_module.Phase.failed, guide.phase.phase);
+    const text = phase_module.TEXT;
+    try testing.expect(std.mem.startsWith(u8, line, text.get(.failed)) and
+        !has(line, text.get(.checked)));
+    // The same run passes: the latest result again.
+    rep.text = "{\"ok\":true}";
+    line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, check, cmd, run, rep });
+    try testing.expect(guide.phase.phase == .checked or guide.phase.phase == .done);
 }
