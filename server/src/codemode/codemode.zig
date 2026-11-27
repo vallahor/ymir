@@ -4470,8 +4470,8 @@ fn detail_object(arena: Allocator, text: []const u8) Allocator.Error!std.json.Va
 fn worker_wait_row(ev: *Eval, runner: *Runner, id: []const u8, got: std.json.ObjectMap, text: []const u8) LuaFailure!std.json.Value {
     const arena = ev.arena;
     var row: std.json.ObjectMap = .empty;
-    const run = got.get("run") orelse std.json.Value{ .string = id };
-    try row.put(arena, "id", run);
+    const run_id = got.get("run") orelse std.json.Value{ .string = id };
+    try row.put(arena, "id", run_id);
     try row.put(arena, "text", .{ .string = text });
     for ([_][]const u8{ "phase", "reason", "next", "since", "verdict", "verdict_by" }) |key| {
         const val = got.get(key) orelse continue;
@@ -4486,7 +4486,7 @@ fn worker_wait_row(ev: *Eval, runner: *Runner, id: []const u8, got: std.json.Obj
             const report = if (std.mem.cut(u8, text, "\n\n")) |parts| parts[1] else "";
             try row.put(arena, "report", .{ .string = report });
             if (runner.catalog.find("worker_look")) |tool| {
-                const args = try std.json.Stringify.valueAlloc(arena, .{ .action = "result", .id = run }, .{});
+                const args = try std.json.Stringify.valueAlloc(arena, .{ .action = "result", .id = run_id }, .{});
                 const result = try nested_call(ev, runner, .{ .other = "worker_look" }, args, false, tool.effect, .any);
                 if (!result.failed) {
                     const look = try detail_object(arena, result.text);

@@ -820,12 +820,14 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
     if (parsed.offset) |offset| {
         // reference: src/native_eval/native_eval_test.odin:102
         if (std.mem.eql(u8, path, "l.txt")) return if (offset == 1) .{
+            .text = "x\r\ny",
             .details_json = "{\"content\":\"x\\r\\ny\",\"next\":3,\"next_byte\":9}",
-        } else .{ .details_json = "{\"content\":\"z\"}" };
+        } else .{ .text = "z", .details_json = "{\"content\":\"z\"}" };
         if (std.mem.eql(u8, path, "j.jsonl")) return if (offset == 1) .{
+            .text = "{\"a\":1}\n \t\r\n[2,3]",
             .details_json = "{\"content\":\"{\\\"a\\\":1}\\n \\t\\r\\n[2,3]\"," ++
                 "\"next\":4,\"next_byte\":20}",
-        } else .{ .details_json = "{\"content\":\"not json\"}" };
+        } else .{ .text = "not json", .details_json = "{\"content\":\"not json\"}" };
         return page(arena, path, content, offset, parsed.byte orelse 0, parsed.limit);
     }
     const details = std.json.Stringify.valueAlloc(
