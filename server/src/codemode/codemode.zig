@@ -3005,7 +3005,7 @@ fn begin_nested(
         .helper_query = target == .builtin and target.builtin == .bash and
             switch (runner.bash_purpose) {
                 .git_query => true,
-                .tool, .test_runner => false,
+                .tool, .test_runner, .refs_scan => false,
             },
         .change = change,
         .untimed_from = untimed_from,
@@ -3537,7 +3537,7 @@ const Link = struct {
         return .{ .content = details.content };
     }
 
-    /// One raw page: the whole lines from line `first` (`byte` > 0: where that line starts).
+    /// Consume the page details, not the internal read text with its continuation header.
     fn read_page(
         link: *Link,
         arena: Allocator,
@@ -4693,7 +4693,7 @@ fn start_catalog(
     if (runner.options.spec) |link| {
         try SpecTests.note_call(link, arena, name, args_json, runner.bash_purpose);
     }
-    if (!runner.effect_ran) {
+    if (!runner.effect_ran and runner.bash_purpose != .refs_scan) {
         for (runner.options.prefetched) |*call| {
             if (call.used or !std.mem.eql(u8, call.name, name)) continue;
             if (!try same_args(arena, call.args_json, args_json)) continue;

@@ -622,3 +622,61 @@ test "fold outline: cut the older file at the cap" {
     const got = try render(&trees, arena, arena, cwd, order, row.len, .{ .gate = &gate });
     try testing.expectEqualStrings(HEAD ++ "\n" ++ row ++ "not shown (cap): a.zig", got);
 }
+const REFERENCE_PYTHON = "class Store:\n    def get(self, key):\n        return key\n\n" ++
+    "def load(path):\n    return Store()\n";
+const REFERENCE_TYPESCRIPT = "export function run(n: number): number {\n  return n * 2\n}\n";
+
+// reference: src/agent_core/fold_outline_test.odin:105
+test "fold reference: cap the outline and recover the paths in order" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock: @import("../clock.zig").FakeClock = .{};
+    const Policy = @import("../policy/layers.zig").Policy;
+    var gate: @import("../policy/gate.zig") = .init(
+        testing.allocator,
+        io,
+        try Policy.load(testing.allocator, &.{}, .{ .workspace = cwd, .project = cwd }),
+        .main,
+        clock.clock(),
+    );
+    defer gate.deinit();
+    const access: files.Access = .{ .gate = &gate };
+    var trees: TreeFinder = .{ .io = io };
+    defer trees.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.py", .data = REFERENCE_PYTHON });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.ts", .data = REFERENCE_TYPESCRIPT });
+    const paths = &.{ "b.py", "c.ts" };
+    const full = try render(&trees, arena, arena, cwd, paths, BODY_BUDGET_BYTES, access);
+    const ts_outline = "\nc.ts: 1 definitions (typescript)\n  1-3  function run()";
+    const head = "Outline of the files you edited (signatures, line ranges; " ++
+        "read a body with read{path, offset, limit}):";
+    const small = try render(&trees, arena, arena, cwd, paths, 30 * 4, access);
+    try testing.expectEqualStrings(head ++ ts_outline ++
+        "\nb.py: 2 definitions (python)\n  1-3  class Store\n  5-6  def load", small);
+    const tiny = try render(&trees, arena, arena, cwd, paths, 25 * 4, access);
+    try testing.expectEqualStrings(head ++ ts_outline ++ "\nnot shown (cap): b.py", tiny);
+    const missing = &.{ "missing.odin", "x.txt" };
+    try testing.expectEqualStrings("", try render(
+        &trees,
+        arena,
+        arena,
+        cwd,
+        missing,
+        BODY_BUDGET_BYTES,
+        access,
+    ));
+    for ([_][]const u8{ full, tiny }) |block| {
+        const cut = try outline_cut(arena, try arena.print("before\n\n{s}\n\nafter", .{block}));
+        try testing.expectEqualStrings("before\n\nafter", cut.rest);
+        try testing.expectEqualStrings("b.py,c.ts", try mem.join(arena, ",", cut.paths));
+    }
+    var merged: std.array_hash_map.String(void) = .empty;
+    for ([_][]const u8{ "x", "b.py" }) |path| try remember(arena, &merged, path);
+    for ([_][]const u8{ "b.py", "y" }) |path| try remember(arena, &merged, path);
+    try testing.expectEqualStrings("x,b.py,y", try mem.join(arena, ",", merged.keys()));
+}
