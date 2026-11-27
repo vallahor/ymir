@@ -629,6 +629,35 @@ fn changed_state(arena: Allocator, paths: []const []const u8) !State {
     return state;
 }
 
+// no reference test: `git grep -n 'near=' a0301b53d -- src/agent_core/guide_test.odin`
+// finds only the test at line 535, which has no repeated line text at two failing lines.
+test "guide composite: C1 near gives each edits entry near=LINE and keeps a repeated line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "src/a.zig", .data = "const a = 1;\nconst b = x;\nconst b = x;\n" },
+    );
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var state = try changed_state(arena, &.{"src/a.zig"});
+    defer state.deinit();
+    try state.set(&state.fail_locs, "src/a.zig:2\nsrc/a.zig:3");
+    const near = try c1_fill(&state, arena, .{ .io = testing.io, .cwd = cwd, .near = true });
+    try testing.expectEqualStrings("edits={\n  {oldText=[=[const b = x;]=], newText=[=[<the " ++
+        "fix>]=], near=2},\n  {oldText=[=[const b = x;]=], newText=[=[<the fix>]=], " ++
+        "near=3}}", near.edit);
+    // Without near the repeated line is left out: one oldText.
+    const plain = try c1_fill(&state, arena, .{ .io = testing.io, .cwd = cwd });
+    try testing.expectEqualStrings(
+        "oldText=[=[const b = x;]=], newText=[=[<the fix>]=]",
+        plain.edit,
+    );
+}
+
 test "guide composite: C1 fills the failing lines of a failed check, once, and needs revert" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

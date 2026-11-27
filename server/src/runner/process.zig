@@ -748,7 +748,7 @@ pub fn run(
         .stack = &loaded.stack,
         .spill_dir = try spill_module.session_folder(
             arena,
-            try spill_module.root_of(arena, io, tmp),
+            try spill_module.root_of(arena, io, init.environ_map, tmp),
             session_id,
         ),
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
