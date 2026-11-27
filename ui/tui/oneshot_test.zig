@@ -433,6 +433,8 @@ test "oneshot: a turn that fails exits 1 with the provider's error on stderr" {
     try testing.expect(std.mem.find(u8, json.out, "boom") != null);
 }
 
+// no reference test: git grep -n "max-cost\|over_cap" a0301b53d -- src tools
+// nearest: src/one_shot/one_shot_test.odin:148-165 (unit, over_cap); tools/one_shot_check.sh:107-110
 test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // Each model call asks for the same tool call and costs US$ 0.6: the turn never ends by
@@ -458,7 +460,12 @@ test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
     const result = parsed.value.object;
     try testing.expectEqualStrings("cost_cap", result.get("status").?.string);
     try testing.expect(result.get("is_error").?.bool);
-    try testing.expect(result.get("cost").?.float >= 1.0);
+    const cost: f64 = switch (result.get("cost") orelse return error.MissingCost) {
+        .integer => |amount| @floatFromInt(amount),
+        .float => |amount| amount,
+        .null, .bool, .number_string, .string, .array, .object => return error.InvalidCost,
+    };
+    try testing.expect(cost >= 1.0);
     const cap_note = "the one-shot run reached its cost cap (--max-cost)";
     try testing.expect(std.mem.startsWith(u8, result.get("error").?.string, cap_note));
     // The interrupt ended the turn: one turn, not a run to the end of the clock.
