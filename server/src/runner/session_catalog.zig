@@ -4305,6 +4305,50 @@ fn reference_success(result: tools_module.Result, expected: []const u8) !void {
     try reference_contains(result.text, expected);
     try testing.expect(!result.is_error);
 }
+// reference: src/agent_core/code_outline_test.odin:100
+test "codemode reference: where groups hits and rejects a literal before calls run" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/a.odin", "package a\n\n// no such file here\n" ++
+        "open_it :: proc() -> string {\n\treturn \"no such file\"\n}\n");
+    try project.write("src/b.py", "class Store:\n    def load(self):\n" ++
+        "        raise IOError('no such file')\n\nMSG = 'no such file'\n");
+    try project.write("src/notes.txt", "no such file\n");
+    try project.start();
+    defer project.session.deinit();
+    const grouped = try project.run("cm-where", "local r=where{text=\"no such file\", " ++
+        "path=\"src\"}; text(r); for _,it in ipairs(r.items) do " ++
+        "text(fmt(\"#%s %s %s %d-%d %s\", it.path, it.name, it.kind, it.first, it.last, " ++
+        "table.concat(it.lines, \",\"))) end; text(fmt(\"#outside %d\", #r.outside))", true);
+    for ([_][]const u8{
+        "where \"no such file\": 5 hits in 2 definitions (tree-sitter), 3 outside any\n",
+        "open_it (function) src/a.odin:4-6\n  hits at line 5\n" ++
+            "     4\topen_it :: proc() -> string {\n",
+        "Store.load (method) src/b.py:2-3\n  hits at line 3\n",
+        "outside any definition:\n",
+        "src/a.odin:3: // no such file here",
+        "src/b.py:5: MSG = 'no such file'",
+        "src/notes.txt:1: no such file",
+        "#src/a.odin open_it function 4-6 5",
+        "#src/b.py Store.load method 2-3 3",
+        "#outside 3",
+    }) |want| try reference_success(grouped, want);
+    const cap_script = "text(where{text=\"o\", path=\"src\", max=1})";
+    const capped = try project.run("cm-where", cap_script, true);
+    try reference_success(capped, "more definitions (max= or path= narrows");
+    const literal = try project.run("cm-where", "text(where{text=\"zzz nothing\"}); where{}", true);
+    try testing.expect(literal.is_error);
+    try reference_contains(literal.text, ":1:34: where: text is required");
+    try reference_contains(literal.text, "no code ran");
+    try testing.expect(std.mem.find(u8, literal.text, "No matches") == null);
+    const dynamic_script = "local none = {}; text(where{text=\"zzz nothing\"}); where(none)";
+    const dynamic = try project.run("cm-where", dynamic_script, true);
+    try testing.expect(dynamic.is_error);
+    try reference_contains(dynamic.text, "No matches");
+    try reference_contains(dynamic.text, "where: text is required");
+}
+
 fn reference_finite_corpus(index: ?usize) !void {
     const cases = [_]struct { code: []const u8, edited: bool = false }{
         .{ .code = "local a=tools.read{path='input.txt'}; " ++
