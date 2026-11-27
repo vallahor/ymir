@@ -218,6 +218,27 @@ test "codemode files: require uses the installed io and os tables without reads"
 }
 
 const RULES = [_]Rule{
+    // reference: src/native_eval/cm_lua_test.odin:64-70
+    .{
+        .name = "claim",
+        .has = "busy",
+        .text = "busy: src/busy.odin held by w1; a mail comes when granted",
+        .details = "{\"outcome\":\"Busy\",\"count\":1}",
+    },
+    .{ .name = "claim", .has = "closed", .text = "the claim store is closed" },
+    .{
+        .name = "claim",
+        .has = "",
+        .text = "src/a: granted",
+        .details = "{\"outcome\":\"Granted\",\"count\":0}",
+    },
+    .{
+        .name = "check",
+        .has = "src/bad.odin",
+        .text = "src/bad.odin:1:2: [in proc f] error: x",
+        .details = "{\"outcome\":\"Diagnostics\",\"count\":1}",
+        .failed = true,
+    },
     .{
         .name = "git_state",
         .has = "cut-preview",
@@ -4620,63 +4641,98 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
     }
 }
 
-test "codemode helpers: claim sends its paths through the coordination interface" {
-    const Want = struct { source: []const u8, text: []const u8, seen: []const u8 };
-    const cases = [_]Want{
-        // a string or a list is paths; paths= a string is a list of one
+const CLAIM_FIXTURE_TOOLS = TOOLS ++ [_]Tool{
+    .{ .name = "claim", .description = "", .schema_json = "{}", .effect = .write },
+    .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
+};
+
+// reference: src/native_eval/cm_lua_test.odin:519-526,531-534
+test "codemode helpers: claim follows the nested host result" {
+    const cases = [_]struct {
+        source: []const u8,
+        failed: bool,
+        text: []const u8,
+        claim_call: []const u8,
+    }{
         .{
-            .source = "return tostring(claim('a'))",
-            .text = "true",
-            .seen = "claim {\"paths\":[\"a\"]}",
+            .source = "claim{paths={'src/busy.odin'}}; " ++
+                "tools.write{path='src/busy.odin',content='x'}",
+            .failed = true,
+            .text = "busy: src/busy.odin held by w1; a mail comes when granted",
+            .claim_call = "claim {\"action\":\"claim\",\"paths\":[\"src/busy.odin\"]}\n",
         },
         .{
-            .source = "return tostring(claim{'a', 'b'})",
-            .text = "true",
-            .seen = "claim {\"paths\":[\"a\",\"b\"]}",
-        },
-        .{
-            .source = "return tostring(claim{paths='a', priority=1})",
-            .text = "true",
-            .seen = "claim {\"paths\":[\"a\"],\"priority\":1}",
-        },
-        // busy: only the busy lines raise
-        .{
-            .source = "return select(2, pcall(claim, {paths={'busy'}}))",
-            .text = "busy: a held by w1\nbusy: b held by w2",
-            .seen = "claim {\"paths\":[\"busy\"]}",
-        },
-        // not granted and no busy line: the text raises
-        .{
-            .source = "return select(2, pcall(claim, {paths={'closed'}}))",
-            .text = "[string \"codemode\"]:1: the claim store is closed",
-            .seen = "claim {\"paths\":[\"closed\"]}",
-        },
-        // no paths: the usage, and no call
-        .{ .source = "return select(2, pcall(claim, 5))", .text = helpers.CLAIM_USAGE, .seen = "" },
-        .{
-            .source = "return select(2, pcall(claim, {}))",
-            .text = helpers.CLAIM_USAGE,
-            .seen = "",
+            .source = "assert(claim{paths={'src/a'}}==true); " ++
+                "local ok,o=check{paths={'src/bad.odin'}}; assert(ok==false); text(o)",
+            .failed = false,
+            .text = "src/bad.odin:1:2: [in proc f] error: x",
+            .claim_call = "claim {\"action\":\"claim\",\"paths\":[\"src/a\"]}\n",
         },
     };
-    for (cases) |c| {
-        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
+    for (cases) |case| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
         var stop: std.atomic.Value(bool) = .init(false);
+        var fake: Fake = .{ .arena = arena, .tools = &CLAIM_FIXTURE_TOOLS };
         var desk: Desk = .{ .arena = arena };
-        var fake: Fake = .{ .arena = arena };
-        const result = try codemode.run(
-            testing.allocator,
-            arena,
-            fake.catalog(),
-            c.source,
-            .{ .stop = &stop, .coordination = desk.coordination() },
-        );
-        try testing.expectEqualStrings(c.text, result.text);
-        try testing.expectEqualStrings(c.seen, desk.seen);
-        try testing.expectEqualStrings("", fake.calls.items);
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), case.source, .{
+            .stop = &stop,
+            .coordination = desk.coordination(),
+        });
+        errdefer std.debug.print("{s}\n{s}\n", .{ result.text, fake.calls.items });
+        const claim_call, const rest = std.mem.cutScalar(u8, fake.calls.items, '\n') orelse
+            .{ fake.calls.items, "" };
+        try testing.expectEqualStrings(case.claim_call[0 .. case.claim_call.len - 1], claim_call);
+        try testing.expectEqual(case.failed, result.failed);
+        try testing.expect(std.mem.find(u8, result.text, case.text) != null);
+        try testing.expect(std.mem.find(u8, rest, "write ") == null);
     }
+}
+
+// reference: src/native_eval/cm_lua_test.odin:825-827,859,873-881
+test "codemode helpers: claim follows the nested tool action default" {
+    const tools = [_]Tool{
+        .{
+            .name = "msg",
+            .description = "",
+            .schema_json = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"," ++
+                "\"enum\":[\"send\",\"read\"]},\"text\":{\"type\":\"string\"}," ++
+                "\"to\":{\"type\":\"string\"}},\"required\":[\"action\"]}",
+            .strict = true,
+            .effect = .agents,
+        },
+        .{
+            .name = "claim",
+            .description = "",
+            .schema_json = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"," ++
+                "\"enum\":[\"claim\",\"release\"]},\"paths\":{\"type\":\"array\"}}," ++
+                "\"required\":[\"action\"]}",
+            .strict = true,
+            .effect = .write,
+        },
+        .{
+            .name = "grep",
+            .description = "",
+            .schema_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}," ++
+                "\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}",
+            .effect = .read,
+        },
+    };
+    try expect_cases_with(&tools, &.{.{
+        .source = "return tools.claim{paths={'a'}}",
+        .text = "src/a: granted",
+        .calls = "claim {\"action\":\"claim\",\"paths\":[\"a\"]}\n",
+    }});
+}
+
+// reference: src/cm_lib/tools.odin:763-766; src/cm_lib/registry.odin:255-258
+test "codemode helpers: claim raises host text without a Lua position" {
+    try expect_cases_with(&CLAIM_FIXTURE_TOOLS, &.{.{
+        .source = "return select(2, pcall(claim, {paths={'closed'}}))",
+        .text = "the claim store is closed",
+        .calls = "claim {\"action\":\"claim\",\"paths\":[\"closed\"]}\n",
+    }});
 }
 
 test "codemode helpers: the field check of a strict tool call and of a helper" {
