@@ -4162,10 +4162,10 @@ const ReferenceProject = struct {
     };
 
     fn start(project: *ReferenceProject) !void {
-        return project.start_with(.{});
+        return project.start_with(.{}, null);
     }
 
-    fn start_with(project: *ReferenceProject, setup: Setup) !void {
+    fn start_with(project: *ReferenceProject, setup: Setup, skills: ?*SkillSession) !void {
         const arena = project.memory.allocator();
         const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
         const home = try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena);
@@ -4193,6 +4193,7 @@ const ReferenceProject = struct {
             .policy = &project.gate,
             .checks = config,
             .outcome = setup.outcome,
+            .skills = skills,
         });
     }
 
@@ -4376,13 +4377,44 @@ test "codemode reference: removed explore tool" {
     try testing.expect(nested.is_error);
 }
 
+// reference: src/agent_core/tool_catalog_test.odin:147
+test "codemode reference: unknown helper fields" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.txt", "alpha\n");
+    var skills: SkillSession = .init(testing.allocator, testing.io, &.{});
+    defer skills.deinit();
+    try project.start_with(.{}, &skills);
+    defer project.session.deinit();
+    const code = "\n" ++
+        "\t\tlocal function bad(f, args, want)\n" ++
+        "\t\t\targs['bogus'] = 1\n" ++
+        "\t\t\tlocal ok, err = pcall(f, args)\n" ++
+        "\t\t\tassert(not ok and string.find(tostring(err), want, 1, true), tost" ++
+        "ring(err))\n" ++
+        "\t\tend\n" ++
+        "\t\tbad(check, {paths={'a.txt'}}, 'check: unknown field bogus; fields:" ++
+        " paths')\n" ++
+        "\t\tbad(region, {path='a.txt', line=1}, 'region: unknown field bogus; " ++
+        "fields: path, line, region')\n" ++
+        "\t\tbad(wait_mail, {seconds=0}, 'wait_mail: unknown field bogus; field" ++
+        "s: seconds, call, timeout')\n" ++
+        "\t\tbad(tools.skill, {load='x'}, 'skill: unknown field bogus; fields: " ++
+        "load, drop, select, deselect')\n" ++
+        "\t\treturn 'unknown fields refused'\n" ++
+        "\t";
+    const result = try project.run("helper-unknown", code, true);
+    try reference_success(result, "unknown fields refused");
+}
+
 // reference: src/agent_core/tool_catalog_test.odin:174
 test "codemode reference: native tool fields" {
     var project: ReferenceProject = undefined;
     try project.init(.auto);
     defer project.deinit();
     try project.write("a.txt", "alpha\n");
-    try project.start_with(.{ .outcome = .empty });
+    try project.start_with(.{ .outcome = .empty }, null);
     defer project.session.deinit();
     const code = "\n" ++
         "\t\tlocal f = 'bogus'\n" ++
