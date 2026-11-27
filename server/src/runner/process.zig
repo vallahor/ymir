@@ -8794,6 +8794,7 @@ test "runner process: plan accepts string steps and names unfinished dependencie
         comptime trace_tail(1, "  1,plan,ok,-"), created.text);
 }
 
+// reference: src/cm_lib/control.odin:160
 test "runner process: wait{} in a worker's codemode call gives an ended child's state, ends a run wait on mail and takes the mail" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -8839,7 +8840,9 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
         \\assert(not ok and e == refused, tostring(e))
         \\local m = wait{mail=true, seconds=0}
         \\local n, why = wait{mail=true, seconds=0}
-        \\return a.yw_c1.state .. ' ' .. a.yw_c1.report .. '|' .. b.fixer.id .. ' ' .. b.fixer.state .. ' ' .. b.notice .. '|' .. m .. '|' .. tostring(n) .. ' ' .. why
+        \\return a.yw_c1.state .. ' ' .. a.yw_c1.report .. '|' .. b.fixer.id .. ' '
+        \\  .. b.fixer.state .. ' ' .. b.notice .. '|' .. m .. '|'
+        \\  .. tostring(n) .. ' ' .. tostring(why)
     ;
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
@@ -8851,9 +8854,27 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     // ran keeps its effect row.
     try testing.expectEqualStrings("ended all good\nmore|yw_c2 running A message from " ++
         "supervisor|" ++
-        "#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
+        "#1 from sup:s_1:\nstop|No unread messages. nil" ++
         comptime trace_tail(5, "  1,wait,ok,-\n  2,wait,ok,-\n  4,wait,failed,-\n" ++
             "  8,wait,ok,-\n  9,wait,ok,-"), output.text);
+}
+
+// no reference test: git grep -n wait_mail a0301b53d -- '*_test.odin' finds no zero poll.
+// expected from: the reference binary, CATALOG-MAIL-POLL (isolated-r.live.txt:39–47).
+test "codemode reference: mail poll return values" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local x,y=wait_mail{timeout=0}; text(tostring(x)); text(tostring(y))
+        \\local a,b=wait_mail(0); text(tostring(a)); text(tostring(b))
+    );
+    try std.testing.expectEqualStrings(
+        "No unread messages.\nnil\nNo unread messages.\nnil",
+        output.text,
+    );
+    try std.testing.expect(!output.failed);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {

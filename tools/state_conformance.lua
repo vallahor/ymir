@@ -286,9 +286,22 @@ local function line_diff(a, b)
   return table.concat(out, "\n")
 end
 
+local function runner_message(line)
+  local ok, message = pcall(json.decode, line)
+  if ok and type(message) == "table" and message.jsonrpc == "2.0" then return message end
+end
+
 local function ready_seq(out)
-  local seq = out:match('"method":"runner/ready","params":{"session":"[^"]*","last_seq":(%d+)}')
-  return seq and tonumber(seq)
+  for line in out:gmatch("[^\n]+") do
+    local message = runner_message(line)
+    if message and message.method == "runner/ready" and message.id == nil then
+      local params = message.params
+      if type(params) == "table" and type(params.session) == "string" and
+        math.type(params.last_seq) == "integer" and params.last_seq >= 0 then
+        return params.last_seq
+      end
+    end
+  end
 end
 
 local WRITE = {
@@ -310,8 +323,8 @@ local READ = {
 -- Find the response to this request, not a notification or another request's result.
 local function response(out, id)
   for line in out:gmatch("[^\n]+") do
-    local ok, message = pcall(json.decode, line)
-    if ok and type(message) == "table" and message.id == id and not message.method then return message end
+    local message = runner_message(line)
+    if message and message.id == id and message.method == nil then return message end
   end
 end
 
@@ -561,7 +574,10 @@ local function cross(check, writer, reader, workload)
     fail(check, ("the writer did not open: %s %s"):format(out, r.stderr or ""))
     return root
   end
-  if not out:find('"id":1,"result":', 1, true) then fail(check, "the writer's session/update failed: " .. out) end
+  local update = response(out, 1)
+  if not update or type(update.result) ~= "table" then
+    fail(check, "the writer's session/update failed: " .. out)
+  end
   if workload == WRITE_BYPASS and out:find('"x-ymir/bypass":true', 1, true) then
     local ddl, err = query(db_file(root, "session"), "SELECT sql FROM sqlite_schema WHERE name = 'user_bypass';")
     if not ddl or ddl == "" then
@@ -587,7 +603,9 @@ local function cross(check, writer, reader, workload)
   elseif seq ~= seq_written then
     fail(check, ("the reader's last_seq %d is not the writer's %s"):format(seq, tostring(seq_written)))
   end
-  if not read_out:find('"id":3,"result":', 1, true) or not read_out:find('"title":"' .. TITLE .. '"', 1, true) then
+  local reply = response(read_out, 3)
+  local session = reply and type(reply.result) == "table" and reply.result.session
+  if type(session) ~= "table" or session.title ~= TITLE then
     fail(check, "the reader's session/read did not return the title: " .. read_out)
   end
   for _, which in ipairs({ "project", "session" }) do

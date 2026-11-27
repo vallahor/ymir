@@ -9,6 +9,10 @@ const render = @import("render.zig");
 const packet_module = @import("packet.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 
+test {
+    _ = @import("reference_scan_test.zig");
+}
+
 const File = struct { path: []const u8, data: []const u8 };
 
 /// A tree of files in memory; folders are the path prefixes of the files.

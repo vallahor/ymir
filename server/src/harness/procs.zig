@@ -219,7 +219,7 @@ const MARKS_PER_READ_MAX: u32 = 64;
 
 // The socket holds the command until the process thread records the group identity.
 const FRESH_SCRIPT = "IFS= read -r -d '' streams && IFS= read -r -d '' cmd || exit 125; " ++
-    "exec 2>&1 3>&- </dev/null; exec \"$0\" -c \"$cmd\"";
+    "exec 2>&1 3>&- </dev/null; exec \"$0\" -c '" ++ SHELL_ENV ++ "'\"$cmd\"";
 
 pub const SlotId = enum(u32) { _ };
 pub const Stop = outcome.Stop;
@@ -3009,6 +3009,7 @@ fn filter_setpgid(input: []const u8, split: usize, out: []u8) []const u8 {
     return out[0 .. len + last.len];
 }
 
+// reference: src/harness/pool_env_test.odin:37
 test "harness procs: drop setpgid line" {
     const note = "/bin/bash: child setpgid (4451 to 4451): Operation not permitted\nreal\n";
     const keep = "x /bin/bash: child setpgid (1 to 1): Operation not permitted\n" ++

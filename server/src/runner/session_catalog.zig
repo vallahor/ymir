@@ -1391,6 +1391,71 @@ test {
     _ = TestRunCatalog;
 }
 
+// reference: src/agent_core/edit_near_test.odin:19
+test "session catalog: the edit tool is unchanged when the outcome pieces are off" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+    var clock: SystemClock = .init(io);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = guard,
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{},
+        .spill_dir = try std.fs.path.join(arena, &.{ root, "spill" }),
+        .bash = "",
+    });
+    defer harness.deinit();
+    const outcome: outcome_pieces.Pieces = .empty;
+    var mcp_set = try mcp.tools.Set.build(arena, harness_tools.of(&harness), &.{});
+    var session: SessionCatalog = undefined;
+    try session.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &harness,
+        .mcp_set = &mcp_set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ root, "grammars" }),
+        .env = &.{},
+        .path_env = "",
+        .guard = guard,
+        .session = "s_edit_near_off",
+        .outcome = outcome,
+    });
+    defer session.deinit();
+    session.codemode.outcome = outcome;
+    harness.context.outcome = outcome;
+    try session.describe(.{ .form = .main, .outcome = outcome });
+    const edit = for (session.tools().schemas()) |tool| {
+        if (harness_catalog.kind_of(tool.name) == .edit) break tool;
+    } else return error.NoEditTool;
+    const native_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+        "\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" ++
+        "\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}}," ++
+        "\"required\":[\"oldText\",\"newText\"]}},\"oldText\":{\"type\":\"string\"}," ++
+        "\"newText\":{\"type\":\"string\"}},\"required\":[\"path\"]}";
+    try testing.expectEqualStrings(native_schema, edit.schema);
+    try testing.expectEqualStrings(
+        "Edit exact text; each oldText must match once. Batch edits[].",
+        edit.description,
+    );
+    try testing.expect(!harness.context.outcome.contains(.near));
+    try testing.expect(!harness.context.outcome.contains(.staged));
+}
+
 test "session catalog: each catalog layer marks its call ids with its own bit" {
     // The coordination catalog wraps the lsp catalog, and the lsp catalog wraps the harness
     // view: a shared bit sends one layer's call to another layer's slots.
@@ -4157,7 +4222,16 @@ const ReferenceProject = struct {
         project.stop = .init(false);
     }
 
+    const Setup = struct {
+        outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+        path: []const u8 = "/opt/homebrew/bin:/usr/bin:/bin",
+    };
+
     fn start(project: *ReferenceProject) !void {
+        return project.start_with(.{}, null);
+    }
+
+    fn start_with(project: *ReferenceProject, setup: Setup, skills: ?*SkillSession) !void {
         const arena = project.memory.allocator();
         const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
         const home = try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena);
@@ -4178,12 +4252,17 @@ const ReferenceProject = struct {
             .gate = project.gate.agent_gate(),
             .root = root,
             .grammar_root = try std.fs.path.join(arena, &.{ home, "grammars" }),
-            .env = &.{"PATH=/opt/homebrew/bin:/usr/bin:/bin"},
-            .path_env = "/opt/homebrew/bin:/usr/bin:/bin",
+            .env = try arena.dupe([]const u8, &.{
+                try arena.print("PATH={s}", .{setup.path}),
+                try arena.print("HOME={s}", .{home}),
+            }),
+            .path_env = setup.path,
             .guard = .{ .kind = .passthrough, .available = false },
             .session = "s_reference",
             .policy = &project.gate,
             .checks = config,
+            .outcome = setup.outcome,
+            .skills = skills,
         });
     }
 
@@ -4267,9 +4346,16 @@ fn reference_finite_corpus(index: ?usize) !void {
             if (selected != case_index) continue;
         }
         try project.write("input.txt", "alpha\nbeta\n");
-        const result = try project.run("corpus", case.code, false);
+        // This fixture calls the evaluator without the agent's trace and result footer.
+        const result = try @import("../codemode/codemode.zig").run(
+            testing.allocator,
+            project.memory.allocator(),
+            project.session.codemode.catalog,
+            case.code,
+            .{ .stop = &project.stop, .io = testing.io },
+        );
         try testing.expectEqualStrings("ok", result.text);
-        try testing.expect(!result.is_error);
+        try testing.expect(!result.failed);
         try testing.expectEqualStrings(
             if (case.edited) "ALPHA\nbeta\n" else "alpha\nbeta\n",
             try project.read("input.txt"),
@@ -4358,6 +4444,181 @@ test "codemode reference: removed explore tool" {
     try testing.expect(direct.is_error);
     const nested = try project.run("removed-explore", "return tools.explore{}", false);
     try testing.expect(nested.is_error);
+}
+
+// reference: src/agent_core/tool_catalog_test.odin:147
+test "codemode reference: unknown helper fields" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.txt", "alpha\n");
+    var skills: SkillSession = .init(testing.allocator, testing.io, &.{});
+    defer skills.deinit();
+    try project.start_with(.{}, &skills);
+    defer project.session.deinit();
+    const code = "\n" ++
+        "\t\tlocal function bad(f, args, want)\n" ++
+        "\t\t\targs['bogus'] = 1\n" ++
+        "\t\t\tlocal ok, err = pcall(f, args)\n" ++
+        "\t\t\tassert(not ok and string.find(tostring(err), want, 1, true), tost" ++
+        "ring(err))\n" ++
+        "\t\tend\n" ++
+        "\t\tbad(check, {paths={'a.txt'}}, 'check: unknown field bogus; fields:" ++
+        " paths')\n" ++
+        "\t\tbad(region, {path='a.txt', line=1}, 'region: unknown field bogus; " ++
+        "fields: path, line, region')\n" ++
+        "\t\tbad(wait_mail, {seconds=0}, 'wait_mail: unknown field bogus; field" ++
+        "s: seconds, call, timeout')\n" ++
+        "\t\tbad(tools.skill, {load='x'}, 'skill: unknown field bogus; fields: " ++
+        "load, drop, select, deselect')\n" ++
+        "\t\treturn 'unknown fields refused'\n" ++
+        "\t";
+    const result = try project.run("helper-unknown", code, true);
+    try reference_success(result, "unknown fields refused");
+}
+
+// reference: src/agent_core/tool_catalog_test.odin:174
+test "codemode reference: native tool fields" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.txt", "alpha\n");
+    try project.start_with(.{ .outcome = .empty }, null);
+    defer project.session.deinit();
+    const code = "\n" ++
+        "\t\tlocal f = 'bogus'\n" ++
+        "\t\tlocal args = {path='a.txt'}; args[f] = 1\n" ++
+        "\t\tlocal noted = tools.read(args)\n" ++
+        "\t\tassert(string.find(noted, 'alpha', 1, true), noted)\n" ++
+        "\t\tassert(string.find(noted, '(ignored unknown field bogus; fields: b" ++
+        "ody, callees, callers', 1, true), noted)\n" ++
+        "\t\tlocal plain = tools.read{path='a.txt'}\n" ++
+        "\t\tassert(not string.find(plain, 'ignored unknown field', 1, true), p" ++
+        "lain)\n" ++
+        "\t\tlocal w = {path='b.txt', content='beta'}; w.mode = 'x'\n" ++
+        "\t\tassert(string.find(tools.write(w), '(ignored unknown field mode; f" ++
+        "ields: content, path)', 1, true))\n" ++
+        "\t\tlocal ok, err = pcall(tools.edit, {oldText='alpha', newText='gamma" ++
+        "'})\n" ++
+        "\t\tassert(not ok and string.find(err, 'edit: path is required; fields" ++
+        ": edits, newText, oldText, path', 1, true), err)\n" ++
+        "\t\tassert(string.find(tools.read{path='a.txt'}, 'alpha', 1, true))\n" ++
+        "\t\tlocal typo = {pth='a.txt', oldText='alpha', newText='delta'}\n" ++
+        "\t\tassert(string.find(tools.edit(typo), '(took pth as path)', 1, true))\n" ++
+        "\t\tlocal s = {path='.'}; s[f] = 1\n" ++
+        "\t\tok, err = pcall(tools.scout, s)\n" ++
+        "\t\tassert(not ok and string.find(err, 'unknown scout control: bogus'," ++
+        " 1, true), err)\n" ++
+        "\t\treturn 'native fields checked'\n" ++
+        "\t";
+    const result = try project.run("native-fields", code, true);
+    try reference_success(result, "native fields checked");
+    try testing.expectEqualStrings("delta\n", try project.read("a.txt"));
+    try testing.expectEqualStrings("beta", try project.read("b.txt"));
+    const arena = project.memory.allocator();
+    const exposed = try project.run("native-fields", "return json.encode(TOOL_CATALOG)", true);
+    try testing.expect(!exposed.is_error);
+    const items = try std.json.parseFromSliceLeaky(std.json.Value, arena, exposed.text, .{});
+    try testing.expect(items == .array);
+    try testing.expect(items.array.items.len > 0);
+    for (items.array.items) |item| {
+        try testing.expect(item == .object);
+        const name = item.object.get("name") orelse return error.MissingName;
+        const checked = item.object.get("fields") orelse return error.MissingFields;
+        try testing.expect(name == .string);
+        try testing.expect(checked == .bool);
+        const kind = harness_catalog.kind_of(name.string);
+        try testing.expectEqual(kind != null, checked.bool);
+    }
+}
+
+// reference: src/agent_core/codemode_navigation_test.odin:167
+test "codemode reference: missing read recovery and lock" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.fixture.dir.createDirPath(testing.io, "repo/.git");
+    try project.fixture.dir.createDirPath(testing.io, "repo/local");
+    try project.write(
+        "remote.odin",
+        "package p\nRemote :: proc() -> int { return 7654 }\n",
+    );
+    try project.start();
+    defer project.session.deinit();
+    const recover = "\n" ++
+        "local r=tools.read({path='local/guess.odin',symbol='Remote'},{structur" ++
+        "ed=true})\n" ++
+        "assert(r.recovery.missing_path=='local/guess.odin')\n" ++
+        "assert(r.items[1].path=='remote.odin' and string.find(r.items[1].text," ++
+        "'7654',1,true))\n" ++
+        "local t=tools.read{path='local/guess.odin',symbol='Remote'}\n" ++
+        "assert(string.find(t,'does not exist',1,true) and string.find(t,'remot" ++
+        "e.odin',1,true))\n" ++
+        "text('recovery-script-continued')\n";
+    try reference_success(
+        try project.run("recover-read", recover, false),
+        "recovery-script-continued",
+    );
+    const arena = project.memory.allocator();
+    const remote = try project.fixture.dir.realPathFileAlloc(testing.io, "repo/remote.odin", arena);
+    project.gate.resolver.secrets = .{ .items = &.{.{ .path = remote, .tree = false }} };
+    const locked = "\n" ++
+        "local ok,why=pcall(tools.read,{path='local/guess.odin',symbol='Remote'})\n" ++
+        "assert(not ok and string.find(why,'recovery search',1,true) and string" ++
+        ".find(why,'blocked',1,true),why)\n" ++
+        "assert(not string.find(why,'7654',1,true))\n" ++
+        "text('recovery-scope-locked')\n";
+    try reference_success(try project.run("lock-recovery", locked, false), "recovery-scope-locked");
+}
+
+// reference: src/agent_core/codemode_navigation_test.odin:214
+test "codemode reference: real OLS definition after edit" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const path = try testing.environ.getAlloc(arena, "PATH");
+    const config_module = @import("../lsp/config.zig");
+    const ols = try config_module.find_program(arena, testing.io, path, "ols") orelse {
+        std.debug.print("Not checked: real OLS freshness; OLS is not installed\n", .{});
+        return error.SkipZigTest;
+    };
+    try project.write("input.odin", "package fixture\n\n" ++
+        "Foo :: proc() -> int { return 11 }\nUse :: proc() -> int { return Foo() }\n");
+    const config = try std.json.Stringify.valueAlloc(arena, .{
+        .servers = .{.{ .id = "ols", .enabled = true, .include = .{"*.odin"}, .command = .{ols} }},
+    }, .{});
+    try project.write(".ymir/checks.json", config);
+    const table = try languages.merge(arena, &.{languages.DEFAULT_JSON});
+    try project.start_with(.{ .path = path }, null);
+    defer project.session.deinit();
+    project.session.set_table(&table);
+    const code = "\n" ++
+        "local before=tools.lsp{action='definition',path='input.odin',line=4,co" ++
+        "lumn=31}\n" ++
+        "assert(outcome().outcome=='Found',before)\n" ++
+        "assert(string.find(before,'return 11',1,true),before)\n" ++
+        "tools.edit{path='input.odin',oldText='return 11',newText='return 22'}\n" ++
+        "local after=tools.lsp{action='definition',path='input.odin',line=4,col" ++
+        "umn=31}\n" ++
+        "assert(outcome().outcome=='Found',after)\n" ++
+        "assert(string.find(after,'return 22',1,true),after)\n" ++
+        "assert(not string.find(after,'return 11',1,true),after)\n" ++
+        "text('real-ols-fresh-definition')\n";
+    try reference_success(
+        try project.run("real-ols-fresh", code, false),
+        "real-ols-fresh-definition",
+    );
+}
+
+// reference: src/agent_core/codemode_test.odin:93
+test "codemode reference: finite corpus" {
+    try reference_finite_corpus(null);
+}
+
+// reference: src/agent_core/codemode_test.odin:108
+test "codemode reference: finite corpus conditional edit" {
+    try reference_finite_corpus(2);
 }
 
 // reference: src/agent_core/codemode_test.odin:100
