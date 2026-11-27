@@ -100,6 +100,8 @@ pub const Result = struct {
     /// The result of the call's wire item when it is not `details_json` ("": the same).
     wire_details: []const u8 = "",
     failed: bool = false,
+    /// The call took actual mail, not an empty inbox or a timeout. Not sent on the wire.
+    mail_taken: bool = false,
     /// The grep result includes a read-only outline of its hits.
     outline_read: bool = false,
     /// A script's result: the calls it made, in run order.

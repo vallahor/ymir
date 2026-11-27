@@ -392,6 +392,27 @@ test "harness spill: a spill file is open to its owner only (0600)" {
     }
 }
 
+// reference: src/agent_core/spill_test.odin:55
+test "codemode reference: spill root permissions and links" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const folder = try arena.printSentinel("{s}/spill", .{parent}, 0);
+    const link = try arena.printSentinel("{s}-link", .{folder}, 0);
+    try testing.expect(private_folder(arena, io, folder));
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(folder, 0o777));
+    try testing.expect(!private_folder(arena, io, folder));
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(folder, 0o700));
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(folder, link));
+    try testing.expect(private_folder(arena, io, folder));
+    try testing.expect(!private_folder(arena, io, link));
+}
+
 test "harness spill: a root open to others is refused: nothing spills" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
