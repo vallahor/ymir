@@ -986,9 +986,10 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             line,
             .{ .ignore_unknown_fields = true },
         );
-        // The lesson signature case has no catalog entries to describe.
+        // These signature cases have no catalog entries to describe.
         const tools: []const Tool = switch (number) {
             18 => &.{}, // reference: src/native_eval/native_eval_test.odin:313
+            56 => &.{}, // reference: src/native_eval/native_eval_test.odin:893
             else => try tools_of(arena, row.catalog),
         };
         var fake: Fake = .{ .arena = arena, .tools = tools, .files = row.files };
