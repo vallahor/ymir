@@ -217,3 +217,33 @@ test "reference scout: ignore semantics and shared total IO" {
         try testing.expect(!std.mem.eql(u8, "excluded.py", row.path));
     }
 }
+
+// reference: src/harness/explore_test.odin:189
+// This is the direct scan (lines 203–208), not the public query or Kotlin cases.
+test "reference scout: direct scan finds Go and Rust definitions" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.files(&.{
+        .{ "cmd/main.go", "package main\n\nfunc run_search(q string) int {\n" ++
+            "\treturn len(q)\n}\n\nfunc main() { run_search(\"x\") }\n" },
+        .{ "src/lib.rs", "pub fn parse_flags(a: &str) -> usize {\n" ++
+            "    a.len()\n}\n\nfn main() { parse_flags(\"x\"); }\n" },
+        .{ "app/App.kt", "fun kotlin_only(): Int = 1\n" },
+    });
+    const cases = [_]struct { args: []const u8, name: []const u8 }{
+        .{ .args = "{\"path\":\"cmd\",\"json\":true}", .name = "run_search" },
+        .{ .args = "{\"path\":\"src\",\"json\":true}", .name = "parse_flags" },
+    };
+    for (cases) |case| {
+        const page = try fixture.page(case.args);
+        var found = false;
+        for (page.items) |item| {
+            for (item.symbols) |symbol| {
+                if (std.mem.eql(u8, symbol.name, case.name)) found = true;
+            }
+        }
+        errdefer std.debug.print("wanted {q} in:\n{s}\n", .{ case.name, page.text });
+        try testing.expect(found);
+    }
+}
