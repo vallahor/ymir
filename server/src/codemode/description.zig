@@ -259,6 +259,75 @@ pub fn project_lines(
 
 const testing = std.testing;
 
+fn reference_contains_text(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.find(u8, haystack, needle) != null) return;
+    std.debug.print("expected substring: {s}\nactual: {s}\n", .{ needle, haystack });
+    return error.TestExpectedSubstring;
+}
+
+// reference: src/agent_core/payload_size_test.odin:30
+test "reference: codemode payload failure contract" {
+    const head = HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ LSP_LINE ++ TS_LINE ++ HEAD_SEARCH;
+    for ([_][]const u8{
+        "Native permissions and validation still apply",
+        "this is not a transaction and completed effects are not rolled back",
+        "tools.NAME{field=value} returns text by default",
+        "returns tool-specific data, not a universal wrapper",
+        "symbol/outline/region read: {path,items=",
+        "no top-level lines/text",
+        "LSP definition/references need a file path, not a folder",
+        "Helpers have no tools. prefix and keep their own contracts",
+        "Call tools and helpers directly; a wrong field is named with the " ++
+            "valid fields",
+        "syntax errors run no code",
+        "pcall catches the error, not its effects",
+        "independent calls already run in parallel",
+        "intermediate results are not printed automatically",
+        "Keep failures, completeness flags and log paths",
+        "a truncated preview is not complete JSON",
+        "never repeat effects to recover output",
+        "structured bash nonzero exits return ok=false/exit without raising, " ++
+            "but admission/refusal still raises",
+        "check/tests/headless can return diagnostics/test failures without " ++
+            "raising: inspect results before dependent actions",
+        "check returns ok, report, items: emit report, not only ok",
+        "one tools.scout call returns the hits and the code they are in",
+        "oldText must match once; include enough exact surrounding context.",
+        "catch independent read-only misses with pcall; never replay earlier " ++
+            "writes",
+        "tools.read{path, offset?, limit?, symbol?, outline?}; " ++
+            "tools.edit{path, oldText, newText}; tools.write{path, content}",
+        "read_all(path) is a helper, not tools.read_all",
+        "tests{packages?, names?, seconds?} -> r; text(r.text) prints the " ++
+            "counts, each failure with its code, leaks and cache notes. Fields " ++
+            "(r.ok, r.passed, r.ran, r.cached, r.failed, r.failures, r.leaks, " ++
+            "r.log) are for decisions in the script.",
+        "tools.lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnost" ++
+            "ics\", path?, symbol?, line?, column?, query?}",
+        "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
+            "lesson{topic, title?, symptom, cause, fix, cites?}",
+        "long brackets, as in [=[a\\.b]=]",
+        "no stat/diff/patch/staged fields",
+        "text containing ]=] needs [==[...]==]",
+        "signature(name), contract(name): the full form",
+        "text(pick(r,{\"path\",\"line\"}))",
+        "edits={{oldText,newText},...} validates ordered edits before writing " ++
+            "that file",
+        "dry=true",
+        "expect=N justified by scope, not copied from total",
+        "\nHelpers (",
+    }) |contract| try reference_contains_text(head, contract);
+    try reference_contains_text(TAIL, "verdict=approve|changes");
+    for ([_][]const u8{
+        "plan{title", "start{task", "done{status", "close{step", "review{verdict",
+        "msg{to",     "worker{id",  "wait{ids",
+    }) |form| try reference_contains_text(TAIL, form);
+    try testing.expect(std.mem.find(u8, TAIL, "tools.ymir_") == null);
+    try testing.expect(std.mem.find(u8, head, "a failure raises (a bash exit other than 0 too)") ==
+        null);
+    try testing.expect(std.mem.find(u8, head, "tools.bash{command=\"ls src\"}") == null);
+}
+
 /// The fixed project of the form tests: two project lines, a tree-sitter grammar, no LSP server.
 const PROJECT_LINES = [_][]const u8{
     "zig build check -> check{}",

@@ -96,6 +96,36 @@ pub fn revert_on(pieces: Pieces) bool {
 
 const testing = std.testing;
 
+// reference: src/agent_core/payload_size_test.odin:166
+test "reference: outcome pieces apply words in order" {
+    const no_resume = DEFAULT.differenceWith(.initOne(.@"resume"));
+    const no_composite = no_resume.differenceWith(.initOne(.composite));
+    const cases = [_]struct { text: []const u8, expected: Pieces }{
+        .{ .text = "", .expected = DEFAULT },
+        .{ .text = " ", .expected = DEFAULT },
+        .{ .text = "none", .expected = .empty },
+        .{ .text = "guide,ctx", .expected = .initMany(&.{ .guide, .ctx }) },
+        .{ .text = "default,-guide", .expected = DEFAULT.differenceWith(.initOne(.guide)) },
+        .{ .text = "all,-dedupe,-revert", .expected = DEFAULT },
+        .{ .text = "default,-resume", .expected = no_resume },
+        .{ .text = "-composite", .expected = .empty },
+        .{ .text = "default,-resume,-composite", .expected = no_composite },
+        .{ .text = "none,resume", .expected = .initOne(.@"resume") },
+        .{ .text = "all,none,dedupe", .expected = .initOne(.dedupe) },
+        .{ .text = "bogus", .expected = .empty },
+    };
+    for (cases, 0..) |case, index| {
+        if (index == 6) {
+            try testing.expect(DEFAULT.contains(.@"resume"));
+            try testing.expect(DEFAULT.contains(.composite));
+        }
+        errdefer std.debug.print("YMIR_OUTCOME={s}\n", .{case.text});
+        try testing.expectEqual(case.expected, pieces_of(case.text));
+    }
+    try testing.expect(!DEFAULT.contains(.dedupe));
+    try testing.expect(!DEFAULT.contains(.revert));
+}
+
 test "outcome pieces: the words of YMIR_OUTCOME in order" {
     try testing.expect(pieces_of(null).eql(DEFAULT));
     try testing.expect(pieces_of(" ").eql(DEFAULT));

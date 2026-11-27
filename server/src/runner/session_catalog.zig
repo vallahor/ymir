@@ -4158,6 +4158,10 @@ const ReferenceProject = struct {
     }
 
     fn start(project: *ReferenceProject) !void {
+        return project.start_with_outcome(outcome_pieces.DEFAULT);
+    }
+
+    fn start_with_outcome(project: *ReferenceProject, outcome: outcome_pieces.Pieces) !void {
         const arena = project.memory.allocator();
         const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
         const home = try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena);
@@ -4184,6 +4188,7 @@ const ReferenceProject = struct {
             .session = "s_reference",
             .policy = &project.gate,
             .checks = config,
+            .outcome = outcome,
         });
     }
 
@@ -4228,6 +4233,118 @@ const ReferenceProject = struct {
         }, &project.stop);
     }
 };
+
+// reference: src/agent_core/spill_test.odin:14
+test "reference: read and grep admit an external session spill" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const temp = try fixture.dir.realPathFileAlloc(io, ".", arena);
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("TMPDIR", temp);
+    const spills = @import("../harness/spill.zig");
+    const root = try spills.root_of(arena, io, &env, temp);
+    const pid = std.c.getpid();
+    const id = try arena.print("spilltest-{d}", .{pid});
+    const dir = try spills.session_folder(arena, root, id);
+    const suffix = try arena.print("/ymir-out/{s}", .{id});
+    try testing.expectEqualStrings(suffix, dir[dir.len -| suffix.len..]);
+    var spill: spills.Spill = .{ .io = io, .dir = dir };
+    const path = (try spill.path(arena, "toolu_X")) orelse return error.MissingSpillPath;
+    try testing.expect(try spill.write_at(arena, path, "the whole output\n"));
+    const home = try std.fs.path.join(arena, &.{ temp, "home" });
+    var clock: FakeClock = .{};
+    const policy = try Policy.load(testing.allocator, &.{}, .{
+        .workspace = "/w/proj",
+        .project = "/w/proj",
+        .home = home,
+    });
+    var gate: PolicyGate = .init(testing.allocator, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
+    const grep_args = try std.json.Stringify.valueAlloc(arena, .{
+        .path = path,
+        .pattern = "the whole output",
+    }, .{});
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "toolu_X",
+        .name = "read",
+        .args = read_args,
+    }) == .allow);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "toolu_X",
+        .name = "grep",
+        .args = grep_args,
+    }) == .allow);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = "/w/proj",
+        .home = home,
+        .env = &.{},
+        .spill_dir = dir,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer harness.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = harness_tools.of(&harness).run(arena, .{
+        .id = "toolu_X",
+        .name = "read",
+        .args_json = read_args,
+    }, &stop);
+    try reference_success(result, "the whole output");
+}
+
+// reference: src/agent_core/codemode_output_test.odin:286
+test "reference: codemode spill preserves the full UTF-8 output" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.run(
+        "utf8-boundary",
+        "text('A'..string.rep('界',40001)..'UTF8 END')",
+        true,
+    );
+    try testing.expect(!result.is_error);
+    try testing.expect(std.unicode.utf8ValidateSlice(result.text));
+    const cap = @import("../harness/cap.zig").CAP;
+    try testing.expect(result.text.len <= cap + 1024);
+    try reference_contains(result.text, "bytes cut");
+    try testing.expect(std.mem.endsWith(u8, result.text, "UTF8 END"));
+    const path_head = "whole output: ";
+    const from = std.mem.find(u8, result.text, path_head) orelse return error.MissingSpillPath;
+    const rest = result.text[from + path_head.len ..];
+    const end = std.mem.find(u8, rest, " — read/grep it") orelse return error.MissingSpillPath;
+    const arena = project.memory.allocator();
+    const glyph_count = 40_001;
+    const expected = try arena.alloc(u8, 1 + glyph_count * "界".len + "UTF8 END".len);
+    expected[0] = 'A';
+    for (0..glyph_count) |index| {
+        @memcpy(expected[1 + index * "界".len ..][0.."界".len], "界");
+    }
+    @memcpy(expected[expected.len - "UTF8 END".len ..], "UTF8 END");
+    const bytes = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        rest[0..end],
+        arena,
+        .limited(expected.len + 1),
+    );
+    try testing.expect(std.unicode.utf8ValidateSlice(bytes));
+    try testing.expectEqualStrings(expected, bytes);
+}
 
 fn reference_contains(actual: []const u8, expected: []const u8) !void {
     if (std.mem.find(u8, actual, expected) == null) {

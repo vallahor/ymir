@@ -235,6 +235,28 @@ fn newest_in(io: Io, parent: Io.Dir, name: []const u8, folder_ns: i96) ?i96 {
 
 const testing = std.testing;
 
+// reference: src/agent_core/spill_test.odin:56
+test "reference: spill root refuses open folders and links" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try fixture.dir.realPathFileAlloc(io, ".", arena);
+    const dir = try std.fs.path.join(arena, &.{ root, "spill" });
+    const link = try arena.print("{s}-link", .{dir});
+    const dir_z = try arena.dupeSentinel(u8, dir, 0);
+    try testing.expect(private_folder(arena, io, dir));
+    try testing.expectEqual(0, std.c.chmod(dir_z, 0o777));
+    try testing.expect(!private_folder(arena, io, dir));
+    try testing.expectEqual(0, std.c.chmod(dir_z, 0o700));
+    try fixture.dir.symLink(io, dir, "spill-link", .{ .is_directory = true });
+    try testing.expect(private_folder(arena, io, dir));
+    try testing.expect(!private_folder(arena, io, link));
+}
+
 test "harness spill: the root is TMPDIR, else XDG_RUNTIME_DIR, else /tmp/ymir-out-<uid>" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
