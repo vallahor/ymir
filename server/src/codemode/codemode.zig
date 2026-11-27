@@ -4111,7 +4111,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         return if (form) eval.throw_at_caller(ev, result.text) else eval.throw(ev, result.text);
     }
     // A wait that took mail gives its text; the run's result shows it when the output does not.
-    if (helper == .wait and result.details_json.len == 0 and
+    if (helper == .wait and result.mail_taken and
         runner.mail.items.len < MAIL_KEPT_MAX) try runner.mail.append(
         runner.arena,
         try runner.arena.dupe(u8, result.text),

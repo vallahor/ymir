@@ -2501,7 +2501,7 @@ fn read_inbox(coordinator: *Coordinator, arena: Allocator) CallError!Result {
         if (index > 0) try text.writer.writeAll("\n\n");
         try mail.write_prompt(&text.writer);
     }
-    return .{ .text = text.written() };
+    return .{ .text = text.written(), .mail_taken = true };
 }
 
 const SentArgs = struct { action: []const u8, id: i64 = 0 };
@@ -3249,6 +3249,7 @@ pub const CoordCatalog = struct {
             .text = try arena.dupe(u8, slot.result.text),
             .details_json = try arena.dupe(u8, slot.result.details_json),
             .failed = slot.result.failed,
+            .mail_taken = slot.result.mail_taken,
             .created_plan = slot.result.created_plan,
         };
     }
