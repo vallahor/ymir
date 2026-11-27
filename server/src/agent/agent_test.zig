@@ -219,6 +219,8 @@ const NO_CHANGE_GUIDE = "[ymir guide] No change yet. Next: the remaining reads i
 const TestTools = struct {
     block: bool = false,
     runs: std.ArrayList(u8) = .empty,
+    runs_lock: std.Io.Mutex = .init,
+    blocked_started: std.atomic.Value(u32) = .init(0),
     started: std.atomic.Value(bool) = .init(false),
     before: u32 = 0,
     after: u32 = 0,
@@ -331,13 +333,18 @@ const TestTools = struct {
         t.started.store(true, .release);
         if (t.ping_round) |spend| spend_round(spend.harness, spend.round);
         if (t.block) {
+            _ = t.blocked_started.fetchAdd(1, .release);
             var waited: u32 = 0;
             while (!stop.load(.acquire) and waited < 10_000) : (waited += 1)
                 testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
             return .{ .text = tools_module.INTERRUPTED, .is_error = true };
         }
-        t.runs.appendSlice(testing.allocator, call.name) catch {};
-        t.runs.append(testing.allocator, ' ') catch {};
+        {
+            t.runs_lock.lockUncancelable(testing.io);
+            defer t.runs_lock.unlock(testing.io);
+            t.runs.print(testing.allocator, "{s} ", .{call.name}) catch
+                return .{ .text = "out of memory", .is_error = true };
+        }
         if (t.inner) |inner| return inner.run(arena, call, stop);
         if (call.observer) |observer| for (t.ends_fixture, 1..) |end, n| {
             observer.started(observer.context, @intCast(n), "read", "{}");
@@ -1322,7 +1329,8 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
     try testing.expect(!try rows.step());
 }
 
-test "agent core: writes batch with a hook before and after, bash alone with its own, reads last" {
+// reference: src/harness/harness_test.odin:276
+test "agent core: writes and bash keep separate hooks when they do not overlap" {
     const record =
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[" ++
         "{\"index\":0,\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read\"," ++
@@ -1347,9 +1355,15 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
-    try testing.expectEqualStrings("edit edit bash read ", t.runs.items);
-    // Each call of the batch shows as asked, then starts, in call order, before the first one
-    // runs; the ends follow in call order.
+    const first_edit = std.mem.find(u8, t.runs.items, "edit ") orelse
+        return error.TestUnexpectedResult;
+    const last_edit = std.mem.findLast(u8, t.runs.items, "edit ") orelse
+        return error.TestUnexpectedResult;
+    const bash_start = std.mem.find(u8, t.runs.items, "bash ") orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(first_edit < last_edit and last_edit < bash_start);
+    try testing.expectEqual(1, std.mem.count(u8, t.runs.items, "read "));
+    // The request and admission phases still show in call order.
     try testing.expect(std.mem.startsWith(
         u8,
         out.written(),
@@ -1416,6 +1430,7 @@ fn record_calls(record: *std.ArrayList(u8), calls: []const [2][]const u8) !void 
         "data: [DONE]\n\n");
 }
 
+// reference: src/harness/harness_test.odin:276
 test "agent core: a mixed answer publishes and keeps its results in answer order" {
     const calls = MIXED_CALLS;
     var record: std.ArrayList(u8) = .empty;
@@ -1436,9 +1451,13 @@ test "agent core: a mixed answer publishes and keeps its results in answer order
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
-    // The edit runs first, the script alone after it, the reads last; each call runs once.
-    try testing.expectEqualStrings("edit codemode read read ", t.runs.items);
-    // One item per call: asked, started and ended, each phase in answer order.
+    const edit_start = std.mem.find(u8, t.runs.items, "edit ") orelse
+        return error.TestUnexpectedResult;
+    const script_start = std.mem.find(u8, t.runs.items, "codemode ") orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(edit_start < script_start);
+    try testing.expectEqual(2, std.mem.count(u8, t.runs.items, "read "));
+    // The wire shows one item per call in answer order in each phase.
     const written = out.written();
     errdefer std.debug.print("output:\n{s}\n", .{written});
     try testing.expect(std.mem.startsWith(u8, written, "asked read {}\nasked edit {}\n" ++
@@ -1457,6 +1476,7 @@ test "agent core: a mixed answer publishes and keeps its results in answer order
     try h.finish();
 }
 
+// reference: src/harness/harness_test.odin:236
 test "agent core: a cancel in a mixed answer keeps one result per call in answer order" {
     var record: std.ArrayList(u8) = .empty;
     defer record.deinit(testing.allocator);
@@ -1471,19 +1491,20 @@ test "agent core: a cancel in a mixed answer keeps one result per call in answer
     h.native.hooks = t.hooks();
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "go" });
-    var waited: u32 = 0;
-    while (!t.started.load(.acquire) and waited < 5000) : (waited += 1)
+    const wait_ms_max = 5000;
+    for (0..wait_ms_max) |_| {
+        if (t.blocked_started.load(.acquire) == 2) break;
         try testing.io.sleep(.fromMilliseconds(1), .awake);
-    try testing.expect(t.started.load(.acquire));
+    } else return error.TestUnexpectedResult;
     try testing.expect(agent.abort());
     try testing.expect(agent.next() == null);
-    // The edit runs first and ends interrupted; the script and the reads never start.
+    // The early read and the edit started; the late calls depend on the edit.
     const messages = h.native.history.items();
     try testing.expectEqual(@as(usize, 3), messages.len);
     const results = messages[2].blocks;
     try testing.expectEqual(MIXED_CALLS.len, results.len);
     const texts = [_][]const u8{
-        History.NOT_STARTED,
+        tools_module.INTERRUPTED,
         tools_module.INTERRUPTED,
         History.NOT_STARTED,
         History.NOT_STARTED ++ "\n" ++ NO_CHANGE_GUIDE,
@@ -2002,8 +2023,13 @@ fn expect_post_fold(
     try testing.expectEqualStrings(expected, actual);
 }
 
-test "agent core: a cancel ends the turn; the running call ends interrupted, the next one never starts" {
-    const replies = [_]fake.Reply{.{ .recorded = TWO_CALLS }};
+// no reference test: git grep "before it started" finds a pre-cancelled harness read only.
+// fixture: ls runs beside bash (src/harness/exec.odin:68-77)
+test "agent core: cancel interrupts bash and leaves the dependent bash unstarted" {
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(testing.allocator);
+    try record_calls(&record, &.{ .{ "c1", "bash" }, .{ "c2", "bash" } });
+    const replies = [_]fake.Reply{.{ .recorded = record.items }};
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
@@ -8385,4 +8411,186 @@ test "agent core: an image over 3750000 bytes keeps the refusal of its read" {
     ));
     try testing.expectEqual(1, read.parts);
     try testing.expect(std.mem.find(u8, read.out, " (error) details ") != null);
+}
+
+const ReferenceCall = struct { id: []const u8, name: []const u8, args: []const u8 };
+
+fn record_reference_calls(arena: std.mem.Allocator, calls: []const ReferenceCall) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    try writer.writeAll("data: {\"choices\":[{\"index\":0,\"delta\":" ++
+        "{\"role\":\"assistant\",\"tool_calls\":[");
+    for (calls, 0..) |call, index| {
+        if (index > 0) try writer.writeByte(',');
+        try writer.print("{{\"index\":{d},\"id\":{f},\"type\":\"function\"," ++
+            "\"function\":{{\"name\":{f},\"arguments\":{f}}}}}", .{
+            index,                        std.json.fmt(call.id, .{}), std.json.fmt(call.name, .{}),
+            std.json.fmt(call.args, .{}),
+        });
+    }
+    try writer.writeAll("]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n");
+    return out.written();
+}
+
+// reference: src/harness/harness_test.odin:236
+// Only the dependent bash results: wire End order is not internal completion order.
+test "harness reference: batch bash commands see earlier bash writes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const spill = try std.fs.path.join(arena, &.{ root, "spill" });
+    var clock: @import("../clock.zig").SystemClock = .init(testing.io);
+    var shell: @import("../harness/harness.zig") = undefined;
+    try shell.init(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = spill,
+        .bash = "/bin/bash",
+    });
+    defer shell.deinit();
+    const calls = [_]ReferenceCall{
+        .{ .id = "1", .name = "bash", .args =
+        \\{"command":"sleep 0.3; echo first > o.txt"}
+        },
+        .{ .id = "2", .name = "bash", .args = "{\"command\":\"cat o.txt\"}" },
+        .{ .id = "3", .name = "ls", .args = "{}" },
+    };
+    const replies = [_]fake.Reply{
+        .{ .recorded = try record_reference_calls(arena, &calls) },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.tools = @import("../harness/agent_tools.zig").of(&shell);
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "go" });
+    var order: [calls.len][]const u8 = undefined;
+    var count: usize = 0;
+    var second: []const u8 = "";
+    const event_polls_max = 10_000;
+    for (0..event_polls_max) |_| {
+        const event = agent.next() orelse break;
+        switch (event) {
+            .pending => try testing.io.sleep(.fromMilliseconds(1), .awake),
+            .tool_end => |end| {
+                if (count >= order.len) return error.TestUnexpectedResult;
+                order[count] = try arena.dupe(u8, end.call_id);
+                count += 1;
+                if (std.mem.eql(u8, end.call_id, calls[1].id))
+                    second = try arena.dupe(u8, end.output);
+            },
+            .done => break,
+            else => {},
+        }
+    } else return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, second, "first") != null);
+    try testing.expectEqual(calls.len, count);
+    for (calls, order) |call, id| try testing.expectEqualStrings(call.id, id);
+    try h.finish();
+}
+
+const ReferenceBatchLog = struct {
+    lock: std.Io.Mutex = .init,
+    items: [items_max]Entry = undefined,
+    count: usize = 0,
+    const items_max = 12;
+    const Entry = struct { phase: enum { start, end }, arg: []const u8 };
+
+    fn note(log: *ReferenceBatchLog, entry: Entry) void {
+        log.lock.lockUncancelable(testing.io);
+        defer log.lock.unlock(testing.io);
+        if (log.count >= items_max) return;
+        log.items[log.count] = entry;
+        log.count += 1;
+    }
+
+    fn run(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        call: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const log: *ReferenceBatchLog = @ptrCast(@alignCast(context));
+        const Args = struct { tag: []const u8 };
+        const parsed = std.json.parseFromSliceLeaky(Args, arena, call.args_json, .{}) catch
+            return .{ .text = "unexpected argument", .is_error = true };
+        const input = for ([_][]const u8{ "r0", "r1", "e2", "c3", "b4", "r5" }) |tag| {
+            if (std.mem.eql(u8, parsed.tag, tag)) break tag;
+        } else return .{ .text = "unexpected argument", .is_error = true };
+        log.note(.{ .phase = .start, .arg = input });
+        if (catalog.kind_of(call.name) == .edit)
+            testing.io.sleep(.fromMilliseconds(300), .awake) catch
+                return .{ .text = "cancelled", .is_error = true };
+        log.note(.{ .phase = .end, .arg = input });
+        return .{ .text = call.name };
+    }
+
+    fn at(log: *const ReferenceBatchLog, entry: Entry) !usize {
+        for (log.items[0..log.count], 0..) |item, index| {
+            if (item.phase == entry.phase and std.mem.eql(u8, item.arg, entry.arg)) return index;
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+const reference_order_calls = [_]ReferenceCall{
+    .{ .id = "1", .name = "read", .args = "{\"tag\":\"r0\"}" },
+    .{ .id = "2", .name = "grep", .args = "{\"tag\":\"r1\"}" },
+    .{ .id = "3", .name = "edit", .args = "{\"tag\":\"e2\"}" },
+    .{ .id = "4", .name = "codemode", .args = "{\"tag\":\"c3\"}" },
+    .{ .id = "5", .name = "bash", .args = "{\"tag\":\"b4\"}" },
+    .{ .id = "6", .name = "read", .args = "{\"tag\":\"r5\"}" },
+};
+
+// reference: src/harness/harness_test.odin:276
+// Wrap each fake argument in a JSON tag so it reaches the tool after admission.
+test "harness reference: batch order after write" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const replies = [_]fake.Reply{
+        .{ .recorded = try record_reference_calls(memory.allocator(), &reference_order_calls) },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var log: ReferenceBatchLog = .{};
+    h.native.tools = .{ .context = &log, .vtable = &.{
+        .schemas = SteerTool.schemas,
+        .lane = TestTools.lane,
+        .run = ReferenceBatchLog.run,
+    } };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    errdefer std.debug.print("batch output: {s}\norder: {any}\n", .{
+        out.written(), log.items[0..log.count],
+    });
+    const results = h.native.history.items()[2].blocks;
+    try testing.expectEqual(reference_order_calls.len, results.len);
+    for (reference_order_calls, results) |call, result| {
+        // The runner adds its own footer to the final tool result after the tool returns.
+        const text = result.tool_result.parts[0].text;
+        const body, _ = std.mem.cutScalar(u8, text, '\n') orelse .{ text, "" };
+        try testing.expectEqualStrings(call.name, body);
+    }
+    const edit_end = try log.at(.{ .phase = .end, .arg = "e2" });
+    for ([_][]const u8{ "c3", "b4", "r5" }) |arg|
+        try testing.expect(try log.at(.{ .phase = .start, .arg = arg }) > edit_end);
+    for ([_][]const u8{ "r0", "r1" }) |arg|
+        try testing.expect(try log.at(.{ .phase = .end, .arg = arg }) < edit_end);
+    try h.finish();
 }

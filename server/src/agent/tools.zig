@@ -30,7 +30,7 @@ pub const CALLS_MAX: u32 = 64;
 pub const Mode = enum(u8) { all, codemode };
 
 pub const Lane = enum {
-    /// Reads nothing changes: they run in parallel, after the tree-changing calls.
+    /// Native reads wait only for earlier writes or edits.
     read,
     /// Writes and edits: one at a time, in call order, inside a write batch.
     write,
@@ -244,96 +244,26 @@ fn hooks_none_calls(_: *anyopaque, _: []const Call) void {}
 fn hooks_none_end(_: *anyopaque) void {}
 fn hooks_none_idle(_: *anyopaque, _: *const std.atomic.Value(bool)) void {}
 
-/// One step of a batch's run order: calls `first .. first + count` of `order`.
-pub const Step = struct {
-    kind: Kind,
-    first: u32,
-    count: u32,
-
-    pub const Kind = enum {
-        /// Write calls in call order, with a hook before and after.
-        writes,
-        /// One shell command.
-        bash,
-        /// The held reads, in parallel.
-        reads,
+/// Dependencies on earlier calls. The write lane serializes separately.
+pub fn waits_for(current: Lane, earlier: Lane) bool {
+    return switch (current) {
+        .write => false,
+        .read => earlier == .write,
+        .bash => earlier != .read,
     };
-};
-
-/// The run order of a batch.
-pub const Plan = struct {
-    /// Indices of the calls in run order.
-    order: [CALLS_MAX]u32 = undefined,
-    steps: [CALLS_MAX]Step = undefined,
-    step_count: u32 = 0,
-
-    pub fn items(plan: *const Plan) []const Step {
-        return plan.steps[0..plan.step_count];
-    }
-
-    pub fn calls_of(plan: *const Plan, step: Step) []const u32 {
-        return plan.order[step.first .. step.first + step.count];
-    }
-};
-
-/// The run order of calls with these lanes.
-pub fn plan_of(lanes: []const Lane) Plan {
-    assert(lanes.len <= CALLS_MAX);
-    var plan: Plan = .{};
-    var placed: u32 = 0;
-    for (lanes, 0..) |lane, index| {
-        switch (lane) {
-            .read => continue,
-            .bash => add(&plan, .bash, placed),
-            .write => {
-                const last = if (plan.step_count > 0) &plan.steps[plan.step_count - 1] else null;
-                if (last != null and last.?.kind == .writes and
-                    last.?.first + last.?.count == placed)
-                {
-                    last.?.count += 1;
-                } else add(&plan, .writes, placed);
-            },
-        }
-        plan.order[placed] = @intCast(index);
-        placed += 1;
-    }
-    const reads_first = placed;
-    for (lanes, 0..) |lane, index| {
-        if (lane != .read) continue;
-        plan.order[placed] = @intCast(index);
-        placed += 1;
-    }
-    if (placed > reads_first) {
-        plan.steps[plan.step_count] = .{
-            .kind = .reads,
-            .first = reads_first,
-            .count = placed - reads_first,
-        };
-        plan.step_count += 1;
-    }
-    assert(placed == lanes.len);
-    return plan;
 }
 
-fn add(plan: *Plan, kind: Step.Kind, first: u32) void {
-    plan.steps[plan.step_count] = .{ .kind = kind, .first = first, .count = 1 };
-    plan.step_count += 1;
-}
-
-const testing = std.testing;
-
-test "agent tools: writes batch together, bash runs alone, reads wait for the end" {
-    const lanes = [_]Lane{ .read, .write, .write, .bash, .read, .write };
-    const plan = plan_of(&lanes);
-    const steps = plan.items();
-    try testing.expectEqual(@as(usize, 4), steps.len);
-    try testing.expectEqual(Step.Kind.writes, steps[0].kind);
-    try testing.expectEqualSlices(u32, &.{ 1, 2 }, plan.calls_of(steps[0]));
-    try testing.expectEqual(Step.Kind.bash, steps[1].kind);
-    try testing.expectEqualSlices(u32, &.{3}, plan.calls_of(steps[1]));
-    try testing.expectEqual(Step.Kind.writes, steps[2].kind);
-    try testing.expectEqualSlices(u32, &.{5}, plan.calls_of(steps[2]));
-    try testing.expectEqual(Step.Kind.reads, steps[3].kind);
-    try testing.expectEqualSlices(u32, &.{ 0, 4 }, plan.calls_of(steps[3]));
-    try testing.expectEqual(@as(usize, 0), plan_of(&.{}).items().len);
+// reference: src/harness/harness_test.odin:276
+// The runner keeps the earlier-write barrier without holding reads behind bash.
+test "agent tools: only earlier calls in the dependency lanes block a call" {
+    const testing = std.testing;
+    try testing.expect(!waits_for(.read, .bash));
+    try testing.expect(!waits_for(.read, .read));
+    try testing.expect(waits_for(.read, .write));
+    try testing.expect(!waits_for(.write, .bash));
+    try testing.expect(!waits_for(.write, .read));
+    try testing.expect(!waits_for(.write, .write));
+    try testing.expect(!waits_for(.bash, .read));
+    try testing.expect(waits_for(.bash, .write));
+    try testing.expect(waits_for(.bash, .bash));
 }

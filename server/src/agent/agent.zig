@@ -2940,9 +2940,7 @@ const Slot = struct {
     arena: std.heap.ArenaAllocator,
 };
 
-/// Runs the calls of the last answer: writes in call order with a hook before and after
-/// each batch of them, a shell call alone, the reads last and in parallel. Each call meets
-/// the gate first. The results go into the history in call order, one user message.
+/// Admit the calls, run their dependency lanes, then keep their results in answer order.
 fn run_batch(native: *Native) TurnError!bool {
     const batch_ns = native.clock.monotonic_ns();
     const messages = native.history.items();
@@ -2977,7 +2975,6 @@ fn run_batch(native: *Native) TurnError!bool {
         native.stream_answer_ms = null;
         for (slots[0..count_calls]) |*slot| slot.arena.deinit();
     }
-    var lanes: [CALLS_MAX]tools_module.Lane = undefined;
     for (last.blocks) |block| {
         if (block != .tool_call or count_calls == CALLS_MAX) continue;
         const call = block.tool_call;
@@ -2987,17 +2984,13 @@ fn run_batch(native: *Native) TurnError!bool {
                 .name = call.name,
                 .args_json = if (call.args_json.len > 0) call.args_json else "{}",
             },
-            // A tool outside the catalog (codemode, an MCP tool) may change the tree: it
-            // runs alone. Checkpoint and rewind change no file: they go with the reads.
-            .lane = if (rewind_module.name_of(call.name) != null) .read else if (catalog.kind_of(
-                call.name,
-            )) |kind| native.tools.lane(kind) else .bash,
+            // Only native reads can start without waiting for earlier tree-running calls.
+            .lane = if (catalog.kind_of(call.name)) |kind| native.tools.lane(kind) else .bash,
             .route_name = native.call_route(call.name),
             .first = count_calls == 0,
             .arena = .init(native.gpa),
         };
         const slot = &slots[count_calls];
-        lanes[count_calls] = slot.lane;
         count_calls += 1;
         slot.args_note = call.args_note;
         slot.args_error = call.args_error;
@@ -3031,42 +3024,15 @@ fn run_batch(native: *Native) TurnError!bool {
     // A long round keeps the cache warm; its pings end with the round, before its results.
     native.ping_round_start(slots[0..count_calls]);
     defer native.ping_round_end();
-    const plan = tools_module.plan_of(lanes[0..count_calls]);
-    var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
-    // The state after the last writing step is taken once the ends went out: the results
-    // do not wait for it. A next step starts after the state of the step before it.
-    var after_calls: []const tools_module.Call = &.{};
-    errdefer if (after_calls.len > 0) native.hooks.vtable.after_writes(
+    var batch: Batch = .{};
+    const batch_slots = slots[0..count_calls];
+    var after_calls: [CALLS_MAX]tools_module.Call = undefined;
+    var after_count = native.execute_batch(batch_slots, &batch, &after_calls);
+    defer if (after_count > 0) native.hooks.vtable.after_writes(
         native.hooks.context,
-        after_calls,
+        after_calls[0..after_count],
     );
-    for (plan.items()) |step| {
-        if (after_calls.len > 0) {
-            native.hooks.vtable.after_writes(native.hooks.context, after_calls);
-            after_calls = &.{};
-        }
-        const order = plan.calls_of(step);
-        if (native.stopped() and !native.stream_ready) break;
-        switch (step.kind) {
-            .writes => {
-                for (order, 0..) |index, k| calls_buffer[k] = slots[index].call;
-                native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..order.len]);
-                for (order) |index| try native.run_one(&slots[index]);
-                after_calls = calls_buffer[0..order.len];
-            },
-            .bash => {
-                // A shell command, codemode or an MCP tool may change files too: the hooks
-                // decide with the call's name.
-                calls_buffer[0] = slots[order[0]].call;
-                if (!native.stream_ready) native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..1]);
-                const ran = native.run_one(&slots[order[0]]);
-                after_calls = calls_buffer[0..1];
-                native.stream_ready = false;
-                try ran;
-            },
-            .reads => try native.run_reads(slots[0..count_calls], order),
-        }
-    }
+    if (batch.failure) |err| return err;
     native.ping_round_end();
     // The guide line goes after the last result's text.
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
@@ -3166,15 +3132,15 @@ fn run_batch(native: *Native) TurnError!bool {
             .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
         } };
     }
-    // The ends go in call order with the text the model gets, after every call of the batch.
-    for (slots[0..count_calls], blocks) |*slot, block| {
+    // The internal completion barrier has already released dependents. Wire ends carry
+    // the same notes and answer order as the stored results.
+    for (batch_slots, blocks) |*slot, block| {
         try native.push_tool_end(slot, block.tool_result.parts[0].text);
     }
-    // The final undo snapshot and rewind are between calls, not tool execution.
     native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
-    if (after_calls.len > 0) {
-        native.hooks.vtable.after_writes(native.hooks.context, after_calls);
-        after_calls = &.{};
+    if (after_count > 0) {
+        native.hooks.vtable.after_writes(native.hooks.context, after_calls[0..after_count]);
+        after_count = 0;
     }
     try native.history.append(.{ .role = .user, .blocks = blocks });
     saved_results = true;
@@ -3732,8 +3698,7 @@ fn nested_approval(
 }
 
 /// Runs one admitted call; its start and its end show with the batch.
-fn run_one(native: *Native, slot: *Slot) TurnError!void {
-    const streamed = slot.first and native.stream_ready;
+fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
     if (native.stopped() and !streamed) return;
     if (slot.allowed) {
         var call = slot.call;
@@ -3763,24 +3728,177 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
     }
 }
 
-fn run_reads(native: *Native, slots: []Slot, order: []const u32) TurnError!void {
-    // One task per read; each writes only its own slot. With no free thread the Io runs the
-    // read here.
-    var group: std.Io.Group = .init;
-    for (order) |index| {
-        if (!slots[index].allowed or native.stopped()) continue;
-        // Checkpoint and rewind change the agent's own state: here, one at a time.
-        if (rewind_module.name_of(slots[index].call.name) != null) {
-            run_read(native, &slots[index]);
-            continue;
+const Batch = struct {
+    done: [CALLS_MAX]std.Io.Event = @splat(.unset),
+    mutex: std.Io.Mutex = .init,
+    failure: ?TurnError = null,
+
+    fn wait(batch: *Batch, io: std.Io, slots: []const Slot, index: u32) void {
+        for (slots[0..index], 0..) |*earlier, i| {
+            if (tools_module.waits_for(slots[index].lane, earlier.lane))
+                batch.done[i].waitUncancelable(io);
         }
-        group.async(native.io, run_read, .{ native, &slots[index] });
     }
-    // The turn runs on its own thread, so no Io cancel request reaches it. If one does, every
-    // read has still run when `await` returns; the request stays armed for the next point.
-    group.await(native.io) catch |err| switch (err) {
+
+    fn finish(batch: *Batch, io: std.Io, index: u32, result: TurnError!void) void {
+        batch.mutex.lockUncancelable(io);
+        defer batch.mutex.unlock(io);
+        assert(!batch.done[index].isSet());
+        result catch |err| if (batch.failure == null) {
+            batch.failure = err;
+        };
+        batch.done[index].set(io);
+    }
+};
+
+const BATCH_READ_WORKERS_MAX = 4;
+
+fn execute_batch(
+    native: *Native,
+    slots: []Slot,
+    batch: *Batch,
+    after_calls: *[CALLS_MAX]tools_module.Call,
+) u32 {
+    var readers: std.Io.Group = .init;
+    // Each worker handles one slice of the native reads. The turn still owns admission,
+    // the write lane, and result publication.
+    var read_count: u32 = 0;
+    for (slots) |*slot| {
+        if (slot.lane == .read) read_count += 1;
+    }
+    var workers: u32 = 0;
+    for (0..@min(read_count, BATCH_READ_WORKERS_MAX)) |i| {
+        const worker: u32 = @intCast(i);
+        readers.concurrent(native.io, execute_reads, .{ native, slots, batch, worker }) catch
+            break;
+        workers += 1;
+    }
+    // Track the mutation ranges on the turn thread for the undo hooks.
+    var mutations: [CALLS_MAX]u32 = undefined;
+    var mutation_count: u32 = 0;
+    var last_write: ?u32 = null;
+    for (slots, 0..) |*slot, i| {
+        if (slot.lane == .read) continue;
+        const index: u32 = @intCast(i);
+        mutations[mutation_count] = index;
+        if (slot.lane == .write) last_write = mutation_count;
+        mutation_count += 1;
+    }
+    var first: u32 = 0;
+    var after_count: u32 = 0;
+    for (0..mutation_count) |_| {
+        if (first == mutation_count) break;
+        if (after_count > 0) native.hooks.vtable.after_writes(
+            native.hooks.context,
+            after_calls[0..after_count],
+        );
+        const index = mutations[first];
+        const lane = slots[index].lane;
+        const overlap = lane == .bash and if (last_write) |last| first < last else false;
+        var end = first + 1;
+        if (overlap) {
+            end = mutation_count;
+        } else if (lane == .write) {
+            for (mutations[end..mutation_count]) |next| {
+                if (slots[next].lane != .write) break;
+                end += 1;
+            }
+        }
+        const run = mutations[first..end];
+        after_count = @intCast(run.len);
+        for (run, after_calls[0..after_count]) |i, *call| call.* = slots[i].call;
+        const streamed = index == 0 and native.stream_ready;
+        if (!streamed) native.hooks.vtable.before_writes(
+            native.hooks.context,
+            after_calls[0..after_count],
+        );
+        if (overlap) {
+            // Bash may still run when a later edit starts. One snapshot range covers the
+            // overlapping mutations so neither lane attributes the other's changes to a gap.
+            native.execute_overlapping(slots, batch, run, streamed, workers);
+        } else {
+            for (run) |i| {
+                native.run_ready_reads(slots, batch, i, workers);
+                batch.finish(native.io, i, native.run_one(&slots[i], streamed and i == index));
+            }
+        }
+        if (streamed) native.stream_ready = false;
+        first = end;
+    }
+    native.run_ready_reads(slots, batch, @intCast(slots.len), workers);
+    readers.await(native.io) catch |err| switch (err) {
         error.Canceled => native.io.recancel(),
     };
+    for (batch.done[0..slots.len]) |*end| assert(end.isSet());
+    return after_count;
+}
+
+fn execute_overlapping(
+    native: *Native,
+    slots: []Slot,
+    batch: *Batch,
+    run: []const u32,
+    streamed: bool,
+    workers: u32,
+) void {
+    // Run the shell lane beside later edits; the shell still waits for each earlier edit.
+    var shells: std.Io.Group = .init;
+    shells.concurrent(native.io, execute_shells, .{ native, slots, batch, run, streamed }) catch {
+        for (run) |i| {
+            native.run_ready_reads(slots, batch, i, workers);
+            batch.finish(native.io, i, native.run_one(&slots[i], streamed and i == run[0]));
+        }
+        return;
+    };
+    for (run) |i| {
+        if (slots[i].lane == .write) {
+            native.run_ready_reads(slots, batch, i, workers);
+            batch.finish(native.io, i, native.run_one(&slots[i], false));
+        }
+    }
+    native.run_ready_reads(slots, batch, @intCast(slots.len), workers);
+    shells.await(native.io) catch |err| switch (err) {
+        error.Canceled => native.io.recancel(),
+    };
+}
+
+fn execute_shells(
+    native: *Native,
+    slots: []Slot,
+    batch: *Batch,
+    run: []const u32,
+    streamed: bool,
+) void {
+    for (run) |i| {
+        if (slots[i].lane != .bash) continue;
+        batch.wait(native.io, slots, i);
+        batch.finish(native.io, i, native.run_one(&slots[i], streamed and i == run[0]));
+    }
+}
+
+fn execute_reads(native: *Native, slots: []Slot, batch: *Batch, worker: u32) void {
+    var ordinal: u32 = 0;
+    for (slots, 0..) |*slot, index| {
+        if (slot.lane != .read) continue;
+        defer ordinal += 1;
+        // Each worker takes its own slice of the reads.
+        if (ordinal % BATCH_READ_WORKERS_MAX != worker) continue;
+        const i: u32 = @intCast(index);
+        batch.wait(native.io, slots, i);
+        if (slot.allowed and !native.stopped()) native.run_read(slot);
+        batch.finish(native.io, i, {});
+    }
+}
+
+fn run_ready_reads(native: *Native, slots: []Slot, batch: *Batch, before: u32, workers: u32) void {
+    var ordinal: u32 = 0;
+    for (slots[0..before], 0..) |*slot, index| {
+        if (slot.lane != .read) continue;
+        defer ordinal += 1;
+        if (ordinal % BATCH_READ_WORKERS_MAX < workers or batch.done[index].isSet()) continue;
+        if (slot.allowed and !native.stopped()) native.run_read(slot);
+        batch.finish(native.io, @intCast(index), {});
+    }
 }
 
 fn run_read(native: *Native, slot: *Slot) void {
