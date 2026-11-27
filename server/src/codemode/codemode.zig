@@ -3121,6 +3121,9 @@ fn record_nested(
             runner.options.outcome_changed.?.store(true, .release);
         }
     }
+    if (target == .builtin and target.builtin == .bash) {
+        try outcome_bash(runner, arena, &result);
+    }
     if (std.mem.eql(u8, name, "check")) try outcome_check(runner, arena, &result);
     if (std.mem.eql(u8, name, "test_run")) {
         try outcome_test_run(runner, arena, call.args_json, &result);
@@ -3326,6 +3329,24 @@ fn outcome_ctx(
     const block = try checks_context.of_text(arena, io, runner.options.root, gate, places);
     if (block.len == 0) return "";
     return std.mem.concat(arena, u8, &.{ "\n\n", block });
+}
+
+/// A structured shell result can carry a nonzero exit without being a tool error.
+fn outcome_bash(runner: *const Runner, arena: Allocator, result: *Result) Allocator.Error!void {
+    if (!runner.options.outcome.contains(.ctx)) return;
+    if (!result.failed) {
+        const Exit = struct { exit: ?i64 = null };
+        const details = std.json.parseFromSliceLeaky(Exit, arena, result.details_json, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        if ((details.exit orelse 0) <= 0) return;
+    }
+    const note = try outcome_ctx(runner, arena, result.text);
+    if (note.len == 0) return;
+    result.text = try std.mem.concat(arena, u8, &.{ result.text, note });
 }
 
 /// A nested check's result with the outcome pieces: a clean check after a change of the

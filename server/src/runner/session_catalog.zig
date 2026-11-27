@@ -9,6 +9,7 @@
 //! harness: the policy checks each command and the sandbox runs it. The compiler writes into
 //! the temporary folder (a sandbox write root), and the library is then copied into the store.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -4308,6 +4309,79 @@ const ReferenceProject = struct {
         }, &project.stop);
     }
 };
+
+// reference: src/agent_core/outcome_test.odin:64
+test "reference: failures get source context only with the context piece" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    var numbered: std.ArrayList(u8) = .empty;
+    const line_count = 20;
+    for (1..line_count + 1) |line| try numbered.print(arena, "a {d}\n", .{line});
+    try project.write("src/a.txt", numbered.items);
+    try project.write("src/pk/p_test.odin",
+        \\package pk
+        \\
+        \\import "core:testing"
+        \\
+        \\@(test)
+        \\test_one :: proc(t: ^testing.T) {
+    ++ "\n\tx := 1\n\ttesting.expect_value(t, x, 2)\n}\n");
+    try project.write(".ymir/checks.json",
+        \\{"checks":[{"id":"txt","include":["*.txt"],"run":["/bin/sh","-c",
+        \\"printf 'src/a.txt:12:3: error: bad thing\n'; exit 1","check","{files}"],"per":"file"}],
+        \\"runners":[{"id":"tests","run":["/bin/sh","-c","printf '%b' \"$1\"; exit 1","tests",
+        \\"FAIL pk (1s)\n[ERROR] --- [d] [p_test.odin:8:test_one()] want 2, got 1\n\n
+    ++ "Finished 2 tests in 1ms. 1 test failed.\\n - pk.test_one\\twant 2, got 1\\n\"," ++
+        "\"{args}\"],\"format\":\"odin\",\"dirs\":[\"src/{arg}\"]}]} ");
+    const context_header = "Source at the failures";
+    const bash_failure =
+        \\local r = tools.bash({command="echo 'src/a.txt:3: boom'; exit 2"},{structured=true});
+    ++ " assert(r.exit == 2); text(r.text)";
+    {
+        const pieces: outcome_pieces.Pieces = .initOne(.ctx);
+        try project.start_with(.{ .outcome = pieces }, null);
+        defer project.session.deinit();
+        project.session.codemode.outcome = pieces;
+        const checked = try project.run("check", "local ok, rep = check{paths={\"src/a.txt\"}}; " ++
+            "assert(not ok); text(rep)", true);
+        if (checked.is_error) std.debug.print("{s}\n", .{checked.text});
+        try testing.expect(!checked.is_error);
+        try testing.expect(std.mem.find(u8, checked.text, "bad thing") != null);
+        try testing.expect(std.mem.find(u8, checked.text, "\n\nSource at the failures:\nsrc/a.txt:7-17\n") != null);
+        try testing.expect(std.mem.find(u8, checked.text, "    12\ta 12\n") != null);
+        const tested = try project.run("tests", "local r = tests{packages={'pk'}}; " ++
+            "assert(not r.ok and r.outcome_note == nil); text(r.text)", true);
+        errdefer std.debug.print("tests: {s}\n", .{tested.text});
+        try testing.expect(!tested.is_error);
+        try testing.expect(std.mem.find(u8, tested.text, "Source at the failures:\nsrc/pk/p_test.odin:3-9\n") != null);
+        try testing.expect(std.mem.find(u8, tested.text, "     8\t\ttesting.expect_value(t, x, 2)") != null);
+        const failed = try project.run("bash", bash_failure, true);
+        errdefer std.debug.print("bash: {s}\n", .{failed.text});
+        try testing.expect(!failed.is_error);
+        try testing.expect(std.mem.find(u8, failed.text, "boom") != null);
+        try testing.expect(std.mem.find(u8, failed.text, "Source at the failures:\nsrc/a.txt:1-8\n") != null);
+        const no_source = try project.run("no-source", "text(tools.bash({command=\"echo 'src/a.txt:3: fine'\"},{structured=true}).text); " ++
+            "text(tools.bash({command=\"echo 'src/none.txt:3: boom'; exit 2\"}," ++
+            "{structured=true}).text)", true);
+        try testing.expect(!no_source.is_error);
+        try testing.expect(std.mem.find(u8, no_source.text, "none.txt") != null);
+        try testing.expect(std.mem.find(u8, no_source.text, context_header) == null);
+    }
+    try project.start_with(.{ .outcome = .empty }, null);
+    defer project.session.deinit();
+    project.session.codemode.outcome = .empty;
+    const off = try project.run("off", "local ok, rep = check{paths={\"src/a.txt\"}}; text(rep); " ++
+        "text(tests{packages={'pk'}}.text); " ++
+        "text(tools.bash({command=\"echo 'src/a.txt:3: boom'; exit 2\"},{structured=true}).text)", true);
+    errdefer std.debug.print("context off: {s}\n", .{off.text});
+    try testing.expect(!off.is_error);
+    try testing.expect(std.mem.find(u8, off.text, "bad thing") != null);
+    try testing.expect(std.mem.find(u8, off.text, "boom") != null);
+    try testing.expect(std.mem.find(u8, off.text, context_header) == null);
+}
 
 // reference: src/agent_core/spill_test.odin:14
 test "reference: read and grep admit an external session spill" {
