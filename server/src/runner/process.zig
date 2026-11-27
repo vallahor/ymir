@@ -792,21 +792,13 @@ pub fn run(
     };
     defer mcp_live.deinit();
     try mcp_live.open();
-    // The plugins the user trusted and enabled for this root. They outlive the catalog and
-    // the runner, which call them.
-    const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
-    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    // Plugin consent belongs to the launch worktree, not the scheduler's project.
+    // The plugin host outlives the catalog and runner that call it.
     var service_http: plugin.service.HttpTransport = .init(gpa, io);
     defer service_http.deinit();
-    var plugins: plugin.Host = try .init(gpa, io, .{
-        .plugins_dir = try layout.file(arena, os, plugin.Host.PLUGINS_FOLDER),
-        .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
-        .root = root,
-        .built_in_providers = built_in,
-        .services = .{
-            .transport = service_http.transport(),
-            .credentials = .of_environ(init.environ_map),
-        },
+    var plugins = try open_session_plugins(gpa, io, arena, os, &layout, launch_root, .{
+        .transport = service_http.transport(),
+        .credentials = .of_environ(init.environ_map),
     });
     defer plugins.deinit();
     // The user's question card of ask_user{}: before the coordination that points at it.
@@ -3970,6 +3962,26 @@ fn worker_hosts(
         error.OutOfMemory => return error.OutOfMemory,
         error.BadHosts => return &.{},
     };
+}
+
+fn open_session_plugins(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    arena: std.mem.Allocator,
+    os: paths.Os,
+    layout: *const paths.StateLayout,
+    launch_root: []const u8,
+    services: ?plugin.service.Services,
+) paths.Error!plugin.Host {
+    const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
+    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    return .init(gpa, io, .{
+        .plugins_dir = try layout.file(arena, os, plugin.Host.PLUGINS_FOLDER),
+        .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
+        .root = launch_root,
+        .built_in_providers = built_in,
+        .services = services,
+    });
 }
 
 /// The working-tree root of the launch folder; the folder itself when it does not resolve.
@@ -12062,6 +12074,108 @@ fn test_git_init(arena: std.mem.Allocator, folder: []const u8) !void {
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });
     if (!result.term.success()) return error.GitFailed;
+}
+
+// reference: src/plugin_host/host_test.odin:362
+// The runner must pass the actual checkout to the plugin host, not the scheduler's project.
+test "runner process: plugin consent follows the launch worktree" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "repo/subdir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/subdir/file", .data = "fixture" });
+    const project = try std.fs.path.join(arena, &.{ home, "repo" });
+    const checkout = try request_worker_checkout(arena, io, home, project);
+    const linked_subdir = try std.fs.path.join(arena, &.{ checkout, "subdir" });
+    const subdir = try std.fs.path.join(arena, &.{ project, "subdir" });
+    const root = try launch_tree(arena, io, subdir);
+    const linked_root = try launch_tree(arena, io, linked_subdir);
+    try testing.expectEqualStrings(project, root);
+    try testing.expectEqualStrings(checkout, linked_root);
+    try tmp.dir.createDirPath(io, "state");
+    try tmp.dir.createDirPath(io, "sources/demo");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sources/demo/plugin.json",
+        .data = "{\"id\":\"demo\",\"version\":\"0.1.0\",\"contract\":1,\"experimental\":true," ++
+            "\"runtime\":\"lua\",\"entry\":\"main.lua\",\"roles\":\"both\"}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sources/demo/main.lua",
+        .data =
+        \\return function(op,input,config)
+        \\ if op == 'register' then
+        \\  return '[{"kind":"command","id":"hello","description":"Hello"}]'
+        \\ end
+        \\ local args = json.decode(input); local cfg = json.decode(config)
+        \\ return json.encode({text = cfg.text or args.text or 'hello'})
+        \\end
+        ,
+    });
+    const state = try std.fs.path.join(arena, &.{ home, "state" });
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    var main = try open_session_plugins(gpa, io, arena, .native, &layout, root, null);
+    defer main.deinit();
+    const package = try std.fs.path.join(arena, &.{ home, "sources", "demo" });
+    try main.install(arena, package, null);
+    try main.set(arena, "demo", .trust, null);
+    try main.set(arena, "demo", .enable, null);
+    var top = try open_session_plugins(gpa, io, arena, .native, &layout, project, null);
+    defer top.deinit();
+    try top.reload(arena, null);
+    try testing.expectEqual(1, top.registry.entries.len);
+    try top.configure(arena, "demo", "{\"text\":\"canonical receipt\"}", null);
+    try main.reload(arena, null);
+    try expect_plugin_receipt(&main, arena, "{\"text\":\"canonical receipt\"}");
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(io, "repo/.ymir/local/project.db", .{}),
+    );
+    var linked = try open_session_plugins(gpa, io, arena, .native, &layout, linked_root, null);
+    defer linked.deinit();
+    try linked.reload(arena, null);
+    try testing.expectEqual(0, linked.registry.entries.len);
+    const report = try linked.inspect(arena);
+    try testing.expect(std.mem.find(u8, report, "\"trusted\":false") != null);
+    try testing.expect(std.mem.find(u8, report, "\"enabled\":false") != null);
+    try testing.expectError(error.TrustMissing, linked.set(arena, "demo", .enable, null));
+    try linked.set(arena, "demo", .trust, null);
+    try linked.reload(arena, null);
+    try testing.expectEqual(0, linked.registry.entries.len);
+    try linked.set(arena, "demo", .enable, null);
+    var linked_top = try open_session_plugins(
+        gpa,
+        io,
+        arena,
+        .native,
+        &layout,
+        checkout,
+        null,
+    );
+    defer linked_top.deinit();
+    try linked_top.reload(arena, null);
+    try testing.expectEqual(1, linked_top.registry.entries.len);
+    try linked_top.configure(arena, "demo", "{\"text\":\"linked receipt\"}", null);
+    try linked.reload(arena, null);
+    try expect_plugin_receipt(&linked, arena, "{\"text\":\"linked receipt\"}");
+    try main.reload(arena, null);
+    try expect_plugin_receipt(&main, arena, "{\"text\":\"canonical receipt\"}");
+}
+
+fn expect_plugin_receipt(
+    host: *plugin.Host,
+    arena: std.mem.Allocator,
+    expected: []const u8,
+) !void {
+    const reply = try host.command(arena, "demo", "hello", "{}");
+    try std.testing.expect(!reply.is_error);
+    try std.testing.expectEqualStrings(expected, reply.text);
 }
 
 /// The earlier program's store: exactly its two tables.
