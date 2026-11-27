@@ -3905,6 +3905,11 @@ fn execute_batch(
     var last_write: ?u32 = null;
     var first_shell: ?u32 = null;
     for (slots, 0..) |*slot, i| {
+        if (!slot.allowed) {
+            // A settled call has no work. Its dependents need not wait for a job.
+            batch.done[i].set(native.io);
+            continue;
+        }
         switch (slot.lane) {
             .read => {
                 read_count += 1;
@@ -4019,6 +4024,7 @@ fn execute_reads(native: *Native, slots: []Slot, batch: *Batch, job: ReadJob) vo
     if (batch.abandoned) return;
     var ordinal: u32 = 0;
     for (slots, 0..) |*slot, index| {
+        if (!slot.allowed) continue;
         switch (job) {
             .scout => if (slot.lane != .scout) continue,
             .files => |worker| {
@@ -4029,7 +4035,7 @@ fn execute_reads(native: *Native, slots: []Slot, batch: *Batch, job: ReadJob) vo
         }
         const i: u32 = @intCast(index);
         batch.wait(native.io, slots, i);
-        if (slot.allowed and !native.stopped()) native.run_read(slot);
+        if (!native.stopped()) native.run_read(slot);
         batch.finish(native.io, i, {});
     }
 }
@@ -5031,6 +5037,50 @@ test "agent core: a batch spawn failure runs no calls" {
         try std.testing.expectEqual(0, fixture.runs.load(.monotonic));
         try std.testing.expectError(error.ConcurrencyUnavailable, result);
     }
+}
+
+// no reference test: git grep -nE 'run_batch|Refused' -- 'src/*_test.odin'
+// The existing gate fixture supplies the refusal; worker availability must not replace it.
+test "agent core: a denied read needs no worker to publish its refusal" {
+    const Deny = struct {
+        const TEXT = "Blocked by the test probe";
+
+        fn check(_: ?*anyopaque, _: seam.ToolCall) seam.GateResult {
+            return .{ .deny = TEXT };
+        }
+    };
+    const calls: []const types.Block = &.{.{ .tool_call = .{
+        .id = "r",
+        .name = "read",
+        .args_json = "{\"path\":\"a.zig\"}",
+    } }};
+    var io: std.Io.Threaded = .init(std.testing.allocator, .{
+        .concurrent_limit = .limited(0),
+    });
+    defer io.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var native: Native = .init(std.testing.allocator, io.io(), clock.clock(), BatchFault.config);
+    defer native.deinit();
+    var fixture: BatchFault = .{};
+    native.tools = .{ .context = &fixture, .vtable = &BatchFault.tools };
+    native.gate = .{ .check_fn = Deny.check };
+    try BatchFault.seed(&native, calls);
+    _ = try native.run_batch();
+    try std.testing.expectEqual(0, fixture.runs.load(.monotonic));
+    try std.testing.expectEqual(2, native.history.items().len);
+    const result = native.history.items()[1].blocks[0].tool_result;
+    try std.testing.expectEqualStrings(Deny.TEXT, result.parts[0].text);
+    native.running = true;
+    const wire = native.agent();
+    for (0..2) |_| {
+        const start = wire.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(start == .tool_start);
+    }
+    const end = wire.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(end == .tool_end);
+    try std.testing.expectEqualStrings("r", end.tool_end.call_id);
+    try std.testing.expectEqualStrings(Deny.TEXT, end.tool_end.output);
+    try std.testing.expect(end.tool_end.is_error);
 }
 
 // no reference test: git grep -n -E 'waits_for|run_batch' -- 'src/harness/*_test.odin'
