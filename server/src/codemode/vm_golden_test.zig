@@ -521,6 +521,13 @@ fn answer(
         .text = "bash failed",
         .failed = true,
     };
+    if (eql(u8, name, "read") and has(args, "\"whole\":true")) {
+        for (FILES_FAILED) |f| {
+            if (has(args, f[0])) return .{ .text = f[1], .failed = true };
+        }
+        // The pinned host's fallback response ends in the bytes returned by the whole read.
+        return .{ .text = try arena.print("{d}\n{s}", .{ FILE_DEFAULT.len, FILE_DEFAULT }) };
+    }
     if (eql(u8, name, "read") and has(args, "\"raw\":true")) return raw(arena, args, files);
     if (eql(u8, name, "read") and structured and has(args, "\"a.txt\"")) return .{
         .text = "a.txt: 10 lines",
@@ -688,6 +695,10 @@ fn answer(
     };
     if (eql(u8, name, "claim") and has(args, "busy")) return .{
         .text = "busy: a.odin held by w1\nother\r\nbusy: b.odin held by w2\n",
+    };
+    if (eql(u8, name, "claim") and has(args, ".txt")) return .{
+        .text = "claimed",
+        .details_json = "{\"outcome\":\"Granted\"}",
     };
     if (control(name, args)) |r| return r;
     if (eql(u8, name, "grep") and structured) return .{
@@ -998,6 +1009,8 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 // reference: src/native_eval/native_eval_test.odin:192
 // Rows 9–10: src/native_eval/native_eval_test.odin:836.
 // Rows 23, 28, 36: src/native_eval/native_eval_test.odin:342.
+// Row 27: src/native_eval/native_eval_test.odin:314.
+// Row 37: src/native_eval/native_eval_test.odin:795.
 // Row 42: src/native_eval/native_eval_test.odin:880.
 // Row 49: src/native_eval/native_eval_test.odin:362.
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
@@ -1094,7 +1107,10 @@ test "codemode vm_golden: an uncaught replace_all read error names the script li
         result.text,
         "[string \"codemode\"]:2: replace_all: gone.txt: no such file",
     ));
-    try testing.expectEqualStrings("read {\"path\":\"gone.txt\",\"raw\":true}\n", fake.calls.items);
+    try testing.expectEqualStrings(
+        "read {\"byte\":0,\"path\":\"gone.txt\",\"whole\":true}\n",
+        fake.calls.items,
+    );
 }
 
 test "codemode vm_golden: a missing helper fails the comparison" {

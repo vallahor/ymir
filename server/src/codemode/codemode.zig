@@ -3464,8 +3464,15 @@ const Link = struct {
 
     const VTABLE: file_helpers.Files.VTable = .{ .read = read, .find = find, .write = write };
 
-    fn files(link: *Link) file_helpers.Files {
-        return .{ .context = link, .vtable = &VTABLE };
+    const REPLACE_VTABLE: file_helpers.Files.VTable = .{
+        .read = read_replacement,
+        .find = find,
+        .write = write_replacement,
+        .claim = claim,
+    };
+
+    fn files(link: *Link, replace: bool) file_helpers.Files {
+        return .{ .context = link, .vtable = if (replace) &REPLACE_VTABLE else &VTABLE };
     }
 
     fn effect_of(link: *Link, kind: harness_catalog.Kind) catalog_module.Effect {
@@ -3503,6 +3510,55 @@ const Link = struct {
             },
         };
         return .{ .content = details.content };
+    }
+
+    // reference: src/cm_lib/data.odin:169
+    fn read_replacement(context: *anyopaque, arena: Allocator, path: []const u8) LuaFailure!file_helpers.Read {
+        const link: *Link = @ptrCast(@alignCast(context));
+        var data: std.ArrayList(u8) = .empty;
+        // The declared file size bounds the loop; every non-final page must add bytes.
+        while (data.items.len <= file_helpers.READ_WHOLE_MAX) {
+            const args = try std.json.Stringify.valueAlloc(arena, .{
+                .byte = data.items.len,
+                .path = path,
+                .whole = true,
+            }, .{});
+            const result = try nested_call(link.ev, link.runner, .{ .builtin = .read }, args, false, link.effect_of(.read), .ok);
+            if (result.failed) {
+                if (std.mem.find(u8, result.text, "is a binary file") != null) return .{
+                    .binary = true,
+                };
+                return .{ .err = result.text };
+            }
+            const header, const chunk = std.mem.cutScalar(u8, result.text, '\n') orelse
+                return .{ .err = result.text };
+            const size = std.fmt.parseInt(usize, header, 10) catch return .{ .err = result.text };
+            if (size > file_helpers.READ_WHOLE_MAX) return .{
+                .err = try file_helpers.over_whole(arena, path, size),
+            };
+            if (chunk.len > size -| data.items.len) break;
+            try data.appendSlice(arena, chunk);
+            if (data.items.len == size) return .{ .content = data.items };
+            if (chunk.len == 0) break;
+        }
+        return .{ .err = try arena.print("{s}: incomplete whole read", .{path}) };
+    }
+
+    fn claim(context: *anyopaque, arena: Allocator, paths: []const []const u8) LuaFailure![]const u8 {
+        const link: *Link = @ptrCast(@alignCast(context));
+        if (link.runner.catalog.find("claim") == null) return "";
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .action = "claim", .paths = paths }, .{});
+        const result = try nested_call(link.ev, link.runner, .{ .other = "claim" }, args, false, .write, .ok);
+        if (result.failed) return result.text;
+        const why = (try claim_failure(arena, result)) orelse return "";
+        return if (why.len > 0) why else "claim did not grant the paths";
+    }
+
+    fn write_replacement(context: *anyopaque, arena: Allocator, path: []const u8, content: []const u8) LuaFailure![]const u8 {
+        const link: *Link = @ptrCast(@alignCast(context));
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .content = content, .path = path }, .{});
+        const result = try nested_call(link.ev, link.runner, .{ .builtin = .write }, args, false, link.effect_of(.write), .ok);
+        return if (result.failed) result.text else "";
     }
 
     /// One raw page: the whole lines from line `first` (`byte` > 0: where that line starts).
@@ -3567,7 +3623,7 @@ const Link = struct {
         const link: *Link = @ptrCast(@alignCast(context));
         const args = try std.json.Stringify.valueAlloc(
             arena,
-            .{ .pattern = pattern, .limit = limit },
+            .{ .limit = limit, .pattern = pattern },
             .{},
         );
         const result = try nested_call(
@@ -3943,7 +3999,7 @@ fn file_helper(
         else => return raise(ev, usage),
     };
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
-    const outcome = try helper(ev.arena, link.files(), parsed);
+    const outcome = try helper(ev.arena, link.files(helper == file_helpers.replace_all), parsed);
     if (outcome.failed) {
         // An uncaught read error names the script call. pcall gets the helper's text.
         if (outcome.read_error and ev.protected == 0) {
@@ -4467,10 +4523,15 @@ fn lua_claim(ev: *Eval, runner: *Runner, given: Value) LuaFailure![]const Value 
 /// Claim's result: true when the outcome is granted; else its busy lines (or its text) raise,
 /// so the edit after the claim does not run.
 fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Value {
+    if (try claim_failure(ev.arena, result)) |why| return eval.throw(ev, why);
+    return lib.ret1(ev, value.TRUE);
+}
+
+fn claim_failure(arena: Allocator, result: catalog_module.Result) Allocator.Error!?[]const u8 {
     const Details = struct { outcome: []const u8 = "" };
     const details = std.json.parseFromSliceLeaky(
         Details,
-        ev.arena,
+        arena,
         result.details_json,
         .{ .ignore_unknown_fields = true },
     ) catch |err| switch (err) {
@@ -4479,7 +4540,7 @@ fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Val
     };
     const Outcome = enum { Granted, Busy };
     if (std.meta.stringToEnum(Outcome, details.outcome)) |outcome| switch (outcome) {
-        .Granted => return lib.ret1(ev, value.TRUE),
+        .Granted => return null,
         .Busy => {},
     };
     var busy: std.ArrayList(u8) = .empty;
@@ -4487,11 +4548,10 @@ fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Val
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (!std.mem.startsWith(u8, line, "busy: ")) continue;
-        if (busy.items.len > 0) try busy.append(ev.arena, '\n');
-        try busy.appendSlice(ev.arena, line);
+        if (busy.items.len > 0) try busy.append(arena, '\n');
+        try busy.appendSlice(arena, line);
     }
-    if (busy.items.len > 0) return eval.throw(ev, busy.items);
-    return eval.throw(ev, result.text);
+    return if (busy.items.len > 0) busy.items else result.text;
 }
 
 /// expect="ok"|"fail"|"any" of a table.
