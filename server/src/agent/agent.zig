@@ -2953,6 +2953,17 @@ fn publish_raw_batch_ends(native: *Native, slots: []const Slot) void {
     }
 }
 
+/// Collect a script that started during answer streaming, without replaying it.
+fn settle_batch_stream(native: *Native, slot: *Slot) void {
+    assert(native.stream_ready);
+    const arena = slot.arena.allocator();
+    if (native.tools.settle_stream(arena, slot.call, &native.stop, false)) |result| {
+        slot.result = result;
+    }
+    native.hooks.vtable.after_writes(native.hooks.context, &.{slot.call});
+    native.stream_ready = false;
+}
+
 /// Admit the calls, run their dependency lanes, then keep their results in answer order.
 fn run_batch(native: *Native) TurnError!bool {
     const batch_ns = native.clock.monotonic_ns();
@@ -2968,12 +2979,7 @@ fn run_batch(native: *Native) TurnError!bool {
     defer {
         if (native.stream_ready) {
             assert(count_calls > 0);
-            const slot = &slots[0];
-            if (native.tools.settle_stream(slot.arena.allocator(), slot.call, &native.stop, false)) |result| {
-                slot.result = result;
-            }
-            native.hooks.vtable.after_writes(native.hooks.context, &.{slot.call});
-            native.stream_ready = false;
+            native.settle_batch_stream(&slots[0]);
         }
         if (had_stream and !saved_results and count_calls > 0) {
             const slot = &slots[0];
@@ -3045,7 +3051,19 @@ fn run_batch(native: *Native) TurnError!bool {
     var batch: Batch = .{};
     const batch_slots = slots[0..count_calls];
     var after_calls: [CALLS_MAX]tools_module.Call = undefined;
-    var after_count = try native.execute_batch(batch_slots, &batch, &after_calls);
+    var after_count = native.execute_batch(batch_slots, &batch, &after_calls) catch |err| failed: {
+        // The jobs have joined without running. Keep the settled refusals and the
+        // not-started results through the same reserved path as an execution failure.
+        if (native.stream_ready) {
+            const slot = &batch_slots[0];
+            native.settle_batch_stream(slot);
+            native.mask(slot) catch {
+                slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
+            };
+        }
+        batch.failure = err;
+        break :failed 0;
+    };
     defer if (after_count > 0) native.hooks.vtable.after_writes(
         native.hooks.context,
         after_calls[0..after_count],
@@ -4962,6 +4980,69 @@ test "agent core: a denied read needs no worker to publish its refusal" {
     try std.testing.expect(end.tool_end.is_error);
 }
 
+// no reference test: git grep -nE 'run_batch|Refused' -- 'src/*_test.odin'
+// End order after the batch joins: src/agent_core/agent_core.odin:2313–2373.
+test "agent core: a mixed batch spawn failure keeps the settled refusal" {
+    const Gate = struct {
+        const DENIED_ID = "denied";
+        const REFUSAL = "Blocked by the test probe";
+
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            if (std.mem.eql(u8, call.id, DENIED_ID)) return .{ .deny = REFUSAL };
+            return .allow;
+        }
+    };
+    const calls: []const types.Block = &.{
+        .{ .tool_call = .{ .id = "r1", .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "r2", .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = Gate.DENIED_ID, .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "r3", .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "r4", .name = "read", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "s", .name = "scout", .args_json = "{}" } },
+    };
+    const gpa = std.testing.allocator;
+    var io: std.Io.Threaded = .init(gpa, .{ .concurrent_limit = .limited(4) });
+    defer io.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var native: Native = .init(gpa, io.io(), clock.clock(), BatchFault.config);
+    defer native.deinit();
+    var fixture: BatchFault = .{};
+    native.tools = .{ .context = &fixture, .vtable = &BatchFault.tools };
+    native.gate = .{ .check_fn = Gate.check };
+    try BatchFault.seed(&native, calls);
+
+    try std.testing.expectError(error.ConcurrencyUnavailable, native.run_batch());
+    try std.testing.expectEqual(0, fixture.runs.load(.monotonic));
+    try native.push_turn_failure("the tool batch could not start");
+    native.running = true;
+    const wire = native.agent();
+    for (0..2 * calls.len) |_| {
+        const start = wire.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(start == .tool_start);
+    }
+    const results = if (native.history.items().len == 2) native.history.items()[1].blocks else &.{};
+    for (calls, 0..) |block, index| {
+        const end = wire.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(.tool_end, std.meta.activeTag(end));
+        const id = block.tool_call.id;
+        try std.testing.expectEqualStrings(id, end.tool_end.call_id);
+        const expected = if (std.mem.eql(u8, id, Gate.DENIED_ID))
+            Gate.REFUSAL
+        else
+            History.NOT_STARTED;
+        try std.testing.expectEqualStrings(expected, end.tool_end.output);
+        try std.testing.expect(end.tool_end.is_error);
+        try std.testing.expectEqual(calls.len, results.len);
+        try std.testing.expect(results[index] == .tool_result);
+        const result = results[index].tool_result;
+        try std.testing.expectEqualStrings(id, result.call_id);
+        try std.testing.expectEqualStrings(expected, result.parts[0].text);
+        try std.testing.expect(result.is_error);
+    }
+    const failure = wire.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(failure == .failure);
+}
+
 // no reference test: git grep -n -E 'waits_for|run_batch' -- 'src/harness/*_test.odin'
 // The failing allocator rejects every allocation after the edit's result is made.
 test "agent core: an allocation failure keeps the completed edit result and end" {
@@ -5102,9 +5183,15 @@ test "agent core: a history copy failure keeps the nested edit patch in the End"
     native.history.arena = .init(failing.allocator());
     // The provider answer is already owned by the caller. The first history-arena
     // allocation will be the finished result copy, not the assistant message.
+    const args_note = "The answer assembler kept an argument note.";
     try native.history.messages.append(gpa, .{ .role = .assistant, .blocks = &.{
-        .{ .tool_call = .{ .id = "root/with/slashes", .name = "codemode", .args_json =
-        \\{"code":"tools.edit{path='owned.txt', oldText='old', newText='new'}"}
+        .{ .tool_call = .{
+            .id = "root/with/slashes",
+            .name = "codemode",
+            .args_json =
+            \\{"code":"tools.edit{path='owned.txt', oldText='old', newText='new'}"}
+            ,
+            .args_note = args_note,
         } },
     } });
     try std.testing.expectError(error.OutOfMemory, native.run_batch());
@@ -5123,15 +5210,16 @@ test "agent core: a history copy failure keeps the nested edit patch in the End"
     native.running = true;
     const wire = native.agent();
     const events_max = 8;
-    const details = for (0..events_max) |_| {
+    const end = for (0..events_max) |_| {
         const event = wire.next() orelse return error.TestUnexpectedResult;
         if (event == .tool_end) {
             if (std.mem.eql(u8, event.tool_end.call_id, result.call_id)) {
                 try std.testing.expect(!event.tool_end.is_error);
-                break event.tool_end.details;
+                break event.tool_end;
             }
         }
     } else return error.TestUnexpectedResult;
+    const details = end.details;
     const field = "\"nestedCalls\":";
     const start = std.mem.find(u8, details, field) orelse return error.TestUnexpectedResult;
     const nested = details[start + field.len ..];
@@ -5145,6 +5233,12 @@ test "agent core: a history copy failure keeps the nested edit patch in the End"
         \\"complete":true,"omitted":0}}
     ;
     try std.testing.expectEqualStrings(expected, nested);
+    // Both Ends contain the same patch. Only the prepared End has the argument note.
+    const note_line = "\n" ++ args_note;
+    try std.testing.expect(std.mem.find(u8, result.parts[0].text, note_line) == null);
+    try std.testing.expect(std.mem.find(u8, end.output, note_line) != null);
+    const next = wire.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(next == .pending);
 }
 
 const RETENTION_DESCRIPTOR: Descriptor = .{
