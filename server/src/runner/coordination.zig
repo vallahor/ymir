@@ -9305,6 +9305,83 @@ test "query reference: oracle tree includes its own session and its main" {
     try testing.expect(pass);
 }
 
+// reference: src/agent_core/query_test.odin:314
+test "query reference: database classification by file" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.memory.allocator();
+    const dir = fixture.tmp.dir;
+    const io = testing.io;
+    const copy_sql = try arena.print("VACUUM INTO '{s}/copy.db'", .{fixture.root});
+    try fixture.runner.db.exec(try arena.dupeSentinel(u8, copy_sql, 0));
+    {
+        var refusal: store.Refusal = .{};
+        const two_path = try fixture.path("repo/.ymir/local/sessions/s_two/session.db");
+        var two = try store.open(.session, two_path, .read_write, &refusal);
+        defer two.close();
+        const copy_two = try arena.print("VACUUM INTO '{s}/two.db'", .{fixture.root});
+        try two.exec(try arena.dupeSentinel(u8, copy_two, 0));
+    }
+    {
+        const path = try fixture.path("repo/.ymir/local/other.db");
+        var other = try sqlite.Db.open(path, .read_write_create);
+        defer other.close();
+        try other.exec("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('secret');");
+    }
+    try dir.symLink(io, ".ymir/local/project.db", "repo/link.db", .{});
+    try dir.symLink(io, ".ymir/local/sessions/s_two/session.db", "repo/two_link.db", .{});
+    try dir.symLink(io, ".ymir/local/sessions/s_one/session.db", "repo/one.db", .{});
+    var pass = true;
+    const project_names = [_][]const u8{
+        "copy.db", "link.db", ".ymir/local/PROJECT.DB", ".ymir/local/./project.db",
+    };
+    for (project_names) |name| {
+        const result = try fixture.db(try arena.print(
+            "{{\"name\":\"{s}\",\"sql\":\"SELECT id, task, answer FROM run\"}}",
+            .{name},
+        ));
+        for ([_][]const u8{ "yw_x", "secret" }) |marker| {
+            if (std.mem.find(u8, result.text, marker) != null) pass = false;
+        }
+    }
+    const copied = try fixture.db(
+        \\{"name":"copy.db","sql":"SELECT id FROM run ORDER BY id"}
+    );
+    if (copied.failed or std.mem.find(u8, copied.text, "yw_a") == null or
+        std.mem.find(u8, copied.text, "yw_b") == null)
+    {
+        std.debug.print("{s}\n", .{copied.text});
+        pass = false;
+    }
+    for ([_][]const u8{ "two.db", "two_link.db" }) |name| {
+        const result = try fixture.db(try arena.print(
+            "{{\"name\":\"{s}\",\"sql\":\"SELECT * FROM setting\"}}",
+            .{name},
+        ));
+        const outside = std.mem.find(u8, result.text, "is not of your session tree") != null;
+        if (!result.failed or !outside) {
+            std.debug.print("{s}: {s}\n", .{ name, result.text });
+            pass = false;
+        }
+    }
+    const other = try fixture.db(
+        \\{"name":".ymir/local/other.db","sql":"SELECT * FROM t"}
+    );
+    if (!other.failed or std.mem.find(u8, other.text, "db{} does not read") == null) {
+        std.debug.print("other.db: {s}\n", .{other.text});
+        pass = false;
+    }
+    const own = try fixture.db(
+        \\{"name":"one.db","sql":"SELECT count(*) AS n FROM agent_message"}
+    );
+    if (own.failed or std.mem.find(u8, own.details_json, "\"n\":2") == null) {
+        std.debug.print("one.db: {s}\n", .{own.text});
+        pass = false;
+    }
+    try testing.expect(pass);
+}
+
 const QUERY_REFERENCE_MAP = [_]struct {
     name: []const u8,
     database: enum { project, session, planner },

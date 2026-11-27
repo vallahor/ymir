@@ -203,8 +203,7 @@ fn target_of(place: Query.Place, arena: Allocator, name: []const u8) Error!Targe
     return .{ .session = try session_path(place, arena, name) };
 }
 
-// External files must be below the caller's checkout, not in project or Git state. The
-// read-only open also refuses symbolic links. The schema check catches copies and hard links.
+// Accept only checkout paths. Screen both the request and the resolved path before opening.
 fn external_path(arena: Allocator, cwd: []const u8, name: []const u8) Error![]const u8 {
     const path = std.fs.path;
     if (!path.isAbsolute(cwd)) return error.UnregisteredFile;
@@ -212,15 +211,19 @@ fn external_path(arena: Allocator, cwd: []const u8, name: []const u8) Error![]co
     const root = try path.resolveAlloc(arena, &.{cwd});
     const parts: []const []const u8 = if (path.isAbsolute(name)) &.{name} else &.{ root, name };
     const file = try path.resolveAlloc(arena, parts);
-    if (!std.mem.startsWith(u8, file, root) or file.len <= root.len) {
-        return error.UnregisteredFile;
-    }
-    if (!path.isSep(root[root.len - 1]) and !path.isSep(file[root.len])) {
-        return error.UnregisteredFile;
-    }
-    var components = std.mem.tokenizeAny(u8, file[root.len..], "/\\");
-    while (components.next()) |part| {
-        if (std.ascii.eqlIgnoreCase(part, ".ymir")) return error.UnregisteredFile;
+    _ = try path_area(root, file);
+    return file;
+}
+
+const PathArea = enum { checkout, state };
+
+fn path_area(root: []const u8, file: []const u8) Error!PathArea {
+    const tail = relative_child(root, file) orelse return error.UnregisteredFile;
+    var area: PathArea = .checkout;
+    var components = std.mem.tokenizeAny(u8, tail, "/\\");
+    for (0..INPUT_BYTES_MAX) |_| {
+        const part = components.next() orelse return area;
+        if (std.ascii.eqlIgnoreCase(part, ".ymir")) area = .state;
         if (std.ascii.eqlIgnoreCase(part, ".git")) return error.UnregisteredFile;
         // Refuse Windows alternate data streams, device paths, and special spellings.
         if (std.mem.findScalar(u8, part, ':') != null) return error.UnregisteredFile;
@@ -228,7 +231,23 @@ fn external_path(arena: Allocator, cwd: []const u8, name: []const u8) Error![]co
             return error.UnregisteredFile;
         }
     }
-    return file;
+    return error.UnregisteredFile;
+}
+
+fn relative_child(root: []const u8, file: []const u8) ?[]const u8 {
+    if (root.len == 0 or file.len <= root.len) return null;
+    if (!std.mem.startsWith(u8, file, root)) return null;
+    if (std.fs.path.isSep(root[root.len - 1])) return file[root.len..];
+    if (std.fs.path.isSep(file[root.len])) return file[root.len + 1 ..];
+    return null;
+}
+
+fn canonical_path(io: std.Io, arena: Allocator, path: []const u8) Error![]const u8 {
+    return std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Interrupted,
+        else => error.UnregisteredFile,
+    };
 }
 
 fn file_identity(io: std.Io, path: []const u8) Error!std.Io.File.Stat {
@@ -621,11 +640,18 @@ fn read_db(
     if (args.schema and target == .project) {
         return project_schema(arena, stop, try notes.of(io, arena, args.name, target));
     }
+    var budget: Budget = .{ .stop = stop };
+    const failing: Failing = .{
+        .target = target,
+        .sql = args.sql,
+        .notes = notes,
+        .name = args.name,
+    };
     var connection = switch (target) {
         .project, .planner => try sqlite.Db.open_workspace(),
-        .session, .external => |path| try open_file(io, arena, path),
+        .session => |path| try open_file(io, arena, path),
+        .external => |path| return read_path(place, io, arena, path, args, &budget, failing),
     };
-    var budget: Budget = .{ .stop = stop };
     defer connection.close();
     try budget.install(connection);
     const policy: Policy = switch (target) {
@@ -640,29 +666,134 @@ fn read_db(
             try verify_session(connection, args.name);
             break :session .session;
         },
-        .external => external: {
-            try connection.exec("BEGIN");
-            try verify_external(connection);
-            break :external .external;
-        },
+        .external => unreachable,
     };
+    return execute_db(connection, io, arena, args, policy, failing);
+}
+
+const FileKind = enum { project, planner, session, external };
+
+fn file_kind(connection: sqlite.Db, arena: Allocator, path: []const u8) Error!FileKind {
+    const tables = try names_of(connection, arena, null);
+    if (listed("run", tables)) return .project;
+    if (listed("plan", tables) and listed("step", tables)) return .planner;
+    if (listed("agent_message", tables)) return .session;
+    if (std.ascii.eqlIgnoreCase(std.fs.path.basename(path), "session.db")) return .session;
+    return .external;
+}
+
+fn tree_session_file(place: Query.Place, connection: sqlite.Db, path: []const u8) Error!bool {
+    // The canonical, single-link file must be the caller's own or a named tree member.
+    if (std.mem.eql(u8, place.session, path)) return true;
+    const local = std.fs.path.dirname(place.project.filename()) orelse return false;
+    const parent = std.fs.path.dirname(path) orelse return false;
+    const collection = std.fs.path.dirname(parent) orelse return false;
+    if (!std.ascii.eqlIgnoreCase(std.fs.path.basename(path), "session.db")) return false;
+    const category = relative_child(local, collection) orelse return false;
+    if (!listed(category, &.{ "sessions", "runs" })) return false;
+    const id = std.fs.path.basename(parent);
+    if (!Query.valid_id(id) or !try Query.tree_id(place, id)) return false;
+    verify_session(connection, id) catch |err| switch (err) {
+        error.OutsideTree => return false,
+        else => |other| return other,
+    };
+    return true;
+}
+
+fn read_path(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    path: []const u8,
+    args: DbArgs,
+    budget: *Budget,
+    failing: Failing,
+) Error!Result {
+    const root = try canonical_path(io, arena, place.caller.cwd);
+    const file = try canonical_path(io, arena, path);
+    const area = try path_area(root, file);
+    const project = place.project.filename();
+    const planner = place.planner.filename();
+    const local = std.fs.path.dirname(project) orelse "";
+    if (area == .state and relative_child(local, file) == null and
+        !std.mem.eql(u8, file, planner)) return error.UnregisteredFile;
+    const requested_root = try std.fs.path.resolveAlloc(arena, &.{place.caller.cwd});
+    if (try path_area(requested_root, path) == .state and area != .state) {
+        return error.UnregisteredFile;
+    }
+
+    var source = try open_file(io, arena, file);
+    defer source.close();
+    try budget.install(source);
+    try source.exec("BEGIN");
+    const kind = try file_kind(source, arena, file);
+    switch (kind) {
+        .project, .planner => {
+            if (area == .state and !std.mem.eql(u8, file, project) and
+                !std.mem.eql(u8, file, planner)) return state_file_refusal(arena, path);
+            const scoped: ScopedKind = if (kind == .project) .project else .planner;
+            var workspace = try sqlite.Db.open_workspace();
+            defer workspace.close();
+            try budget.install(workspace);
+            try workspace.exec(SNAPSHOT_SIZE ++ "; PRAGMA trusted_schema=OFF; " ++
+                "PRAGMA temp_store=MEMORY; BEGIN");
+            workspace.limit_value_bytes(VALUE_BYTES_MAX);
+            // Use the file that was classified, not a second lookup of the supplied path.
+            try snapshot_scope(source, place);
+            if (scoped == .planner) {
+                try Query.attach(source, "ATTACH DATABASE ? AS source", planner);
+                try source.exec(snapshot_plans(.source));
+            }
+            try copy_tables(workspace, source, arena, .main, scoped, args);
+            try workspace.exec("COMMIT");
+            return execute_db(workspace, io, arena, args, .snapshot, failing);
+        },
+        .session => {
+            if (!try tree_session_file(place, source, file)) return outside_session_file(arena, path);
+            return execute_db(source, io, arena, args, .session, failing);
+        },
+        .external => {
+            if (area == .state) return state_file_refusal(arena, path);
+            // Only classified project, planner and tree session files may be aliases.
+            if (!std.mem.eql(u8, path, file)) return error.UnregisteredFile;
+            try verify_external(source);
+            return execute_db(source, io, arena, args, .external, failing);
+        },
+    }
+}
+
+fn outside_session_file(arena: Allocator, path: []const u8) Error!Result {
+    const parent = std.fs.path.dirname(path) orelse path;
+    return .{ .text = try arena.print("db: {s} is not of your session tree (your session and " ++
+        "its runs); its conversation is not readable here", .{std.fs.path.basename(parent)}), .failed = true };
+}
+
+fn state_file_refusal(arena: Allocator, path: []const u8) Error!Result {
+    return .{ .text = try arena.print("db: {s} is one of ymir's own files that db{{}} does not " ++
+        "read (it reads project, planner and the session.db files of your session tree)", .{path}), .failed = true };
+}
+
+fn execute_db(
+    connection: sqlite.Db,
+    io: std.Io,
+    arena: Allocator,
+    args: DbArgs,
+    policy: Policy,
+    failing: Failing,
+) Error!Result {
     if (args.schema) return read_schema(
         connection,
         arena,
         .{ .scoped = policy },
-        try notes.of(io, arena, args.name, target),
+        try failing.notes.of(io, arena, args.name, failing.target),
     );
     for (args.args) |arg| switch (arg) {
         .string, .integer, .float, .bool => {},
         else => return .{ .text = ARGS_TYPES, .failed = true },
     };
-    const failing: Failing = .{
-        .target = target,
-        .sql = args.sql,
-        .notes = notes,
-        .name = args.name,
-    };
     try connection.set_authorizer(authorize, @constCast(&policy));
+    defer connection.set_authorizer(null, null) catch |err|
+        std.log.warn("db: could not clear the query authorizer: {t}", .{err});
     const sql = try arena.dupeSentinel(u8, args.sql, 0);
     var statement = connection.prepare_read(sql) catch |err|
         return query_failure(connection, io, arena, failing, err);
