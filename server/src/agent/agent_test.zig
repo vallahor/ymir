@@ -2511,6 +2511,89 @@ test "agent recovery: a clean HTTP end without a terminal discards a valid edit"
     try expect_no_tool_effects(&tools);
 }
 
+// no reference test: git grep -n -e stop_again -e end_turn a0301b53d -- 'src/*_test.odin'
+// expected from: the reference binary, a13_end_stop_empty (one request; completed, empty text).
+test "agent recovery: an empty Anthropic end turn completes without another request" {
+    const stream =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_0\",\"type\":\"message\"," ++
+        "\"role\":\"assistant\",\"model\":\"claude-opus-5-5\"," ++
+        "\"content\":[],\"stop_reason\":null,\"stop_sequence\":null," ++
+        "\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":0," ++
+        "\"cache_read_input_tokens\":0,\"output_tokens\":1}}}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"," ++
+        "\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n" ++
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    const reply: fake.Reply = .{ .recorded = stream };
+    const replies = [_]fake.Reply{ reply, reply, reply };
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var plugins: ?EmptyTurnPluginHost = null;
+    defer if (plugins) |*host| host.deinit();
+    var harness: Harness = undefined;
+    try harness.start(&replies, false);
+    defer harness.close();
+    harness.descriptor.id = "anthropic";
+    harness.descriptor.wire = .anthropic;
+    harness.native.config.model = "claude-opus-5-5";
+    plugins = try empty_turn_plugins(memory.allocator(), &tmp, harness.descriptor.base_url);
+    harness.native.fold_plugins = &plugins.?;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try harness.native.agent().prompt(.{ .text = "S13GO finish without text" });
+    try pull(&harness.native, &out, null);
+    const bodies = try harness.finish_recovery();
+    try testing.expectEqual(1, bodies.len);
+    try testing.expectEqualStrings("start\nend \ndone\n", out.written());
+}
+
+const EmptyTurnPluginHost = @import("../plugin/root.zig").Host;
+const EmptyTurnPluginError = EmptyTurnPluginHost.Error || std.Io.Dir.CreateDirPathError ||
+    std.Io.Dir.WriteFileError || std.Io.Dir.RealPathFileAllocError;
+
+fn empty_turn_plugins(
+    arena: std.mem.Allocator,
+    tmp: *testing.TmpDir,
+    base: []const u8,
+) EmptyTurnPluginError!EmptyTurnPluginHost {
+    const io = testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "source");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "source/plugin.json",
+        .data = "{\"id\":\"local-anthropic\",\"version\":\"0.1.0\",\"contract\":1," ++
+            "\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"main.lua\",\"roles\":\"both\"}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "source/main.lua",
+        .data = try arena.print(
+            "return function(operation, input)\n" ++
+                "  if operation == \"register\" then return [==[[{{\"kind\":\"provider\"," ++
+                "\"id\":\"anthropic\",\"wire\":\"anthropic\",\"base\":\"{s}\",\"override\":true," ++
+                "\"key_env\":\"ANTHROPIC_API_KEY\",\"models\":[{{\"id\":\"claude-opus-5-5\"," ++
+                "\"name\":\"Claude Opus 5.5\",\"window\":1000000}}]}}]]==] end\n" ++
+                "  return input\nend\n",
+            .{base},
+        ),
+    });
+    var host: EmptyTurnPluginHost = try .init(testing.allocator, io, .{
+        .root = root,
+        .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
+        .built_in_providers = &.{"anthropic"},
+    });
+    errdefer host.deinit();
+    try host.install(arena, try std.fs.path.join(arena, &.{ root, "source" }), null);
+    try host.set(arena, "local-anthropic", .trust, null);
+    try host.set(arena, "local-anthropic", .enable, null);
+    try host.reload(arena, null);
+    return host;
+}
+
 test "agent recovery: length discards both calls and sends the retained text" {
     // The first edit is valid. The reference discards it with the cut second call.
     const cut_batch = RECOVERY_TEXT ++ RECOVERY_EDIT_FRAME ++ RECOVERY_CUT_CALL ++
