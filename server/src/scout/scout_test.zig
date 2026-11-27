@@ -133,6 +133,488 @@ const FILES = [_]File{
     .{ .path = ".git/config", .data = "twice\n" },
 };
 
+fn expect_contains(actual: []const u8, expected: []const u8) !void {
+    if (std.mem.find(u8, actual, expected) != null) return;
+    std.debug.print("Expected substring: {s}\nTool result:\n{s}\n", .{ expected, actual });
+    return error.TestExpectedSubstring;
+}
+
+fn expect_absent(actual: []const u8, unexpected: []const u8) !void {
+    if (std.mem.find(u8, actual, unexpected) == null) return;
+    std.debug.print("Unexpected substring: {s}\nTool result:\n{s}\n", .{ unexpected, actual });
+    return error.TestUnexpectedSubstring;
+}
+
+fn expect_count(actual: []const u8, needle: []const u8, count: usize) !void {
+    const found = std.mem.count(u8, actual, needle);
+    if (found != count) std.debug.print("Count of {s} in:\n{s}\n", .{ needle, actual });
+    try testing.expectEqual(count, found);
+}
+
+fn reference_scout(scout: *tool.Scout, arena: Allocator, args: []const u8) ![]const u8 {
+    const result = try scout.call(arena, args, false);
+    if (result.failed) std.debug.print("Tool result:\n{s}\n", .{result.text});
+    try testing.expect(!result.failed);
+    return result.text;
+}
+
+const CAP_LONG: [150]u8 = @splat('y');
+const CAP_LINE_BYTES = 100;
+
+fn cap_fixture(arena: Allocator) ![3]File {
+    var code: std.Io.Writer.Allocating = .init(arena);
+    try code.writer.writeAll("package a\n");
+    for (1..13) |i| try code.writer.print("// needle {d:0>2}\n", .{i});
+    try code.writer.writeAll("// clipme " ++ CAP_LONG ++ "\n" ++
+        "// rare_mark\n// rare_mark\n// needle_test_mark\n");
+    return .{
+        .{ .path = "src/a.odin", .data = code.written() },
+        .{ .path = "src/a_test.odin", .data = "package a\n" ++
+            "// needle t1\n// needle t2\n// needle t3\n// needle_test_mark\n// only_in_tests\n" },
+        .{ .path = "src/tests/b.odin", .data = "package b\n// needle b1\n// needle b2\n" },
+    };
+}
+
+// reference: src/harness/scout_p901_test.odin:32
+test "reference scout: occurrence test file counts and default cap" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = try cap_fixture(arena);
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const text = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\"" ++
+            ":\"// needle \"}]}",
+    );
+    try expect_count(text, ",// needle ", 8);
+    try expect_absent(text, "needle t1");
+    try expect_absent(text, "needle b1");
+    try expect_contains(text, "; +5 in test files");
+    try expect_contains(text, "test files (rows hidden; path= one to see them): " ++
+        "src/a_test.odin 3, src/tests/b.odin 2\n");
+    try expect_contains(text, "Continuation: tools.scout{path=\"src\",queries={" ++
+        "{id=\"h\",offset=8,op=\"occurrences\",pattern=\"// needle \"}}}");
+    try expect_absent(text, "view=");
+    const full = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\"" ++
+            ":\"// needle \"}],\"view\":\"full\"}",
+    );
+    try expect_contains(full, "pattern=\"// needle \"}},view=\"full\"}");
+}
+
+// reference: src/harness/scout_p901_test.odin:48
+test "reference scout: keep named scoped and test-only hits" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = try cap_fixture(arena);
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const named = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\"" ++
+            ":\"needle_test_mark\"}]}",
+    );
+    try expect_count(named, "// needle_test_mark", 2);
+    try expect_absent(named, "test files");
+    const path = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src/tests\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pat" ++
+            "tern\":\"// needle \"}]}",
+    );
+    try expect_contains(path, "needle b1");
+    try expect_contains(path, "needle b2");
+    const only = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\"" ++
+            ":\"only_in_tests\"}]}",
+    );
+    try expect_contains(only, "// only_in_tests");
+    try expect_absent(only, "test files");
+}
+
+// reference: src/harness/scout_p901_test.odin:61
+test "reference scout: full occurrence pages and explicit offset" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = try cap_fixture(arena);
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const under = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\"" ++
+            ":\"rare_mark\"}]}",
+    );
+    try expect_count(under, "// rare_mark", 2);
+    try expect_absent(under, "Continuation");
+    const more = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\"" ++
+            ":\"// needle \",\"limit\":20}]}",
+    );
+    try expect_count(more, ",// needle ", 12);
+    try expect_absent(more, "Continuation");
+    const page = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\"" ++
+            ":\"// needle \",\"offset\":8}]}",
+    );
+    try expect_contains(page, "// needle 09");
+    try expect_contains(page, "// needle 12");
+    try expect_absent(page, "// needle 08");
+}
+
+// reference: src/harness/scout_p901_test.odin:74
+test "reference scout: clip only compact occurrence rows" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = try cap_fixture(arena);
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const compact = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\"" ++
+            ":\"clipme\"}]}",
+    );
+    try expect_contains(compact, &@as([80]u8, @splat('y')));
+    try expect_absent(compact, &@as([CAP_LINE_BYTES]u8, @splat('y')));
+    const full = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\"" ++
+            ":\"clipme\"}],\"view\":\"full\"}",
+    );
+    try expect_contains(full, &CAP_LONG);
+}
+
+// reference: src/harness/scout_followup_test.odin:49
+test "reference scout: body from occurrences keeps spans and evidence" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{.{
+        .path = "src/a.odin",
+        .data = "package a\nalpha :: proc() {\n\tmarker()\n}\n" ++
+            "beta :: proc() {\n\tmarker()\n\tmarker()\n}\n",
+    }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.session = "followup";
+    const shown = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"patte" ++
+            "rn\":\"marker()\"}," ++
+            "{\"id\":\"b\",\"op\":\"body\",\"from\":\"h\"}],\"view\":\"full\"}",
+    );
+    for ([_][]const u8{
+        "3,alpha,marker()",
+        "6,beta,marker()",
+        "7,,marker()",
+        "```\n2: alpha :: proc() {\n3: \tmarker()\n4: }\n```\n",
+        "5: beta :: proc() {\n6: \tmarker()\n",
+        "Evidence s1-",
+        "; recall: tools.scout{recall=\"s1-",
+    }) |expected| try expect_contains(shown, expected);
+    try expect_count(shown, "beta :: proc() {", 1);
+}
+
+// reference: src/harness/scout_search_test.odin:61
+test "reference scout: compact occurrence rows keep valid line text" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const long = comptime repeated_accent(CAP_LINE_BYTES);
+    const files = [_]File{.{
+        .path = "notes.txt",
+        .data = "alpha needle here\nnone\nneedle " ++ long ++ "\n",
+    }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const shown = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"notes.txt\",\"queries\":[{\"id\":\"o\",\"op\":\"occurrences\"," ++
+            "\"pattern\":\"needle\"}]}",
+    );
+    try expect_contains(shown, "alpha needle here");
+    try expect_absent(shown, "Text omitted");
+    const cut = comptime "needle " ++ repeated_accent((CAP_LINE_BYTES - 7) / 2) ++ "…";
+    try expect_contains(shown, cut);
+    try expect_absent(shown, &long);
+}
+
+fn repeated_accent(comptime count: usize) [2 * count]u8 {
+    var value: [2 * count]u8 = undefined;
+    for (0..count) |index| value[2 * index ..][0..2].* = "é".*;
+    return value;
+}
+
+// reference: src/harness/scout_compatibility_test.odin:9
+test "reference scout: occurrence aliases select one dependency target" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{.{
+        .path = "src/a.odin",
+        .data = "package a\nalpha :: proc() {}\nbeta :: proc() {}\n",
+    }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    inline for (.{ "occurrences", "search" }) |operation| {
+        const args = "{\"path\":\"src\",\"queries\":[{\"id\":\"s\",\"op\":\"symbols\"}," ++
+            "{\"id\":\"uses\",\"op\":\"" ++ operation ++ "\",\"from\":\"s\",\"target\":" ++
+            "{\"name\":\"alpha\",\"path\":\"src/a.odin\",\"first\":2}}]," ++
+            "\"view\":\"full\",\"json\":true}";
+        const shown = try reference_scout(&fixture.scout, arena, args);
+        const queries = try reference_field(try object(arena, shown), "queries", .array);
+        try testing.expect(queries.array.items.len > 1);
+        const item = queries.array.items[1];
+        try testing.expect(item == .object);
+        try expect_text("occurrences", (try reference_field(item.object, "op", .string)).string);
+        try expect_text("ok", (try reference_field(item.object, "status", .string)).string);
+        const groups = (try reference_field(item.object, "groups", .array)).array.items;
+        try testing.expectEqual(1, groups.len);
+        try testing.expect(groups[0] == .object);
+        const ranges = (try reference_field(groups[0].object, "ranges", .array)).array.items;
+        try testing.expectEqual(1, ranges.len);
+        try testing.expect(ranges[0] == .object);
+        const line = (try reference_field(ranges[0].object, "text", .string)).string;
+        try expect_contains(line, "alpha :: proc()");
+        try expect_absent(line, "beta");
+    }
+}
+
+fn reference_field(map: std.json.ObjectMap, key: []const u8, kind: std.meta.Tag(Value)) !Value {
+    const item = map.get(key) orelse return error.MissingFixtureField;
+    if (item != kind) return error.InvalidFixtureField;
+    return item;
+}
+
+// reference: src/harness/scout_compatibility_test.odin:33
+test "reference scout: named runs keep only the other names stored" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{.{
+        .path = "src/a.odin",
+        .data = "package a\nalpha :: proc() { /* ALPHA_BODY */ }\n" ++
+            "beta :: proc() { /* BETA_BODY */ }\n",
+    }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.session = "retained-names";
+    const initial = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"alpha\"}," ++
+            "{\"id\":\"body\",\"op\":\"body\",\"from\":\"s\"}," ++
+            "{\"id\":\"other\",\"op\":\"body\",\"symbol\":\"beta\"}],\"run\":[\"body" ++
+            "\"],\"view\":\"full\"}",
+    );
+    for ([_][]const u8{
+        "s [stored; not executed]", "other [stored; not executed]", "body (body): ok",
+    }) |expected| try expect_count(initial, expected, 1);
+    try expect_contains(initial, "ALPHA_BODY");
+    try expect_absent(initial, "BETA_BODY");
+    try expect_absent(initial, "body [stored;");
+    var records: Store.RecoveryIterator = .{};
+    var id: []const u8 = "";
+    for (0..Store.RESULTS_MAX) |_| {
+        const record = records.next(
+            &fixture.store,
+            fixture.scout.session,
+            fixture.store.root,
+            fixture.scout.now_ms(),
+        ) orelse break;
+        if (record.investigation) |retained| id = retained.id;
+    }
+    try testing.expect(id.len > 0);
+    const replay = try reference_scout(
+        &fixture.scout,
+        arena,
+        try registry_args(arena, id, "\"run\":[\"other\"],\"view\":\"full\""),
+    );
+    for ([_][]const u8{
+        "s [stored; not executed]", "body [stored; not executed]", "other (body): ok", "BETA_BODY",
+    }) |expected| try expect_contains(replay, expected);
+    try expect_absent(replay, "other [stored;");
+    try expect_absent(replay, "ALPHA_BODY");
+    const symbols = try reference_scout(
+        &fixture.scout,
+        arena,
+        try registry_args(arena, id, "\"run\":[\"s\"]"),
+    );
+    try expect_count(symbols, "s (symbols): ok", 1);
+    try expect_contains(symbols, "body [stored; not executed]");
+    try expect_contains(symbols, "other [stored; not executed]");
+    try expect_absent(symbols, "ALPHA_BODY");
+    try expect_absent(symbols, "BETA_BODY");
+}
+
+// reference: src/harness/scout_followup_test.odin:12
+test "reference scout: load source first and name unread roots" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const code = "package a\nmarker :: 1\n";
+    const files = [_]File{
+        .{ .path = "docs/a.md", .data = "# marker\n" },
+        .{ .path = "src/a.odin", .data = code },
+        .{ .path = "tools/t.txt", .data = "marker\n" },
+    };
+    const shown = try run(
+        arena,
+        &files,
+        "{\"path\":\".\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern" ++
+            "\":\"marker\"}]}",
+        .{ .source_bytes_max = code.len + 1 },
+    );
+    try testing.expectEqual(1, shown.result.packet.queries.items.len);
+    const hits = shown.result.packet.queries.items[0];
+    try testing.expectEqual(1, hits.groups.items.len);
+    try expect_text("src/a.odin", hits.groups.items[0].path);
+    try testing.expect(hits.partial);
+    try expect_contains(try hits.stop.text(arena), "source size bound");
+    try expect_text("src", hits.focus);
+    try testing.expectEqual(2, hits.unsearched.items.len);
+    try expect_text("docs", hits.unsearched.items[0].path);
+    try testing.expectEqual(1, hits.unsearched.items[0].files);
+    try expect_text("tools", hits.unsearched.items[1].path);
+    try testing.expectEqual(1, hits.unsearched.items[1].files);
+    try expect_contains(shown.text, "unlisted matches may exist. Not searched: " ++
+        "docs/ (1 file), tools/ (1). Next: " ++
+        "tools.scout{path=\"docs\",queries={{id=\"h\",op=\"occurrences\",pattern=\"marker\"}}}\n");
+    try expect_absent(shown.text, "grep");
+    try expect_absent(shown.text, "Partial:");
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const ran = try reference_scout(
+        &fixture.scout,
+        arena,
+        "{\"path\":\"src\",\"queries\":[" ++
+            "{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\":\"marker\"}]}",
+    );
+    try expect_contains(ran, "2,marker,marker :: 1");
+}
+
+// reference: src/harness/scout_search_test.odin:10
+test "reference scout: search text recovery and selector validation" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{.{
+        .path = "src/codemode/fixture.odin",
+        .data = "package fixture\nymir_lua_run :: proc() {}\n" ++
+            "prefetch_start :: proc() { /* PREFETCH_BODY */ }\n",
+    }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const args = "{\"path\":\"src/codemode\",\"queries\":[{\"id\":\"c\",\"op\":\"search\"," ++
+        "\"text\":\"ymir_lua_run\"},{\"id\":\"pref\",\"op\":\"symbols\",\"symbol\"" ++
+        ":\"prefetch_start\"},{\"id\":\"pbody\",\"op\":\"body\",\"from\":\"pref\"}" ++
+        "],\"view\":\"full\"}";
+    const shown = try reference_scout(&fixture.scout, arena, args);
+    try expect_contains(shown, "c (occurrences)");
+    try expect_contains(shown, "ymir_lua_run :: proc() {}");
+    try expect_contains(shown, "PREFETCH_BODY");
+    const parsed = try reference_parse(arena, args);
+    try testing.expectEqual(packet_module.Op.occurrences, parsed.queries[0].op);
+    try expect_text("ymir_lua_run", parsed.queries[0].pattern);
+    for ([_][]const u8{
+        "{\"path\":\"missing\",\"queries\":[{\"id\":\"c\",\"op\":\"search\",\"texx" ++
+            "t\":\"a\"}]}",
+        "{\"path\":\"missing\",\"queries\":[{\"id\":\"c\",\"op\":\"serch\",\"text" ++
+            "\":\"a\"}]}",
+        "{\"path\":\"missing\",\"queries\":[{\"id\":\"c\",\"op\":\"search\",\"text" ++
+            "\":\"a\",\"pattern\":\"b\"}]}",
+        "{\"path\":\"missing\",\"queries\":[{\"id\":\"c\",\"op\":\"references\",\"" ++
+            "text\":\"a\",\"symbol\":\"a\"}]}",
+        "{\"path\":\"missing\",\"queries\":[{\"id\":\"c\",\"op\":\"search\",\"text" ++
+            "\":\"a\",\"symbol\":\"a\"}]}",
+        "{\"path\":\"missing\",\"queries\":[{\"id\":\"c\",\"op\":\"search\",\"text" ++
+            "\":\"a\",\"target\":{\"name\":\"a\"}}]}",
+    }) |invalid| {
+        const bad = try fixture.scout.call(arena, invalid, false);
+        try testing.expect(bad.failed);
+        try expect_contains(bad.text, "occurrences");
+        try expect_absent(bad.text, "existing");
+    }
+    for ([_][]const u8{
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"c\",\"op\":\"occurrences\",\"tex" ++
+            "t\":\"a\"}]}",
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"c\",\"op\":\"search\",\"text\":" ++
+            "\"a\",\"pattern\":\"a\"}]}",
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"c\",\"op\":\"grep\",\"pattern\":" ++
+            "\"a\"}]}",
+    }) |valid| _ = try reference_parse(arena, valid);
+    try expect_contains(try parse_failure(arena, "{\"path\":\"src\",\"queries\":[{\"" ++
+        "id\":\"g\",\"op\":\"grep\",\"text\":\"a" ++
+        "\",\"symbol\":\"a\"}]}"), "literal search does not accept symbol");
+    const invalid = [_]Refusal{
+        .{ .request = "{\"path\":\"src\",\"queries\":[{\"id\":\"g\",\"op\":\"occurrences\",\"pat" ++
+            "tern\":\"a\",\"glob\":\"*.odin\"}]}", .text = "\"glob\" is unsupported:" ++
+            " narrow with path or paths; literal text goes in " ++
+            "pattern" },
+        .{ .request = "{\"path\":\"src\",\"queries\":[{\"id\":\"f\",\"op\":\"files\"}],\"view\":" ++
+            "\"bodies\"}", .text = "view \"bodies\" is unknown: view must be \"compact\"" },
+    };
+    for (invalid) |item| {
+        const bad = try fixture.scout.call(arena, item.request, false);
+        try testing.expect(bad.failed);
+        try expect_contains(bad.text, item.text);
+    }
+    for ([_][]const u8{ "summary", "paths" }) |view| {
+        _ = try reference_scout(&fixture.scout, arena, try arena.print(
+            "{{\"path\":\"src\",\"queries\":[{{\"id\":\"f\",\"op\":\"files\"}}],\"view\":\"{s}\"}}",
+            .{view},
+        ));
+    }
+}
+
+fn reference_parse(arena: Allocator, args: []const u8) !query.Request {
+    const value = try std.json.parseFromSliceLeaky(Value, arena, args, .{});
+    return switch (try query.parse(arena, value)) {
+        .request => |parsed| parsed,
+        .failure => |failure| {
+            std.debug.print("Parse failure: {s}\n", .{failure});
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
 const Run = struct {
     text: []const u8,
     result: query.Result,
