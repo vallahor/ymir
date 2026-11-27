@@ -4225,10 +4225,15 @@ const ReferenceProject = struct {
     const Setup = struct {
         outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
         path: []const u8 = "/opt/homebrew/bin:/usr/bin:/bin",
+        session: []const u8 = "s_reference",
     };
 
     fn start(project: *ReferenceProject) !void {
         return project.start_with(.{}, null);
+    }
+
+    fn start_with_session(project: *ReferenceProject, session: []const u8) !void {
+        return project.start_with(.{ .session = session }, null);
     }
 
     fn start_with(project: *ReferenceProject, setup: Setup, skills: ?*SkillSession) !void {
@@ -4258,7 +4263,7 @@ const ReferenceProject = struct {
             }),
             .path_env = setup.path,
             .guard = .{ .kind = .passthrough, .available = false },
-            .session = "s_reference",
+            .session = setup.session,
             .policy = &project.gate,
             .checks = config,
             .outcome = setup.outcome,
@@ -4634,4 +4639,51 @@ test "codemode reference: finite corpus JSON" {
 // reference: src/agent_core/codemode_test.odin:112
 test "codemode reference: finite corpus caught failure" {
     try reference_finite_corpus(3);
+}
+
+// reference: src/agent_core/scout_query_acceptance_test.odin:33
+test "scout reference: normal codemode acceptance" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const fixture_files = [_]struct { []const u8, []const u8 }{
+        .{ "README.md", @embedFile("testdata/scout_query/README.md") },
+        .{ "AGENTS.md", @embedFile("testdata/scout_query/AGENTS.md") },
+        .{ "Makefile", @embedFile("testdata/scout_query/Makefile") },
+        .{ "build.sh", @embedFile("testdata/scout_query/build.sh") },
+        .{
+            "src/pricing/pricing.odin",
+            @embedFile("testdata/scout_query/src/pricing/pricing.odin"),
+        },
+        .{
+            "src/pricing/callers.odin",
+            @embedFile("testdata/scout_query/src/pricing/callers.odin"),
+        },
+        .{ "src/pricing/other.odin", @embedFile("testdata/scout_query/src/pricing/other.odin") },
+        .{
+            "services/reporting/reporting.odin",
+            @embedFile("testdata/scout_query/services/reporting/reporting.odin"),
+        },
+        .{
+            "services/reporting/README.md",
+            @embedFile("testdata/scout_query/services/reporting/README.md"),
+        },
+        .{
+            "services/reporting/AGENTS.md",
+            @embedFile("testdata/scout_query/services/reporting/AGENTS.md"),
+        },
+        .{ "duplicate/pricing.odin", @embedFile("testdata/scout_query/duplicate/pricing.odin") },
+        .{ "tests/pricing_test.odin", @embedFile("testdata/scout_query/tests/pricing_test.odin") },
+    };
+    for (fixture_files) |file| try project.write(file[0], file[1]);
+    try project.start_with_session("scout-query-acceptance");
+    defer project.session.deinit();
+    const result = try project.run(
+        "scout-query-acceptance",
+        @embedFile("testdata/scout_query/acceptance.lua"),
+        false,
+    );
+    try project.write("acceptance-receipt.jsonl", result.text);
+    try reference_success(result, "scout-query-normal-acceptance");
 }
