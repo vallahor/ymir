@@ -434,7 +434,7 @@ test "oneshot: a turn that fails exits 1 with the provider's error on stderr" {
 }
 
 // no reference test: git grep -n "max-cost\|over_cap" a0301b53d -- src tools
-// nearest: src/one_shot/one_shot_test.odin:148-165 (unit, over_cap); tools/one_shot_check.sh:107-110
+// nearest: src/one_shot/one_shot_test.odin:148-165; tools/one_shot_check.sh:107-110
 test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // Each model call asks for the same tool call and costs US$ 0.6: the turn never ends by
