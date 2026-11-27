@@ -1921,3 +1921,128 @@ test "scout query: the header cost counts the status and the focus as an absolut
     result.focus = "";
     try std.testing.expectEqual(1 + 9 + 120 + 1 + 200, header_cost(&result, "/w/repo"));
 }
+fn parse_count_run(arena: Allocator, tree: Tree, finder: Finder, args: []const u8) !struct {
+    queries: []const QueryResult,
+    parses: u32,
+    scan_partial: bool,
+} {
+    const parsed_json = try std.json.parseFromSliceLeaky(JsonValue, arena, args, .{});
+    const request = switch (try parse(arena, parsed_json)) {
+        .request => |request| request,
+        .failure => |reason| {
+            std.debug.print("Scout refused the fixture: {s}\n", .{reason});
+            return error.TestUnexpectedResult;
+        },
+    };
+    const bounds: Bounds = .{};
+    var scan: Scan = .{
+        .arena = arena,
+        .tree = tree,
+        .finder = finder,
+        .bounds = bounds,
+        .semantic = null,
+        .entries_left = bounds.entries_max,
+        .source_left = bounds.source_bytes_max,
+    };
+    const sources = try collect(&scan, &.{"src"}, request.queries);
+    var results: std.ArrayList(QueryResult) = .empty;
+    for (request.queries) |q| {
+        const result = try run_query(&scan, q, sources, results.items, true);
+        try results.append(arena, result);
+    }
+    return .{ .queries = results.items, .parses = scan.parses, .scan_partial = scan.partial };
+}
+
+fn parse_count_hits(result: QueryResult) usize {
+    var count: usize = 0;
+    for (result.groups.items) |group| count += if (result.op == .occurrences)
+        group.ranges.items.len
+    else
+        group.symbols.items.len;
+    return count;
+}
+
+// reference: src/harness/scout_query_parse_test.odin:31
+test "scout reference: only needed sources are parsed" {
+    const testing = std.testing;
+    const bounds: Bounds = .{};
+    const fixture_files_max = bounds.parses_max + 2;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.createDir(testing.io, "src", .default_dir);
+    for (0..fixture_files_max) |i| try temp.dir.writeFile(testing.io, .{
+        .sub_path = try arena.print("src/file_{d:0>3}.odin", .{i}),
+        .data = try arena.print(
+            "package fixture\n// shared_marker\nfunction_{d:0>3} :: proc() {{}}\n",
+            .{i},
+        ),
+    });
+    const last = try arena.print("function_{d:0>3}", .{fixture_files_max - 1});
+    var disk: tree_module.DiskTree = .{ .io = testing.io, .root = temp.dir };
+    var finder: @import("../syntax/tree_finder.zig") = .{ .io = testing.io };
+    defer finder.deinit();
+    const tree = disk.tree();
+    const occ = try parse_count_run(
+        arena,
+        tree,
+        finder.finder(),
+        "{\"path\":\"src\",\"queries\":[" ++
+            "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"shared_marker\",\"limit\":128}]}",
+    );
+    try testing.expectEqual(1, occ.queries.len);
+    try testing.expectEqual(0, occ.parses);
+    try testing.expect(!occ.scan_partial and !occ.queries[0].partial);
+    try testing.expectEqual(packet_module.Status.ok, occ.queries[0].status);
+    try testing.expectEqual(fixture_files_max, parse_count_hits(occ.queries[0]));
+    const named = try parse_count_run(arena, tree, finder.finder(), try arena.print(
+        "{{\"path\":\"src\",\"queries\":[{{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"{s}\"}}," ++
+            "{{\"id\":\"b\",\"op\":\"body\",\"from\":\"s\"}}," ++
+            "{{\"id\":\"u\",\"op\":\"occurrences\",\"from\":\"s\"}}]}}",
+        .{last},
+    ));
+    try testing.expectEqual(3, named.queries.len);
+    try testing.expectEqual(1, named.parses);
+    for (named.queries) |result| {
+        try testing.expectEqual(packet_module.Status.ok, result.status);
+        try testing.expect(!result.partial);
+        try testing.expectEqual(1, parse_count_hits(result));
+    }
+    const body_groups = named.queries[1].groups.items;
+    if (body_groups.len == 1 and body_groups[0].ranges.items.len == 1) {
+        try testing.expect(std.mem.find(u8, body_groups[0].ranges.items[0].text, last) != null);
+    }
+    const list = try parse_count_run(arena, tree, finder.finder(), "{\"path\":\"src\",\"queries" ++
+        "\":[{\"id\":\"l\",\"op\":\"symbols\"}]}");
+    try testing.expectEqual(1, list.queries.len);
+    try testing.expectEqual(bounds.parses_max, list.parses);
+    try testing.expect(list.queries[0].partial and !list.scan_partial);
+
+    var scout: @import("tool.zig").Scout = .{
+        .io = testing.io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+    };
+    const mixed = try scout.call(arena, try arena.print(
+        "{{\"json\":true,\"path\":\"src\",\"queries\":[" ++
+            "{{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"shared_marker\",\"limit\":4}}," ++
+            "{{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"{s}\"}}," ++
+            "{{\"id\":\"l\",\"op\":\"symbols\",\"limit\":1}}]}}",
+        .{last},
+    ), false);
+    const Mixed = struct {
+        partial: bool,
+        queries: []const struct { status: []const u8, partial: bool },
+    };
+    const packet = try std.json.parseFromSliceLeaky(Mixed, arena, mixed.text, .{
+        .ignore_unknown_fields = true,
+    });
+    try testing.expectEqual(3, packet.queries.len);
+    try testing.expect(!packet.queries[0].partial and !packet.queries[1].partial);
+    try testing.expectEqualStrings("ok", packet.queries[1].status);
+    try testing.expect(packet.queries[2].partial and packet.partial);
+}

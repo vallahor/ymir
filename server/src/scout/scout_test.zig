@@ -1999,6 +1999,422 @@ test "scout tool: ambiguous targets print a result id instead of a body hint" {
     try testing.expect(std.mem.find(u8, result.text, "  body: ") == null);
 }
 
+// reference: src/harness/scout_render_test.odin:44
+test "scout reference: render the public fixture" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "src/fixture.odin", .data = "package fixture\n" ++
+            "alpha :: proc() -> int {return 11}\n" ++ @as([80]u8, @splat('\n')) ++
+            "omega :: proc() -> int {return alpha()}\n" },
+        .{ .path = "README.md", .data = "# Fixture layout\nSource is in src/fixture.odin.\n" },
+    });
+    defer fixture.deinit();
+    fixture.scout.session = "readable";
+    const queries = "\"path\":\".\",\"queries\":[{\"id\":\"layout\",\"op\":\"orient\"}," ++
+        "{\"id\":\"a\",\"op\":\"symbols\",\"symbol\":\"alpha\"},{\"id\":\"body\",\"op\":\"" ++
+        "body\",\"from\":\"a\"}," ++
+        "{\"id\":\"refs\",\"op\":\"references\",\"from\":\"a\"}," ++
+        "{\"id\":\"calls\",\"op\":\"occurrences\",\"pattern\":\"alpha\"}],\"view\":\"full\"";
+    const reply = try fixture.scout.call(arena, "{" ++ queries ++ "}", false);
+    try testing.expect(!reply.failed);
+    for ([_][]const u8{
+        "layout (orient)",          "body (body)", "src/fixture.odin", "function alpha:2\n",
+        "83,omega,omega :: proc()", "return 11",
+    }) |s| try expect_contains(reply.text, s);
+    for ([_][]const u8{ "function alpha", "```\n2: alpha :: proc()" }) |s|
+        try testing.expectEqual(1, std.mem.count(u8, reply.text, s));
+    for ([_][]const u8{ "target_id", "result_id", "Body omitted", "\"queries\":[" }) |s|
+        try testing.expect(!has_text(reply.text, s));
+    const raw = try fixture.scout.call(arena, "{" ++ queries ++ ",\"json\":true}", false);
+    const receipt = try packet_field(try decode_packet(arena, raw.text), "retention");
+    const id = try packet_field(receipt, "result_id");
+    try testing.expect(id == .string and id.string.len > 0);
+    const targets = try elements(try packet_field(receipt, "targets"));
+    try testing.expect(targets.len > 0);
+    const target = try packet_field(try item_at(targets, 0), "id");
+    try testing.expect(target == .string);
+    const expand = try arena.print(
+        "{{\"path\":\".\",\"expand\":{{\"result_id\":{f},\"targets\":[{f}],\"op\":\"body\"}}," ++
+            "\"view\":\"full\"}}",
+        .{ std.json.fmt(id.string, .{}), std.json.fmt(target.string, .{}) },
+    );
+    const expanded = try fixture.scout.call(arena, expand, false);
+    try testing.expect(!expanded.failed);
+    try expect_contains(expanded.text, "return 11");
+    try testing.expect(!has_text(expanded.text, "return alpha()"));
+    fixture.scout.store = null;
+    const normal = try fixture.scout.call(arena, "{\"path\":\"src\",\"symbol\":\"alpha\"}", false);
+    try testing.expect(!normal.failed);
+    try expect_contains(normal.text, "symbols (symbols)");
+    try testing.expect(!has_text(normal.text, "return 11"));
+    fixture.scout.store = &fixture.store;
+    const named = try fixture.scout.call(arena, "{\"path\":\"src\",\"queries\":[{\"id\":\"a\"," ++
+        "\"op\":\"symbols\",\"symbol\":\"alpha\"}," ++
+        "{\"id\":\"body\",\"op\":\"body\",\"from\":\"a\"},{\"id\":\"other\",\"op\":\"body" ++
+        "\",\"symbol\":\"omega\"}]," ++
+        "\"run\":[\"body\"],\"view\":\"full\"}", false);
+    try testing.expect(!named.failed);
+    for ([_][]const u8{ "investigation_id: scout:", "body (body)", "return 11" }) |s|
+        try expect_contains(named.text, s);
+    try testing.expect(!has_text(named.text, "other (body)"));
+    try testing.expect(!has_text(named.text, "return alpha()"));
+}
+
+// reference: src/harness/scout_render_test.odin:133
+test "scout reference: named queries on real source" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{.{
+        .path = "src/native_eval/static_check.odin",
+        .data = @embedFile("testdata/static_check.odin"),
+    }});
+    defer fixture.deinit();
+    fixture.scout.session = "render-real";
+    const reply = try fixture.scout.call(arena, "{\"path\":\"src/native_eval/static_check.odin" ++
+        "\",\"queries\":[" ++
+        "{\"id\":\"run\",\"op\":\"symbols\",\"symbol\":\"run\"}," ++
+        "{\"id\":\"precheck\",\"op\":\"symbols\",\"symbol\":\"name_check\"}]," ++
+        "\"run\":[\"run\",\"precheck\"],\"view\":\"full\"}", false);
+    try testing.expect(!reply.failed);
+    for ([_][]const u8{
+        "run (symbols): no_match",                                         "precheck (symbols): ok",
+        "\"src/native_eval/static_check.odin\"[1]{lines,kind,name",        ",function,name_check",
+        "  body: tools.scout{path=\"src/native_eval/static_check.odin\",",
+    }) |s| try expect_contains(reply.text, s);
+    try testing.expect(!has_text(reply.text, "name_check :: proc"));
+    try testing.expect(!has_text(reply.text, fixture.store.root));
+}
+
+// reference: src/harness/scout_query_budget_test.odin:9
+test "scout reference: query parse budget and unavailable grammar" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const bounds: query.Bounds = .{};
+    const count = bounds.parses_max + 1;
+    var files: [count + 3]File = undefined;
+    files[0] = .{ .path = "unknown.fixture_unknown", .data = "target :: unknown syntax\n" };
+    for (files[1 .. count + 1], 0..) |*f, i| f.* = .{
+        .path = try arena.print("src/file_{d:0>3}.odin", .{i}),
+        .data = try arena.print("package fixture\nfunction_{d:0>3} :: proc() {{}}\n", .{i}),
+    };
+    const pad: [query.PACKET_BYTES_MAX]u8 = @splat('x');
+    files[count + 1] = .{ .path = "large.odin", .data = "package fixture\nlarge :: proc() {\n" ++
+        " text := \"" ++ pad ++ "\"\n _ = text\n}\n" };
+    const marker = "hidden_marker\n";
+    const repetitions = bounds.file_bytes_max / marker.len + 1;
+    const oversized = try arena.alloc(u8, marker.len * repetitions);
+    for (0..repetitions) |i| @memcpy(oversized[i * marker.len ..][0..marker.len], marker);
+    files[count + 2] = .{ .path = "oversize.odin", .data = oversized };
+    var fixture: Fixture = undefined;
+    // Add the long and oversized files only after the first two calls, as the fixture does.
+    fixture.init(files[0 .. count + 1]);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const unknown = try fixture.scout.call(arena, "{\"json\":true,\"path\":\"unknown.fixture_u" ++
+        "nknown\",\"queries\":[" ++
+        "{\"id\":\"b\",\"op\":\"body\",\"symbol\":\"target\"}],\"view\":\"full\"}", false);
+    try testing.expect(!unknown.failed);
+    try expect_contains(unknown.text, "\"status\":\"unavailable\"");
+    try expect_contains(unknown.text, "grammar");
+    const budget = try fixture.scout.call(arena, "{\"json\":true,\"path\":\"src\",\"queries\":" ++
+        "[{\"id\":\"s\",\"op\":\"symbols\",\"limit\":1}]}", false);
+    try testing.expect(!budget.failed);
+    try expect_contains(budget.text, "\"partial\":true");
+    try testing.expect(has_text(budget.text, "shared parse budget") or
+        has_text(budget.text, "incomplete scan"));
+    fixture.memory.files = files[0 .. count + 2];
+    const output = try fixture.scout.call(arena, "{\"path\":\"large.odin\",\"queries\":[{\"id" ++
+        "\":\"b\",\"op\":\"body\",\"symbol\":\"large\"}],\"view\":\"full\"}", false);
+    try testing.expect(output.text.len <= query.PACKET_BYTES_MAX);
+    try expect_contains(output.text, "Body truncated at line 2.");
+    try testing.expect(!has_text(output.text, "budget_exhausted"));
+    var queries: std.Io.Writer.Allocating = .init(arena);
+    try queries.writer.writeAll("{\"path\":\"absent\",\"queries\":[");
+    for (0..query.QUERIES_MAX + 1) |i| {
+        if (i > 0) try queries.writer.writeByte(',');
+        try queries.writer.print("{{\"id\":\"q{d}\",\"op\":\"files\"}}", .{i});
+    }
+    try queries.writer.writeAll("]}");
+    fixture.memory.files = &files;
+    const partial = try fixture.scout.call(arena, "{\"json\":true,\"path\":\"oversize.odin\"," ++
+        "\"queries\":[" ++
+        "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"hidden_marker\"}," ++
+        "{\"id\":\"b\",\"op\":\"body\",\"from\":\"o\"}]}", false);
+    try testing.expect(!partial.failed);
+    for ([_][]const u8{
+        "\"status\":\"no_match\"",
+        "\"partial\":true",
+        "\"more\":false",
+        "no_match is not proof of absence",
+    }) |s| try expect_contains(partial.text, s);
+    const packet = try decode_packet(arena, partial.text);
+    const dependent = try item_at(try elements(try packet_field(packet, "queries")), 1);
+    const status = try packet_field(dependent, "status");
+    try testing.expect(status == .string);
+    try expect_text("unresolved", status.string);
+    try testing.expectEqual(Value{ .bool = true }, try packet_field(dependent, "partial"));
+    const complete = try fixture.scout.call(arena, "{\"json\":true,\"path\":\"src/file_000.odi" ++
+        "n\",\"queries\":[" ++
+        "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"hidden_marker\"}]}", false);
+    try testing.expect(!complete.failed);
+    try expect_contains(complete.text, "\"partial\":false");
+    try testing.expect(!has_text(complete.text, "not proof of absence"));
+    for ([_][]const u8{
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"x\",\"op\":\"regex\"}]}",
+        "{\"path\":\"src\",\"focus\":\"target\"}",
+    }) |args| {
+        const bad = try fixture.scout.call(arena, args, false);
+        try testing.expect(bad.failed);
+        try expect_contains(bad.text, "symbols");
+        try testing.expect(has_text(bad.text, "supported ops") or
+            has_text(bad.text, "tools.scout{path="));
+    }
+    const fanout = try fixture.scout.call(arena, queries.written(), false);
+    try testing.expect(fanout.failed);
+    try expect_contains(fanout.text, "1..8");
+}
+
+// reference: src/harness/scout_query_budget_test.odin:51
+test "scout reference: occurrences page to fit" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files: [40]File = undefined;
+    for (&files, 0..) |*file, i| file.* = .{
+        .path = try arena.print("src/f_{d:0>2}.odin", .{i}),
+        .data = try arena.print("package fixture\n// needle_mark {d:0>2} {s}\n", .{ i, &FIT_PAD }),
+    };
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const first = try fixture.scout.call(arena, "{\"json\":true,\"path\":\"src\",\"queries\":[" ++
+        "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"needle_mark\"}]}", false);
+    try testing.expect(!first.failed);
+    for ([_][]const u8{ "\"status\":\"ok\"", "\"more\":true", "needle_mark" }) |s|
+        try expect_contains(first.text, s);
+    const packet = try decode_packet(arena, first.text);
+    const q = try item_at(try elements(try packet_field(packet, "queries")), 0);
+    const next = try packet_field(q, "next");
+    try testing.expect(next == .integer);
+    try testing.expect(next.integer > 0 and next.integer < files.len);
+    try testing.expectEqual(@as(usize, @intCast(next.integer)), std.mem.count(
+        u8,
+        first.text,
+        "needle_mark ",
+    ));
+    const offset: u32 = @intCast(next.integer);
+    const previous = try arena.print("needle_mark {d:0>2}", .{offset - 1});
+    const following = try arena.print("needle_mark {d:0>2}", .{offset});
+    try expect_contains(first.text, previous);
+    try testing.expect(!has_text(first.text, following));
+    const second = try fixture.scout.call(arena, try arena.print(
+        "{{\"json\":true,\"path\":\"src\",\"queries\":[" ++
+            "{{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"needle_mark\",\"offset\":{d}}}]}}",
+        .{offset},
+    ), false);
+    try testing.expect(!second.failed);
+    try expect_contains(second.text, "\"status\":\"ok\"");
+    try expect_contains(second.text, following);
+    try testing.expect(!has_text(second.text, previous));
+}
+
+// reference: src/harness/scout_query_boundary_test.odin:44
+test "scout reference: duplicate target paging and bounds" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "src/a.odin", .data = "package fixture\nduplicate :: proc() {\n a := 1\n _ " ++
+            "= a\n}\n" },
+        .{ .path = "src/b.odin", .data = "package fixture\nduplicate :: proc() {\n b := 2\n _ " ++
+            "= b\n}\n" },
+    });
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const body = try fixture.scout.call(arena, "{\"json\":true,\"path\":\"src\",\"queries\":[{" ++
+        "\"id\":\"d\",\"op\":\"body\",\"symbol\":\"duplicate\"}]," ++
+        "\"view\":\"full\"}", false);
+    try testing.expect(!body.failed);
+    try expect_contains(body.text, "\"status\":\"ambiguous\"");
+    try testing.expect(!has_text(body.text, "a := 1"));
+    const target = try fixture.scout.call(arena, "{\"path\":\"src\",\"queries\":[{\"id\":\"s\"" ++
+        ",\"op\":\"symbols\",\"symbol\":\"duplicate\"}," ++
+        "{\"id\":\"b\",\"op\":\"body\",\"from\":\"s\",\"target\":{\"path\":\"src/b.odin\"," ++
+        "\"first\":2}}]," ++
+        "\"view\":\"full\"}", false);
+    try testing.expect(!target.failed);
+    try expect_contains(target.text, "b := 2");
+    try testing.expect(!has_text(target.text, "a := 1"));
+    const page = try fixture.scout.call(arena, "{\"json\":true,\"path\":\"src\",\"queries\":[" ++
+        "{\"id\":\"p\",\"op\":\"occurrences\",\"pattern\":\"duplicate\",\"limit\":1}]}", false);
+    try testing.expect(!page.failed);
+    try expect_contains(page.text, "\"more\":true");
+    try expect_contains(page.text, "\"next\":1");
+    const files = try fixture.scout.call(arena, "{\"path\":\"src\",\"queries\":[{\"id\":\"f\"," ++
+        "\"op\":\"files\",\"pattern\":\"b.odin\"}]}", false);
+    try testing.expect(!files.failed);
+    try expect_contains(files.text, "b.odin");
+    try testing.expect(!has_text(files.text, "a.odin"));
+    for ([_][]const u8{
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"a\",\"op\":\"symbols\",\"pattern\":\"dup" ++
+            "licate\"}]}",
+        "{\"path\":\"src\",\"queries\":[" ++
+            "{\"id\":\"a\",\"op\":\"body\",\"path\":\"../outside\",\"symbol\":\"duplicate\"}]}",
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"a\",\"op\":\"symbols\",\"from\":\"later\"}]}",
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"a\",\"op\":\"files\"},{\"id\":\"a\",\"op" ++
+            "\":\"files\"}]}",
+        "{\"path\":\"src\",\"focus\":\"duplicate\"}",
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"a\",\"op\":\"files\"}],\"watch\":true}",
+    }) |args| try testing.expect((try fixture.scout.call(arena, args, false)).failed);
+}
+
+// reference: src/harness/scout_query_semantic_test.odin:42
+test "scout reference: semantic fanout and partial timeout" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{.{ .path = "a.odin", .data = "package fixture\nalpha :: proc() {}\n" }});
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const answer: query.SemanticAnswer = .{
+        .status = .timeout,
+        .detail = "semantic fixture timed out after one edge",
+        .rows = &.{.{ .path = "a.odin", .first = 2, .last = 2 }},
+        .partial = true,
+    };
+    var fake: FakeSemantic = .{ .answers = &.{ answer, answer, answer } };
+    fixture.scout.semantic = fake.semantic();
+    const reply = try fixture.scout.call(arena, "{\"json\":true,\"path\":\".\",\"queries\":[" ++
+        "{\"id\":\"r1\",\"op\":\"references\",\"symbol\":\"alpha\"}," ++
+        "{\"id\":\"r2\",\"op\":\"references\",\"symbol\":\"alpha\"}," ++
+        "{\"id\":\"r3\",\"op\":\"references\",\"symbol\":\"alpha\"}]}", false);
+    try testing.expect(!reply.failed);
+    for ([_][]const u8{
+        "\"status\":\"timeout\"",
+        "\"status\":\"budget_exhausted\"",
+        "\"partial\":true",
+    }) |s| try expect_contains(reply.text, s);
+    try testing.expectEqual(2, fake.asked);
+}
+
+fn has_text(text: []const u8, expected: []const u8) bool {
+    return std.mem.find(u8, text, expected) != null;
+}
+
+fn expect_contains(text: []const u8, expected: []const u8) !void {
+    if (has_text(text, expected)) return;
+    std.debug.print("Expected substring: {s}\nTool result:\n{s}\n", .{ expected, text });
+    return error.TestUnexpectedResult;
+}
+
+fn packet_field(value: Value, key: []const u8) !Value {
+    try testing.expect(value == .object);
+    return value.object.get(key) orelse error.TestUnexpectedResult;
+}
+
+fn elements(value: Value) ![]const Value {
+    try testing.expect(value == .array);
+    return value.array.items;
+}
+
+fn item_at(items: []const Value, index: usize) !Value {
+    if (index >= items.len) return error.TestUnexpectedResult;
+    return items[index];
+}
+
+fn decode_packet(arena: Allocator, encoded: []const u8) !Value {
+    return std.json.parseFromSliceLeaky(Value, arena, encoded, .{});
+}
+
+const FIT_PAD: [200]u8 = @splat('y');
+
+const FitPage = struct { status: []const u8, rows: usize, next: i64, more: bool };
+
+fn fit_page(arena: Allocator, text: []const u8, index: usize) !FitPage {
+    const packet = try decode_packet(arena, text);
+    const q = try item_at(try elements(try packet_field(packet, "queries")), index);
+    const status = try packet_field(q, "status");
+    const more = try packet_field(q, "more");
+    const next = try packet_field(q, "next");
+    const op = try packet_field(q, "op");
+    try testing.expect(status == .string and more == .bool and next == .integer and op == .string);
+    const operation = std.meta.stringToEnum(packet_module.Op, op.string) orelse
+        return error.TestUnexpectedResult;
+    var rows: usize = 0;
+    for (try elements(try packet_field(q, "groups"))) |group| rows += switch (operation) {
+        .files, .orient => 1,
+        .symbols => (try elements(try packet_field(group, "symbols"))).len,
+        .body, .occurrences, .definition, .references => blk: {
+            const ranges = try elements(try packet_field(group, "ranges"));
+            break :blk ranges.len;
+        },
+    };
+    return .{ .status = status.string, .rows = rows, .next = next.integer, .more = more.bool };
+}
+
+fn expect_fit_page(page: FitPage) !void {
+    try expect_text("ok", page.status);
+    try testing.expect(page.more);
+    try testing.expect(page.rows > 1);
+    try testing.expectEqual(@as(i64, @intCast(page.rows)), page.next);
+}
+
+// reference: src/harness/scout_query_fit_test.odin:51
+test "scout reference: queries split the packet budget" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files: [60]File = undefined;
+    for (&files, 0..) |*file, i| file.* = .{
+        .path = try arena.print("src/f_{d:0>2}.odin", .{i}),
+        .data = "package fixture\n// alpha_mark " ++ FIT_PAD ++
+            "\n// beta_mark " ++ FIT_PAD ++ "\n",
+    };
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const reply = try fixture.scout.call(arena, "{\"json\":true,\"path\":\"src\",\"queries\":[" ++
+        "{\"id\":\"a\",\"op\":\"occurrences\",\"pattern\":\"alpha_mark\"}," ++
+        "{\"id\":\"b\",\"op\":\"occurrences\",\"pattern\":\"beta_mark\"}]}", false);
+    try testing.expect(!reply.failed);
+    try testing.expect(reply.text.len <= query.PACKET_BYTES_MAX);
+    for (0..2) |i| try expect_fit_page(try fit_page(arena, reply.text, i));
+}
+
+// reference: src/harness/scout_query_fit_test.odin:123
+test "scout reference: large body is cut at a line boundary" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const assignments_max = 400;
+    const pad: [40]u8 = @splat('z');
+    var source: std.Io.Writer.Allocating = .init(arena);
+    try source.writer.writeAll("package fixture\nbig_proc :: proc() {\n");
+    for (0..assignments_max) |i| try source.writer.print("\tx_{d:0>3} := {s}\n", .{ i, &pad });
+    try source.writer.writeAll("}\n");
+    var fixture: Fixture = undefined;
+    fixture.init(&.{.{ .path = "src/big.odin", .data = source.written() }});
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const reply = try fixture.scout.call(arena, "{\"path\":\"src\",\"view\":\"full\",\"queries" ++
+        "\":[" ++
+        "{\"id\":\"b\",\"op\":\"body\",\"symbol\":\"big_proc\"}]}", false);
+    try testing.expect(!reply.failed);
+    try testing.expect(reply.text.len <= query.PACKET_BYTES_MAX);
+    for ([_][]const u8{ "b (body): ok; partial", "Body truncated at line", "x_000 :=" }) |s|
+        try expect_contains(reply.text, s);
+}
+
 const INVESTIGATE =
     \\{"path":"src","view":"full","queries":[{"id":"seed","op":"symbols","symbol":"use"},{"id":"body","op":"body","from":"seed"},{"id":"hits","op":"occurrences","pattern":"twice"}],"run":["body"]}
 ;
