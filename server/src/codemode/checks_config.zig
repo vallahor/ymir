@@ -16,6 +16,9 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const json5 = @import("../settings/json5.zig");
+const changed_files = @import("../harness/changed_files.zig");
+
+const EXAMPLE_DEPTH_MAX: u32 = 64;
 
 /// The most runners a config keeps; more are a config error the loader reports.
 pub const RUNNERS_MAX: u32 = 64;
@@ -71,7 +74,8 @@ pub const Config = struct {
     pub fn example(config: Config, arena: Allocator) Allocator.Error![]const u8 {
         const io = config.io orelse return "";
         var folder = config.launch;
-        for (0..256) |_| {
+        const top = try changed_files.git_root(arena, io, folder) orelse folder;
+        for (0..EXAMPLE_DEPTH_MAX) |_| {
             if (folder.len == 0) break;
             for (config.languages.entries) |entry| {
                 const hint = std.json.parseFromSliceLeaky(struct {
@@ -102,7 +106,7 @@ pub const Config = struct {
                     return arena.print(", e.g. {{\"runners\":[{s}]}}", .{item});
                 }
             }
-            if (try has_marker(io, arena, folder, ".git")) break;
+            if (std.mem.eql(u8, folder, top)) break;
             const parent = std.fs.path.dirname(folder) orelse break;
             if (parent.len >= folder.len) break;
             folder = parent;

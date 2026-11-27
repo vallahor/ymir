@@ -941,6 +941,68 @@ fn runner_example_fixture(arena: Allocator) !testing.TmpDir {
     return .{ .dir = dir, .parent_dir = parent, .sub_path = name };
 }
 
+// reference: src/agent_core/test_run_test.odin:97
+test "test run tool: reference runner example and missing runner" {
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const io = testing.io;
+    var fixture = try runner_example_fixture(arena);
+    defer fixture.cleanup();
+    const root = try fixture.dir.realPathFileAlloc(io, ".", arena);
+    const languages = try @import("../settings/languages.zig").merge(arena, &.{});
+    const python = "\"-m\",\"pytest\",\"{args}\"],\"format\":\"pytest\"";
+    const cases = [_]struct { file: []const u8, want: []const u8 }{
+        .{ .file = "go.mod", .want = "\"run\":[\"go\",\"test\",\"{args}\"],\"format\":\"gotest\"" },
+        .{ .file = "Cargo.toml", .want = "\"run\":[\"cargo\",\"test\",\"{args}\"]" },
+        .{ .file = "package.json", .want = "\"run\":[\"npm\",\"test\",\"--\",\"{args}\"]" },
+        .{ .file = "pyproject.toml", .want = python },
+        .{ .file = "setup.py", .want = python },
+        .{ .file = "build.zig", .want = "\"run\":[\"zig\",\"build\",\"test\"]" },
+        .{ .file = "main.odin", .want = "\"run\":[\"odin\",\"test\",\"{args}\"]" },
+    };
+    const args = "{\"action\":\"command\",\"kind\":\"tests\"}";
+    for (cases, 0..) |case, index| {
+        try fixture.dir.createDirPath(io, case.file);
+        const marker = try std.fs.path.join(arena, &.{ case.file, case.file });
+        try fixture.dir.writeFile(io, .{ .sub_path = marker, .data = "x\n" });
+        const folder = try std.fs.path.join(arena, &.{ root, case.file });
+        const config: checks_config.Config = .{
+            .io = io,
+            .launch = folder,
+            .languages = languages,
+        };
+        const example = try config.example(arena);
+        try expect_fragment(case.want, example);
+        try testing.expect(std.mem.find(u8, example, "%!") == null);
+        const answer = try call(
+            arena,
+            .{ .io = io, .checks = config, .log_dir = "", .root = folder },
+            args,
+        );
+        try testing.expect(answer.failed);
+        try testing.expect(std.mem.startsWith(u8, example, EXAMPLE_PREFIX));
+        try expect_fragment(example[2..], answer.text);
+        if (index != 0) {
+            try testing.expect(std.mem.find(u8, answer.text, "go test") == null);
+            try testing.expect(std.mem.find(u8, answer.text, "\"go\"") == null);
+        }
+    }
+    try fixture.dir.createDirPath(io, "unknown");
+    try fixture.dir.writeFile(io, .{ .sub_path = "unknown/notes.txt", .data = "x\n" });
+    const folder = try std.fs.path.join(arena, &.{ root, "unknown" });
+    const config: checks_config.Config = .{ .io = io, .launch = folder, .languages = languages };
+    try testing.expectEqualStrings("", try config.example(arena));
+    const answer = try call(
+        arena,
+        .{ .io = io, .checks = config, .log_dir = "", .root = folder },
+        args,
+    );
+    try testing.expect(answer.failed);
+    try testing.expect(std.mem.find(u8, answer.text, "e.g.") == null);
+    try expect_fragment("own test command with bash", answer.text);
+}
+
 // reference: src/agent_core/test_run_test.odin:343
 test "test run tool: reference runner example from language settings" {
     var storage: std.heap.ArenaAllocator = .init(testing.allocator);
