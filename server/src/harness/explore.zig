@@ -990,6 +990,29 @@ test "explore pieces: the words of YMIR_EXPLORE in order" {
     try testing.expect(pieces_of("default").eql(all));
     try testing.expect(pieces_of("nope").eql(.empty));
 }
+// reference: src/agent_core/explore_test.odin:20
+test "explore reference: parse the pieces in order" {
+    const first: Pieces = .initOne(.first);
+    const handoff: Pieces = .initOne(.handoff);
+    const cases = [_]struct { input: []const u8, want: Pieces }{
+        .{ .input = "", .want = .full },
+        .{ .input = " ", .want = .full },
+        .{ .input = "default", .want = .full },
+        .{ .input = "-handoff", .want = first },
+        .{ .input = " -first", .want = handoff },
+        .{ .input = "-handoff,-first", .want = .empty },
+        .{ .input = "default,-handoff", .want = first },
+        .{ .input = "all,-first", .want = handoff },
+        .{ .input = "first,-handoff", .want = first },
+        .{ .input = "none", .want = .empty },
+        .{ .input = "bogus", .want = .empty },
+        .{ .input = "all", .want = .full },
+        .{ .input = " first ,bogus", .want = first },
+        .{ .input = "handoff", .want = handoff },
+    };
+    for (cases) |case| try testing.expectEqual(case.want, pieces_of(case.input));
+}
+
 const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const Fixture = struct {

@@ -165,7 +165,7 @@ pub fn note_call(
     switch (kind) {
         .bash => switch (purpose) {
             .tool, .test_runner => try discard(link, arena),
-            .git_query => {},
+            .git_query, .refs_scan => {},
         },
         .edit, .write => {
             if (!link.on) return;

@@ -23,6 +23,8 @@ const test_context = @import("test_context.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const regex_call = @import("../regex/call.zig");
 const LspSource = @import("../lsp/client.zig").Source;
+const harness_files = @import("../harness/files.zig");
+const source_finder = @import("../scout/finder.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -1535,7 +1537,7 @@ const Call = struct {
         return c.call_tool_with(tool_name, args, if (structured) .structured else .plain);
     }
 
-    const ToolMode = enum { plain, structured, test_runner, git_query };
+    const ToolMode = enum { plain, structured, test_runner, git_query, refs_scan };
 
     fn call_tool_with(c: Call, tool_name: []const u8, args: Value, mode: ToolMode) LuaFailure!Value {
         const ev = c.ev;
@@ -1558,6 +1560,7 @@ const Call = struct {
             .structured => try c.context.helper_bash(ev, f, &argv, .tool),
             .test_runner => try c.context.helper_bash(ev, f, &argv, .test_runner),
             .git_query => try c.context.helper_bash(ev, f, &argv, .git_query),
+            .refs_scan => try c.context.helper_bash(ev, f, &argv, .refs_scan),
         };
         return if (r.len > 0) r[0] else NIL;
     }
@@ -2500,10 +2503,8 @@ const REFS_TEXT_MAX: usize = 100;
 const REFS_FILES_SHOWN: usize = 10;
 /// Files the refs head names as not searched.
 const REFS_SKIPPED_SHOWN: usize = 5;
-/// Rows of one file refs keeps at most.
-const REFS_MAX: u32 = @import("../scout/finder.zig").REFS_MAX;
-/// Bytes of one refs row text.
-const REFS_TEXT_BYTES: usize = 160;
+const REFS_CANDIDATE_FILES_MAX: u32 = harness_files.REFS_FILES_MAX;
+const REFS_ROWS_PER_FILE_MAX = source_finder.REFS_MAX;
 /// Definitions where lists by default.
 const WHERE_DEFS_DEFAULT: usize = 20;
 /// At most this many definitions: where shows their bodies too.
@@ -2520,7 +2521,16 @@ const WHERE_TEXT_ERROR = "where{text=\"no such file\", path=\"src\"}: text is th
     "to find";
 
 /// One grep hit of a code structure helper.
-const CodeHit = struct { path: []const u8, line: i64, col: i64, text: []const u8 };
+const ReferenceKind = enum { definition, call, use };
+const CodeHit = struct {
+    path: []const u8,
+    line: i64,
+    col: i64,
+    text: []const u8,
+    kind: ?ReferenceKind = null,
+    symbol: []const u8 = "",
+};
+const CodeGrepMode = enum { plain, expanded, refs_scan };
 /// The definition around a hit, from grep's expand=definition.
 const HitDef = struct {
     name: []const u8,
@@ -2538,7 +2548,7 @@ fn code_grep(
     path: Value,
     glob: Value,
     limit: i64,
-    expand: bool,
+    mode: CodeGrepMode,
 ) LuaFailure!Value {
     const ev = c.ev;
     const grep_args = try new_table(ev);
@@ -2552,8 +2562,12 @@ fn code_grep(
     );
     try put(ev, grep_args, "glob", glob);
     try put(ev, grep_args, "limit", value.int_value(limit));
-    if (expand) try put_text(ev, grep_args, "expand", "definition");
-    const found = try c.call_tool("grep", value.table_value(grep_args), true);
+    if (mode != .plain) try put_text(ev, grep_args, "expand", "definition");
+    const found = try c.call_tool_with(
+        "grep",
+        value.table_value(grep_args),
+        if (mode == .refs_scan) .refs_scan else .structured,
+    );
     if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf(
         "{s}: {s}",
         .{ c.name(), try tostring(ev, try get_field(ev, found, "text")) },
@@ -2630,6 +2644,14 @@ fn code_hits(ev: *Eval, found: Value) LuaFailure![]const CodeHit {
             .line = int_field(ev, item.u.t, "line"),
             .col = int_field(ev, item.u.t, "col"),
             .text = try text_of(ev, get(ev, item.u.t, "text")),
+            .kind = if (get(ev, item.u.t, "kind").kind == .string)
+                std.meta.stringToEnum(ReferenceKind, try text_of(ev, get(ev, item.u.t, "kind")))
+            else
+                null,
+            .symbol = if (get(ev, item.u.t, "symbol").kind == .string)
+                try text_of(ev, get(ev, item.u.t, "symbol"))
+            else
+                "",
         });
     }
     return hits.items;
@@ -2687,20 +2709,6 @@ fn hit_key(arena: Allocator, path: []const u8, line: i64) Allocator.Error![]cons
     return arena.print("{s}\x00{d}", .{ path, line });
 }
 
-/// The last part of a qualified name (`go` of `S.go`).
-fn last_part(name: []const u8) []const u8 {
-    const dot = std.mem.findScalarLast(u8, name, '.') orelse return name;
-    return name[dot + 1 ..];
-}
-
-/// The text up to `bytes`, cut at a UTF-8 character start.
-fn cut_text(text: []const u8, bytes: usize) []const u8 {
-    if (text.len <= bytes) return text;
-    var end = bytes;
-    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
-    return text[0..end];
-}
-
 /// The extension of a path (its last dot and the word after it), or "".
 fn path_extension(path: []const u8) []const u8 {
     const dot = std.mem.findScalarLast(u8, path, '.') orelse return "";
@@ -2724,12 +2732,7 @@ fn refs_file_less(_: void, a: RefsFile, b: RefsFile) bool {
     return std.mem.order(u8, a.path, b.path) == .lt;
 }
 
-/// refs{name, path}: the uses of one identifier, by name: a word grep finds them, and grep's
-/// expand=definition gives the definition around each. A use on its definition's first line is
-/// the definition, a use an opening parenthesis follows is a call, any other a use. When a
-/// definition is found, every hit file has its extension and a language server answers the lsp
-/// tool, the server's answer is the text and the source is lsp. When no hit file parses, the
-/// word grep answers alone: the head and the source name grep, and every row is a use.
+/// Approximate identifier references. A configured LSP may answer for one language.
 fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const given = try wrapped(ev, lib.arg(args, 0), "name", null);
@@ -2752,90 +2755,73 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     try pattern.appendSlice(ev.arena, "\\b");
     const pattern_value = try value.str_copy(&ev.o, ev.arena, pattern.items);
     const path = get(ev, t, "path");
-    // The word grep runs only when the literal grep of the name has a hit line.
     const listed = try literal_grep(c, name_value, path, NIL, REFS_GREP_LIMIT);
     var hits: []const CodeHit = &.{};
+    var skipped: []const []const u8 = &.{};
     var partial = false;
+    var parsed_files: i64 = 0;
+    var candidate_files: i64 = 0;
     if (has_hit_line(listed)) {
-        const plain = try code_grep(c, pattern_value, false, path, NIL, REFS_GREP_LIMIT, false);
-        hits = try code_hits(ev, plain);
+        const plain = try code_grep(c, pattern_value, false, path, NIL, REFS_GREP_LIMIT, .plain);
         partial = value.truthy(try get_field(ev, plain, "truncated"));
+        if ((try code_hits(ev, plain)).len > 0) {
+            const scanned = try code_grep(
+                c,
+                pattern_value,
+                false,
+                path,
+                NIL,
+                REFS_GREP_LIMIT,
+                .refs_scan,
+            );
+            hits = try code_hits(ev, scanned);
+            skipped = try strings_of(ev, try get_field(ev, scanned, "unparsed"));
+            partial = skipped.len > 0 or value.truthy(try get_field(ev, scanned, "truncated"));
+            if (is_table(ev, scanned)) {
+                parsed_files = int_field(ev, scanned.u.t, "reference_files");
+                candidate_files = int_field(ev, scanned.u.t, "candidate_files");
+            }
+        }
     }
-    var defs: std.StringHashMapUnmanaged(HitDef) = .empty;
-    var unparsed: []const []const u8 = &.{};
-    if (hits.len > 0) {
-        const expanded = try code_grep(c, pattern_value, false, path, NIL, REFS_GREP_LIMIT, true);
-        defs = try hit_defs(ev, expanded);
-        unparsed = try strings_of(ev, try get_field(ev, expanded, "unparsed"));
-    }
-    // No hit file parses: the word grep answers alone, and every row is a use.
-    const grep_only = for (hits) |hit| {
-        if (!contains_text(unparsed, hit.path)) break false;
-    } else hits.len > 0;
 
     const items = try new_list(ev);
-    // The files with a row and the files whose references cannot be read, in hit order.
     var files: std.ArrayList(RefsFile) = .empty;
-    var skipped: std.ArrayList([]const u8) = .empty;
     var rows: std.ArrayList(u8) = .empty;
     var row_count: usize = 0;
     var definition: ?usize = null;
     for (hits, 0..) |hit, hit_index| {
-        if (contains_text(skipped.items, hit.path)) continue;
-        const file = for (files.items) |*file| {
-            if (std.mem.eql(u8, file.path, hit.path)) break file;
+        const kind = hit.kind orelse continue;
+        const file = for (files.items) |*candidate| {
+            if (std.mem.eql(u8, candidate.path, hit.path)) break candidate;
         } else blk: {
-            if (!grep_only and contains_text(unparsed, hit.path)) {
-                try skipped.append(ev.arena, hit.path);
-                continue;
-            }
             try files.append(ev.arena, .{ .path = hit.path });
             break :blk &files.items[files.items.len - 1];
         };
-        if (file.total == REFS_MAX) {
+        if (file.total == REFS_ROWS_PER_FILE_MAX) {
             partial = true;
             continue;
         }
-        const def = if (grep_only) null else defs.get(try hit_key(ev.arena, hit.path, hit.line));
-        const after_start: usize = @intCast(
-            @min(
-                @max(hit.col - 1, 0) + @as(i64, @intCast(name.len)),
-                @as(i64, @intCast(hit.text.len)),
-            ),
-        );
-        const after = std.mem.trimStart(u8, hit.text[after_start..], " \t");
-        const kind: []const u8 = if (grep_only)
-            "use"
-        else if (def != null and def.?.first == hit.line and std.mem.eql(
-            u8,
-            last_part(def.?.name),
-            name,
-        ))
-            "definition"
-        else if (std.mem.startsWith(u8, after, "("))
-            "call"
-        else
-            "use";
-        if (definition == null and kind[0] == 'd') definition = hit_index;
-        // A definition row is at the line where its definition starts: it has no symbol.
-        const symbol: []const u8 = if (def != null and kind[0] != 'd') def.?.name else "";
-        const text = cut_text(std.mem.trim(u8, hit.text, " \t"), REFS_TEXT_BYTES);
+        if (definition == null and kind == .definition) definition = hit_index;
+        const symbol = hit.symbol;
+        const text = hit.text;
         const item = try new_table(ev);
         try put_text(ev, item, "path", hit.path);
         try put(ev, item, "line", value.int_value(hit.line));
         try put(ev, item, "col", value.int_value(hit.col));
-        try put_text(ev, item, "kind", kind);
+        try put_text(ev, item, "kind", @tagName(kind));
         if (symbol.len > 0) try put_text(ev, item, "symbol", symbol);
         try put_text(ev, item, "text", text);
         try set_at(ev, items, @intCast(row_count + 1), value.table_value(item));
         file.total += 1;
-        switch (kind[0]) {
-            'd' => file.definition += 1,
-            'c' => file.call += 1,
-            else => file.use += 1,
+        switch (kind) {
+            .definition => file.definition += 1,
+            .call => file.call += 1,
+            .use => file.use += 1,
         }
         if (row_count < REFS_TEXT_MAX) {
-            try rows.print(ev.arena, "\n{s}:{d}:{d} {s}", .{ hit.path, hit.line, hit.col, kind });
+            try rows.print(ev.arena, "\n{s}:{d}:{d} {s}", .{
+                hit.path, hit.line, hit.col, @tagName(kind),
+            });
             if (symbol.len > 0) try rows.print(ev.arena, " in {s}", .{symbol});
             try rows.print(ev.arena, ": {s}", .{text});
         }
@@ -2846,24 +2832,28 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         "\n… {d} more (structured=true or path= narrows)",
         .{row_count - REFS_TEXT_MAX},
     );
-    if (skipped.items.len > 0) partial = true;
-    var source: []const u8 = if (grep_only) "grep" else "tree-sitter";
+    var source: []const u8 = "tree-sitter";
     var text: std.ArrayList(u8) = .empty;
     try text.print(
         ev.arena,
         "refs of {s} ({s}, by name): {d} in {d} of {d} files",
-        .{ name, source, row_count, files.items.len, files.items.len + skipped.items.len },
+        .{ name, source, row_count, parsed_files, candidate_files },
     );
-    if (skipped.items.len > 0) {
+    if (candidate_files > REFS_CANDIDATE_FILES_MAX) try text.print(
+        ev.arena,
+        " (the first {d} parsed; path= narrows)",
+        .{REFS_CANDIDATE_FILES_MAX},
+    );
+    if (skipped.len > 0) {
         try text.appendSlice(ev.arena, "; reference scan unavailable, not searched: ");
         for (
-            skipped.items[0..@min(skipped.items.len, REFS_SKIPPED_SHOWN)],
+            skipped[0..@min(skipped.len, REFS_SKIPPED_SHOWN)],
             0..,
         ) |skipped_path, index| {
             if (index > 0) try text.appendSlice(ev.arena, ", ");
             try text.appendSlice(ev.arena, skipped_path);
         }
-        if (skipped.items.len > REFS_SKIPPED_SHOWN) try text.appendSlice(ev.arena, " …");
+        if (skipped.len > REFS_SKIPPED_SHOWN) try text.appendSlice(ev.arena, " …");
     }
     if (partial) try text.appendSlice(
         ev.arena,
@@ -2911,9 +2901,9 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const out = try new_table(ev);
     try put_text(ev, out, "text", text.items);
     try put(ev, out, "items", value.table_value(items));
-    try put(ev, out, "files", value.int_value(@intCast(files.items.len)));
+    try put(ev, out, "files", value.int_value(parsed_files));
     const skipped_list = try new_list(ev);
-    for (skipped.items, 1..) |skipped_path, index| try set_at(
+    for (skipped, 1..) |skipped_path, index| try set_at(
         ev,
         skipped_list,
         @intCast(index),
@@ -2991,7 +2981,7 @@ fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         try put(ev, out, "outside", value.table_value(try new_list(ev)));
         return lib.ret1(ev, text_result(ev, out));
     }
-    const plain = try code_grep(c, needle, true, path, glob, WHERE_GREP_LIMIT, false);
+    const plain = try code_grep(c, needle, true, path, glob, WHERE_GREP_LIMIT, .plain);
     const hits = try code_hits(ev, plain);
     if (hits.len == 0) {
         const out = try new_table(ev);
@@ -3002,7 +2992,7 @@ fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     }
     const defs = try hit_defs(
         ev,
-        try code_grep(c, needle, true, path, glob, WHERE_GREP_LIMIT, true),
+        try code_grep(c, needle, true, path, glob, WHERE_GREP_LIMIT, .expanded),
     );
     var groups: std.ArrayList(WhereDef) = .empty;
     var outside: std.ArrayList(CodeHit) = .empty;

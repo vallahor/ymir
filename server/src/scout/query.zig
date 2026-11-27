@@ -1921,3 +1921,179 @@ test "scout query: the header cost counts the status and the focus as an absolut
     result.focus = "";
     try std.testing.expectEqual(1 + 9 + 120 + 1 + 200, header_cost(&result, "/w/repo"));
 }
+const ScoutReferenceScan = struct {
+    const Root = struct { path: []const u8 };
+
+    fn start(arena: Allocator, tree: Tree, finder: Finder, left: u32) Scan {
+        const bounds: Bounds = .{};
+        return .{
+            .arena = arena,
+            .tree = tree,
+            .finder = finder,
+            .bounds = bounds,
+            .entries_left = bounds.entries_max,
+            .source_left = left,
+        };
+    }
+
+    fn inside(context: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        const scope: *const Root = @ptrCast(@alignCast(context));
+        return if (tree_module.relative(scope.path, path) != null) "" else "denied";
+    }
+
+    fn private_child(_: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        if (std.mem.find(u8, path, "secret") != null) return "private child detail";
+        if (std.mem.endsWith(u8, path, "/vendor")) return "private child detail";
+        if (std.mem.endsWith(u8, path, "/ignored")) return "private child detail";
+        return "";
+    }
+};
+
+// reference: src/harness/scout_scan_io_test.odin:28
+test "scout reference: deny child metadata regardless of the source budget" {
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bounds: Bounds = .{};
+    const oversized = try arena.alloc(u8, bounds.file_bytes_max + 1);
+    @memset(oversized, 'x');
+    try tmp.dir.createDirPath(io, "vendor");
+    try tmp.dir.createDirPath(io, "ignored");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.py", .data = oversized });
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/secret.py", .data = "secret" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ignored/secret.py", .data = "secret" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "ignored/\n" });
+    var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
+    var tree = disk.tree();
+    tree.checkout = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    tree.read_scope = .{ .context = &disk, .check = ScoutReferenceScan.private_child };
+    var finder: line_finder.LineFinder = .{};
+    for ([_]u32{ 0, bounds.source_bytes_max }) |left| {
+        var scan = ScoutReferenceScan.start(arena, tree, finder.finder(), left);
+        const nodes = try walk(&scan, ".");
+        try testing.expect(scan.partial);
+        try testing.expect(scan.blocked);
+        // The only node is the scan root: there are no file or directory children.
+        try testing.expectEqual(1, nodes.len);
+        for (nodes) |node| {
+            try testing.expect(std.mem.find(u8, node.path, "secret") == null);
+            try testing.expect(std.mem.find(u8, node.path, "vendor") == null);
+            try testing.expect(std.mem.find(u8, node.path, "ignored") == null);
+        }
+    }
+    // The pinned fixture invokes the inventory scan, not the public orientation router.
+    const request = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"json\":true}",
+        .{},
+    );
+    const opts = switch (try @import("inventory_controls.zig").parse(arena, request)) {
+        .ready => |opts| opts,
+        .failure => return error.InvalidScoutFixture,
+    };
+    const ctx: @import("followup.zig").Context = .{
+        .io = io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .bounds = bounds,
+        .semantic = null,
+        .store = null,
+        .session = "s_reference",
+        .library_roots = &.{},
+    };
+    const page = try reference_inventory(arena, &ctx, opts);
+    errdefer std.debug.print("Scout page:\n{s}\n", .{page.text});
+    try testing.expect(page.scan_partial);
+    try testing.expect(std.mem.find(u8, page.text, "private child detail") == null);
+    try testing.expect(std.mem.find(u8, page.text, "secret.py") == null);
+}
+
+// reference: src/harness/scout_scan_io_test.odin:93
+test "scout reference: share source bytes with ignore files and resolve a linked worktree" {
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git/info");
+    const files = [_]struct { path: []const u8, data: []const u8 }{
+        .{ .path = ".git/HEAD", .data = "ref: refs/heads/main\n" },
+        .{ .path = ".git/info/exclude", .data = "excluded.py\n" },
+        .{ .path = ".gitignore", .data = "hidden.py\n" },
+        .{ .path = ".ignore", .data = "other.py\n" },
+        .{ .path = ".rgignore", .data = "rg.py\n" },
+        .{ .path = "hidden.py", .data = "pass\n" },
+        .{ .path = "excluded.py", .data = "pass\n" },
+        .{ .path = "other.py", .data = "pass\n" },
+        .{ .path = "rg.py", .data = "pass\n" },
+        .{ .path = "visible.py", .data = "def visible(): pass\n" },
+    };
+    for (files) |file| try tmp.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
+    var tree = disk.tree();
+    var root: ScoutReferenceScan.Root = .{
+        .path = try tmp.dir.realPathFileAlloc(io, ".", arena),
+    };
+    tree.checkout = root.path;
+    tree.read_scope = .{ .context = &root, .check = ScoutReferenceScan.inside };
+    var finder: line_finder.LineFinder = .{};
+    const bounds: Bounds = .{};
+    var ctx: @import("followup.zig").Context = .{
+        .io = io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .bounds = bounds,
+        .semantic = null,
+        .store = null,
+        .session = "s_reference",
+        .library_roots = &.{},
+    };
+    const full = try reference_inventory(arena, &ctx, .{});
+    try testing.expectEqual(1, full.counts.files);
+    const want = "excluded.py\n".len + "hidden.py\n".len + "other.py\n".len + "rg.py\n".len +
+        "def visible(): pass\n".len;
+    try testing.expectEqual(want, full.retrieval.io_bytes);
+
+    ctx.bounds.source_bytes_max = want - 1;
+    const short = try reference_inventory(arena, &ctx, .{});
+    try testing.expect(short.retrieval.io_bytes <= want - 1);
+    try testing.expectEqual(0, short.counts.measured_files);
+
+    try tmp.dir.deleteFile(io, ".git/HEAD");
+    try tmp.dir.deleteFile(io, ".git/info/exclude");
+    try tmp.dir.deleteDir(io, ".git/info");
+    try tmp.dir.deleteDir(io, ".git");
+    try tmp.dir.createDirPath(io, "control");
+    try tmp.dir.createDirPath(io, "common/info");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: control\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "control/commondir", .data = "../common\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "common/info/exclude", .data = "excluded.py\n" });
+    ctx.bounds = bounds;
+    const linked = try reference_inventory(arena, &ctx, .{});
+    try testing.expect(linked.retrieval.io_bytes <= bounds.source_bytes_max);
+    for (linked.items) |item| try testing.expect(!std.mem.eql(u8, item.path, "excluded.py"));
+}
+
+fn reference_inventory(
+    arena: Allocator,
+    ctx: *const @import("followup.zig").Context,
+    opts: @import("inventory_controls.zig").Options,
+) !@import("inventory_page.zig").Page {
+    const inventory = @import("inventory_local.zig");
+    var sources: inventory.Sources = .{};
+    const result = try inventory.page(arena, ctx, ".", ".", opts, &sources, false);
+    switch (result) {
+        .page => |page| return page,
+        .failure => |failure| {
+            std.debug.print("Scout inventory: {s}\n", .{failure});
+            return error.MissingInventory;
+        },
+    }
+}

@@ -739,12 +739,13 @@ fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
             .{word},
         ),
         .details_json = try arena.print(
-            "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"col\":1,\"text\":\"{0s} :: proc() " ++
-                "{{\",\"def\":{{\"name\":\"{0s}\",\"kind\":\"proc\",\"first\":3,\"last\":8}}}},{" ++
-                "{\"path\":\"b.odin\",\"line\":5,\"col\":3,\"text\":\"  {0s}(1)\"}},{" ++
-                "{\"path\":\"a.odin\",\"line\":9,\"col\":6,\"text\":\"x := {0s}\",\"def\":{" ++
-                "{\"name\":\"other\",\"kind\":\"proc\",\"first\":9,\"last\":12}}}}],\"truncated" ++
-                "\":false}}",
+            "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"col\":1,\"kind\":\"definition\"," ++
+                "\"text\":\"{0s} :: proc() {{\"}}," ++
+                "{{\"path\":\"b.odin\",\"line\":5,\"col\":3,\"kind\":\"call\"," ++
+                "\"text\":\"{0s}(1)\"}}," ++
+                "{{\"path\":\"a.odin\",\"line\":9,\"col\":6,\"kind\":\"use\"," ++
+                "\"text\":\"x := {0s}\",\"symbol\":\"other\"}}]," ++
+                "\"reference_files\":2,\"candidate_files\":2,\"truncated\":false}}",
             .{word},
         ),
     };

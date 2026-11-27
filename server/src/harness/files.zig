@@ -14,6 +14,7 @@ const unicode_print = @import("../lua/support/unicode_print.zig");
 const rules = @import("../policy/rules.zig");
 const read_defs = @import("read_defs.zig");
 const Finder = @import("../scout/finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const missing_path = @import("missing.zig");
 const hit_role = @import("hit_role.zig");
@@ -92,6 +93,7 @@ pub const Search = struct {
     stop: Stop,
     /// A folded hint starts with the backend that answered, without another miss hint.
     hint_from: ?Searcher.Backend = null,
+    refs_scan: bool = false,
 };
 
 const PolicyGate = @import("../policy/gate.zig");
@@ -284,9 +286,8 @@ fn oversized_read(
         "..., offset=N, limit=M}}", .{ shown_path, size, RAW_BYTES_MAX });
 }
 
-/// Where a raw page starts: its first line and, when not 0, the byte where that line starts (the
-/// `next_byte` of the page before), so the read skips no lines.
-const PageStart = struct { first: u64, byte: u64 };
+/// A page starts at a line, or at the byte given by the page before it.
+const PageStart = struct { first: u64, byte: ?u64 = null };
 
 /// Show a path without changing the bytes read from it.
 pub fn display_read(
@@ -301,10 +302,108 @@ pub fn display_read(
     return display(context, full);
 }
 
-/// A raw page: the whole lines from line `first`, at most `limit` lines and RAW_PAGE_BYTES_MAX
-/// bytes, as the file holds them (line ends included). The details name the page's first and
-/// last line and, while the file goes on, `next` and `next_byte`: the first line of the next
-/// page and the byte where it starts. The file is read as a stream, so its size has no limit.
+const RawPage = struct {
+    last: u64,
+    total: ?u64,
+    byte_after: u64,
+    content: []const u8,
+    at_end: bool,
+    added_line_end: bool,
+
+    fn text(page: RawPage, arena: std.mem.Allocator, first: u64) error{OutOfMemory}![]const u8 {
+        if (page.total) |total| return arena.print("{d} {d} {d} {d}\n{s}", .{
+            first, page.last, total, page.byte_after, page.content,
+        });
+        return arena.print("{d} {d} -1 {d}\n{s}", .{
+            first, page.last, page.byte_after, page.content,
+        });
+    }
+};
+
+const RawPageError = error{ OutOfMemory, ReadFailed, LineTooLong, BinaryFile };
+const RAW_SCAN_BYTES_MAX = std.math.maxInt(i64);
+
+// reference: src/harness/read.odin:18
+// A read without a starting byte counts to EOF; a byte continuation stops at the page end.
+fn scan_raw_page(
+    arena: std.mem.Allocator,
+    reader: *Io.Reader,
+    chunk: []u8,
+    start: PageStart,
+    limit: u32,
+) RawPageError!RawPage {
+    assert(start.first >= 1);
+    assert(limit >= 1);
+    assert(chunk.len > 0);
+    var content: std.ArrayList(u8) = .empty;
+    var base: u64 = start.byte orelse 0;
+    var line_count = if (start.byte != null) start.first - 1 else 0;
+    var last = start.first - 1;
+    var byte_after = base;
+    var kept_start: usize = 0;
+    var scan_left: u64 = RAW_SCAN_BYTES_MAX;
+    var seen_line_bytes = false;
+    var full = false;
+    var at_end = false;
+    var total: ?u64 = null;
+    var added_line_end = false;
+    scan: while (scan_left > 0) {
+        const want: usize = @intCast(@min(scan_left, chunk.len));
+        const count = try reader.readSliceShort(chunk[0..want]);
+        const bytes = chunk[0..count];
+        const seen = base - (start.byte orelse 0);
+        const prefix = bytes[0..@min(bytes.len, READ_BINARY_PROBE -| seen)];
+        if (std.mem.findScalar(u8, prefix, 0) != null) return error.BinaryFile;
+        const eof = count < want;
+        var pos: usize = 0;
+        while (pos < count or (eof and seen_line_bytes)) {
+            const end = pos + (std.mem.findScalar(u8, bytes[pos..], '\n') orelse count - pos);
+            const part = bytes[pos..end];
+            const line = line_count + 1;
+            var keep = !full and line >= start.first and line - start.first < limit;
+            if (keep and part.len + 1 > RAW_PAGE_BYTES_MAX - content.items.len) {
+                if (line == start.first) return error.LineTooLong;
+                content.shrinkRetainingCapacity(kept_start);
+                full = true;
+                keep = false;
+                if (start.byte != null) break :scan;
+            }
+            if (keep) try content.appendSlice(arena, part);
+            seen_line_bytes = seen_line_bytes or part.len > 0;
+            if (end == count and (!eof or !seen_line_bytes)) break;
+            line_count = line;
+            if (keep) {
+                try content.append(arena, '\n');
+                last = line;
+                byte_after = base + @min(end + 1, count);
+                added_line_end = end == count;
+            }
+            kept_start = content.items.len;
+            seen_line_bytes = false;
+            pos = end + 1;
+            if (start.byte != null and line >= start.first and line - start.first + 1 >= limit) {
+                at_end = eof and pos >= count;
+                break :scan;
+            }
+        }
+        if (eof) {
+            at_end = last == line_count or line_count < start.first;
+            total = line_count;
+            break;
+        }
+        scan_left -= count;
+        base += count;
+    } else return error.ReadFailed;
+    return .{
+        .last = last,
+        .total = total,
+        .byte_after = byte_after,
+        .content = content.items,
+        .at_end = at_end,
+        .added_line_end = added_line_end,
+    };
+}
+
 fn read_raw_page(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -314,78 +413,27 @@ fn read_raw_page(
     limit: u32,
     structured: bool,
 ) error{OutOfMemory}!Result {
-    const first = start.first;
-    assert(first >= 1);
-    assert(limit >= 1);
     const shown_path = try display_read(arena, context, full);
-    var buffer: [RAW_PAGE_BUFFER_BYTES]u8 = undefined;
-    var file_reader = file.reader(context.io, &buffer);
-    const reader = &file_reader.interface;
-    var byte: u64 = start.byte;
-    if (byte > 0) {
-        file_reader.seekTo(byte) catch return page_failed(arena, shown_path, null);
-    } else {
-        // The lines before the page; the end of the file ends the loop.
-        var line: u64 = 1;
-        while (line < first) : (line += 1) {
-            byte += reader.discardDelimiterInclusive('\n') catch |err| switch (err) {
-                error.EndOfStream => break,
-                error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
-            };
-        }
+    var chunk: [RAW_PAGE_BUFFER_BYTES]u8 = undefined;
+    var file_reader = file.reader(context.io, &.{});
+    if (start.byte) |byte| {
+        if (byte > 0) file_reader.seekTo(byte) catch return page_failed(arena, shown_path, null);
     }
-    var content: std.Io.Writer.Allocating = .init(arena);
-    var count: u32 = 0;
-    var at_end = false;
-    while (count < limit) {
-        _ = reader.peekByte() catch |err| switch (err) {
-            error.EndOfStream => {
-                at_end = true;
-                break;
-            },
+    const page = scan_raw_page(arena, &file_reader.interface, &chunk, start, limit) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
             error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
+            error.BinaryFile => return fail(arena, "{s} is a binary file", .{shown_path}),
+            error.LineTooLong => return fail(
+                arena,
+                "{s}: line {d} is over the {d} bytes of a page",
+                .{ shown_path, start.first, RAW_PAGE_BYTES_MAX },
+            ),
         };
-        const kept = content.written().len;
-        const room = RAW_PAGE_BYTES_MAX -| kept;
-        _ = reader.streamDelimiterLimit(
-            &content.writer,
-            '\n',
-            .limited(room),
-        ) catch |err| switch (err) {
-            error.StreamTooLong => {
-                if (count == 0) return fail(
-                    arena,
-                    "{s}: line {d} is over the {d} bytes of a page",
-                    .{ shown_path, first, RAW_PAGE_BYTES_MAX },
-                );
-                // The line goes to the next page.
-                content.shrinkRetainingCapacity(kept);
-                break;
-            },
-            error.WriteFailed => return error.OutOfMemory,
-            error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
-        };
-        count += 1;
-        _ = reader.takeByte() catch |err| switch (err) {
-            error.EndOfStream => {
-                at_end = true;
-                break;
-            },
-            error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
-        };
-        content.writer.writeByte('\n') catch return error.OutOfMemory;
-    }
-    if (!at_end) {
-        if (reader.peekByte()) |_| {} else |err| switch (err) {
-            error.EndOfStream => at_end = true,
-            error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
-        }
-    }
-    const bytes = content.written();
-    if (first == 1 and try is_binary(arena, bytes))
+    const exact = page.content[0 .. page.content.len - @intFromBool(page.added_line_end)];
+    if (start.first == 1 and try is_binary(arena, exact))
         return fail(arena, "{s} is a binary file", .{shown_path});
-    const last = first + count - 1;
-    const Page = struct {
+    const Details = struct {
         path: []const u8,
         content: []const u8,
         first: u64,
@@ -393,22 +441,15 @@ fn read_raw_page(
         next: ?u64,
         next_byte: ?u64,
     };
-    const page: Page = .{
+    const details = if (!structured) "" else std.json.Stringify.valueAlloc(arena, Details{
         .path = shown_path,
-        .content = bytes,
-        .first = first,
-        .last = last,
-        .next = if (at_end) null else last + 1,
-        .next_byte = if (at_end) null else byte + bytes.len,
-    };
-    const details = if (!structured) "" else std.json.Stringify.valueAlloc(
-        arena,
-        page,
-        .{ .emit_null_optional_fields = false },
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    return .{ .text = bytes, .details_json = details };
+        .content = exact,
+        .first = start.first,
+        .last = page.last,
+        .next = if (page.at_end) null else page.last + 1,
+        .next_byte = if (page.at_end) null else page.byte_after,
+    }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
+    return .{ .text = try page.text(arena, start.first), .details_json = details };
 }
 
 /// The failure of a raw page whose read failed.
@@ -910,15 +951,17 @@ pub fn read(
     if (raw) {
         if (args.int("offset")) |offset| {
             const first: u64 = if (offset < 1) 1 else @intCast(offset);
-            const byte = args.int("byte") orelse 0;
-            const start: u64 = if (byte < 1) 0 else @intCast(byte);
+            const start: ?u64 = if (args.get("byte") != null)
+                @intCast(@max(0, args.int("byte") orelse 0))
+            else
+                null;
             return read_raw_page(
                 arena,
                 context,
                 full,
                 file,
                 .{ .first = first, .byte = start },
-                count_arg(args, "limit", RAW_PAGE_LINES_MAX, RAW_PAGE_LINES_MAX),
+                count_arg(args, "limit", READ_LINES_MAX, RAW_PAGE_LINES_MAX),
                 structured,
             );
         }
@@ -2340,6 +2383,9 @@ const GrepRun = struct {
     outside_count: u32 = 0,
     /// expand: the files with a match whose references refs cannot read (read_defs.refs_skip).
     unparsed: std.ArrayList([]const u8) = .empty,
+    refs: std.ArrayList(GrepItem) = .empty,
+    refs_files: u32 = 0,
+    refs_partial: bool = false,
     total: u64 = 0,
     files: u64 = 0,
     /// The plain lines: matches and their context, shown or not.
@@ -2600,6 +2646,82 @@ const MapHit = struct {
     /// The line without its outer blanks, cut at GREP_MAP_TEXT bytes with a last "…".
     text: []const u8,
 };
+
+pub const REFS_FILES_MAX: u32 = 200;
+const REF_TEXT_BYTES_MAX: usize = 160;
+
+/// The internal refs helper supplies its escaped word pattern, not an arbitrary regex.
+fn refs_name(arena: std.mem.Allocator, pattern: []const u8) error{OutOfMemory}![]const u8 {
+    if (pattern.len <= 4 or !std.mem.startsWith(u8, pattern, "\\b") or
+        !std.mem.endsWith(u8, pattern, "\\b")) return "";
+    const word = pattern[2 .. pattern.len - 2];
+    if (std.mem.findScalar(u8, word, '\\') == null) return word;
+    return std.mem.replaceOwned(u8, arena, word, "\\$", "$");
+}
+
+fn refs_line_text(line: []const u8) []const u8 {
+    if (line.len <= REF_TEXT_BYTES_MAX) return line;
+    var end = REF_TEXT_BYTES_MAX;
+    while (end > 0 and (line[end] & 0xC0) == 0x80) end -= 1;
+    return line[0..end];
+}
+
+fn add_named_refs(
+    run: *GrepRun,
+    scratch: std.mem.Allocator,
+    file: GrepFile,
+    name: []const u8,
+    available: bool,
+) error{OutOfMemory}!void {
+    if (run.files > REFS_FILES_MAX) {
+        run.refs_partial = true;
+        return;
+    }
+    const scanned = if (available and !has_nul(file.data))
+        try TreeFinder.named_refs(run.finder, scratch, file.full, file.data, name)
+    else
+        null;
+    const found = scanned orelse {
+        try run.unparsed.append(run.arena, file.shown);
+        return;
+    };
+    run.refs_files += 1;
+    run.refs_partial = run.refs_partial or found.partial;
+    if (found.rows.len == 0) return;
+    const defs = try read_defs.file_defs_stamped(
+        scratch,
+        run.finder,
+        file.full,
+        file.data,
+        file.stamp,
+    );
+    const entries = if (defs) |value| value.entries else &.{};
+    for (found.rows) |row| {
+        const start = row.byte - (row.col - 1);
+        const end = std.mem.findScalarPos(u8, file.data, row.byte, '\n') orelse file.data.len;
+        const line = std.mem.trim(u8, file.data[start..end], " \t\r\n\x0b\x0c");
+        const owner = read_defs.innermost(entries, row.line, false);
+        try run.refs.append(run.arena, .{
+            .path = file.shown,
+            .line = row.line,
+            .col = row.col,
+            .text = try run.arena.dupe(u8, refs_line_text(line)),
+
+            .symbol = if (owner) |entry|
+                if (row.kind == .definition and entry.first == row.line)
+                    null
+                else
+                    try run.arena.dupe(u8, entry.name)
+            else
+                null,
+            .kind = switch (row.kind) {
+                .definition => .definition,
+                .call => .call,
+                .use => .use,
+            },
+        });
+    }
+}
 
 /// The top-level alternatives of a regex: the `|` outside `[]`, `()` and escapes, plus one.
 fn grep_alternatives(pattern: []const u8) u32 {
@@ -3235,6 +3357,7 @@ pub fn grep(
         files = &single;
     }
 
+    const reference_name = if (search.refs_scan) try refs_name(arena, pattern) else "";
     var run: GrepRun = .{
         .arena = arena,
         .finder = finder,
@@ -3334,7 +3457,7 @@ pub fn grep(
             try std.mem.concat(arena, u8, &.{ prefix, file })
         else
             try display_read(arena, context, full);
-        if (form == .definition) {
+        if (form == .definition and !search.refs_scan) {
             if (try read_defs.refs_skip(scratch, context, finder, file_full) != null)
                 try run.unparsed.append(arena, shown_path);
         }
@@ -3349,6 +3472,13 @@ pub fn grep(
             .source_lines = source.items,
             .grammar = finder.language(file_full) != null,
         };
+        if (search.refs_scan) try add_named_refs(
+            &run,
+            scratch,
+            searched,
+            reference_name,
+            (loaded catch null) != null and fits,
+        );
         switch (form) {
             .model => try run.add_rows(scratch, searched),
             .plain, .definition, .body => try run.add_lines(scratch, searched),
@@ -3437,10 +3567,15 @@ pub fn grep(
             try run.bodies.?.json(arena, run.outside.items)
         else if (form == .definition)
             std.json.Stringify.valueAlloc(arena, .{
-                .items = run.items.items,
+                .items = if (search.refs_scan) run.refs.items else run.items.items,
                 .outside = run.outside.items,
                 .unparsed = run.unparsed.items,
-                .truncated = truncated or !shown_all,
+                .reference_files = if (search.refs_scan) run.refs_files else null,
+                .candidate_files = if (search.refs_scan) run.files else null,
+                .truncated = truncated or if (search.refs_scan)
+                    run.refs_partial
+                else
+                    !shown_all,
             }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory
         else
             std.json.Stringify.valueAlloc(
@@ -3985,6 +4120,61 @@ test "harness files: a ranged folder read keeps the folder refusal" {
         "or find{pattern=\"dir/**/*.ext\"}", root.text);
 }
 
+// reference: src/harness/bounded_read_test.odin:160
+test "harness reference: raw page text has exact line and byte boundaries" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("fixture", "a\r\n\nb\nlast");
+    const cases = [_]struct { request: []const u8, expected: []const u8 }{
+        .{
+            .request = "{\"path\":\"fixture\",\"raw\":true,\"offset\":2,\"limit\":3}",
+            .expected = "2 4 4 10\n\nb\nlast\n",
+        },
+        .{
+            .request = "{\"path\":\"fixture\",\"raw\":true,\"offset\":3,\"limit\":1,\"byte\":4}",
+            .expected = "3 3 -1 6\nb\n",
+        },
+        .{
+            .request = "{\"path\":\"fixture\",\"raw\":true,\"offset\":4,\"limit\":10,\"byte\":6}",
+            .expected = "4 4 4 10\nlast\n",
+        },
+    };
+    for (cases) |case| {
+        const page = try fixture.call(read, case.request, false);
+        try testing.expectEqualStrings(case.expected, page.text);
+    }
+    const arena = fixture.arena_state.allocator();
+    const line_count = 15_000;
+    const line_bytes = 100;
+    const whole_bytes_max = 1 << 20;
+    const page_bytes_max = whole_bytes_max - 64;
+    const per = @divFloor(page_bytes_max, line_bytes);
+    const data = try arena.alloc(u8, line_count * line_bytes);
+    @memset(data, 'x');
+    for (0..line_count) |index| data[(index + 1) * line_bytes - 1] = '\n';
+    try fixture.put("fixture", data);
+    const large = try fixture.call(
+        read,
+        "{\"path\":\"fixture\",\"raw\":true,\"offset\":1,\"limit\":1073741824}",
+        false,
+    );
+    const header = try arena.print("1 {d} 15000 {d}\n", .{ per, per * line_bytes });
+    try testing.expect(std.mem.startsWith(u8, large.text, header));
+    try testing.expect(large.text.len <= whole_bytes_max);
+    const line = try arena.alloc(u8, whole_bytes_max);
+    @memset(line, 'y');
+    try fixture.put("fixture", line);
+    const over = try fixture.call(
+        read,
+        "{\"path\":\"fixture\",\"raw\":true,\"offset\":1,\"limit\":10}",
+        false,
+    );
+    try testing.expect(over.failed);
+    try testing.expect(std.mem.find(u8, over.text, "line 1 is over") != null);
+}
+
+// reference: src/harness/read.odin:18
 test "harness files: a raw read with offset gives a page of whole lines and the next page's line" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -3995,7 +4185,7 @@ test "harness files: a raw read with offset gives a page of whole lines and the 
         "{\"path\":\"a.txt\",\"raw\":true,\"offset\":1,\"limit\":2}",
         true,
     );
-    try testing.expectEqualStrings("one\r\ntwo\n", first.text);
+    try testing.expectEqualStrings("1 2 3 9\none\r\ntwo\n", first.text);
     try testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"one\\r\\ntwo\\n\"," ++
         "\"first\":1,\"last\":2,\"next\":3,\"next_byte\":9}", first.details_json);
     // The last page has no next; byte starts the page there with no skipped lines.
@@ -4049,13 +4239,17 @@ test "harness files: a raw read with offset gives a page of whole lines and the 
         "{\"path\":\"big.txt\",\"raw\":true,\"offset\":1}",
         false,
     );
-    try testing.expectEqual(half.len + 1, big_first.text.len);
+    const first_header = try arena.print("1 1 2 {d}\n", .{half.len + 1});
+    try testing.expect(std.mem.startsWith(u8, big_first.text, first_header));
+    try testing.expectEqual(first_header.len + half.len + 1, big_first.text.len);
     const big_second = try fixture.call(
         read,
         "{\"path\":\"big.txt\",\"raw\":true,\"offset\":2}",
         true,
     );
-    try testing.expectEqual(half.len + 1, big_second.text.len);
+    const second_header = try arena.print("2 2 2 {d}\n", .{2 * (half.len + 1)});
+    try testing.expect(std.mem.startsWith(u8, big_second.text, second_header));
+    try testing.expectEqual(second_header.len + half.len + 1, big_second.text.len);
     try testing.expect(std.mem.endsWith(u8, big_second.details_json, "\"first\":2,\"last\":2}"));
     // One line over the page bytes, a binary file and a missing file fail.
     const long = try arena.alloc(u8, RAW_PAGE_BYTES_MAX + 1);
@@ -4089,7 +4283,7 @@ test "harness files: a raw read with offset gives a page of whole lines and the 
             "{\"path\":\"long2.txt\",\"raw\":true,\"offset\":1}",
             structured,
         );
-        try testing.expectEqualStrings("a\n", before.text);
+        try testing.expectEqualStrings("1 1 2 2\na\n", before.text);
     }
     // A line that fills the page with its line end fits.
     const full = try arena.alloc(u8, RAW_PAGE_BYTES_MAX - 1);
@@ -4097,7 +4291,9 @@ test "harness files: a raw read with offset gives a page of whole lines and the 
     try fixture.put("full.txt", try std.mem.concat(arena, u8, &.{ full, "\n" }));
     const fits = try fixture.call(read, "{\"path\":\"full.txt\",\"raw\":true,\"offset\":1}", false);
     try testing.expect(!fits.failed);
-    try testing.expectEqual(RAW_PAGE_BYTES_MAX, fits.text.len);
+    const full_header = try arena.print("1 1 1 {d}\n", .{RAW_PAGE_BYTES_MAX});
+    try testing.expect(std.mem.startsWith(u8, fits.text, full_header));
+    try testing.expectEqual(full_header.len + RAW_PAGE_BYTES_MAX, fits.text.len);
     try fixture.put("b.bin", "a\x00b");
     const binary = try fixture.call(read, "{\"path\":\"b.bin\",\"raw\":true,\"offset\":1}", true);
     try testing.expectEqualStrings("b.bin is a binary file", binary.text);
@@ -4570,6 +4766,175 @@ fn disk(fixture: *Fixture, path: []const u8) ![]const u8 {
     );
 }
 
+fn expect_edit_text(text: []const u8, part: []const u8) !void {
+    if (std.mem.find(u8, text, part) != null) return;
+    std.debug.print("expected substring {q}, got {q}\n", .{ part, text });
+    return error.TestUnexpectedResult;
+}
+
+// reference: src/harness/edit_batch_test.odin:12
+test "harness edit: ambiguity shows exact context for a retry" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.context.outcome = .empty;
+    const arena = fixture.arena_state.allocator();
+    const first_disk = "left\nsame\nright\nother\nsame\nend\n";
+    const cases = [_][5][]const u8{
+        .{ first_disk, "same", ":2:1", ":5:1", "     1\tleft\n     2\tsame\n     3\tright" },
+        .{
+            "one\nsame\npair\nend\nother\nsame\npair\nstop\n",
+            "same\npair",
+            ":2:1",
+            ":6:1",
+            "     2\tsame\n     3\tpair",
+        },
+        .{ "banana\n", "ana", ":1:2", ":1:4", "     1\tbanana" },
+        .{ "é猫é猫\n", "猫", ":1:3", ":1:8", "     1\té猫é猫" },
+        .{ "a\na\na\na\na\n", "a", ":1:1", ":3:1", "Partial output" },
+        .{ "head\n\nend\n\n", "\n", ":1:5", ":2:1", "     2\t\n" },
+    };
+    for (cases) |case| {
+        try fixture.put("file.txt", case[0]);
+        const args = try json(arena, .{
+            .path = "file.txt",
+            .oldText = case[1],
+            .newText = "replacement",
+        });
+        const result = try fixture.call(edit, args, false);
+        try testing.expect(result.failed);
+        try expect_edit_text(result.text, "more than once");
+        try expect_edit_text(result.text, "Expand oldText with exact surrounding context " ++
+            "until it is unique");
+        try expect_edit_text(result.text, try arena.print("file.txt{s}", .{case[2]}));
+        try expect_edit_text(result.text, try arena.print("file.txt{s}", .{case[3]}));
+        try expect_edit_text(result.text, case[4]);
+        try expect_edit_text(result.text, "original disk bytes");
+        try expect_edit_text(result.text, "Nothing from this call was written");
+        try testing.expectEqualStrings(case[0], try disk(&fixture, "file.txt"));
+    }
+    try fixture.put("file.txt", first_disk);
+    const retry = try fixture.call(edit,
+        \\{"path":"file.txt","oldText":"left\nsame\nright","newText":"left\nchanged\nright"}
+    , false);
+    try testing.expect(!retry.failed);
+    try testing.expectEqualStrings(
+        "left\nchanged\nright\nother\nsame\nend\n",
+        try disk(&fixture, "file.txt"),
+    );
+    // The repeated-edit diagnostic includes a lead line before the bounded context.
+    const lead = "edit 1: oldText is found more than once in file.txt. " ++
+        "Expand oldText with exact surrounding context until it is unique.";
+    const many_disk = try arena.alloc(u8, 10_000);
+    @memset(many_disk, 'a');
+    const many = try edit_match.repeated(arena, many_disk, "aa", 1, "file.txt", false);
+    try testing.expectEqual(edit_match.AMBIGUITY_CANDIDATES, std.mem.count(u8, many, "file.txt:"));
+    try testing.expect(std.mem.find(u8, many, "file.txt:1:4") == null);
+    try expect_edit_text(many, "No exhaustive count");
+    var huge: ["é猫".len * 10_000]u8 = undefined;
+    for (0..10_000) |index| @memcpy(huge[index * "é猫".len ..][0.."é猫".len], "é猫");
+    const huge_disk = try arena.print(
+        "{s}Target{s}\n{s}Target{s}",
+        .{ &huge, &huge, &huge, &huge },
+    );
+    const clipped = try edit_match.repeated(arena, huge_disk, "Target", 1, "file.txt", false);
+    const hint = clipped[lead.len..];
+    try testing.expect(std.unicode.utf8ValidateSlice(hint));
+    try testing.expect(hint.len <= edit_match.AMBIGUITY_BYTES);
+    try expect_edit_text(hint, "line clipped");
+    try expect_edit_text(hint, "Target");
+    try testing.expect(std.mem.count(u8, hint, "\t") <= edit_match.AMBIGUITY_LINES);
+    try expect_edit_text(hint, "Partial output");
+    var huge_path: ["猫".len * 2000]u8 = undefined;
+    for (0..2000) |index| @memcpy(huge_path[index * "猫".len ..][0.."猫".len], "猫");
+    const long_path = try edit_match.repeated(arena, "aa", "a", 1, &huge_path, false);
+    const tail = long_path[lead.len - "file.txt".len + huge_path.len ..];
+    try testing.expect(std.unicode.utf8ValidateSlice(tail));
+    try testing.expect(tail.len <= edit_match.AMBIGUITY_BYTES);
+    try expect_edit_text(tail, "Partial output");
+    try fixture.put("file.txt", "disk original\n");
+    const staged = try fixture.call(edit,
+        \\{"path":"file.txt","edits":[{"oldText":"disk original","newText":"staged\nstaged"},
+    ++
+        \\{"oldText":"staged","newText":"changed"}]}
+    , false);
+    try testing.expect(staged.failed);
+    try expect_edit_text(staged.text, "file.txt:1:1");
+    try expect_edit_text(staged.text, "file.txt:2:1");
+    try expect_edit_text(staged.text, "     1\tstaged");
+    try expect_edit_text(staged.text, "NOT current disk bytes");
+    try expect_edit_text(staged.text, "rebuild the full batch");
+    try testing.expect(std.mem.find(u8, staged.text, "original disk bytes") == null);
+    try expect_edit_text(staged.text, "Nothing from this call was written");
+    try testing.expectEqualStrings("disk original\n", try disk(&fixture, "file.txt"));
+}
+
+// reference: src/harness/edit_batch_test.odin:66
+test "harness edit: batch diagnostics use original disk bytes" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.context.outcome = .empty;
+    const cases = [_]struct {
+        original: []const u8,
+        args: []const u8,
+        want: []const u8,
+        absent: []const u8,
+    }{
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},
+        ++
+            \\{"oldText":"X","newText":"B"}]}
+        , .want = "after earlier staged edits", .absent = "newText occurs" },
+        .{ .original = "value := 1\n", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"1","newText":"2"},
+        ++
+            \\{"oldText":"value:=2","newText":"value := 3"}]}
+        , .want = "value := 1", .absent = "value := 2" },
+        .{ .original = "A\nB\n", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"C"},
+        ++
+            \\{"oldText":"X","newText":"B"}]}
+        , .want = "does not prove this edit was applied", .absent = "probably applied" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B B"},
+        ++
+            \\{"oldText":"B","newText":"C"}]}
+        , .want = "NOT current disk bytes", .absent = "the file there now" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},
+        ++
+            \\{"oldText":"","newText":"C"}]}
+        , .want = "oldText is empty", .absent = "already" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},{"oldText":"X"}]}
+        , .want = "invalid edit arguments", .absent = "already" },
+        .{ .original = "A", .args =
+        \\{"path":"file.txt","edits":[]}
+        , .want = "no edits", .absent = "already" },
+    };
+    for (cases) |case| {
+        try fixture.put("file.txt", case.original);
+        const result = try fixture.call(edit, case.args, false);
+        try testing.expect(result.failed);
+        try expect_edit_text(result.text, case.want);
+        try testing.expect(std.mem.find(u8, result.text, case.absent) == null);
+        try expect_edit_text(
+            result.text,
+            "Nothing from this call was written to the target file.",
+        );
+        try testing.expectEqualStrings(case.original, try disk(&fixture, "file.txt"));
+    }
+    const chained = try fixture.call(edit,
+        \\{"path":"file.txt","edits":[{"oldText":"A","newText":"B"},
+    ++
+        \\{"oldText":"B","newText":"C"}]}
+    , false);
+    try testing.expect(!chained.failed);
+    try testing.expectEqualStrings("C", try disk(&fixture, "file.txt"));
+}
+
+// reference: src/harness/edit_retry_test.odin:11
 test "harness edit: a missing oldText gets the hint, the near lines and a retry that applies as sent" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -4601,6 +4966,12 @@ test "harness edit: a missing oldText gets the hint, the near lines and a retry 
     try testing.expectEqualStrings("Edited f.txt (1 change)", again.text);
     try testing.expectEqualStrings("a\nfoo(1)\nbar(4)\nc\n", try disk(&fixture, "f.txt"));
     try fixture.put("f.txt", file);
+    fixture.context.outcome = .empty;
+    const disabled = try fixture.call(edit,
+        \\{"path":"f.txt","oldText":"foo(1)\nbar(3)\n","newText":"foo(1)\nbar(4)\n"}
+    , false);
+    try testing.expect(std.mem.find(u8, disabled.text, "If the file lines") == null);
+    fixture.context.outcome = .initOne(.near);
     // No close line: no retry.
     const far = try fixture.call(
         edit,
@@ -4682,11 +5053,13 @@ test "harness edit: a single miss gives the retry only with near" {
     }
 }
 
+// reference: src/harness/edit_near_test.odin:22
 test "harness edit: near=LINE picks the match of a repeated oldText closest to the line" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
+    fixture.context.outcome = .initOne(.near);
     const two = try near_lines(arena, 30, &.{ 2, 20 });
     const args = "{{\"path\":\"f.txt\",\"oldText\":\"x = 1\",\"newText\":\"x = 2\",\"near\":{d}}}";
     // Each of two matches.
@@ -4696,9 +5069,16 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
         (try fixture.call(edit, try arena.print(args, .{3}), false)).text,
     );
     try testing.expect(std.mem.startsWith(u8, try disk(&fixture, "f.txt"), "l1\nx = 2\nl3\n"));
+    const tail = two["l1\nx = 1\n".len..];
+    try testing.expectEqualStrings(
+        try arena.print("l1\nx = 2\n{s}", .{tail}),
+        try disk(&fixture, "f.txt"),
+    );
     try fixture.put("f.txt", two);
-    _ = try fixture.call(edit, try arena.print(args, .{18}), false);
+    const second = try fixture.call(edit, try arena.print(args, .{18}), false);
+    try testing.expect(!second.failed);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l1\nx = 1\n") != null);
+    try testing.expectStringStartsWith(try disk(&fixture, "f.txt"), "l1\nx = 1\n");
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l19\nx = 2\nl21\n") != null);
     // A tie fails.
     try fixture.put("f.txt", two);
@@ -4706,16 +5086,22 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     try testing.expect(
         std.mem.startsWith(u8, tie.text, "edit 1: oldText is found more than once in f.txt."),
     );
+    try testing.expect(tie.failed);
+    try expect_edit_text(tie.text, "Expand oldText");
     try testing.expectEqualStrings(two, try disk(&fixture, "f.txt"));
     // The closest match more than 40 lines away fails; 40 lines away is picked.
     const far = try near_lines(arena, 120, &.{ 2, 100 });
     try fixture.put("f.txt", far);
-    try testing.expect((try fixture.call(edit, try arena.print(args, .{50}), false)).failed);
+    const beyond = try fixture.call(edit, try arena.print(args, .{50}), false);
+    try testing.expect(beyond.failed);
+    try expect_edit_text(beyond.text, "oldText is found more than once");
+    try testing.expectEqualStrings(far, try disk(&fixture, "f.txt"));
     try testing.expect(!(try fixture.call(edit, try arena.print(args, .{42}), false)).failed);
     try testing.expect(std.mem.startsWith(u8, try disk(&fixture, "f.txt"), "l1\nx = 2\n"));
     // One match: near is not read, however far.
     try fixture.put("f.txt", try near_lines(arena, 10, &.{5}));
     try testing.expect(!(try fixture.call(edit, try arena.print(args, .{1000}), false)).failed);
+    try expect_edit_text(try disk(&fixture, "f.txt"), "l4\nx = 2\nl6\n");
     // In a batch, near counts the lines after the earlier edits: the matches move to 11 and 19.
     try fixture.put("f.txt", try near_lines(arena, 20, &.{ 2, 10 }));
     const batch = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"l1\\n\"," ++
@@ -4724,6 +5110,16 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     try testing.expectEqualStrings("Edited f.txt (2 changes)", batch.text);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "a\nx = 2\nl3\n") != null);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l9\nx = 1\n") != null);
+    try fixture.put("f.txt", two);
+    fixture.context.outcome = .empty;
+    const disabled = try fixture.call(edit, try arena.print(args, .{3}), false);
+    const plain = try fixture.call(edit,
+        \\{"path":"f.txt","oldText":"x = 1","newText":"x = 2"}
+    , false);
+    try testing.expect(disabled.failed);
+    try expect_edit_text(disabled.text, "oldText is found more than once");
+    try testing.expectEqualStrings(plain.text, disabled.text);
+    try testing.expectEqualStrings(two, try disk(&fixture, "f.txt"));
     // A repeat in the text after earlier edits: its candidates are no disk places.
     try fixture.put("f.txt", "disk original\n");
     const staged = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"disk " ++
@@ -4732,6 +5128,109 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     try testing.expect(std.mem.find(u8, staged.text, "f.txt:1:1\n     1\tstaged\n") != null);
     try testing.expect(std.mem.find(u8, staged.text, "NOT current disk bytes") != null);
     try testing.expectEqualStrings("disk original\n", try disk(&fixture, "f.txt"));
+}
+
+// reference: src/harness/edit_staged_test.odin:12
+test "harness edit: staged fallback leaves ordinary replies unchanged" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const original = "a\nx = 1\nb\nc\n";
+    const two =
+        \\{"path":"f.txt","edits":[{"oldText":"b\n","newText":"b\nx = 1\n"},
+    ++
+        \\{"oldText":"x = 1\n","newText":"x = 2\n"}]}
+    ;
+    const matched = "Edited f.txt (2 changes); edit 2 matched the original text; " ++
+        "applied after edit 1";
+    fixture.context.outcome = .initOne(.staged);
+    try fixture.put("f.txt", original);
+    const applied = try fixture.call(edit, two, false);
+    try testing.expect(!applied.failed);
+    try testing.expectEqualStrings(matched, applied.text);
+    try testing.expectEqualStrings("a\nx = 2\nb\nx = 1\nc\n", try disk(&fixture, "f.txt"));
+    try fixture.put("f.txt", original);
+    const three = try fixture.call(edit,
+        \\{"path":"f.txt","edits":[{"oldText":"c\n","newText":"c\nx = 1\n"},
+    ++
+        \\{"oldText":"b\n","newText":"B\n"},{"oldText":"x = 1\n","newText":"x = 2\n"}]}
+    , false);
+    try testing.expectEqualStrings(
+        "Edited f.txt (3 changes); edit 3 matched the original text; applied after edits 1-2",
+        three.text,
+    );
+    try testing.expectEqualStrings("a\nx = 2\nB\nc\nx = 1\n", try disk(&fixture, "f.txt"));
+    try fixture.put("f.txt", original);
+    fixture.context.outcome = .empty;
+    const off = try fixture.call(edit, two, false);
+    try testing.expect(off.failed);
+    try expect_edit_text(off.text, "edit 2: oldText is found more than once");
+    try testing.expectEqualStrings(original, try disk(&fixture, "f.txt"));
+    const plain =
+        \\{"path":"f.txt","edits":[{"oldText":"a\n","newText":"A\n"},
+    ++
+        \\{"oldText":"c\n","newText":"C\n"}]}
+    ;
+    const plain_off = try fixture.call(edit, plain, false);
+    try fixture.put("f.txt", original);
+    fixture.context.outcome = .initOne(.staged);
+    const plain_on = try fixture.call(edit, plain, false);
+    try testing.expectEqualStrings(plain_off.text, plain_on.text);
+    try testing.expectEqualStrings("A\nx = 1\nb\nC\n", try disk(&fixture, "f.txt"));
+    const overlap = [_][]const u8{
+        \\{"path":"f.txt","edits":[{"oldText":"x = 1\n","newText":"y\nx = 1\n"},
+        ++
+            \\{"oldText":"a\nx = 1\n","newText":"z\n"}]}
+        ,
+        \\{"path":"f.txt","edits":[{"oldText":"x = 1\nb\n","newText":"x = 1\nb\nx = 1\n"},
+        ++
+            \\{"oldText":"x = 1\n","newText":"x = 2\n"}]}
+        ,
+    };
+    for (overlap) |args| {
+        try fixture.put("f.txt", original);
+        fixture.context.outcome = .empty;
+        const want = try fixture.call(edit, args, false);
+        fixture.context.outcome = .initOne(.staged);
+        const got = try fixture.call(edit, args, false);
+        try testing.expect(got.failed);
+        try expect_edit_text(got.text, "edit 2: oldText");
+        try testing.expectEqualStrings(want.text, got.text);
+        try testing.expectEqualStrings(original, try disk(&fixture, "f.txt"));
+    }
+    const many_disk = "x = 1\nb\nx = 1\n";
+    try fixture.put("f.txt", many_disk);
+    fixture.context.outcome = .empty;
+    const want = try fixture.call(edit, two, false);
+    fixture.context.outcome = .initOne(.staged);
+    const many = try fixture.call(edit, two, false);
+    try testing.expect(many.failed);
+    try expect_edit_text(many.text, "edit 2: oldText is found more than once");
+    try testing.expectEqualStrings(want.text, many.text);
+    try testing.expectEqualStrings(many_disk, try disk(&fixture, "f.txt"));
+    const lines = try near_lines(fixture.arena_state.allocator(), 30, &.{ 2, 20 });
+    const both =
+        \\{"path":"f.txt","edits":[{"oldText":"l18\n","newText":"x = 1\n"},
+    ++
+        \\{"oldText":"x = 1","newText":"x = 2","near":19}]}
+    ;
+    try fixture.put("f.txt", lines);
+    fixture.context.outcome = .initOne(.near);
+    const near_only = try fixture.call(edit, both, false);
+    try testing.expect(near_only.failed);
+    try expect_edit_text(near_only.text, "oldText is found more than once");
+    fixture.context.outcome = .initMany(&.{ .near, .staged });
+    const combined = try fixture.call(edit, both, false);
+    try testing.expectEqualStrings(matched, combined.text);
+    const combined_disk = try disk(&fixture, "f.txt");
+    try testing.expectStringStartsWith(combined_disk, "l1\nx = 1\n");
+    try expect_edit_text(combined_disk, "l17\nx = 1\nl19\nx = 2\nl21\n");
+    try fixture.put("f.txt", lines);
+    fixture.context.outcome = .initOne(.staged);
+    const staged_only = try fixture.call(edit, both, false);
+    try testing.expect(staged_only.failed);
+    try expect_edit_text(staged_only.text, "oldText is found more than once");
+    try testing.expectEqualStrings(lines, try disk(&fixture, "f.txt"));
 }
 
 test "harness edit: an edits item written against the original file applies there" {
@@ -4857,6 +5356,39 @@ test "harness edit: the edit tool takes near at the top and in each edits item" 
     try testing.expect(std.mem.endsWith(u8, tool.description, " near=LINE picks the match " ++
         "closest to that line. An edits item written against the original file applies there " ++
         "when it overlaps no earlier item."));
+}
+
+// reference: src/harness/notice_test.odin:13
+test "harness files: selected search backend appears only in details" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("src/a.txt", "needle\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .order = .rg, .rg = "/nonexistent/rg-missing" });
+    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) };
+    const listing = try find(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"*.txt"}
+    ), false, search);
+    const matches = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"needle"}
+    ), false, search);
+    for ([_]Result{ listing, matches }) |result| {
+        try testing.expect(!result.failed);
+        try testing.expect(std.mem.find(u8, result.text, "search") == null);
+        try testing.expect(std.mem.find(u8, result.text, "available") == null);
+    }
+    try expect_edit_text(matches.text, "\n\"src/a.txt\"[1]{");
+    try testing.expectEqualStrings(
+        "summary: 1 file in 1 folder\n\"src/\"[1]: a.txt\n",
+        listing.text,
+    );
+    for ([_]Result{ listing, matches }) |result| {
+        try expect_edit_text(result.details_json, "\"search\":");
+        try expect_edit_text(result.details_json, "\"wanted\":\"rg\"");
+    }
 }
 
 test "harness files: grep falls back to the walk when the selected rg cannot start" {

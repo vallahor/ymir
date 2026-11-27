@@ -423,10 +423,10 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"skip\"",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"fn go() u32 " ++
-            "{\",\"def\":{\"name\":\"go\",\"kind\":\"function\",\"first\":2,\"last\":4,\"signatu" ++
-            "re\":\"fn go() u32\"}}],\"outside\":[],\"unparsed\":[\"s1.txt\",\"s2.txt\",\"s3.txt" ++
-            "\",\"s4.txt\",\"s5.txt\",\"s6.txt\"],\"truncated\":false}",
+        .details = "{\"candidate_files\":7,\"items\":[{\"col\":8,\"kind\":\"definition\",\"li" ++
+            "ne\":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"}],\"reference_files" ++
+            "\":1,\"truncated\":false,\"unparsed\":[\"s1.txt\",\"s2.txt\",\"s3.txt\",\"" ++
+            "s4.txt\",\"s5.txt\",\"s6.txt\"]}",
     },
     .{
         .name = "grep",
@@ -443,8 +443,9 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"one\"",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":3,\"col\":5,\"text\":\"go\"}],\"out" ++
-            "side\":[],\"unparsed\":[\"bin.zig\"],\"truncated\":false}",
+        .details = "{\"candidate_files\":2,\"items\":[{\"col\":5,\"kind\":\"use\",\"line\":3,\"" ++
+            "path\":\"a.zig\",\"text\":\"go\"}],\"reference_files\":1,\"truncated\":fa" ++
+            "lse,\"unparsed\":[\"bin.zig\"]}",
     },
     .{
         .name = "grep",
@@ -457,12 +458,11 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"nest\"",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() " ++
-            "u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"sig" ++
-            "nature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn " ++
-            "alpha() void { go(); " ++
-            "}\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":5,\"sign" ++
-            "ature\":\"fn alpha() void\"}}],\"outside\":[],\"unparsed\":[],\"truncated\":false}",
+        .details = "{\"candidate_files\":1,\"items\":[{\"col\":8,\"kind\":\"definition\",\"li" ++
+            "ne\":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"},{\"col\":19,\"kind\":" ++
+            "\"call\",\"line\":5,\"path\":\"a.zig\",\"symbol\":\"alpha\",\"text\":\"fn alp" ++
+            "ha() void { go(); }\"}],\"reference_files\":1,\"truncated\":false,\"" ++
+            "unparsed\":{}}",
     },
     .{
         .name = "grep",
@@ -475,9 +475,8 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"words\"",
-        .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"}," ++
-            "{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"outside\":[],\"unpars" ++
-            "ed\":[\"a.txt\",\"b.md\"],\"truncated\":false}",
+        .details = "{\"candidate_files\":2,\"items\":{},\"reference_files\":0,\"truncated" ++
+            "\":false,\"unparsed\":[\"a.txt\",\"b.md\"]}",
     },
     .{
         .name = "grep",
@@ -489,12 +488,12 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "\"expand\":\"definition\",\"limit\":5000",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() " ++
-            "u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"sig" ++
-            "nature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    " ++
-            "S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7," ++
-            "\"signature\":\"fn alpha() void\"}}],\"outside\":[\"b.zig:1:const x = " ++
-            "go;\"],\"truncated\":false}",
+        .details = "{\"candidate_files\":2,\"items\":[{\"col\":8,\"kind\":\"definition\",\"li" ++
+            "ne\":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"},{\"col\":7,\"kind\":\"" ++
+            "call\",\"line\":6,\"path\":\"a.zig\",\"symbol\":\"alpha\",\"text\":\"S.go();" ++
+            "\"},{\"col\":11,\"kind\":\"use\",\"line\":1,\"path\":\"b.zig\",\"text\":\"cons" ++
+            "t x = go;\"}],\"reference_files\":2,\"truncated\":false,\"unparsed\":" ++
+            "{}}",
     },
     .{
         .name = "grep",
@@ -759,21 +758,20 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
-/// The grep answer of refs{name='go', path='many'}: 2001 uses in a.zig, one in b.zig.
+/// The helper bounds a catalog that returns 2001 rows in a.zig and one in b.zig.
 fn many_uses(arena: Allocator) Allocator.Error!Result {
     var details: std.ArrayList(u8) = .empty;
     try details.appendSlice(arena, "{\"items\":[");
     for (1..2002) |line| try details.print(
         arena,
-        "{{\"path\":\"a.zig\",\"line\":{d},\"col\":1,\"text\":\"go\"}},",
+        "{{\"path\":\"a.zig\",\"line\":{d},\"col\":1,\"kind\":\"use\",\"text\":\"go\"}},",
         .{line},
     );
     try details.appendSlice(
         arena,
-        "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"outside\":[],\"unparsed\":" ++
-            "[],\"truncated\":false}",
+        "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"kind\":\"use\",\"text\":\"go\"}]," ++
+            "\"unparsed\":[],\"reference_files\":2,\"candidate_files\":2,\"truncated\":false}",
     );
-    // The plain literal grep reads only the text: one hit line.
     return .{ .text = "a.zig:1:go", .details_json = details.items };
 }
 
@@ -2046,23 +2044,23 @@ test "codemode helpers: refs names the files it cannot parse and leaves out thei
     });
 }
 
-test "codemode helpers: refs answers from the word grep when no hit file parses" {
+// reference: src/agent_core/code_outline.odin:138
+test "codemode helpers: refs reports unavailable scans when no hit file parses" {
     try expect_cases(&.{
-        // The head names grep, and a name before ( is a use too.
         .{
             .source = "return tostring(refs{name='go', path='words'})",
-            .text = "refs of go (grep, by name): 2 in 2 of 2 files\na.txt:1:1 use: " ++
-                "go(1)\nb.md:2:3 use: a go",
+            .text = "refs of go (tree-sitter, by name): 0 in 0 of 2 files; reference scan " ++
+                "unavailable, not searched: a.txt, b.md; partial search, not proof of absent " ++
+                "references; use a configured LSP for semantic navigation",
         },
         .{
             .source = "local r = refs{name='go', path='words'} return r.source..' " ++
-                "'..r.items[1].kind..' '..#r.skipped..' '..tostring(r.partial)",
-            .text = "grep use 0 false",
+                "'..#r.items..' '..#r.skipped..' '..tostring(r.partial)",
+            .text = "tree-sitter 0 2 true",
         },
         .{
             .source = "return refs{name='go', path='words'}.summary",
-            .text = "2 references of go in 2 files (grep): a.txt 1 (0 def, 0 call, 1 use); b.md " ++
-                "1 (0 def, 0 call, 1 use)",
+            .text = "0 references of go in 0 files (tree-sitter)",
         },
     });
 }
