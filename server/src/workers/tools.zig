@@ -2216,7 +2216,7 @@ fn msg_action(coordinator: *Coordinator, arena: Allocator, input: std.json.Value
                     "msg read: #{d} is not a call of yours",
                     .{args.id},
                 );
-            } else if (input.object.get("timeout") == null) {
+            } else if (args.timeout <= 0) {
                 return coordinator.read_inbox(arena);
             }
             return coordinator.msg_native(arena, input);
