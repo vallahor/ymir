@@ -1481,6 +1481,77 @@ fn gate_seam(_: ?*anyopaque, call: agent_seam.ToolCall) agent_seam.GateResult {
     return .allow;
 }
 
+// reference: src/agent_core/codemode_test.odin:14
+test "codemode reference: language selection" {
+    var run: Run = .init();
+    defer run.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = run.fake.catalog(),
+        .workspace = .{ .io = testing.io, .root = "/nonexistent/x" },
+    };
+    defer tool.deinit();
+    const arena = run.arena.allocator();
+    for ([_][]const u8{
+        "{\"code\":\"return 'lua'\"}",
+        "{\"language\":\"lua\",\"code\":\"return 'lua'\"}",
+    }) |args| {
+        const result = tool.tools().run(arena, .{
+            .id = "language",
+            .name = "codemode",
+            .args_json = args,
+        }, &run.stop);
+        try testing.expectEqualStrings("lua", result.text);
+        try testing.expect(!result.is_error);
+    }
+    const invalid = [_][]const u8{
+        "\"javascript\"", "null", "false", "0", "\"\"", "[]", "{}", "\"Lua\"",
+    };
+    for (invalid) |v| {
+        const args = try arena.print("{{\"language\":{s},\"code\":\"return 'wrong'\"}}", .{v});
+        const result = tool.tools().run(arena, .{
+            .id = "invalid-language",
+            .name = "codemode",
+            .args_json = args,
+        }, &run.stop);
+        if (!result.is_error or std.mem.find(u8, result.text, "Lua only") == null) {
+            std.debug.print("language {s}: {s}\n", .{ v, result.text });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+// no reference test: codemode_test.odin:14 tests only direct language selection.
+// Live decode: src/agent_core/cm_stream.odin:180–192.
+test "codemode live: streamed arguments select only code" {
+    var fixture: Run = .init();
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    for ([_]Stream.Mode{ .on, .reads }) |mode| {
+        var tool: AgentTool = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .catalog = fixture.fake.catalog(),
+            .mode = mode,
+        };
+        defer tool.deinit();
+        const tools = tool.tools();
+        for ([_][]const u8{
+            "{\"language\":null,\"code\":\"return 'wrong'\"}",
+            "{\"language\":\"javascript\",\"code\":\"return 'wrong'\"}",
+            "{\"ignored\":{\"code\":0},\"language\":false,\"code\":\"return 'wrong'\"}",
+        }) |args| {
+            const call: agent_tools.Call = .{ .id = "c1", .name = "codemode", .args_json = args };
+            try testing.expect(tools.stream(call));
+            try testing.expectEqual(null, tools.settle_stream(arena, call, &fixture.stop, true));
+            const result = tools.run(arena, call, &fixture.stop);
+            try testing.expectEqualStrings("wrong", result.text);
+            try testing.expect(!result.is_error);
+        }
+    }
+}
+
 test "codemode agent tool: a language other than lua gets the Lua-only refusal and runs nothing" {
     var r: Run = .init();
     defer r.deinit();

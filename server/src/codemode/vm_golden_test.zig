@@ -219,7 +219,7 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
         .wait, .wait_workers => if (has(args, "\"seconds\":7"))
             .{ .text = "No mail after 7 s.", .details_json = "{\"outcome\":\"timeout\"}" }
         else if (has(args, "\"call\":9"))
-            .{ .text = "mail #9 from w2: the answer" }
+            .{ .text = "mail #9 from w2: the answer", .mail_taken = true }
         else if (has(args, "\"mail\":true") or has(args, "\"call\":2"))
             .{
                 .text = "mail #4 from w1: done",

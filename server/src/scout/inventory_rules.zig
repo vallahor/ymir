@@ -37,7 +37,7 @@ pub fn above(r: *Rules, arena: Allocator, tree: Tree, dir: []const u8) Allocator
     if ((try tree.denied(arena, git)).len == 0) {
         if (tree.kind(git)) |kind| {
             r.git = true;
-            if (try r.exclude(arena, tree, base, git, kind)) |path| {
+            if (try r.exclude_path(arena, tree, base, git, kind)) |path| {
                 levels.set(.git, try r.file(arena, tree, base, path, .none));
             }
         }
@@ -53,7 +53,7 @@ pub fn above(r: *Rules, arena: Allocator, tree: Tree, dir: []const u8) Allocator
     return levels;
 }
 
-fn exclude(
+fn exclude_path(
     r: *Rules,
     arena: Allocator,
     tree: Tree,
@@ -62,21 +62,29 @@ fn exclude(
     kind: @import("tree.zig").Kind,
 ) Allocator.Error!?[]const u8 {
     if (kind == .directory) return try join(arena, marker, "info/exclude");
-    const data = try r.read_input(arena, tree, marker) orelse return null;
+    const data = try r.input(arena, tree, marker) orelse return null;
     const line = data[0 .. std.mem.findScalar(u8, data, '\n') orelse data.len];
     const prefix = "gitdir:";
     if (!std.mem.startsWith(u8, line, prefix)) return null;
-    const name = std.mem.trim(u8, line[prefix.len..], " \t\r");
+    const name = std.mem.trim(u8, line[prefix.len..], &std.ascii.whitespace);
     if (name.len == 0) return null;
     const control = try control_path(arena, tree, base, name);
     const path = try join(arena, control, "commondir");
-    const common = if (try r.read_input(arena, tree, path)) |bytes|
-        try control_path(arena, tree, control, std.mem.trim(u8, bytes, " \t\r\n"))
-    else
-        control;
-    return try join(arena, common, "info/exclude");
+    var folder = control;
+    if (try r.input(arena, tree, path)) |bytes| {
+        if (bytes.len != 0) {
+            folder = try control_path(
+                arena,
+                tree,
+                control,
+                std.mem.trim(u8, bytes, &std.ascii.whitespace),
+            );
+        }
+    }
+    return try join(arena, folder, "info/exclude");
 }
 
+// Keep paths under the checkout relative to the tree's already open root.
 fn control_path(
     arena: Allocator,
     tree: Tree,
@@ -84,11 +92,30 @@ fn control_path(
     name: []const u8,
 ) Allocator.Error![]const u8 {
     const paths = @import("tree.zig");
-    const path = try std.fs.path.resolve(arena, &.{ tree.checkout, base, name });
-    const slash = try paths.slash_path(arena, path);
-    if (tree.checkout.len == 0) return slash;
+    const resolved = try std.fs.path.resolve(arena, &.{ tree.checkout, base, name });
+    const path = try paths.slash_path(arena, resolved);
+    if (tree.checkout.len == 0) return path;
     const checkout = try paths.slash_path(arena, tree.checkout);
-    return paths.relative(checkout, slash) orelse slash;
+    return paths.relative(checkout, path) orelse path;
+}
+
+fn input(r: *Rules, arena: Allocator, tree: Tree, path: []const u8) Allocator.Error!?[]const u8 {
+    if ((try tree.denied(arena, path)).len != 0 or !r.ignore.reserve()) {
+        r.partial = true;
+        return null;
+    }
+    const body = try tree.read(arena, path, @min(FILE_MAX, r.source_left -| 1));
+    if (body.missing) {
+        r.ignore.release();
+        if (body.refused) r.partial = true;
+        return null;
+    }
+    if (body.too_big or body.data.len >= r.source_left) {
+        r.partial = true;
+        return null;
+    }
+    r.source_left -= @intCast(body.data.len);
+    return body.data;
 }
 
 fn file(
@@ -99,41 +126,17 @@ fn file(
     path: []const u8,
     parent: Ignore.Level,
 ) Allocator.Error!Ignore.Level {
-    const body = try r.read_input(arena, tree, path) orelse return parent;
-    const base = if (std.mem.eql(u8, dir, ".")) "" else dir;
-    const level = r.ignore.enter_text(arena, body, base, parent, null) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled, error.Timeout => unreachable,
-        };
-    if (level) |got| return got;
-    r.partial = true;
+    if (try r.input(arena, tree, path)) |data| {
+        const base = if (std.mem.eql(u8, dir, ".")) "" else dir;
+        const level = r.ignore.enter_text(arena, data, base, parent, null) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled, error.Timeout => unreachable,
+            };
+        if (level) |got| return got;
+        r.partial = true;
+    }
     return parent;
-}
-
-fn read_input(
-    r: *Rules,
-    arena: Allocator,
-    tree: Tree,
-    path: []const u8,
-) Allocator.Error!?[]const u8 {
-    if ((try tree.denied(arena, path)).len != 0 or !r.ignore.reserve()) {
-        r.partial = true;
-        return null;
-    }
-    const body = try tree.read(arena, path, @min(FILE_MAX, r.source_left -| 1));
-    if (body.missing) {
-        r.ignore.release();
-        // Unowned worktree metadata is not opened outside the inventory's held roots.
-        if (body.refused) r.partial = true;
-        return null;
-    }
-    if (body.too_big or body.data.len >= r.source_left) {
-        r.partial = true;
-        return null;
-    }
-    r.source_left -= @intCast(body.data.len);
-    return body.data;
 }
 
 pub fn ignores(r: *const Rules, levels: Levels, path: []const u8, folder: bool) bool {

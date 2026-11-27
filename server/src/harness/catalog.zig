@@ -226,13 +226,14 @@ pub const TOOLS = [KIND_COUNT]Tool{
         .schema_json = "{\"type\":\"object\"," ++
             "\"properties\":{\"pattern\":{\"type\":\"string\"}," ++
             "\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"}," ++
-            "\"literal\":{\"type\":\"boolean\",\"description\":\"plain text, not regex\"}," ++
             "\"ignoreCase\":{\"type\":\"boolean\"}," ++
-            "\"limit\":{\"type\":\"integer\",\"description\":\"max output lines (100)\"}," ++
-            "\"context\":{\"type\":\"integer\",\"description\":\"lines around each match (0)\"}," ++
-            "\"body\":{\"type\":\"boolean\"},\"expand\":{\"type\":\"string\"," ++
-            "\"enum\":[\"definition\",\"none\"]}}," ++
-            "\"required\":[\"pattern\"]}",
+            "\"literal\":{\"type\":\"boolean\",\"description\":\"plain text, not regex\"}," ++
+            "\"context\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295," ++
+            "\"description\":\"lines around each match (0)\"}," ++
+            "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295," ++
+            "\"description\":\"max output lines (100)\"}," ++
+            "\"expand\":{\"type\":\"string\",\"enum\":[\"definition\",\"none\"]}," ++
+            "\"body\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}",
         .effect = .read,
         .fields = &.{
             "pattern",
@@ -251,9 +252,10 @@ pub const TOOLS = [KIND_COUNT]Tool{
         .name = "find",
         .description = "Find files by glob (* in a name, ** across folders). " ++
             "path: the folder; limit: paths shown.",
-        .schema_json =
-        \\{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer"}},"required":["pattern"]}
-        ,
+        .schema_json = "{\"type\":\"object\"," ++
+            "\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," ++
+            "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295," ++
+            "\"description\":\"Maximum files (default 1000).\"}},\"required\":[\"pattern\"]}",
         .effect = .read,
         .fields = &.{ "pattern", "path", "limit" },
         .path_scoped = true,

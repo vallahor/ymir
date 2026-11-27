@@ -1784,6 +1784,11 @@ fn setup(ev: *Eval) LuaFailure!void {
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
     const mail_wait = value.raw_get_str(&ev.o, ev.globals, "wait");
+    const wait_mail = try lib.builtin(ev, "wait_mail", lua_wait_mail);
+    const mail_values = try ev.arena.dupe(Value, &.{mail_wait});
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_mail.u.func))] = mail_values;
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "wait_mail", wait_mail);
+    try value.raw_set_str(&ev.o, ev.arena, table, "wait_mail", wait_mail);
     const alias = try lib.builtin(ev, "__index", tools_alias);
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", alias);
@@ -2172,6 +2177,30 @@ fn remember_text(
     });
 }
 
+/// Validates mail-only fields and passes them to the same mail receiver as wait{}.
+fn lua_wait_mail(ev: *Eval, args: []const Value, function: FuncId) LuaFailure![]const Value {
+    const given = lib.arg(args, 0);
+    const fields = try value.new_table(&ev.o, ev.arena, 0, .none);
+    switch (given.kind) {
+        .int, .float => try value.raw_set_str(&ev.o, ev.arena, fields, "seconds", given),
+        .table => {
+            const named = try helpers.check_named(ev, .wait_mail, given, false);
+            const call = value.raw_get_str(&ev.o, named, "call");
+            if (value.truthy(call)) try value.raw_set_str(&ev.o, ev.arena, fields, "call", call);
+            const seconds = value.raw_get_str(&ev.o, named, "seconds");
+            const timeout = value.raw_get_str(&ev.o, named, "timeout");
+            const duration = if (value.truthy(seconds)) seconds else timeout;
+            if (value.truthy(duration)) {
+                try value.raw_set_str(&ev.o, ev.arena, fields, "seconds", duration);
+            }
+        },
+        else => {},
+    }
+    const target = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(function))][0];
+    assert(target.kind == .function);
+    return wait_for_mail(ev, target.u.func, value.table_value(fields));
+}
+
 /// tools.wait and tools.read_mail: ids (or id, run) wait for those workers through the
 /// global wait_workers{}; else the next mail through the wait helper without a trace row,
 /// because a mail wait changes no file. A number is the seconds; nil gives no fields.
@@ -2220,13 +2249,17 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     }
     try value.raw_set_str(&ev.o, ev.arena, q, "seconds", seconds);
     if (ids.kind != .nil) return eval.call_function(ev, target.u.func, &.{value.table_value(q)});
+    return wait_for_mail(ev, target.u.func, value.table_value(q));
+}
+
+fn wait_for_mail(ev: *Eval, target: FuncId, fields: Value) LuaFailure![]const Value {
     // The mail wait reads: neither it nor its msg call takes a trace row.
     const runner = runner_of(ev);
     if (runner.trace) |*t| t.inner += 1;
     defer if (runner.trace) |*t| {
         t.inner -= 1;
     };
-    return eval.call_function(ev, target.u.func, &.{value.table_value(q)});
+    return eval.call_function(ev, target, &.{fields});
 }
 
 /// Client prefixes name catalog tools, not helpers. Other missing names give nil.
@@ -4176,7 +4209,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         return if (form) eval.throw_at_caller(ev, result.text) else eval.throw(ev, result.text);
     }
     // A wait that took mail gives its text; the run's result shows it when the output does not.
-    if (helper == .wait and result.details_json.len == 0 and
+    if (helper == .wait and result.mail_taken and
         runner.mail.items.len < MAIL_KEPT_MAX) try runner.mail.append(
         runner.arena,
         try runner.arena.dupe(u8, result.text),
