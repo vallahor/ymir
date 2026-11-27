@@ -545,3 +545,28 @@ test "codemode retention: parent frame budget and oversized base" {
         try testing.expectEqual(true, (try test_field(decoded, "isError")).bool);
     }
 }
+
+// reference: src/agent_core/codemode_retention_test.odin:135
+test "codemode retention: nested end replaces oversized details atomically" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const patches: RetainedPatches = .empty;
+    const details = try test_repeat(arena, "x", FRAME_BYTES_MAX);
+    const frame = try test_nested_frame(arena, "p/1", "write", "ok", details, true, "p");
+    try testing.expect(frame.len <= FRAME_BYTES_MAX and frame.len > 0);
+    try testing.expectEqual(true, (try test_field(try test_decode(arena, frame), "isError")).bool);
+    try testing.expect(test_has(frame, "\"complete\":false"));
+    try testing.expect(!test_has(frame, details));
+    const text = try test_repeat(arena, "\x01", FRAME_BYTES_MAX);
+    try testing.expectEqualStrings("", try test_nested_frame(
+        arena,
+        "p/1",
+        "write",
+        text,
+        details,
+        true,
+        "p",
+    ));
+    try testing.expectEqual(0, patches.omitted);
+}
