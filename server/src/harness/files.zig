@@ -714,6 +714,35 @@ fn open_search(
     return file;
 }
 
+pub const OutlineFile = struct { path: []const u8, data: []const u8 };
+
+/// Use the search policy and the same admitted handle for the outline's reads.
+pub fn outline_file(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    path: []const u8,
+    bytes_max: u32,
+) error{OutOfMemory}!?OutlineFile {
+    if (context.stop) |stop| if (stop.load(.acquire)) return null;
+    if (std.mem.findScalar(u8, path, 0) != null) return null;
+    const roots = try search_roots(arena, context);
+    const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(arena, &.{ context.root, path });
+    var parent: SearchParent = .{};
+    defer parent.close(context.io);
+    const file = open_search(arena, context, if (roots) |*memo| memo else null, full, &parent) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer file.close(context.io);
+    const bytes = load_opened(arena, context, full, file, bytes_max, null, null) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    if (bytes.len > bytes_max) return null;
+    return .{ .path = full, .data = bytes };
+}
+
 fn admitted(arena: std.mem.Allocator, context: *const Context, path: []const u8) LoadError!void {
     const scope = context.library_scope orelse return;
     var scratch: std.heap.ArenaAllocator = .init(arena);

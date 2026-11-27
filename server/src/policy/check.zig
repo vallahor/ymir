@@ -246,8 +246,10 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     },
     .{ "gate", .free },          .{ "steps", .free },           .{ "headless", .free },
     .{ "test_run", .free },      .{ "query", .free },
+    // The outline receiver admits every candidate through the search read scope.
+              .{ "code_outline", .free },
     // The checker asks the gate for each path, command and formatter write.
-              .{ "check", .free },
+    .{ "check", .free },
     .{
         "transcript",
         .free,

@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const catalog = @import("catalog.zig");
 const files = @import("files.zig");
+const code_outline = @import("code_outline.zig");
 const path_guess = @import("path_guess.zig");
 const confine = @import("../search/confine.zig");
 const LibraryRoots = @import("library_roots.zig");
@@ -54,12 +55,14 @@ pub const CALLS_MAX: u32 = 32;
 
 const OUT_OF_MEMORY = "the tool ran out of memory";
 
+const CallTool = union(enum) { file_tool: catalog.Kind, code_outline };
+
 const Call = struct {
     used: bool = false,
     /// The running call; its result is the tool result. Null while the slot is free.
     future: ?Io.Future(Result) = null,
     arena: std.heap.ArenaAllocator = undefined,
-    kind: catalog.Kind = .read,
+    tool: CallTool = .{ .file_tool = .read },
     args_json: []const u8 = "",
     options: catalog.StartOptions = .{},
     stop: *const std.atomic.Value(bool) = undefined,
@@ -474,6 +477,27 @@ pub fn tool_catalog(harness: *Harness) catalog.Catalog {
 
 const VTABLE: catalog.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
 
+const SCRIPT_TOOLS = catalog.TOOLS ++ [_]catalog.Tool{.{
+    .name = code_outline.NAME,
+    .description = code_outline.DESCRIPTION,
+    .schema_json = code_outline.SCHEMA,
+    .effect = .read,
+}};
+
+const SCRIPT_VTABLE: catalog.Catalog.VTable = .{
+    .list = list_script,
+    .start = start,
+    .wait = wait,
+};
+
+pub fn script_catalog(harness: *Harness) catalog.Catalog {
+    return .{ .context = harness, .vtable = &SCRIPT_VTABLE };
+}
+
+fn list_script(_: *anyopaque) []const catalog.Tool {
+    return &SCRIPT_TOOLS;
+}
+
 fn list(_: *anyopaque) []const catalog.Tool {
     return &catalog.TOOLS;
 }
@@ -486,7 +510,12 @@ fn start(
     stop: *const std.atomic.Value(bool),
 ) catalog.StartError!catalog.CallId {
     const harness: *Harness = @ptrCast(@alignCast(context));
-    const kind = catalog.kind_of(name) orelse return error.UnknownTool;
+    const tool: CallTool = if (catalog.kind_of(name)) |kind|
+        .{ .file_tool = kind }
+    else if (options.script and std.meta.stringToEnum(enum { code_outline }, name) != null)
+        .code_outline
+    else
+        return error.UnknownTool;
     const index = blk: {
         harness.mutex.lockUncancelable(harness.context.io);
         defer harness.mutex.unlock(harness.context.io);
@@ -499,7 +528,7 @@ fn start(
     };
     const call = &harness.calls[index];
     call.arena = .init(harness.gpa);
-    call.kind = kind;
+    call.tool = tool;
     call.options = options;
     call.stop = stop;
     call.future = null;
@@ -515,14 +544,26 @@ fn start(
 
 fn run_call(harness: *Harness, index: usize) Result {
     const call = &harness.calls[index];
-    return harness.run_with(
-        call.arena.allocator(),
-        call.kind,
-        call.args_json,
-        call.options,
-        call.stop,
-        .script,
-    );
+    const arena = call.arena.allocator();
+    return switch (call.tool) {
+        .file_tool => |kind| harness.run_with(
+            arena,
+            kind,
+            call.args_json,
+            call.options,
+            call.stop,
+            .script,
+        ),
+        .code_outline => outline: {
+            var scoped = harness.context;
+            scoped.stop = call.stop;
+            const answer = code_outline.run(arena, &scoped, call.args_json) catch
+                break :outline .{ .text = OUT_OF_MEMORY, .failed = true };
+            if (call.stop.load(.acquire))
+                break :outline .{ .text = catalog.INTERRUPTED, .failed = true };
+            break :outline answer;
+        },
+    };
 }
 
 fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error{
