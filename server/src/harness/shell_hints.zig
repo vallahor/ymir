@@ -660,6 +660,9 @@ test "shell hints: each habit line once per shell; a failed call gets no navigat
     try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "cat a.zig", true, .{}));
 }
 
+// no reference test: git grep -n "project's tests runner\|project's headless runner"
+// a0301b53d -- 'src/*_test.odin' gives only shell_hint_test.odin:38 (one package).
+// expected from: the reference function src/harness/bash_known.odin:102-131, not its binary.
 test "shell hints: a run of the project's tests runner names tests{} with its packages; a headless runner names headless{}" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -746,6 +749,9 @@ test "shell hints: the habit lines once per kind; the runner line names the pack
     try testing.expectEqualStrings("", try shell.hint(io, arena, "git status", false, checks));
 }
 
+// no reference test: git grep -n "project's tests runner\|project's headless runner"
+// a0301b53d -- 'src/*_test.odin' gives only shell_hint_test.odin:38 (one package).
+// expected from: the reference function src/harness/bash_known.odin:102-131, not its binary.
 test "shell hints: the runner line comes once per shell, for a call that worked and has no habit line" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
