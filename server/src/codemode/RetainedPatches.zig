@@ -687,3 +687,32 @@ test "codemode retention: end preflight matches exact frame bytes" {
         id,
     ));
 }
+
+// reference: src/agent_core/codemode_retention_test.odin:230
+test "codemode retention: combined formats reach the frame boundary" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var patches: RetainedPatches = .empty;
+    try test_patch(&patches, arena, "p", 1, .edit, "owned", "+exact", false);
+    const text = "quoted\"\n雪";
+    const coverage = try patches.finish(arena);
+    const envelope = try coverage.envelope(arena, patches.count, patches.omitted);
+    const base = "{\"calls\":1,\"padding\":\"\"}";
+    const added = ",\"nestedCalls\":".len + envelope.len;
+    const fixed_size = frame_bytes("p", "codemode", text, false, "");
+    const padding = FRAME_BYTES_MAX - fixed_size - base.len - added;
+    const details = try arena.print("{{\"calls\":1,\"padding\":{s}}}", .{
+        try test_quote(arena, try test_repeat(arena, "x", padding)),
+    });
+    const retained = try coverage.append_to(arena, "p", text, details, false);
+    const actual = try test_frame(arena, "p", "codemode", text, retained, false, "");
+    try testing.expectEqual(FRAME_BYTES_MAX, actual.len);
+    const decoded = try test_decode(arena, actual);
+    const result = try test_field(decoded, "result");
+    const decoded_details = try test_field(result, "details");
+    const nested_calls = try test_field(decoded_details, "nestedCalls");
+    try testing.expectEqual(1, (try test_field(nested_calls, "calls")).array.items.len);
+    try testing.expect(test_has(actual, "\"patch\":\"+exact\""));
+    try testing.expectEqualStrings("tool_execution_end", (try test_field(decoded, "type")).string);
+}
