@@ -280,7 +280,8 @@ pub fn turn(
     };
     const composites = guide.pieces.contains(.composite);
     var line: []const u8 = undefined;
-    const resumed = composites and state.phase == .failed and
+    const resumed = composites and guide.pieces.contains(.@"resume") and
+        state.phase == .failed and
         try composite_module.c1_resume(state, arena, options, context.results);
     if (resumed) {
         // The failed check stopped a kept run: its resume line holds the C1 fix; the head alone
@@ -2903,6 +2904,54 @@ test "guide: C9 when every changed file is a test file and no tests ran; once; w
         try testing.expect(test_file(path));
     for ([_][]const u8{ "src/a.odin", "src/latest.go", "contest/a.c" }) |path|
         try testing.expect(!test_file(path));
+}
+
+// reference: src/agent_core/guide_test.odin:719
+test "guide: C1 in a kept run's resume line; the guide line is its head alone; resume off: C1" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try gc_fixture(&tmp, false);
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const report = "check failed\nresume: run r2 kept (s2's outcome stopped it before s3). If a " ++
+        "fix lets s3-s4 run unchanged: one call resume{run=\"r2\", code=[[...]]} runs your " ++
+        "code, then s3-s4 with the kept locals; s1-s2 do not run again and their effects stay. " ++
+        "Repeat s2 in the code when it checks the fix. If s3-s4 must change, send a whole " ++
+        "script that does not repeat s1-s2. A script that only reads keeps the run; one with " ++
+        "effects drops it.\nresume{run=\"r2\", code=[[check{paths={\"src\"}}]]}\nnot_run[2]";
+    for ([_]bool{ true, false }) |on| {
+        const base: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .composite });
+        const pieces = if (on) base.unionWith(.initOne(.@"resume")) else base;
+        var guide = gc_guide(pieces);
+        defer guide.deinit();
+        var texts = [_][]const u8{report};
+        var context = gc_context(cwd, pieces);
+        context.results = &texts;
+        const nested = [_]Call{ GC_EDIT, try gc_check(arena, 3) };
+        const line = try guide.turn(arena, context, &.{.{
+            .name = "codemode",
+            .args = "{\"code\":\"check\"}",
+            .nested = &nested,
+        }}, false);
+        try testing.expectEqual(1, guide.phase.shown.items.len);
+        if (!on) {
+            try testing.expect(has(line, GC_C1));
+            try testing.expectEqualStrings(report, texts[0]);
+            continue;
+        }
+        try testing.expectEqualStrings(PREFIX ++ "The verification failed at src/a.odin:3 after " ++
+            "the edits of src/a.odin.", line);
+        try testing.expect(has(texts[0], "resume: run r2 kept (the failed check at s2 stopped " ++
+            "it before s3). If the fix changes only the lines the check names:"));
+        try testing.expect(has(texts[0], "\nresume{run=\"r2\", code=[[do\nlocal m = mark{}\n" ++
+            "tools.edit{path=\"src/a.odin\", oldText=[=[x := old_name(1)]=], " ++
+            "newText=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\n" ++
+            "if not ok then text(rep); text(tools.read{path=\"src/a.odin\", offset=1, " ++
+            "limit=11}); revert(m); return end\nend]]}\nnot_run[2]"));
+        try testing.expect(!has(texts[0], "Repeat s2"));
+    }
 }
 
 // reference: src/agent_core/guide_test.odin:750
