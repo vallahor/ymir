@@ -459,10 +459,10 @@ pub fn hint(
                 &.{ guide.scout_id, scope },
             ) catch return error.OutOfMemory;
             out.writer.writeAll(
-                "\nworker_start{task=[=[<goal, scope, check, report>]=], scout={clone=",
+                "\nworker_start{task=[=[<goal, scope, check, report>]=], scout={{clone=",
             ) catch return error.OutOfMemory;
             quote(&out.writer, guide.scout_id) catch return error.OutOfMemory;
-            out.writer.writeAll("}}") catch return error.OutOfMemory;
+            out.writer.writeAll("}}}") catch return error.OutOfMemory;
             return out.written();
         }
     };
@@ -514,7 +514,6 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
 }![]const u8 {
     if (context.worker) return "";
     var plan = context.plan;
-    var recipe_list = false;
     var steps: []const Value = &.{};
     var created = false;
     for (calls) |call| {
@@ -531,12 +530,10 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
             const id = field(args, "plan") orelse continue;
             if (id != .integer or id.integer <= 0) continue;
             plan = id.integer;
-            recipe_list = true;
         }
         if (call.failed) continue;
         if (tool == .plan and action == .create and call.created_plan > 0) {
             plan = call.created_plan;
-            recipe_list = true;
         }
         if (tool == .plan_create or (tool == .plan and action == .create)) {
             created = true;
@@ -555,7 +552,7 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
             "\ntext(worker_start{{task=[=[<the brief of step {d}>]=], plan={d}, step={d}, scout={{",
             .{ number, plan, number },
         ) catch return error.OutOfMemory;
-        if (recipe_list) w.writeByte('{') catch return error.OutOfMemory;
+        w.writeByte('{') catch return error.OutOfMemory;
         if (guide.scout_id.len > 0) {
             w.writeAll("clone=") catch return error.OutOfMemory;
             quote(w, guide.scout_id) catch return error.OutOfMemory;
@@ -565,8 +562,7 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
                 .{number},
             ) catch return error.OutOfMemory;
         }
-        if (recipe_list) w.writeByte('}') catch return error.OutOfMemory;
-        w.writeAll("}})") catch return error.OutOfMemory;
+        w.writeAll("}}})") catch return error.OutOfMemory;
         count += 1;
     }
     return if (count > 0) out.written() else "";
@@ -1429,7 +1425,7 @@ fn lua_string(arena: Allocator, block: []const u8, name: []const u8) error{OutOf
 
 const testing = std.testing;
 // reference: src/agent_core/guide_hint_test.odin:18
-fn guide_hint_batch(
+fn hint_batch(
     guide: *Guide,
     arena: *std.heap.ArenaAllocator,
     context: Context,
@@ -1467,14 +1463,14 @@ test "guide hint reference wait" {
     const wait = "If this command waits for a job or a file: " ++
         "wait_for returns as soon as the line " ++
         "appears and stops at its timeout; a fixed sleep always waits the whole time.";
-    const file = try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
+    const file = try hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
         .name = "bash",
         .args = "{\"command\":\"sleep 30; tail -5 run.log\"}",
     }});
     const prefix = wait ++ "\nlocal r = wait_for{path=\"<the file it waits for>\", " ++
         "match=\"<the line that means done>\", seconds=120}";
     try testing.expectEqualStrings(prefix, file[0..@min(prefix.len, file.len)]);
-    const job = try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
+    const job = try hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
         .name = "bash",
         .args = "{\"command\":\"nohup ./run.sh > log 2>&1 & sleep 300\"}",
     }});
@@ -1483,19 +1479,19 @@ test "guide hint reference wait" {
         "wait_for{job=j, match=\"<the line that means done>\", seconds=300}",
         job,
     );
-    try expect_no_hint_prefix(wait, try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
+    try expect_no_hint_prefix(wait, try hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
         .name = "bash",
         .args = "{\"command\":\"sleep 60\"}",
     }}));
-    try expect_no_hint_prefix(wait, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{.{
+    try expect_no_hint_prefix(wait, try hint_batch(&b, &arena, HINT_CONTEXT, &.{.{
         .name = "bash",
         .args = "{\"command\":\"sleep 2 && ls\"}",
     }}));
-    try expect_no_hint_prefix(wait, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{.{
+    try expect_no_hint_prefix(wait, try hint_batch(&b, &arena, HINT_CONTEXT, &.{.{
         .name = "bash",
         .args = "{\"command\":\"time_sleep 30\"}",
     }}));
-    try expect_no_hint_prefix(wait, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{
+    try expect_no_hint_prefix(wait, try hint_batch(&b, &arena, HINT_CONTEXT, &.{
         .{ .name = "edit", .args = "{\"path\":\"/w/a.txt\"}" },
         .{ .name = "bash", .args = "{\"command\":\"sleep 30\"}" },
     }));
@@ -1511,16 +1507,16 @@ test "guide hint reference workers" {
     const prefix = "If you check several workers: worker_activity{} without an id " ++
         "gives one line " ++
         "per running worker of yours, in one call. It only reads.";
-    const single = try guide_hint_batch(&guide, &arena, HINT_CONTEXT, &.{status});
+    const single = try hint_batch(&guide, &arena, HINT_CONTEXT, &.{status});
     try expect_no_hint_prefix(prefix, single);
-    try expect_no_hint_prefix(prefix, try guide_hint_batch(&guide, &arena, HINT_CONTEXT, &.{
+    try expect_no_hint_prefix(prefix, try hint_batch(&guide, &arena, HINT_CONTEXT, &.{
         status, status,
     }));
-    try expect_no_hint_prefix(prefix, try guide_hint_batch(&guide, &arena, HINT_CONTEXT, &.{
+    try expect_no_hint_prefix(prefix, try hint_batch(&guide, &arena, HINT_CONTEXT, &.{
         .{ .name = "worker", .args = "{\"action\":\"start\",\"id\":\"yw_1\"}" },
         .{ .name = "worker", .args = "{\"action\":\"start\",\"id\":\"yw_2\"}" },
     }));
-    try testing.expectEqualStrings(prefix ++ "\ntext(worker_activity{})", try guide_hint_batch(
+    try testing.expectEqualStrings(prefix ++ "\ntext(worker_activity{})", try hint_batch(
         &guide,
         &arena,
         HINT_CONTEXT,
@@ -1551,29 +1547,60 @@ test "guide hint reference body" {
         "body=true returns the definitions with its matches, in the same call; reads change " ++
         "nothing.";
     const two = "\ntext(tools.read{path=\"src/a.odin\", symbols={\"x\", \"z\"}})";
-    try testing.expectEqualStrings(prefix ++ two ++
-        "\ntext(tools.read{path=\"src/b.odin\", symbols={\"y\"}})", try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{BODY_GREP}));
-    try testing.expectEqualStrings(prefix ++ "\ntext(tools.read{path=\"src/a.odin\", symbols={\"x\"}})", try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
+    const multi = try hint_batch(&a, &arena, HINT_CONTEXT, &.{BODY_GREP});
+    try testing.expectEqualStrings(
+        prefix ++ two ++ "\ntext(tools.read{path=\"src/b.odin\", symbols={\"y\"}})",
+        multi,
+    );
+    const single = try hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
         .name = "grep",
         .args = "{\"pattern\":\"n\",\"path\":\"src/a.odin\"}",
         .text = "3:x := n  [in x 3-3]\n",
-    }}));
-    const table: Call = .{ .name = BODY_GREP.name, .args = BODY_GREP.args, .text = "summary: 2 occurrences of old_name in 1 file\nshown: all\n" ++
-        "\"src/a.odin\"[2]{line,role,enclosing,text:raw}:\n" ++
-        "  3,ref,x,x := old_name(1)\n  9,ref,z,z := old_name(2)\n" };
-    try testing.expectEqualStrings(prefix ++ two, try guide_hint_batch(&c, &arena, HINT_CONTEXT, &.{table}));
+    }});
+    try testing.expectEqualStrings(
+        prefix ++ "\ntext(tools.read{path=\"src/a.odin\", symbols={\"x\"}})",
+        single,
+    );
+    const table: Call = .{
+        .name = BODY_GREP.name,
+        .args = BODY_GREP.args,
+        .text = "summary: 2 occurrences of old_name in 1 file\nshown: all\n" ++
+            "\"src/a.odin\"[2]{line,role,enclosing,text:raw}:\n" ++
+            "  3,ref,x,x := old_name(1)\n  9,ref,z,z := old_name(2)\n",
+    };
+    const tabular = try hint_batch(&c, &arena, HINT_CONTEXT, &.{table});
+    try testing.expectEqualStrings(prefix ++ two, tabular);
     var b: Guide = .init(testing.allocator);
     defer b.deinit();
-    _ = try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{.{ .name = "read" }});
+    _ = try hint_batch(&b, &arena, HINT_CONTEXT, &.{.{ .name = "read" }});
     // reference: src/agent_core/guide_hint_test.odin:124
     const no = [_]Call{
-        .{ .name = "grep", .args = "{\"pattern\":\"old_name\",\"path\":\"src\",\"body\":true}", .text = BODY_HITS },
-        .{ .name = "grep", .args = "{\"pattern\":\"old_name\",\"path\":\"src\",\"expand\":\"definition\"}", .text = BODY_HITS },
-        .{ .name = "grep", .args = "{\"pattern\":\"n\",\"path\":\"src\"}", .text = BODY_HITS ++ "src/c.odin:1:n  [in w 1-1]\n" },
-        .{ .name = "grep", .args = "{\"pattern\":\"n\",\"path\":\"src\"}", .text = "src/a.odin:3:n\n" },
+        .{
+            .name = "grep",
+            .args = "{\"pattern\":\"old_name\",\"path\":\"src\",\"body\":true}",
+            .text = BODY_HITS,
+        },
+        .{
+            .name = "grep",
+            .args = "{\"pattern\":\"old_name\",\"path\":\"src\",\"expand\":\"definition\"}",
+            .text = BODY_HITS,
+        },
+        .{
+            .name = "grep",
+            .args = "{\"pattern\":\"n\",\"path\":\"src\"}",
+            .text = BODY_HITS ++ "src/c.odin:1:n  [in w 1-1]\n",
+        },
+        .{
+            .name = "grep",
+            .args = "{\"pattern\":\"n\",\"path\":\"src\"}",
+            .text = "src/a.odin:3:n\n",
+        },
     };
-    for (no) |call| try expect_no_hint_prefix(prefix, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{call}));
-    try expect_no_hint_prefix(prefix, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{
+    for (no) |call| {
+        const line = try hint_batch(&b, &arena, HINT_CONTEXT, &.{call});
+        try expect_no_hint_prefix(prefix, line);
+    }
+    try expect_no_hint_prefix(prefix, try hint_batch(&b, &arena, HINT_CONTEXT, &.{
         BODY_GREP, .{ .name = "read", .args = "{\"path\":\"src/a.odin\"}" },
     }));
 }
@@ -1604,49 +1631,71 @@ test "guide hint reference search" {
         "result has a size budget; a long body is cut at a line, later bodies are left out, " ++
         "and the result says so.";
     try testing.expectEqualStrings("Hits in 3 files" ++ intro ++
-        "\ntext(tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\",pattern=\"retry\"}," ++
-        "{id=\"b\",op=\"body\",from=\"h\"}},view=\"full\"})", try guide_hint_batch(
+        "\ntext(tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\"," ++
+        "pattern=\"retry\"}," ++
+        "{id=\"b\",op=\"body\",from=\"h\"}},view=\"full\"})", try hint_batch(
         &a,
         &arena,
         HINT_CONTEXT,
         &.{grep},
     ));
-    try expect_no_hint_prefix(prefix, try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{grep}));
-    try testing.expectEqualStrings("Hits in 4 files" ++ intro ++
-        "\ntext(tools.scout{path=\"src\",queries={{id=\"h1\",op=\"occurrences\",path=\"src\"," ++
-        "pattern=\"retry\"},{id=\"b1\",op=\"body\",from=\"h1\"},{id=\"h2\",op=\"occurrences\"," ++
-        "path=\"src/net\",pattern=\"send_all\"},{id=\"b2\",op=\"body\",from=\"h2\"}},view=\"full\"})", try guide_hint_batch(&two, &arena, HINT_CONTEXT, &.{ grep, .{
-        .name = "grep",
-        .args = "{\"pattern\":\"send_all\",\"path\":\"src/net\"}",
-        .text = "summary: 3 occurrences of send_all in 1 file\n",
-    } }));
+    try expect_no_hint_prefix(prefix, try hint_batch(&a, &arena, HINT_CONTEXT, &.{grep}));
+    try testing.expectEqualStrings(
+        "Hits in 4 files" ++ intro ++
+            "\ntext(tools.scout{path=\"src\",queries={{id=\"h1\",op=\"occurrences\"," ++
+            "path=\"src\",pattern=\"retry\"},{id=\"b1\",op=\"body\",from=\"h1\"}," ++
+            "{id=\"h2\",op=\"occurrences\",path=\"src/net\",pattern=\"send_all\"}," ++
+            "{id=\"b2\",op=\"body\",from=\"h2\"}},view=\"full\"})",
+        try hint_batch(&two, &arena, HINT_CONTEXT, &.{ grep, .{
+            .name = "grep",
+            .args = "{\"pattern\":\"send_all\",\"path\":\"src/net\"}",
+            .text = "summary: 3 occurrences of send_all in 1 file\n",
+        } }),
+    );
     // reference: src/agent_core/guide_hint_test.odin:150
     const no = [_]Call{
-        .{ .name = "grep", .args = "{\"pattern\":\"retry|again\",\"path\":\"src\"}", .text = GUIDE_SEARCH_HITS },
-        .{ .name = grep.name, .args = grep.args, .text = "summary: 2 occurrences of retry in 1 file\n" },
-        .{ .name = grep.name, .args = grep.args, .text = "summary: 41 occurrences of retry in 9 files\n" },
-        .{ .name = "grep", .args = "{\"pattern\":\"retry\",\"path\":\"src\",\"expand\":\"definition\"}", .text = GUIDE_SEARCH_HITS },
+        .{
+            .name = "grep",
+            .args = "{\"pattern\":\"retry|again\",\"path\":\"src\"}",
+            .text = GUIDE_SEARCH_HITS,
+        },
+        .{
+            .name = grep.name,
+            .args = grep.args,
+            .text = "summary: 2 occurrences of retry in 1 file\n",
+        },
+        .{
+            .name = grep.name,
+            .args = grep.args,
+            .text = "summary: 41 occurrences of retry in 9 files\n",
+        },
+        .{
+            .name = "grep",
+            .args = "{\"pattern\":\"retry\",\"path\":\"src\",\"expand\":\"definition\"}",
+            .text = GUIDE_SEARCH_HITS,
+        },
     };
     for (no) |call| {
         var b: Guide = .init(testing.allocator);
         defer b.deinit();
-        try expect_no_hint_prefix(prefix, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{call}));
+        try expect_no_hint_prefix(prefix, try hint_batch(&b, &arena, HINT_CONTEXT, &.{call}));
     }
     var b: Guide = .init(testing.allocator);
     defer b.deinit();
-    try expect_no_hint_prefix(prefix, try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{
+    try expect_no_hint_prefix(prefix, try hint_batch(&b, &arena, HINT_CONTEXT, &.{
         grep, .{ .name = "read", .args = "{\"path\":\"src/a.odin\"}" },
     }));
     var scouted: Guide = .init(testing.allocator);
     defer scouted.deinit();
-    _ = try guide_hint_batch(&scouted, &arena, HINT_CONTEXT, &.{.{
+    _ = try hint_batch(&scouted, &arena, HINT_CONTEXT, &.{.{
         .name = "scout",
         .text = "Evidence s1-ab (scope: src; files as of now).",
     }});
-    try expect_no_hint_prefix(prefix, try guide_hint_batch(&scouted, &arena, HINT_CONTEXT, &.{grep}));
+    try expect_no_hint_prefix(prefix, try hint_batch(&scouted, &arena, HINT_CONTEXT, &.{grep}));
     var explored: Guide = .init(testing.allocator);
     defer explored.deinit();
-    try testing.expectEqualStrings("", try explored.hint(arena.allocator(), HINT_CONTEXT, &.{grep}, true));
+    const none = try explored.hint(arena.allocator(), HINT_CONTEXT, &.{grep}, true);
+    try testing.expectEqualStrings("", none);
 }
 
 // reference: src/agent_core/guide_hint_test.odin:219
@@ -1662,46 +1711,68 @@ test "guide hint reference edits" {
         "differs from the total. Limit: an insert is a whole line next to the statement of " ++
         "the first match of its regex (last=true: the last); a file without a match is not " ++
         "changed and is listed in missing.";
-    const one: Call = .{ .name = "edit", .args = "{\"path\":\"/w/src/a.c\",\"oldText\":\"old(\",\"newText\":\"new(\"}" };
+    const one: Call = .{
+        .name = "edit",
+        .args = "{\"path\":\"/w/src/a.c\",\"oldText\":\"old(\",\"newText\":\"new(\"}",
+    };
     const two: Call = .{ .name = "edit", .args = "{\"path\":\"/w/src/a.c\"," ++
         "\"oldText\":\"#include <a.h>\",\"newText\":\"#include <a.h>\\n#include <b.h>\"}" };
-    const other: Call = .{ .name = "edit", .args = "{\"path\":\"/w/src/b.c\",\"oldText\":\"old(\",\"newText\":\"new(\"}" };
-    try testing.expect(!has(try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{one}), hint_text));
-    try testing.expect(!has(try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{ one, two }), hint_text));
-    const line = try guide_hint_batch(&a, &arena, HINT_CONTEXT, &.{ one, two, other });
+    const other: Call = .{
+        .name = "edit",
+        .args = "{\"path\":\"/w/src/b.c\",\"oldText\":\"old(\",\"newText\":\"new(\"}",
+    };
+    try testing.expect(!has(try hint_batch(&a, &arena, HINT_CONTEXT, &.{one}), hint_text));
+    try testing.expect(!has(try hint_batch(&a, &arena, HINT_CONTEXT, &.{ one, two }), hint_text));
+    const line = try hint_batch(&a, &arena, HINT_CONTEXT, &.{ one, two, other });
     try expect_hint_fragment(hint_text, line);
-    try expect_hint_fragment("local r = tools.grep({pattern=\"old(\", path=\"<folder>\", literal=true}, " ++
-        "{structured=true})", line);
-    try expect_hint_fragment("text(edit_files{paths=r.paths, steps={{find=\"old(\", with=\"new(\"}, " ++
-        "{insert=\"#include <b.h>\", after=\"<a regex of the line it follows>\", last=true}}})", line);
+    try expect_hint_fragment(
+        "local r = tools.grep({pattern=\"old(\", path=\"<folder>\", literal=true}, " ++
+            "{structured=true})",
+        line,
+    );
+    try expect_hint_fragment(
+        "text(edit_files{paths=r.paths, steps={{find=\"old(\", with=\"new(\"}, " ++
+            "{insert=\"#include <b.h>\", after=\"<a regex of the line it follows>\", last=true}}})",
+        line,
+    );
     try testing.expect(!has(line, "dry=true"));
     try testing.expect(!has(line, "unless"));
     const pair = [_]Call{ one, other };
-    try expect_hint_fragment("{insert=\"<the line to add>\"", try guide_hint_batch(&a, &arena, HINT_CONTEXT, &pair));
-    try testing.expect(!has(try guide_hint_batch(&a, &arena, HINT_CONTEXT, &pair), hint_text));
+    const second = try hint_batch(&a, &arena, HINT_CONTEXT, &pair);
+    try expect_hint_fragment("{insert=\"<the line to add>\"", second);
+    try testing.expect(!has(try hint_batch(&a, &arena, HINT_CONTEXT, &pair), hint_text));
     var b: Guide = .init(testing.allocator);
     defer b.deinit();
-    try testing.expect(!has(try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{one}), hint_text));
-    const copied = try guide_hint_batch(&b, &arena, HINT_CONTEXT, &.{
+    try testing.expect(!has(try hint_batch(&b, &arena, HINT_CONTEXT, &.{one}), hint_text));
+    const copied = try hint_batch(&b, &arena, HINT_CONTEXT, &.{
         .{ .name = "grep", .args = "{\"pattern\":\"old(\",\"path\":\"/w/src\",\"literal\":true," ++
             "\"glob\":\"*.c\",\"ignoreCase\":true}" },
         other,
     });
     try expect_hint_fragment(hint_text, copied);
-    try expect_hint_fragment("local r = tools.grep({pattern=\"old(\", path=\"src\", literal=true, " ++
-        "glob=\"*.c\", ignoreCase=true}, {structured=true})", copied);
+    try expect_hint_fragment(
+        "local r = tools.grep({pattern=\"old(\", path=\"src\", literal=true, " ++
+            "glob=\"*.c\", ignoreCase=true}, {structured=true})",
+        copied,
+    );
     var c: Guide = .init(testing.allocator);
     defer c.deinit();
     var failed = one;
     failed.failed = true;
-    _ = try guide_hint_batch(&c, &arena, HINT_CONTEXT, &.{failed});
-    try testing.expect(!has(try guide_hint_batch(&c, &arena, HINT_CONTEXT, &.{other}), hint_text));
+    _ = try hint_batch(&c, &arena, HINT_CONTEXT, &.{failed});
+    try testing.expect(!has(try hint_batch(&c, &arena, HINT_CONTEXT, &.{other}), hint_text));
     var d: Guide = .init(testing.allocator);
     defer d.deinit();
-    try testing.expectEqualStrings("", try d.hint_edits(arena.allocator(), HINT_CONTEXT, &pair, true));
+    try testing.expectEqualStrings(
+        "",
+        try d.hint_edits(arena.allocator(), HINT_CONTEXT, &pair, true),
+    );
     d.phase.phase = .failed;
     d.failed = true;
-    try testing.expectEqualStrings("", try d.hint_edits(arena.allocator(), HINT_CONTEXT, &pair, false));
+    try testing.expectEqualStrings(
+        "",
+        try d.hint_edits(arena.allocator(), HINT_CONTEXT, &pair, false),
+    );
     try testing.expectEqual(0, d.fired.get(.edits));
     var e: Guide = .init(testing.allocator);
     defer e.deinit();
@@ -1712,7 +1783,7 @@ test "guide hint reference edits" {
     replace.args = "{\"code\":\"replace_all{find=\\\"old(\\\",with=\\\"new(\\\"," ++
         "glob=\\\"src/*.c\\\"}\"}";
     try testing.expect(!has(try turn_batch(&e, &arena, HINT_CONTEXT, &.{replace}), hint_text));
-    const again = try guide_hint_batch(&e, &arena, HINT_CONTEXT, &.{ two, .{
+    const again = try hint_batch(&e, &arena, HINT_CONTEXT, &.{ two, .{
         .name = "edit",
         .args = "{\"path\":\"/w/src/b.c\",\"oldText\":\"#include <a.h>\"," ++
             "\"newText\":\"#include <a.h>\\n#include <b.h>\"}",
@@ -1723,7 +1794,7 @@ test "guide hint reference edits" {
     var bulk = script_of(&.{});
     bulk.args = "{\"code\":\"edit_files{paths={'a'},steps={{insert='x'}}}\"}";
     _ = try turn_batch(&f, &arena, HINT_CONTEXT, &.{bulk});
-    try testing.expect(!has(try guide_hint_batch(&f, &arena, HINT_CONTEXT, &pair), hint_text));
+    try testing.expect(!has(try hint_batch(&f, &arena, HINT_CONTEXT, &pair), hint_text));
 }
 
 fn guide_hint_read(arena: Allocator, path: []const u8) !Call {
@@ -1763,14 +1834,18 @@ test "guide hint reference tests" {
     const read_b = try guide_hint_read(args, "src/b.odin");
     const read_test = try guide_hint_read(args, "src/a_test.odin");
     const prefix = "If you will change";
-    try testing.expectEqualStrings("If you will change a.odin: its tests are in src/a_test.odin. " ++
-        "One call reads them with your next reads; read alone later, they cost a round. " ++
-        "Reads change nothing.\ntext(tools.read{path=\"src/a_test.odin\"})\n<your next reads>", try guide_hint_batch(&a, &arena, context, &.{try guide_hint_read(args, full_path)}));
-    try expect_no_hint_prefix(prefix, try guide_hint_batch(&a, &arena, context, &.{read_b}));
+    const first = try hint_batch(&a, &arena, context, &.{try guide_hint_read(args, full_path)});
+    try testing.expectEqualStrings(
+        "If you will change a.odin: its tests are in src/a_test.odin. " ++
+            "One call reads them with your next reads; read alone later, they cost a round. " ++
+            "Reads change nothing.\ntext(tools.read{path=\"src/a_test.odin\"})\n<your next reads>",
+        first,
+    );
+    try expect_no_hint_prefix(prefix, try hint_batch(&a, &arena, context, &.{read_b}));
     var py: Guide = .init(testing.allocator);
     defer py.deinit();
     const outline = "\ntext(tools.read{path=\"src/test_big.py\", outline=true})\n<your next reads>";
-    const py_result = try guide_hint_batch(&py, &arena, context, &.{
+    const py_result = try hint_batch(&py, &arena, context, &.{
         try guide_hint_read(args, "src/big.py"),
     });
     try testing.expectEqualStrings(outline, py_result[py_result.len -| outline.len..]);
@@ -1782,16 +1857,19 @@ test "guide hint reference tests" {
     for (no) |calls| {
         var n: Guide = .init(testing.allocator);
         defer n.deinit();
-        try expect_no_hint_prefix(prefix, try guide_hint_batch(&n, &arena, context, calls));
+        try expect_no_hint_prefix(prefix, try hint_batch(&n, &arena, context, calls));
     }
     var e: Guide = .init(testing.allocator);
     defer e.deinit();
-    _ = try guide_hint_batch(&e, &arena, context, &.{.{ .name = "edit", .args = "{\"path\":\"src/n.odin\",\"oldText\":\"a\",\"newText\":\"b\"}" }});
-    try expect_no_hint_prefix(prefix, try guide_hint_batch(&e, &arena, context, &.{read_a}));
+    _ = try hint_batch(&e, &arena, context, &.{.{
+        .name = "edit",
+        .args = "{\"path\":\"src/n.odin\",\"oldText\":\"a\",\"newText\":\"b\"}",
+    }});
+    try expect_no_hint_prefix(prefix, try hint_batch(&e, &arena, context, &.{read_a}));
     var r: Guide = .init(testing.allocator);
     defer r.deinit();
-    _ = try guide_hint_batch(&r, &arena, context, &.{read_test});
-    try expect_no_hint_prefix(prefix, try guide_hint_batch(&r, &arena, context, &.{read_a}));
+    _ = try hint_batch(&r, &arena, context, &.{read_test});
+    try expect_no_hint_prefix(prefix, try hint_batch(&r, &arena, context, &.{read_a}));
 }
 
 /// One batch's guide text, with a fresh arena per batch.
@@ -2042,34 +2120,113 @@ test "guide: Body reads 1 to 3 enclosing definitions by name; more gives none" {
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &then_read));
 }
 
-test "guide: Clone fires once for a scout_skip start while a scout id covers the task" {
-    var guide: Guide = .init(testing.allocator);
-    defer guide.deinit();
+// reference: src/agent_core/guide_hint_test.odin:171
+test "guide hint reference clone" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const context: Context = .{ .io = testing.io };
-    const scout = [_]Call{
-        .{ .name = "scout", .text = "Evidence s3-ab (scope: server/src; 4 queries)" },
+    var a: Guide = .init(testing.allocator);
+    defer a.deinit();
+    const scout: Call = .{
+        .name = "scout",
+        .args = "{\"path\":\"src\"}",
+        .text = "Evidence s1-ab (scope: src; files as of now). Rows are verbatim.",
     };
-    _ = try run_batch(&guide, &arena, context, &scout);
-    try testing.expectEqualStrings("s3-ab", guide.scout_id);
-    const other = [_]Call{.{
-        .name = "worker",
-        .args = "{\"action\":\"start\",\"task\":\"fix ui/gui\",\"scout_skip\":\"x\"}",
-    }};
-    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &other));
-    const start = [_]Call{.{
-        .name = "worker",
-        .args = "{\"action\":\"start\",\"task\":\"fix server/src/a.zig\",\"scout_skip\":\"x\"}",
-    }};
-    const text = try run_batch(&guide, &arena, context, &start);
-    try testing.expect(
-        std.mem.find(u8, text, "s3-ab (server/src) is already in this session") != null,
-    );
-    try testing.expect(std.mem.endsWith(u8, text, "scout={clone=\"s3-ab\"}}"));
-    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &start));
+    const skip: Call = .{ .name = "worker", .args = "{\"action\":\"start\"," ++
+        "\"task\":\"Fix src/a.odin\",\"scout_skip\":\"known target\"}" };
+    _ = try hint_batch(&a, &arena, HINT_CONTEXT, &.{scout});
+    const expected = "This start passes no code evidence, so the worker begins from the brief " ++
+        "only. s1-ab (src) is already in this session: a clone hands it to the next worker " ++
+        "without a rerun. Limit: a clone is the stored result; the worker sees which files " ++
+        "changed since.\nworker_start{task=[=[<goal, scope, check, report>]=], " ++
+        "scout={{clone=\"s1-ab\"}}}";
+    try testing.expectEqualStrings(expected, try hint_batch(&a, &arena, HINT_CONTEXT, &.{skip}));
+    try testing.expect(!has(try hint_batch(&a, &arena, HINT_CONTEXT, &.{skip}), "clone="));
+    var b: Guide = .init(testing.allocator);
+    defer b.deinit();
+    try testing.expect(!has(try hint_batch(&b, &arena, HINT_CONTEXT, &.{skip}), "clone="));
+    var c: Guide = .init(testing.allocator);
+    defer c.deinit();
+    _ = try hint_batch(&c, &arena, HINT_CONTEXT, &.{.{
+        .name = "scout",
+        .text = "Evidence s2-cd (scope: lib; files as of now).",
+    }});
+    try testing.expect(!has(try hint_batch(&c, &arena, HINT_CONTEXT, &.{skip}), "clone="));
+    var d: Guide = .init(testing.allocator);
+    defer d.deinit();
+    _ = try hint_batch(&d, &arena, HINT_CONTEXT, &.{scout});
+    const start: Call = .{ .name = "worker", .args = "{\"action\":\"start\"," ++
+        "\"task\":\"Fix src/a.odin\",\"scout\":[{\"clone\":\"s1-ab\"}]}" };
+    const known = try hint_batch(&d, &arena, HINT_CONTEXT, &.{start});
+    try testing.expect(!has(known, "clone=\"s1-ab\"}}}"));
 }
 
+// reference: src/agent_core/guide_hint_test.odin:192
+test "guide hint reference delegate" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var a: Guide = .init(testing.allocator);
+    defer a.deinit();
+    const create: Call = .{ .name = "plan", .args = "{\"action\":\"create\",\"title\":\"x\"," ++
+        "\"steps\":[{\"title\":\"a\"},{\"title\":\"b\",\"needs\":[1]},{\"title\":\"c\"}]}" };
+    var context = HINT_CONTEXT;
+    context.plan = 912;
+    const prefix = "If you delegate steps of this plan: " ++
+        "one script starts the workers of the steps " ++
+        "that can run now, and the turn can end after it; each report arrives as mail, so a " ++
+        "status call or a wait returns nothing new. A failed start stops the script before " ++
+        "the next one. Next time the plan goes in the same script: worker_start takes the id " ++
+        "plan_create returns.";
+    try testing.expectEqualStrings(
+        prefix ++
+            "\ntext(worker_start{task=[=[<the brief of step 1>]=], plan=912, step=1, " ++
+            "scout={{path=\"<the folder step 1 changes>\"}}})" ++
+            "\ntext(worker_start{task=[=[<the brief of step 3>]=], plan=912, step=3, " ++
+            "scout={{path=\"<the folder step 3 changes>\"}}})",
+        try hint_batch(&a, &arena, context, &.{create}),
+    );
+    var c: Guide = .init(testing.allocator);
+    defer c.deinit();
+    var clone_context = HINT_CONTEXT;
+    clone_context.plan = 7;
+    _ = try hint_batch(&c, &arena, clone_context, &.{.{
+        .name = "scout",
+        .args = "{\"path\":\"src\"}",
+        .text = "Evidence s1-ab (scope: src; files as of now).",
+    }});
+    const cloned = try hint_batch(&c, &arena, clone_context, &.{.{
+        .name = "plan",
+        .args = "{\"action\":\"create\",\"title\":\"x\",\"steps\":[\"a\"]}",
+    }});
+    try expect_hint_fragment("plan=7, step=1, scout={{clone=\"s1-ab\"}}})", cloned);
+    const no = [_]struct { plan: i64, worker: bool, calls: []const Call }{
+        .{
+            .plan = 912,
+            .worker = false,
+            .calls = &.{ create, .{
+                .name = "worker",
+                .args = "{\"action\":\"start\",\"task\":\"t\",\"plan\":912,\"step\":1}",
+            } },
+        },
+        .{ .plan = 912, .worker = true, .calls = &.{create} },
+        .{ .plan = 0, .worker = false, .calls = &.{create} },
+        .{
+            .plan = 912,
+            .worker = false,
+            .calls = &.{.{
+                .name = "plan",
+                .args = "{\"action\":\"create\",\"title\":\"x\"," ++
+                    "\"steps\":[{\"title\":\"a\",\"needs\":[2]}]}",
+            }},
+        },
+    };
+    for (no) |case| {
+        var b: Guide = .init(testing.allocator);
+        defer b.deinit();
+        context.plan = case.plan;
+        context.worker = case.worker;
+        try expect_no_hint_prefix(prefix, try hint_batch(&b, &arena, context, case.calls));
+    }
+}
 test "guide: Delegate starts the ready steps of a new plan; never in a worker" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
