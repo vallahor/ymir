@@ -1444,7 +1444,8 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
                 runner.calls.items.len,
             ) },
         );
-        if ((s.end.end == .failed or runner.gate_err.len > 0) and parsed) {
+        const traced = if (runner.trace) |*trace| trace.ops.items.len > 0 else false;
+        if ((s.end.end == .failed or runner.gate_err.len > 0 or traced) and parsed) {
             runner.statements =
                 try failure_module.statements(arena, &parser.ast, runner.catalog);
         }
@@ -5362,6 +5363,22 @@ fn stop_position(
     );
 }
 
+/// The trace lists each statement with effects that this run did not enter.
+fn trace_not_run(runner: *const Runner) Allocator.Error![]const Trace.NotRun {
+    const statements = runner.statements;
+    const ran = try runner.arena.alloc(bool, statements.len);
+    @memset(ran, false);
+    for (runner.top_ran.items) |index| {
+        if (index < ran.len) ran[index] = true;
+    }
+    var rows: std.ArrayList(Trace.NotRun) = .empty;
+    for (statements, ran) |statement, entered| {
+        if (entered or statement.effect != .write) continue;
+        try rows.append(runner.arena, .{ .line = statement.line, .code = statement.head });
+    }
+    return rows.items;
+}
+
 /// Why the statements after the end did not run.
 fn why_not_run(end: engine.End) []const u8 {
     return switch (end) {
@@ -5600,7 +5617,10 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         },
     }
     // The trace comes before the navigation lines: they point past the run.
-    if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, ending));
+    if (runner.trace) |*t| {
+        if (t.ops.items.len > 0 and !ending.summary) ending.not_run = try trace_not_run(runner);
+        try part(&w, arena, "", try t.text(arena, ending));
+    }
     var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
     text = try mail_note(runner, text);
     text = try report_note(runner, text);
