@@ -872,11 +872,10 @@ fn prefetch_fields(
 ) Allocator.Error!bool {
     if (!tool.strict) return true;
     const schema = try helpers.schema_fields(arena, tool.schema_json) orelse return false;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{}) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return false,
-        };
+    const parsed = @import("host_json.zig").parse(arena, args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     if (parsed != .object) return false;
     for (parsed.object.keys()) |key| {
         if (!schema.properties.contains(key)) return false;
