@@ -650,3 +650,40 @@ test "codemode retention: exact envelope byte boundary keeps whole records" {
     try testing.expectEqual(0, (try test_field(envelope, "calls")).array.items.len);
     try testing.expect(test_has(details, "\"omitted\":2"));
 }
+
+// reference: src/agent_core/codemode_retention_test.odin:213
+test "codemode retention: end preflight matches exact frame bytes" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const id = "p\"\x01雪";
+    const text = "text\n\x00雪";
+    const details = "{\"calls\":0,\"ms\":2}";
+    const common = "{\"type\":\"tool_execution_end\",\"toolCallId\":";
+    const result = ",\"result\":{\"content\":[{\"type\":\"text\"," ++
+        "\"text\":\"text\\n\\u0000雪\"}]," ++
+        "\"details\":{\"calls\":0,\"ms\":2}},\"isError\":true";
+    const expected = common ++ "\"p\\\"\\u0001雪\",\"toolName\":\"codemode\"" ++ result ++ "}";
+    try testing.expectEqualStrings(expected, try test_frame(
+        arena,
+        id,
+        "codemode",
+        text,
+        details,
+        true,
+        "",
+    ));
+    const size = frame_bytes(id, "codemode", text, true, "") + details.len;
+    try testing.expectEqual(expected.len, size);
+    const nested = common ++ "\"p/1\",\"toolName\":\"edit\"" ++ result ++
+        ",\"parentToolCallId\":\"p\\\"\\u0001雪\"}";
+    try testing.expectEqualStrings(nested, try test_nested_frame(
+        arena,
+        "p/1",
+        "edit",
+        text,
+        details,
+        true,
+        id,
+    ));
+}
