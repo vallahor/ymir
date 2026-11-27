@@ -4305,6 +4305,27 @@ fn reference_success(result: tools_module.Result, expected: []const u8) !void {
     try reference_contains(result.text, expected);
     try testing.expect(!result.is_error);
 }
+// no reference test: git grep -n 'unknown field raw' a0301b53d -- '*_test.odin'
+// expected from: the reference binary, live raw page; see tool_catalog_test.odin:175–203.
+test "codemode reference: a public read ignores the raw field" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("fixture", "a\r\n\nb\nlast");
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.run("read-field", "return tools.read{path=\"fixture\", " ++
+        "raw=true, offset=2, limit=3}", true);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings(
+        "path: fixture\nlines: 2-4 of 4\ntext[3\t]{line\ttext:raw}:\n" ++
+            "  2\t\n  3\tb\n  4\tlast\n\n(ignored unknown field raw; fields: " ++
+            "body, callees, callers, full, kinds, limit, offset, outline, path, region, " ++
+            "skeleton, symbol, symbols)",
+        result.text,
+    );
+}
+
 // reference: src/agent_core/code_outline_test.odin:62
 test "codemode reference: refs counts identifier uses and reports unsearched files" {
     var project: ReferenceProject = undefined;
