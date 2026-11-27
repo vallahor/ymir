@@ -5389,13 +5389,14 @@ fn wait_mail(
             );
             if (mails.len > 0) return .{
                 .text = try NoteSources.mail_delivery(arena, coordination.io, mails),
+                .mail_taken = true,
             };
         } else if (try db_module.mail_reply_take(coordination.db, gpa, call)) |reply| {
             var got = reply;
             defer got.deinit(gpa);
             var text: std.Io.Writer.Allocating = .init(arena);
             got.write_prompt(&text.writer) catch return error.OutOfMemory;
-            return .{ .text = text.written() };
+            return .{ .text = text.written(), .mail_taken = true };
         }
         if (stop.load(.acquire)) return .{ .text = "wait: stopped", .failed = true };
         const left = deadline - coordination.clock.wall_ms();

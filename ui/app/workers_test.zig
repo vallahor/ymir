@@ -82,28 +82,23 @@ test "state workers: profiles, scopes and fallbacks" {
     try testing.expect(w2.manual);
 }
 
+// reference: src/state/workers_test.odin:72
 test "state workers: the agent's JSON quotes a model as the JSON writer does" {
-    const cases = [_][]const u8{
-        "quote\"",
-        "back\\slash",
-        "line\nbreak",
-        "\x00\x01\x08\t\x0b\x0c\r\x1f",
-        "é 日本語 🌍",
-        "invalid\xff\xc0\xaf\xe2\x82",
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "quote\"", "{\"worker\":{\"model\":\"quote\\\"\"}}" },
+        .{ "back\\slash", "{\"worker\":{\"model\":\"back\\\\slash\"}}" },
+        .{ "line\nbreak", "{\"worker\":{\"model\":\"line\\nbreak\"}}" },
+        .{ "\x00\x01\x08\t\x0b\x0c\r\x1f", "{\"worker\":{\"model\":" ++
+            "\"\\u0000\\u0001\\b\\t\\u000b\\f\\r\\u001f\"}}" },
+        .{ "é 日本語 🌍", "{\"worker\":{\"model\":\"é 日本語 🌍\"}}" },
+        .{ "invalid\xff\xc0\xaf\xe2\x82", "{\"worker\":{\"model\":\"invalid�����\"}}" },
     };
-    for (cases) |model| {
-        const quoted = try std.json.Stringify.valueAlloc(gpa, model, .{});
-        defer gpa.free(quoted);
-        const expected = try std.mem.concat(gpa, u8, &.{ "{\"worker\":{\"model\":", quoted, "}}" });
-        defer gpa.free(expected);
+    for (cases) |case| {
         var resolution: workers_file.Resolution = .initFill(.{});
-        resolution.set(.worker, .{ .model = model });
+        resolution.set(.worker, .{ .model = case[0] });
         const actual = try workers_file.to_json(gpa, resolution, "");
         defer gpa.free(actual);
-        try testing.expectEqualStrings(expected, actual);
-        if (model[0] == 'i') try testing.expectEqualStrings(
-            \\{"worker":{"model":[105,110,118,97,108,105,100,255,192,175,226,130]}}
-        , actual);
+        try testing.expectEqualStrings(case[1], actual);
     }
 }
 
