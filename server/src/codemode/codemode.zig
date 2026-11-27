@@ -3964,7 +3964,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         @intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i),
     );
     const name = @tagName(helper);
-    var fields = if (helper == .wait_workers)
+    const fields = if (helper == .wait_workers)
         try helpers.wait_workers_fields(ev, lib.arg(args, 0), lib.arg(args, 1))
     else
         try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
@@ -3983,10 +3983,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             try value.raw_set_str(&ev.o, ev.arena, fields.u.t, "timeout", NIL);
         }
     }
-    if (helper == .claim) {
-        const claimed = try helpers.claim_args(ev, fields);
-        fields = claimed orelse return eval.throw(ev, helpers.CLAIM_USAGE);
-    }
+    if (helper == .claim) return lua_claim(ev, runner, fields);
     const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(
         u8,
         try json.encode(ev, &.{try args_value(ev, fields, 0)}),
@@ -4027,8 +4024,6 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     else if (helper == .wait_workers and runner.catalog.find("wait") != null)
         // The catalog's wait takes the ids too: it serves wait_workers{} (tools.wait{ids=...}).
         try call_catalog(ev, runner, "wait", call_json, true)
-    else if (helper == .claim)
-        return claim_without_host(ev, args_json)
     else
         return eval.throw(
             ev,
@@ -4084,7 +4079,6 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         ev.o.tables.items(.text_key)[@backingInt(details.u.t)] = value.str_of(key);
         return lib.ret1(ev, details);
     }
-    if (helper == .claim) return claim_result(ev, result);
     if (helper == .workers or helper == .worker) {
         const payload = if (result.details_json.len == 0) NIL else try json.decode(
             ev,
@@ -4439,7 +4433,19 @@ fn claim_without_host(ev: *Eval, args_json: []const u8) LuaFailure {
     return tool_error(ev, "claim", text.items);
 }
 
-/// claim's result: true when the outcome is granted; else its busy lines (or its text) raise,
+/// Claim is a write through the same gate and call record as tools.claim.
+fn lua_claim(ev: *Eval, runner: *Runner, given: Value) LuaFailure![]const Value {
+    const name = @tagName(helpers.Helper.claim);
+    const fields = try helpers.claim_args(ev, given) orelse
+        return eval.throw(ev, helpers.CLAIM_USAGE);
+    const args_json = try json.encode(ev, &.{try args_value(ev, fields, 0)});
+    if (runner.catalog.find(name) == null) return claim_without_host(ev, args_json);
+    const result = try nested_call(ev, runner, .{ .other = name }, args_json, false, .write, .ok);
+    if (result.failed) return tool_error(ev, name, result.text);
+    return claim_result(ev, result);
+}
+
+/// Claim's result: true when the outcome is granted; else its busy lines (or its text) raise,
 /// so the edit after the claim does not run.
 fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Value {
     const Details = struct { outcome: []const u8 = "" };
@@ -4448,12 +4454,14 @@ fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Val
         ev.arena,
         result.details_json,
         .{ .ignore_unknown_fields = true },
-    ) catch Details{};
-    const Outcome = enum { granted, busy };
-    const outcome = std.meta.stringToEnum(Outcome, details.outcome);
-    if (outcome) |known| switch (known) {
-        .granted => return lib.ret1(ev, value.TRUE),
-        .busy => {},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => Details{},
+    };
+    const Outcome = enum { Granted, Busy };
+    if (std.meta.stringToEnum(Outcome, details.outcome)) |outcome| switch (outcome) {
+        .Granted => return lib.ret1(ev, value.TRUE),
+        .Busy => {},
     };
     var busy: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitScalar(u8, result.text, '\n');
@@ -4464,7 +4472,7 @@ fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Val
         try busy.appendSlice(ev.arena, line);
     }
     if (busy.items.len > 0) return eval.throw(ev, busy.items);
-    return eval.throw_at_caller(ev, result.text);
+    return eval.throw(ev, result.text);
 }
 
 /// expect="ok"|"fail"|"any" of a table.

@@ -626,7 +626,7 @@ fn native_claim(
                     out.writer.print("{s}: your run has ended: nothing to claim", .{path}) catch
                         return error.OutOfMemory;
                 }
-                return .{ .text = out.written() };
+                return claim_result(arena, out.written(), 0);
             }
             const shaped: ClaimArgs = .{ .paths = args.paths, .priority = args.priority };
             return coordination.claim(arena, try std.json.Stringify.valueAlloc(arena, shaped, .{}));
@@ -664,7 +664,7 @@ fn release_claims(
 /// another run holds waits in line: its line is "busy: P held by X; a mail comes when
 /// granted" and the outcome is busy; the other paths are granted. A relative path is under
 /// the caller's cwd, so claims in another worktree do not block. details:
-/// {"outcome":"granted"|"busy","count":N}, N the busy paths.
+/// {"outcome":"Granted"|"Busy","count":N}, N the busy paths.
 fn claim(
     coordination: *Coordination,
     arena: Allocator,
@@ -713,11 +713,21 @@ fn claim(
             ) catch return error.OutOfMemory;
         }
     }
+    return claim_result(arena, text.written(), busy);
+}
+
+fn claim_result(
+    arena: Allocator,
+    text: []const u8,
+    busy: u32,
+) Allocator.Error!catalog_module.Result {
+    const Outcome = enum { Granted, Busy };
+    const outcome: Outcome = if (busy > 0) .Busy else .Granted;
     return .{
-        .text = text.written(),
+        .text = text,
         .details_json = try arena.print(
-            "{{\"outcome\":\"{s}\",\"count\":{d}}}",
-            .{ if (busy > 0) "busy" else "granted", busy },
+            "{{\"outcome\":\"{t}\",\"count\":{d}}}",
+            .{ outcome, busy },
         ),
     };
 }

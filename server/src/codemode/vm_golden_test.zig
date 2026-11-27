@@ -104,6 +104,8 @@ const Fake = struct {
     files: ?std.json.Value = null,
     process: bool = false,
     calls: std.ArrayList(u8) = .empty,
+    // Both fixture routes contribute to the host call number.
+    call_count: u32 = 0,
     results: std.ArrayList(Result) = .empty,
     /// The last call was a test_run command: the next bash runs its command.
     after_command: bool = false,
@@ -129,8 +131,8 @@ const Fake = struct {
         const structured = options.structured;
         _ = stop;
         const fake: *Fake = @ptrCast(@alignCast(context));
-        try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
-        const number = fake.results.items.len + 1;
+        try fake.record_call(name, args_json);
+        const number = fake.call_count;
         const test_run = std.mem.eql(u8, name, "test_run");
         const bash = std.mem.eql(u8, name, "bash");
         const command = test_run and has(args_json, "\"action\":\"command\"");
@@ -148,6 +150,11 @@ const Fake = struct {
         const id: CallId = @fromBackingInt(@intCast(fake.results.items.len));
         try fake.results.append(fake.arena, result);
         return id;
+    }
+
+    fn record_call(fake: *Fake, name: []const u8, args_json: []const u8) Allocator.Error!void {
+        try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
+        fake.call_count += 1;
     }
 
     fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
@@ -179,7 +186,7 @@ const Desk = struct {
     ) Allocator.Error!Result {
         _ = arena;
         const desk: *Desk = @ptrCast(@alignCast(context));
-        try desk.fake.calls.print(desk.fake.arena, "{s} {s}\n", .{ @tagName(helper), args_json });
+        try desk.fake.record_call(@tagName(helper), args_json);
         return coordination_answer(helper, args_json);
     }
 };

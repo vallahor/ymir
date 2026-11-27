@@ -7617,16 +7617,16 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
 /// claim's argument table: a string or a list is paths; paths= a string is a list of one.
 /// null: the argument names no paths.
 pub fn claim_args(ev: *Eval, given: Value) LuaFailure!?Value {
+    const t = try new_table(ev);
+    try put(ev, t, "action", try value.str_copy(&ev.o, ev.arena, "claim"));
     if (given.kind == .string) {
         const list = try new_list(ev);
         try set_at(ev, list, 1, given);
-        const t = try new_table(ev);
         try put(ev, t, "paths", value.table_value(list));
         return value.table_value(t);
     }
     if (!is_table(ev, given)) return null;
     const paths = get(ev, given.u.t, "paths");
-    const t = try new_table(ev);
     if (paths.kind == .nil and at(ev, given.u.t, 1).kind != .nil) {
         try put(ev, t, "paths", given);
     } else if (paths.kind == .string) {
