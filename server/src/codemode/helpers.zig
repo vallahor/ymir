@@ -5320,9 +5320,12 @@ fn lua_tail(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
     const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
     const ok = value.truthy(try get_field(ev, r, "ok"));
-    // A failed command names itself by the whole bash text, its exit line included.
-    const text_value = try get_field(ev, r, "text");
-    const failed_text = if (text_value.kind == .nil) output else try tostring(ev, text_value);
+    // A failed command gives the whole bash text without a Lua location.
+    if (!ok) {
+        const text_value = try get_field(ev, r, "text");
+        const failed_text = if (text_value.kind == .nil) output else try tostring(ev, text_value);
+        return eval.throw(ev, try ev.arena.print("tail: {s}", .{failed_text}));
+    }
     const items = try new_list(ev);
     var count: i64 = 0;
     var text: std.ArrayList(u8) = .empty;
@@ -5335,7 +5338,6 @@ fn lua_tail(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
             first.?,
             10,
         ) catch null;
-        if (!ok) return c.failf("tail: {s}", .{failed_text});
         if (total == null) return c.failf("tail: {s}", .{output});
         var got: std.ArrayList([]const u8) = .empty;
         while (it.next()) |line| try got.append(ev.arena, line);
@@ -5350,7 +5352,6 @@ fn lua_tail(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
             );
         }
     } else {
-        if (!ok) return c.failf("tail: {s}", .{failed_text});
         while (it.next()) |line| {
             const colon = std.mem.findScalar(u8, line, ':') orelse continue;
             if (!all_digits(line[0..colon])) continue;

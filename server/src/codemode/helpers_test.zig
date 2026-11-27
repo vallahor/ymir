@@ -604,6 +604,15 @@ const RULES = [_]Rule{
     },
     .{
         .name = "bash",
+        .has = "'/private/tmp/ymir-bv2.4Iiq1A/ymir-out/s_bench/tests-18eb9ef6d8267100.txt'",
+        .text = "no such file: " ++
+            "/private/tmp/ymir-bv2.4Iiq1A/ymir-out/s_bench/tests-18eb9ef6d8267100.txt" ++
+            "\n[exit 2 · 3 ms]",
+        .details = "{\"exit\":2}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
         .has = "'cut-preview'",
         .text = "preview",
         .details = "{\"exit\":0,\"spill\":\"/tmp/cut.log\"}",
@@ -2605,6 +2614,22 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     const bad, _ = try run_once(arena, "steps{'make', expect='maybe'}");
     try testing.expect(std.mem.find(u8, bad.text, "steps: expect is \"ok\", \"fail\" or " ++
         "\"any\", not \"maybe\"") != null);
+}
+
+// no reference test: git grep -n -e tail_entry -e 'tail{' a0301b53d -- 'src/*_test.odin'
+// No missing-file case.
+test "codemode helpers: tail raises a missing-file message without a Lua position" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const missing = "/private/tmp/ymir-bv2.4Iiq1A/ymir-out/s_bench/tests-18eb9ef6d8267100.txt";
+    const result, _ = try run_once(
+        arena_state.allocator(),
+        "text(tail{path=\"" ++ missing ++ "\",n=15})",
+    );
+    try testing.expect(result.failed);
+    var lines = std.mem.splitScalar(u8, result.text, '\n');
+    try testing.expectEqualStrings("[script error]", lines.next() orelse "");
+    try testing.expectEqualStrings("tail: no such file: " ++ missing, lines.next() orelse "");
 }
 
 test "codemode helpers: tail, wait_for and procs read a log and the processes" {
