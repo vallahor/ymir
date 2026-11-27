@@ -2796,12 +2796,6 @@ fn has_text(text: []const u8, expected: []const u8) bool {
     return std.mem.find(u8, text, expected) != null;
 }
 
-fn expect_contains(text: []const u8, expected: []const u8) !void {
-    if (has_text(text, expected)) return;
-    std.debug.print("Expected substring: {s}\nTool result:\n{s}\n", .{ expected, text });
-    return error.TestUnexpectedResult;
-}
-
 fn packet_field(value: Value, key: []const u8) !Value {
     try testing.expect(value == .object);
     return value.object.get(key) orelse error.TestUnexpectedResult;
