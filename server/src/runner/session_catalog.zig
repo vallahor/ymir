@@ -4349,6 +4349,206 @@ test "codemode reference: where groups hits and rejects a literal before calls r
     try reference_contains(dynamic.text, "where: text is required");
 }
 
+fn reference_explore_files(project: *ReferenceProject) !void {
+    try project.write("src/a/a.odin", "package a\n\nadd_two :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n");
+    try project.write("src/a/a_test.odin", "package a\n\nuse :: proc() {\n\t_ = add_two(1)\n}\n");
+}
+
+// reference: src/agent_core/explore_test.odin:57
+test "explore reference: the first search runs once per request and can be off" {
+    const Pieces = @import("../harness/explore.zig").Pieces;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try reference_explore_files(&project);
+    for ([_]bool{ true, false }) |on| {
+        try project.start();
+        defer project.session.deinit();
+        project.session.codemode.explore.pieces = if (on) Pieces.initOne(.first) else .empty;
+        project.session.tools().request("Fix add_two so that it adds.");
+        const rounds = 2;
+        for (0..rounds) |round| {
+            const result = try project.run("explore", "local r=tools.grep({pattern=\"add_two\"," ++
+                "path=\"src\"},{structured=true}); text(#r.items); " ++
+                "text(tools.grep{pattern=\"add_two\",path=\"src/a/a.odin\"})", false);
+            try testing.expect(!result.is_error);
+            try testing.expect(std.mem.startsWith(u8, result.text, "2\n"));
+            const shown = on and round == 0;
+            const ranges = std.mem.count(u8, result.text, "src/a/a.odin:3-5 ");
+            try testing.expectEqual(@as(usize, @intFromBool(shown)), ranges);
+            if (shown) {
+                try reference_contains(result.text, " add_two (tests: src/a/a_test.odin)\n" ++
+                    "3: add_two :: proc(n: int) -> int {");
+                const occurrence =
+                    "{id=\"u1\",op=\"occurrences\",path=\"src/a\",pattern=\"add_two\"}";
+                try reference_contains(result.text, occurrence);
+                const heading = "Definitions this request names";
+                const definition = std.mem.find(u8, result.text, heading) orelse
+                    return error.MissingDefinitions;
+                // Single-file grep omits the path; the pinned index comparison uses -1.
+                const grep = std.mem.find(u8, result.text, "a.odin:3:");
+                const index: i64 = if (grep) |found| @intCast(found) else -1;
+                try testing.expect(@as(i64, @intCast(definition)) > index);
+            }
+        }
+        if (on) {
+            project.session.tools().request("Now rename add_two.");
+            const script = "text(tools.grep{pattern=\"x\",path=\"src\"})";
+            const result = try project.run("explore", script, false);
+            try reference_contains(result.text, "src/a/a.odin:3-5 ");
+        }
+    }
+}
+
+// reference: src/agent_core/explore_test.odin:120
+test "explore reference: the result and guide give only one filled template" {
+    const explore = @import("../harness/explore.zig");
+    const Guide = @import("../agent/guide.zig");
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const cwd = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
+    try reference_explore_files(&project);
+    for ([_]bool{ true, false }) |on| {
+        try project.start();
+        defer project.session.deinit();
+        project.session.codemode.explore.pieces = if (on) explore.pieces_of("first") else .empty;
+        project.session.tools().request("Fix add_two so that it adds.");
+        const script = "text(tools.grep{pattern=\"add_two\",path=\"src\"})";
+        const result = try project.run("c1", script, false);
+        const next = "If you need the callers or the tests of these definitions before you act: " ++
+            "this one call returns each line that names them";
+        try testing.expectEqual(@as(usize, @intFromBool(on)), std.mem.count(u8, result.text, next));
+        const nested = try arena.alloc(Guide.Call, result.nested.len);
+        for (nested, result.nested) |*call, made| call.* = .{
+            .name = made.name,
+            .args = made.args_json,
+            .text = made.text,
+            .failed = made.failed,
+            .refused = made.refused,
+            .structured = made.structured,
+            .created_plan = made.created_plan,
+        };
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        guide.pieces = .initOne(.guide);
+        const explored = std.mem.find(u8, result.text, explore.HEAD) != null;
+        const line = try guide.turn(arena, .{ .io = testing.io, .cwd = cwd }, &.{.{
+            .name = "codemode",
+            .args = "{\"code\":\"x\"}",
+            .text = result.text,
+            .failed = result.is_error,
+            .nested = nested,
+        }}, explored);
+        const occurrences = std.mem.find(u8, line, "op=\"occurrences\",pattern=\"add_two\"");
+        try testing.expectEqual(!on, occurrences != null);
+        if (on) {
+            const expected = "[ymir guide] No change yet. Next: the remaining reads in one " ++
+                "call. Edit when you can name the place, the existing code it reuses and " ++
+                "the done check; for a question, answer from what you read.";
+            try testing.expect(std.mem.startsWith(u8, line, expected));
+        }
+    }
+}
+
+const ReferenceSystem = struct {
+    fn read(project: *ReferenceProject) ![]const u8 {
+        const io = testing.io;
+        const gpa = testing.allocator;
+        const arena = project.memory.allocator();
+        const fake = @import("../providers/fake.zig");
+        const Native = @import("../agent/agent.zig");
+        const Descriptor = @import("../providers/descriptor.zig").Descriptor;
+        const replies = [_]fake.Reply{.{ .script = .{ .text = "done" } }};
+        var provider = try fake.Server.init(io, 0, &replies);
+        defer provider.deinit(io, gpa);
+        var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+        defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+        var url_buffer: [64]u8 = undefined;
+        const descriptor: Descriptor = .{
+            .id = "fake",
+            .base_url = provider.url(&url_buffer),
+            .auth = .bearer,
+            .wire = .chat,
+            .flags = .{ .keepwarm = false },
+        };
+        var native: Native = .init(gpa, io, project.clock.clock(), .{
+            .descriptor = &descriptor,
+            .credential = .{ .secret = "test-key" },
+            .model = "m",
+            .session = "s_reference",
+            .parts = .{
+                .cwd = try project.fixture.dir.realPathFileAlloc(io, "repo", arena),
+                .date = "2026-11-26",
+            },
+            .keepwarm = false,
+        });
+        defer native.deinit();
+        native.tools = project.session.tools();
+        const agent = native.agent();
+        try agent.prompt(.{ .text = "go" });
+        const poll_count_max = 10_000;
+        for (0..poll_count_max) |_| {
+            const output = agent.next() orelse return error.MissingTurn;
+            switch (output) {
+                .done => break,
+                .failure, .ended => return error.UnexpectedTurnEnd,
+                .pending => try io.sleep(.fromMilliseconds(1), .awake),
+                else => {},
+            }
+        } else return error.TurnTimeout;
+        try serving.await(io);
+        try testing.expectEqual(1, provider.bodies.items.len);
+        const request = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            provider.bodies.items[0],
+            .{ .allocate = .alloc_always },
+        );
+        const messages = request.object.get("messages") orelse return error.MissingMessages;
+        if (messages.array.items.len == 0) return error.MissingSystem;
+        const system = messages.array.items[0].object;
+        const role = system.get("role") orelse return error.MissingSystemRole;
+        try testing.expectEqualStrings("system", role.string);
+        const content = system.get("content") orelse return error.MissingSystemContent;
+        return content.string;
+    }
+};
+
+// reference: src/agent_core/explore_test.odin:38
+test "explore reference: pieces do not change the prompt or tool catalog" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const Snapshot = struct { system: []const u8, catalog: []const types.ToolSchema };
+    var values: [2]Snapshot = undefined;
+    for ([_]bool{ false, true }, &values) |on, *value| {
+        try project.start();
+        defer project.session.deinit();
+        const explore = @import("../harness/explore.zig");
+        project.session.codemode.explore.pieces = if (on) explore.pieces_of("all") else .empty;
+        const catalog = project.session.tools().schemas();
+        const copy = try arena.dupe(types.ToolSchema, catalog);
+        for (copy) |*schema| {
+            schema.name = try arena.dupe(u8, schema.name);
+            schema.description = try arena.dupe(u8, schema.description);
+            schema.schema = try arena.dupe(u8, schema.schema);
+        }
+        value.* = .{ .system = try ReferenceSystem.read(&project), .catalog = copy };
+    }
+    const off, const on = values;
+    try testing.expectEqualStrings(off.system, on.system);
+    try testing.expectEqual(off.catalog.len, on.catalog.len);
+    for (off.catalog, on.catalog) |before, after| {
+        try testing.expectEqualStrings(before.name, after.name);
+        try testing.expectEqualStrings(before.description, after.description);
+        try testing.expectEqualStrings(before.schema, after.schema);
+    }
+}
+
 fn reference_finite_corpus(index: ?usize) !void {
     const cases = [_]struct { code: []const u8, edited: bool = false }{
         .{ .code = "local a=tools.read{path='input.txt'}; " ++
