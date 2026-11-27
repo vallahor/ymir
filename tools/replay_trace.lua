@@ -39,6 +39,12 @@
 -- 1 of the same arm (a change there is not deterministic). OUT gets report.md, the normalised texts
 -- of each call (texts/ARM-K.txt, texts/rec-K.txt) and one folder per replay (result.json,
 -- events.jsonl, stats.jsonl, the requests of rep 1).
+--
+-- When the host of an arm sends the status.updated event "the session runner exited" (data
+-- x-ymir/exit {code, signal}), that replay stops at once: its calls without a result are marked
+-- "runner exited (code N, signal M)" in the report, counted apart from "differs", and the other
+-- arms and reps go on. The replay folder keeps host.stderr and the *.log files of the arm's state
+-- (logs/). The tool exits 3 when a runner exited in any replay, else 0.
 
 local ACTIVE = '/Users/vallahor/projects/ymir/.ymir/local/runs/bench-active'
 local MIN_FREE_GIB = 14
@@ -322,6 +328,14 @@ local function replay(arm, rep, port)
         result.end_event = m.params.type
         break
       end
+      local d = m.method == 'event' and m.params.session == session
+        and m.params.type == 'status.updated' and type(m.params.data) == 'table'
+        and m.params.data['x-ymir/exit']
+      if type(d) == 'table' then
+        result.runner_exit = {code = d.code, signal = d.signal, at = m.params.at}
+        result.end_event = 'runner exited'
+        break
+      end
     end
     result.wall_s = time.now() - t0
     conn:close()
@@ -340,6 +354,18 @@ local function replay(arm, rep, port)
   for n = #handles, 1, -1 do pcall(function() handles[n]:kill() end) end
   proc.run({'/usr/bin/pkill', '-f', base .. '/'})
   proc.run({'/usr/bin/pkill', '-f', fake_out})
+  -- Keep the host's stderr and the logs of the arm's state before the clone is deleted.
+  if handles[2] then
+    local okh, text = pcall(function() return handles[2]:stderr() end)
+    if okh and text then fs.write(out .. '/host.stderr', text) end
+  end
+  local logs = proc.run({'/usr/bin/find', base, '-name', '*.log', '-not', '-path',
+    proj .. '/*'})
+  for path in string.lines(logs.stdout or '') do
+    if path ~= '' then
+      write(out .. '/logs/' .. path:sub(#base + 2):gsub('/', '_'), fs.read(path) or '')
+    end
+  end
   fs.write(out .. '/events.jsonl', table.concat(events, '\n') .. '\n')
   -- Each main-session request with K assistant messages carries the result of call K.
   local reqs, bodies, order, void = {}, {}, {}, false
@@ -409,7 +435,10 @@ local function replay(arm, rep, port)
       end
     end
     local s = stats[k] or {}
+    local ex = result.runner_exit
     result.calls[k] = {
+      exited = (ex and not g) and string.format('runner exited (code %s, signal %s)',
+        tostring(ex.code), tostring(ex.signal)) or nil,
       result = g and normalise(g.result, literals) or '(no result)',
       extra = g and normalise(g.extra, literals) or '',
       events = table.concat(types, ','),
@@ -436,6 +465,7 @@ end
 local session_file = load_session(MESSAGES)
 run({'/bin/mkdir', '-p', OUT .. '/texts', PROBE})
 local results = {}
+local runner_exits = 0
 for rep = 1, REPS do
   for _, a in ipairs(ARMS) do
     wait_free()
@@ -451,6 +481,11 @@ for rep = 1, REPS do
       .. tostring(child.stderr)) end
     local r = json.decode(text)
     results[a.name .. rep] = r
+    if r.runner_exit then
+      runner_exits = runner_exits + 1
+      print(string.format('%s rep %d: runner exited (code %s, signal %s) at %s', a.name, rep,
+        tostring(r.runner_exit.code), tostring(r.runner_exit.signal), tostring(r.runner_exit.at)))
+    end
     print(string.format('%s rep %d: %s requests %d wall %.1f s void %s %s', a.name, rep, 
       tostring(r.end_event),
       r.requests, r.wall_s or -1, tostring(r.void), r.ok and '' or r.why))
@@ -493,7 +528,7 @@ report[#report + 1] = 'n | script | bytes rec/' .. table.concat(names, '/')
     .. table.concat(names, '/')
   .. ' | events ref=zig'
 report[#report + 1] = string.rep('---|', 8 + (ARMS[3] and 1 or 0)) .. '---'
-local totals = {rec_ref = 0, rec_zig = 0, ref_zig = 0, ref_zig2 = 0, calls = 0}
+local totals = {rec_ref = 0, rec_zig = 0, ref_zig = 0, ref_zig2 = 0, calls = 0, exited = 0}
 for k = 1, #session_file.answers do
   local c = {}
   for _, a in ipairs(ARMS) do
@@ -506,7 +541,13 @@ for k = 1, #session_file.answers do
   end
   totals.calls = totals.calls + 1
   do
-    local function same(x, y, key)
+    local ex
+    for _, a in ipairs(ARMS) do ex = ex or c[a.name].exited end
+    if ex then totals.exited = totals.exited + 1 end
+    -- An arm whose runner exited before call k has no text to compare: the cell says so.
+    local function same(x, y, key, cx, cy)
+      local why = (cx and cx.exited) or (cy and cy.exited)
+      if why then return why end
       if x == y then
         totals[key] = totals[key] + 1
         return 'same'
@@ -523,9 +564,12 @@ for k = 1, #session_file.answers do
     local i, x, y = first_line_diff(c.ref.result, c.zig.result)
     if i then diff = 'line ' .. i .. ': ' .. cell(x) .. ' / ' .. cell(y) end
     local row = {tostring(k), cell(session_file.scripts[k]:sub(1, 80)), table.concat(bytes, '/'),
-      same(recorded[k], c.ref.result, 'rec_ref'), same(recorded[k], c.zig.result, 'rec_zig'),
-      same(c.ref.result, c.zig.result, 'ref_zig')}
-    if ARMS[3] then row[#row + 1] = same(c.ref.result, c.zig2.result, 'ref_zig2') end
+      same(recorded[k], c.ref.result, 'rec_ref', nil, c.ref),
+      same(recorded[k], c.zig.result, 'rec_zig', nil, c.zig),
+      same(c.ref.result, c.zig.result, 'ref_zig', c.ref, c.zig)}
+    if ARMS[3] then
+      row[#row + 1] = same(c.ref.result, c.zig2.result, 'ref_zig2', c.ref, c.zig2)
+    end
     row[#row + 1] = diff
     row[#row + 1] = table.concat(ms, '/')
     row[#row + 1] = c.ref.events == c.zig.events and 'same' or ('differs: ' .. cell(c.ref.events)
@@ -539,6 +583,7 @@ local total_line = string.format('calls %d: rec=ref same %d, rec=zig same %d, re
   totals.calls,
   totals.rec_ref, totals.rec_zig, totals.ref_zig, ARMS[3] and (', ref=zig2 same '
     .. totals.ref_zig2) or '')
+  .. (totals.exited > 0 and (', runner exited in ' .. totals.exited) or '')
 report[#report + 1] = ''
 report[#report + 1] = total_line
 
@@ -549,7 +594,10 @@ for _, a in ipairs(ARMS) do
   for rep = 2, REPS do
     local changed = {}
     for k = 1, #session_file.answers do
-      if results[a.name .. rep].calls[k].result ~= results[a.name .. 1].calls[k].result then
+      local now, first = results[a.name .. rep].calls[k], results[a.name .. 1].calls[k]
+      if now.exited or first.exited then
+        changed[#changed + 1] = k .. ' (' .. (now.exited or first.exited) .. ')'
+      elseif now.result ~= first.result then
         changed[#changed + 1] = tostring(k)
       end
     end
@@ -615,3 +663,4 @@ end
 fs.write(OUT .. '/report.md', table.concat(report, '\n') .. '\n')
 print(total_line)
 print('report: ' .. OUT .. '/report.md')
+if runner_exits > 0 then os.exit(3) end
