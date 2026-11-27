@@ -8913,6 +8913,14 @@ test "query reference: session scope case 39" {
     try expect_query_both(&fixture, QUERY_REFERENCE_DB[22..][0..1]);
 }
 
+// reference: src/agent_core/query_test.odin:240
+test "query reference: session scope case 35" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_query_both(&fixture, QUERY_REFERENCE_HIDDEN[34..][0..1]);
+}
+
 // reference: src/agent_core/query_test.odin:351
 test "query reference: oracle tree includes its own session and its main" {
     var fixture: QueryFixture = undefined;

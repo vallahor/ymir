@@ -284,73 +284,128 @@ const SESSION_TABLES: []const []const u8 = &.{
     "agent_message", "setting", "policy_event", "meta", "event", "item", "queue", "inbox",
 };
 
-const SNAPSHOT_TREE =
-    \\WITH root(id) AS (
-    \\  SELECT CASE WHEN substr(?1,1,4)='sup:' THEN substr(?1,5)
-    \\       ELSE (SELECT supervisor FROM project.run WHERE id=?1) END
-    \\)
+const SNAPSHOT_TREE = "WITH root(id) AS (SELECT " ++ Query.tree_root_sql("project") ++ ")\n" ++
     \\INSERT OR IGNORE INTO temp.ymir_scope
     \\SELECT ?1 WHERE ?1<>'' UNION SELECT ?2 WHERE ?2<>'' UNION SELECT id FROM root WHERE id<>''
     \\UNION SELECT 'sup:' || id FROM root WHERE id<>''
     \\UNION SELECT r.id FROM project.run r, root WHERE root.id<>'' AND r.supervisor=root.id
 ;
 
-const SNAPSHOT_PLANS =
-    \\INSERT OR IGNORE INTO temp.ymir_plans
-    \\SELECT p.id FROM source.plan p, temp.ymir_scope s
-    \\WHERE p.session=s.id OR (substr(s.id,1,3)='yw_' AND
-    \\  substr(p.session,-(length(s.id)+17))='/runs/' || s.id || '/session.db')
-    \\UNION SELECT CAST(plan AS INTEGER) FROM project.run
-    \\  WHERE id IN temp.ymir_scope AND CAST(plan AS INTEGER)>0
-    \\UNION SELECT plan FROM source.step WHERE who IN temp.ymir_scope
-    \\UNION SELECT plan FROM source.entry WHERE author IN temp.ymir_scope
-    \\UNION SELECT plan FROM source.decision WHERE author IN temp.ymir_scope
-;
+const SNAPSHOT_SIZE = "PRAGMA page_size=4096; PRAGMA max_page_count=16384";
+const SNAPSHOT_ROWS_MAX = 1_000_000;
+const ScopedKind = enum { project, planner };
+const SourceSchema = enum { main, project, source };
 
-fn snapshot(connection: sqlite.Db, place: Query.Place, arena: Allocator, planner: bool) Error!void {
-    // The caller never prepares SQL until the source files and the scope tables are gone.
-    try connection.exec("PRAGMA page_size=4096; PRAGMA max_page_count=16384; " ++
-        "CREATE TEMP TABLE ymir_scope(id TEXT PRIMARY KEY); " ++
+fn snapshot_plans(comptime source: SourceSchema) [:0]const u8 {
+    const database = @tagName(source);
+    return "INSERT OR IGNORE INTO temp.ymir_plans " ++
+        "SELECT p.id FROM " ++ database ++ ".plan p, temp.ymir_scope s " ++
+        "WHERE p.session=s.id OR (substr(s.id,1,3)='yw_' AND " ++
+        "substr(p.session,-(length(s.id)+17))='/runs/' || s.id || '/session.db') " ++
+        "UNION SELECT CAST(plan AS INTEGER) FROM project.run " ++
+        "WHERE id IN temp.ymir_scope AND CAST(plan AS INTEGER)>0 " ++
+        "UNION SELECT plan FROM " ++ database ++ ".step WHERE who IN temp.ymir_scope " ++
+        "UNION SELECT plan FROM " ++ database ++ ".entry WHERE author IN temp.ymir_scope " ++
+        "UNION SELECT plan FROM " ++ database ++ ".decision WHERE author IN temp.ymir_scope";
+}
+
+fn snapshot_scope(connection: sqlite.Db, place: Query.Place) Error!void {
+    try connection.exec("CREATE TEMP TABLE ymir_scope(id TEXT PRIMARY KEY); " ++
         "CREATE TEMP TABLE ymir_plans(id INTEGER PRIMARY KEY)");
     const project = place.project.filename();
     if (project.len == 0) return error.UnregisteredFile;
     try Query.attach(connection, "ATTACH DATABASE ? AS project", project);
-    {
-        var statement = try connection.prepare(SNAPSHOT_TREE);
-        defer statement.finalize();
-        try statement.bind_text(1, place.caller.id);
-        try statement.bind_text(2, place.caller.session);
-        _ = try statement.step();
-    }
-    if (planner) {
+    var statement = try connection.prepare(SNAPSHOT_TREE);
+    defer statement.finalize();
+    try statement.bind_text(1, place.caller.id);
+    try statement.bind_text(2, place.caller.session);
+    _ = try statement.step();
+}
+
+fn snapshot(
+    connection: sqlite.Db,
+    place: Query.Place,
+    arena: Allocator,
+    kind: ScopedKind,
+    args: DbArgs,
+) Error!void {
+    try connection.exec(SNAPSHOT_SIZE);
+    try snapshot_scope(connection, place);
+    if (kind == .planner) {
         const path = place.planner.filename();
         if (path.len == 0) return error.UnregisteredFile;
         try Query.attach(connection, "ATTACH DATABASE ? AS source", path);
-        try connection.exec(SNAPSHOT_PLANS);
+        try connection.exec(snapshot_plans(.source));
     }
-    const source = if (planner) "source" else "project";
-    for (if (planner) PLANNER_RULES else PROJECT_RULES) |rule| {
-        if (try ordinary_table(connection, source, rule.name)) {
-            try materialize(connection, arena, source, rule);
-        }
-    }
-    if (planner) try connection.exec("DETACH DATABASE source");
+    const database: SourceSchema = if (kind == .planner) .source else .project;
+    try copy_tables(connection, connection, arena, database, kind, args);
+    // No source file or scope table remains accessible when the user prepares SQL.
+    if (kind == .planner) try connection.exec("DETACH DATABASE source");
     try connection.exec("DETACH DATABASE project; DROP TABLE temp.ymir_scope; " ++
         "DROP TABLE temp.ymir_plans");
 }
 
-fn materialize(connection: sqlite.Db, arena: Allocator, source: []const u8, rule: Rule) Error!void {
-    var columns = try connection.prepare("SELECT name FROM pragma_table_info(?1,?2) LIMIT 501");
+fn copy_tables(
+    destination: sqlite.Db,
+    source: sqlite.Db,
+    arena: Allocator,
+    database: SourceSchema,
+    kind: ScopedKind,
+    args: DbArgs,
+) Error!void {
+    const words = if (args.schema) "" else try std.ascii.allocLowerString(arena, args.sql);
+    for (if (kind == .planner) PLANNER_RULES else PROJECT_RULES) |rule| {
+        if (!args.schema and !has_word(words, rule.name)) continue;
+        if (try ordinary_table(source, @tagName(database), rule.name)) {
+            try materialize(destination, source, arena, database, rule);
+        }
+    }
+}
+
+const Projection = struct {
+    names: []const u8,
+    sequence_key_end: ?usize,
+};
+
+fn project_columns(
+    source: sqlite.Db,
+    arena: Allocator,
+    database: SourceSchema,
+    table: []const u8,
+) Error!Projection {
+    const layout = switch (database) {
+        .main => "main.sqlite_schema",
+        .project => "project.sqlite_schema",
+        .source => "source.sqlite_schema",
+    };
+    var definition = try source.prepare(try arena.print(
+        "SELECT sql FROM {s} WHERE name=?1 AND type='table'",
+        .{layout},
+    ));
+    defer definition.finalize();
+    try definition.bind_text(1, table);
+    const sequence = if (try definition.step())
+        std.ascii.findIgnoreCase(definition.column_text(0), " AUTOINCREMENT") != null
+    else
+        false;
+    var columns = try source.prepare(
+        "SELECT name, pk, type FROM pragma_table_info(?1,?2) LIMIT 501",
+    );
     defer columns.finalize();
-    try columns.bind_text(1, rule.name);
-    try columns.bind_text(2, source);
+    try columns.bind_text(1, table);
+    try columns.bind_text(2, @tagName(database));
     var projection: std.Io.Writer.Allocating = .init(arena);
+    var key_end: ?usize = null;
     var count: u32 = 0;
     while (try columns.step()) {
         count += 1;
         if (count > SCHEMA_NAMES_MAX) return error.SchemaTooLarge;
         const name = columns.column_text(0);
         if (!readable_column(name)) continue;
+        const bytes_left = INPUT_BYTES_MAX - projection.written().len;
+        if (bytes_left < 3 or name.len > @divFloor(bytes_left - 3, 2)) {
+            return error.SchemaTooLarge;
+        }
         if (projection.written().len != 0) try projection.writer.writeByte(',');
         try projection.writer.writeByte('"');
         for (name) |byte| {
@@ -358,16 +413,86 @@ fn materialize(connection: sqlite.Db, arena: Allocator, source: []const u8, rule
             try projection.writer.writeByte(byte);
         }
         try projection.writer.writeByte('"');
-        if (projection.written().len > INPUT_BYTES_MAX) return error.SchemaTooLarge;
+        if (sequence and columns.column_int(1) == 1 and
+            std.ascii.eqlIgnoreCase(columns.column_text(2), "INTEGER"))
+        {
+            key_end = projection.written().len;
+        }
     }
-    if (projection.written().len == 0) return;
-    const sql = try arena.print(
-        "CREATE TABLE main.\"{s}\" AS SELECT {s} FROM {s}.\"{s}\" WHERE {s}",
-        .{ rule.name, projection.written(), source, rule.name, rule.predicate },
-    );
-    var statement = try connection.prepare(sql);
-    defer statement.finalize();
-    _ = try statement.step();
+    return .{ .names = projection.written(), .sequence_key_end = key_end };
+}
+
+fn materialize(
+    destination: sqlite.Db,
+    source: sqlite.Db,
+    arena: Allocator,
+    database: SourceSchema,
+    rule: Rule,
+) Error!void {
+    const columns = try project_columns(source, arena, database, rule.name);
+    if (columns.names.len == 0) return;
+    const select_sql = try arena.print("SELECT {s} FROM {t}.\"{s}\" WHERE {s}", .{
+        columns.names, database, rule.name, rule.predicate,
+    });
+    const attached = source.handle == destination.handle;
+    if (attached and columns.sequence_key_end == null) {
+        try destination.exec(try arena.printSentinel("CREATE TABLE main.\"{s}\" AS {s}", .{
+            rule.name, select_sql,
+        }, 0));
+        return;
+    }
+    // Rebuild the sequence from admitted rows. Never copy source sequence values or DDL.
+    const end = columns.sequence_key_end orelse columns.names.len;
+    const key = if (columns.sequence_key_end != null) " INTEGER PRIMARY KEY AUTOINCREMENT" else "";
+    try destination.exec(try arena.printSentinel("CREATE TABLE main.\"{s}\" ({s}{s}{s})", .{
+        rule.name, columns.names[0..end], key, columns.names[end..],
+    }, 0));
+    if (attached) {
+        try destination.exec(try arena.printSentinel("INSERT INTO main.\"{s}\" {s}", .{
+            rule.name, select_sql,
+        }, 0));
+    } else {
+        try copy_rows(destination, source, arena, rule.name, select_sql);
+    }
+}
+
+fn copy_rows(
+    destination: sqlite.Db,
+    source: sqlite.Db,
+    arena: Allocator,
+    table: []const u8,
+    sql: []const u8,
+) Error!void {
+    var select = try source.prepare(sql);
+    defer select.finalize();
+    const count = select.column_count();
+    assert(count > 0 and count <= SCHEMA_NAMES_MAX);
+    const marks = comptime repeat: {
+        var bytes: [2 * SCHEMA_NAMES_MAX - 1]u8 = undefined;
+        for (&bytes, 0..) |*byte, i| byte.* = if (i % 2 == 0) '?' else ',';
+        break :repeat bytes;
+    };
+    var insert = try destination.prepare(try arena.print("INSERT INTO main.\"{s}\" VALUES ({s})", .{
+        table, marks[0 .. 2 * count - 1],
+    }));
+    defer insert.finalize();
+    for (0..SNAPSHOT_ROWS_MAX) |_| {
+        if (!try select.step()) return;
+        for (0..count) |index| {
+            const column: u32 = @intCast(index);
+            const parameter = column + 1;
+            switch (select.column_type(column)) {
+                .integer => try insert.bind_int(parameter, select.column_int(column)),
+                .float => try insert.bind_float(parameter, select.column_float(column)),
+                .text => try insert.bind_text(parameter, select.column_text(column)),
+                .blob => try insert.bind_blob(parameter, select.column_blob(column)),
+                .null => try insert.bind_null(parameter),
+            }
+        }
+        _ = try insert.step();
+        insert.reset();
+    }
+    if (try select.step()) return error.TooBig;
 }
 
 fn ordinary_table(connection: sqlite.Db, database: []const u8, name: []const u8) sqlite.Error!bool {
@@ -398,7 +523,8 @@ fn readable_table(policy: Policy, name: []const u8) bool {
     if (listed(name, DENIED_TABLES)) return false;
     if (std.ascii.startsWithIgnoreCase(name, "sqlite_")) {
         return policy == .snapshot and listed(name, &.{
-            "sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema",
+            "sqlite_master",   "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema",
+            "sqlite_sequence",
         });
     }
     return policy != .session or listed(name, SESSION_TABLES);
@@ -506,7 +632,7 @@ fn read_db(
         .project, .planner => scoped: {
             try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
             connection.limit_value_bytes(VALUE_BYTES_MAX);
-            try snapshot(connection, place, arena, target == .planner);
+            try snapshot(connection, place, arena, if (target == .planner) .planner else .project, args);
             break :scoped .snapshot;
         },
         .session => session: {
