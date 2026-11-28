@@ -4509,3 +4509,64 @@ test "ledger scout: render partial syntax once" {
     const exact = try packet_module.details(arena, &packet, null);
     try testing.expectEqual(2, std.mem.count(u8, exact, "no_match is not proof of absence"));
 }
+
+// reference: src/harness/scout_query_semantic_test.odin:10
+test "ledger scout: semantic root seed and page" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "first/a.odin", .data = "package fixture\nalpha :: proc() {}\n" },
+        .{
+            .path = "first/use.odin",
+            .data = "package fixture\nuse :: proc() { alpha(); alpha() }\n",
+        },
+        .{ .path = "second/b.odin", .data = "package fixture\nbeta :: proc() {}\n" },
+    });
+    defer fixture.deinit();
+    for (0..2) |offset| {
+        const first: u32 = @intCast(offset + 2);
+        var fake: FakeSemantic = .{ .answers = &.{.{
+            .status = .confirmed,
+            .detail = "semantic fixture page",
+            .rows = &.{.{ .path = "first/use.odin", .first = first, .last = first }},
+            .partial = offset == 0,
+            .more = offset == 0,
+            .next = if (offset == 0) 1 else 0,
+        }} };
+        fixture.scout.semantic = fake.semantic();
+        const args = try arena.print(
+            "{{\"json\":true,\"paths\":[\"first\",\"second\"],\"queries\":[{{\"id\":\"r\"," ++
+                "\"op\":\"references\",\"path\":\"first/a.odin\",\"symbol\":\"alpha\"," ++
+                "\"offset\":{d},\"limit\":1}}]}}",
+            .{offset},
+        );
+        const reply = try fixture.scout.call(arena, args, false);
+        try testing.expect(!reply.failed);
+        try testing.expectEqual(1, fake.asked);
+        const question = fake.questions[0];
+        try testing.expect(@hasField(query.SemanticQuestion, "root"));
+        if (@hasField(query.SemanticQuestion, "root")) {
+            try testing.expectEqualStrings("first", question.root);
+        }
+        try testing.expectEqualStrings("first/a.odin", question.path);
+        try testing.expectEqual(2, question.line);
+        try testing.expectEqual(query.Relation.references, question.relation);
+        const page = try object(arena, reply.text);
+        const row = (try reference_field(page, "queries", .array)).array.items[0];
+        try testing.expectEqualStrings("confirmed", (try packet_field(row, "status")).string);
+        try testing.expectEqual(offset == 0, (try packet_field(row, "more")).bool);
+        const groups = (try packet_field(row, "groups")).array.items;
+        var found = false;
+        for (groups) |group| {
+            const path = (try packet_field(group, "path")).string;
+            if (!std.mem.endsWith(u8, path, "use.odin")) continue;
+            const spans = (try packet_field(group, "ranges")).array.items;
+            try testing.expectEqual(1, spans.len);
+            try testing.expectEqual(first, (try packet_field(spans[0], "first")).integer);
+            found = true;
+        }
+        try testing.expect(found);
+    }
+}

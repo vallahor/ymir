@@ -79,6 +79,8 @@ pub const Relation = enum { definition, references };
 
 pub const SemanticQuestion = struct {
     relation: Relation,
+    /// The scan root that supplied the seed, or its directory for a file scope.
+    root: []const u8,
     path: []const u8,
     /// 1-based: the line of the name, not of its doc comment.
     line: u32,
@@ -1433,13 +1435,14 @@ fn ask_semantic(scan: *Scan, q: Query, r: *QueryResult, sources: []Source) Alloc
     scan.semantic_calls += 1;
     // The server is asked at the line of the name; a symbol's lines start at its doc comment.
     var line = s.first;
-    if (find_source(sources, s.path)) |index| {
-        for (sources[index].defs orelse &.{}) |d| {
-            if (std.mem.eql(u8, d.name, s.name) and d.first -| d.doc == s.first) line = d.first;
-        }
+    // The seed symbol came from these sources.
+    const source = sources[find_source(sources, s.path) orelse unreachable];
+    for (source.defs orelse &.{}) |d| {
+        if (std.mem.eql(u8, d.name, s.name) and d.first -| d.doc == s.first) line = d.first;
     }
     const answer = try seam.relations(seam.context, arena, .{
         .relation = relation,
+        .root = if (source.alone) std.fs.path.dirname(source.root) orelse "." else source.root,
         .path = s.path,
         .line = line,
         .name = s.name,
