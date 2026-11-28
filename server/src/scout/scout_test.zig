@@ -3804,14 +3804,23 @@ test "reference scout: expired handles survive in recall and clone" {
     const handoff = @import("../workers/start_scout.zig");
     const selection = try arena.print("[{{\"clone\":{f}}}]", .{std.json.fmt(id, .{})});
     const seeds = try decode_packet(arena, selection);
-    const seed = try handoff.prepare(arena, .{ .scout = &sender.scout, .gate = .none }, seeds, null);
+    const seed = try handoff.prepare(
+        arena,
+        .{ .scout = &sender.scout, .gate = .none },
+        seeds,
+        null,
+    );
     try testing.expect(!seed.failed);
     var worker: Fixture = undefined;
     worker.init(&files);
     defer worker.deinit();
     worker.store.tag = "cd".*;
     worker.scout.session = "worker";
-    const result = try handoff.receive(arena, .{ .scout = &worker.scout, .gate = .none }, seed.text);
+    const result = try handoff.receive(
+        arena,
+        .{ .scout = &worker.scout, .gate = .none },
+        seed.text,
+    );
     try expect_contains(result, "clone of parent");
     try expect_contains(result, "Expired: ");
     try expect_contains(result, rerun);
