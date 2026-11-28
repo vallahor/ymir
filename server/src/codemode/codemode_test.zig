@@ -2669,6 +2669,69 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
     try testing.expectEqualStrings(plain_result.text, checked_result.text);
 }
 
+test "codemode stream: a late policy refusal summarizes the first held statement" {
+    // no reference test: git grep -n 'summary: the script failed at line' -- 'src/*_test.odin'
+    // expected from: the reference binary, slow-stream read, read plus output, and mixed cases.
+    const read = "tools.read{path='README.md'}\n";
+    const write = "tools.write{path='docs/blocked.txt', content='x'}\ntext('AFTER')";
+    const checkpoint = "local checkpoint = 1\n";
+    const padding = "hold hold hold hold hold hold hold hold hold hold hold hold hold hold hold ";
+    const mixed = read ++ "tools.bash{command='printf STREAM-HOLD'}\n" ++ checkpoint ++ "-- " ++
+        padding ++ padding ++ padding ++ padding ++ padding ++ padding ++ "\n" ++ write;
+    const cases = [_]struct { code: []const u8, summary: []const u8, first_size: ?usize = null }{
+        .{
+            .code = read ++ checkpoint ++ write,
+            .summary = "summary: the script failed at line 3 after 1 call; " ++
+                "1 ok (1 read-only); 0 not run",
+        },
+        .{
+            .code = "text('BEFORE')\n" ++ read ++ checkpoint ++ write,
+            .summary = "summary: the script failed at line 4 after 1 call; " ++
+                "1 ok (1 read-only); 0 not run",
+        },
+        .{
+            .code = mixed,
+            .first_size = 128,
+            .summary = "summary: the script failed at line 2 after 1 call; " ++
+                "1 ok (1 read-only); 1 not run\nnot_run[1]{line,code:raw}:\n" ++
+                "  5,tools.write{path='docs/blocked.txt', content='x'}",
+        },
+    };
+    for (cases) |case| {
+        var r: Run = .init();
+        defer r.deinit();
+        var context: u8 = 0;
+        var tool: AgentTool = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .catalog = r.fake.catalog(),
+            .prerun = .{ .context = &context, .check = refuse_writes },
+            .probe = .{ .context = &context, .layered = always_layered },
+        };
+        defer tool.deinit();
+        const tools = tool.tools();
+        const arena = r.arena.allocator();
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
+        const first_size = case.first_size orelse
+            (std.mem.find(u8, args, "text('AFTER')") orelse return error.MissingLastStatement);
+        try testing.expect(tools.stream(.{
+            .id = "p1",
+            .name = "codemode",
+            .args_json = args[0..first_size],
+        }));
+        r.fake.started.waitUncancelable(testing.io);
+        stream_in_pieces(tools, "p1", args[first_size..]);
+        const result = tools.run(arena, .{ .id = "p1", .name = "codemode", .args_json = args }, &r.stop);
+        errdefer std.debug.print("{s}\n", .{result.text});
+        try testing.expect(result.is_error);
+        try testing.expectEqual(1, r.fake.calls.items.len);
+        try testing.expectEqualStrings("read {\"path\":\"README.md\"}", r.fake.calls.items[0]);
+        const summary = std.mem.find(u8, result.text, "\nsummary: ") orelse
+            return error.MissingSummary;
+        try testing.expectEqualStrings(case.summary, result.text[summary + 1 ..]);
+    }
+}
+
 test "codemode stream on: a local function before a syntax error ran no code" {
     var r: Run = .init();
     defer r.deinit();
@@ -2785,6 +2848,41 @@ test "codemode stream on: a stop with no effect yet runs the call whole" {
         try testing.expect(std.mem.find(u8, result.text, "the streamed run stopped") == null);
         try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     }
+}
+
+test "codemode stream on: one complete argument object checks names before output" {
+    // no reference test: git grep -n 'nosuch_tool' -- 'src/*_test.odin'
+    // expected from: the reference binary, unknown tool in mode ask with a policy layer.
+    var r: Run = .init();
+    defer r.deinit();
+    var context: u8 = 0;
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .prerun = .{ .context = &context, .check = refuse_deny },
+        .probe = .{ .context = &context, .layered = always_layered },
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"text('BEFORE')\\ntext(tools.nosuch_tool{path='x'})\\ntext('AFTER')\"}";
+    const call: agent_tools.Call = .{ .id = "u1", .name = "codemode", .args_json = args };
+    try testing.expect(tools.stream(call));
+    const stream = tool.streams[0].stream orelse return error.MissingStream;
+    // Inspect the bytes available to the evaluator before join, independent of scheduling.
+    try testing.expectEqual(0, stream.published);
+    const result = tools.run(r.arena.allocator(), call, &r.stop);
+    try testing.expect(result.is_error);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    try testing.expectEqualStrings(
+        "[script error]\n" ++
+            "[string \"codemode\"]:2: attempt to call a nil value (field 'nosuch_tool')\n" ++
+            "no code ran: the check before the run found it\n" ++
+            "hint: there is no tool \"nosuch_tool\": ALL_TOOLS lists the tools, " ++
+            "signature(name) shows a call's fields.\n" ++
+            ">    2 | text(tools.nosuch_tool{path='x'})",
+        result.text,
+    );
 }
 
 test "codemode stream on: an interrupt keeps the effects that ran and runs nothing more" {
