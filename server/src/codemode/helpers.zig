@@ -2512,17 +2512,6 @@ const REFS_FILES_SHOWN: usize = 10;
 const REFS_SKIPPED_SHOWN: usize = 5;
 const REFS_CANDIDATE_FILES_MAX: u32 = harness_files.REFS_FILES_MAX;
 const REFS_ROWS_PER_FILE_MAX = source_finder.REFS_MAX;
-/// Definitions where lists by default.
-const WHERE_DEFS_DEFAULT: usize = 20;
-/// At most this many definitions: where shows their bodies too.
-const WHERE_BODIES_MAX: usize = 3;
-/// Lines of one where body.
-const WHERE_BODY_LINES: i64 = 80;
-/// Hit lines where lists per definition.
-const WHERE_LINES_MAX: usize = 5;
-/// Hit lines outside every definition where lists.
-const WHERE_OUTSIDE_MAX: usize = 20;
-
 const REFS_NAME_ERROR = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier";
 const WHERE_TEXT_ERROR = "where{text=\"no such file\", path=\"src\"}: text is the literal text " ++
     "to find";
@@ -2538,15 +2527,6 @@ const CodeHit = struct {
     symbol: []const u8 = "",
 };
 const CodeGrepMode = enum { plain, expanded, refs_scan };
-/// The definition around a hit, from grep's expand=definition.
-const HitDef = struct {
-    name: []const u8,
-    kind: []const u8,
-    first: i64,
-    last: i64,
-    signature: []const u8,
-};
-
 /// One structured grep of refs or where; a failed grep raises its text.
 fn code_grep(
     c: Call,
@@ -2664,34 +2644,6 @@ fn code_hits(ev: *Eval, found: Value) LuaFailure![]const CodeHit {
     return hits.items;
 }
 
-/// The definitions of an expand=definition grep answer, by "path\x00line".
-fn hit_defs(ev: *Eval, found: Value) LuaFailure!std.StringHashMapUnmanaged(HitDef) {
-    var defs: std.StringHashMapUnmanaged(HitDef) = .empty;
-    const items = try get_field(ev, found, "items");
-    if (items.kind != .table) return defs;
-    const count = value.raw_len(&ev.o, items.u.t);
-    var i: i64 = 1;
-    while (i <= count) : (i += 1) {
-        const item = at(ev, items.u.t, i);
-        if (!is_table(ev, item)) continue;
-        const def = get(ev, item.u.t, "def");
-        if (!is_table(ev, def)) continue;
-        const key = try hit_key(
-            ev.arena,
-            try text_of(ev, get(ev, item.u.t, "path")),
-            int_field(ev, item.u.t, "line"),
-        );
-        try defs.put(ev.arena, key, .{
-            .name = try text_of(ev, get(ev, def.u.t, "name")),
-            .kind = try text_of(ev, get(ev, def.u.t, "kind")),
-            .first = int_field(ev, def.u.t, "first"),
-            .last = int_field(ev, def.u.t, "last"),
-            .signature = try text_of(ev, get(ev, def.u.t, "signature")),
-        });
-    }
-    return defs;
-}
-
 /// The strings of a Lua list; another value gives none.
 fn strings_of(ev: *Eval, list: Value) LuaFailure![]const []const u8 {
     if (list.kind != .table) return &.{};
@@ -2710,10 +2662,6 @@ fn contains_text(list: []const []const u8, text: []const u8) bool {
         if (std.mem.eql(u8, item, text)) return true;
     }
     return false;
-}
-
-fn hit_key(arena: Allocator, path: []const u8, line: i64) Allocator.Error![]const u8 {
-    return arena.print("{s}\x00{d}", .{ path, line });
 }
 
 /// The extension of a path (its last dot and the word after it), or "".
@@ -2954,192 +2902,69 @@ fn lsp_references(
     return try text_of(ev, try get_field(ev, answer, "text"));
 }
 
-const WhereDef = struct {
-    path: []const u8,
-    def: HitDef,
-    lines: std.ArrayList(i64) = .empty,
-    texts: std.ArrayList([]const u8) = .empty,
-};
-
-/// where{text, path, glob, max}: the hits of a literal text grouped by the definition around
-/// each (grep's expand=definition), the bodies when there are few definitions, then the hits
-/// outside every definition. max: the definitions listed (20 by default).
+// reference: src/cm_lib/tools.odin:972
 fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    // where("text") is where{text="text"}.
     const given = lib.arg(args, 0);
-    const t = try structure_args(
-        c,
+    const fields = try c.named(
         if (given.kind == .string) try wrapped(ev, given, "text", null) else given,
     );
-    const needle = try c.required(t, "text");
+    const needle = try c.required(fields, "text");
     if (needle.kind != .string or needle.n == 0) return c.fail(WHERE_TEXT_ERROR);
-    const max_value = get(ev, t, "max");
-    const limit: usize = if (max_value.kind == .int and max_value.u.i > 0) @intCast(
-        max_value.u.i,
-    ) else WHERE_DEFS_DEFAULT;
-    const path = get(ev, t, "path");
-    const glob = get(ev, t, "glob");
-    const listed = try literal_grep(c, needle, path, glob, WHERE_GREP_LIMIT);
-    if (!has_hit_line(listed)) {
+    const path = get(ev, fields, "path");
+    const listed = try literal_grep(c, needle, path, get(ev, fields, "glob"), WHERE_GREP_LIMIT);
+    const default_path = if (value.truthy(path)) path else try value.str_copy(&ev.o, ev.arena, ".");
+    const hits = try new_list(ev);
+    var count: i64 = 0;
+    var lines = std.mem.splitScalar(u8, listed, '\n');
+    while (lines.next()) |line| {
+        const location = where_location(line) orelse continue;
+        const line_number = if (std.fmt.parseInt(i64, location.digits, 10)) |integer|
+            value.int_value(integer)
+        else |_| blk: {
+            const decimal = std.fmt.parseFloat(f64, location.digits) catch continue;
+            if (!std.math.isFinite(decimal)) continue;
+            break :blk value.float_value(decimal);
+        };
+        const row = try new_table(ev);
+        if (location.path.len == 0) try put(ev, row, "path", default_path) else try put_text(ev, row, "path", location.path);
+        try put(ev, row, "line", line_number);
+        count += 1;
+        try set_at(ev, hits, count, value.table_value(row));
+    }
+    if (count == 0) {
         const out = try new_table(ev);
         try put_text(ev, out, "text", listed);
-        try put(ev, out, "items", value.table_value(try new_list(ev)));
+        try put(ev, out, "items", value.table_value(hits));
         try put(ev, out, "outside", value.table_value(try new_list(ev)));
         return lib.ret1(ev, text_result(ev, out));
     }
-    const plain = try code_grep(c, needle, true, path, glob, WHERE_GREP_LIMIT, .plain);
-    const hits = try code_hits(ev, plain);
-    if (hits.len == 0) {
-        const out = try new_table(ev);
-        try put(ev, out, "text", try get_field(ev, plain, "text"));
-        try put(ev, out, "items", value.table_value(try new_list(ev)));
-        try put(ev, out, "outside", value.table_value(try new_list(ev)));
-        return lib.ret1(ev, text_result(ev, out));
-    }
-    const defs = try hit_defs(
-        ev,
-        try code_grep(c, needle, true, path, glob, WHERE_GREP_LIMIT, .expanded),
-    );
-    var groups: std.ArrayList(WhereDef) = .empty;
-    var outside: std.ArrayList(CodeHit) = .empty;
-    for (hits) |hit| {
-        const text = std.mem.trim(u8, hit.text, " \t");
-        const found = defs.get(try hit_key(ev.arena, hit.path, hit.line));
-        // The definition starts at its first line: a hit in the doc comment above it is outside.
-        const inside: ?HitDef = if (found) |d| (if (hit.line < d.first) null else d) else null;
-        const def = inside orelse {
-            try outside.append(
-                ev.arena,
-                .{ .path = hit.path, .line = hit.line, .col = hit.col, .text = text },
-            );
-            continue;
-        };
-        const group = for (groups.items) |*group| {
-            if (group.def.first == def.first and group.def.last == def.last and std.mem.eql(
-                u8,
-                group.def.name,
-                def.name,
-            ) and std.mem.eql(u8, group.path, hit.path)) break group;
-        } else blk: {
-            try groups.append(ev.arena, .{ .path = hit.path, .def = def });
-            break :blk &groups.items[groups.items.len - 1];
-        };
-        try group.lines.append(ev.arena, hit.line);
-        try group.texts.append(ev.arena, text);
-    }
-    var out_text: std.ArrayList(u8) = .empty;
-    const w = &out_text;
-    const needle_text = try text_of(ev, needle);
-    try w.print(ev.arena, "where {f}: {d} {s} in {d} {s} (tree-sitter)", .{
-        std.json.fmt(needle_text, .{}),                             hits.len,
-        if (hits.len == 1) "hit" else "hits",                       groups.items.len,
-        if (groups.items.len == 1) "definition" else "definitions",
-    });
-    if (outside.items.len > 0) try w.print(ev.arena, ", {d} outside any", .{outside.items.len});
-    try w.append(ev.arena, '\n');
-    const bodies = groups.items.len <= WHERE_BODIES_MAX;
-    for (groups.items, 0..) |group, index| {
-        if (index == limit) {
-            try w.print(
-                ev.arena,
-                "… {d} more definitions (max= or path= narrows; structured=true gives all)\n",
-                .{groups.items.len - index},
-            );
-            break;
-        }
-        try w.print(
-            ev.arena,
-            "{s} ({s}) {s}:{d}-{d}\n",
-            .{ group.def.name, group.def.kind, group.path, group.def.first, group.def.last },
-        );
-        if (bodies) {
-            try w.appendSlice(ev.arena, "  hits at line ");
-            for (group.lines.items, 0..) |line, at_index| try w.print(
-                ev.arena,
-                "{s}{d}",
-                .{ if (at_index > 0) ", " else "", line },
-            );
-            try w.append(ev.arena, '\n');
-            try where_body(c, w, group);
-            continue;
-        }
-        try w.print(ev.arena, "  {s}\n", .{group.def.signature});
-        for (group.lines.items, group.texts.items, 0..) |line, text, at_index| {
-            if (at_index == WHERE_LINES_MAX) {
-                try w.print(ev.arena, "  … {d} more hits\n", .{group.lines.items.len - at_index});
-                break;
-            }
-            try w.print(ev.arena, "  {d}: {s}\n", .{ line, text });
-        }
-    }
-    if (outside.items.len > 0) try w.appendSlice(ev.arena, "outside any definition:\n");
-    for (outside.items, 0..) |hit, index| {
-        if (index == WHERE_OUTSIDE_MAX) {
-            try w.print(ev.arena, "… {d} more\n", .{outside.items.len - index});
-            break;
-        }
-        try w.print(ev.arena, "{s}:{d}: {s}\n", .{ hit.path, hit.line, hit.text });
-    }
-    const items = try new_list(ev);
-    for (groups.items, 1..) |group, n| {
-        const item = try new_table(ev);
-        try put_text(ev, item, "path", group.path);
-        try put_text(ev, item, "name", group.def.name);
-        try put_text(ev, item, "kind", group.def.kind);
-        try put(ev, item, "first", value.int_value(group.def.first));
-        try put(ev, item, "last", value.int_value(group.def.last));
-        try put_text(ev, item, "signature", group.def.signature);
-        const lines = try new_list(ev);
-        for (group.lines.items, 1..) |line, k| try set_at(
-            ev,
-            lines,
-            @intCast(k),
-            value.int_value(line),
-        );
-        try put(ev, item, "lines", value.table_value(lines));
-        try set_at(ev, items, @intCast(n), value.table_value(item));
-    }
-    const outside_list = try new_list(ev);
-    for (outside.items, 1..) |hit, n| {
-        const item = try new_table(ev);
-        try put_text(ev, item, "path", hit.path);
-        try put(ev, item, "line", value.int_value(hit.line));
-        try put_text(ev, item, "text", hit.text);
-        try set_at(ev, outside_list, @intCast(n), value.table_value(item));
-    }
-    const out = try new_table(ev);
-    try put_text(ev, out, "text", std.mem.trimEnd(u8, out_text.items, "\n"));
-    try put(ev, out, "items", value.table_value(items));
-    try put(ev, out, "outside", value.table_value(outside_list));
-    return lib.ret1(ev, text_result(ev, out));
+    const query = try new_table(ev);
+    try put(ev, query, "text", needle);
+    try put(ev, query, "hits", value.table_value(hits));
+    try put(ev, query, "max", get(ev, fields, "max"));
+    const request = try new_table(ev);
+    try put(ev, request, "where", value.table_value(query));
+    const answer = try c.call_tool("code_outline", value.table_value(request), false);
+    const decoded = try json.decode(ev, answer);
+    return lib.ret1(ev, if (is_table(ev, decoded)) text_result(ev, decoded.u.t) else decoded);
 }
 
-/// The numbered lines of one where definition, WHERE_BODY_LINES at most, from one read.
-fn where_body(c: Call, w: *std.ArrayList(u8), group: WhereDef) LuaFailure!void {
-    const ev = c.ev;
-    const count = @min(group.def.last - group.def.first + 1, WHERE_BODY_LINES);
-    if (count < 1) return;
-    const read_args = try new_table(ev);
-    try put_text(ev, read_args, "path", group.path);
-    try put(ev, read_args, "offset", value.int_value(group.def.first));
-    try put(ev, read_args, "limit", value.int_value(count));
-    const found = try c.call_tool("read", value.table_value(read_args), true);
-    if (!value.truthy(try get_field(ev, found, "ok"))) return;
-    const lines = try get_field(ev, found, "lines");
-    if (lines.kind != .table) return;
-    const total = value.raw_len(&ev.o, lines.u.t);
-    var i: i64 = 1;
-    while (i <= total) : (i += 1) {
-        const line: u64 = @intCast(@max(group.def.first + i - 1, 0));
-        try w.print(ev.arena, "{d:>6}\t{s}\n", .{ line, try text_of(ev, at(ev, lines.u.t, i)) });
+const WhereLocation = struct { path: []const u8, digits: []const u8 };
+
+fn where_location(text: []const u8) ?WhereLocation {
+    for (text, 0..) |byte, colon| {
+        if (byte != ':') continue;
+        const start = colon + 1;
+        const end = start + digit_count(text[start..]);
+        if (start < end and end < text.len and text[end] == ':') {
+            if (colon == 0) break;
+            return .{ .path = text[0..colon], .digits = text[start..end] };
+        }
     }
-    const end = group.def.first + total - 1;
-    if (end < group.def.last) try w.print(
-        ev.arena,
-        "  [{d} more lines: read{{path={f}, offset={d}}}]\n",
-        .{ group.def.last - end, std.json.fmt(group.path, .{}), end + 1 },
-    );
+    const end = digit_count(text);
+    if (end == 0 or end == text.len or text[end] != ':') return null;
+    return .{ .path = "", .digits = text[0..end] };
 }
 
 /// NAME of tools.NAME or async.NAME, else the name itself.
@@ -3626,7 +3451,7 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             value.table_value(try new_list(ev)),
         );
     }
-    if (t.kind != .nil) {
+    if (is_table(ev, t)) {
         const named = try c.named(t);
         const paths = get(ev, named, "paths");
         if (paths.kind == .string) {

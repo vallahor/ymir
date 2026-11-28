@@ -71,6 +71,7 @@ const TOOL_NAMES = [_][]const u8{
     "decisions",
     "proc_stack",
     "git_state",
+    "code_outline",
 };
 
 fn effect_of(name: []const u8) catalog_module.Effect {
@@ -706,8 +707,9 @@ fn answer(
         .text = try arena.print("grep result {d}: {s}\nline two", .{ number, args }),
         .details_json = "{\"items\":[],\"truncated\":false}",
     };
-    // The host tool git_state answers with JSON, as its text.
-    if (eql(u8, name, "git_state")) return .{
+    // Reference: native_eval_test.odin:55. These receivers answer with JSON text.
+    const JsonReceiver = enum { git_state, code_outline };
+    if (std.meta.stringToEnum(JsonReceiver, name) != null) return .{
         .text = try arena.print("{{\"text\":\"{s} result {d}\",\"args\":{s},\"items\":[1,2]}}", .{
             name, number, args,
         }),

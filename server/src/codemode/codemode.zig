@@ -2708,7 +2708,13 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     if (fields.kind == .table) {
         form.status_only = value.truthy(value.raw_get_str(&ev.o, fields.u.t, "status_only"));
     }
-    const args_json = try call_args(ev, &tool, fields, &form, dropped);
+    // The check helper forwards a non-table argument unchanged (reference tools.odin:946).
+    const scalar_check = runner.helper_call and given.kind != .nil and given.kind != .table and
+        std.meta.stringToEnum(enum { check }, tool.name) != null;
+    const args_json = if (scalar_check)
+        try ev.arena.dupe(u8, try json.encode(ev, &.{given}))
+    else
+        try call_args(ev, &tool, fields, &form, dropped);
     const target: catalog_module.CallName = .decode(tool.name);
     if (tool.nested_refusal) |why| {
         if (why.len == 0) return eval.throw(ev, "[string \"ymir-prelude\"]:799: attempt to concatenate a nil value (field 'reason')");

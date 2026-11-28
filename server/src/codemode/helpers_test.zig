@@ -41,6 +41,7 @@ const TOOLS = [_]Tool{
     .{ .name = "scout", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
     .{ .name = "check", .description = "", .schema_json = "{}", .effect = .read },
+    .{ .name = "code_outline", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "msg", .description = "", .schema_json = "{}", .effect = .agents },
     .{
         .name = "probe",
@@ -378,16 +379,11 @@ const RULES = [_]Rule{
     },
     .{
         .name = "grep",
-        .has = "\"expand\":\"none\",\"limit\":2000,\"literal\":true,\"path\":",
-        .text = "a.zig:1:x",
-    },
-    .{
-        .name = "grep",
         .has = "\"expand\":\"none\",\"limit\":5000,\"literal\":true,\"path\":",
         .text = "a.zig:1:x",
     },
     .{ .name = "grep", .has = "near", .text = "5:x\n30:y" },
-    .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
+    .{ .name = "grep", .has = "\"pattern\":\"none\"", .text = "No matches", .details = "{\"items\":[]}" },
     .{ .name = "grep", .has = "\\\\bfoo\\\\b", .text = "No matches", .details = "{\"items\":[]}" },
     .{
         .name = "read",
@@ -503,66 +499,33 @@ const RULES = [_]Rule{
             "S.go();\"},{\"path\":\"b.zig\",\"line\":1,\"col\":11,\"text\":\"const x = " ++
             "go;\"}],\"truncated\":false}",
     },
-    // where{text='dok'}: a hit in the doc comment above dok_it and one in its body.
+    .{ .name = "grep", .has = "\"pattern\":\"dok\"", .text = "a.odin:3:// dok\na.odin:5:dok" },
+    .{ .name = "grep", .has = "\"pattern\":\"four\"", .text = "a.zig:2:four\na.zig:4:four\na.zig:6:four\na.zig:8:four" },
+    .{ .name = "grep", .has = "\"limit\":2000", .text = "a.zig:6:go\na.zig:7:go\nb.zig:1:go" },
     .{
-        .name = "grep",
-        .has = "definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"dok\"",
-        .details = "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":4,\"text\":" ++
-            "\"// dok\",\"def\":{\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4,\"last\":6,\"signature\"" ++
-            ":\"dok_it :: proc()\"}},{\"path\":\"a.odin\",\"line\":5,\"col\":2,\"text\":\"\\tdok" ++
-            "\",\"def\":{\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4,\"last\":6,\"sig" ++
-            "nature\":\"dok_it :: proc()\"}}],\"outside\":[]}",
+        .name = "code_outline",
+        .has = "\"text\":\"dok\"",
+        .text = "{\"items\":[{\"path\":\"a.odin\",\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4," ++
+            "\"last\":6,\"signature\":\"dok_it :: proc()\",\"lines\":[5]}],\"outside\":[{\"path\":\"a.odin\"," ++
+            "\"line\":3,\"text\":\"// dok\"}],\"text\":\"where \\\"dok\\\": 2 hits in 1 definition " ++
+            "(tree-sitter), 1 outside any\"}",
     },
     .{
-        .name = "grep",
-        .has = "\"pattern\":\"dok\"",
-        .details = "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":4,\"text\":\"// dok\"}," ++
-            "{\"path\":\"a.odin\",\"line\":5,\"col\":2,\"text\":\"\\tdok\"}]}",
-    },
-    // where{text='four', max=2}: four definitions, one hit each.
-    .{ .name = "grep", .has = "definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pat" ++
-        "tern\":\"four\"", .details = "{\"items\":[" ++
-        "{\"path\":\"a.zig\",\"line\":2,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f1\",\"k" ++
-        "ind\":\"function\",\"first\":1,\"last\":2,\"signature\":\"fn f1() void\"}}," ++
-        "{\"path\":\"a.zig\",\"line\":4,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f2\",\"k" ++
-        "ind\":\"function\",\"first\":3,\"last\":4,\"signature\":\"fn f2() void\"}}," ++
-        "{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f3\",\"k" ++
-        "ind\":\"function\",\"first\":5,\"last\":6,\"signature\":\"fn f3() void\"}}," ++
-        "{\"path\":\"a.zig\",\"line\":8,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f4\",\"k" ++
-        "ind\":\"function\",\"first\":7,\"last\":8,\"signature\":\"fn f4() " ++
-        "void\"}}],\"outside\":[]}" },
-    .{
-        .name = "grep",
-        .has = "\"pattern\":\"four\"",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":5,\"text\":\"    four\"}," ++
-            "{\"path\":\"a.zig\",\"line\":4,\"col\":5,\"text\":\"    four\"}," ++
-            "{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    four\"}," ++
-            "{\"path\":\"a.zig\",\"line\":8,\"col\":5,\"text\":\"    four\"}]}",
-    },
-    // where{text='go'}: two hits in alpha, one outside.
-    .{
-        .name = "grep",
-        .has = "\"expand\":\"definition\",\"limit\":2000",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    " ++
-            "go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"" ++
-            "signature\":\"fn alpha() " ++
-            "void\"}},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\",\"def\":{\"name\"" ++
-            ":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() " ++
-            "void\"}}],\"outside\":[\"b.zig:1:go\"],\"truncated\":false}",
+        .name = "code_outline",
+        .has = "\"text\":\"four\"",
+        .text = "{\"text\":\"where \\\"four\\\": 4 hits in 4 definitions (tree-sitter)\\nf1 (function) " ++
+            "a.zig:1-2\\n  fn f1() void\\n  2: four\\nf2 (function) a.zig:3-4\\n  fn f2() " ++
+            "void\\n  4: four\\n… 2 more definitions (max= or path= narrows; " ++
+            "structured=true gives all)\"}",
     },
     .{
-        .name = "grep",
-        .has = "\"limit\":2000",
-        .text = "3 hits",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    go();\"}" ++
-            ",{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\"}," ++
-            "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"truncated\":false}",
-    },
-    .{
-        .name = "read",
-        .has = "\"limit\":3,\"offset\":5",
-        .details = "{\"path\":\"a.zig\",\"first\":5,\"last\":7,\"total\":7,\"lines\":[\"fn " ++
-            "alpha() void {\",\"    go();\",\"go\"]}",
+        .name = "code_outline",
+        .has = "\"text\":\"go\"",
+        .text = "{\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5," ++
+            "\"last\":7,\"signature\":\"fn alpha() void\",\"lines\":[6,7]}],\"outside\":[{\"path\":\"b.zig\"," ++
+            "\"line\":1,\"text\":\"go\"}],\"text\":\"where \\\"go\\\": 3 hits in 1 definition (tree-sitter), " ++
+            "1 outside any\\nalpha (function) a.zig:5-7\\n  hits at line 6, 7\\n     5\\tfn alpha() " ++
+            "void {\\n     6\\t    go();\\n     7\\tgo\\noutside any definition:\\nb.zig:1: go\"}",
     },
     // The outcome pieces on a check: p.txt is clean, src/a.txt names a failure at line 12.
     .{
@@ -2112,10 +2075,8 @@ test "codemode helpers: where groups the hits by their definitions, bodies when 
                 "{\n     6\t    go();\n     7\tgo\noutside any definition:\nb.zig:1: go|1 " ++
                 "function 1",
             .calls = "grep {\"expand\":\"none\",\"limit\":2000,\"literal\":true,\"path\":\".\"," ++
-                "\"pattern\":\"go\"}\ngrep " ++
-                "{\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\ngrep " ++
-                "{\"expand\":\"definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pat" ++
-                "tern\":\"go\"}\nread {\"limit\":3,\"offset\":5,\"path\":\"a.zig\"}\n",
+                "\"pattern\":\"go\"}\ncode_outline {\"where\":{\"hits\":[{\"line\":6,\"path\":\"a.zig\"}," ++
+                "{\"line\":7,\"path\":\"a.zig\"},{\"line\":1,\"path\":\"b.zig\"}],\"text\":\"go\"}}\n",
         },
         // A hit in the doc comment above a definition is outside it.
         .{
@@ -2497,14 +2458,14 @@ test "codemode helpers: check runs the check tool, the others say they are not a
             .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
         },
         .{
-            .source = "return select(2, pcall(check, 5))",
-            .text = "check{...}: give a table with fields paths",
-            .calls = "",
+            .source = "return select(2, check(5))",
+            .text = CHECK_MISS ++ "check 5",
+            .calls = "check 5\n",
         },
         .{
-            .source = "return select(2, pcall(check, true))",
-            .text = "check{...}: give a table with fields paths",
-            .calls = "",
+            .source = "return select(2, check(true))",
+            .text = CHECK_MISS ++ "check true",
+            .calls = "check true\n",
         },
         .{
             .source = "return select(2, pcall(tests, {}))",
