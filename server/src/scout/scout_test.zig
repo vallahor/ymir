@@ -1522,6 +1522,7 @@ test "scout tool: readable output bound" {
     try testing.expectEqualStrings("scout packet exceeds output bound; narrow queries", result.text);
 }
 
+// no reference test: contract and tool catalog tests; no symbols plus recall
 test "scout tool: codemode calls scout through the scout catalog, text and structured" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

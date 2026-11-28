@@ -1952,6 +1952,7 @@ test "codemode helpers: outline accepts a path and sends kinds to read" {
     });
 }
 
+// no reference test: code_outline_test refs; no per-file totals fixture
 test "codemode helpers: refs lists each use with its kind and definition, and sums them per file" {
     try expect_cases(&.{
         .{
@@ -2057,6 +2058,7 @@ test "codemode helpers: refs reports unavailable scans when no hit file parses" 
     });
 }
 
+// no reference test: refs_test and code_outline_test; no 2000-row cap test
 test "codemode helpers: refs keeps at most 2000 rows per file" {
     try expect_cases(&.{
         .{
@@ -2092,6 +2094,7 @@ test "codemode helpers: a refs definition row has no symbol" {
     });
 }
 
+// no reference test: code_outline_test where; no Zig fixture or call trace
 test "codemode helpers: where groups the hits by their definitions, bodies when few" {
     try expect_cases(&.{
         .{
@@ -2457,6 +2460,7 @@ test "library roots: signature shows exact suffixes without changing contracts" 
 /// check's false that no outcome field read: the last printed text, before the returned value.
 const CHECK_MISS = "[outcome] line 1: check failed (expected ok)\n\n[returned]\n";
 
+// no reference test: cm_lua_test check and test_run_test; no combined case
 test "codemode helpers: check runs the check tool, the others say they are not available" {
     try expect_cases(&.{
         .{

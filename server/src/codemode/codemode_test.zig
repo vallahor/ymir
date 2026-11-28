@@ -1024,6 +1024,7 @@ test "codemode: a plain failure raises, pcall catches it, the report names the t
     , r.result.text);
 }
 
+// no reference test: cm_lua_bash_data_test and stream_test; no combined case
 test "codemode: a failed structured call raises its tool error; a structured bash keeps its exit" {
     var r: Run = .init();
     defer r.deinit();
@@ -1088,6 +1089,7 @@ test "codemode: bash validates its completion before it gives the script a run" 
     }
 }
 
+// no reference test: cm_lua_test unknown-field cases; no failed read with a note
 test "codemode: failed calls include the note for an ignored field" {
     var r: Run = .init();
     defer r.deinit();
@@ -1541,6 +1543,7 @@ test "codemode: nested script call: the observer sees each call start and end, n
     );
 }
 
+// no reference test: native_eval structured grep tests; no observer wire check
 test "codemode: a structured grep's item shows the wire details, the script its items" {
     var r: Run = .init();
     defer r.deinit();
@@ -2117,6 +2120,7 @@ test "codemode agent tool: the spill file of a cut result is open to its owner o
     try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
 }
 
+// no reference test: cm_lua_helpers_test replace_all; no raw call trace
 test "codemode: replace_all finds, reads raw and writes through the catalog; read_all gives the bytes" {
     var r: Run = .init();
     defer r.deinit();
@@ -2325,6 +2329,7 @@ test "codemode stream on: a write runs before the arguments end, once" {
     try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
 }
 
+// no reference test: cm_stream_test and cm_prefetch_test; no delayed observer
 test "codemode stream on: the calls that ran while the arguments streamed reach the observer at the call's end" {
     var r: Run = .init();
     defer r.deinit();
