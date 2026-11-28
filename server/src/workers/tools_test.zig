@@ -210,6 +210,7 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     try testing.expectEqual(run_module.State.running, run.state);
 }
 
+// no reference test: git grep -inE 'first two mail|mail numbers' a0301b53d -- '*_test.odin'
 test "workers requests: start leaves the first two mail numbers for the worker and its end" {
     var rig: Rig = undefined;
     try rig.init();
