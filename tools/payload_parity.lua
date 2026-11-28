@@ -235,6 +235,22 @@ local function snip(s, at)
   return (s:sub(from, from + SNIP - 1):gsub('\r', '\\r'):gsub('\n', '\\n'))
 end
 
+-- The byte change from approved wording must also explain the HTTP length change.
+local function approved_length(ref, zig, x, y, approved)
+  local old = x:match('^Content%-Length: (%d+)$')
+  local new = y:match('^Content%-Length: (%d+)$')
+  if not old or not new then return false end
+  local delta = 0
+  for _, a in ipairs(approved) do
+    if a.pattern and a.content_length then
+      local ref_bytes = #ref.body - #re.gsub(ref.body, a.pattern, '')
+      local zig_bytes = #zig.body - #re.gsub(zig.body, a.pattern, '')
+      delta = delta + (zig_bytes - ref_bytes)
+    end
+  end
+  return delta ~= 0 and tonumber(new) - tonumber(old) == delta
+end
+
 -- The differing parts of two requests: {name, ref, zig} with SNIP bytes from 20 before the first differing byte.
 local function compare(ref, zig, approved)
   local a, b = request_parts(ref), request_parts(zig)
@@ -250,7 +266,8 @@ local function compare(ref, zig, approved)
     if x ~= y then
       raw = true
       local ax, ay = approve(x, approved), approve(y, approved)
-      if ax ~= ay then
+      local length_ok = name == 'header content-length' and approved_length(ref, zig, x, y, approved)
+      if ax ~= ay and not length_ok then
         local at = first_diff(ax, ay)
         out[#out + 1] = {name = name, ref = snip(ax, at), zig = snip(ay, at)}
       end

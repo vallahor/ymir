@@ -94,7 +94,12 @@ const HEAD_SEARCH =
     "regex (RE2-like: \\d \\w \\b (?:...); no lookaround or backreferences); string.* take " ++
     "Lua patterns (%d %w %s); fmt is string.format. No io, os, require or setmetatable. " ++
     "Also string.lines(s), json.encode, store(key,value), load(key).\n" ++
-    \\  Lua, not JS/Python/Go: not x, a ~= b, if c then ... elseif d then ... end, for _,v in ipairs(t) do ... end, for l in string.lines(s) do (one value per line), x = x + 1 (no +=), #t is a length, .. joins text (tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), local a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(f(x)).text.
+    "  Lua, not JS/Python/Go: not x, a ~= b, if c then ... elseif d then ... end, " ++
+    "for _,v in ipairs(t) do ... end, for l in string.lines(s) do (one value per line), " ++
+    "x = x + 1 (no +=), #t is a length, .. joins text (+ is only for numbers; " ++
+    "tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), " ++
+    "local a, b = f(). A field of a result goes inside the call: text(f(x).text), " ++
+    "never text(f(x)).text.\n" ++
     \\Helpers ("-> a, b": several values, not a table): pick, read_lines, around, outline, region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_for, procs; me(), parent(), children(), siblings(); db (read-only SELECT: project, session, planner, a run id), transcript{id}.
 ;
 /// The head with every optional line and the parallel-calls clause.
@@ -338,6 +343,16 @@ fn expect_form(options: Options, expected: []const u8) !void {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     try testing.expectEqualStrings(expected, try build(state.allocator(), options));
+}
+
+// no reference test: git grep -n -F '+ is only for numbers' a0301b53d -- '*test*'
+test "codemode description: plus is only for numbers" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const description = try build(state.allocator(), .{ .form = .main });
+    const hint = "#t is a length, .. joins text (+ is only for numbers; " ++
+        "tostring(v) for a boolean or nil)";
+    try testing.expect(std.mem.find(u8, description, hint) != null);
 }
 
 // Reconstruct these snapshots from the catalog at a0301b53d, not from build().

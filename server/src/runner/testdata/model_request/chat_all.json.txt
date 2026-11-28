@@ -130,8 +130,9 @@ or backreferences); string.* take Lua patterns (%d %w %s); fmt is string.format.
 ire or setmetatable. Also string.lines(s), json.encode, store(key,value), load(key).\n  Lua, not
  JS/Python/Go: not x, a ~= b, if c then ... elseif d then ... end, for _,v in ipairs(t) do ... e
 nd, for l in string.lines(s) do (one value per line), x = x + 1 (no +=), #t is a length, .. join
-s text (tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), 
-local a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(f(x)).te
+s text (+ is only for numbers;
+ tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::),
+ local a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(f(x)).te
 xt.\nHelpers (\"-> a, b\": several values, not a table): pick, read_lines, around, outline, regi
 on, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_for, procs
 ; me(), parent(), children(), siblings(); db (read-only SELECT: project, session, planner, a run
