@@ -7820,6 +7820,8 @@ test "harness files: fff covers a search only when it indexes the walked files a
 }
 
 test "harness files: a cancel and the deadline stop grep and find" {
+    // reference: src/harness/search_cancel_test.odin:54 (pre-canceled grep).
+    // Exact grep text: src/harness/search.odin:346. Find and the clock deadline are Zig checks.
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
