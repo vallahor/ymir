@@ -912,7 +912,44 @@ const AgentTools = struct {
                 return .{ .text = outcome.text, .is_error = outcome.is_error };
             }
         }
-        return agent_tools.inner.run(arena, call, stop);
+        const result = agent_tools.inner.run(arena, call, stop);
+        const kind = harness_catalog.kind_of(call.name) orelse return result;
+        const session: *SessionCatalog = @fieldParentPtr("agent_tools", agent_tools);
+        switch (kind) {
+            .bash => invalidate_bash_changes(session, arena, result.details) catch |err|
+                std.log.warn("lsp: could not invalidate bash changes: {t}", .{err}),
+            .read => if (!result.is_error and call.mention_source_left == null) {
+                session.check_catalog.read_completed(arena, call.args_json) catch |err|
+                    std.log.warn("check: could not clear the format note: {t}", .{err});
+            },
+            .edit, .write, .grep, .find, .ls => {},
+        }
+        return result;
+    }
+
+    fn invalidate_bash_changes(
+        session: *SessionCatalog,
+        arena: Allocator,
+        details: []const u8,
+    ) Allocator.Error!void {
+        // Use native command facts, not a [changed: ...] line printed by the command.
+        const details_bytes_max = 128 << 20;
+        if (details.len == 0 or details.len > details_bytes_max) return;
+        const Facts = struct { files: []const []const u8 = &.{} };
+        const facts = std.json.parseFromSliceLeaky(Facts, arena, details, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        if (facts.files.len == 0) return;
+        const io = session.io;
+        const workspace = session.client.options.workspace;
+        const changed_files = @import("../harness/changed_files.zig");
+        const root = try changed_files.git_root(arena, io, workspace);
+        session.check_catalog.check_mutex.lockUncancelable(io);
+        defer session.check_catalog.check_mutex.unlock(io);
+        try session.client.invalidate_opened(arena, root orelse workspace, facts.files);
     }
 
     /// The tools that `run` sends on itself; another name goes to the plugins or the harness.
@@ -4656,7 +4693,13 @@ const ReferenceProject = struct {
     session: SessionCatalog,
     stop: std.atomic.Value(bool) = .init(false),
 
-    fn init(project: *ReferenceProject, mode: @import("../policy/layers.zig").Mode) !void {
+    const Mode = @import("../policy/layers.zig").Mode;
+
+    fn init(project: *ReferenceProject, mode: Mode) !void {
+        return project.init_at(mode, "");
+    }
+
+    fn init_at(project: *ReferenceProject, mode: Mode, subdir: []const u8) !void {
         const gpa = testing.allocator;
         const io = testing.io;
         project.memory = .init(gpa);
@@ -4667,8 +4710,9 @@ const ReferenceProject = struct {
         // Keep missing-file guesses inside this synthetic tree, not the build checkout.
         try project.fixture.dir.createDirPath(io, ".git");
         try project.fixture.dir.createDirPath(io, "home");
-        try project.fixture.dir.createDirPath(io, "repo");
-        const root = try project.fixture.dir.realPathFileAlloc(io, "repo", arena);
+        const folder = try std.fs.path.join(arena, &.{ "repo", subdir });
+        try project.fixture.dir.createDirPath(io, folder);
+        const root = try project.fixture.dir.realPathFileAlloc(io, folder, arena);
         const home = try project.fixture.dir.realPathFileAlloc(io, "home", arena);
         const spill = try std.fs.path.join(arena, &.{ home, "spill" });
         const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
@@ -4723,7 +4767,7 @@ const ReferenceProject = struct {
         coordination: ?*Coordination,
     ) !void {
         const arena = project.memory.allocator();
-        const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
+        const root = project.harness.context.root;
         const home = try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena);
         var config: checks_config.Config = .{};
         const checks_path = try std.fs.path.join(arena, &.{ root, ".ymir/checks.json" });
@@ -5959,6 +6003,173 @@ test "codemode reference: real OLS definition after edit" {
         try project.run("real-ols-fresh", code, false),
         "real-ols-fresh-definition",
     );
+}
+
+// reference: src/agent_core/code_test.odin:15
+test "reference: bash changes from below the repository root close the open document" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init_at(.auto, "sub");
+    defer project.deinit();
+    const io = testing.io;
+    const arena = project.memory.allocator();
+    const path_env = try testing.environ.getAlloc(arena, "PATH");
+    const config = @import("../lsp/config.zig");
+    if (try config.find_program(arena, io, path_env, "ols") == null) return error.SkipZigTest;
+    try project.write("target.odin", "package sample\nhelper :: proc() {}\n");
+    // A real index lets native bash report the deletion instead of fabricating a trailer.
+    const init = "{\"command\":\"git -C .. init -q && git -C .. add -- target.odin\"}";
+    const setup = project.harness.run(arena, .bash, init, false, &project.stop, .direct);
+    errdefer std.debug.print("Git fixture: {s}\n", .{setup.text});
+    try testing.expect(!setup.failed);
+    const table = try languages.merge(arena, &.{languages.DEFAULT_JSON});
+    try project.start_with(.{ .path = path_env }, null, null);
+    defer project.session.deinit();
+    project.session.set_table(&table);
+    const tools = project.session.tools();
+    const nav = tools.run(arena, .{
+        .id = "c0",
+        .name = "lsp",
+        .args_json = "{\"action\":\"symbols\",\"path\":\"../target.odin\"}",
+    }, &project.stop);
+    errdefer std.debug.print("Symbols: {s}\n", .{nav.text});
+    try testing.expect(!nav.is_error);
+    const sessions = project.session.client.sessions.items;
+    try testing.expect(sessions.len > 0);
+    const path = try project.fixture.dir.realPathFileAlloc(io, "repo/target.odin", arena);
+    const uri = try lsp_client.uri_of(arena, path);
+    try testing.expect(sessions[0].docs.items.len > 0);
+    try testing.expectEqualStrings(uri, sessions[0].docs.items[0].uri);
+    const bash = tools.run(arena, .{
+        .id = "c1",
+        .name = "bash",
+        .args_json = "{\"command\":\"rm ../target.odin\"}",
+    }, &project.stop);
+    errdefer std.debug.print("Bash: {s}\n{s}\n", .{ bash.text, bash.details });
+    try testing.expect(!bash.is_error);
+    try testing.expect(std.mem.find(u8, bash.text, "[changed: target.odin]") != null);
+    const after = project.session.client.sessions.items;
+    try testing.expect(after.len > 0);
+    for (after[0].docs.items) |doc| try testing.expect(!std.mem.eql(u8, uri, doc.uri));
+}
+
+// reference: src/agent_core/code_test.odin:44
+test "reference: a read clears its format note during a running check" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const io = testing.io;
+    const arena = project.memory.allocator();
+    try project.write("a.go", "package a\nvar b=1\n");
+    try project.write("busy.txt", "busy\n");
+    try project.write("gofmt", "#!/bin/sh\nprintf 'package a\\nvar b = 1\\n'\n");
+    try project.write("busy.sh",
+        \\: > ready
+        \\for ignored in 1 2 3 4 5 6 7 8 9 10; do
+        \\  for tick in 1 2 3 4 5 6 7 8 9 10; do
+        \\    [ ! -f release ] || exit 0
+        \\    /bin/sleep 0.1
+        \\  done
+        \\done
+        \\exit 1
+    );
+    const chmod = "{\"command\":\"chmod 700 gofmt\"}";
+    const setup = project.harness.run(arena, .bash, chmod, false, &project.stop, .direct);
+    try testing.expect(!setup.failed);
+    const path = try project.fixture.dir.realPathFileAlloc(io, "repo/gofmt", arena);
+    const config = try std.json.Stringify.valueAlloc(arena, .{ .checks = .{
+        .{
+            .id = "go",
+            .include = .{"*.go"},
+            .run = .{"/usr/bin/true"},
+            .format = .{path},
+            .format_on = true,
+            .per = "file",
+        },
+        .{
+            .id = "busy",
+            .include = .{"busy.txt"},
+            .run = .{ "/bin/sh", "busy.sh" },
+            .per = "file",
+        },
+    } }, .{});
+    try project.write(".ymir/checks.json", config);
+    try project.start();
+    defer project.session.deinit();
+    const tools = project.session.tools();
+    const formatted = tools.run(arena, .{
+        .id = "c0",
+        .name = "check",
+        .args_json = "{\"paths\":[\"a.go\"]}",
+    }, &project.stop);
+    errdefer std.debug.print("Formatter check: {s}\n", .{formatted.text});
+    try testing.expect(!formatted.is_error);
+    try testing.expectEqualStrings("package a\nvar b = 1\n", try project.read("a.go"));
+    try testing.expectEqual(1, project.session.check_catalog.notes.count());
+
+    var busy_memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer busy_memory.deinit();
+    var busy_done: Io.Event = .unset;
+    var busy = try io.concurrent(reference_tool_until, .{
+        tools,         busy_memory.allocator(),
+        tools_module.Call{
+            .id = "c1",
+            .name = "check",
+            .args_json = "{\"paths\":[\"busy.txt\"]}",
+        },
+        &project.stop, &busy_done,
+    });
+    defer _ = busy.await(io);
+    defer project.stop.store(true, .release);
+    const ready_ticks_max = 100;
+    for (0..ready_ticks_max) |_| {
+        if (project.fixture.dir.access(io, "repo/ready", .{})) |_| break else |err| switch (err) {
+            error.FileNotFound => try io.sleep(.fromMilliseconds(50), .awake),
+            else => return err,
+        }
+    } else return error.CheckDidNotStart;
+
+    var read_memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer read_memory.deinit();
+    var read_done: Io.Event = .unset;
+    var read_call = try io.concurrent(reference_tool_until, .{
+        tools,         read_memory.allocator(),
+        tools_module.Call{
+            .id = "c2",
+            .name = "read",
+            .args_json = "{\"path\":\"a.go\"}",
+        },
+        &project.stop, &read_done,
+    });
+    defer _ = read_call.await(io);
+    const READ_TIMEOUT_S = 2;
+    const finished = read_done.waitTimeout(io, .{ .duration = .{
+        .raw = .fromSeconds(READ_TIMEOUT_S),
+        .clock = .awake,
+    } });
+    const ran_while_busy = !busy_done.isSet();
+    try project.write("release", "");
+    const read = read_call.await(io);
+    const checked = busy.await(io);
+    try finished;
+    try testing.expect(ran_while_busy);
+    try testing.expect(!checked.is_error);
+    try testing.expect(!read.is_error);
+    errdefer std.debug.print("Read: {s}\n", .{read.text});
+    try testing.expect(std.mem.find(u8, read.text, "1\tpackage a\n") != null);
+    try testing.expectEqual(0, project.session.check_catalog.notes.count());
+}
+
+fn reference_tool_until(
+    tools: Tools,
+    arena: Allocator,
+    call: tools_module.Call,
+    stop: *const std.atomic.Value(bool),
+    event: *Io.Event,
+) tools_module.Result {
+    defer event.set(testing.io);
+    return tools.run(arena, call, stop);
 }
 
 // reference: src/agent_core/codemode_test.odin:93

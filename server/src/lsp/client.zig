@@ -285,6 +285,63 @@ pub const Client = struct {
         return .{ .options = options };
     }
 
+    /// Invalidate reported writes without opening or reading a new path. A later request
+    /// reopens a changed document with its current text through normal navigation admission.
+    pub fn invalidate_opened(
+        client: *Client,
+        arena: Allocator,
+        root: []const u8,
+        paths: []const []const u8,
+    ) Allocator.Error!void {
+        const io = client.options.io;
+        client.mutex.lockUncancelable(io);
+        defer client.mutex.unlock(io);
+        if (client.sessions.items.len == 0) return;
+        const deadline = client.options.clock.monotonic_ns() +| client.options.write_ns;
+        var scratch: std.heap.ArenaAllocator = .init(arena);
+        defer scratch.deinit();
+        for (paths) |path| {
+            _ = scratch.reset(.retain_capacity);
+            const temp = scratch.allocator();
+            const absolute = try std.fs.path.resolveAlloc(temp, &.{ root, path });
+            const uri = try uri_of(temp, absolute);
+            // Walk backwards so that dropping a broken server cannot move a preceding one.
+            var index = client.sessions.items.len;
+            while (index > 0) {
+                index -= 1;
+                try client.close_opened(temp, index, uri, deadline);
+            }
+        }
+    }
+
+    fn close_opened(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        uri: []const u8,
+        deadline: u64,
+    ) Allocator.Error!void {
+        const docs = &client.sessions.items[index].docs;
+        for (docs.items, 0..) |doc, position| {
+            if (!std.mem.eql(u8, doc.uri, uri)) continue;
+            const params = try arena.print(
+                "{{\"textDocument\":{{\"uri\":{f}}}}}",
+                .{json_string(uri)},
+            );
+            client.notify(arena, index, "textDocument/didClose", params, deadline) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        client.drop(index);
+                        return;
+                    },
+                };
+            var removed = docs.orderedRemove(position);
+            removed.deinit(client.options.gpa);
+            return;
+        }
+    }
+
     /// Frees every server. No call may be open.
     pub fn deinit(client: *Client) void {
         for (client.sessions.items) |*session| {
