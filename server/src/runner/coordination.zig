@@ -8143,6 +8143,7 @@ test "runner coordination: an awaited child's report nudge does not end the wait
 
     _ = try db_module.mail_send(coordination.db, .{
         .event_kind = .notice,
+        .priority = .interrupt,
         .sender = db_module.SENDER_YMIR,
         .recipient = "sup:s1",
         .text = "An unrelated host notice",
@@ -8153,6 +8154,7 @@ test "runner coordination: an awaited child's report nudge does not end the wait
 }
 
 // reference: src/agent_core/workers_test.odin:560
+// reference: src/agent_core/workers_test.odin:662
 test "runner coordination: mail that ends a wait names itself; plain sends do not end it" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -8173,7 +8175,7 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
     defer arena.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
     const args = "{\"ids\":[\"yw_child\"],\"seconds\":0}";
-    // A plain send from a sibling and the awaited run's own end do not end the wait.
+    // A plain send and an unrelated child end do not interrupt the wait.
     _ = try db_module.mail_send(coordination.db, .{
         .event_kind = .message,
         .sender = "yw_other",
@@ -8183,10 +8185,10 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
     _ = try db_module.mail_send(coordination.db, .{
         .event_kind = .child_end,
         .priority = .first,
-        .child_end = .{ .run = "yw_child", .status = .pass, .exit = 0 },
+        .child_end = .{ .run = "yw_other", .status = .pass, .exit = 0 },
         .sender = db_module.SENDER_YMIR,
         .recipient = "yw_wait",
-        .text = "[ymir_worker completed] **worker** (runId `yw_child`, exit 0)",
+        .text = "[ymir_worker completed] **worker** (runId `yw_other`, exit 0)",
     }, 1);
     const quiet = try coordination.wait_helper(arena.allocator(), args, &stop);
     try testing.expect(!quiet.failed);
@@ -8507,6 +8509,29 @@ test "runner coordination: wait{mail=true} takes all the unread mail; a host not
         .{second},
     );
     try testing.expectEqualStrings(expected, waited.text);
+}
+
+// reference: src/agent_core/workers_test.odin:245
+test "typed worker wait: mail timeout keeps the exact reference bytes" {
+    var clock: clock_module.SystemClock = .init(testing.io);
+    var coordination: Coordination = undefined;
+    try coordination.open(testing.allocator, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_wait", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try coordination.wait_helper(
+        memory.allocator(),
+        "{\"mail\":true,\"seconds\":0.001}",
+        &stop,
+    );
+    try testing.expect(!result.failed);
+    try testing.expectEqualStrings("No mail after 0 s.", result.text);
+    try testing.expectEqualStrings("{\"outcome\":\"timeout\"}", result.details_json);
 }
 
 test "worker status: the run's line, next, cleanup and worktree; a wait that times out says so" {

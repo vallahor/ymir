@@ -8144,7 +8144,11 @@ const CoordinationRig = struct {
         rig.tmp.cleanup();
     }
 
-    const Output = struct { text: []const u8, failed: bool };
+    const Output = struct {
+        text: []const u8,
+        failed: bool,
+        worker_calls: u32 = 0,
+    };
 
     /// Runs `script` as the model's one codemode call; its result lives in the rig's arena.
     fn run(rig: *CoordinationRig, script: []const u8) !Output {
@@ -8283,6 +8287,7 @@ const CoordinationRig = struct {
         try agent.select_model("fake/m");
         try agent.prompt(.{ .text = "go" });
         var ended: u32 = 0;
+        var worker_calls: u32 = 0;
         var waited: u32 = 0;
         while (waited < 30_000) {
             const next = agent.next() orelse break;
@@ -8291,14 +8296,19 @@ const CoordinationRig = struct {
                     waited += 1;
                     try io.sleep(.fromMilliseconds(1), .awake);
                 },
+                .tool_start => |start| {
+                    if (start.parent.len > 0 and !start.pending and
+                        std.mem.eql(u8, start.name, "worker")) worker_calls += 1;
+                },
                 .tool_end => |end| {
-                    // Only count the script results, not its nested tool results.
                     if (std.mem.findScalar(u8, end.call_id, '/') != null) continue;
                     if (ended == output.len) return error.UnexpectedToolEnd;
                     output[ended] = .{
                         .text = try own_result(arena, end.output),
                         .failed = end.is_error,
+                        .worker_calls = worker_calls,
                     };
+                    worker_calls = 0;
                     ended += 1;
                 },
                 .done, .failure => break,
@@ -9173,6 +9183,56 @@ test "runner process: native worker and msg report intent and field errors" {
     try testing.expect(!output.failed);
 }
 
+// no reference test: git grep -nE 'typed waits|named reviewer|pending fingerprint|remaining_ms'
+// a0301b53d -- src/agent_core/workers_test.odin
+test "typed worker wait: a named end has typed data and keeps two nested calls" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const db = rig.coordination.db;
+    try worker_db.run_put(db, gpa, &.{
+        .id = "yw_first",
+        .parent = "yw_1",
+        .state = .running,
+    }, "s_1", null);
+    try worker_db.run_put(db, gpa, &.{
+        .id = "yw_review",
+        .name = "reviewer",
+        .parent = "yw_1",
+        .state = .running,
+    }, "s_1", null);
+    _ = try worker_db.mail_send(db, .{
+        .event_kind = .child_end,
+        .priority = .first,
+        .sender = worker_db.SENDER_YMIR,
+        .recipient = "yw_1",
+        .text = "Misleading prose: pass, exit 0, verdict approve.",
+        .child_end = .{
+            .run = "yw_review",
+            .status = .blocked,
+            .exit = 7,
+            .tip = "abc",
+            .verdict = .changes,
+        },
+    }, 1);
+    const output = try rig.run(
+        \\local w = wait{ids={'yw_first', 'reviewer'}, seconds=0}
+        \\assert(w.woke == true and w.matched == true and w.status == 'blocked', json.encode(w))
+        \\assert(w.remaining_ms == 0 and #w.events == 1, json.encode(w))
+        \\local e = w.events[1]
+        \\assert(e.kind == 'child_end' and e.run == 'yw_review' and e.status == 'blocked')
+        \\assert(e.exit == 7 and e.tip == 'abc' and e.verdict == 'changes')
+        \\return 'typed end'
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    try testing.expectEqual(2, output.worker_calls);
+    const expected = "typed end" ++ comptime trace_tail(1, "  1,wait,ok,-");
+    try testing.expectEqualStrings(expected, output.text);
+}
+
 test "runner process: native worker wait failures name the worker tool" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -9468,7 +9528,13 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     );
     _ = try worker_db.mail_send(
         db,
-        .{ .event_kind = .message, .sender = "sup:s_1", .recipient = "yw_1", .text = "stop" },
+        .{
+            .event_kind = .message,
+            .priority = .interrupt,
+            .sender = "sup:s_1",
+            .recipient = "yw_1",
+            .text = "stop",
+        },
         1,
     );
 
