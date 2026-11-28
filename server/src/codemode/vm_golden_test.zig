@@ -72,6 +72,8 @@ const TOOL_NAMES = [_][]const u8{
     "proc_stack",
     "git_state",
     "code_outline",
+    "search_index",
+    "lesson_store",
 };
 
 fn effect_of(name: []const u8) catalog_module.Effect {
@@ -507,18 +509,6 @@ fn answer(
     files: ?std.json.Value,
 ) Allocator.Error!Result {
     const eql = std.mem.eql;
-    if (eql(u8, name, "proc_stack")) {
-        // No pid of the golden is a process of this test.
-        const colon = std.mem.findScalar(u8, args, ':') orelse 0;
-        const pid = std.mem.trimEnd(u8, args[colon + 1 ..], "}");
-        return .{
-            .text = try arena.print(
-                "stacks: pid {s} is not a running process this agent started",
-                .{pid},
-            ),
-            .failed = true,
-        };
-    }
     if (eql(u8, name, "bash") and has(args, "\"fail\"")) return .{
         .text = "bash failed",
         .failed = true,
@@ -706,7 +696,7 @@ fn answer(
         .details_json = "{\"items\":[],\"truncated\":false}",
     };
     // Reference: native_eval_test.odin:55. These receivers answer with JSON text.
-    const JsonReceiver = enum { git_state, code_outline };
+    const JsonReceiver = enum { git_state, code_outline, search_index, lesson_store };
     if (std.meta.stringToEnum(JsonReceiver, name) != null) return .{
         .text = try arena.print("{{\"text\":\"{s} result {d}\",\"args\":{s},\"items\":[1,2]}}", .{
             name, number, args,
@@ -1003,6 +993,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 // Row 31: src/native_eval/native_eval_test.odin:629.
 // Row 37: src/native_eval/native_eval_test.odin:795.
 // Row 42: src/native_eval/native_eval_test.odin:880.
+// Row 43: src/native_eval/native_eval_test.odin:520.
 // Row 49: src/native_eval/native_eval_test.odin:362.
 // Row 52: src/native_eval/native_eval_test.odin:909.
 // Row 54: src/native_eval/native_eval_test.odin:382.

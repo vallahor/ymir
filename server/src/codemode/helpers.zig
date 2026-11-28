@@ -7185,6 +7185,20 @@ fn search_has_query(ev: *Eval, t: TableId) bool {
     return query.kind == .string and query.n > 0;
 }
 
+const DataReceiver = enum { search_index, lesson_store };
+
+fn data_answer(c: Call, receiver: DataReceiver, args: TableId) LuaFailure!Value {
+    const name = @tagName(receiver);
+    if (!c.has_tool(name)) return c.failf("{s}: not available in this server yet", .{c.name()});
+    const text = try c.call_tool(name, value.table_value(args), false);
+    return json.decode(c.ev, text);
+}
+
+fn data_field(ev: *Eval, answer: Value, field: []const u8) Value {
+    return if (answer.kind == .table) get(ev, answer.u.t, field) else NIL;
+}
+
+// reference: src/cm_lib/tools.odin:649
 /// search{query=, in=, limit=} (or search("query")): the ranked hits of the project's search
 /// index over its lessons, plan entries and worker reports, as {items, text}. q= and text=
 /// are query, k= and n= limit; in= a string is a list of one.
@@ -7203,9 +7217,18 @@ fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
         "limit",
         either(either(get(ev, t, "limit"), get(ev, t, "k")), get(ev, t, "n")),
     );
-    return lib.ret1(ev, try with_note(ev, try c.answer(try c.coordinate(out), null), named.note));
+    const answer = try data_answer(c, .search_index, out);
+    if (answer.kind != .table) return lib.ret1(ev, answer);
+    if (ev.o.tables.items(.meta)[@backingInt(answer.u.t)] != .object) {
+        return lib.ret1(ev, answer);
+    }
+    if (named.note.len > 0 and data_field(ev, answer, "text").kind == .nil) {
+        try put_text(ev, answer.u.t, "text", "");
+    }
+    return lib.ret1(ev, try with_note(ev, text_result(ev, answer.u.t), named.note));
 }
 
+// reference: src/cm_lib/tools.odin:672
 /// lessons{about=, file=, symbol=, since=, topic=, limit=} finds lessons, lessons{id=, full=}
 /// reads one (a string is about, a number id): the lessons as text, or with items=true their
 /// items. query=, q= and text= are about, path= file; a number since= is an age in days.
@@ -7216,9 +7239,11 @@ fn lua_lessons(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     const out = try new_table(ev);
     const id = get(ev, t, "id");
     if (value.truthy(id)) {
+        try put_text(ev, out, "action", "get");
         try put(ev, out, "id", id);
         try put(ev, out, "full", get(ev, t, "full"));
     } else {
+        try put_text(ev, out, "action", "find");
         try put(
             ev,
             out,
@@ -7243,11 +7268,19 @@ fn lua_lessons(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
         try put(ev, out, "topic", get(ev, t, "topic"));
         try put(ev, out, "limit", get(ev, t, "limit"));
     }
-    const r = try c.coordinate(out);
-    if (value.truthy(get(ev, t, "items"))) return lib.ret1(ev, try c.answer(r, "items"));
-    return lib.ret1(ev, try with_note(ev, try value.str_copy(&ev.o, ev.arena, r.text), named.note));
+    const answer = try data_answer(c, .lesson_store, out);
+    if (value.truthy(get(ev, t, "items"))) return lib.ret1(ev, data_field(ev, answer, "items"));
+    return lesson_text(c, answer, named.note);
 }
 
+fn lesson_text(c: Call, answer: Value, note: []const u8) LuaFailure![]const Value {
+    const ev = c.ev;
+    var text = data_field(ev, answer, "text");
+    if (note.len > 0 and text.kind == .nil) text = try value.str_copy(&ev.o, ev.arena, "");
+    return lib.ret1(ev, try with_note(ev, text, note));
+}
+
+// reference: src/cm_lib/tools.odin:702
 /// lesson{topic=, title=, symptom=, cause=, fix=, cites=, body=, id=, verified=}: saves a
 /// lesson and gives its saved line. problem= is symptom, rule= fix (a list: its lines),
 /// files= and paths= cites (a string: one).
@@ -7256,6 +7289,7 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), null, null));
     const t = named.table;
     const out = try new_table(ev);
+    try put_text(ev, out, "action", "write");
     for ([_][]const u8{ "id", "topic", "title" }) |key| try put(ev, out, key, get(ev, t, key));
     try put(ev, out, "symptom", either(get(ev, t, "symptom"), get(ev, t, "problem")));
     try put(ev, out, "cause", get(ev, t, "cause"));
@@ -7290,8 +7324,8 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
         ),
     );
     for ([_][]const u8{ "body", "verified" }) |key| try put(ev, out, key, get(ev, t, key));
-    const r = try c.coordinate(out);
-    return lib.ret1(ev, try with_note(ev, try value.str_copy(&ev.o, ev.arena, r.text), named.note));
+    const answer = try data_answer(c, .lesson_store, out);
+    return lesson_text(c, answer, named.note);
 }
 
 /// claim's argument table: a string or a list is paths; paths= a string is a list of one.

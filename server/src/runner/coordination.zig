@@ -4266,6 +4266,20 @@ test "runner coordination: tools.db_query, search_index and lesson_store give th
         .{
             .source = "return select(2, pcall(tools.lesson_store, {action='nope'}))",
             .text = "lessons: action is find, get or write",
+        }, // The wrappers use these receivers even with no separate helper interface.
+        // reference: src/cm_lib/tools.odin:649–729; src/agent_core/lessons_test.odin:32–48
+        .{
+            .source = "return #search('parse').items",
+            .text = "0",
+        },
+        .{
+            .source = "return lessons('parse')",
+            .text = "no lesson about parse",
+        },
+        .{
+            .source = "return select(2, pcall(lesson))",
+            .text = "lesson: topic, title, symptom, cause, fix and cites are the fields " ++
+                "(id=N updates one)",
         },
     };
     for (cases) |case| {

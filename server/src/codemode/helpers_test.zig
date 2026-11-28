@@ -739,6 +739,10 @@ fn many_uses(arena: Allocator) Allocator.Error!Result {
 }
 
 fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!Result {
+    const DataReceiver = enum { search_index, lesson_store };
+    if (std.meta.stringToEnum(DataReceiver, name) != null) return .{
+        .text = "{\"text\":\"sent\",\"state\":\"queued\",\"id\":3}",
+    };
     if (std.mem.eql(u8, name, "grep") and std.mem.find(
         u8,
         args,
@@ -4529,74 +4533,80 @@ test "codemode helpers: search, lessons and lesson check their fields; with no c
     });
 }
 
-test "codemode helpers: search, lessons and lesson send their shaped arguments through the coordination interface" {
+const DATA_FIXTURE_TOOLS = TOOLS ++ [_]Tool{
+    .{ .name = "search_index", .description = "", .schema_json = "{}", .effect = .read },
+    .{ .name = "lesson_store", .description = "", .schema_json = "{}", .effect = .read },
+};
+
+// reference: src/cm_lib/tools.odin:649–729
+test "codemode helpers: search, lessons and lesson send normalized receiver arguments" {
     const Want = struct { source: []const u8, text: []const u8, seen: []const u8 };
     const cases = [_]Want{
         // search: q= is query, k= limit, in= a string is a list of one; the details are the result
         .{
             .source = "return search{q='x', ['in']='lessons', k=3}.state",
             .text = "queued",
-            .seen = "search {\"in\":[\"lessons\"],\"limit\":3,\"query\":\"x\"}",
+            .seen = "search_index {\"in\":[\"lessons\"],\"limit\":3,\"query\":\"x\"}",
         },
-        .{ .source = "return search('q').id", .text = "3", .seen = "search {\"query\":\"q\"}" },
+        .{ .source = "return search('q').id", .text = "3", .seen = "search_index {\"query\":\"q\"}" },
         // lessons: a string is about, a number id; path= is file, a number since= days
-        .{ .source = "return lessons('w')", .text = "sent", .seen = "lessons {\"about\":\"w\"}" },
+        .{ .source = "return lessons('w')", .text = "sent", .seen = "lesson_store {\"about\":\"w\",\"action\":\"find\"}" },
         .{
             .source = "return lessons{path='a', since=3, q='w'}",
             .text = "sent",
-            .seen = "lessons {\"about\":\"w\",\"file\":\"a\",\"since\":\"3d\"}",
+            .seen = "lesson_store {\"about\":\"w\",\"action\":\"find\",\"file\":\"a\",\"since\":\"3d\"}",
         },
         .{
             .source = "return lessons{id=2, full=true, about='x'}",
             .text = "sent",
-            .seen = "lessons {\"full\":true,\"id\":2}",
+            .seen = "lesson_store {\"action\":\"get\",\"full\":true,\"id\":2}",
         },
         // A typo of an optional non-behavior field is dropped.
         .{
             .source = "return lessons{abuot='x'}",
             .text = "(ignored unknown field abuot; fields: about, query, q, text, file, " ++
                 "path, symbol, since, topic, limit, id, full, items)\nsent",
-            .seen = "lessons {}",
+            .seen = "lesson_store {\"action\":\"find\"}",
         },
         .{
             .source = "return lessons{abuot='x', zz=1}",
             .text = "(ignored unknown fields abuot, zz; fields: about, query, q, text, " ++
                 "file, path, symbol, since, topic, limit, id, full, items)\nsent",
-            .seen = "lessons {}",
+            .seen = "lesson_store {\"action\":\"find\"}",
         },
         .{
             .source = "return search{query='x', zz=1}.text",
             .text = "(ignored unknown field zz; fields: query, q, text, in, limit, k, n)\nsent",
-            .seen = "search {\"query\":\"x\"}",
+            .seen = "search_index {\"query\":\"x\"}",
         },
         .{
             .source = "return lesson{topic='t', zz=1}",
             .text = "(ignored unknown field zz; fields: id, topic, title, symptom, problem, " ++
                 "cause, fix, rule, cites, files, paths, body, verified)\nsent",
-            .seen = "lesson {\"topic\":\"t\"}",
+            .seen = "lesson_store {\"action\":\"write\",\"topic\":\"t\"}",
         },
         .{
             .source = "return search{qeury='x'}.text",
             .text = "(took qeury as query)\nsent",
-            .seen = "search {\"query\":\"x\"}",
+            .seen = "search_index {\"query\":\"x\"}",
         },
         .{
             .source = "return lesson{topic='t', symtpom='s'}",
             .text = "(ignored unknown field symtpom; fields: id, topic, title, symptom, " ++
                 "problem, cause, fix, rule, cites, files, paths, body, verified)\nsent",
-            .seen = "lesson {\"topic\":\"t\"}",
+            .seen = "lesson_store {\"action\":\"write\",\"topic\":\"t\"}",
         },
         // lessons{items=true}: the items of the details
         .{
             .source = "return tostring(lessons{about='x', items=true})",
             .text = "nil",
-            .seen = "lessons {\"about\":\"x\"}",
+            .seen = "lesson_store {\"about\":\"x\",\"action\":\"find\"}",
         },
         // lesson: problem= is symptom, a rule= list its lines, files= a string is a list of one
         .{
             .source = "return lesson{topic='t', problem='p', rule={'a', 2}, files='f'}",
             .text = "sent",
-            .seen = "lesson {\"cites\":[\"f\"],\"fix\":\"a\\n2\",\"symptom\":\"p\",\"topic\":\"t" ++
+            .seen = "lesson_store {\"action\":\"write\",\"cites\":[\"f\"],\"fix\":\"a\\n2\",\"symptom\":\"p\",\"topic\":\"t" ++
                 "\"}",
         },
     };
@@ -4605,17 +4615,16 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var stop: std.atomic.Value(bool) = .init(false);
-        var desk: Desk = .{ .arena = arena };
-        var fake: Fake = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena, .tools = &DATA_FIXTURE_TOOLS };
         const result = try codemode.run(
             testing.allocator,
             arena,
             fake.catalog(),
             c.source,
-            .{ .stop = &stop, .coordination = desk.coordination() },
+            .{ .stop = &stop },
         );
         try testing.expectEqualStrings(c.text, result.text);
-        try testing.expectEqualStrings(c.seen, desk.seen);
+        try testing.expectEqualStrings(try arena.print("{s}\n", .{c.seen}), fake.calls.items);
     }
 }
 
