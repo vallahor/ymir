@@ -147,7 +147,7 @@ pub const Config = struct {
     /// The coordination helpers (claim, msg, ...); null: they raise "not available".
     coordination: ?helpers.Coordination = null,
     /// The runner's startup proof for the local claim path.
-    standalone_claims: bool = false,
+    standalone_claims: ?codemode.StandaloneClaimant = null,
     /// The test runners and the gate of checks.json.
     checks: checks_config.Config = .{},
     /// The folder where a gate runner step writes its log and exit file: the session's spill

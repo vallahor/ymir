@@ -847,6 +847,9 @@ pub fn run(
     };
     const coordinated = coordination_opened == true;
     defer if (coordinated) coordination.deinit();
+    // Fix this mode at startup. A missing catalog alone does not tell us who owns the run.
+    const standalone_process = if (coordination_opened == false and
+        !init.environ_map.contains(lifeline.OWNER_ENV)) lifeline.self(io) else null;
     // A worker's chain takes the denies and asks of the policy in force.
     if (coordinated) coordination.coordinator.policy = gate.chain_source();
     // The db notes of `.ymir/notes.json` come only from a trusted tree, as the hints do.
@@ -1350,9 +1353,16 @@ pub fn run(
         );
     };
     defer runner.close();
-    // A failed coordination open and a host launch are not proof of an empty project.
-    session_catalog.codemode.standalone_claims = coordination_opened == false and
-        prompt_role == .main and !init.environ_map.contains(lifeline.OWNER_ENV);
+    if (standalone_process) |identity| {
+        if (prompt_role == .main) {
+            const claimant: worker_db.StandaloneClaimant = .{
+                .holder = try arena.print("sup:{s}", .{session_id}),
+                .process = identity,
+            };
+            session_catalog.codemode.standalone_claims = claimant;
+            runner.standalone_claimant = claimant;
+        }
+    }
     // The backlog's project key: the runner's, so the wire methods and the agent see one list.
     if (coordinated) coordination.backlog_project = try arena.dupe(u8, runner.backlog_project());
     gate.db = runner.writer.db;
@@ -8411,16 +8421,47 @@ test "runner process: an empty table in a coordination helper gives the referenc
 // no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
 // The reference's standalone failure is in ref-r2, message 15; see lesson 96.
 test "runner process: standalone claim grants without a scheduler" {
-    try test_headless_claim(false, "true");
+    try test_headless_claim(.empty);
 }
 
 // no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
-test "runner process: standalone claim refuses unknown ownership state" {
-    try test_headless_claim(true, "false: claim refused: scheduler state is unknown " ++
-        "(scheduler_state_unknown)|scheduler_state_unknown");
+test "runner process: standalone claim refuses worker state added after startup" {
+    try test_headless_claim(.late_worker);
 }
 
-fn test_headless_claim(unknown: bool, expected: []const u8) !void {
+// no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
+test "runner process: standalone claim blocks a later scheduled worker until exit" {
+    try test_headless_claim(.handover);
+}
+
+// reference: src/agent_core/workers.odin:1300-1308
+// Use the scheduler to admit both workers in the same checkout as the claim.
+test "runner process: claim{} with a live scheduler grants free and refuses held paths" {
+    try test_headless_claim(.scheduled);
+}
+
+// reference: src/agent_core/workers.odin:1298-1299,1313
+test "runner process: claim{} keeps the hosted refusal if the planner did not open" {
+    try test_headless_claim(.hosted_failure);
+}
+
+const HeadlessClaimCase = enum { empty, late_worker, handover, scheduled, hosted_failure };
+const CLAIM_SCRIPT =
+    \\local ok, result = pcall(claim, {paths={'a'}})
+    \\if ok then return tostring(result) end
+    \\local details = outcome()
+    \\return "false: " .. result .. "|" .. tostring(details and details.reason)
+;
+const EMPTY_CLAIM_SCRIPT =
+    \\return tostring(claim{paths={"src/runner/runner.odin", "src/agent/api_events.odin"}})
+;
+const SCHEDULED_CLAIM_SCRIPT =
+    \\local free = claim{paths={'b'}}
+    \\local ok, busy = pcall(claim, {paths={'./a'}})
+    \\return tostring(free) .. '|' .. tostring(ok) .. '|' .. tostring(busy)
+;
+
+fn test_headless_claim(case: HeadlessClaimCase) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
     if (exe.len == 0) return error.SkipZigTest;
@@ -8438,75 +8479,252 @@ fn test_headless_claim(unknown: bool, expected: []const u8) !void {
     const temp = try arena.print("{s}/tmp", .{root});
     for ([_][]const u8{ home, state, temp }) |path| try dir.createDir(io, path, .default_dir);
     try safe_root.init_git(gpa, io, root, root);
-    if (unknown) {
-        // A project store exists, but coordination cannot open its planner store.
-        const project_state = try paths.project_file(arena, .native, root, .state);
-        try dir.createDirPath(io, project_state);
-        const project_db = try paths.project_file(arena, .native, root, .project_db);
-        var refusal: store.Refusal = .{};
-        const db_path = try arena.dupeSentinel(u8, project_db, 0);
-        var db = try store.open(.project, db_path, .read_write, &refusal);
-        db.close();
-        try dir.createDir(io, try arena.print("{s}/planner.db", .{state}), .default_dir);
-    }
+    const binary = try dir.realPathFileAlloc(io, exe, arena);
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    const db_path_z = try arena.dupeSentinel(u8, db_path, 0);
 
-    const fake = @import("../providers/fake.zig");
-    const script =
-        \\local ok, result = pcall(claim, {paths={"src/runner/runner.odin",
-        \\    "src/agent/api_events.odin"}})
-        \\if ok then return tostring(result) end
-        \\local details = outcome()
-        \\return "false: " .. result .. "|" .. tostring(details and details.reason)
-    ;
-    const replies = [_]fake.Reply{
-        .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } },
-        .{ .script = .{ .text = "done" } },
-    };
-    var provider = try fake.Server.init(io, 0, &replies);
-    defer provider.deinit(io, gpa);
-    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
-    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
-    var url: [64]u8 = undefined;
     try env.put("HOME", home);
     try env.put("PATH", "/usr/bin:/bin");
     try env.put("TMPDIR", temp);
     try env.put("YMIR_MODEL", "fake/m");
-    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
     try env.put("YMIR_TRUST_ROOTS", root);
-    var child = try std.process.spawn(io, .{
-        .argv = &.{
-            try dir.realPathFileAlloc(io, exe, arena), "--run", "--root",    root,
-            "--state",                                 state,   "--session", "s_claim",
-            "--backend",                               "ymir",
-        },
-        .environ_map = &env,
-        .cwd = .{ .path = root },
-        .stdin = .pipe,
-        .stdout = .pipe,
-    });
-    defer child.kill(io);
+    try env.put(paths.STATE_ENV, state);
+    try env.put(WORKERS_DIR_ENV, try paths.project_file(arena, .native, root, .state));
+
+    if (case == .scheduled or case == .hosted_failure) {
+        try dir.createDirPath(io, std.fs.path.dirname(db_path) orelse return error.NoDirectory);
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.project, db_path_z, .read_write, &refusal);
+        defer db.close();
+        var host: ClaimTestScheduler = undefined;
+        try host.init(db);
+        defer host.deinit();
+        var owner_buffer: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
+        const owner = lifeline.self(io) orelse return error.NoOwner;
+        try env.put(lifeline.OWNER_ENV, owner.write(&owner_buffer));
+        if (case == .scheduled) {
+            const holder = try host.start("yw_holder", "sup:s_other");
+            try test_claim_worker(arena, binary, root, &env, holder, CLAIM_SCRIPT, "true");
+            try test_claim_worker(arena, binary, root, &env, try host.start(
+                "yw_claim",
+                "sup:s_other",
+            ), SCHEDULED_CLAIM_SCRIPT, "true|false|" ++
+                "busy: ./a held by yw_holder; a mail comes when granted");
+        } else {
+            // A live scheduler does not use the runner's planner connection.
+            try dir.createDir(io, try arena.print("{s}/planner.db", .{state}), .default_dir);
+            try test_claim_session(arena, binary, root, &env, db_path_z, case);
+        }
+    } else {
+        try testing.expectError(error.FileNotFound, dir.access(io, db_path, .{}));
+        try test_claim_session(arena, binary, root, &env, db_path_z, case);
+    }
+}
+
+const ClaimTestScheduler = struct {
+    const Scheduler = @import("../workers/scheduler.zig");
+    const Bell = @import("../workers/bell.zig");
+    const requests = @import("../workers/requests.zig");
+
+    bell: Bell,
+    db: worker_db.Db,
+    clock: SystemClock,
+    runners: WorkerProviderRunners = .{},
+    scheduler: Scheduler = undefined,
+
+    fn init(host: *ClaimTestScheduler, db: worker_db.Db) !void {
+        const io = std.testing.io;
+        var bell = try Bell.open(io);
+        errdefer bell.close(io);
+        try worker_db.bell_put(db, bell.port(), requests.SCHEDULER_BELL, std.c.getpid());
+        host.* = .{ .bell = bell, .db = db, .clock = .init(io) };
+        host.scheduler = .init(std.testing.allocator, db, host.clock.clock(), .{
+            .runners = .{ .context = &host.runners, .vtable = &.{
+                .spawn = WorkerProviderRunners.spawn,
+                .kill = WorkerProviderRunners.kill,
+            } },
+            .preparer = .{ .context = &host.runners, .begin_fn = WorkerProviderRunners.begin },
+        });
+    }
+
+    fn deinit(host: *ClaimTestScheduler) void {
+        host.scheduler.deinit();
+        worker_db.bell_drop(host.db, host.bell.port()) catch |err|
+            std.log.warn("scheduler test bell: {t}", .{err});
+        host.bell.close(std.testing.io);
+    }
+
+    fn start(host: *ClaimTestScheduler, id: []const u8, parent_id: []const u8) ![]const u8 {
+        const gpa = std.testing.allocator;
+
+        var row: WorkerRun = .{ .worktree = false, .model = "fake/m" };
+        // The request encodes the row, so its text can borrow the fixture strings.
+        row.id = id;
+        row.parent = parent_id;
+        row.task = "Claim files in the project checkout.";
+        const before = host.runners.spawned;
+        const request: requests.Request = .{ .kind = .start, .run = row };
+        _ = try requests.send(host.db, gpa, parent_id, request, host.clock.clock().wall_ms());
+        try std.testing.expectEqual(1, try requests.serve(&host.scheduler));
+        try std.testing.expectEqual(before + 1, host.runners.spawned);
+        return id;
+    }
+};
+
+fn test_claim_session(
+    arena: std.mem.Allocator,
+    binary: []const u8,
+    root: []const u8,
+    env: *std.process.Environ.Map,
+    db_path: [:0]const u8,
+    case: HeadlessClaimCase,
+) !void {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var driver: ClaimTestRunner = undefined;
+    const script = if (case == .empty) EMPTY_CLAIM_SCRIPT else CLAIM_SCRIPT;
+    try driver.start(&.{
+        binary, "--run", "--root", root, "--session", "s_claim", "--backend", "ymir",
+    }, root, env, script);
+    defer driver.deinit();
+    try driver.read("\"method\":\"runner/ready\"");
+    var db = try sqlite_claim_test_open(db_path);
+    defer db.close();
+    if (case == .late_worker) try worker_db.run_put(db, gpa, &.{
+        .id = "yw_late",
+        .parent = "sup:s_other",
+        .state = .running,
+    }, "s_other", null);
+
     const started = std.Io.Timestamp.now(io, .awake);
     const request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
         "{\"session\":\"s_claim\",\"input\":{\"text\":\"claim\"}}}\n";
-    try child.stdin.?.writeStreamingAll(io, request);
-    const wire = try read_worker_output(child.stdout.?, "\"type\":\"turn.completed\"");
-    defer gpa.free(wire);
+    try driver.child.stdin.?.writeStreamingAll(io, request);
+    try driver.read("\"type\":\"turn.completed\"");
     const claim_turn_ms_max = 5_000;
     try testing.expect(started.untilNow(io, .awake).toMilliseconds() < claim_turn_ms_max);
-    child.stdin.?.close(io);
-    child.stdin = null;
-    try testing.expect((try child.wait(io)).success());
-    try serving.await(io);
-    try testing.expectEqual(2, provider.bodies.items.len);
-    const Request = struct { messages: []const struct { role: []const u8, content: []const u8 } };
-    const received = try codec.decode(Request, arena, provider.bodies.items[1], null);
-    const result = received.messages[received.messages.len - 1];
-    try testing.expectEqualStrings("tool", result.role);
-    const end = std.mem.indexOfScalar(u8, result.content, '\n') orelse result.content.len;
-    try testing.expectEqualStrings(expected, result.content[0..end]);
+    try driver.expect_result(arena, switch (case) {
+        .empty, .handover => "true",
+        .late_worker => "false: claim refused: scheduler state is unknown " ++
+            "(scheduler_state_unknown)|scheduler_state_unknown",
+        .hosted_failure => "false: a: the session host's worker scheduler did not answer|nil",
+        .scheduled => unreachable,
+    });
+    if (case == .handover) {
+        var host: ClaimTestScheduler = undefined;
+        try host.init(db);
+        defer host.deinit();
+        try test_claim_worker(arena, binary, root, env, try host.start(
+            "yw_claim",
+            "sup:s_other",
+        ), SCHEDULED_CLAIM_SCRIPT, "true|false|" ++
+            "busy: ./a held by sup:s_claim; a mail comes when granted");
+        try driver.close();
+        const bus = try worker_db.bus_load(db, arena);
+        try testing.expectEqual(0, bus.wants.items.len);
+        try testing.expectEqual(2, bus.holds.items.len);
+        try testing.expectEqualStrings("yw_claim", bus.holds.items[1].who);
+        const pattern = try arena.print("{s}/a", .{root});
+        try testing.expectEqualStrings(pattern, bus.holds.items[1].pattern);
+    } else try driver.close();
 }
+
+fn sqlite_claim_test_open(path: [:0]const u8) store.OpenError!store.Db {
+    var refusal: store.Refusal = .{};
+    return store.open(.project, path, .read_write, &refusal);
+}
+
+fn test_claim_worker(
+    arena: std.mem.Allocator,
+    binary: []const u8,
+    root: []const u8,
+    env: *std.process.Environ.Map,
+    id: []const u8,
+    script: []const u8,
+    expected: []const u8,
+) !void {
+    var driver: ClaimTestRunner = undefined;
+    const db_path = try arena.print("{s}/{s}.db", .{ root, id });
+    try driver.start(&.{
+        binary,         "--run", "--worker", "--session", id, "--cwd", root,
+        "--session-db", db_path, "--model",  "fake/m",
+    }, root, env, script);
+    defer driver.deinit();
+    try driver.read("\"type\":\"end\"");
+    try driver.expect_result(arena, expected);
+    try driver.close();
+}
+
+const ClaimTestRunner = struct {
+    const fake = @import("../providers/fake.zig");
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    provider: fake.Server,
+    replies: [2]fake.Reply,
+    serving: std.Io.Future(fake.Server.ServeError!void),
+    child: std.process.Child,
+
+    fn start(
+        driver: *ClaimTestRunner,
+        args: []const []const u8,
+        root: []const u8,
+        env: *std.process.Environ.Map,
+        script: []const u8,
+    ) !void {
+        driver.replies = .{
+            .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } },
+            .{ .script = .{ .text = "done" } },
+        };
+        driver.provider = try fake.Server.init(io, 0, &driver.replies);
+        errdefer driver.provider.deinit(io, gpa);
+        driver.serving = try io.concurrent(fake.Server.serve, .{ &driver.provider, io, gpa });
+        errdefer driver.serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+        var url: [64]u8 = undefined;
+        try env.put("YMIR_PROVIDER_FAKE_URL", driver.provider.url(&url));
+        driver.child = try std.process.spawn(io, .{
+            .argv = args,
+            .environ_map = env,
+            .cwd = .{ .path = root },
+            .stdin = .pipe,
+            .stdout = .pipe,
+        });
+    }
+
+    fn deinit(driver: *ClaimTestRunner) void {
+        driver.child.kill(io);
+        driver.serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+        driver.provider.deinit(io, gpa);
+    }
+
+    fn close(driver: *ClaimTestRunner) !void {
+        driver.child.stdin.?.close(io);
+        driver.child.stdin = null;
+        try std.testing.expect((try driver.child.wait(io)).success());
+    }
+
+    fn read(driver: *ClaimTestRunner, needle: []const u8) !void {
+        gpa.free(try read_worker_output(driver.child.stdout.?, needle));
+    }
+
+    fn expect_result(
+        driver: *ClaimTestRunner,
+        arena: std.mem.Allocator,
+        expected: []const u8,
+    ) !void {
+        try driver.serving.await(io);
+        try std.testing.expectEqual(2, driver.provider.bodies.items.len);
+        const Message = struct { role: []const u8, content: []const u8 };
+        const Request = struct { messages: []const Message };
+        const received = try codec.decode(Request, arena, driver.provider.bodies.items[1], null);
+        const result = received.messages[received.messages.len - 1];
+        try std.testing.expectEqualStrings("tool", result.role);
+        const end = std.mem.indexOfScalar(u8, result.content, '\n') orelse result.content.len;
+        try std.testing.expectEqualStrings(expected, result.content[0..end]);
+    }
+};
 
 // reference: src/agent_core/workers_test.odin:959
 // This fixture gives the caller a running row before it claims.

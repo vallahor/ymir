@@ -4,10 +4,12 @@
 //! "look again". Every row survives a restart of any process.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sqlite = @import("../store/sqlite.zig");
 const store = @import("../store/store.zig");
 const run_module = @import("run.zig");
 const Bus = @import("bus.zig");
+const lifeline = @import("../platform/lifeline.zig");
 const Run = run_module.Run;
 
 pub const Db = sqlite.Db;
@@ -1179,6 +1181,144 @@ pub fn monitors_of(db: Db, gpa: std.mem.Allocator, id: []const u8) Error![][]u8 
 
 /// The kv key of the claims (bus.zig): one JSON text of the holds and the wants.
 pub const KEY_BUS = "bus";
+pub const CLAIM_PATHS_MAX = Bus.CLAIMS_MAX;
+
+/// Relative claims share one spelling with the scheduler's path claims.
+pub fn claim_pattern(
+    arena: std.mem.Allocator,
+    cwd: []const u8,
+    path: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (std.fs.path.isAbsolute(path) or cwd.len == 0) return path;
+    var rest = path;
+    for (0..@divFloor(path.len, 2)) |_| {
+        rest = std.mem.cutPrefix(u8, rest, "./") orelse break;
+    }
+    return arena.print("{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), rest });
+}
+
+/// The holder uses the session's supervisor id. The process identity lets a later host
+/// release a dead runner's holds without confusing it with a new process of the same pid.
+pub const StandaloneClaimant = struct { holder: []const u8, process: lifeline.Ident };
+const KEY_STANDALONE_CLAIMANT = "standalone_claimant";
+const CLAIMANT_BYTES_MAX = 512;
+
+fn encode_claimant(claimant: StandaloneClaimant, buffer: []u8) Error![]const u8 {
+    var ident: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
+    return std.mem.print(buffer, "{s}\t{s}", .{
+        claimant.process.write(&ident), claimant.holder,
+    }) catch error.Constraint;
+}
+
+pub const StandaloneClaimError = Error || Bus.ClaimError || error{SchedulerStateUnknown};
+
+/// The empty-state check and the holds use one write transaction. No scheduler (or other
+/// direct runner) can write state between the check and the grant.
+pub fn claim_standalone(
+    db: Db,
+    arena: std.mem.Allocator,
+    claimant: StandaloneClaimant,
+    patterns: []const []const u8,
+    priority: i64,
+    now_ms: i64,
+) StandaloneClaimError!void {
+    if (patterns.len > CLAIM_PATHS_MAX) return error.TooManyClaims;
+    var owner_buffer: [CLAIMANT_BYTES_MAX]u8 = undefined;
+    const owner = try encode_claimant(claimant, &owner_buffer);
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    try check_standalone_claim(db, owner);
+    var bus = try bus_load(db, arena);
+    if (bus.wants.items.len != 0) return error.SchedulerStateUnknown;
+    if (bus.holds.items.len > CLAIM_PATHS_MAX) return error.SchedulerStateUnknown;
+    for (bus.holds.items) |hold| {
+        if (!std.mem.eql(u8, hold.who, claimant.holder)) return error.SchedulerStateUnknown;
+    }
+    for (patterns) |pattern| {
+        const result = try bus.claim(claimant.holder, pattern, priority, now_ms);
+        std.debug.assert(result.granted);
+    }
+    try kv_put(db, KEY_STANDALONE_CLAIMANT, owner);
+    try bus_save(db, &bus, now_ms);
+    try db.commit();
+    committed = true;
+}
+
+fn check_standalone_claim(db: Db, owner: []const u8) StandaloneClaimError!void {
+    var statement = try db.prepare("SELECT NOT (EXISTS(SELECT 1 FROM bell) " ++
+        "OR EXISTS(SELECT 1 FROM request) OR EXISTS(SELECT 1 FROM run) " ++
+        "OR EXISTS(SELECT 1 FROM kv WHERE key = ?1 AND value != ?2) " ++
+        "OR (EXISTS(SELECT 1 FROM kv WHERE key = ?3) " ++
+        "AND NOT EXISTS(SELECT 1 FROM kv WHERE key = ?1)))");
+    defer statement.finalize();
+    try statement.bind_text(1, KEY_STANDALONE_CLAIMANT);
+    try statement.bind_text(2, owner);
+    try statement.bind_text(3, KEY_BUS);
+    if (!try statement.step()) return error.BadRow;
+    if (statement.column_int(0) != 1) return error.SchedulerStateUnknown;
+}
+
+/// Releases a standalone runner's claims after the agent has stopped. A failed grant or
+/// an old process cannot release another process's holds.
+pub fn claim_standalone_release(
+    db: Db,
+    arena: std.mem.Allocator,
+    claimant: StandaloneClaimant,
+    now_ms: i64,
+) Error![]const Bus.Note {
+    var buffer: [CLAIMANT_BYTES_MAX]u8 = undefined;
+    return release_standalone(db, arena, try encode_claimant(claimant, &buffer), now_ms);
+}
+
+/// The host checks for a runner that died before it could release its claims.
+pub fn claim_standalone_reap(
+    db: Db,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    now_ms: i64,
+) Error![]const Bus.Note {
+    var buffer: [CLAIMANT_BYTES_MAX]u8 = undefined;
+    const owner = try kv_get(db, &buffer, KEY_STANDALONE_CLAIMANT) orelse return &.{};
+    const parts = std.mem.cutScalar(u8, owner, '\t') orelse return error.BadRow;
+    const process = lifeline.parse(parts[0]) orelse return error.BadRow;
+    if (!standalone_process_gone(io, process)) return &.{};
+    return release_standalone(db, arena, owner, now_ms);
+}
+
+fn standalone_process_gone(io: std.Io, process: lifeline.Ident) bool {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return false;
+    if (lifeline.identify(io, process.pid)) |current| return current.start != process.start;
+    // An inaccessible process is not a dead process.
+    return std.c.errno(std.c.kill(process.pid, @fromBackingInt(0))) == .SRCH;
+}
+
+fn release_standalone(
+    db: Db,
+    arena: std.mem.Allocator,
+    owner: []const u8,
+    now_ms: i64,
+) Error![]const Bus.Note {
+    var buffer: [CLAIMANT_BYTES_MAX]u8 = undefined;
+    const observed = try kv_get(db, &buffer, KEY_STANDALONE_CLAIMANT) orelse return &.{};
+    if (!std.mem.eql(u8, owner, observed)) return &.{};
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    const current = try kv_get(db, &buffer, KEY_STANDALONE_CLAIMANT) orelse return &.{};
+    if (!std.mem.eql(u8, owner, current)) return &.{};
+    const parts = std.mem.cutScalar(u8, owner, '\t') orelse return error.BadRow;
+    var bus = try bus_load(db, arena);
+    _ = try bus.release(parts[1], "", now_ms);
+    try bus_save(db, &bus, now_ms);
+    var statement = try db.prepare("DELETE FROM kv WHERE key = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, KEY_STANDALONE_CLAIMANT);
+    _ = try statement.step();
+    try db.commit();
+    committed = true;
+    return bus.notes.items;
+}
 
 /// The claims in `arena`; an empty bus when kv has none.
 pub fn bus_load(db: Db, arena: std.mem.Allocator) Error!Bus {
@@ -1283,6 +1423,42 @@ pub const TestDb = struct {
         t.tmp.cleanup();
     }
 };
+
+// no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
+test "workers db: only the live standalone process can keep its holds" {
+    const io = testing.io;
+    const process = lifeline.self(io) orelse return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var t = try TestDb.init();
+    defer t.deinit();
+    const live: StandaloneClaimant = .{ .holder = "sup:s_claim", .process = process };
+    var dead = live;
+    dead.process.start += 1;
+    try claim_standalone(t.db, arena, live, &.{"/a"}, 0, 1);
+    try claim_standalone(t.db, arena, live, &.{"/b"}, 0, 2);
+    try testing.expectError(
+        error.SchedulerStateUnknown,
+        claim_standalone(t.db, arena, dead, &.{"/c"}, 0, 3),
+    );
+    _ = try claim_standalone_reap(t.db, arena, io, 4);
+    _ = try claim_standalone_release(t.db, arena, dead, 5);
+    try testing.expectEqual(2, (try bus_load(t.db, arena)).holds.items.len);
+
+    // Emulate a dead process with a pid now used by a different process.
+    var buffer: [CLAIMANT_BYTES_MAX]u8 = undefined;
+    try kv_put(t.db, KEY_STANDALONE_CLAIMANT, try encode_claimant(dead, &buffer));
+    try testing.expect(!(try claim_take(t.db, arena, "yw_wait", "/a", 0, 6)).granted);
+    const notes = try claim_standalone_reap(t.db, arena, io, 7);
+    try testing.expectEqual(1, notes.len);
+    try testing.expectEqualStrings("yw_wait", notes[0].to);
+    const bus = try bus_load(t.db, arena);
+    try testing.expectEqual(1, bus.holds.items.len);
+    try testing.expectEqualStrings("yw_wait", bus.holds.items[0].who);
+    try testing.expectEqual(0, bus.wants.items.len);
+    try testing.expectEqual(null, try kv_get(t.db, &buffer, KEY_STANDALONE_CLAIMANT));
+}
 
 test "workers db: one function derives the mail kind; routing lives in kv behind a typed API" {
     try testing.expectEqual(MailKind.reply, mail_kind("yw_a", true, 7, "x"));

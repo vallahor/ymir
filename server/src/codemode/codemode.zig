@@ -235,7 +235,7 @@ pub const Options = struct {
     /// The run, plan and mail helpers; null: each raises "not available in this server yet".
     coordination: ?helpers.Coordination = null,
     /// The runner started with neither a host nor a project store.
-    standalone_claims: bool = false,
+    standalone_claims: ?StandaloneClaimant = null,
     /// The test runners and the gate of checks.json, as the runner read them at its start.
     checks: checks_config.Config = .{},
     /// The folder where a gate runner step writes its log and exit file: the session's spill
@@ -4719,33 +4719,35 @@ test "codemode wait cap: a wait gets at most what is left; the cap reads in whol
     );
 }
 
+pub const StandaloneClaimant = worker_db.StandaloneClaimant;
 const ClaimRefusal = enum { scheduler_state_unknown };
-const STANDALONE_CLAIM_PATHS_MAX = 1024;
 
-/// The session runner opens its project store for metadata even without a host. Do not
-/// interpret the missing claim tool as an empty store; a host could have opened it since.
-fn standalone_claim_is_safe(arena: Allocator, options: *const Options) Allocator.Error!bool {
-    if (!options.standalone_claims) return false;
-    if (options.root.len == 0) return false;
+fn reserve_standalone_claims(
+    arena: Allocator,
+    options: *const Options,
+    paths: []const []const u8,
+    priority: i64,
+) worker_db.StandaloneClaimError!void {
+    const claimant = options.standalone_claims orelse unreachable;
+    const io = options.io orelse return error.SchedulerStateUnknown;
     const path = platform_paths.project_file(arena, .native, options.root, .project_db) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return false,
+            else => return error.SchedulerStateUnknown,
         };
-    // Use a read-only connection without the store's busy timeout. Read all evidence from
-    // one snapshot. A failed read, a pending request, or any worker state is unknown.
-    var db = sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_only) catch return false;
+    const patterns = try arena.alloc([]const u8, paths.len);
+    for (paths, patterns) |given, *pattern| {
+        pattern.* = try worker_db.claim_pattern(arena, options.root, given);
+    }
+    // Do not wait for a busy store. A failed check or write cannot grant the paths.
+    var db = try sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_write);
     defer db.close();
-    var query = db.prepare("SELECT NOT (EXISTS(SELECT 1 FROM bell) " ++
-        "OR EXISTS(SELECT 1 FROM request) OR EXISTS(SELECT 1 FROM run) " ++
-        "OR EXISTS(SELECT 1 FROM kv WHERE key = ?1))") catch return false;
-    defer query.finalize();
-    query.bind_text(1, worker_db.KEY_BUS) catch return false;
-    if (query.step() catch return false) return query.column_int(0) == 1;
-    return false;
+    var clock: @import("../clock.zig").SystemClock = .init(io);
+    const now = clock.clock().wall_ms();
+    try worker_db.claim_standalone(db, arena, claimant, patterns, priority, now);
 }
 
-fn claim_without_host(
+fn claim_standalone(
     arena: Allocator,
     options: *const Options,
     args_json: []const u8,
@@ -4766,24 +4768,56 @@ fn claim_without_host(
     };
     if (args.action == .release) return .{ .text = "no tool named claim", .failed = true };
     if (args.paths.len == 0) return .{ .text = "claim: which paths?", .failed = true };
-    if (try standalone_claim_is_safe(arena, options)) {
-        if (args.paths.len > STANDALONE_CLAIM_PATHS_MAX) return .{
-            .text = "claim: too many paths",
-            .failed = true,
-        };
-        var out: std.Io.Writer.Allocating = .init(arena);
-        for (args.paths, 0..) |path, index| {
-            if (index > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
-            out.writer.print("{s}: granted", .{path}) catch return error.OutOfMemory;
-        }
-        return .{ .text = out.written(), .details_json = "{\"outcome\":\"Granted\",\"count\":0}" };
-    }
-    const reason: ClaimRefusal = .scheduler_state_unknown;
-    return .{
-        .text = "claim refused: scheduler state is unknown (" ++ @tagName(reason) ++ ")",
-        .details_json = "{\"reason\":\"" ++ @tagName(reason) ++ "\"}",
+    if (args.paths.len > worker_db.CLAIM_PATHS_MAX) return .{
+        .text = "claim: too many paths",
         .failed = true,
     };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (args.paths, 0..) |path, index| {
+        if (index > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
+        out.writer.print("{s}: granted", .{path}) catch return error.OutOfMemory;
+    }
+    reserve_standalone_claims(arena, options, args.paths, args.priority) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const reason: ClaimRefusal = .scheduler_state_unknown;
+        return .{
+            .text = "claim refused: scheduler state is unknown (" ++ @tagName(reason) ++ ")",
+            .details_json = "{\"reason\":\"" ++ @tagName(reason) ++ "\"}",
+            .failed = true,
+        };
+    };
+    return .{
+        .text = out.written(),
+        .details_json = "{\"outcome\":\"Granted\",\"count\":0}",
+        .failed = false,
+    };
+}
+
+/// Keep the old helper refusal for runners that did not start with the standalone route.
+fn claim_without_scheduler(ev: *Eval, args_json: []const u8) LuaFailure {
+    const runner = runner_of(ev);
+    const Args = struct { paths: []const []const u8 = &.{} };
+    const args = std.json.parseFromSliceLeaky(Args, ev.arena, args_json, .{
+        .ignore_unknown_fields = true,
+    }) catch Args{};
+    var text: std.ArrayList(u8) = .empty;
+    if (args.paths.len == 0) try text.appendSlice(ev.arena, "claim: which paths?");
+    const no_scheduler = "the session host's worker scheduler did not answer";
+    for (args.paths) |path| {
+        if (text.items.len > 0) try text.append(ev.arena, '\n');
+        try text.appendSlice(ev.arena, try ev.arena.print("{s}: {s}", .{ path, no_scheduler }));
+    }
+    if (runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
+        runner.arena,
+        .{
+            .name = "claim",
+            .what = "claim",
+            .failed = true,
+            .stmt = ev.stmt_index,
+            .run = runner.top_started -| 1,
+        },
+    );
+    return tool_error(ev, "claim", text.items);
 }
 
 /// Claim is a write through the same gate and call record as tools.claim.
@@ -4792,6 +4826,8 @@ fn lua_claim(ev: *Eval, runner: *Runner, given: Value) LuaFailure![]const Value 
     const fields = try helpers.claim_args(ev, given) orelse
         return eval.throw(ev, helpers.CLAIM_USAGE);
     const args_json = try json.encode(ev, &.{try args_value(ev, fields, 0)});
+    if (runner.options.standalone_claims == null and runner.catalog.find(name) == null)
+        return claim_without_scheduler(ev, args_json);
     const result = try nested_call(ev, runner, .{ .other = name }, args_json, false, .write, .ok);
     if (result.failed) return tool_error(ev, name, result.text);
     return claim_result(ev, result);
@@ -5076,9 +5112,11 @@ fn start_catalog(
             return .{ .started = call.id };
         }
     }
-    if (std.meta.stringToEnum(helpers.Helper, name) == .claim) {
-        if (runner.catalog.find(name) == null) {
-            return .{ .ready = try claim_without_host(arena, &runner.options, args_json) };
+    if (runner.options.standalone_claims != null) {
+        if (std.meta.stringToEnum(helpers.Helper, name) == .claim and
+            runner.catalog.find(name) == null)
+        {
+            return .{ .ready = try claim_standalone(arena, &runner.options, args_json) };
         }
     }
     const id = runner.catalog.start_with(

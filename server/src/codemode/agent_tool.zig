@@ -42,7 +42,7 @@ probe: ?Stream.Probe = null,
 /// The coordination helpers of the run's caller; null: they raise "not available".
 coordination: ?helpers.Coordination = null,
 /// This runner started without a host or project store. Claim still checks current state.
-standalone_claims: bool = false,
+standalone_claims: ?codemode.StandaloneClaimant = null,
 /// The test runners and the gate of checks.json; the strings outlive the tool.
 checks: checks_config.Config = .{},
 /// The folder where a gate runner step writes its log and exit file: the session's spill
