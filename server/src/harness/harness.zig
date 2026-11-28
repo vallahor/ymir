@@ -278,6 +278,7 @@ fn run_prepared(
         .searcher = if (scoped.library_root == null) &harness.search else null,
         .stop = .after_ms(context.io, stop, files.SEARCH_MS_MAX),
         .refs_scan = options.bash_purpose == .refs_scan,
+        .script = presentation == .script,
     };
     // A tool that can change files: fff's index rescans before its next search.
     switch (kind) {
@@ -286,9 +287,9 @@ fn run_prepared(
     }
     var result = try switch (kind) {
         .read => read: {
-            // Public structured raw reads start at the default page. Internal raw file
-            // reads keep their exact content; helper pages already have an offset.
-            if (structured and !options.helper and args.boolean("raw")) {
+            // Only the script's structured read decodes a page without an explicit offset.
+            // Direct consumers and helper reads keep their exact content.
+            if (options.script and structured and !options.helper and args.boolean("raw")) {
                 if (args.int("offset") == null) {
                     try args.object.?.put(arena, "offset", .{ .integer = 1 });
                 }

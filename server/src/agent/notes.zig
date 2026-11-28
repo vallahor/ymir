@@ -749,3 +749,206 @@ test "notes: join skips empty parts" {
     );
     try testing.expectEqualStrings("", try join(arena_state.allocator(), &.{ "", "" }));
 }
+fn reference_hint(
+    chain: *Chain,
+    arena: Allocator,
+    name: []const u8,
+    args: []const u8,
+    text: []const u8,
+    calls: usize,
+) Allocator.Error![]const u8 {
+    return chain.next(arena, .{
+        .name = name,
+        .args_json = args,
+        .text = text,
+        .is_error = false,
+    }, calls);
+}
+
+// reference: src/agent_core/hint_test.odin:14
+test "reference contract: pattern hints once per pattern" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const expected = std.EnumArray(Pattern, []const u8).init(.{
+        .edit_check = "hint: next time in one codemode script: tools.edit{...}; local " ++
+            "ok,o=check{paths={p}}",
+        .check_test = "hint: next time in one codemode script: local ok,o=check{paths={p}}; " ++
+            "text(ok and tools.bash{command=\"<test>\"} or o)",
+        .send_wait = "hint: only when blocked or asked to wait: send then wait_workers in " ++
+            "one codemode script; main delegates and stays available",
+        .claim_edit = "hint: next time in one codemode script: claim{paths={p}}; " ++
+            "tools.edit{path=p,...}; check{paths={p}}",
+        .grep_read = "hint: next time in one codemode script: " ++
+            "text(around{path=p,pattern=...}) reads each grep hit with context",
+        .step_next = "hint: next time in one codemode script: local s=step_done{step=n}; " ++
+            "then the next step's first call",
+        .read_chain = "hint: one read-only call per request costs a round trip each; batch " ++
+            "the next reads in one codemode script",
+    });
+    var chain: Chain = .{};
+    var chain2: Chain = .{};
+    var chain3: Chain = .{};
+    var chain4: Chain = .{};
+    var chain5: Chain = .{};
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(
+            &chain,
+            arena,
+            "edit",
+            "{\"path\":\"src/a.odin\",\"oldText\":\"a\",\"newText\":\"b\"}",
+            "ok",
+            1,
+        ),
+    );
+    const first = try reference_hint(
+        &chain,
+        arena,
+        "check",
+        "{\"paths\":[\"/w/src/a.odin\"]}",
+        "ok",
+        1,
+    );
+    try testing.expectEqualStrings(expected.get(.edit_check), first);
+    try testing.expect(first.len <= 130);
+    try testing.expectEqualStrings(
+        expected.get(.check_test),
+        try reference_hint(
+            &chain,
+            arena,
+            "bash",
+            "{\"command\":\"./test.sh agent_core\"}",
+            "ok",
+            1,
+        ),
+    );
+    _ = try reference_hint(&chain, arena, "edit", "{\"path\":\"src/a.odin\"}", "ok", 1);
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(&chain, arena, "check", "{\"paths\":[\"src/a.odin\"]}", "ok", 1),
+    );
+    _ = try reference_hint(&chain2, arena, "edit", "{\"path\":\"src/a.odin\"}", "ok", 1);
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(&chain2, arena, "check", "{\"paths\":[\"src/b.odin\"]}", "ok", 1),
+    );
+    _ = try reference_hint(&chain2, arena, "edit", "{\"path\":\"src/a.odin\"}", "ok", 1);
+    _ = try reference_hint(&chain2, arena, "codemode", "{\"code\":\"text(1)\"}", "ok", 1);
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(&chain2, arena, "check", "{\"paths\":[\"src/a.odin\"]}", "ok", 1),
+    );
+    _ = try reference_hint(&chain2, arena, "edit", "{\"path\":\"src/a.odin\"}", "ok", 2);
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(&chain2, arena, "check", "{\"paths\":[\"src/a.odin\"]}", "ok", 1),
+    );
+    _ = try reference_hint(
+        &chain2,
+        arena,
+        "msg",
+        "{\"action\":\"send\",\"to\":\"yw_1\",\"text\":\"x\"}",
+        "ok",
+        1,
+    );
+    try testing.expectEqualStrings(
+        expected.get(.send_wait),
+        try reference_hint(
+            &chain2,
+            arena,
+            "worker",
+            "{\"action\":\"wait\",\"id\":\"yw_1\"}",
+            "ok",
+            1,
+        ),
+    );
+    _ = try reference_hint(
+        &chain2,
+        arena,
+        "claim",
+        "{\"action\":\"claim\",\"paths\":[\"src/\"]}",
+        "ok",
+        1,
+    );
+    try testing.expectEqualStrings(
+        expected.get(.claim_edit),
+        try reference_hint(&chain2, arena, "edit", "{\"path\":\"src/x.odin\"}", "ok", 1),
+    );
+    _ = try reference_hint(&chain2, arena, "grep", "{\"pattern\":\"x\"}", "src/x.odin:3:x", 1);
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(&chain2, arena, "read", "{\"path\":\"src/y.odin\"}", "ok", 1),
+    );
+    _ = try reference_hint(&chain2, arena, "grep", "{\"pattern\":\"x\"}", "src/x.odin:3:x", 1);
+    try testing.expectEqualStrings(
+        expected.get(.grep_read),
+        try reference_hint(&chain2, arena, "read", "{\"path\":\"src/x.odin\"}", "ok", 1),
+    );
+    _ = try reference_hint(
+        &chain2,
+        arena,
+        "plan",
+        "{\"action\":\"step\",\"step\":1,\"state\":\"done\"}",
+        "ok",
+        1,
+    );
+    try testing.expectEqualStrings(
+        expected.get(.step_next),
+        try reference_hint(&chain2, arena, "read", "{\"path\":\"src/z.odin\"}", "ok", 1),
+    );
+    _ = try reference_hint(
+        &chain2,
+        arena,
+        "plan",
+        "{\"action\":\"step\",\"step\":2,\"state\":\"done\"}",
+        "ok",
+        1,
+    );
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(&chain2, arena, "read", "{\"path\":\"src/z.odin\"}", "ok", 1),
+    );
+    _ = try reference_hint(&chain3, arena, "edit", "{\"path\":\"src/a.odin\"}", "ok", 1);
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(
+            &chain3,
+            arena,
+            "codemode",
+            "{\"code\":\"check{paths={'src/a.odin'}}\"}",
+            "ok",
+            1,
+        ),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(&chain4, arena, "ls", "{\"path\":\"src\"}", "ok", 1),
+    );
+    try testing.expectEqualStrings(
+        expected.get(.read_chain),
+        try reference_hint(&chain4, arena, "read", "{\"path\":\"src/a.odin\"}", "ok", 1),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(
+            &chain4,
+            arena,
+            "lsp",
+            "{\"action\":\"symbols\",\"path\":\"src/a.odin\"}",
+            "ok",
+            1,
+        ),
+    );
+    _ = try reference_hint(&chain5, arena, "read", "{\"path\":\"src/a.odin\"}", "ok", 1);
+    _ = try reference_hint(&chain5, arena, "edit", "{\"path\":\"src/a.odin\"}", "ok", 1);
+    try testing.expectEqualStrings(
+        "",
+        try reference_hint(&chain5, arena, "read", "{\"path\":\"src/b.odin\"}", "ok", 1),
+    );
+    for (std.enums.values(Pattern)) |pattern| {
+        const got = PATTERN_TEXT.get(pattern);
+        try testing.expect(got.len <= 130);
+        try testing.expect(std.mem.startsWith(u8, got, "hint: "));
+    }
+}

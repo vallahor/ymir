@@ -385,12 +385,7 @@ pub fn hint(
 ) error{OutOfMemory}![]const u8 {
     assert(calls.len <= CALLS_MAX);
     for (calls) |call| try guide.track(context, call);
-    var batch_edit = false;
-    for (calls) |call| batch_edit = batch_edit or tool_of(call) == .edit or tool_of(call) == .write;
-    defer if (batch_edit) {
-        guide.mutated = true;
-    };
-    if (batch_edit or guide.failed or explored) return "";
+    if (guide.phase.batch_edit or guide.failed or explored) return "";
 
     // Workers: one status call per id.
     var ids: [CALLS_MAX][]const u8 = undefined;
@@ -476,6 +471,72 @@ pub fn hint(
     const tests = try guide.hint_tests(arena, context, calls);
     if (tests.len > 0 and guide.pick(.tests)) return tests;
     return "";
+}
+
+// reference: src/agent_core/guide_test.odin:750-756 (classification)
+// expected from: rand-ref-c call 9 (rendered hint on a failed script)
+test "guide parity replay: a scratch write does not hide the sibling test" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "src/agent");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/agent/adapter_test.odin",
+        .data = "package agent\n",
+    });
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const context: Context = .{ .io = testing.io, .cwd = cwd };
+    const outside = try guide.operation(arena, context, .{
+        .name = "write",
+        .args = "{\"path\":\"/elsewhere/out.jsonl\"}",
+    });
+    try testing.expectEqual(.other, outside.kind);
+    const inside = try guide.operation(arena, context, .{
+        .name = "write",
+        .args = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .path = try arena.print("{s}/src/a.odin", .{cwd}) },
+            .{},
+        ),
+    });
+    try testing.expectEqualStrings("src/a.odin", inside.path);
+    _ = try guide.turn(arena, context, &.{script_of(&.{
+        .{ .name = "bash", .args = "{\"command\":\"echo ${TMPDIR:-/tmp}\"}" },
+        .{ .name = "write", .args = "{\"path\":\"/tmp/callcount/count.py\"}" },
+        .{ .name = "bash", .args = "{}", .failed = true },
+    })}, false);
+    const old_temp = "/Users/vallahor/projects/ymir/.ymir/local/tmp/" ++
+        "yw_f73ea51e514566d5/rand-ref-c/tmp.VUxsvj/callcount/";
+    _ = try guide.turn(arena, context, &.{script_of(&.{.{
+        .name = "edit",
+        .args = "{\"path\":\"" ++ old_temp ++ "count.py\"," ++
+            "\"oldText\":\"j+=2\\n                    ;\\n\",\"newText\":\"j+=2\\n\"}",
+        .failed = true,
+    }})}, false);
+    var script = script_of(&.{
+        .{
+            .name = "read",
+            .args = "{\"path\":\"src/agent/adapter.odin\",\"offset\":14,\"limit\":26}",
+        },
+        .{
+            .name = "read",
+            .args = "{\"path\":\"src/testkit/testkit.odin\",\"offset\":55,\"limit\":30}",
+        },
+        .{ .name = "read", .args = "{\"path\":\"" ++ old_temp ++ "out.json\"}", .failed = true },
+    });
+    script.failed = true;
+    const line = try guide.turn(arena, context, &.{script}, false);
+    try testing.expectEqualStrings(
+        "[ymir guide] If you will change adapter.odin: its tests are in " ++
+            "src/agent/adapter_test.odin. One call reads them with your next reads; " ++
+            "read alone later, they cost a round. Reads change nothing.\n" ++
+            "text(tools.read{path=\"src/agent/adapter_test.odin\"})\n<your next reads>",
+        line,
+    );
 }
 
 /// State from one call: a scout result's id and scope, a test file read.
@@ -2249,6 +2310,7 @@ test "guide: Delegate starts the ready steps of a new plan; never in a worker" {
     );
 }
 
+// reference: src/agent_core/guide_hint_test.odin:273
 test "guide: Tests names the sibling test file once, before the first edit" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2286,7 +2348,8 @@ test "guide: Tests names the sibling test file once, before the first edit" {
         const edit = [_]Call{
             .{ .name = "edit", .args = "{\"path\":\"c.zig\",\"oldText\":\"a\",\"newText\":\"b\"}" },
         };
-        _ = try run_batch(&guide, &arena, context, &edit);
+        // The turn classifies the edit before the hint renderer runs.
+        _ = try guide.turn(arena.allocator(), context, &edit, false);
         const read_b = [_]Call{.{ .name = "read", .args = "{\"path\":\"b.zig\"}" }};
         try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &read_b));
     }

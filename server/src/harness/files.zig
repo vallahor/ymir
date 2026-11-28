@@ -94,6 +94,7 @@ pub const Search = struct {
     /// A folded hint starts with the backend that answered, without another miss hint.
     hint_from: ?Searcher.Backend = null,
     refs_scan: bool = false,
+    script: bool = false,
 };
 
 const PolicyGate = @import("../policy/gate.zig");
@@ -2894,25 +2895,66 @@ fn where_hint(w: *Io.Writer, pattern: []const u8) Io.Writer.Error!void {
 /// The plain lines; when cut, the cut is said first and last, so a reader of either end sees it.
 fn write_plain(w: *Io.Writer, run: *const GrepRun, one: bool) Io.Writer.Error!void {
     const shown = run.plain.items.len;
-    if (run.line_total > shown) try w.print(
-        "[cut: {d} of {d} lines shown; the last line says more]\n",
-        .{ shown, run.line_total },
-    );
+    try write_grep_cut_head(w, shown, run.line_total);
     for (run.plain.items) |line| {
         if (line.separated) try w.writeAll("--\n");
         const mark: u8 = if (line.context) '-' else ':';
         if (!one) try w.print("{s}{c}", .{ line.path, mark });
         try w.print("{d}{c}{s}{s}\n", .{ line.line, mark, line.text, line.suffix });
     }
-    try write_grep_cut(w, run, shown);
+    try write_grep_cut(w, run, shown, run.line_total);
 }
 
-fn write_grep_cut(w: *Io.Writer, run: *const GrepRun, shown: usize) Io.Writer.Error!void {
-    if (run.line_total > shown) try w.print(
+fn write_grep_cut_head(w: *Io.Writer, shown: usize, total: u64) Io.Writer.Error!void {
+    if (total > shown) try w.print(
+        "[cut: {d} of {d} lines shown; the last line says more]\n",
+        .{ shown, total },
+    );
+}
+
+fn write_grep_cut(
+    w: *Io.Writer,
+    run: *const GrepRun,
+    shown: usize,
+    total: u64,
+) Io.Writer.Error!void {
+    if (total > shown) try w.print(
         "[{d} more lines: {d} of {d} lines shown ({d} matching lines in {d} files); narrow the " ++
             "pattern or the path, or raise limit]\n",
-        .{ run.line_total - shown, shown, run.line_total, run.total, run.files },
+        .{ total - shown, shown, total, run.total, run.files },
     );
+}
+
+const ScriptGrep = struct { items: []const GrepItem, limit_cut: bool };
+
+/// A script's structured grep reads the plain list up to the script text cap. Only the list's
+/// own limit notice sets `truncated`; the separate script cut marker does not.
+fn script_grep(run: *const GrepRun, one: bool) error{OutOfMemory}!ScriptGrep {
+    const items = run.items.items;
+    const rows = run.rows.items;
+    assert(items.len == rows.len);
+    assert(rows.len <= run.limit);
+    var plain: Io.Writer.Allocating = .init(run.arena);
+    defer plain.deinit();
+    const w = &plain.writer;
+    write_grep_cut_head(w, rows.len, run.total) catch return error.OutOfMemory;
+    const header_lines: usize = @intFromBool(run.total > rows.len);
+    for (rows) |row| {
+        if (!one) w.print("{s}:", .{row.path}) catch return error.OutOfMemory;
+        w.print("{d}:{s}\n", .{ row.line, row.text }) catch return error.OutOfMemory;
+    }
+    const footer = plain.written().len;
+    write_grep_cut(w, run, rows.len, run.total) catch return error.OutOfMemory;
+    const text = plain.written();
+    const cut = try cap.script_cut(run.arena, text, .of_text(text), "") orelse
+        return .{ .items = items, .limit_cut = run.total > rows.len };
+    const kept_lines = std.mem.count(u8, cut.kept, "\n");
+    const count = @min(items.len, kept_lines -| header_lines);
+    const limit_cut = if (footer < cut.kept.len)
+        std.mem.find(u8, cut.kept[footer..], " more lines") != null
+    else
+        false;
+    return .{ .items = items[0..count], .limit_cut = limit_cut };
 }
 
 fn write_grep_bodies(w: *Io.Writer, run: *const GrepRun) Io.Writer.Error!void {
@@ -2927,7 +2969,7 @@ fn write_grep_bodies(w: *Io.Writer, run: *const GrepRun) Io.Writer.Error!void {
             try w.print("[{d} more]\n", .{run.outside_count - run.outside.items.len});
         }
     }
-    try write_grep_cut(w, run, shown);
+    try write_grep_cut(w, run, shown, run.line_total);
 }
 
 const LUA_ESCAPE_NOTE = "; %( %. %[ are Lua pattern escapes: the search takes a regex, as " ++
@@ -3242,7 +3284,7 @@ pub fn grep(
     // json=true with the bodies: the text is the structured result's JSON.
     const json_text = !structured_asked and form == .body and args.boolean("json");
     const structured = structured_asked or json_text;
-    const default_limit = if (structured and form == .body) SHOWN_MAX else GREP_SHOWN_DEFAULT;
+    const default_limit = if (structured) SHOWN_MAX else GREP_SHOWN_DEFAULT;
     const limit = if (requested_limit == 0) default_limit else requested_limit;
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
@@ -3606,19 +3648,26 @@ pub fn grep(
                 else
                     !shown_all,
             }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory
-        else
-            std.json.Stringify.valueAlloc(
+        else plain: {
+            const visible: ScriptGrep = if (search.script and form == .model)
+                try script_grep(&run, kind != .directory)
+            else
+                .{ .items = run.items.items, .limit_cut = !shown_all };
+            break :plain std.json.Stringify.valueAlloc(
                 arena,
-                .{ .items = run.items.items, .truncated = truncated or !shown_all },
+                .{ .items = visible.items, .truncated = truncated or visible.limit_cut },
                 .{ .emit_null_optional_fields = false },
             ) catch return error.OutOfMemory;
+        };
     }
     if (json_text) return .{ .text = details };
     return .{
         .text = text,
         .details_json = details,
         .wire_details = if (structured) backend_details else "",
-        .outline_read = structured and form != .body and run.items.items.len > 0,
+        // A structured list makes its own outline call; the summary already counts it.
+        .outline_read = structured and !args.boolean("list") and form != .body and
+            run.items.items.len > 0,
     };
 }
 
@@ -8445,4 +8494,134 @@ test "harness files: a search root or a folder read that does not open fails as 
     const symbol = try fixture.call(read, "{\"path\":\"d000\",\"symbol\":\"Target\"}", false);
     try testing.expect(symbol.failed);
     try testing.expectEqualStrings("cannot read d000: Permission_Denied", symbol.text);
+}
+
+// reference: src/harness/harness_test.odin:415
+test "harness reference: search tools" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/a.odin", "foo :: 1\nbar :: foo\n");
+    try fixture.put(".git/x.odin", "foo\n");
+    const walked = try fixture.search(
+        grep,
+        "{\"pattern\":\"fo+\",\"limit\":200,\"expand\":\"none\"}",
+        false,
+    );
+    try testing.expect(!walked.failed);
+    try testing.expect(std.mem.find(u8, walked.text, "src/a.odin:1:foo :: 1") != null);
+    try testing.expect(std.mem.find(u8, walked.text, "src/a.odin:2:bar :: foo") != null);
+    try testing.expect(std.mem.find(u8, walked.text, ".git") == null);
+    const missing = try fixture.search(grep, "{\"pattern\":\"nothing-here\",\"limit\":200}", false);
+    try testing.expect(!missing.failed);
+    try testing.expectEqualStrings("No matches", missing.text);
+    const paths_result = try fixture.search(find, "{\"pattern\":\"*.odin\",\"limit\":1000}", false);
+    try testing.expectEqualStrings(
+        "summary: 1 file in 1 folder\n\"src/\"[1]: a.odin\n",
+        paths_result.text,
+    );
+
+    const arena = fixture.arena_state.allocator();
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    const path_env = try testing.environ.getAlloc(arena, "PATH");
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => "",
+        else => |rest| return rest,
+    };
+    try searcher.configure(.{
+        .order = .builtin,
+        .rg = "rg",
+        .path_env = path_env,
+        .fff = .{ .override = library },
+    });
+    try testing.expectEqual(Searcher.Backend.builtin, searcher.order.load(.acquire).backends()[0]);
+    const search: Search = .{ .searcher = &searcher, .stop = .{ .io = testing.io } };
+    const bar_args = Args.parse(arena, "{\"pattern\":\"bar\"}");
+    const bar = try grep(arena, &fixture.context, bar_args, false, search);
+    errdefer std.debug.print("bar: {s}\n", .{bar.text});
+    try testing.expect(std.mem.find(u8, bar.text, "\"src/a.odin\"[1]{") != null);
+    try testing.expect(std.mem.find(u8, bar.text, "\n  2,") != null);
+    try testing.expect(std.mem.find(u8, bar.text, "\n  2,1,") == null);
+    try testing.expect(std.mem.find(u8, bar.text, ",bar :: foo\n") != null);
+    const absolute = try arena.print(
+        "{{\"pattern\":\"foo\",\"path\":\"{s}/src/a.odin\",\"expand\":\"none\"}}",
+        .{fixture.context.root},
+    );
+    for ([_]Searcher.Order{ .rg, .builtin, .fff }) |order| {
+        searcher.order.store(order, .release);
+        for ([_][]const u8{
+            "{\"pattern\":\"foo\",\"path\":\"src/a.odin\",\"expand\":\"none\"}", absolute,
+        }) |args| {
+            const parsed = Args.parse(arena, args);
+            const result = try grep(arena, &fixture.context, parsed, false, search);
+            errdefer std.debug.print("{t} {s}: {s}\n", .{ order, args, result.text });
+            try testing.expect(std.mem.endsWith(u8, result.text, "1:foo :: 1\n2:bar :: foo\n"));
+            try testing.expect(std.mem.find(u8, result.text, "a.odin:") == null);
+        }
+    }
+}
+
+// reference: src/harness/harness_test.odin:459
+test "harness reference: indexed search" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.context.root;
+    const git = try std.process.run(arena, testing.io, .{
+        .argv = &.{ "git", "init", "-q" },
+        .cwd = .{ .path = root },
+    });
+    try testing.expectEqual(0, git.term.exited);
+    try fixture.put("src/a.odin", "foo :: 1\nbar :: foo\n");
+    try fixture.put("top.txt", "foo here\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, root);
+    defer searcher.deinit();
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => |rest| return rest,
+    };
+    const path_env = try testing.environ.getAlloc(arena, "PATH");
+    try searcher.configure(.{
+        .order = .fff,
+        .rg = "rg",
+        .path_env = path_env,
+        .fff = .{ .override = library },
+    });
+    const scope = try std.fs.path.join(arena, &.{ root, "src" });
+    const stop = Stop.after_ms(testing.io, null, 20_000);
+    const search: Search = .{ .searcher = &searcher, .stop = stop };
+    const literal_args = try arena.print(
+        "{{\"pattern\":\"foo\",\"path\":\"{s}\",\"limit\":200,\"expand\":\"none\"}}",
+        .{scope},
+    );
+    const parsed = Args.parse(arena, literal_args);
+    const fff_grep = try grep(arena, &fixture.context, parsed, false, search);
+    errdefer std.debug.print("indexed grep: {s}\n{s}\n", .{ fff_grep.text, fff_grep.details_json });
+    try testing.expect(std.mem.find(u8, fff_grep.details_json, "\"search\":\"fff\"") != null);
+    try testing.expect(std.mem.find(u8, fff_grep.text, "src/a.odin:1:foo :: 1") != null);
+    try testing.expect(std.mem.find(u8, fff_grep.text, "src/a.odin:2:bar :: foo") != null);
+    try testing.expect(std.mem.find(u8, fff_grep.text, "top.txt") == null);
+
+    const regex: Searcher.Query = .{ .grep = .{
+        .pattern = "ba.",
+        .literal = false,
+        .ignore_case = false,
+    } };
+    try testing.expect(try searcher.by_fff(arena, root, regex, 200, stop) == null);
+    searcher.order.store(.rg, .release);
+    for ([_][]const u8{ root, scope }) |folder| {
+        const args = try arena.print(
+            "{{\"pattern\":\"ba.\",\"path\":\"{s}\",\"limit\":200,\"expand\":\"none\"}}",
+            .{folder},
+        );
+        const result = try grep(arena, &fixture.context, Args.parse(arena, args), false, search);
+        try testing.expect(!result.failed);
+        try testing.expect(std.mem.startsWith(u8, result.text, "src/a.odin:2:"));
+    }
+    searcher.order.store(.fff, .release);
+    const find_args = Args.parse(arena, "{\"pattern\":\"*.odin\",\"limit\":1000}");
+    const listing = try find(arena, &fixture.context, find_args, false, search);
+    try testing.expect(std.mem.find(u8, listing.details_json, "\"search\":\"fff\"") == null);
 }

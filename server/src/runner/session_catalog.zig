@@ -16,6 +16,7 @@ const Clock = @import("../clock.zig").Clock;
 const types = @import("../providers/types.zig");
 const tools_module = @import("../agent/tools.zig");
 const seam = @import("agent.zig");
+const native_agent = @import("../agent/agent.zig");
 const Harness = @import("../harness/harness.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const files = @import("../harness/files.zig");
@@ -4225,10 +4226,19 @@ const ReferenceProject = struct {
     const Setup = struct {
         outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
         path: []const u8 = "/opt/homebrew/bin:/usr/bin:/bin",
+        session: []const u8 = "s_reference",
     };
 
     fn start(project: *ReferenceProject) !void {
         return project.start_with(.{}, null);
+    }
+
+    fn start_with_session(project: *ReferenceProject, session: []const u8) !void {
+        return project.start_with(.{ .session = session }, null);
+    }
+
+    fn start_with_outcome(project: *ReferenceProject, outcome: outcome_pieces.Pieces) !void {
+        return project.start_with(.{ .outcome = outcome }, null);
     }
 
     fn start_with(project: *ReferenceProject, setup: Setup, skills: ?*SkillSession) !void {
@@ -4258,7 +4268,7 @@ const ReferenceProject = struct {
             }),
             .path_env = setup.path,
             .guard = .{ .kind = .passthrough, .available = false },
-            .session = "s_reference",
+            .session = setup.session,
             .policy = &project.gate,
             .checks = config,
             .outcome = setup.outcome,
@@ -4307,6 +4317,185 @@ const ReferenceProject = struct {
         }, &project.stop);
     }
 };
+
+// reference: src/agent_core/spill_test.odin:14
+test "reference: read and grep admit an external session spill" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const temp = try fixture.dir.realPathFileAlloc(io, ".", arena);
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("TMPDIR", temp);
+    const spills = @import("../harness/spill.zig");
+    const root = try spills.root_of(arena, io, &env, temp);
+    const pid = std.c.getpid();
+    const id = try arena.print("spilltest-{d}", .{pid});
+    const dir = try spills.session_folder(arena, root, id);
+    const suffix = try arena.print("/ymir-out/{s}", .{id});
+    try testing.expectEqualStrings(suffix, dir[dir.len -| suffix.len..]);
+    var spill: spills.Spill = .{ .io = io, .dir = dir };
+    const path = (try spill.path(arena, "toolu_X")) orelse return error.MissingSpillPath;
+    try testing.expect(try spill.write_at(arena, path, "the whole output\n"));
+    const home = try std.fs.path.join(arena, &.{ temp, "home" });
+    var clock: FakeClock = .{};
+    const policy = try Policy.load(testing.allocator, &.{}, .{
+        .workspace = "/w/proj",
+        .project = "/w/proj",
+        .home = home,
+    });
+    var gate: PolicyGate = .init(testing.allocator, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
+    const grep_args = try std.json.Stringify.valueAlloc(arena, .{
+        .path = path,
+        .pattern = "the whole output",
+    }, .{});
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "toolu_X",
+        .name = "read",
+        .args = read_args,
+    }) == .allow);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "toolu_X",
+        .name = "grep",
+        .args = grep_args,
+    }) == .allow);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = "/w/proj",
+        .home = home,
+        .env = &.{},
+        .spill_dir = dir,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer harness.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = harness_tools.of(&harness).run(arena, .{
+        .id = "toolu_X",
+        .name = "read",
+        .args_json = read_args,
+    }, &stop);
+    try reference_success(result, "the whole output");
+}
+
+fn reference_tool_payload(options: description.Options) !usize {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.start_with_outcome(options.outcome);
+    defer project.session.deinit();
+    try project.session.agent_tools.describe(options);
+    const schemas = native_agent.schemas_for(project.session.tools().schemas(), .all);
+    return native_agent.tool_payload(schemas);
+}
+
+// reference: src/agent_core/payload_size_test.odin:116
+test "reference: main and worker tool payload are each at most 3751" {
+    const main = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
+    const worker = try reference_tool_payload(.{ .form = .worker, .outcome = .empty });
+    errdefer std.debug.print("tool payload: main {d}, worker {d} (ceiling 3751)\n", .{
+        main, worker,
+    });
+    try testing.expect(main <= 3751);
+    try testing.expect(worker <= 3751);
+}
+
+// reference: src/agent_core/payload_size_test.odin:127
+test "reference: default tool payload is at most 3945 without silent pieces adding bytes" {
+    const main = try reference_tool_payload(.{ .form = .main });
+    const worker = try reference_tool_payload(.{ .form = .worker });
+    const none = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
+    errdefer std.debug.print("default tool payload: main {d}, worker {d}, none {d}\n", .{
+        main, worker, none,
+    });
+    try testing.expect(main <= 3945);
+    try testing.expect(worker <= 3945);
+    const old = try reference_tool_payload(.{
+        .form = .main,
+        .outcome = outcome_pieces.DEFAULT.differenceWith(.initMany(&.{ .@"resume", .composite })),
+    });
+    try testing.expectEqual(main, old);
+}
+
+// reference: src/agent_core/payload_size_test.odin:145
+test "reference: the tool payload omits guidance for unavailable tooling" {
+    const whole: description.Options = .{
+        .form = .main,
+        .outcome = .empty,
+        .tree_sitter = true,
+        .lsp = true,
+    };
+    const whole_size = try reference_tool_payload(whole);
+    const pieces = [_][2][]const u8{
+        .{ "", "" },
+        .{ ".go", "" },
+        .{ "", ".ts" },
+        .{ ".go", ".ts" },
+    };
+    var sizes: [pieces.len]usize = undefined;
+    for (pieces, &sizes) |piece, *size| {
+        var options = whole;
+        options.tree_sitter = piece[0].len > 0;
+        options.lsp = piece[1].len > 0;
+        size.* = try reference_tool_payload(options);
+    }
+    try testing.expect(sizes[0] < whole_size);
+    try testing.expect(sizes[0] < sizes[1]);
+    try testing.expect(sizes[0] < sizes[2]);
+    try testing.expectEqual(whole_size, sizes[3]);
+}
+
+// reference: src/agent_core/codemode_output_test.odin:286
+test "reference: codemode spill preserves the full UTF-8 output" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.run(
+        "utf8-boundary",
+        "text('A'..string.rep('界',40001)..'UTF8 END')",
+        true,
+    );
+    try testing.expect(!result.is_error);
+    try testing.expect(std.unicode.utf8ValidateSlice(result.text));
+    const cap = @import("../harness/cap.zig").CAP;
+    try testing.expect(result.text.len <= cap + 1024);
+    try reference_contains(result.text, "bytes cut");
+    try testing.expect(std.mem.endsWith(u8, result.text, "UTF8 END"));
+    const path_head = "whole output: ";
+    const from = std.mem.find(u8, result.text, path_head) orelse return error.MissingSpillPath;
+    const rest = result.text[from + path_head.len ..];
+    const end = std.mem.find(u8, rest, " — read/grep it") orelse return error.MissingSpillPath;
+    const arena = project.memory.allocator();
+    const glyph_count = 40_001;
+    const expected = try arena.alloc(u8, 1 + glyph_count * "界".len + "UTF8 END".len);
+    expected[0] = 'A';
+    for (0..glyph_count) |index| {
+        @memcpy(expected[1 + index * "界".len ..][0.."界".len], "界");
+    }
+    @memcpy(expected[expected.len - "UTF8 END".len ..], "UTF8 END");
+    const bytes = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        rest[0..end],
+        arena,
+        .limited(expected.len + 1),
+    );
+    try testing.expect(std.unicode.utf8ValidateSlice(bytes));
+    try testing.expectEqualStrings(expected, bytes);
+}
 
 fn reference_contains(actual: []const u8, expected: []const u8) !void {
     if (std.mem.find(u8, actual, expected) == null) {
@@ -5056,4 +5245,51 @@ test "codemode reference: finite corpus JSON" {
 // reference: src/agent_core/codemode_test.odin:112
 test "codemode reference: finite corpus caught failure" {
     try reference_finite_corpus(3);
+}
+
+// reference: src/agent_core/scout_query_acceptance_test.odin:33
+test "scout reference: normal codemode acceptance" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const fixture_files = [_]struct { []const u8, []const u8 }{
+        .{ "README.md", @embedFile("testdata/scout_query/README.md") },
+        .{ "AGENTS.md", @embedFile("testdata/scout_query/AGENTS.md") },
+        .{ "Makefile", @embedFile("testdata/scout_query/Makefile") },
+        .{ "build.sh", @embedFile("testdata/scout_query/build.sh") },
+        .{
+            "src/pricing/pricing.odin",
+            @embedFile("testdata/scout_query/src/pricing/pricing.odin"),
+        },
+        .{
+            "src/pricing/callers.odin",
+            @embedFile("testdata/scout_query/src/pricing/callers.odin"),
+        },
+        .{ "src/pricing/other.odin", @embedFile("testdata/scout_query/src/pricing/other.odin") },
+        .{
+            "services/reporting/reporting.odin",
+            @embedFile("testdata/scout_query/services/reporting/reporting.odin"),
+        },
+        .{
+            "services/reporting/README.md",
+            @embedFile("testdata/scout_query/services/reporting/README.md"),
+        },
+        .{
+            "services/reporting/AGENTS.md",
+            @embedFile("testdata/scout_query/services/reporting/AGENTS.md"),
+        },
+        .{ "duplicate/pricing.odin", @embedFile("testdata/scout_query/duplicate/pricing.odin") },
+        .{ "tests/pricing_test.odin", @embedFile("testdata/scout_query/tests/pricing_test.odin") },
+    };
+    for (fixture_files) |file| try project.write(file[0], file[1]);
+    try project.start_with_session("scout-query-acceptance");
+    defer project.session.deinit();
+    const result = try project.run(
+        "scout-query-acceptance",
+        @embedFile("testdata/scout_query/acceptance.lua"),
+        false,
+    );
+    try project.write("acceptance-receipt.jsonl", result.text);
+    try reference_success(result, "scout-query-normal-acceptance");
 }

@@ -84,12 +84,15 @@ const Fake = struct {
         const call = try fake.gpa.print("{s} {s}", .{ name, args_json });
         errdefer fake.gpa.free(call);
         try fake.calls.append(fake.gpa, call);
+        const target: catalog_module.CallName = .decode(name);
+        const is_read = target == .builtin and target.builtin == .read;
+        const whole_read = is_read and std.mem.find(u8, args_json, "\"whole\":true") != null;
         // Raw reads fail on a missing file, not on a synthetic argument stripped by the sender.
-        const missing_read = std.meta.stringToEnum(enum { read }, name) != null and
+        const missing_read = is_read and
             std.mem.find(u8, args_json, "\"path\":\"gone.txt\"") != null;
         const failed = std.mem.find(u8, args_json, "\"fail\":true") != null or
             stop.load(.acquire) or missing_read;
-        const raw_read = std.mem.eql(u8, name, "read") and std.mem.find(
+        const raw_read = is_read and std.mem.find(
             u8,
             args_json,
             "\"raw\":true",
@@ -118,19 +121,20 @@ const Fake = struct {
             "{\"items\":[1,2,3],\"truncated\":false}"
         else
             "{\"n\":1}";
-        const receiver = std.meta.stringToEnum(enum { grep }, name);
         const text = try fake.gpa.dupe(u8, if (failed)
             call
+        else if (whole_read)
+            "6\nold x\n"
         else if (raw_read)
             if (structured) "1 1 1 6\nold x\n" else "old x\n"
-        else if (structured and receiver == .grep and
+        else if (structured and target == .builtin and target.builtin == .grep and
             std.mem.find(u8, args_json, "\"list\":true") != null)
             "1:x\n2:x\n3:x"
         else
             call);
         errdefer fake.gpa.free(text);
         const id: CallId = @fromBackingInt(@intCast(fake.pending.items.len));
-        const wire = if (structured and receiver == .grep)
+        const wire = if (structured and target == .builtin and target.builtin == .grep)
             "{\"search\":\"rg\"}"
         else if (structured and raw_read and !failed)
             "{\"n\":1}"
@@ -187,6 +191,236 @@ const Run = struct {
         return .{ .stop = &r.stop };
     }
 };
+
+const FileHarness = @import("../harness/harness.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
+
+const SessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
+const McpSet = @import("../mcp/tools.zig").Set;
+
+fn file_catalog(
+    harness: *FileHarness,
+    session: *SessionCatalog,
+    mcp_set: *McpSet,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    clock: *SystemClock,
+) error{ OutOfMemory, SystemResources, FixtureSetupFailed }!void {
+    try harness.init(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = root,
+        .bash = "/bin/bash",
+    });
+    errdefer harness.deinit();
+    const tools = @import("../harness/agent_tools.zig").of(harness);
+    mcp_set.* = try .build(arena, tools, &.{});
+    session.start(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = clock.clock(),
+        .harness = harness,
+        .mcp_set = mcp_set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try arena.print("{s}/grammar-cache", .{root}),
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = .{ .kind = .passthrough, .available = false },
+        .session = "s_replay",
+    }) catch |err| {
+        std.debug.print("Fixture setup failed: {t}\n", .{err});
+        return error.FixtureSetupFailed;
+    };
+}
+
+// reference: src/native_eval/cm_lua_helpers_test.odin:93
+test "codemode parity replay: read all large files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const line = "界\n";
+    const repeats = 1_000_000;
+    const big = try arena.alloc(u8, 1 + repeats * line.len + "END".len);
+    big[0] = 'a';
+    for (0..repeats) |at| @memcpy(big[1 + at * line.len ..][0..line.len], line);
+    @memcpy(big[1 + repeats * line.len ..], "END");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "big.txt", .data = big });
+    const huge = try arena.alloc(u8, (8 << 20) + 1);
+    @memset(huge, 'x');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "huge.txt", .data = huge });
+    var clock = SystemClock.init(testing.io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    defer harness.deinit();
+    defer session.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const opts: codemode.Options = .{ .stop = &stop };
+    const catalog = session.codemode.catalog;
+    const pages = try codemode.run(
+        testing.allocator,
+        arena,
+        catalog,
+        "return #read_all('big.txt')",
+        opts,
+    );
+    try testing.expectEqualStrings("4000004", pages.text);
+    try testing.expectEqual(4, pages.nested.len);
+    const result = try codemode.run(testing.allocator, arena, catalog,
+        \\local s=read_all('big.txt'); assert(#s==4000004, #s)
+        \\assert(s:sub(1,4)=='a界' and s:sub(-4)=='\nEND' and s:sub(2,9)=='界\n界\n')
+        \\local ok,e=pcall(string.gsub,s,'界',''); assert(not ok and
+        \\    e:find('3.8 MiB, over the 1 MiB of one pattern call',1,true) and
+        \\    e:find('s:sub(1048577, 2097152), ... (4 parts)',1,true), e)
+        \\local ok,e=pcall(read_all,'huge.txt'); assert(not ok and
+        \\    e:find('8388609 bytes, over the 8388608 of read_all, nothing read',1,true) and
+        \\    e:find('lines(path)',1,true), e)
+        \\local n,last=0,nil; for l,k in lines('big.txt') do n=k; last=l end;
+        \\assert(n==1000001 and last=='END', n)
+        \\assert(#s:upper()==4000004 and s:upper():sub(-3)=='END' and s:reverse():sub(1,4)=='DNE\n')
+        \\return 'ok'
+    , opts);
+    try testing.expectEqualStrings("ok", result.text);
+    try testing.expect(!result.failed);
+}
+
+// no reference test: git grep 'text(.*tools.find\|text(fs)\|text(f)' -- 'src/*_test.odin'
+// expected from: the reference binary, rand-ref-c call 1 (before the agent guide line)
+test "codemode parity replay: show a structured find" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    for ([_][]const u8{
+        ".artifacts", ".git", ".pi",      ".ymir", "assets", "build", "data", "docs",
+        "examples",   "src",  "testdata", "tools",
+    }) |folder| try tmp.dir.createDir(testing.io, folder, .default_dir);
+    for ([_][]const u8{
+        ".gitignore", "AGENTS.md", "README.md", "build.sh", "build_hot_reload.sh",
+        "check.sh",   "test.sh",
+    }) |name| try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "" });
+    const List = struct { folder: []const u8, names: []const []const u8 };
+    for ([_]List{ .{ .folder = "data/jev/calibration-20261108-r1", .names = &.{
+        "analysis-body", "execution-calibration", "execution-validation",
+    } }, .{ .folder = "docs/bench/jev-compact-tool-simulation-20261108", .names = &.{
+        "diagnostic-offline", "diagnostic", "dispatch",  "lifecycle",      "offline",
+        "prepare",            "privacy",    "prototype", "repair-offline",
+    } } }) |list| {
+        try tmp.dir.createDirPath(testing.io, list.folder);
+        for (list.names) |name| try tmp.dir.writeFile(testing.io, .{
+            .sub_path = try arena.print("{s}/{s}.js", .{ list.folder, name }),
+            .data = "",
+        });
+    }
+    var clock = SystemClock.init(testing.io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    defer harness.deinit();
+    defer session.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, session.codemode.catalog,
+        \\local f=tools.find({path=".",pattern="*.js"},{structured=true})
+        \\text(f)
+        \\text(tools.ls{path="."})
+    , .{ .stop = &stop });
+    try testing.expectEqualStrings(
+        "summary: 12 files in 2 folders\n" ++
+            "\"data/jev/calibration-20261108-r1/\"[3]: " ++
+            "analysis-body.js,execution-calibration.js,execution-validation.js\n" ++
+            "\"docs/bench/jev-compact-tool-simulation-20261108/\"[9]: " ++
+            "diagnostic-offline.js,diagnostic.js,dispatch.js,lifecycle.js,offline.js," ++
+            "prepare.js,privacy.js,prototype.js,repair-offline.js\n\n" ++
+            "dirs[12]: .artifacts,.git,.pi,.ymir,assets,build,data,docs," ++
+            "examples,src,testdata,tools\n" ++
+            "files[7]: .gitignore,AGENTS.md,README.md,build.sh," ++
+            "build_hot_reload.sh,check.sh,test.sh\n",
+        result.text,
+    );
+    try testing.expect(!result.failed);
+}
+
+// reference: src/native_eval/cm_lua_helpers_test.odin:505
+test "codemode parity replay: structured grep past the text default" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var clock = SystemClock.init(testing.io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    defer harness.deinit();
+    defer session.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, session.codemode.catalog,
+        \\local lines = {}; for i = 1, 300 do lines[i] = 'hit ' .. i end
+        \\tools.write{path='many.txt', content=table.concat(lines, '\n')}
+        \\local m = tools.grep({pattern='hit',path='many.txt'},{structured=true})
+        \\assert(#m.items==300 and not m.truncated, 'structured grep past the text default: '
+        \\    ..#m.items)
+        \\return 'ok'
+    , .{ .stop = &stop });
+    try testing.expectEqualStrings("ok", result.text);
+    try testing.expect(!result.failed);
+}
+
+// no reference test: git grep -E 'output cap|structured.*cut' -- 'src/native_eval/*test.odin'
+// Exact text: both binaries on the fixture in grep-cap-probe.lua.
+test "codemode parity replay: structured grep keeps the rows before the script cut" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var clock = SystemClock.init(testing.io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    defer harness.deinit();
+    defer session.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, session.codemode.catalog,
+        \\local wide = 'hit ' .. string.rep('x', 496) .. '\n'
+        \\tools.write{path='wide.txt', content=string.rep(wide, 320)}
+        \\tools.write{path='short.txt', content=string.rep('hit\n', 2100)}
+        \\local function show(label, path, limit)
+        \\  local m = tools.grep({pattern='hit',path=path,limit=limit},{structured=true})
+        \\  text(label .. ' ' .. #m.items .. ' ' .. tostring(m.truncated) .. ' '
+        \\    .. m.items[#m.items].line)
+        \\end
+        \\show('bytes', 'wide.txt')
+        \\show('lines', 'short.txt')
+        \\show('limit', 'wide.txt', 10)
+        \\show('bytes before limit', 'wide.txt', 200)
+    , .{ .stop = &stop });
+    var lines = std.mem.splitScalar(u8, result.text, '\n');
+    try testing.expectEqualStrings("bytes 101 false 101", lines.next() orelse "");
+    try testing.expectEqualStrings("lines 2000 false 2000", lines.next() orelse "");
+    try testing.expectEqualStrings("limit 10 true 10", lines.next() orelse "");
+    try testing.expectEqualStrings("bytes before limit 101 false 101", lines.next() orelse "");
+    try testing.expectEqual(@as(?[]const u8, null), lines.next());
+    try testing.expect(!result.failed);
+}
 
 test "codemode: a call returns its text, the args drop expect, prints come first" {
     var r: Run = .init();
@@ -1892,13 +2126,20 @@ test "codemode: replace_all finds, reads raw and writes through the catalog; rea
     try testing.expectEqualStrings("1 a.txt true\n\n[returned]\nold x\n", r.result.text);
     try testing.expectEqual(@as(usize, 4), r.fake.calls.items.len);
     try testing.expectEqualStrings(
-        "find {\"pattern\":\"*.txt\",\"limit\":10000}",
+        "find {\"limit\":10000,\"pattern\":\"*.txt\"}",
         r.fake.calls.items[0],
     );
-    try testing.expectEqualStrings("read {\"path\":\"a.txt\",\"raw\":true}", r.fake.calls.items[1]);
     try testing.expectEqualStrings(
-        "write {\"path\":\"a.txt\",\"content\":\"new x\\n\"}",
+        "read {\"byte\":0,\"path\":\"a.txt\",\"whole\":true}",
+        r.fake.calls.items[1],
+    );
+    try testing.expectEqualStrings(
+        "write {\"content\":\"new x\\n\",\"path\":\"a.txt\"}",
         r.fake.calls.items[2],
+    );
+    try testing.expectEqualStrings(
+        "read {\"byte\":0,\"bytes\":true,\"path\":\"a.txt\",\"whole\":true}",
+        r.fake.calls.items[3],
     );
     try r.go("text(select(2, pcall(replace_all, {expect='1'})))", r.opts());
     try testing.expectEqualStrings(

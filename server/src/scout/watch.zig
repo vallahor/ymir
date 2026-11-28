@@ -160,6 +160,27 @@ fn stable(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
+// reference: src/agent_core/scout_watch_test.odin:48
+test "reference scout: watch stability ignores relation and navigation rows" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const head = "[answer stage: scan]\n";
+    const tail = "map.odin (2 lines) odin\n  2-2 struct Alpha\n[end of selected rows]\n";
+    const confirmed = head ++
+        "[relation map.odin:2-2 -> map.odin:2-2; reference; LSP confirmed]\n" ++
+        "[LSP map.odin: confirmed; 1 symbol; lsp{}]\n" ++
+        "  [navigation confirmed: 1 edge]\n  map.odin:2-2 struct Alpha\n" ++ tail;
+    const timeout = head ++ "[LSP map.odin: timeout; navigation deadline reached; read{}]\n" ++
+        "  [navigation timeout: unknown]\n";
+    const timed_out = try stable(arena, timeout ++ tail);
+    try std.testing.expectEqualStrings(try stable(arena, confirmed), timed_out);
+    try std.testing.expectEqualStrings(head ++ tail, timed_out);
+    const edited = try stable(arena, timeout ++
+        "map.odin (2 lines) odin\n  2-2 struct Beta\n[end of selected rows]\n");
+    try std.testing.expect(!std.mem.eql(u8, edited, timed_out));
+}
+
 pub const Change = struct {
     index: u8,
     notice: []const u8,

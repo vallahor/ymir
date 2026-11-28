@@ -552,11 +552,19 @@ pub fn run(
         session_id,
         "the session runner did not open: Project",
     );
+    const launch_resolved: ?[]const u8 = if (parsed.cwd) |cwd|
+        paths.real_path(arena, io, cwd) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        }
+    else
+        root;
+    // Resolve links before removing `..`. The lexical fallback is only a launch path.
     const launch = if (parsed.cwd) |cwd| paths.absolute(
         arena,
         os,
         current,
-        cwd,
+        launch_resolved orelse cwd,
     ) catch return fail.send(out, session_id, "the session runner did not open: Project") else root;
     // A worker's run row: its prompt, its policy chain, its security mode and its role.
     const worker_run: ?WorkerRun = if (parsed.worker)
@@ -611,7 +619,11 @@ pub fn run(
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
     // Read before Git resolves the tree, as at a trust (`TrustFeed.trusted`).
     const launch_read = try tree_mark(arena, io, launch);
-    const launch_root = try launch_tree(arena, io, launch);
+    const launch_consent_root = if (launch_resolved != null)
+        try resolved_tree(arena, io, launch)
+    else
+        null;
+    const launch_root = launch_consent_root orelse launch;
     const launch_mark = mark_at_root(launch_read, launch_root);
     const decided = try session_trust(arena, io, &layout, init.environ_map, folders.home, .{
         .worker = worker_run != null,
@@ -792,23 +804,25 @@ pub fn run(
     };
     defer mcp_live.deinit();
     try mcp_live.open();
-    // The plugins the user trusted and enabled for this root. They outlive the catalog and
-    // the runner, which call them.
-    const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
-    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    // A worker uses its launch worktree. A main session still needs the project receipt:
+    // choosing a nested checkout for its working folder cannot grant plugin consent.
+    const consent_root = if (worker_run != null) launch_consent_root else project: {
+        if (launch_consent_root) |tree| {
+            if (std.mem.eql(u8, tree, root)) break :project root;
+        }
+        if (std.mem.eql(u8, launch, root)) break :project null;
+        const tree = (try resolved_tree(arena, io, root)) orelse break :project null;
+        break :project if (std.mem.eql(u8, tree, root)) root else null;
+    };
+    // The plugin host outlives the catalog and runner that call it.
     var service_http: plugin.service.HttpTransport = .init(gpa, io);
     defer service_http.deinit();
-    var plugins: plugin.Host = try .init(gpa, io, .{
-        .plugins_dir = try layout.file(arena, os, plugin.Host.PLUGINS_FOLDER),
-        .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
-        .root = root,
-        .built_in_providers = built_in,
-        .services = .{
-            .transport = service_http.transport(),
-            .credentials = .of_environ(init.environ_map),
-        },
+    var plugin_host = try open_session_plugins(gpa, io, arena, os, &layout, consent_root, .{
+        .transport = service_http.transport(),
+        .credentials = .of_environ(init.environ_map),
     });
-    defer plugins.deinit();
+    defer plugin_host.deinit();
+    const plugins = if (consent_root != null) &plugin_host else null;
     // The user's question card of ask_user{}: before the coordination that points at it.
     var question_card: AskCard = .init(gpa, io);
     defer question_card.deinit();
@@ -909,7 +923,7 @@ pub fn run(
     var reload_slot: ReloadSlot = .init(gpa, io);
     defer reload_slot.deinit();
     // The plugin swap and the MCP swap take turns with the catalogs' lists.
-    mcp_live.host = &plugins;
+    mcp_live.host = plugins;
     if (coordinated) {
         coordination.coordinator.skills = &skills;
         try coordination.coordinator.workers_routes(
@@ -941,7 +955,7 @@ pub fn run(
         .allowlist = &session_tools.allowlist,
         .auto_download = try settings_layers.auto_download(arena, &loaded.stack),
         .session = session_id,
-        .plugins = &plugins,
+        .plugins = plugins,
         .coordination = if (coordinated) &coordination else null,
         .skills = &skills,
         .reload = &reload_slot,
@@ -970,11 +984,11 @@ pub fn run(
     session_catalog.codemode.workspace.?.git_env = &git_env;
     session_catalog.codemode.outcome = outcome;
     session_tools.harness.context.outcome = outcome;
-    {
+    if (plugins) |host| {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
         var refused: plugin.Host.Diagnostics = .{};
-        plugins.reload(scratch.allocator(), &refused) catch |err| switch (err) {
+        host.reload(scratch.allocator(), &refused) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |refusal| std.log.warn(
                 "plugins: no plugin loads: {s}",
@@ -1069,7 +1083,7 @@ pub fn run(
         .db = if (worker_run != null) open_worker_db(arena, root, .read_only) else null,
         .id = session_id,
         .env = &keys.env,
-        .registry = &plugins.registry,
+        .registry = &plugin_host.registry,
         .chatgpt = &chatgpt,
         .claude_login = &claude_login,
         .model = worker_model,
@@ -1162,8 +1176,8 @@ pub fn run(
     models.set_fold_at(try settings_layers.context_at(arena, &loaded.stack));
     models.set_fold_keep(try settings_layers.context_keep(arena, &loaded.stack));
     models.hooks = undo.hooks();
-    models.registry = &plugins.registry;
-    models.fold_plugins = &plugins;
+    models.registry = &plugin_host.registry;
+    models.fold_plugins = plugins;
     models.keys = &keys;
     models.chatgpt = &chatgpt;
     models.claude_login = &claude_login;
@@ -1222,7 +1236,7 @@ pub fn run(
     var backend_agent: claude_module.BackendAgent = .{
         .native = models.agent(),
         .claude = &claude_agent,
-        .registry = &plugins.registry,
+        .registry = &plugin_host.registry,
     };
     if (coordinated) coordination.agent = backend_agent.agent();
     if (coordinated) coordination.shells = session_tools.harness.shells();
@@ -1242,7 +1256,7 @@ pub fn run(
     const runner_out = if (worker_run != null) &discard.writer else out;
     // A session asks its limit plugins after each model call; a worker run's usage goes to the
     // host, whose limit route decides on it.
-    var limit_route: limit_module.PluginsRoute = .{ .plugins = &plugins };
+    var limit_route: limit_module.PluginsRoute = .{ .plugins = &plugin_host };
     var trust_feed: TrustFeed = .{
         .arena = arena,
         .io = io,
@@ -1278,7 +1292,7 @@ pub fn run(
         .clock = system_clock.clock(),
         .root = root,
         .session = session_id,
-        .plugins = &plugins,
+        .plugins = &plugin_host,
         .keys = &keys,
         .transport = service_http.transport(),
         .claude_login = &claude_login,
@@ -1298,7 +1312,7 @@ pub fn run(
         .reload = reload_feed.sink(),
         .db_path = session_db,
         .worker = worker_run != null,
-        .plugins = &plugins,
+        .plugins = plugins,
         .backend = backend orelse first_backend(
             if (start_model.len > 0) start_model else init.environ_map.get("YMIR_MODEL") orelse "",
             worker_run != null,
@@ -1306,7 +1320,7 @@ pub fn run(
         // A worker run and an oracle keep the backend of their source.
         .backend_sink = if (prompt_role == .main) backend_agent.backend_sink() else .none,
         .home = folders.home,
-        .limit = if (worker_run == null) limit_route.hook() else null,
+        .limit = if (worker_run == null and plugins != null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
         .gate = gate.user_gate(),
         .undo = &undo,
@@ -3972,14 +3986,49 @@ fn worker_hosts(
     };
 }
 
+fn open_session_plugins(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    arena: std.mem.Allocator,
+    os: paths.Os,
+    layout: *const paths.StateLayout,
+    root: ?[]const u8,
+    services: ?plugin.service.Services,
+) paths.Error!plugin.Host {
+    // The built-in catalog and account usage still need an empty registry when consent is off.
+    const consent_root = root orelse return .init(gpa, io, .{
+        .root = "",
+        .plugins_dir = "",
+        .store_path = "",
+    });
+    const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
+    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    return .init(gpa, io, .{
+        .plugins_dir = try layout.file(arena, os, plugin.Host.PLUGINS_FOLDER),
+        .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
+        .root = consent_root,
+        .built_in_providers = built_in,
+        .services = services,
+    });
+}
+
 /// The working-tree root of the launch folder; the folder itself when it does not resolve.
 fn launch_tree(
     arena: std.mem.Allocator,
     io: std.Io,
     launch: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
-    return trust.tree_root(arena, io, launch) catch |err| switch (err) {
-        error.NoTreeRoot => launch,
+    return (try resolved_tree(arena, io, launch)) orelse launch;
+}
+
+/// A missing worktree may still have a launch path, but it has no consent key.
+fn resolved_tree(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    folder: []const u8,
+) std.mem.Allocator.Error!?[]const u8 {
+    return trust.tree_root(arena, io, folder) catch |err| switch (err) {
+        error.NoTreeRoot => null,
         error.OutOfMemory => return error.OutOfMemory,
     };
 }
@@ -12083,6 +12132,301 @@ fn test_git_init(arena: std.mem.Allocator, folder: []const u8) !void {
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });
     if (!result.term.success()) return error.GitFailed;
+}
+
+// reference: src/plugin_host/host_test.odin:362
+// The runner must pass the actual checkout to the plugin host, not the scheduler's project.
+test "runner process: plugin consent follows the launch worktree" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "repo/subdir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/subdir/file", .data = "fixture" });
+    const project = try std.fs.path.join(arena, &.{ home, "repo" });
+    const checkout = try request_worker_checkout(arena, io, home, project);
+    const linked_subdir = try std.fs.path.join(arena, &.{ checkout, "subdir" });
+    const subdir = try std.fs.path.join(arena, &.{ project, "subdir" });
+    const root = try launch_tree(arena, io, subdir);
+    const linked_root = try launch_tree(arena, io, linked_subdir);
+    try testing.expectEqualStrings(project, root);
+    try testing.expectEqualStrings(checkout, linked_root);
+    try tmp.dir.createDirPath(io, "state");
+    try tmp.dir.createDirPath(io, "sources/demo");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sources/demo/plugin.json",
+        .data = "{\"id\":\"demo\",\"version\":\"0.1.0\",\"contract\":1,\"experimental\":true," ++
+            "\"runtime\":\"lua\",\"entry\":\"main.lua\",\"roles\":\"both\"}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sources/demo/main.lua",
+        .data =
+        \\return function(op,input,config)
+        \\ if op == 'register' then
+        \\  return '[{"kind":"command","id":"hello","description":"Hello"}]'
+        \\ end
+        \\ local args = json.decode(input); local cfg = json.decode(config)
+        \\ return json.encode({text = cfg.text or args.text or 'hello'})
+        \\end
+        ,
+    });
+    const state = try std.fs.path.join(arena, &.{ home, "state" });
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    var main = try open_session_plugins(gpa, io, arena, .native, &layout, root, null);
+    defer main.deinit();
+    const package = try std.fs.path.join(arena, &.{ home, "sources", "demo" });
+    try main.install(arena, package, null);
+    try main.set(arena, "demo", .trust, null);
+    try main.set(arena, "demo", .enable, null);
+    var top = try open_session_plugins(gpa, io, arena, .native, &layout, project, null);
+    defer top.deinit();
+    try top.reload(arena, null);
+    try testing.expectEqual(1, top.registry.entries.len);
+    try top.configure(arena, "demo", "{\"text\":\"canonical receipt\"}", null);
+    try main.reload(arena, null);
+    try expect_plugin_receipt(&main, arena, "{\"text\":\"canonical receipt\"}");
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(io, "repo/.ymir/local/project.db", .{}),
+    );
+    var linked = try open_session_plugins(gpa, io, arena, .native, &layout, linked_root, null);
+    defer linked.deinit();
+    try linked.reload(arena, null);
+    try testing.expectEqual(0, linked.registry.entries.len);
+    const report = try linked.inspect(arena);
+    try testing.expect(std.mem.find(u8, report, "\"trusted\":false") != null);
+    try testing.expect(std.mem.find(u8, report, "\"enabled\":false") != null);
+    try testing.expectError(error.TrustMissing, linked.set(arena, "demo", .enable, null));
+    try linked.set(arena, "demo", .trust, null);
+    try linked.reload(arena, null);
+    try testing.expectEqual(0, linked.registry.entries.len);
+    try linked.set(arena, "demo", .enable, null);
+    var linked_top = try open_session_plugins(
+        gpa,
+        io,
+        arena,
+        .native,
+        &layout,
+        checkout,
+        null,
+    );
+    defer linked_top.deinit();
+    try linked_top.reload(arena, null);
+    try testing.expectEqual(1, linked_top.registry.entries.len);
+    try linked_top.configure(arena, "demo", "{\"text\":\"linked receipt\"}", null);
+    try linked.reload(arena, null);
+    try expect_plugin_receipt(&linked, arena, "{\"text\":\"linked receipt\"}");
+    try main.reload(arena, null);
+    try expect_plugin_receipt(&main, arena, "{\"text\":\"canonical receipt\"}");
+}
+
+fn expect_plugin_receipt(
+    host: *plugin.Host,
+    arena: std.mem.Allocator,
+    expected: []const u8,
+) !void {
+    const reply = try host.command(arena, "demo", "hello", "{}");
+    try std.testing.expect(!reply.is_error);
+    try std.testing.expectEqualStrings(expected, reply.text);
+}
+
+// no reference test: git grep -n -E 'find_work_tree_root|plugins_init' PIN -- '*_test.odin'
+// expected from: the reference binary, first-valid symlink, command hello output.
+test "runner process: plugin consent at a symlink parent uses the real checkout" {
+    try test_plugin_consent_route(.symlink_parent);
+}
+
+// reference: src/project/project_test.odin:102
+// The reference rejects the bare root even with a receipt from before it became bare.
+test "runner process: plugin consent at a bare root ignores a stale receipt" {
+    try test_plugin_consent_route(.bare);
+}
+
+// no reference test: git grep -n -E 'plugins_init|work_dir' PIN -- '*_test.odin'
+// expected from: the main binary at 8e6be849, first-valid nested; the project key is stricter.
+test "runner process: plugin consent at a nested checkout needs the project receipt" {
+    try test_plugin_consent_route(.nested);
+}
+
+const PluginConsentCase = enum { symlink_parent, bare, nested };
+const PLUGIN_RECEIPT_TEXT = "canonical receipt";
+
+fn test_plugin_consent_route(case: PluginConsentCase) !void {
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/nested/subdir");
+    try tmp.dir.createDir(io, "home", .default_dir);
+    try tmp.dir.createDir(io, "state", .default_dir);
+    try tmp.dir.createDir(io, "tmp", .default_dir);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", arena);
+    const state = try tmp.dir.realPathFileAlloc(io, "state", arena);
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const nested = try tmp.dir.realPathFileAlloc(io, "repo/nested", arena);
+    try test_git_init(arena, repo);
+    try test_git_init(arena, nested);
+    const receipt_root = switch (case) {
+        .symlink_parent, .nested => nested,
+        .bare => repo,
+    };
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    try test_install_consent_plugin(arena, tmp.dir, &layout, receipt_root);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("YMIR_STATE_DIR", state);
+    try env.put("TMPDIR", try tmp.dir.realPathFileAlloc(io, "tmp", arena));
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
+    const request =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/plugin/command\",\"params\":{" ++
+        "\"session\":\"s_consent\",\"plugin\":\"demo\",\"command\":\"hello\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "request.jsonl", .data = request });
+    const input = try tmp.dir.realPathFileAlloc(io, "request.jsonl", arena);
+    const checkout = switch (case) {
+        .symlink_parent => nested,
+        .bare, .nested => repo,
+    };
+    const launch = switch (case) {
+        .symlink_parent => link: {
+            try tmp.dir.symLink(io, "nested/subdir", "repo/link", .{ .is_directory = true });
+            break :link "link/..";
+        },
+        .bare => bare: {
+            // First prove the same runner can call the command with the existing receipt.
+            const accepted = try test_consent_command(arena, &env, binary, input, repo, repo, repo);
+            try std.testing.expectEqualStrings(PLUGIN_RECEIPT_TEXT, accepted orelse "");
+            try tmp.dir.deleteTree(io, "repo/.git");
+            try test_git_bare(arena, repo, &env);
+            break :bare repo;
+        },
+        .nested => nested,
+    };
+    const reply = try test_consent_command(arena, &env, binary, input, repo, checkout, launch);
+    switch (case) {
+        .symlink_parent => {
+            try std.testing.expectEqualStrings(PLUGIN_RECEIPT_TEXT, reply orelse "");
+            try test_consent_work_folder(arena, checkout, nested);
+        },
+        .bare, .nested => try std.testing.expectEqual(@as(?[]const u8, null), reply),
+    }
+}
+
+fn test_git_bare(arena: std.mem.Allocator, root: []const u8, env: *std.process.Environ.Map) !void {
+    const result = try std.process.run(arena, std.testing.io, .{
+        .argv = &.{ "/usr/bin/git", "init", "-q", "--bare", "--template=", root },
+        .environ_map = env,
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    try std.testing.expect(result.term.success());
+}
+
+fn test_install_consent_plugin(
+    arena: std.mem.Allocator,
+    dir: std.Io.Dir,
+    layout: *const paths.StateLayout,
+    root: []const u8,
+) !void {
+    const io = std.testing.io;
+    try dir.createDirPath(io, "source/demo");
+    try dir.writeFile(io, .{
+        .sub_path = "source/demo/plugin.json",
+        .data = "{\"id\":\"demo\",\"version\":\"0.1.0\",\"contract\":1,\"experimental\":true," ++
+            "\"runtime\":\"lua\",\"entry\":\"main.lua\",\"roles\":\"both\"}",
+    });
+    try dir.writeFile(io, .{
+        .sub_path = "source/demo/main.lua",
+        .data =
+        \\return function(op)
+        \\ if op == 'register' then
+        \\  return json.encode({{kind='command', id='hello', description='Hello'}})
+        \\ end
+        \\ return [[{"text":"canonical receipt"}]]
+        \\end
+        ,
+    });
+    const gpa = std.testing.allocator;
+    var host = try open_session_plugins(gpa, io, arena, .native, layout, root, null);
+    defer host.deinit();
+    try host.install(arena, try dir.realPathFileAlloc(io, "source/demo", arena), null);
+    try host.set(arena, "demo", .trust, null);
+    try host.set(arena, "demo", .enable, null);
+}
+
+fn test_consent_command(
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    binary: []const u8,
+    input: []const u8,
+    current: []const u8,
+    root: []const u8,
+    launch: []const u8,
+) !?[]const u8 {
+    const output_bytes_max = 16 * 1024;
+    const call = try std.process.run(arena, std.testing.io, .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "input=$1; shift; exec \"$@\" < \"$input\"",
+            "sh",
+            input,
+            binary,
+            "--run",
+            "--root",
+            root,
+            "--session",
+            "s_consent",
+            "--cwd",
+            launch,
+        },
+        .cwd = .{ .path = current },
+        .environ_map = env,
+        .stdout_limit = .limited(output_bytes_max),
+        .stderr_limit = .limited(output_bytes_max),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } },
+    });
+    errdefer std.debug.print("plugin runner:\n{s}\n{s}\n", .{ call.stdout, call.stderr });
+    try std.testing.expect(call.term.success());
+    const Reply = struct {
+        id: ?u32 = null,
+        result: ?struct { value: struct { text: []const u8 } } = null,
+    };
+    var lines = std.mem.tokenizeScalar(u8, call.stdout, '\n');
+    for (0..output_bytes_max) |_| {
+        const line = lines.next() orelse return error.MissingReply;
+        const reply = try codec.decode(Reply, arena, line, null);
+        if (reply.id == 1) return if (reply.result) |result| result.value.text else null;
+    }
+    return error.OutputLimit;
+}
+
+fn test_consent_work_folder(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    expected: []const u8,
+) !void {
+    var db = try sqlite.Db.open(try session.db_path(arena, root, "s_consent"), .read_only);
+    defer db.close();
+    var row = try db.prepare("SELECT json_extract(value, '$') FROM setting WHERE key = ?");
+    defer row.finalize();
+    try row.bind_text(1, Runner.WORK_DIR_KEY);
+    try std.testing.expect(try row.step());
+    try std.testing.expectEqualStrings(expected, row.column_text(0));
 }
 
 /// The earlier program's store: exactly its two tables.

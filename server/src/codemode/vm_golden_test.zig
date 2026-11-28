@@ -513,14 +513,9 @@ fn answer(
         .text = "bash failed",
         .failed = true,
     };
-    if (eql(u8, name, "read") and has(args, "\"whole\":true")) {
-        for (FILES_FAILED) |f| {
-            if (has(args, f[0])) return .{ .text = f[1], .failed = true };
-        }
-        // The pinned host's fallback response ends in the bytes returned by the whole read.
-        return .{ .text = try arena.print("{d}\n{s}", .{ FILE_DEFAULT.len, FILE_DEFAULT }) };
+    if (eql(u8, name, "read") and (has(args, "\"raw\":true") or has(args, "\"whole\":true"))) {
+        return raw(arena, args, files);
     }
-    if (eql(u8, name, "read") and has(args, "\"raw\":true")) return raw(arena, args, files);
     if (eql(u8, name, "read") and structured and has(args, "\"a.txt\"")) return .{
         .text = "a.txt: 10 lines",
         .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":10,\"total\":10,\"lines\":[\"l" ++
@@ -753,6 +748,7 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
         offset: ?u64 = null,
         byte: ?u64 = null,
         limit: ?u32 = null,
+        whole: bool = false,
     };
     const parsed = std.json.parseFromSliceLeaky(
         Args,
@@ -775,16 +771,23 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
     }
     if (has(path, "[exit ") or std.mem.eql(u8, path, "bad.txt")) return .{ .text = "zzz\nq" };
     // reference: src/native_eval/native_eval_test.odin:78
-    if (std.mem.eql(u8, path, "a.txt") and parsed.offset == null) return .{
+    if (!parsed.whole and std.mem.eql(u8, path, "a.txt") and parsed.offset == null) return .{
         .text = "1 0 10 99\n",
         .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":0,\"total\":10,\"lines\":[]}",
     };
     var content: []const u8 = FILE_DEFAULT;
-    for (FILES) |f| {
-        if (std.mem.eql(u8, path, f[0])) content = f[1];
+    // The line-page fixture and the replacement fixture use different content for a.txt.
+    if (!parsed.whole or !std.mem.eql(u8, path, "a.txt")) {
+        for (FILES) |f| {
+            if (std.mem.eql(u8, path, f[0])) content = f[1];
+        }
     }
     if (files) |own| {
         if (own.object.get(path)) |c| content = c.string;
+    }
+    if (parsed.whole) {
+        const from = @min(parsed.byte orelse 0, content.len);
+        return .{ .text = try arena.print("{d}\n{s}", .{ content.len, content[from..] }) };
     }
     if (parsed.offset) |offset| {
         // reference: src/native_eval/native_eval_test.odin:102

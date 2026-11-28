@@ -107,6 +107,7 @@ fn input(r: *Rules, arena: Allocator, tree: Tree, path: []const u8) Allocator.Er
     const body = try tree.read(arena, path, @min(FILE_MAX, r.source_left -| 1));
     if (body.missing) {
         r.ignore.release();
+        // Unowned worktree metadata is not opened outside the inventory's held roots.
         if (body.refused) r.partial = true;
         return null;
     }

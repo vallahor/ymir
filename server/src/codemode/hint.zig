@@ -1641,3 +1641,34 @@ test "codemode hint: an unknown global with no near name lists the helpers" {
 test "codemode hint: no rule gives none" {
     try expect_hint("error('x')", "[string \"codemode\"]:1: x", &.{}, "");
 }
+
+// reference: src/codemode/lua_test.odin:18
+test "reference contract: codemode audit hints" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const limit = try hint_for(
+        arena,
+        "for _,f in ipairs(files) do read_all(f) end",
+        "tool call limit (65536)",
+        &.{},
+    );
+    try testing.expect(std.mem.find(u8, limit, "replace_all{") != null);
+    try testing.expect(std.mem.find(u8, limit, "store(key, value)") != null);
+    for ([_][]const u8{ "dbg", "report" }) |name| {
+        const source = try arena.print("{s}(1)", .{name});
+        const failure = try arena.print(
+            "[string \"codemode\"]:1: attempt to call a nil value (global '{s}')",
+            .{name},
+        );
+        try testing.expect((try hint_for(arena, source, failure, &.{})).len != 0);
+    }
+    const iterator = try hint_for(
+        arena,
+        "",
+        "[string \"codemode\"]:3: attempt to get length of a function value (local 'rows')",
+        &.{},
+    );
+    const collect = "for v in jsonl(p) do t[#t + 1] = v end";
+    try testing.expect(std.mem.find(u8, iterator, collect) != null);
+}

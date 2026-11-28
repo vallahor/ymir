@@ -1,0 +1,1 @@
+{"queries":[{"id":"o","op":"orient","status":"ok","groups":[{"path":"src/c","kind":"directory"},{"path":"src/c/a.odin","kind":"file"},{"path":"src/c/b.odin","kind":"file"}]},{"id":"one","op":"files","status":"ok","groups":[{"path":"src/c/a.odin","kind":"file"}]}]}

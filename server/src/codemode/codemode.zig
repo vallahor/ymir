@@ -1768,6 +1768,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         }
     }
     try lib.set_fn(ev, ev.globals, "read_all", lua_read_all);
+    try lib.set_fn(ev, ev.globals, "read_json", lua_read_json);
     try lib.set_fn(ev, ev.globals, "replace_all", lua_replace_all);
     try lib.set_fn(ev, ev.globals, "lsp", lua_lsp);
     try lib.set_fn(ev, ev.globals, "edit_files", lua_edit_files);
@@ -2031,16 +2032,28 @@ fn effects_load(
     arena: Allocator,
     path: []const u8,
 ) support_io.Effects.Error!support_io.Loaded {
-    const ev: *Eval = @ptrCast(@alignCast(context));
+    return read_whole(@ptrCast(@alignCast(context)), arena, path, .bytes);
+}
+
+const WholeRead = enum { bytes, text };
+
+/// Each page is a counted read; append its contents without trimming them.
+fn read_whole(
+    ev: *Eval,
+    arena: Allocator,
+    path: []const u8,
+    form: WholeRead,
+) LuaFailure!support_io.Loaded {
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     var data: std.ArrayList(u8) = .empty;
+    // A page either ends the loop or advances toward the whole-read byte limit.
     while (true) {
         const args = try std.json.Stringify.valueAlloc(ev.arena, .{
+            .byte = data.items.len,
+            .bytes = if (form == .bytes) @as(?bool, true) else null,
             .path = path,
             .whole = true,
-            .byte = data.items.len,
-            .bytes = true,
-        }, .{});
+        }, .{ .emit_null_optional_fields = false });
         const result = try nested_call(
             ev,
             link.runner,
@@ -2054,8 +2067,13 @@ fn effects_load(
         const header, const chunk = std.mem.cutScalar(u8, result.text, '\n') orelse
             return .{ .fail = result.text };
         const size = std.fmt.parseInt(usize, header, 10) catch return .{ .fail = result.text };
+        const max = harness_files.RAW_BYTES_MAX;
+        if (size > max or chunk.len > max - data.items.len) return .{
+            .fail = try arena.print("{s}: whole read exceeds {d} bytes", .{ path, max }),
+        };
+        if (chunk.len == 0) break;
         try data.appendSlice(arena, chunk);
-        if (chunk.len == 0 or data.items.len >= size) break;
+        if (data.items.len >= size) break;
     }
     return .{ .data = data.items };
 }
@@ -3632,7 +3650,8 @@ const Link = struct {
 
     fn claim(context: *anyopaque, arena: Allocator, paths: []const []const u8) LuaFailure![]const u8 {
         const link: *Link = @ptrCast(@alignCast(context));
-        if (link.runner.catalog.find("claim") == null) return "claim is not available";
+        // An absent scheduler cannot hold a path. The write still goes through its gate.
+        if (link.runner.catalog.find("claim") == null) return "";
         const args = try std.json.Stringify.valueAlloc(arena, .{ .action = "claim", .paths = paths }, .{});
         const result = try nested_call(link.ev, link.runner, .{ .other = "claim" }, args, false, .write, .ok);
         if (result.failed) return if (result.text.len > 0) result.text else "claim failed";
@@ -3973,7 +3992,7 @@ fn tool_error(ev: *Eval, name: []const u8, text: []const u8) LuaFailure {
     return eval.throw(ev, text);
 }
 
-/// The exact bytes of a file for the helpers, as read_all reads them.
+/// A raw text read for helpers that consume a text file.
 fn read_file(ev: *Eval, path: []const u8) LuaFailure!file_helpers.Read {
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     return Link.read(&link, ev.arena, path);
@@ -3996,21 +4015,52 @@ fn lua_read_all(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             .{helpers.path_shown(ev, p)},
         ),
     );
-    const path = value.as_str(&ev.o, p);
+    const path = try ev.arena.dupe(u8, value.as_str(&ev.o, p));
     if (std.mem.startsWith(u8, path, "[exit ")) {
         return eval.throw_at_caller(ev, try helpers.exit_line_text(ev.arena, path));
     }
-    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
-    const read = try Link.read(&link, ev.arena, path);
-    if (read.binary) return eval.throw_at_caller(
-        ev,
-        try ev.arena.print("read_all({s}): is a binary file", .{path}),
-    );
-    if (read.err.len > 0) return eval.throw_at_caller(
-        ev,
-        try ev.arena.print("read_all({s}): {s}", .{ path, read.err }),
-    );
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, read.content));
+    return switch (try read_whole(ev, ev.arena, path, .bytes)) {
+        .data => |bytes| lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, bytes)),
+        .fail => |reason| eval.throw_at_caller(
+            ev,
+            try ev.arena.print("read_all({s}): {s}", .{ path, reason }),
+        ),
+    };
+}
+
+/// read_json(path): the file's JSON value, read as text.
+fn lua_read_json(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const raise: *const fn (*Eval, []const u8) LuaFailure =
+        if (ev.builtin_lua) eval.throw_at_caller else eval.throw;
+    const p = lib.arg(args, 0);
+    if (p.kind != .string or p.n == 0) return raise(ev, try ev.arena.print(
+        "read_json({s}): a path string is required",
+        .{helpers.path_shown(ev, p)},
+    ));
+    const path = try ev.arena.dupe(u8, value.as_str(&ev.o, p));
+    if (std.mem.startsWith(u8, path, "[exit ")) {
+        return raise(ev, try helpers.exit_line_text(ev.arena, path));
+    }
+    const content = switch (try read_whole(ev, ev.arena, path, .text)) {
+        .data => |data| data,
+        .fail => |reason| return raise(ev, try ev.arena.print(
+            "read_json({s}): {s}",
+            .{ path, reason },
+        )),
+    };
+    if (content.len > file_helpers.READ_WHOLE_MAX) return raise(ev, try ev.arena.print(
+        "read_json({s}): the file is {s}, over the 1 MiB one JSON value takes; nothing " ++
+            "decoded. A file of JSON lines: for v in jsonl(path) do ... end; any file: " ++
+            "for l, n in lines(path) do ... end; a part of one big value: " ++
+            "tools.bash{{command=\"jq ...\"}}",
+        .{ path, try lua_host.size_text(ev, content.len) },
+    ));
+    const s = try value.str_copy(&ev.o, ev.arena, content);
+    return switch (try json.decode_text(ev, s, s.n)) {
+        .ok => |v| lib.ret1(ev, v),
+        .err => |m| raise(ev, try ev.arena.print("read_json({s}): {s}", .{ path, m })),
+    };
 }
 
 fn lua_replace_all(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
@@ -4263,7 +4313,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (payload.kind == .table) return lib.ret1(ev, helpers.text_result(ev, payload.u.t));
         return lib.ret1(ev, payload);
     }
-    if (native_wait and helper == .wait) {
+    if (native_wait and helper == .wait and !wait_for_runs(ev, fields)) {
         const details = try detail_object(ev.arena, result.details_json);
         const text = try value.str_copy(&ev.o, ev.arena, result.text);
         const Outcome = enum { Timeout, timeout };
@@ -4352,6 +4402,13 @@ fn textual(helper: helpers.Helper) bool {
     };
 }
 
+/// An empty ids table requests no run; it does not take mail.
+fn wait_for_runs(ev: *Eval, fields: Value) bool {
+    if (fields.kind != .table) return false;
+    if (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "mail"))) return false;
+    return value.truthy(value.raw_get_str(&ev.o, fields.u.t, "ids"));
+}
+
 const WAIT_INTERRUPTED = "a wait in this script already ended for mail: end the script to " ++
     "read it, then wait again";
 
@@ -4360,9 +4417,7 @@ const WAIT_INTERRUPTED = "a wait in this script already ended for mail: end the 
 fn mail_poll(ev: *Eval, helper: helpers.Helper, fields: Value) bool {
     if (helper != .wait) return false;
     if (fields.kind != .table) return false;
-    const mail = value.raw_get_str(&ev.o, fields.u.t, "mail");
-    const ids = value.raw_get_str(&ev.o, fields.u.t, "ids");
-    if (!value.truthy(mail) and value.truthy(ids)) return false;
+    if (wait_for_runs(ev, fields)) return false;
     if (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "call"))) return false;
     const seconds = value.raw_get_str(&ev.o, fields.u.t, "seconds");
     return switch (seconds.kind) {
@@ -4440,14 +4495,15 @@ fn call_wait_tools(
 ) LuaFailure!Result {
     const arena = ev.arena;
     const Args = struct {
-        ids: ?[]const []const u8 = null,
+        ids: ?std.json.Value = null,
         mail: bool = false,
         call: ?i64 = null,
         seconds: f64 = 30,
     };
+    const form = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}";
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{}) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return eval.throw(ev, "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}");
+        return eval.throw(ev, form);
     };
     if (args.mail or args.ids == null) {
         const payload = try std.json.Stringify.valueAlloc(arena, .{
@@ -4468,13 +4524,19 @@ fn call_wait_tools(
         return result;
     }
     // Given ids, even none (wait{ids={}}, wait_workers{}), wait for runs, not mail.
-    const ids = args.ids.?;
-    if (ids.len == 0) return .{ .text = "{}", .details_json = "{}" };
+    const ids = switch (args.ids.?) {
+        .array => |list| list.items,
+        .object => |map| if (map.count() == 0) &.{} else return eval.throw(ev, form),
+        else => return eval.throw(ev, form),
+    };
     var rows: std.json.ObjectMap = .empty;
     var notice: ?std.json.Value = null;
-    for (ids) |id| {
+    const Action = enum { wait, status };
+    for (ids) |item| {
+        if (item != .string) return eval.throw(ev, form);
+        const id = item.string;
         const payload = try std.json.Stringify.valueAlloc(arena, .{
-            .action = "wait",
+            .action = if (notice == null) Action.wait else Action.status,
             .id = id,
             .timeout = if (notice == null) args.seconds else 0,
         }, .{});
@@ -4744,6 +4806,14 @@ fn call_args(
     }
     const direct = form.structured and !runner_of(ev).helper_call;
     const target: catalog_module.CallName = .decode(name);
+    // The helper asks for exact content rather than the public page object.
+    if (form.structured and target == .builtin and target.builtin == .read and !direct) {
+        const raw = value.raw_get_str(&ev.o, t, "raw");
+        if (raw.kind == .bool and raw.u.b) {
+            try value.raw_set_str(&ev.o, ev.arena, copy, "raw", raw);
+            count += 1;
+        }
+    }
     if (direct and target == .builtin) {
         switch (target.builtin) {
             .read => copy = try structured_read_fields(ev, copy, form),
@@ -5253,7 +5323,10 @@ fn structured_value(
     try value.raw_set_str(&ev.o, ev.arena, outcome, "ok", value.bool_value(!result.failed));
     const items = value.raw_get_str(&ev.o, t, "items").kind != .nil;
     const items_read = kept == .read and items;
-    if (kept == .find or kept == .ls) try add_path_list(ev, t, result.text);
+    if (kept == .find or kept == .ls) {
+        try add_path_list(ev, t, result.text);
+        ev.o.tables.items(.meta)[@backingInt(t)] = .text;
+    }
     if (form.raw_read_path != null and !result.failed) {
         t = try raw_read_result(ev, form.raw_read_path.?, result.text, outcome);
     } else if (!items_read and value.raw_get_str(&ev.o, t, "text").kind == .nil) {
@@ -6141,4 +6214,75 @@ test "codemode call_what: a call's path shows relative to the run's folder, as a
     // No I/O: the path as the script gave it.
     const args = "{\"path\":\"./foo.lua\",\"action\":\"x\"}";
     try testing.expectEqualStrings("foo.lua x", try call_what(arena, .{ .root = root }, args));
+}
+const AdmissionFixture = struct {
+    starts: u32 = 0,
+
+    fn list(_: *anyopaque) []const Tool {
+        return &.{.{ .name = "echo", .description = "", .schema_json = "{}", .effect = .read }};
+    }
+
+    fn start(
+        context: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: catalog_module.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!catalog_module.CallId {
+        const fixture: *AdmissionFixture = @ptrCast(@alignCast(context));
+        fixture.starts += 1;
+        return @fromBackingInt(0);
+    }
+
+    fn wait(_: *anyopaque, _: catalog_module.CallId, _: Allocator) Allocator.Error!Result {
+        return .{ .text = "" };
+    }
+};
+
+// reference: src/codemode/lua_jobs_test.odin:150
+test "reference contract: expired or cancelled calls admit no jobs" {
+    const testing = std.testing;
+    const Mode = enum { zero_deadline, expired_deadline, cancelled };
+    const io = testing.io;
+    for (std.enums.values(Mode)) |mode| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fixture: AdmissionFixture = .{};
+        var cancelled: std.atomic.Value(bool) = .init(mode == .cancelled);
+        const now = Clock.now_ms(io);
+        var runner: Runner = .{
+            .arena = arena,
+            .catalog = .{
+                .context = &fixture,
+                .vtable = &.{
+                    .list = AdmissionFixture.list,
+                    .start = AdmissionFixture.start,
+                    .wait = AdmissionFixture.wait,
+                },
+            },
+            .options = .{ .stop = &cancelled, .io = io },
+            .tools = AdmissionFixture.list(&fixture),
+            .clock = .{ .io = io, .deadline = switch (mode) {
+                .zero_deadline => 0,
+                .expired_deadline => now - 1000,
+                .cancelled => now + 60_000,
+            } },
+            .revert = null,
+        };
+        var ev: Eval = undefined;
+        try ev.init(arena, .{ .ctx = &runner, .vtable = &HOST_VTABLE });
+        try testing.expectError(
+            error.LuaError,
+            nested_call(&ev, &runner, .decode("echo"), "{}", false, .read, .ok),
+        );
+        try testing.expect(ev.stopped);
+        const expected: Stop = if (mode == .cancelled) .cancelled else .timed_out;
+        try testing.expectEqual(@as(?Stop, expected), runner.stop);
+        try testing.expectEqual(0, runner.observed);
+        try testing.expectEqual(0, fixture.starts);
+        try testing.expectEqual(0, runner.handle_arg_bytes);
+        try testing.expectEqual(0, runner.handles.len);
+        try testing.expectEqualStrings("", runner.err);
+    }
 }

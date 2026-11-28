@@ -849,6 +849,7 @@ fn start_reads(stream: *Stream, prefix: []const u8) Allocator.Error!void {
         if (stream.prefetched.items.len >= PREFETCH_MAX) return;
         const tool = stream.catalog.find(call.name) orelse continue;
         if (tool.effect != .read or tool.nested_refusal != null) continue;
+        if (!try prefetch_fields(scratch.allocator(), tool, call.args)) continue;
         if (stream.started(call.name, call.args)) continue;
         if (!stream.config.gate.allows_early(.{ .id = "", .name = call.name, .args = call.args }))
             continue;
@@ -863,6 +864,29 @@ fn start_reads(stream: *Stream, prefix: []const u8) Allocator.Error!void {
     }
 }
 
+/// Do not start a call that needs field repair. The normal call will check it when it runs.
+fn prefetch_fields(
+    arena: Allocator,
+    tool: catalog_module.Tool,
+    args: []const u8,
+) Allocator.Error!bool {
+    if (!tool.strict) return true;
+    const schema = try helpers.schema_fields(arena, tool.schema_json) orelse return false;
+    const parsed = @import("host_json.zig").parse(arena, args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (parsed != .object) return false;
+    for (parsed.object.keys()) |key| {
+        if (!schema.properties.contains(key)) return false;
+    }
+    for (schema.required) |key| {
+        const field = parsed.object.get(key) orelse return false;
+        if (field == .null) return false;
+    }
+    return true;
+}
+
 fn started(stream: *const Stream, name: []const u8, args: []const u8) bool {
     for (stream.prefetched.items) |call| {
         if (std.mem.eql(u8, call.name, name) and std.mem.eql(u8, call.args_json, args)) return true;
@@ -871,6 +895,29 @@ fn started(stream: *const Stream, name: []const u8, args: []const u8) bool {
 }
 
 const testing = std.testing;
+// reference: src/codemode/prefetch_bench_test.odin:11
+test "reference contract: parse the prefetch workload" {
+    const source = "local p=\"src/\" .. \"main.odin\"; text(tools.read{path=p});" ++
+        " text(tools.grep{path=\"src\",pattern=\"proc\"})";
+    const rounds = 1000;
+    const gpa = testing.allocator;
+    var parser: Parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    var count: usize = 0;
+    for (0..rounds) |_| {
+        try testing.expect(try parser.parse(source, .{}));
+        var memory: std.heap.ArenaAllocator = .init(gpa);
+        defer memory.deinit();
+        count += (try prerun_module.literal_calls(memory.allocator(), &parser.ast)).len;
+    }
+    const elapsed = start.durationTo(std.Io.Timestamp.now(testing.io, .awake));
+    try @import("../metric.zig").line(
+        "Prefetch extraction cost: {d:.3} us, candidates {d} (1000 iterations)",
+        .{ @as(f64, @floatFromInt(elapsed.nanoseconds)) / 1e6, count / rounds },
+    );
+}
 
 fn decode_in_pieces(text: []const u8, piece: usize) !struct { code: []u8, state: Decoder.State } {
     var decoder: Decoder = .{};
@@ -909,5 +956,72 @@ test "codemode stream: another shape gives no early start" {
         const got = try decode_in_pieces(args, 1);
         defer testing.allocator.free(got.code);
         try testing.expectEqual(Decoder.State.declined, got.state);
+    }
+}
+
+const PrefetchFixture = struct {
+    const Tool = catalog_module.Tool;
+    const CallId = catalog_module.CallId;
+
+    tools: []const Tool,
+    starts: usize = 0,
+
+    fn catalog(fixture: *PrefetchFixture) Catalog {
+        return .{ .context = fixture, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(context: *anyopaque) []const Tool {
+        const fixture: *PrefetchFixture = @ptrCast(@alignCast(context));
+        return fixture.tools;
+    }
+
+    fn start(
+        context: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: catalog_module.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
+        const fixture: *PrefetchFixture = @ptrCast(@alignCast(context));
+        const id: CallId = @fromBackingInt(@intCast(fixture.starts));
+        fixture.starts += 1;
+        return id;
+    }
+
+    fn wait(_: *anyopaque, _: CallId, _: Allocator) Allocator.Error!catalog_module.Result {
+        return .{ .text = "" };
+    }
+};
+
+// reference: src/codemode/prefetch_syntax_test.odin:95
+test "reference contract: prefetch schema misses" {
+    const tools = [_]catalog_module.Tool{.{
+        .name = "read",
+        .description = "",
+        .schema_json = "{\"properties\":{\"path\":{},\"limit\":{}}," ++
+            "\"required\":[\"path\"]}",
+        .strict = true,
+        .effect = .read,
+    }};
+    const cases = [_][]const u8{
+        "tools.read{pth=\"a\"}",
+        "tools.read{path=\"a\",ignored=1}",
+        "tools.read{limit=1}",
+        "git{dir=\"a\",cwd=\"b\"}",
+    };
+    const gpa = testing.allocator;
+    var parser: Parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    for (cases) |source| {
+        try testing.expect(try parser.parse(source, .{}));
+        var fixture: PrefetchFixture = .{ .tools = &tools };
+        const stream = try Stream.create(gpa, testing.io, fixture.catalog(), .{
+            .mode = .reads,
+        });
+        defer stream.destroy();
+        try stream.start_reads(source);
+        errdefer std.debug.print("prefetched from {s}: {any}\n", .{ source, stream.reads() });
+        try testing.expectEqual(0, fixture.starts);
     }
 }
