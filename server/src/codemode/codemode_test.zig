@@ -2671,8 +2671,9 @@ test "W4 policy audit at the public codemode receiver" {
                 try testing.expectEqual(1, result.nested.len);
                 try testing.expectEqualStrings("read", result.nested[0].name);
                 try testing.expect(!result.nested[0].failed);
-                try testing.expect(std.mem.find(u8, result.text, "Refused at the end of the streamed arguments: the earlier read-only " ++
-                    "calls ran, no effect ran:") != null);
+                const late_refusal = "Refused at the end of the streamed arguments: " ++
+                    "the earlier read-only calls ran, no effect ran:";
+                try testing.expect(std.mem.find(u8, result.text, late_refusal) != null);
             },
             .dispatch => {
                 try testing.expect(result.streamed);
