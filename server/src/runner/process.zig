@@ -36,6 +36,7 @@ const skill_catalog = @import("skills.zig");
 const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
+const project_module = @import("../platform/project.zig");
 const home_secrets = @import("../platform/secrets.zig");
 const LibraryRoots = @import("../harness/library_roots.zig");
 const files = @import("../settings/files.zig");
@@ -596,6 +597,16 @@ pub fn run(
                 Runner.open_error_text(&message_buffer, session_id, error.Backend, 0),
             );
             return 2;
+        },
+    };
+
+    // Admit the project before opening any state or creating session scratch.
+    project_module.require_work_tree_or_folder(gpa, io, root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoWorkTree, error.NotFound, error.Io => {
+            const text = Runner.open_error_text(&message_buffer, session_id, error.Project, 0);
+            try err_out.print("ymir-server --run: {s}\n", .{text});
+            return fail.send(out, session_id, text);
         },
     };
 
@@ -12606,9 +12617,60 @@ test "runner process: plugin consent at a symlink parent uses the real checkout"
     try test_plugin_consent_route(.symlink_parent);
 }
 
-// reference: src/project/project_test.odin:102
-// The reference rejects the bare root even with a receipt from before it became bare.
-test "runner process: plugin consent at a bare root ignores a stale receipt" {
+// reference: src/runner/runner.odin:1576 (default --run error path)
+test "runner process: a bare project root is refused before any state is made" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "bare.git", "home", "state", "tmp" }) |name|
+        try tmp.dir.createDir(io, name, .default_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, "bare.git", arena);
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(io, "home", arena));
+    try env.put("YMIR_STATE_DIR", try tmp.dir.realPathFileAlloc(io, "state", arena));
+    try env.put("TMPDIR", try tmp.dir.realPathFileAlloc(io, "tmp", arena));
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try test_git_bare(arena, root, &env);
+    const output_bytes_max = 4096;
+    const call = try std.process.run(arena, io, .{
+        .argv = &.{ binary, "--run", "--root", root, "--session", "s_1", "--cwd", root },
+        .cwd = .{ .path = root },
+        .environ_map = &env,
+        .stdout_limit = .limited(output_bytes_max),
+        .stderr_limit = .limited(output_bytes_max),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, call.term);
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"runner/failed\",\"params\":{\"session\":\"s_1\"," ++
+            "\"message\":\"the session runner did not open: Project\"}}\n",
+        call.stdout,
+    );
+    try std.testing.expectEqualStrings(
+        "ymir-server --run: the session runner did not open: Project\n",
+        call.stderr,
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "bare.git/.ymir", .{}));
+    for ([_][]const u8{ "home", "state", "tmp" }) |name| {
+        var dir = try tmp.dir.openDir(io, name, .{ .iterate = true });
+        defer dir.close(io);
+        var entries = dir.iterate();
+        try std.testing.expectEqual(null, try entries.next(io));
+    }
+}
+
+// no reference test: git grep -n -E 'plugins_init|test.*consent.*bare' PIN -- '*_test.odin'
+// Keep the refusal on the path with the stale receipt, but run from a valid project.
+test "runner process: plugin consent ignores a stale receipt at a bare launch folder" {
     try test_plugin_consent_route(.bare);
 }
 
@@ -12642,12 +12704,8 @@ fn test_plugin_consent_route(case: PluginConsentCase) !void {
     const nested = try tmp.dir.realPathFileAlloc(io, "repo/nested", arena);
     try test_git_init(arena, repo);
     try test_git_init(arena, nested);
-    const receipt_root = switch (case) {
-        .symlink_parent, .nested => nested,
-        .bare => repo,
-    };
     const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
-    try test_install_consent_plugin(arena, tmp.dir, &layout, receipt_root);
+    try test_install_consent_plugin(arena, tmp.dir, &layout, nested);
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
     try env.put("HOME", home);
@@ -12670,12 +12728,22 @@ fn test_plugin_consent_route(case: PluginConsentCase) !void {
             break :link "link/..";
         },
         .bare => bare: {
-            // First prove the same runner can call the command with the existing receipt.
-            const accepted = try test_consent_command(arena, &env, binary, input, repo, repo, repo);
+            // First prove the receipt for this exact path can run the command.
+            const accepted = try test_consent_command(
+                arena,
+                &env,
+                binary,
+                input,
+                nested,
+                nested,
+                nested,
+            );
             try std.testing.expectEqualStrings(PLUGIN_RECEIPT_TEXT, accepted orelse "");
-            try tmp.dir.deleteTree(io, "repo/.git");
-            try test_git_bare(arena, repo, &env);
-            break :bare repo;
+            try tmp.dir.deleteTree(io, "repo/nested/.git");
+            try tmp.dir.deleteTree(io, "repo/nested/.ymir");
+            try test_git_bare(arena, nested, &env);
+            try std.testing.expectEqual(null, try resolved_tree(arena, io, nested));
+            break :bare nested;
         },
         .nested => nested,
     };
@@ -12685,7 +12753,29 @@ fn test_plugin_consent_route(case: PluginConsentCase) !void {
             try std.testing.expectEqualStrings(PLUGIN_RECEIPT_TEXT, reply orelse "");
             try test_consent_work_folder(arena, checkout, nested);
         },
-        .bare, .nested => try std.testing.expectEqual(@as(?[]const u8, null), reply),
+        .bare => {
+            try std.testing.expectEqual(@as(?[]const u8, null), reply);
+            try std.testing.expectError(
+                error.FileNotFound,
+                tmp.dir.access(io, "repo/nested/.ymir", .{}),
+            );
+            // With the same project and bare launch, only a project receipt grants access.
+            var host = try open_session_plugins(gpa, io, arena, .native, &layout, repo, null);
+            defer host.deinit();
+            try host.set(arena, "demo", .trust, null);
+            try host.set(arena, "demo", .enable, null);
+            const accepted = try test_consent_command(
+                arena,
+                &env,
+                binary,
+                input,
+                repo,
+                checkout,
+                launch,
+            );
+            try std.testing.expectEqualStrings(PLUGIN_RECEIPT_TEXT, accepted orelse "");
+        },
+        .nested => try std.testing.expectEqual(@as(?[]const u8, null), reply),
     }
 }
 

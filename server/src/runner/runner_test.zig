@@ -2007,7 +2007,7 @@ test "runner: opening a session makes the project id and the local folder's .git
     try testing.expectEqualStrings(expected, json);
 }
 
-// reference: src/project_db/project_db.odin:32; src/project/project_test.odin:101
+// reference: src/project/project_test.odin:102 (bare fixture; observe through Runner.open)
 test "runner: a bare repository has no project state" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;

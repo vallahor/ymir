@@ -84,8 +84,14 @@ pub fn ensure_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) Error![ID
     return id;
 }
 
-/// Keep the marker-based project root, but do not treat Git metadata as an ordinary folder.
-fn require_work_tree_or_folder(gpa: std.mem.Allocator, io: std.Io, folder: []const u8) Error!void {
+const WorkTreeError = error{ NoWorkTree, NotFound, Io, OutOfMemory };
+
+/// Check that `folder` can own project state. Ordinary folders need no Git worktree.
+pub fn require_work_tree_or_folder(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    folder: []const u8,
+) WorkTreeError!void {
     const dir = std.Io.Dir.cwd().openDir(io, folder, .{}) catch return error.NotFound;
     defer dir.close(io);
     var memory: std.heap.ArenaAllocator = .init(gpa);
@@ -111,9 +117,14 @@ fn require_work_tree_or_folder(gpa: std.mem.Allocator, io: std.Io, folder: []con
     if (result.term.exited != 0) return; // Git does not recognize the folder as a repository.
     const inside_git, const inside_work = std.mem.cutScalar(u8, result.stdout, '\n') orelse
         return error.Io;
-    if (std.mem.eql(u8, std.mem.trimEnd(u8, inside_git, "\r"), "true") and
-        std.mem.eql(u8, std.mem.trimEnd(u8, inside_work, "\r\n"), "false"))
-        return error.NoWorkTree;
+    const Answer = enum { true, false };
+    const git_dir = std.meta.stringToEnum(Answer, std.mem.trimEnd(u8, inside_git, "\r")) orelse
+        return error.Io;
+    const work_tree = std.meta.stringToEnum(Answer, std.mem.trimEnd(u8, inside_work, "\r\n")) orelse
+        return error.Io;
+    if (git_dir == .true) {
+        if (work_tree == .false) return error.NoWorkTree;
+    }
 }
 
 pub fn valid_id(id: []const u8) bool {
@@ -265,7 +276,7 @@ test "project: the id is made once and read again" {
     );
 }
 
-// reference: src/project/project_test.odin:101
+// reference: src/project/project_test.odin:102 (bare repository assertions)
 test "project: a bare repository has no project state" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
