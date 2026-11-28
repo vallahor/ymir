@@ -121,7 +121,7 @@ pub const OUTCOME_FIELDS = [_][]const u8{
     "results",
 };
 
-pub const Expect = enum { ok, fail, any };
+pub const Expect = catalog_module.Expect;
 
 /// The pre-run check: the refusal text for the literal calls of the parse ("": the script may
 /// run). The policy check of the agent lives behind it (policy/prerun.zig).
@@ -2688,9 +2688,10 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     if (runner.helper_call and options.kind == .table) {
         // A helper's own call: tools.NAME(args, {structured=true, expect="any"}).
         structured = value.truthy(value.raw_get_str(&ev.o, options.u.t, "structured"));
-        try read_expect(ev, tool.name, options.u.t, &form);
+        const expect_value = value.raw_get_str(&ev.o, options.u.t, "expect");
+        try read_expect(ev, tool.name, expect_value, &form);
     } else {
-        structured = try call_options(ev, tool.name, options, more);
+        structured = try call_options(ev, tool.name, options, more, &form);
     }
     // tools.NAME{{structured=true}}: the one list item is the options table.
     if (structured == null and options.kind == .nil and object_table(ev, fields) and
@@ -2778,10 +2779,15 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     return out;
 }
 
-/// The options of tools.NAME(args, options, more): structured=boolean is the one field; a
-/// non-nil `more` adds the keys `options` lacks, and both must then be tables. The structured
-/// value; null: not given.
-fn call_options(ev: *Eval, name: []const u8, options: Value, more: Value) LuaFailure!?bool {
+/// A non-nil `more` adds the keys `options` lacks, and both must then be tables.
+/// Returns the structured value, or null when not given.
+fn call_options(
+    ev: *Eval,
+    name: []const u8,
+    options: Value,
+    more: Value,
+    form: *CallForm,
+) LuaFailure!?bool {
     if (more.kind != .nil) {
         if (!object_table(ev, options) or !object_table(ev, more)) {
             return options_error(ev, name, "");
@@ -2799,13 +2805,18 @@ fn call_options(ev: *Eval, name: []const u8, options: Value, more: Value) LuaFai
             // A key of `more` that `options` has is the value of `options`.
             if (i == 1 and value.raw_get(&ev.o, options.u.t, next.k).kind != .nil) continue;
             const text = if (next.k.kind == .string) value.as_str(&ev.o, next.k) else "";
-            const is_structured = next.k.kind == .string and std.mem.eql(u8, text, "structured");
-            if (is_structured and next.v.kind == .bool) {
-                structured = next.v.u.b;
-                continue;
+            const field = std.meta.stringToEnum(catalog_module.ResultOption, text) orelse
+                return options_error(ev, name, text);
+            switch (field) {
+                .structured => {
+                    if (next.v.kind != .bool) return options_error(ev, name, "");
+                    structured = next.v.u.b;
+                },
+                .expect => {
+                    if (next.v.kind != .string) return options_error(ev, name, text);
+                    try read_expect(ev, name, next.v, form);
+                },
             }
-            if (next.k.kind != .string or is_structured) return options_error(ev, name, "");
-            return options_error(ev, name, text);
         }
     }
     return structured;
@@ -4794,9 +4805,8 @@ fn claim_failure(arena: Allocator, result: catalog_module.Result) Allocator.Erro
     return if (busy.items.len > 0) busy.items else result.text;
 }
 
-/// expect="ok"|"fail"|"any" of a table.
-fn read_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFailure!void {
-    const e = value.raw_get_str(&ev.o, t, "expect");
+/// Decode a text expect. Other types in the argument table belong to the tool.
+fn read_expect(ev: *Eval, name: []const u8, e: Value, form: *CallForm) LuaFailure!void {
     if (e.kind != .string) return;
     const text = value.as_str(&ev.o, e);
     form.expect = std.meta.stringToEnum(Expect, text) orelse {
@@ -4824,7 +4834,18 @@ fn call_args(
     if (fields.kind == .nil) return if (scout_json) "{\"json\":true}" else "{}";
     const t = fields.u.t;
     const name = tool.name;
-    try read_expect(ev, name, t, form);
+    var argument_form: CallForm = .{};
+    try read_expect(ev, name, value.raw_get_str(&ev.o, t, "expect"), &argument_form);
+    if (argument_form.explicit) {
+        if (!runner_of(ev).helper_call and form.explicit and form.expect != argument_form.expect) {
+            return eval.throw_at_caller(ev, try ev.arena.print(
+                "tools.{s}: " ++ catalog_module.EXPECT_CONFLICT,
+                .{ name, argument_form.expect, form.expect },
+            ));
+        }
+        form.expect = argument_form.expect;
+        form.explicit = true;
+    }
     var copy = try value.new_table(&ev.o, ev.arena, 0, .object);
     var key = NIL;
     var count: u32 = 0;

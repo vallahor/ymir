@@ -1369,7 +1369,37 @@ test "codemode: a refused nested test runner never reaches its handler" {
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
-test "codemode: the options table takes structured=boolean only" {
+test "codemode: expect in the result options uses the call outcome" {
+    // no reference test: git grep -n -F "expect is not a field" a0301b53d -- '*test*'
+    // lua-causes.md:895 (census-zig.tsv:1240):
+    // tools.bash({job='b1',wait=1200},{structured=true,expect='any'})
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.bash({job='b1',wait=1200},{structured=true,expect='any'})", r.opts());
+    try testing.expectEqualStrings("(no output)", r.result.text);
+    try testing.expectEqualStrings("bash {\"job\":\"b1\",\"wait\":1200}", r.fake.calls.items[0]);
+
+    try r.go("print(tools.bash({fail=true}, {expect='any'}))", r.opts());
+    try testing.expectEqualStrings("bash {\"fail\":true}", r.result.text);
+    try r.go("print(tools.bash({fail=true, expect='fail'}, {expect='fail'}))", r.opts());
+    try testing.expectEqualStrings("bash {\"fail\":true}", r.result.text);
+
+    const conflict = "expect=\"ok\" in the argument table conflicts with expect=\"any\" " ++
+        "in the result options table";
+    try r.go("tools.bash({expect='ok'}, {expect='any'})", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(
+        "[script error]\n[string \"codemode\"]:1:1: tools.bash: " ++ conflict ++
+            "\nno code ran: the argument check before the run found 1 problem",
+        r.result.text,
+    );
+    try r.go("local a = {expect='ok'}; tools.bash(a, {expect='any'})", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, conflict) != null);
+    try testing.expectEqual(3, r.fake.calls.items.len);
+}
+
+test "codemode: the options table refuses other fields" {
     var r: Run = .init();
     defer r.deinit();
     const pre = "[script error]\n[string \"codemode\"]:1:1: tools.read: options must be " ++
@@ -1377,7 +1407,7 @@ test "codemode: the options table takes structured=boolean only" {
     const ran_none = "\nno code ran: the argument check before the run found 1 problem";
     const refused = [_]struct { source: []const u8, text: []const u8 }{
         .{
-            .source = "tools.read({path='a'}, {expect='any'})",
+            .source = "tools.read({path='a'}, {expect=true})",
             .text = pre ++ "; expect is not a field of tools.read" ++ ran_none,
         },
         .{
@@ -1396,7 +1426,7 @@ test "codemode: the options table takes structured=boolean only" {
         },
         // A value known only at run time: the call refuses it.
         .{
-            .source = "local o = {expect='any'}\ntools.read({path='a'}, o)",
+            .source = "local o = {expect=true}\ntools.read({path='a'}, o)",
             .text = "[script error]\noptions must be {structured=boolean}; expect is not a " ++
                 "field of tools.read",
         },
