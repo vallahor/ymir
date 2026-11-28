@@ -480,6 +480,47 @@ test "reference scout: named runs keep only the other names stored" {
     try expect_absent(symbols, "BETA_BODY");
 }
 
+// reference: src/harness/scout_followup_test.odin:73-74
+// Packet text: src/harness/scout_render.odin:117-130,398-399.
+test "reference scout: quote narrow and continue on the public single-file route" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var checkout = testing.tmpDir(.{});
+    defer checkout.cleanup();
+    const name = "big.odin";
+    try checkout.dir.writeFile(io, .{ .sub_path = name, .data = "package fixture\nx :: 1\n" });
+    const root = try checkout.dir.realPathFileAlloc(io, ".", arena);
+    const absolute = try checkout.dir.realPathFileAlloc(io, name, arena);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = checkout.dir };
+    var tree = disk.tree();
+    tree.checkout = root;
+    var finder: TreeFinder = .{ .io = io };
+    defer finder.deinit();
+    var scout: tool.Scout = .{
+        .io = io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+        .bounds = .{ .source_bytes_max = 1 },
+    };
+    const expected = "Retention: unavailable\nh (occurrences): no_match; partial\n" ++
+        "  Stopped: source size bound; 0 files searched; no match here does not establish " ++
+        "absence. Not searched: big.odin (1 file). Next: no narrower scope than big.odin; " ++
+        "read known line ranges with tools.read{path=\"big.odin\",offset=N,limit=M}\n";
+    for ([_][]const u8{ name, absolute }) |path| {
+        const request = try arena.print(
+            "{{\"path\":{f},\"queries\":[" ++
+                "{{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\":\"x\"}}]}}",
+            .{std.json.fmt(path, .{})},
+        );
+        const shown = try reference_scout(&scout, arena, request);
+        try expect_text(expected, shown);
+    }
+}
+
 // reference: src/harness/scout_followup_test.odin:12
 test "reference scout: load source first and name unread roots" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -683,7 +724,7 @@ fn run_seam(
             return error.TestUnexpectedResult;
         },
     };
-    return .{ .text = try render.render(arena, &result.packet, value), .result = result };
+    return .{ .text = try render.render(arena, &result.packet, value, ""), .result = result };
 }
 
 fn parse_failure(arena: Allocator, request: []const u8) ![]const u8 {
@@ -4233,7 +4274,7 @@ test "scout reference: render the symbol screenshot" {
             },
         }},
     } };
-    const actual = try render.render(arena, &packet, .null);
+    const actual = try render.render(arena, &packet, .null, "");
     const expected = "run (symbols): no_match\nprecheck (symbols): ok\n" ++
         "  \"src/codemode/lua_precheck.odin\"[1]{lines,kind,name,target}:\n" ++
         "    463-584,function,lua_precheck,t1\n" ++

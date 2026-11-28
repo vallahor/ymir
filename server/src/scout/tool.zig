@@ -479,10 +479,11 @@ pub const Scout = struct {
                 .details_json = if (structured) encoded else "",
             }));
         }
-        const rows = render.render(arena, &shown_packet, shown_request) catch |e| switch (e) {
-            // An allocating writer fails only when it cannot grow.
-            error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
-        };
+        const rows = render.render(arena, &shown_packet, shown_request, checkout) catch |e|
+            switch (e) {
+                // An allocating writer fails only when it cannot grow.
+                error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+            };
         if (rows.len > scout.bounds.packet_bytes_max) return dispatch_failure(
             arena,
             dispatch,
