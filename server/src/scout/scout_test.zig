@@ -2098,6 +2098,74 @@ test "scout watch: deliver a notice at the inclusive recipe limit" {
     try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
 }
 
+// reference: src/agent_core/scout_watch_test.odin:13
+test "ledger harness reference: watch registration has bounds and a canonical stop" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watches.clear();
+    fixture.scout.watches = &watches;
+    const Key = struct {
+        fn of(a: Allocator, cwd: []const u8, args: []const u8) !?[]const u8 {
+            return tool.Watches.key(a, cwd, try std.json.parseFromSliceLeaky(Value, a, args, .{}));
+        }
+    };
+    const focus = "{\"focus\":\"removed\",\"watch\":true}";
+    try testing.expectEqual(null, try Key.of(arena, "/tree", focus));
+    try testing.expectEqual(null, try Key.of(arena, "/tree", "{\"queries\":[],\"watch\":true}"));
+    const pattern = (try Key.of(arena, "/tree", "{\"pattern\":\"one\"}")) orelse
+        return error.MissingWatchKey;
+    const symbol = (try Key.of(arena, "/tree", "{\"symbol\":\"one\"}")) orelse
+        return error.MissingWatchKey;
+    try testing.expect(!std.mem.eql(u8, pattern, symbol));
+    const missing = "{\"path\":\"not-there\",\"watch\":true}";
+    try testing.expect((try fixture.scout.call(arena, missing, false)).failed);
+    try testing.expect(!(try fixture.scout.call(arena, "{}", false)).failed);
+    try testing.expectEqual(0, watches.count);
+    const cwd = fixture.store.root;
+    // This test feeds successful replies to capture, not composed search calls.
+    for (0..tool.Watches.COUNT_MAX + 1) |i| {
+        const args = try arena.print("{{\"pattern\":\"f{d}\",\"watch\":true}}", .{i});
+        const key = (try Key.of(arena, cwd, args)) orelse return error.MissingWatchKey;
+        try watches.capture(key, args, false, "data");
+    }
+    try testing.expectEqual(tool.Watches.COUNT_MAX, watches.count);
+    const canonical = try Key.of(arena, cwd, "{\"watch\":true}");
+    const equivalent = try Key.of(arena, cwd,
+        \\{"path":"./x/..","mode":"definitions","depth":1,"offset":0,
+        \\ "limit":20000,"json":true,"watch":false}
+    );
+    const expected_key = canonical orelse return error.MissingWatchKey;
+    try testing.expectEqualStrings(expected_key, equivalent orelse return error.MissingWatchKey);
+    const large = try arena.alloc(u8, tool.Watches.BYTES_MAX + 1);
+    @memset(large, 'x');
+    const args = "{\"pattern\":\"f0\",\"watch\":true}";
+    const first = (try Key.of(arena, cwd, args)) orelse return error.MissingWatchKey;
+    try watches.capture(first, args, false, large);
+    try testing.expectEqual(tool.Watches.BYTES_MAX, watches.items[0].body.len);
+    const layer = @import("../runner/agent.zig");
+    const denied: layer.Gate = .{ .check_fn = struct {
+        fn check(_: ?*anyopaque, _: layer.ToolCall) layer.GateResult {
+            return .{ .deny = "scout refused" };
+        }
+    }.check };
+    const worker = @import("../workers/start_scout.zig");
+    const stop = "[{\"recipe\":{\"path\":\"./x/..\",\"pattern\":\"f0\",\"watch\":false}}]";
+    const context: worker.Context = .{ .scout = &fixture.scout, .gate = denied };
+    _ = try worker.receive_bounded(arena, context, stop, "", 0);
+    try testing.expectEqual(tool.Watches.COUNT_MAX, watches.count);
+    const admitted_stop = "{\"path\":\"./x/..\",\"pattern\":\"f0\",\"watch\":false}";
+    try testing.expect(!(try fixture.scout.call(arena, admitted_stop, false)).failed);
+    try testing.expectEqual(tool.Watches.COUNT_MAX - 1, watches.count);
+    const oversized = try arena.print("{{\"pattern\":\"{s}\",\"watch\":true}}", .{large});
+    _ = try fixture.scout.call(arena, oversized, false);
+    try testing.expectEqual(tool.Watches.COUNT_MAX - 1, watches.count);
+}
+
 test "scout watch: bound the recipes and ignore navigation changes" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

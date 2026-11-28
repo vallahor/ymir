@@ -1526,10 +1526,10 @@ pub const Client = struct {
             },
             .definition, .references, .hover => {
                 const position = found.?;
-                const context = if (request.kind == .references)
-                    ",\"context\":{\"includeDeclaration\":true}"
-                else
-                    "";
+                const context = if (request.kind == .references) switch (request.route) {
+                    .scout => ",\"context\":{\"includeDeclaration\":false}",
+                    else => ",\"context\":{\"includeDeclaration\":true}",
+                } else "";
                 const params = try arena.print(
                     "{{\"textDocument\":{{\"uri\":{f}}},\"position\":{{\"line\":{d}," ++
                         "\"character\":{d}}}{s}}}",
