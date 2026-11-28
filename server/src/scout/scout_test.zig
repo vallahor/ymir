@@ -3801,3 +3801,54 @@ test "scout reference: composed query" {
         try expect_contains(source.string, marker);
     }
 }
+
+// reference: src/harness/scout_query_fit_test.odin:25
+test "scout reference: listings page to fit" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const long = &@as([60]u8, @splat('n'));
+    const paths_max = 200;
+    const library_max = 20;
+    var files: [paths_max + library_max]File = undefined;
+    const paths = files[0..paths_max];
+    for (paths, 0..) |*file, i| file.* = .{
+        .path = try arena.print("src/{s}_{d:0>3}.odin", .{ long, i }),
+        .data = "package fixture\n",
+    };
+    for (files[paths_max..], 0..) |*file, i| {
+        var source: std.Io.Writer.Allocating = .init(arena);
+        try source.writer.writeAll("package fixture\n");
+        for (0..10) |k| {
+            try source.writer.print("{s}_{d:0>2}_{d} :: proc() {{}}\n", .{ long, i, k });
+        }
+        file.* = .{ .path = try arena.print("lib/f_{d:0>2}.odin", .{i}), .data = source.written() };
+    }
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const first_request = "{\"json\":true,\"path\":\"src\"," ++
+        "\"queries\":[{\"id\":\"f\",\"op\":\"files\"}]}";
+    for ([_][]const u8{
+        first_request,
+        "{\"json\":true,\"path\":\"src\",\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}]}",
+        "{\"json\":true,\"path\":\"lib\",\"queries\":[{\"id\":\"s\",\"op\":\"symbols\"}]}",
+    }) |request| {
+        const reply = try fixture.scout.call(arena, request, false);
+        if (reply.failed) std.debug.print("Scout request: {s}\n{s}\n", .{ request, reply.text });
+        try testing.expect(!reply.failed);
+        try testing.expect(reply.text.len <= query.PACKET_BYTES_MAX);
+        try expect_fit_page(try fit_page(arena, reply.text, 0));
+    }
+    const first = try fixture.scout.call(arena, first_request, false);
+    const rows = (try fit_page(arena, first.text, 0)).rows;
+    try testing.expect(rows > 0 and rows < paths.len);
+    const second = try fixture.scout.call(arena, try arena.print(
+        "{{\"json\":true,\"path\":\"src\"," ++
+            "\"queries\":[{{\"id\":\"f\",\"op\":\"files\",\"offset\":{d}}}]}}",
+        .{rows},
+    ), false);
+    try expect_contains(second.text, paths[rows].path[4..]);
+    try testing.expect(!has_text(second.text, paths[rows - 1].path[4..]));
+}

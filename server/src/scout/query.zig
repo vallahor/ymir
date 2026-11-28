@@ -1468,21 +1468,43 @@ fn digits(n: u32) u32 {
     return d;
 }
 
-/// The rendered bytes of one row, within a few bytes.
-fn symbol_cost(s: Symbol) u32 {
-    return @intCast(@tagName(s.kind).len + s.name.len + 60);
+const Cost = struct {
+    json: usize,
+    text: usize,
+
+    fn add(a: Cost, b: Cost) Cost {
+        return .{ .json = a.json + b.json, .text = a.text + b.text };
+    }
+
+    fn sub(a: Cost, b: Cost) Cost {
+        return .{ .json = a.json - b.json, .text = a.text - b.text };
+    }
+
+    fn excess(used: Cost, limit: Cost) usize {
+        return @max(used.json -| limit.json, used.text -| limit.text);
+    }
+};
+
+/// The rendered bytes are an estimate. The JSON bytes include the encoded path and fields.
+fn symbol_cost(scratch: Allocator, checkout: []const u8, s: Symbol) Allocator.Error!Cost {
+    return .{
+        .json = try packet_module.fit_item_bytes(scratch, checkout, .{ .symbol = s }),
+        .text = @tagName(s.kind).len + s.name.len + 60,
+    };
 }
 
-fn range_cost(r: Range) u32 {
+fn range_cost(scratch: Allocator, checkout: []const u8, r: Range) Allocator.Error!Cost {
+    const wire = try packet_module.fit_item_bytes(scratch, checkout, .{ .range = r });
     const text = std.mem.trimEnd(u8, r.text, "\n");
-    // A hit row's enclosing name is added after fitting: its capped size is reserved.
-    if (r.first == r.last and r.name.len == 0 and std.mem.findScalar(
-        u8,
-        text,
-        '\n',
-    ) == null) return @intCast(r.text.len + DEF_BYTES_MAX + 22);
-    const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1);
-    return @intCast(r.text.len + r.name.len + 30 + lines * (digits(r.last) + 10));
+    // A hit row's enclosing name is added after fitting: reserve its capped size.
+    if (r.first == r.last and r.name.len == 0 and std.mem.findScalar(u8, text, '\n') == null) {
+        return .{ .json = wire + DEF_BYTES_MAX + 10, .text = r.text.len + DEF_BYTES_MAX + 22 };
+    }
+    const lines = std.mem.count(u8, text, "\n") + 1;
+    return .{
+        .json = wire,
+        .text = r.text.len + r.name.len + 30 + lines * (digits(r.last) + 10),
+    };
 }
 
 /// The bytes of `focus` as an absolute path: the reference keeps scan paths absolute and
@@ -1503,19 +1525,41 @@ fn header_cost(r: *const QueryResult, checkout: []const u8) u32 {
     return @intCast(used);
 }
 
+fn fit_header(
+    scratch: Allocator,
+    result: *const QueryResult,
+    checkout: []const u8,
+) Allocator.Error!Cost {
+    var header = result.*;
+    header.groups = .empty;
+    header.rest = .empty;
+    var encoded = try packet_module.fit_item_bytes(scratch, checkout, .{ .query = header });
+    // The wire header keeps tests and unread roots; reserve bounded tail counts as well.
+    for (result.rest.items[0..@min(result.rest.items.len, REST_MAX)]) |row| {
+        encoded += try packet_module.fit_item_bytes(scratch, checkout, .{ .rest = row });
+    }
+    for (result.unsearched.items) |row| {
+        encoded += try packet_module.fit_item_bytes(scratch, checkout, .{ .unsearched = row });
+    }
+    return .{ .json = encoded, .text = header_cost(result, checkout) };
+}
+
+const BODY_CUTS_MAX: u32 = 64;
+
 /// Keeps the leading rows that fit in `share` and pages the rest; the first row may use all of
 /// `room`, so work done returns rows when one fits. A row is a file for orient and files, a
 /// symbol for symbols and a line for occurrences; other ops fit whole or not at all. Returns the
 /// bytes used.
 fn fit(
     arena: Allocator,
+    scratch: Allocator,
     r: *QueryResult,
     offset: u32,
-    share: u32,
-    room: u32,
+    share: Cost,
+    room: Cost,
     checkout: []const u8,
-) Allocator.Error!u32 {
-    var used = header_cost(r, checkout);
+) Allocator.Error!Cost {
+    var used = try fit_header(scratch, r, checkout);
     const op = r.op;
     const by_rows = op == .symbols or op == .occurrences;
     const paged = by_rows or op == .orient or op == .files;
@@ -1524,21 +1568,26 @@ fn fit(
     var out: std.ArrayList(Group) = .empty;
     groups: for (r.groups.items) |listed| {
         var g = listed;
-        const shell_cost: u32 = @intCast(g.path.len + 6);
+        const shell_cost: Cost = .{
+            .json = try packet_module.fit_item_bytes(scratch, checkout, .{
+                .group = .{ .group = g, .op = op },
+            }),
+            .text = g.path.len + 6,
+        };
         if (!by_rows) {
             var cost = shell_cost;
-            for (g.symbols.items) |s| cost += symbol_cost(s);
-            for (g.ranges.items) |span| cost += range_cost(span);
+            for (g.symbols.items) |s| cost = cost.add(try symbol_cost(scratch, checkout, s));
+            for (g.ranges.items) |span| cost = cost.add(try range_cost(scratch, checkout, span));
             const limit = if (kept > 0) share else room;
             if (op == .body) {
                 // Several bodies in one file: the last ones past the bound go with their symbols.
-                while (g.ranges.items.len > 1 and used + cost > limit) {
+                while (g.ranges.items.len > 1 and used.add(cost).excess(limit) > 0) {
                     const span = g.ranges.pop().?;
-                    cost -= range_cost(span);
+                    cost = cost.sub(try range_cost(scratch, checkout, span));
                     var kept_symbols: std.ArrayList(Symbol) = .empty;
                     for (g.symbols.items) |s| {
                         if (std.mem.eql(u8, s.path, span.path) and s.first == span.first) {
-                            cost -= symbol_cost(s);
+                            cost = cost.sub(try symbol_cost(scratch, checkout, s));
                             continue;
                         }
                         try kept_symbols.append(arena, s);
@@ -1549,43 +1598,43 @@ fn fit(
                 }
                 // A body over the room is cut at a line end, not dropped.
                 var round: u32 = 0;
-                while (g.ranges.items.len > 0 and used + cost > room and
-                    round < 64) : (round += 1)
-                {
+                while (g.ranges.items.len > 0 and round < BODY_CUTS_MAX) : (round += 1) {
                     const span = &g.ranges.items[g.ranges.items.len - 1];
-                    const over = used + cost - room;
+                    const over = used.add(cost).excess(room);
+                    if (over == 0) break;
                     if (span.text.len <= over + 64) break;
                     const keep = span.text.len - over - 64;
                     const end = std.mem.findScalarLast(u8, span.text[0..keep], '\n') orelse break;
                     if (end == 0) break;
-                    const old = range_cost(span.*);
+                    const old = try range_cost(scratch, checkout, span.*);
                     span.text = span.text[0..end];
                     span.last = span.first + @as(u32, @intCast(std.mem.count(u8, span.text, "\n")));
-                    cost = cost - old + range_cost(span.*);
+                    cost = cost.sub(old).add(try range_cost(scratch, checkout, span.*));
                     r.partial = true;
                 }
-                if (kept > 0 and used + cost > share) {
+                if (kept > 0 and used.add(cost).excess(share) > 0) {
                     r.partial = true;
                     r.note = .bodies_omitted;
                     break :groups;
                 }
             }
-            if (paged and used + cost > limit) {
+            if (paged and used.add(cost).excess(limit) > 0) {
                 cut = true;
                 break :groups;
             }
-            used += cost;
+            used = used.add(cost);
             kept += 1;
             try out.append(arena, g);
             continue;
         }
         const rows = if (op == .symbols) g.symbols.items.len else g.ranges.items.len;
         for (0..rows) |index| {
-            var cost = if (op == .symbols) symbol_cost(g.symbols.items[index]) else range_cost(
-                g.ranges.items[index],
-            );
-            if (index == 0) cost += shell_cost;
-            if (used + cost > (if (kept > 0) share else room)) {
+            var cost = if (op == .symbols)
+                try symbol_cost(scratch, checkout, g.symbols.items[index])
+            else
+                try range_cost(scratch, checkout, g.ranges.items[index]);
+            if (index == 0) cost = cost.add(shell_cost);
+            if (used.add(cost).excess(if (kept > 0) share else room) > 0) {
                 cut = true;
                 break :groups;
             }
@@ -1599,7 +1648,7 @@ fn fit(
             } else {
                 try last.ranges.append(arena, g.ranges.items[index]);
             }
-            used += cost;
+            used = used.add(cost);
             kept += 1;
         }
     }
@@ -1609,13 +1658,13 @@ fn fit(
         r.next = offset + kept;
         return used;
     }
-    if (cut or used > room) {
+    if (cut or used.excess(room) > 0) {
         r.groups = .empty;
         r.status = .budget_exhausted;
         r.partial = true;
         r.more = false;
         r.stop = .{ .output = true };
-        return @intCast(r.id.len + 120);
+        return .{ .json = 0, .text = r.id.len + 120 };
     }
     r.groups = out;
     return used;
@@ -1883,15 +1932,36 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
     var packet: Packet = .{};
     const full = request.view == .full;
     const half = scan.bounds.packet_bytes_max / 2;
-    var text_used: u32 = 0;
+    const json_half = @as(usize, half) * if (request.json) @as(usize, 1) else 4;
+    var json_used = packet_module.empty_packet_bytes();
+    var text_used: usize = 0;
+    var temporary: std.heap.ArenaAllocator = .init(arena);
+    defer temporary.deinit();
+    const scratch = temporary.allocator();
     for (request.queries, 0..) |q, index| {
         var result = try run_query(scan, q, sources, packet.queries.items, full);
-        const room = half -| text_used;
-        const left: u32 = @intCast(request.queries.len - index);
-        text_used += try fit(arena, &result, q.offset, room / left, room, scan.tree.checkout);
+        // Leave the other half for the collection and retained targets. Unused share flows on.
+        const room: Cost = .{
+            .json = json_half -| json_used,
+            .text = if (request.json) std.math.maxInt(u32) / 4 else half -| text_used,
+        };
+        const left = request.queries.len - index;
+        const share: Cost = .{ .json = room.json / left, .text = room.text / left };
+        const used = try fit(arena, scratch, &result, q.offset, share, room, scan.tree.checkout);
+        text_used += used.text;
         if (q.op == .occurrences) try rest_past(arena, &result, q.offset);
         try packet.queries.append(arena, result);
         packet.partial = packet.partial or result.partial;
+        if (left > 1) {
+            const encoded = try packet_module.fit_item_bytes(
+                scratch,
+                scan.tree.checkout,
+                .{ .query = result },
+            );
+            // The first query in the packet has no comma before it.
+            json_used += encoded - @intFromBool(index == 0);
+        }
+        _ = temporary.reset(.retain_capacity);
     }
     try name_hits(scan, &packet, sources);
     packet.partial = packet.partial or scan.partial;
