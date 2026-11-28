@@ -29,18 +29,26 @@ const PROGRESS_CALLS_MAX = 100_000;
 
 const Budget = struct {
     stop: Stop,
+    io: std.Io,
+    deadline_ms: ?i64,
     remaining: u32 = PROGRESS_CALLS_MAX,
+
+    fn stopped(budget: *const Budget) bool {
+        if (budget.stop.load(.acquire)) return true;
+        const deadline_ms = budget.deadline_ms orelse return false;
+        return std.Io.Timestamp.now(budget.io, .awake).toMilliseconds() > deadline_ms;
+    }
 
     fn progress(context: ?*anyopaque) callconv(.c) c_int {
         const budget: *Budget = @ptrCast(@alignCast(context.?));
-        if (budget.stop.load(.acquire)) return 1;
+        if (budget.stopped()) return 1;
         if (budget.remaining == 0) return 1;
         budget.remaining -= 1;
         return 0;
     }
 
     fn install(budget: *Budget, connection: sqlite.Db) Error!void {
-        if (budget.stop.load(.acquire)) return error.Interrupted;
+        if (budget.stopped()) return error.Interrupted;
         connection.progress_handler(PROGRESS_INSTRUCTIONS, progress, budget);
     }
 };
@@ -102,9 +110,11 @@ pub fn db(
     arena: Allocator,
     args_json: []const u8,
     stop: Stop,
+    deadline_ms: ?i64,
     notes: Notes,
 ) Allocator.Error!Result {
-    return read_db(place, io, arena, args_json, stop, notes) catch |err|
+    var budget: Budget = .{ .stop = stop, .io = io, .deadline_ms = deadline_ms };
+    return read_db(place, io, arena, args_json, &budget, notes) catch |err|
         refusal(arena, "db", err);
 }
 
@@ -119,9 +129,11 @@ pub fn transcript(
     arena: Allocator,
     args_json: []const u8,
     stop: Stop,
+    deadline_ms: ?i64,
     options: TranscriptOptions,
 ) Allocator.Error!Result {
-    return read_transcript(place, io, arena, args_json, stop, options) catch |err|
+    var budget: Budget = .{ .stop = stop, .io = io, .deadline_ms = deadline_ms };
+    return read_transcript(place, io, arena, args_json, &budget, options) catch |err|
         refusal(arena, "transcript", err);
 }
 
@@ -637,7 +649,7 @@ fn read_db(
     io: std.Io,
     arena: Allocator,
     json: []const u8,
-    stop: Stop,
+    budget: *Budget,
     notes: Notes,
 ) Error!Result {
     const args = try parse_args(DbArgs, arena, json);
@@ -649,9 +661,8 @@ fn read_db(
     if (try name_refusal(place, io, arena, args.name)) |refused| return refused;
     const target = try target_of(place, arena, args.name);
     if (args.schema and target == .project) {
-        return project_schema(arena, stop, try notes.of(io, arena, args.name, target));
+        return project_schema(arena, budget, try notes.of(io, arena, args.name, target));
     }
-    var budget: Budget = .{ .stop = stop };
     const failing: Failing = .{
         .target = target,
         .sql = args.sql,
@@ -661,7 +672,7 @@ fn read_db(
     var connection = switch (target) {
         .project, .planner => try sqlite.Db.open_workspace(),
         .session => |path| try open_file(io, arena, path),
-        .external => |path| return read_path(place, io, arena, path, args, &budget, failing),
+        .external => |path| return read_path(place, io, arena, path, args, budget, failing),
     };
     defer connection.close();
     try budget.install(connection);
@@ -1128,14 +1139,13 @@ const SchemaView = union(enum) { scoped: Policy, project_layout };
 
 fn project_schema(
     arena: Allocator,
-    stop: Stop,
+    budget: *Budget,
     notes: []const project_notes.DbNote,
 ) Error!Result {
     // Report the declared layout without attaching any data or reading project-specific DDL.
     // SQL calls still use the scoped snapshot and its authorizer.
     var connection = try sqlite.Db.open_workspace();
     defer connection.close();
-    var budget: Budget = .{ .stop = stop };
     try budget.install(connection);
     for (schema.of(.project).objects) |object| try connection.exec(object.sql);
     try connection.exec(schema.in_place.approval.sql);
@@ -1255,7 +1265,7 @@ fn read_transcript(
     io: std.Io,
     arena: Allocator,
     json: []const u8,
-    stop: Stop,
+    budget: *Budget,
     options: TranscriptOptions,
 ) Error!Result {
     const args = try parse_args(TranscriptArgs, arena, json);
@@ -1272,7 +1282,6 @@ fn read_transcript(
     }
     const path = try session_path(place, arena, args.id);
     var connection = try open_file(io, arena, path);
-    var budget: Budget = .{ .stop = stop };
     defer connection.close();
     try budget.install(connection);
     try connection.exec("BEGIN");
@@ -1404,6 +1413,43 @@ fn transcript_result(
 
 const testing = std.testing;
 
+// The owner deadline is checked again after SQLite has started running the statement.
+// reference: src/agent_core/db_query_test.odin:98
+test "db read: deadline interrupts SQLite without replacing its instruction budget" {
+    const Awake = struct {
+        reads: u32 = 0,
+
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            assert(clock == .awake);
+            const awake: *@This() = @ptrCast(@alignCast(context.?));
+            awake.reads += 1;
+            return .fromNanoseconds(if (awake.reads > 3) 2 * std.time.ns_per_ms else 0);
+        }
+    };
+    var awake: Awake = .{};
+    var vtable = testing.io.vtable.*;
+    vtable.now = Awake.now;
+    const io: std.Io = .{ .vtable = &vtable, .userdata = &awake };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const sql = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c " ++
+        "WHERE x < 100000000) SELECT count(*) AS n FROM c";
+    // The same fixture also exhausts a small instruction budget with no deadline.
+    for ([_]?i64{ 1, null }) |deadline_ms| {
+        var budget: Budget = .{ .stop = &stop, .io = io, .deadline_ms = deadline_ms };
+        const remaining: u32 = if (deadline_ms != null) PROGRESS_CALLS_MAX else 1;
+        budget.remaining = remaining;
+        var connection = try sqlite.Db.open_workspace();
+        defer connection.close();
+        var statement = try connection.prepare_read(sql);
+        defer statement.finalize();
+        try budget.install(connection);
+        try testing.expectError(error.Interrupted, statement.step());
+        try testing.expectEqual(if (deadline_ms != null) remaining - 2 else 0, budget.remaining);
+    }
+    try testing.expectEqual(4, awake.reads);
+    try testing.expect(!stop.load(.acquire));
+}
+
 fn fixture_db(dir: std.Io.Dir, arena: Allocator, name: []const u8) !sqlite.Db {
     const root = try dir.realPathFileAlloc(testing.io, ".", arena);
     const path = try std.fs.path.join(arena, &.{ root, name });
@@ -1453,47 +1499,71 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     const rows = try db(place, testing.io, arena,
         \\{"sql":"SELECT answer,text FROM main.run JOIN event ON id=run WHERE id<>?",
         \\ "args":["yw_5"]}
-    , &stop, .{});
+    , &stop, null, .{});
     try testing.expect(!rows.failed);
     try testing.expect(std.mem.find(u8, rows.text, "own answer\town event") != null);
     try testing.expect(std.mem.find(u8, rows.details_json, "foreign") == null);
     try testing.expect(std.mem.find(u8, rows.details_json, "\"count\":1") != null);
     const summary = try db(place, testing.io, arena,
         \\{"sql":"SELECT count(*) AS total FROM run"}
-    , &stop, .{});
+    , &stop, null, .{});
     try testing.expectEqualStrings("total\n1\n(1 row)", summary.text);
     try testing.expect(std.mem.find(u8, summary.details_json, "\"total\":1") != null);
     const keys = try db(place, testing.io, arena,
         \\{"sql":"SELECT key FROM kv ORDER BY key"}
-    , &stop, .{});
+    , &stop, null, .{});
     try testing.expectEqualStrings("key\nbus\nread:yw_1\n(2 rows)", keys.text);
-    const foreign = try transcript(place, testing.io, arena, "{\"id\":\"yw_2\"}", &stop, .{});
+    const foreign = try transcript(place, testing.io, arena, "{\"id\":\"yw_2\"}", &stop, null, .{});
     try testing.expect(foreign.failed);
     try testing.expect(std.mem.find(u8, foreign.text, "not of your session tree") != null);
-    const invalid = try transcript(place, testing.io, arena, "{\"id\":\"w0\"}", &stop, .{});
+    const invalid = try transcript(place, testing.io, arena, "{\"id\":\"w0\"}", &stop, null, .{});
     try testing.expect(invalid.failed);
     const state = std.fs.path.dirname(place.project.filename()).?;
     try testing.expectEqualStrings(try arena.print(
         "db: no session or run \"w0\" in {s} (names: project, session, planner, an id, or a .db path)",
         .{state},
     ), invalid.text);
-    const own = try transcript(place, testing.io, arena, "{\"last\":2,\"tool\":\"read\"}", &stop, .{});
+    const own = try transcript(
+        place,
+        testing.io,
+        arena,
+        "{\"last\":2,\"tool\":\"read\"}",
+        &stop,
+        null,
+        .{},
+    );
     try testing.expect(!own.failed);
     try testing.expectEqualStrings(
         "#2 assistant [read]: ok call read {\"path\":\"src.zig\"}\n#3 toolResult [read]: file",
         own.text,
     );
-    const first = try transcript(place, testing.io, arena, "{\"limit\":1}", &stop, .{});
+    const first = try transcript(place, testing.io, arena, "{\"limit\":1}", &stop, null, .{});
     try testing.expectEqualStrings("#1 user: hello there\n… more (from=2)", first.text);
     try testing.expect(std.mem.find(u8, first.details_json, "\"tool\"") == null);
     const before_call = TranscriptOptions{ .through = 1 };
     for ([_][]const u8{ "{}", "{\"last\":1}", "{\"limit\":1}" }) |args| {
-        const prior = try transcript(place, testing.io, arena, args, &stop, before_call);
+        const prior = try transcript(place, testing.io, arena, args, &stop, null, before_call);
         try testing.expectEqualStrings("#1 user: hello there", prior.text);
     }
-    const hidden = try transcript(place, testing.io, arena, "{\"grep\":\"call read\"}", &stop, before_call);
+    const hidden = try transcript(
+        place,
+        testing.io,
+        arena,
+        "{\"grep\":\"call read\"}",
+        &stop,
+        null,
+        before_call,
+    );
     try testing.expectEqualStrings("(no messages match)", hidden.text);
-    const from_text = try transcript(place, testing.io, arena, "{\"from\":\"runs\"}", &stop, .{});
+    const from_text = try transcript(
+        place,
+        testing.io,
+        arena,
+        "{\"from\":\"runs\"}",
+        &stop,
+        null,
+        .{},
+    );
     try testing.expectEqualStrings("(no messages match)", from_text.text);
 
     for ([_][]const u8{
@@ -1508,10 +1578,10 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
         "\"PRAGMA writable_schema=ON\"",
         "\"SELECT load_extension('other')\"",
     }) |args| {
-        const rejected = try db(place, testing.io, arena, args, &stop, .{});
+        const rejected = try db(place, testing.io, arena, args, &stop, null, .{});
         try testing.expect(rejected.failed);
     }
-    const described = try db(place, testing.io, arena, "{\"schema\":true}", &stop, .{});
+    const described = try db(place, testing.io, arena, "{\"schema\":true}", &stop, null, .{});
     try testing.expect(!described.failed);
     try testing.expectEqualStrings(
         "approval: id, at, origin, holder, nonce, body, taken, answer, answered_by, " ++
@@ -1590,7 +1660,7 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     const stop: std.atomic.Value(bool) = .init(false);
     const trusted: Notes = .{ .root = root };
     const schema_args = "{\"name\":\"example.db\",\"schema\":true}";
-    const schema_text = try db(place, testing.io, arena, schema_args, &stop, trusted);
+    const schema_text = try db(place, testing.io, arena, schema_args, &stop, null, trusted);
     try testing.expectEqualStrings(
         \\job: id, state, note, supervisor -- one row per job
         \\pair: key, value
@@ -1604,7 +1674,7 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     ) != null);
     const column_miss = try db(place, testing.io, arena,
         \\{"name":"example.db","sql":"SELECT id, created_at FROM job"}
-    , &stop, trusted);
+    , &stop, null, trusted);
     try testing.expect(column_miss.failed);
     try testing.expect(std.mem.endsWith(u8, column_miss.text,
         \\no such column: created_at; columns of job: id, state, note, supervisor
@@ -1615,21 +1685,21 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     ));
     const alias_miss = try db(place, testing.io, arena,
         \\{"name":"example.db","sql":"SELECT j.model FROM job j"}
-    , &stop, trusted);
+    , &stop, null, trusted);
     try testing.expect(std.mem.find(
         u8,
         alias_miss.text,
         "\nalias (project notes): model -> json_extract(note,'$.model')\n",
     ) != null);
     // An untrusted tree (no notes root) gives no notes.
-    const untrusted = try db(place, testing.io, arena, schema_args, &stop, .{});
+    const untrusted = try db(place, testing.io, arena, schema_args, &stop, null, .{});
     try testing.expectEqualStrings(
         "job: id, state, note, supervisor\npair: key, value",
         untrusted.text,
     );
     const plain_miss = try db(place, testing.io, arena,
         \\{"name":"example.db","sql":"SELECT id, created_at FROM job"}
-    , &stop, .{});
+    , &stop, null, .{});
     try testing.expect(std.mem.endsWith(
         u8,
         plain_miss.text,
@@ -1698,7 +1768,7 @@ test "db read: the project db notes give the reference miss hints" {
     };
     for (cases) |case| {
         const args = try std.json.Stringify.valueAlloc(arena, .{ .sql = case.sql }, .{});
-        const result = try db(place, testing.io, arena, args, &stop, trusted);
+        const result = try db(place, testing.io, arena, args, &stop, null, trusted);
         errdefer std.debug.print("{s}: {s}\n", .{ case.sql, result.text });
         try testing.expect(result.failed);
         const head = std.mem.find(u8, result.text, case.head) orelse return error.TestNoHead;
@@ -1758,7 +1828,7 @@ test "db read: a syntax error needs no names or notes" {
     const stop: std.atomic.Value(bool) = .init(false);
     const result = try db(place, io, arena,
         \\{"name":"items.db","sql":"SELEC 1"}
-    , &stop, .{ .root = root });
+    , &stop, null, .{ .root = root });
     try testing.expectEqualStrings("db: near \"SELEC\": syntax error", result.text);
     // Each checked open stats the path twice, on either side of the SQLite open.
     try testing.expectEqual(2, OpenCounts.identity_checks);
@@ -1775,7 +1845,7 @@ test "db read: a syntax error needs no names or notes" {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = project_notes.FILE, .data = json });
         const miss = try db(place, io, arena,
             \\{"name":"items.db","sql":"SELECT * FROM absent"}
-        , &stop, .{ .root = root });
+        , &stop, null, .{ .root = root });
         const expected = if (size == note.len) base else try arena.print(
             base ++ "; " ++ head ++ "{s}",
             .{note[0..size]},
@@ -1827,12 +1897,12 @@ test "project notes: db schema takes notes from its own tree" {
     vtable.fileRealPath = CheckedNotes.real_path;
     io.vtable = &vtable;
     CheckedNotes.checked = false;
-    const own = try db(place, io, arena, args, &stop, notes);
+    const own = try db(place, io, arena, args, &stop, null, notes);
     try testing.expectEqualStrings("gadget: value\nnote: fixture", own.text);
     try testing.expect(CheckedNotes.checked);
     try tmp.dir.rename(file, tmp.dir, "moved.json", testing.io);
     try tmp.dir.symLink(testing.io, "../../moved.json", file, .{});
-    const moved = try db(place, testing.io, arena, args, &stop, notes);
+    const moved = try db(place, testing.io, arena, args, &stop, null, notes);
     try testing.expectEqualStrings("gadget: value", moved.text);
 }
 
@@ -1863,7 +1933,7 @@ test "db read: external files cannot alias state or disclose credentials" {
     const stop: std.atomic.Value(bool) = .init(false);
     const rows = try db(place, testing.io, arena,
         \\{"name":"example.db","sql":"SELECT value FROM sample; /* a trailing comment */"}
-    , &stop, .{});
+    , &stop, null, .{});
     try testing.expectEqualStrings("value\nok\n(1 row)", rows.text);
     for ([_][]const u8{
         \\{"name":"example.db","sql":"SELECT api_key FROM sample"}
@@ -1875,7 +1945,7 @@ test "db read: external files cannot alias state or disclose credentials" {
         \\{"name":".ymir/private.db","schema":true}
         ,
     }) |args| {
-        const rejected = try db(place, testing.io, arena, args, &stop, .{});
+        const rejected = try db(place, testing.io, arena, args, &stop, null, .{});
         try testing.expect(rejected.failed);
     }
 }
@@ -1956,12 +2026,12 @@ fn expect_registered_file(
     };
     const stop: std.atomic.Value(bool) = .init(false);
     const own_args = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{ registered, sql });
-    const own = try db(place, io, arena, own_args, &stop, .{});
+    const own = try db(place, io, arena, own_args, &stop, null, .{});
     try testing.expectEqualStrings(expected, own.text);
     try testing.expect(!own.failed);
 
     const other_args = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{ basename, sql });
-    const refused = try db(place, io, arena, other_args, &stop, .{});
+    const refused = try db(place, io, arena, other_args, &stop, null, .{});
     try testing.expectEqualStrings(
         "db: not a readable SQLite file of this project or checkout",
         refused.text,
@@ -1971,7 +2041,7 @@ fn expect_registered_file(
 
 fn expect_db(place: Query.Place, arena: Allocator, json: []const u8, expected: []const u8) !void {
     const stop: std.atomic.Value(bool) = .init(false);
-    const result = try db(place, testing.io, arena, json, &stop, .{});
+    const result = try db(place, testing.io, arena, json, &stop, null, .{});
     try testing.expectEqualStrings(expected, result.text);
 }
 
@@ -2090,7 +2160,7 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
                 pair[0],
                 statement,
             });
-            const refused = try db(place, testing.io, arena, json, &stop, .{});
+            const refused = try db(place, testing.io, arena, json, &stop, null, .{});
             try testing.expect(refused.failed);
         }
     }

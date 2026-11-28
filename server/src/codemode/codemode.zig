@@ -3048,6 +3048,15 @@ fn nested_call(
     return recorded;
 }
 
+/// A pending message stops the run at its next tool call, not at a Lua instruction.
+fn check_call_stop(ev: *Eval, runner: *Runner) LuaFailure!void {
+    try eval.check_stop(ev, 0);
+    if (runner.options.steered) |steered| {
+        if (steered.load(.acquire)) runner.stop = .steered;
+    }
+    try eval.check_stop(ev, 0);
+}
+
 /// Check stop, limits and policy before dispatching a catalog call.
 fn begin_nested(
     ev: *Eval,
@@ -3063,12 +3072,8 @@ fn begin_nested(
         try refuse_after_read_error(ev, runner);
         runner.effect_ran = true;
     }
-    try eval.check_stop(ev, 0);
-    // A steer reaches a running script at its next call: the run stops with its output so far.
-    if (runner.options.steered) |steered| {
-        if (steered.load(.acquire)) runner.stop = .steered;
-    }
-    if (runner.stop == null and runner.observed >= runner.options.calls_max) {
+    try check_call_stop(ev, runner);
+    if (runner.observed >= runner.options.calls_max) {
         try drain_handles(runner, runner.handles.len);
         runner.limit_err = try runner.arena.print(
             "tool call limit ({d})",
@@ -4307,11 +4312,19 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);
+    try check_call_stop(ev, runner);
     const native_wait = waits and if (runner.options.coordination) |link| link.native_wait else false;
     const result = if (native_wait)
         try call_wait_tools(ev, runner, call_json)
     else if (runner.options.coordination) |link|
-        try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
+        try link.call(
+            link.context,
+            ev.arena,
+            helper,
+            call_json,
+            runner.options.stop,
+            if (runner.clock.io != null) runner.clock.deadline else null,
+        )
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
     else if (helper == .wait_workers and runner.catalog.find("wait") != null)
@@ -6511,9 +6524,10 @@ test "codemode: an accepted report keeps its receipt after the deadline" {
             helper: helpers.Helper,
             _: []const u8,
             _: *const std.atomic.Value(bool),
+            deadline_ms: ?i64,
         ) Allocator.Error!Result {
             const fixture: *@This() = @ptrCast(@alignCast(context));
-            if (helper != .report or fixture.now_ms >= timeout_ms) {
+            if (helper != .report or deadline_ms != timeout_ms or fixture.now_ms >= timeout_ms) {
                 return .{ .text = "unexpected owner call", .failed = true };
             }
             fixture.reports += 1;
@@ -6594,6 +6608,7 @@ test "codemode: admitted owner timeout blocks later effects" {
             _: helpers.Helper,
             _: []const u8,
             _: *const std.atomic.Value(bool),
+            _: ?i64,
         ) Allocator.Error!Result {
             const runner: *Runner = @ptrCast(@alignCast(context));
             const owner: *@This() = @ptrCast(@alignCast(runner.catalog.context));

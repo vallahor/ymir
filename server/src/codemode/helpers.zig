@@ -577,13 +577,14 @@ pub const Coordination = struct {
     /// The caller is a worker run: its tools.wait is the catalog wait tool, which ends the
     /// turn. The global wait{} stays the helper.
     worker_wait: bool = false,
-    /// `stop` is the codemode run's stop: a call that waits (wait{}) ends when it is set.
+    /// `stop` is the host's stop flag; the deadline is in milliseconds of the awake clock.
     call: *const fn (
         context: *anyopaque,
         arena: Allocator,
         helper: Helper,
         args_json: []const u8,
         stop: *const std.atomic.Value(bool),
+        deadline_ms: ?i64,
     ) Allocator.Error!catalog_module.Result,
     /// Record completed runner calls for a worker report.
     test_record: ?*const fn (
@@ -1580,7 +1581,14 @@ const Call = struct {
             u8,
             try json.encode(c.ev, &.{value.table_value(args)}),
         );
-        const r = try link.call(link.context, c.ev.arena, c.helper, args_json, c.context.stop);
+        const r = try link.call(
+            link.context,
+            c.ev.arena,
+            c.helper,
+            args_json,
+            c.context.stop,
+            null,
+        );
         if (r.failed) return c.fail(r.text);
         return r;
     }
