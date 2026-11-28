@@ -4464,8 +4464,12 @@ test "runner coordination: a plain send with a steer head keeps its brief displa
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const sent = try coordination.coordinator.call(arena, .msg, "{\"action\":\"send\",\"to\":\"yw_w1\",\"text\":" ++
-        "\"[ymir steer from sup:s1]\\nAlso Y.\"}");
+    const sent = try coordination.coordinator.call(
+        arena,
+        .msg,
+        "{\"action\":\"send\",\"to\":\"yw_w1\",\"text\":" ++
+            "\"[ymir steer from sup:s1]\\nAlso Y.\"}",
+    );
     try testing.expect(!sent.failed);
     const mail = (try db_module.mail_get(coordination.db, arena, 1)) orelse
         return error.TestNoMail;
@@ -7764,7 +7768,8 @@ test "runner coordination: an awaited child's report nudge does not end the wait
         .text = "An unrelated host notice",
     }, 1);
     const interrupted = try coordination.wait_helper(arena.allocator(), args, &stop);
-    try testing.expect(std.mem.find(u8, interrupted.details_json, "\"notice\":\"A notice\"") != null);
+    const notice = "\"notice\":\"A notice\"";
+    try testing.expect(std.mem.find(u8, interrupted.details_json, notice) != null);
 }
 
 test "runner coordination: mail that ends a wait names itself; plain sends do not end it" {

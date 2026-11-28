@@ -1375,7 +1375,11 @@ test "risk review: a slow head read holds only its review; the step does not wai
 
 // reference: f7d4d049:server/src/workers/risk_review.zig:1353
 test "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it" {
-    try expect_end_verdict("  no findings\nVerdict: approve\n", "no findings\nVerdict: approve", .approve);
+    try expect_end_verdict(
+        "  no findings\nVerdict: approve\n",
+        "no findings\nVerdict: approve",
+        .approve,
+    );
 }
 
 // reference: src/worker_host/risk_review_test.odin:82
