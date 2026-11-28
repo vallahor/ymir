@@ -1628,6 +1628,7 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     try testing.expect(std.mem.find(u8, described.text, "vault") == null);
 }
 
+// reference: src/agent_core/db_query_test.odin:58
 test "db read: the db notes of a trusted tree join the schema and the miss hint" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1707,6 +1708,7 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     ));
 }
 
+// reference: src/agent_core/db_query_test.odin:83
 test "db read: the project db notes give the reference miss hints" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1801,6 +1803,7 @@ const OpenCounts = struct {
     }
 };
 
+// no reference test: syntax errors and skipped note reads in src/agent_core/db_query_test.odin
 test "db read: a syntax error needs no names or notes" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1868,6 +1871,7 @@ const CheckedNotes = struct {
     }
 };
 
+// no reference test: target-tree notes lookup in src/agent_core/db_query_test.odin
 test "project notes: db schema takes notes from its own tree" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1906,6 +1910,7 @@ test "project notes: db schema takes notes from its own tree" {
     try testing.expectEqualStrings("gadget: value", moved.text);
 }
 
+// no reference test: copied state in external files in src/agent_core/db_query_test.odin
 test "db read: external files cannot alias state or disclose credentials" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2045,6 +2050,7 @@ fn expect_db(place: Query.Place, arena: Allocator, json: []const u8, expected: [
     try testing.expectEqualStrings(expected, result.text);
 }
 
+// no reference test: the omitted-table forms in src/agent_core/db_query_test.odin and src/store/*test.odin
 test "db read: each bypass form of a left-out table gets the reference refusal" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

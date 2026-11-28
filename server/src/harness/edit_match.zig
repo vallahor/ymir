@@ -881,6 +881,7 @@ test "harness edit match: the candidates of a repeated oldText" {
     ));
 }
 
+// no reference test: edit hint line cap and HINT_LINES_MAX in src/harness/*test.odin
 test "harness edit match: a file over HINT_LINES_MAX lines gets no hint" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

@@ -302,6 +302,7 @@ test "nesting and variable limits match the VM" {
 }
 
 // Keep numeric loop variables read-only. Generic loop variables follow Lua 5.4 section 3.3.5.
+// reference: src/lua_parse/lua_parse_test.odin:122
 test "numeric loop variables are read-only" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{

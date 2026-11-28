@@ -1456,6 +1456,7 @@ test "codemode: expect in the result options uses the call outcome" {
     try testing.expectEqual(3, r.fake.calls.items.len);
 }
 
+// reference: src/native_eval/cm_lua_test.odin:840
 test "codemode: the options table refuses other fields" {
     var r: Run = .init();
     defer r.deinit();
@@ -4828,6 +4829,7 @@ const SlowWaits = struct {
 };
 const helpers_module = @import("helpers.zig");
 
+// reference: testdata/native_eval/vm_golden.jsonl:35
 test "codemode case 35: the transcript page keeps its continuation flag and refuses a bad field" {
     // The source page is 65c4b63, vm_golden.jsonl:35, result 50. The public call takes last=1.
     const Page = struct {
