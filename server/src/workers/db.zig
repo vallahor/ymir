@@ -421,7 +421,8 @@ const MAIL_COLUMNS = "id, at, sender, recipient, text, urgent, call, reply_to, r
     "hops, chain, delivered, failed, kind, run, status, exit, tip, priority, verdict";
 
 // Priority is wake metadata, not the delivery order.
-const MAIL_ORDER_SQL = " ORDER BY urgent DESC, id";
+const MAIL_ORDER_SQL = " ORDER BY CASE priority WHEN 'interrupt' THEN 0 " ++
+    "WHEN 'first' THEN 1 ELSE 2 END, urgent DESC, id";
 
 /// Marks a row delivered at the wall time of the database, once: its sender sees how long
 /// the delivery took. The takes have no clock of their own.

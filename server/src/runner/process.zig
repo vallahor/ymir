@@ -1506,6 +1506,9 @@ pub fn run(
     try runner.grammars_census_start();
     // Before the loop goes: the agent's thread may still post to it.
     defer models.halt();
+    const waits = if (coordinated) &coordination else null;
+    if (waits) |service| service.serve_script_waits(false);
+    defer if (waits) |service| service.close_script_waits();
 
     var events: [EVENTS_MAX]Loop.Event = undefined;
     var ended = false;
@@ -1526,6 +1529,7 @@ pub fn run(
             try drain(&runner, &reader, out);
         }
         // A wake or the poll timeout: pull again; an empty pull waits again.
+        if (waits) |service| service.poll_script_wait();
         runner.agent_woke();
         try publish_grammar_notices(gpa, &runner, &session_catalog.store);
         if (runner.wants_step()) runner.step() catch |err| switch (err) {
@@ -1578,39 +1582,28 @@ fn worker_turn(
     waits: ?*Coordination,
     out: *std.Io.Writer,
 ) !u8 {
-    var line: std.Io.Writer.Allocating = .init(gpa);
-    defer line.deinit();
-    try line.writer.writeAll(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":",
-    );
-    try codec.write_string(&line.writer, session_id);
-    try line.writer.writeAll(",\"input\":{\"text\":");
-    try codec.write_string(&line.writer, prompt_text);
-    // An agent wrote the task: a text that only the user may send is refused.
-    try line.writer.writeAll("},\"author\":{\"id\":\"" ++ Runner.AGENT_VIA ++
-        "\",\"name\":\"\",\"via\":\"" ++ Runner.AGENT_VIA ++ "\"}}}");
+    if (waits) |service| service.serve_script_waits(true);
+    defer if (waits) |service| service.close_script_waits();
     const failed_before = runner.failed_calls;
-    try runner.handle_line(line.written());
-    var events: [EVENTS_MAX]Loop.Event = undefined;
     var sent: u32 = 0;
-    var tool_snapshot: ToolSnapshot = .{};
-    // Each pass waits on the agent or moves the turn one step; the turn bounds the passes.
-    while (runner.busy()) {
-        const timeout: u64 = if (runner.wants_step()) 0 else AGENT_POLL_NS;
-        _ = try loop.wait(&events, timeout);
-        runner.agent_woke();
-        if (runner.wants_step()) runner.step() catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return err,
-            else => {},
-        };
-        try runner.reload_poll();
-        try send_calls(runner, &sent, out);
-        if (drift) |lines| try lines.send(runner.io, out);
-        if (runner.busy()) try tool_snapshot.send(runner, out);
-        runner.approval_watch() catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return err,
-            else => {},
-        };
+    try start_worker_turn(gpa, runner, session_id, prompt_text);
+    const handling_turns_max = 256;
+    for (0..handling_turns_max) |_| {
+        try drive_worker_turn(runner, loop, drift, waits, &sent, out);
+        if (runner.last_status != .completed) break;
+        const service = waits orelse break;
+        if (service.turn_wait() != null) break;
+        var memory: std.heap.ArenaAllocator = .init(gpa);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        const wake = try wait_after_handling(service, runner, loop, arena) orelse break;
+        const input = try worker_prompt(arena, service.root, .{
+            .id = session_id,
+            .resume_text = wake,
+        }, "");
+        try start_worker_turn(gpa, runner, session_id, input);
+    } else if (runner.busy()) {
+        return error.WorkerWaitTurnsLimit;
     }
     // The calls of the turn's last outputs.
     runner.report_calls() catch |err| switch (err) {
@@ -1677,6 +1670,80 @@ const ToolSnapshot = struct {
         snapshot.len = @intCast(text.len);
     }
 };
+
+fn start_worker_turn(
+    gpa: std.mem.Allocator,
+    runner: *Runner,
+    session_id: []const u8,
+    text: []const u8,
+) !void {
+    var line: std.Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    try line.writer.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":",
+    );
+    try codec.write_string(&line.writer, session_id);
+    try line.writer.writeAll(",\"input\":{\"text\":");
+    try codec.write_string(&line.writer, text);
+    // An agent wrote the task: a text that only the user may send is refused.
+    try line.writer.writeAll("},\"author\":{\"id\":\"" ++ Runner.AGENT_VIA ++
+        "\",\"name\":\"\",\"via\":\"" ++ Runner.AGENT_VIA ++ "\"}}}");
+    try runner.handle_line(line.written());
+}
+
+fn drive_worker_turn(
+    runner: *Runner,
+    loop: *Loop,
+    drift: ?*NoteSources.DriftLines,
+    waits: ?*Coordination,
+    sent: *u32,
+    out: *std.Io.Writer,
+) !void {
+    var events: [EVENTS_MAX]Loop.Event = undefined;
+    var tool_snapshot: ToolSnapshot = .{};
+    // Every pass waits for the agent or moves the turn one step.
+    while (runner.busy()) {
+        const timeout: u64 = if (runner.wants_step()) 0 else AGENT_POLL_NS;
+        _ = try loop.wait(&events, timeout);
+        if (waits) |service| service.poll_script_wait();
+        runner.agent_woke();
+        if (runner.wants_step()) runner.step() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => {},
+        };
+        try runner.reload_poll();
+        try send_calls(runner, sent, out);
+        if (drift) |lines| try lines.send(runner.io, out);
+        if (runner.busy()) try tool_snapshot.send(runner, out);
+        runner.approval_watch() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => {},
+        };
+    }
+}
+
+fn wait_after_handling(
+    waits: *Coordination,
+    runner: *Runner,
+    loop: *Loop,
+    arena: std.mem.Allocator,
+) !?[]const u8 {
+    var events: [EVENTS_MAX]Loop.Event = undefined;
+    // The saved deadline bounds the loop. No agent turn runs until an actual wake.
+    while (true) switch (try waits.resume_script_wait(arena)) {
+        .none => return null,
+        .wake => |text| return text,
+        .pending => |left| {
+            const delay: u64 = @intCast(@min(left, @divExact(AGENT_POLL_NS, std.time.ns_per_ms)));
+            _ = try loop.wait(&events, delay * std.time.ns_per_ms);
+            try runner.reload_poll();
+            runner.approval_watch() catch |err| switch (err) {
+                error.OutOfMemory, error.WriteFailed => return err,
+                else => {},
+            };
+        },
+    };
+}
 
 /// Writes the runner's last usage report as a usage line when it is new, and flushes it: the
 /// host reads it while the turn runs. A step reports once at most, so none is skipped.

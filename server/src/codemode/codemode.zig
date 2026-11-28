@@ -3007,8 +3007,30 @@ fn nested_call(
     effect: catalog_module.Effect,
     expect: Expect,
 ) LuaFailure!Result {
+    return nested_with_targets(ev, runner, target, args_json, structured, effect, expect, &.{});
+}
+
+fn nested_with_targets(
+    ev: *Eval,
+    runner: *Runner,
+    target: catalog_module.CallName,
+    args_json: []const u8,
+    structured: bool,
+    effect: catalog_module.Effect,
+    expect: Expect,
+    wait_targets: []const []const u8,
+) LuaFailure!Result {
     if (effect != .read) try drain_handles(runner, runner.handles.len);
-    const call = try begin_nested(ev, runner, target, args_json, structured, effect, expect);
+    const call = try begin_nested(
+        ev,
+        runner,
+        target,
+        args_json,
+        structured,
+        effect,
+        expect,
+        wait_targets,
+    );
     runner.job_arg_peak = @max(
         runner.job_arg_peak,
         runner.handle_arg_bytes + target.spelling().len + args_json.len,
@@ -3031,6 +3053,7 @@ fn begin_nested(
     structured: bool,
     effect: catalog_module.Effect,
     expect: Expect,
+    wait_targets: []const []const u8,
 ) LuaFailure!NestedCall {
     const name = target.spelling();
     if (effect != .read) {
@@ -3091,6 +3114,7 @@ fn begin_nested(
         structured or target.is_patch(),
         number,
         at_of(ev).line,
+        wait_targets,
     );
     // A stop that ended the gate's approval wait: the call stays unfinished, the run stops.
     if (runner.gate_refused and runner.options.stop.load(.acquire)) try eval.check_stop(ev, 0);
@@ -3172,6 +3196,7 @@ fn begin_handle(
         form.structured_transport(),
         tool.effect,
         form.expect,
+        &.{},
     );
     runner.handle_arg_bytes += size;
     runner.job_arg_peak = @max(runner.job_arg_peak, runner.handle_arg_bytes);
@@ -4259,19 +4284,23 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
     var call_json = args_json;
     const waits = helper == .wait or helper == .wait_workers;
+    const link = runner.options.coordination;
+    const native_wait = waits and if (link) |coordination| coordination.native_wait else false;
     if (waits) {
         if (runner.wait_interrupted and !mail_poll(ev, helper, fields)) {
             return eval.throw(ev, WAIT_INTERRUPTED);
         }
-        const cap_ms = runner.options.script_wait_cap_ms;
-        if (runner.waited_ms >= cap_ms) {
-            const cap_text = try duration_text(ev.arena, cap_ms);
-            return eval.throw(ev, try ev.arena.print(
-                "this script waited {s} in all: end it; wait waits longer and wakes on mail",
-                .{cap_text},
-            ));
+        if (!native_wait) {
+            const cap_ms = runner.options.script_wait_cap_ms;
+            if (runner.waited_ms >= cap_ms) {
+                const cap_text = try duration_text(ev.arena, cap_ms);
+                return eval.throw(ev, try ev.arena.print(
+                    "this script waited {s} in all: end it; wait waits longer and wakes on mail",
+                    .{cap_text},
+                ));
+            }
+            call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
         }
-        call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
     }
     // The pre-run check reads only literal arguments: a computed one meets the gate here.
     if (runner.options.coordination != null) {
@@ -4281,11 +4310,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);
-    const native_wait = waits and if (runner.options.coordination) |link| link.native_wait else false;
     const result = if (native_wait)
         try call_wait_tools(ev, runner, call_json)
-    else if (runner.options.coordination) |link|
-        try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
+    else if (link) |coord|
+        try coord.call(coord.context, ev.arena, helper, call_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
     else if (helper == .wait_workers and runner.catalog.find("wait") != null)
@@ -4590,18 +4618,25 @@ fn call_wait_tools(
         .object => |map| if (map.count() == 0) &.{} else return eval.throw(ev, form),
         else => return eval.throw(ev, form),
     };
+    if (ids.len > runner.options.calls_max) return eval.throw(ev, form);
+    const targets = try arena.alloc([]const u8, ids.len);
+    for (ids, targets) |item, *target| {
+        if (item != .string) return eval.throw(ev, form);
+        target.* = item.string;
+    }
     var rows: std.json.ObjectMap = .empty;
     var notice: ?std.json.Value = null;
+    var typed: ?std.json.ObjectMap = null;
     const Action = enum { wait, status };
-    for (ids) |item| {
-        if (item != .string) return eval.throw(ev, form);
-        const id = item.string;
+    for (targets) |id| {
+        const woke = if (typed) |fields| wait_woke(fields) else false;
+        const waiting = notice == null and !woke;
         const payload = try std.json.Stringify.valueAlloc(arena, .{
-            .action = if (notice == null) Action.wait else Action.status,
+            .action = if (waiting) Action.wait else Action.status,
             .id = id,
-            .timeout = if (notice == null) args.seconds else 0,
+            .timeout = if (waiting) args.seconds else 0,
         }, .{});
-        const result = try nested_call(
+        const result = try nested_with_targets(
             ev,
             runner,
             .{ .other = "worker" },
@@ -4609,6 +4644,7 @@ fn call_wait_tools(
             false,
             .agents,
             .ok,
+            targets,
         );
         if (result.failed) return tool_error(ev, "worker", result.text);
         const got = std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{}) catch |err| {
@@ -4619,13 +4655,24 @@ fn call_wait_tools(
             const row = if (got.object.get(id)) |row| row else try worker_wait_row(ev, runner, id, got.object, result.text);
             try rows.put(arena, id, row);
             if (notice == null) notice = got.object.get("notice");
+            if (!woke and got.object.get("woke") != null) typed = got.object;
         }
     }
     if (notice) |note| try rows.put(arena, "notice", note);
+    if (typed) |fields| {
+        for ([_][]const u8{ "woke", "matched", "status", "events", "remaining_ms" }) |name| {
+            if (fields.get(name)) |field| try rows.put(arena, name, field);
+        }
+    }
     return .{
         .text = "",
         .details_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = rows }, .{}),
     };
+}
+
+fn wait_woke(fields: std.json.ObjectMap) bool {
+    const woke = fields.get("woke") orelse return false;
+    return woke == .bool and woke.bool;
 }
 
 fn detail_object(arena: Allocator, text: []const u8) Allocator.Error!std.json.Value {
@@ -5085,7 +5132,16 @@ fn call_catalog(
     structured: bool,
 ) LuaFailure!Result {
     try drain_handles(runner, runner.handles.len);
-    const job = try start_catalog(runner, ev.arena, name, args_json, structured, 0, at_of(ev).line);
+    const job = try start_catalog(
+        runner,
+        ev.arena,
+        name,
+        args_json,
+        structured,
+        0,
+        at_of(ev).line,
+        &.{},
+    );
     runner.job_arg_peak = @max(runner.job_arg_peak, name.len + args_json.len);
     const result = try wait_catalog(runner, ev.arena, job);
     runner.job_result_peak = @max(
@@ -5103,6 +5159,7 @@ fn start_catalog(
     structured: bool,
     number: u32,
     line: u32,
+    wait_targets: []const []const u8,
 ) Allocator.Error!CatalogJob {
     // tools.ymir_plan and the other old names: refused with the new name, before the gate.
     if (harness_catalog.new_name(name)) |now| return .{ .ready = .{
@@ -5152,6 +5209,7 @@ fn start_catalog(
             .structured = structured,
             .bash_purpose = runner.bash_purpose,
             .script = true,
+            .wait_targets = wait_targets,
             .helper = runner.helper_call,
             .call_id = if (runner.options.prerun) |check| try arena.print(
                 "{s}/{d}",

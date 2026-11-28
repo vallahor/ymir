@@ -59,6 +59,8 @@ stop: ?*const std.atomic.Value(bool) = null,
 /// The current call comes from a codemode script: its texts name the script's helpers, and
 /// msg send takes an array `to`.
 in_script: bool = false,
+/// Borrowed only for the admitted catalog call.
+wait_targets: []const []const u8 = &.{},
 /// The caller's policy in force, which a worker's chain takes its denies and asks from.
 /// Null: the caller has no policy gate here, and only its own chain (`caller.policy`) counts.
 policy: ?policy_layers.ChainSource = null,
@@ -3265,6 +3267,8 @@ pub const CoordCatalog = struct {
             _ = slot.memory.reset(.retain_capacity);
             coord.coordinator.stop = stop;
             coord.coordinator.in_script = options.script;
+            coord.coordinator.wait_targets = options.wait_targets;
+            defer coord.coordinator.wait_targets = &.{};
             slot.result = if (stop.load(.acquire))
                 .{ .text = "interrupted", .failed = true }
             else
