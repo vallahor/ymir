@@ -1125,6 +1125,9 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         run.drift = .none;
         run.drift_level = 0;
         run.started_ms = now_ms;
+        // Sleep and time in the queue do not count toward the new process's idle period.
+        entry.activity_ms = null;
+        entry.idle_notice_sent = false;
         entry.tick_ms = now_ms;
         run.attempts += 1;
         running += 1;

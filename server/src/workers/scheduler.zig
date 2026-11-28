@@ -1668,6 +1668,37 @@ test "workers scheduler idle alarm: activity starts a new period" {
 }
 
 // no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "workers scheduler idle alarm: a timer wake starts a new period" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const parent = try s.start(try new_run("yw_p", "sup:s1", false));
+    const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
+    const twenty_minutes = 20 * 60 * 1000;
+    try s.send(.{ .activity = parent });
+    try s.send(.{ .turn_ended = .{
+        .run = parent,
+        .end = .{ .wait = .{ .kind = .timer, .until_ms = rig.fake_clock.wall + twenty_minutes } },
+    } });
+    try testing.expectEqual(.sleeping, s.actor.get(parent).state);
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.tick);
+    try testing.expectEqual(.running, s.actor.get(parent).state);
+    try testing.expectEqual(3, rig.runners.spawned.items.len);
+    try testing.expectEqualStrings("yw_p", rig.runners.spawned.items[2]);
+    try expect_idle_mail(rig.t.db, null);
+
+    rig.fake_clock.wall += twenty_minutes - 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null);
+    rig.fake_clock.wall += 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
 test "workers scheduler idle alarm: zero disables it" {
     var rig = try Rig.init();
     defer rig.deinit();
