@@ -1025,6 +1025,7 @@ const PARENT_POLICY =
     \\{"rules":[{"allow":"exec make *"},{"deny":"exec npm pack *","why":"no tarballs"},{"ask":"exec npm publish *"}]}
 ;
 
+// reference: src/agent_core/policy_ask_test.odin:100
 test "approval: post, take once, the wake mail names the row and is no model mail" {
     var tree: Tree = try .init(true);
     defer tree.deinit();
@@ -1093,6 +1094,7 @@ test "approval: only the holder answers, once; the asker accepts only its nonce"
     try testing.expect(got.allowed());
 }
 
+// reference: src/agent_core/policy_ask_test.odin:100
 test "approval: the parent's code answers by its policy; an ask goes up the chain" {
     var tree: Tree = try .init(true);
     defer tree.deinit();

@@ -8192,6 +8192,7 @@ fn saved_prompt_after_restart(comptime mode: @import("../wire/protocol.zig").Tur
     try testing.expectEqual(2, reopened.turns);
 }
 
+// reference: src/agent_core/mail_state_test.odin:109
 test "runner restart delivers a saved worker completion once to the parent provider" {
     const worker_db = @import("../workers/db.zig");
     const gpa = testing.allocator;

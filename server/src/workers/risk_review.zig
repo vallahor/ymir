@@ -1373,7 +1373,7 @@ test "risk review: a slow head read holds only its review; the step does not wai
     try testing.expect(!reads.busy());
 }
 
-// reference: f7d4d049:server/src/workers/risk_review.zig:1353
+// reference: src/worker_host/risk_review_test.odin:53
 test "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it" {
     try expect_end_verdict(
         "  no findings\nVerdict: approve\n",

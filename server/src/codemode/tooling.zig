@@ -382,6 +382,7 @@ const FakeProbe = struct {
     }
 };
 
+// reference: src/agent_core/tooling_test.odin:91
 test "tooling: file types by share, the block per tool, and the notice on a change" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -462,6 +463,7 @@ test "tooling: file types by share, the block per tool, and the notice on a chan
     try testing.expectEqualStrings(text, block.sent.items);
 }
 
+// reference: src/agent_core/tooling_test.odin:28
 test "tooling: the system probe fills the block when a grammar or a server covers a type" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -488,6 +490,7 @@ test "tooling: the system probe fills the block when a grammar or a server cover
         CLOSE, try section(arena, &types, system.probe()));
 }
 
+// reference: src/checks/lsp_route_test.odin:14
 test "tooling: a missing server gives no LSP line; another installed server of the type does" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -517,6 +520,7 @@ test "tooling: a missing server gives no LSP line; another installed server of t
         CLOSE, try section(arena, &types, with.probe()));
 }
 
+// reference: src/checks/lsp_route_test.odin:14
 test "tooling: a server that skips the folder of the first file of a type gives no LSP line" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -542,6 +546,7 @@ test "tooling: a server that skips the folder of the first file of a type gives 
         CLOSE, try section(arena, &read, system.probe()));
 }
 
+// reference: src/agent_core/tooling_test.odin:28
 test "tooling: the system probe gives no block when no grammar and no server covers a type" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

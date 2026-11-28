@@ -133,8 +133,6 @@ pub const Stats = struct {
     model: []const u8 = "",
     context_window: i64 = 0,
     streaming: bool = false,
-    /// Requests started, including retries; excludes cache keepwarm.
-    model_requests: u32 = 0,
     /// The tokens of the last request and its answer; null: no request yet.
     context_tokens: ?i64 = null,
     input: i64 = 0,

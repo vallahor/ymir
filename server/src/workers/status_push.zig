@@ -275,6 +275,7 @@ test "status push: a child seen first gets no line, a change one line, no change
     try testing.expectEqualStrings("", try push.lines(arena, db, null, 30_000));
 }
 
+// reference: src/agent_core/status_push_test.odin:12
 test "status push: the step, the hold, the call to this agent and idle are in the text" {
     var db = try open_memory(.project);
     defer db.close();

@@ -430,6 +430,7 @@ test "workers requests: a cancel or a resume of a live row that no entry holds a
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_s").?).state);
 }
 
+// reference: src/worker_host/set_model_test.odin:90
 test "worker model change: scheduler rejects another session and keeps the run" {
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();

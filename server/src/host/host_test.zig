@@ -2773,6 +2773,7 @@ fn line_count(path: []const u8) !usize {
     return std.mem.count(u8, data, "\n");
 }
 
+// reference: src/worker_host/orphan_wait_test.odin:67
 test "host workers: a wait end sleeps without a process; mail wakes it after a restart" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

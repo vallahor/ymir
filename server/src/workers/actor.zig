@@ -169,7 +169,7 @@ pub const Msg = union(enum) {
     told: struct { run: u32 },
     /// The time passed: timers and wait timeouts end.
     tick,
-    /// A tool call or model request started.
+    /// A new tool snapshot arrived.
     activity: u32,
     /// A check of the run's tree ended (cleanup.zig). `from`: the cleanup state as the
     /// check began; a run that changed since then keeps its new state.
@@ -566,18 +566,25 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             try out.add(.{ .persist = d.run });
         },
         .activity => |index| {
-            const entry = &actor.entries.items[index];
-            if (entry.run.state == .running) {
-                entry.activity_ms = now_ms;
-                entry.idle_notice_sent = false;
-            }
+            actor.mark_activity(index, now_ms);
             return;
         },
-        .usage => |u| try actor.add_call(u.run, u.call, out),
+        .usage => |u| {
+            actor.mark_activity(u.run, now_ms);
+            try actor.add_call(u.run, u.call, out);
+        },
         .limit => |l| try actor.limit(l.run, l.act, l.reason, now_ms, out),
     }
     try actor.fill_slots(now_ms, out);
     if (msg == .tick) try actor.idle_alarms(now_ms, out);
+}
+
+fn mark_activity(actor: *Actor, index: u32, now_ms: i64) void {
+    const entry = &actor.entries.items[index];
+    if (entry.run.state == .running) {
+        entry.activity_ms = now_ms;
+        entry.idle_notice_sent = false;
+    }
 }
 
 fn idle_alarms(actor: *Actor, now_ms: i64, out: *Effects) Error!void {

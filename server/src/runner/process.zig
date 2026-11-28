@@ -1594,7 +1594,6 @@ fn worker_turn(
     var events: [EVENTS_MAX]Loop.Event = undefined;
     var sent: u32 = 0;
     var tool_snapshot: ToolSnapshot = .{};
-    var activity: WorkerActivity = .{};
     // Each pass waits on the agent or moves the turn one step; the turn bounds the passes.
     while (runner.busy()) {
         const timeout: u64 = if (runner.wants_step()) 0 else AGENT_POLL_NS;
@@ -1606,7 +1605,6 @@ fn worker_turn(
         };
         try runner.reload_poll();
         try send_calls(runner, &sent, out);
-        try activity.send(runner, out);
         if (drift) |lines| try lines.send(runner.io, out);
         if (runner.busy()) try tool_snapshot.send(runner, out);
         runner.approval_watch() catch |err| switch (err) {
@@ -1645,21 +1643,6 @@ fn worker_turn(
     try out.flush();
     return 0;
 }
-
-/// Sends one pulse when a tool or model request starts, even if it has not finished.
-const WorkerActivity = struct {
-    models: u32 = 0,
-    tools: u32 = 0,
-
-    fn send(activity: *WorkerActivity, runner: *const Runner, out: *std.Io.Writer) !void {
-        const models = runner.agent.stats().model_requests;
-        const tools = runner.tool_calls_started;
-        if (activity.models == models and activity.tools == tools) return;
-        try worker_wire.write_activity(out);
-        try out.flush();
-        activity.* = .{ .models = models, .tools = tools };
-    }
-};
 
 /// The last complete snapshot sent to the host. A new snapshot replaces it, even when
 /// there is no longer an open tool. An interrupted turn leaves its last snapshot in place.
@@ -8977,6 +8960,7 @@ test "runner process: claim{} in a worker's codemode call claims through kv bus,
     try testing.expectEqualStrings(d_pattern, bus.wants.items[0].pattern);
 }
 
+// reference: src/agent_core/workers_test.odin:782
 test "runner process: msg{} in a worker's codemode call mails its parent by default, a run by to, and the caller of a call by reply" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -9190,6 +9174,7 @@ test "runner process: transcript refuses fractional limits and table filters wit
     try testing.expect(output[1].failed);
 }
 
+// no reference test: git grep -inE 'native.*msg.*read' a0301b53d -- '*_test.odin'
 test "runner process: native msg reads only the caller's unread mail" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -9224,6 +9209,7 @@ test "runner process: native msg reads only the caller's unread mail" {
     try testing.expectEqual(1, try worker_db.mail_unread(db, "yw_3"));
 }
 
+// no reference test: git grep -inE 'foreign repl|unknown recipient' a0301b53d -- '*_test.odin'
 test "runner process: msg refuses unresolved recipients and foreign replies in codemode" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -12045,7 +12031,12 @@ fn expect_model_request(
     const worker = extension == .worker;
     // An empty .git folder is no repository: Git would find the one around the temporary
     // folder, and the trust would take that tree.
-    if (!worker) try test_git_init(arena, root);
+    if (!worker) {
+        try test_git_init(arena, root);
+        // The capture has Lua tooling. The probe lists only files in the Git index.
+        const source = if (wire == .chat) "src/main.lua" else "main.lua";
+        try test_git(arena, root, &.{ "add", "--", source });
+    }
     const launch = if (worker)
         try request_worker_checkout(arena, io, home, root)
     else if (wire == .chat)
@@ -12662,12 +12653,18 @@ const TestSpawns = struct {
 
 /// Makes `folder` a new Git repository, so its working-tree root is itself.
 fn test_git_init(arena: std.mem.Allocator, folder: []const u8) !void {
+    try test_git(arena, folder, &.{ "init", "--quiet", "--template=" });
+}
+
+fn test_git(arena: std.mem.Allocator, folder: []const u8, args: []const []const u8) !void {
     var env: std.process.Environ.Map = .init(arena);
     defer env.deinit();
     try env.put("GIT_CONFIG_NOSYSTEM", "1");
     try env.put("HOME", folder);
     const result = try std.process.run(arena, std.testing.io, .{
-        .argv = &.{ "/usr/bin/git", "init", "--quiet", "--template=", folder },
+        .argv = try std.mem.concat(arena, []const u8, &.{
+            &.{ "/usr/bin/git", "-C", folder }, args,
+        }),
         .environ_map = &env,
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });

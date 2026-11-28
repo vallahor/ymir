@@ -67,6 +67,7 @@ fn owned(id: []const u8, parent: []const u8) !Run {
     return run.clone(testing.allocator);
 }
 
+// no reference test: git grep -inE 'mail.*(metric|round_trip)' a0301b53d -- '*_test.odin'
 test "workers metrics: mail send and take round trip" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -89,6 +90,7 @@ test "workers metrics: mail send and take round trip" {
     );
 }
 
+// no reference test: git grep -inE 'oracle.*(metric|round_trip)' a0301b53d -- '*_test.odin'
 test "workers metrics: an oracle's take of calls only, with plain mail beside them" {
     var t = try db_module.TestDb.init();
     defer t.deinit();

@@ -332,6 +332,7 @@ test "store: a run session file opens again with its tables and no version" {
     try testing.expectEqual(@as(i64, 1), statement.column_int(0));
 }
 
+// no reference test: git grep -inE 'typed mail|mail_kind' a0301b53d -- 'src/store/*test.odin'
 test "store: tables made on first use keep the version and their text" {
     var dir: TestDir = .init();
     defer dir.deinit();
@@ -352,7 +353,7 @@ test "store: tables made on first use keep the version and their text" {
         schema.in_place.search_fts,
         &refusal,
     ) catch |err| try testing.expectEqual(error.Sqlite, err);
-    try testing.expectEqual(@as(u32, 6), try db.user_version());
+    try testing.expectEqual(@as(u32, 7), try db.user_version());
     var statement = try db.prepare("SELECT sql FROM sqlite_schema WHERE name = ?1");
     defer statement.finalize();
     for (objects) |object| {
@@ -363,13 +364,14 @@ test "store: tables made on first use keep the version and their text" {
     }
 }
 
+// no reference test: git grep -inE 'typed mail|mail_kind' a0301b53d -- 'src/store/*test.odin'
 test "store: a new project file has the decision table, its index and every object in order" {
     var dir: TestDir = .init();
     defer dir.deinit();
     var refusal: Refusal = .{};
     var db = try open(.project, dir.path("project.db"), .read_write, &refusal);
     defer db.close();
-    try testing.expectEqual(@as(u32, 6), try db.user_version());
+    try testing.expectEqual(@as(u32, 7), try db.user_version());
 
     var names = try db.prepare("SELECT group_concat(name, ' ') " ++
         "FROM (SELECT name FROM sqlite_schema " ++

@@ -1567,6 +1567,7 @@ test "supervisor stall A1: mail kind round trips and unknown kind is rejected" {
     try testing.expectError(error.BadRow, mail_get(t.db, gpa, id));
 }
 
+// no reference test: git grep -inE 'routing.*kv|route_get' a0301b53d -- '*_test.odin'
 test "workers db: routing lives in kv behind a typed API" {
     var t = try TestDb.init();
     defer t.deinit();
@@ -1654,7 +1655,7 @@ test "workers db: a run row longer than the stack buffer is written whole" {
     try testing.expectEqualStrings(long, all[0].@"error");
 }
 
-// reference: f7d4d049:server/src/workers/db.zig:1564
+// reference: src/worker_host/mail_state_test.odin:22
 test "workers db: mail is taken once, urgent first; a delivered call is not answered" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
@@ -1791,7 +1792,7 @@ test "workers db: claims live in kv bus; a busy claim waits and its holder gets 
     try testing.expectEqualStrings(SENDER_YMIR, mails_b[0].sender);
 }
 
-// reference: f7d4d049:server/src/workers/db.zig:1065
+// reference: src/agent_core/oracle_test.odin:76
 test "workers db: an oracle takes only waiting calls; the end routes them back to main; the rows survive a restart" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
@@ -1883,6 +1884,7 @@ test "workers db: an oracle takes only waiting calls; the end routes them back t
     try testing.expectEqualStrings("o_1", (try route_get(t.db, &buffer, a)).?.oracle);
 }
 
+// reference: src/agent_core/question_runtime_test.odin:71
 test "workers db: the newest oracle owns main's calls; an older oracle's reply is refused" {
     const gpa = testing.allocator;
     var t = try TestDb.init();

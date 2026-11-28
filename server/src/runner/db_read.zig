@@ -1410,6 +1410,7 @@ fn fixture_db(dir: std.Io.Dir, arena: Allocator, name: []const u8) !sqlite.Db {
     return sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_write_create);
 }
 
+// no reference test: git grep -inE 'schema.*mail_kind|typed mail' a0301b53d -- '*_test.odin'
 test "db read: sender tree scope for SQL, joins and transcripts" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1524,7 +1525,7 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
             "\nkv: key, value" ++
             "\nlink: a, b, kind" ++
             "\nmail: id, at, sender, recipient, text, urgent, call, reply_to, read, hops, " ++
-            "chain, delivered, failed" ++
+            "chain, delivered, failed, kind, priority, run, status, exit, tip, verdict" ++
             "\nplan: id, session, owner_run, title, summary, state, created, updated" ++
             "\nplan_link: plan, a, b, kind" ++
             "\nreply: key, at, body" ++

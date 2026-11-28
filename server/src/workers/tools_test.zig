@@ -604,6 +604,7 @@ test "workers tools: stopped consult cancels the child; a failed child returns i
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.db, "sup:s1"));
 }
 
+// reference: src/agent_core/oracle_test.odin:76
 test "workers tools: a consultant and an oracle start no workers; an oracle's reply is told to main" {
     var rig: Rig = undefined;
     try rig.init();
@@ -1172,6 +1173,7 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
 }
 
+// reference: src/agent_core/mail_state_test.odin:22
 test "workers tools: msg to everyone, to an ended run, and the sent list give the reference bytes" {
     var rig: Rig = undefined;
     try rig.init();
@@ -1249,7 +1251,7 @@ test "workers tools: msg to everyone, to an ended run, and the sent list give th
     try testing.expect(std.mem.find(u8, none.text, "You sent no messages.") != null);
 }
 
-// reference: f7d4d049:server/src/workers/db.zig:1564
+// no reference test: git grep -inE 'urgent first|inbox.*urgent' a0301b53d -- '*_test.odin'
 // The same three messages, read through the model tool.
 test "workers tools: inbox puts urgent mail first, then orders by id" {
     var rig: Rig = undefined;
@@ -1276,6 +1278,7 @@ test "workers tools: inbox puts urgent mail first, then orders by id" {
         "#3 from yw_a (a call: answer with msg reply id 3):\nwhy?", read.text);
 }
 
+// reference: src/agent_core/workers_test.odin:782
 test "workers tools: msg call and reply; wait ends the turn with its kind; query reads rows" {
     var rig: Rig = undefined;
     try rig.init();
@@ -1426,7 +1429,7 @@ test "workers tools: wait gives the reference refusals and hands each kind to th
     try testing.expectEqual(@as(f64, 0.5), rig.direct.turn_wait.?.seconds);
 }
 
-// reference: f7d4d049:server/src/workers/db.zig:1463
+// no reference test: git grep -inE 'call precedence|typed waits' a0301b53d -- '*_test.odin'
 // Kind is typed in storage; the model still sends the same body.
 test "typed waits: model prefixes and call precedence set the stored kind" {
     var rig: Rig = undefined;
@@ -1459,6 +1462,7 @@ test "typed waits: model prefixes and call precedence set the stored kind" {
     }
 }
 
+// reference: src/agent_core/policy_ask_test.odin:161
 test "workers tools: approval: msg refuses the wake prefix and a reply to a wake mail" {
     var rig: Rig = undefined;
     try rig.init();
@@ -1523,6 +1527,7 @@ test "workers tools: msg reads null string fields as empty strings" {
     try testing.expect(result.failed);
 }
 
+// no reference test: git grep -inE 'test_msg_.*(arg|valid)' a0301b53d -- '*_test.odin'
 test "workers tools: the msg tool reads its arguments as the reference does" {
     var rig: Rig = undefined;
     try rig.init();
@@ -2050,6 +2055,7 @@ fn tool_named(name: []const u8) ?catalog_module.Tool {
     return null;
 }
 
+// no reference test: git grep -inE 'coordination_tools.tsv' a0301b53d -- '*_test.odin'
 test "coordination tools: each description and schema has the expected bytes" {
     var lines = std.mem.splitScalar(u8, REFERENCE_TOOLS, '\n');
     var seen: u32 = 0;

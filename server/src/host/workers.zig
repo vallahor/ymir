@@ -1076,8 +1076,9 @@ pub fn on_child(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
     if (slot >= h.worker_procs.len) return;
     const proc = &h.worker_procs[slot];
     if (proc.state != .running or proc.gen != gen or !proc.child.owns(ev.token)) return;
+    const seen_bytes = proc.child.stdout.data.items.len;
     proc.child.handle(ev);
-    take_usage(h, proc);
+    take_usage(h, proc, seen_bytes);
     if (!proc.child.done()) return;
     finish(h, proc);
     start_pending(h);
@@ -1189,7 +1190,7 @@ fn exit_why(arena: std.mem.Allocator, child: *const Child) []const u8 {
 /// Sends each usage line the runner wrote so far to the scheduler, as one model call, and each
 /// drift line as the run's focus signal: a limit
 /// then acts after that call. The other lines stay for `finish`.
-fn take_usage(h: *Host, proc: *Proc) void {
+fn take_usage(h: *Host, proc: *Proc, seen_bytes: usize) void {
     const project = &h.workers[proc.project];
     if (!project.open) return;
     const index = project.scheduler.actor.find(proc.id()) orelse return;
@@ -1209,7 +1210,7 @@ fn take_usage(h: *Host, proc: *Proc) void {
                 );
             };
         }
-        pub fn activity(sink: @This()) void {
+        pub fn tool_snapshot(sink: @This()) void {
             sink.project.scheduler.send(.{ .activity = sink.run }) catch |err| {
                 std.log.warn("workers: activity of run {d} was not taken: {t}", .{ sink.run, err });
             };
@@ -1229,7 +1230,7 @@ fn take_usage(h: *Host, proc: *Proc) void {
         }
     };
     const data = &child.stdout.data;
-    const kept = wire.take_usage(Sink, data.items, &proc.skip_line, .{
+    const kept = wire.take_usage(Sink, data.items, &proc.skip_line, seen_bytes, .{
         .project = project,
         .run = index,
     });

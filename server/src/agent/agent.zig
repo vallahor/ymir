@@ -205,7 +205,6 @@ run_stats: telemetry.RunStats = .{},
 rules: rules_module.Set,
 /// Nanoseconds inside `push`, all threads: the time the runner's queue takes.
 emit_ns: std.atomic.Value(u64) = .init(0),
-model_requests: std.atomic.Value(u32) = .init(0),
 
 // Shared with the task thread: under `mutex`.
 mutex: std.Io.Mutex = .init,
@@ -905,7 +904,6 @@ fn vt_stats(context: *anyopaque) seam.Stats {
     defer native.unlock();
     var stats = native.totals;
     stats.streaming = native.running;
-    stats.model_requests = native.model_requests.load(.monotonic);
     return stats;
 }
 
@@ -2097,7 +2095,6 @@ fn call_once(
     call_options: transport.Options,
     abort: *transport.Abort,
 ) transport.Error!transport.Outcome {
-    if (call_options.mode == .normal) _ = native.model_requests.fetchAdd(1, .monotonic);
     return transport.call(
         &native.client,
         &native.detached,
@@ -4391,7 +4388,6 @@ const Collect = struct {
     /// again, so nothing is built, and its prefix is observed again as a new request's.
     fn attempt_again(context: *anyopaque) void {
         const collect: *Collect = @ptrCast(@alignCast(context));
-        if (collect.cut == null) _ = collect.native.model_requests.fetchAdd(1, .monotonic);
         const lines = collect.lines orelse return;
         const native = collect.native;
         const now = native.clock.monotonic_ns();

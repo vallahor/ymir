@@ -6043,6 +6043,7 @@ test "runner: the plugin methods of a runner with no plugins are unsupported" {
     try testing.expect(count(reply, "this runner has no plugins") == 1);
 }
 
+// reference: src/agent_core/queue_test.odin:555
 test "runner mail: an idle main takes its mail into a turn; a busy main's watch leaves it" {
     const worker_db = @import("../workers/db.zig");
     const fixture = try Fixture.init();
@@ -6452,6 +6453,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expectEqual(@as(u32, 0), try entry_count(oracle_folder));
 }
 
+// no reference test: git grep -inE 'seed.*(remove|delet)' a0301b53d -- '*_test.odin'
 test "runner oracle: a new ask removes the seed of the ask before it; the close removes the last one" {
     const gpa = testing.allocator;
     const worker_db = @import("../workers/db.zig");

@@ -4444,7 +4444,7 @@ test "runner coordination: effort alone does not select a model change" {
     , "worker: effort is only valid on start and model");
 }
 
-// reference: f7d4d049:server/src/runner/coordination.zig:2515
+// no reference test: git grep -inE 'steer head|brief display' a0301b53d -- '*_test.odin'
 test "runner coordination: a plain send with a steer head keeps its brief display" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
@@ -5965,6 +5965,7 @@ test "worker receiver validates model and effort before it looks up the worker" 
     }
 }
 
+// reference: src/agent_core/worker_look_test.odin:26
 test "codemode helpers: worker look reads the stored task, mail, branch and children" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -7718,7 +7719,7 @@ test "steer during wait leaves the message for the worker input" {
     }
 }
 
-// reference: f7d4d049:server/src/runner/coordination.zig:4953
+// no reference test: git grep -inE 'nudge.*wait|wait.*nudge' a0301b53d -- '*_test.odin'
 test "runner coordination: an awaited child's report nudge does not end the wait" {
     const gpa = testing.allocator;
     var time: clock_module.FakeClock = .{};
@@ -7773,6 +7774,7 @@ test "runner coordination: an awaited child's report nudge does not end the wait
     try testing.expect(std.mem.find(u8, interrupted.details_json, notice) != null);
 }
 
+// reference: src/agent_core/workers_test.odin:560
 test "runner coordination: mail that ends a wait names itself; plain sends do not end it" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -8069,6 +8071,7 @@ test "risk review: wait{} on a done worker says its review runs; a finished revi
     try testing.expectEqualStrings(reviewed_text, reviewed.text);
 }
 
+// no reference test: git grep -inE 'mail_head|mail head' a0301b53d -- '*_test.odin'
 test "runner coordination: wait{mail=true} takes all the unread mail; a host notice has no mail head" {
     const gpa = testing.allocator;
     const io = testing.io;

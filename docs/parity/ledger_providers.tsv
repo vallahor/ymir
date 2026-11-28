@@ -1,2 +1,2 @@
 area	id	input	assertions	zig_test	status	evidence
-providers	stream_idle_timeout	SSE stall	Idle/retry/reset	golden.zig: idle timeout	differs	lesson 102
+providers	stream_idle_timeout	SSE stall	Idle/retry/reset	server/src/providers/golden.zig:providers transport: idle timeout cuts a stalled stream and retries ; server/src/providers/golden.zig:providers transport: idle timeout resets with each chunk	differs	lesson 102

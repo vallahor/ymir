@@ -1717,6 +1717,7 @@ test "workers scheduler idle alarm: zero disables it" {
     try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
 }
 
+// reference: src/agent_core/workers_test.odin:782
 test "workers scheduler: runs a request; the end notice is mail to the parent" {
     var rig = try Rig.init();
     defer rig.deinit();
@@ -2216,6 +2217,7 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
     try testing.expectEqualStrings("HTTP 429: usage limit reached", rows[0].@"error");
 }
 
+// reference: src/worker_host/report_nudge_test.odin:94
 test "workers scheduler: the row keeps the host's status: a planned retry, a call to the parent" {
     var rig = try Rig.init();
     defer rig.deinit();
@@ -2745,6 +2747,7 @@ test "workers scheduler: the hook holds an end notice until release" {
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "yw_p"));
 }
 
+// reference: src/worker_host/mail_state_test.odin:156
 test "workers scheduler: a mail row wakes a sleeping run; worktrees are prepared first" {
     var rig = try Rig.init();
     defer rig.deinit();

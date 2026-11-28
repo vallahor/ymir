@@ -7,19 +7,12 @@
 //! USAGE: `{input,output,cache_read,cache_write,cost,calls}`; in the end line, the model calls
 //! that no usage line carried. A focus signal of its agent goes out at once as
 //! `{"type":"ymir_drift","signal":SIGNAL,"level":N,"text":TEXT}`; an empty signal: back on task.
-//! `{"type":"activity"}` reports that a tool call or model request started.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const codec = @import("../wire/codec.zig");
 const run_module = @import("run.zig");
 const ProviderEnd = @import("../providers/transport.zig").Ended;
-
-const ACTIVITY_LINE = "{\"type\":\"activity\"}\n";
-
-pub fn write_activity(out: *std.Io.Writer) std.Io.Writer.Error!void {
-    try out.writeAll(ACTIVITY_LINE);
-}
 
 pub const TYPE_END = "end";
 pub const TYPE_USAGE = "usage";
@@ -186,13 +179,18 @@ pub fn parse_usage(line: []const u8) ?run_module.Usage {
     return parsed.usage;
 }
 
-/// Takes the usage lines out of the complete lines of `data`, in order, to `sink.call(usage)`,
-/// activity lines to `sink.activity()`, and drift to `sink.drift(drift)` (its text lives
-/// until the next line). Keeps the most recent complete tool snapshot and the other lines,
-/// then the
-/// partial line. `skip`: the first line is only the end of a line too long to keep.
+/// Sends complete usage and drift lines to the sink in order. Drift text lives until the
+/// next line. Keeps the last complete tool snapshot, other lines and the partial line.
+/// Reports tool snapshots only when they end after `seen_bytes`, the length before the read.
+/// `skip`: the first line is only the end of a line too long to keep.
 /// Returns the length of the bytes kept.
-pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usize {
+pub fn take_usage(
+    comptime Sink: type,
+    data: []u8,
+    skip: *bool,
+    seen_bytes: usize,
+    sink: Sink,
+) usize {
     const complete = if (std.mem.findScalarLast(u8, data, '\n')) |last| last + 1 else 0;
     var kept: usize = 0;
     var at: usize = 0;
@@ -213,10 +211,6 @@ pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usiz
             skip.* = false;
             continue;
         }
-        if (std.mem.eql(u8, line, ACTIVITY_LINE)) {
-            sink.activity();
-            continue;
-        }
         if (parse_usage(line[0 .. line.len - 1])) |usage| {
             sink.call(usage);
             continue;
@@ -226,6 +220,7 @@ pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usiz
             continue;
         }
         if (is_tool_line(line)) {
+            if (line_end > seen_bytes) sink.tool_snapshot();
             const after = tool_at + tool_len;
             @memmove(data[tool_at..][0 .. kept - after], data[after..kept]);
             kept -= tool_len;
@@ -354,11 +349,15 @@ test "workers wire: a wait end carries its kind, argument and time limit" {
     }
 }
 
+// no reference test: git grep -inE 'active_tool|tool snapshot' a0301b53d -- '*_test.odin'
 test "workers wire: only the last complete tool snapshot stays for the exit" {
     const Sink = struct {
-        fn call(_: @This(), _: run_module.Usage) void {}
-        fn activity(_: @This()) void {}
-        fn drift(_: @This(), _: Drift) void {}
+        fn call(_: *@This(), _: run_module.Usage) void {}
+        snapshots: u32 = 0,
+        fn tool_snapshot(sink: *@This()) void {
+            sink.snapshots += 1;
+        }
+        fn drift(_: *@This(), _: Drift) void {}
     };
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
@@ -371,7 +370,9 @@ test "workers wire: only the last complete tool snapshot stays for the exit" {
     try buffer.writer.writeAll(TOOL_HEAD ++ ",\"name\":\"cut");
     var skip = false;
     const data = buffer.written();
-    const kept = take_usage(Sink, data, &skip, .{});
+    var sink: Sink = .{};
+    const kept = take_usage(*Sink, data, &skip, 0, &sink);
+    try testing.expectEqual(2, sink.snapshots);
     try testing.expect(std.mem.find(u8, data[0..kept], "old") == null);
     try testing.expect(std.mem.startsWith(u8, data[0..kept], "noise\n"));
     const tool = last_tool(arena, data[0..kept]) orelse return error.MissingTool;
@@ -381,15 +382,17 @@ test "workers wire: only the last complete tool snapshot stays for the exit" {
     try buffer.writer.writeAll("\"}\n");
     try write_tool(&buffer.writer, .{});
     const cleared = buffer.written();
-    try testing.expect(last_tool(arena, cleared[0..take_usage(Sink, cleared, &skip, .{})]) == null);
+    const cleared_kept = take_usage(*Sink, cleared, &skip, kept, &sink);
+    try testing.expect(last_tool(arena, cleared[0..cleared_kept]) == null);
+    try testing.expectEqual(4, sink.snapshots);
 }
 
+// no reference test: git grep -inE 'take_usage\(' a0301b53d -- 'src/worker_host/*test.odin'
 test "workers wire: usage and drift lines go to the sink in order; other lines and a partial line stay" {
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();
     try write_usage(&buffer.writer, .{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 });
     try buffer.writer.writeAll("noise\n");
-    try write_activity(&buffer.writer);
     try write_usage(&buffer.writer, .{ .input = 20, .cache_read = 4, .calls = 2 });
     try write_drift(&buffer.writer, .{ .signal = .off_brief, .level = 2, .text = "a \"b\"." });
     try write_drift(&buffer.writer, .{});
@@ -401,10 +404,7 @@ test "workers wire: usage and drift lines go to the sink in order; other lines a
         drifts: [2]Drift = undefined,
         texts: [2][16]u8 = undefined,
         drift_count: u32 = 0,
-        activity_after_calls: ?u32 = null,
-        fn activity(sink: *@This()) void {
-            sink.activity_after_calls = sink.count;
-        }
+        fn tool_snapshot(_: *@This()) void {}
         fn call(sink: *@This(), usage: run_module.Usage) void {
             sink.calls[sink.count] = usage;
             sink.count += 1;
@@ -420,9 +420,8 @@ test "workers wire: usage and drift lines go to the sink in order; other lines a
     var sink: Sink = .{};
     var skip = false;
     const data = buffer.written();
-    const kept = take_usage(*Sink, data, &skip, &sink);
+    const kept = take_usage(*Sink, data, &skip, 0, &sink);
     try testing.expectEqual(@as(u32, 2), sink.count);
-    try testing.expectEqual(@as(?u32, 1), sink.activity_after_calls);
     try testing.expectEqual(
         run_module.Usage{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 },
         sink.calls[0],
@@ -444,7 +443,7 @@ test "workers wire: usage and drift lines go to the sink in order; other lines a
     // The rest of a line too long to keep is dropped up to its LF.
     var rest = "ge\":{}}\nnext\n".*;
     skip = true;
-    try testing.expectEqualStrings("next\n", rest[0..take_usage(*Sink, &rest, &skip, &sink)]);
+    try testing.expectEqualStrings("next\n", rest[0..take_usage(*Sink, &rest, &skip, 0, &sink)]);
     try testing.expect(!skip);
     try testing.expectEqual(@as(u32, 2), sink.count);
 }

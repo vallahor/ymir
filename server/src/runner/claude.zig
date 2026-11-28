@@ -536,7 +536,6 @@ pub const ClaudeAgent = struct {
     /// Claude answered the prompt of this turn: the next result answers the oldest steer.
     prompt_answered: bool = false,
     message_open: bool = false,
-    model_requests: u32 = 0,
     /// Outputs of the last read, handed out in order; their texts live in `arena`.
     outputs: std.ArrayList(Output) = .empty,
     output_head: u32 = 0,
@@ -691,7 +690,6 @@ pub const ClaudeAgent = struct {
             .provider = PROVIDER,
             .model = model,
             .context_window = WINDOW,
-            .model_requests = claude.model_requests,
         };
     }
 
@@ -1021,10 +1019,6 @@ pub const ClaudeAgent = struct {
             .stream_event => {
                 const event = object_of(object.get("event") orelse return) orelse return;
                 // The child owns its transport. This is its first observable request event.
-                const Event = enum { message_start };
-                const kind = string_of(event.get("type")) orelse "";
-                if (std.meta.stringToEnum(Event, kind) == .message_start)
-                    claude.model_requests +%= 1;
                 const delta = object_of(event.get("delta") orelse return) orelse return;
                 const text = string_of(delta.get("text")) orelse return;
                 if (!claude.message_open) {
@@ -1299,7 +1293,6 @@ pub const ClaudeAgent = struct {
             return claude.fail(WRITE_FAILED_TEXT);
         };
         claude.outstanding += 1;
-        claude.model_requests +%= 1;
     }
 
     fn write_user(out: *std.Io.Writer, input: protocol.Input) std.Io.Writer.Error!void {
