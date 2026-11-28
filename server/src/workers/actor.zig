@@ -733,6 +733,7 @@ fn died(
     // A later resume of the dead run tells the cut output too.
     try run.set(actor.gpa, "note_tool", cut.name);
     try run.set(actor.gpa, "note_tail", cut.output);
+    run.death_code = code;
     try actor.end(index, .died, cause, message, now_ms, out);
 }
 
