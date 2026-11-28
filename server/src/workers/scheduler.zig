@@ -762,6 +762,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
             }
         },
         .nudge_notice => |index| try scheduler.tell_nudge(index),
+        .idle_notice => |idle| try scheduler.tell_idle(idle.run, idle.minutes),
         .usage => |u| try scheduler.usage(u.run, u.point),
         .drift_notice => |d| try scheduler.tell_drift(d.run, d.text),
     }
@@ -1181,6 +1182,34 @@ fn tell_nudge(scheduler: *Scheduler, index: u32) Error!void {
     if (scheduler.options.ring) |r| r.ring(run.parent);
 }
 
+/// Writes the notice before latching the period, so a failed write is retried on a tick.
+fn tell_idle(scheduler: *Scheduler, index: u32, minutes: i64) Error!void {
+    const entry = &scheduler.actor.entries.items[index];
+    const run = &entry.run;
+    if (run.state != .running or entry.idle_notice_sent) return;
+    if (entry.child_history == .unknown) {
+        // On recovery only live rows are loaded. A finished child still counts as history.
+        const has_child = try db_module.run_has_child(scheduler.db, run.id);
+        entry.child_history = if (has_child) .some else .none;
+    }
+    if (entry.child_history != .some) return;
+    const name = if (run.name.len > 0) run.name else "worker";
+    const text = try scheduler.gpa.print(
+        "{s} ({s}): idle {d} min, 0 running children",
+        .{ name, run.id, minutes },
+    );
+    defer scheduler.gpa.free(text);
+    _ = try db_module.mail_send(scheduler.db, .{
+        .event_kind = .notice,
+        .priority = .first,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = run.parent,
+        .text = text,
+    }, scheduler.clock.wall_ms());
+    entry.idle_notice_sent = true;
+    if (scheduler.options.ring) |ring| ring.ring(run.parent);
+}
+
 /// Sends a notice the hook held. False when it is not held. A notice that did not go
 /// stays held: the next step tries again.
 pub fn release(scheduler: *Scheduler, index: u32) Error!bool {
@@ -1544,6 +1573,108 @@ fn new_run(id: []const u8, parent: []const u8, worktree: bool) !Run {
     try run.set(testing.allocator, "parent", parent);
     try run.set(testing.allocator, "task", "work");
     return run;
+}
+
+fn expect_idle_mail(db: Db, expected: ?[]const u8) !void {
+    const mails = try db_module.mail_take(db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    if (expected) |text| {
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expectEqual(.notice, mails[0].kind());
+        try testing.expectEqual(.first, mails[0].priority);
+        try testing.expect(!mails[0].urgent);
+        try testing.expectEqualStrings(text, mails[0].text);
+    } else {
+        try testing.expectEqual(@as(usize, 0), mails.len);
+    }
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "workers scheduler idle alarm: waits for the threshold and no running children" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const twenty_minutes = 20 * 60 * 1000;
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null); // No child yet.
+
+    const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try testing.expectEqual(.running, s.actor.get(child).state);
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null); // The child is still running.
+    try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 40 min, 0 running children");
+
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null); // The same idle period.
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "workers scheduler idle alarm: fires at 20 minutes" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
+    rig.fake_clock.wall += 20 * 60 * 1000 - 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null);
+    rig.fake_clock.wall += 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "workers scheduler idle alarm: activity starts a new period" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const parent = try s.start(try new_run("yw_p", "sup:s1", false));
+    const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
+    const twenty_minutes = 20 * 60 * 1000;
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.{ .activity = parent });
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null); // The old timer must not fire.
+    rig.fake_clock.wall += twenty_minutes - 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null); // Almost, but not yet.
+    rig.fake_clock.wall += 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "workers scheduler idle alarm: zero disables it" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    s.actor.config.idle_alarm_min = 0;
+    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
+    rig.fake_clock.wall += 20 * 60 * 1000;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null);
+
+    s.actor.config.idle_alarm_min = 20;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
 }
 
 test "workers scheduler: runs a request; the end notice is mail to the parent" {

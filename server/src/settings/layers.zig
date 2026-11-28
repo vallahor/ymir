@@ -141,6 +141,8 @@ fn valid_document(document: *const Document, setting: *const table.Setting) bool
             return true;
         },
         .positive_integer => return tag == .integer and document.integer(root) >= 1,
+        .unsigned_integer => return tag == .integer and
+            std.math.cast(u32, document.integer(root)) != null,
         .boolean => return tag == .true or tag == .false,
     }
 }
@@ -432,6 +434,24 @@ pub fn changed_keys(
         if (!same) try out.append(gpa, name);
     }
     return out.toOwnedSlice(gpa);
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "settings idle alarm: the settings edge refuses invalid values" {
+    for ([_][]const u8{ "-1", "1.5", "\"20\"", "4294967296" }) |value| {
+        try testing.expectEqual(.bad_value, try write_check(
+            testing.allocator,
+            .project,
+            "idle_alarm_min",
+            value,
+        ));
+    }
+    try testing.expectEqual(.ok, try write_check(
+        testing.allocator,
+        .project,
+        "idle_alarm_min",
+        "0",
+    ));
 }
 
 pub const WriteCheck = enum {
@@ -750,6 +770,14 @@ pub fn risk_review(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocato
             10,
         ) catch 15,
     };
+}
+
+/// The idle alarm delay. `merge` refuses a layer whose value is not a u32 JSON integer.
+pub fn idle_alarm_min(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!u32 {
+    const merged = try merge(gpa, stack, @tagName(table.Key.idle_alarm_min));
+    const value = std.mem.trim(u8, merged.value.?, &std.ascii.whitespace);
+    const number = std.fmt.parseInt(i64, value, 10) catch unreachable;
+    return @intCast(number);
 }
 
 /// The values of the on/off choices (`auto_download`, `sandbox`).
@@ -1147,7 +1175,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .review_model,
         => null,
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
-        .test_reuse => null,
+        .idle_alarm_min, .test_reuse => null,
         .claude_attribution => null,
     };
 }

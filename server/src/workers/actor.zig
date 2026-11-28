@@ -100,6 +100,7 @@ pub const Config = struct {
     restart_window_ms: i64 = 10 * 60 * 1000,
     /// A turn that ends without `report{}` is sent back once.
     nudge_report: bool = true,
+    idle_alarm_min: u32 = @import("../settings/table.zig").IDLE_ALARM_DEFAULT_MIN,
     /// The tree limits that hold; the slice belongs to the caller and lives until the next
     /// change.
     trees: []const TreeSlots = &.{},
@@ -168,6 +169,8 @@ pub const Msg = union(enum) {
     told: struct { run: u32 },
     /// The time passed: timers and wait timeouts end.
     tick,
+    /// A tool call or model request started.
+    activity: u32,
     /// A check of the run's tree ended (cleanup.zig). `from`: the cleanup state as the
     /// check began; a run that changed since then keeps its new state.
     cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8 },
@@ -214,6 +217,7 @@ pub const Effect = union(enum) {
     /// The run's turn ended without `report{}` and it got the nudge: tell the parent now,
     /// with its last text (its end notice follows after the nudged turn).
     nudge_notice: u32,
+    idle_notice: struct { run: u32, minutes: i64 },
     /// Publish a usage event with the run's and its tree's totals (and its last call).
     usage: struct { run: u32, point: UsagePoint },
     /// Tell the parent the run drifts past twice a focus limit; `text` is the message's.
@@ -229,6 +233,9 @@ pub const Entry = struct {
     retained_ready: bool = false,
     /// The wall time its active time was last counted; 0: not since its start.
     tick_ms: i64 = 0,
+    activity_ms: ?i64 = null,
+    idle_notice_sent: bool = false,
+    child_history: enum { unknown, none, some } = .unknown,
     /// The last model call the runner reported.
     last_call: run_module.Usage = .{},
     /// The last row write of the run did not reach project.db: the scheduler writes the row
@@ -345,6 +352,9 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                 owned.deinit(actor.gpa);
                 return err;
             };
+            if (actor.find(owned.parent)) |parent| {
+                actor.entries.items[parent].child_history = .some;
+            }
             try out.add(.{ .persist = @intCast(actor.entries.items.len - 1) });
         },
         .prepared => |p| {
@@ -555,10 +565,46 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             try run.set(actor.gpa, "cleanup_why", why);
             try out.add(.{ .persist = d.run });
         },
+        .activity => |index| {
+            const entry = &actor.entries.items[index];
+            if (entry.run.state == .running) {
+                entry.activity_ms = now_ms;
+                entry.idle_notice_sent = false;
+            }
+            return;
+        },
         .usage => |u| try actor.add_call(u.run, u.call, out),
         .limit => |l| try actor.limit(l.run, l.act, l.reason, now_ms, out),
     }
     try actor.fill_slots(now_ms, out);
+    if (msg == .tick) try actor.idle_alarms(now_ms, out);
+}
+
+fn idle_alarms(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
+    const minute_ms = 60 * std.time.ms_per_s;
+    const delay = actor.config.idle_alarm_min;
+    if (delay == 0) return;
+    for (actor.entries.items, 0..) |entry, index| {
+        // Timer and launch effects take precedence. A due alarm can wait for the next tick.
+        if (out.len == EFFECTS_MAX) return;
+        if (entry.run.state != .running or entry.run.parent.len == 0) continue;
+        if (entry.idle_notice_sent or entry.child_history == .none) continue;
+        const elapsed = now_ms -| (entry.activity_ms orelse entry.run.started_ms);
+        if (elapsed < @as(i64, delay) * minute_ms) continue;
+        if (actor.has_running_child(entry.run.id)) continue;
+        try out.add(.{ .idle_notice = .{
+            .run = @intCast(index),
+            .minutes = @divFloor(elapsed, minute_ms),
+        } });
+    }
+}
+
+fn has_running_child(actor: *const Actor, parent: []const u8) bool {
+    for (actor.entries.items) |entry| {
+        if (entry.run.state != .running) continue;
+        if (std.mem.eql(u8, entry.run.parent, parent)) return true;
+    }
+    return false;
 }
 
 /// A call that arrives after the end still counts: spend is never dropped.
