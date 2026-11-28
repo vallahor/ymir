@@ -2501,7 +2501,8 @@ fn rule_cut(native: *Native, collect: *Collect, index: u8) TurnError!Answer {
 fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) error{
     OutOfMemory,
 }!void {
-    const list = try payload_module.segments(arena, sent);
+    const ratio = native.context_ratio;
+    const list = try payload_module.segments(arena, sent, ratio);
     native.lock();
     defer native.unlock();
     _ = native.payload_arena.reset(.retain_capacity);
@@ -2515,6 +2516,7 @@ fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) e
         .known = true,
         .why = if (native.pin_why) |why| @tagName(why) else "keep",
         .pinned = native.pin_why == null,
+        .ratio = ratio,
         .estimate = payload_module.estimate(list),
         .usage = native.payload.usage,
         .segments = copy,

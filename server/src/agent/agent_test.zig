@@ -46,6 +46,7 @@ const paths = @import("../platform/paths.zig");
 const Runner = @import("../runner/runner.zig");
 const ChatgptLogin = @import("../runner/chatgpt_login.zig");
 const session = @import("../session/session.zig");
+const payload_module = @import("payload.zig");
 
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
 
@@ -1153,6 +1154,280 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try testing.expectEqual(@as(i64, 2), stats.unknown);
     try h.finish();
     try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+}
+
+const PayloadView = struct {
+    known: bool,
+    why: enum { cold, new, keep, tools, user, model, rewrite },
+    pinned: bool,
+    ratio: f64,
+    estimate: i64,
+    usage: struct { known: bool, input: u64, output: u64, cacheRead: u64, cacheWrite: u64 },
+    segments: []const Row,
+
+    const Row = struct {
+        kind: payload_module.Kind,
+        name: []const u8,
+        tokens: i64,
+        dynamic: bool,
+        pending: bool,
+    };
+
+    fn read(arena: std.mem.Allocator, native: *Native) !PayloadView {
+        const json = try native.agent().payload(arena);
+        return std.json.parseFromSliceLeaky(PayloadView, arena, json, .{});
+    }
+};
+
+const PayloadBody = struct {
+    tools: []const struct {
+        function: struct { name: []const u8, description: []const u8, parameters: std.json.Value },
+    },
+    messages: []const struct { role: enum { system, user, assistant, tool }, content: []const u8 },
+
+    fn read(arena: std.mem.Allocator, json: []const u8) !PayloadBody {
+        return std.json.parseFromSliceLeaky(PayloadBody, arena, json, .{
+            .ignore_unknown_fields = true,
+        });
+    }
+};
+
+fn payload_group(kind: payload_module.Kind) enum { tools, system, messages } {
+    return switch (kind) {
+        .tool => .tools,
+        .base, .workdir, .instructions => .system,
+        .skill, .conversation, .tool_result => .messages,
+    };
+}
+
+fn payload_row(view: PayloadView, kind: payload_module.Kind, name: []const u8) !usize {
+    for (view.segments, 0..) |row, index| {
+        if (row.kind == kind and std.mem.eql(u8, row.name, name)) return index;
+    }
+    return error.MissingPayloadRow;
+}
+
+// The estimates count content bytes, not JSON quotes, escape bytes, or envelope fields.
+fn payload_tool_sum(arena: std.mem.Allocator, json: []const u8, body: PayloadBody) !i64 {
+    var sum: i64 = 0;
+    for (body.tools) |tool| {
+        const function = tool.function;
+        const schema = try std.json.Stringify.valueAlloc(arena, function.parameters, .{});
+        const wire_schema = try arena.print("\"parameters\":{s}}}", .{schema});
+        try testing.expect(std.mem.find(u8, json, wire_schema) != null);
+        sum += @intCast((function.name.len + function.description.len + schema.len) / 4);
+    }
+    return sum;
+}
+
+// reference: src/agent_core/payload_test.odin:50
+test "agent payload: recorded sums match the serialized request" {
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const directory = try fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+    const replies = [_]fake.Reply{.{ .script = .{} }};
+    var total: i64 = 0;
+    for ([_]f64{ 1, 2 }) |ratio| {
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.config.parts.cwd = directory;
+        h.native.context_ratio = ratio;
+        var tools: TestTools = .{};
+        h.native.tools = tools.tools();
+        try testing.expect(!(try PayloadView.read(arena, &h.native)).known);
+        var events: std.Io.Writer.Allocating = .init(arena);
+        try h.native.agent().prompt(.{ .text = "Synthetic task." });
+        try pull(&h.native, &events, null);
+        const view = try PayloadView.read(arena, &h.native);
+        try h.finish();
+        try testing.expectEqual(1, h.server.bodies.items.len);
+        const json = h.server.bodies.items[0];
+        const body = try PayloadBody.read(arena, json);
+        try testing.expect(view.known);
+        try testing.expectEqual(2, body.messages.len);
+        try testing.expectEqual(.system, body.messages[0].role);
+        try testing.expectEqual(.user, body.messages[1].role);
+        try testing.expectEqualStrings("Synthetic task.", body.messages[1].content);
+        if (ratio == 1) {
+            var sums: [3]i64 = @splat(0);
+            var counts: [3]i64 = @splat(0);
+            for (view.segments, 0..) |row, index| {
+                const group = @backingInt(payload_group(row.kind));
+                sums[group] += row.tokens;
+                counts[group] += 1;
+                if (index > 0) {
+                    const previous = view.segments[index - 1];
+                    const prior_group = @backingInt(payload_group(previous.kind));
+                    try testing.expect(prior_group <= group);
+                    if (prior_group == group) try testing.expect(previous.tokens >= row.tokens);
+                }
+            }
+            try testing.expect(counts[0] > 0);
+            try testing.expectEqual(body.tools.len, @as(usize, @intCast(counts[0])));
+            try testing.expectEqual(try payload_tool_sum(arena, json, body), sums[0]);
+            const system: i64 = @intCast(body.messages[0].content.len / 4);
+            try testing.expect(system >= sums[1]);
+            try testing.expect(system - sums[1] <= counts[1]);
+            _ = try payload_row(view, .base, "");
+            _ = try payload_row(view, .workdir, "");
+            const messages: i64 = @intCast(body.messages[1].content.len / 4 + 4);
+            try testing.expectEqual(messages, sums[2]);
+            total = sums[0] + sums[1] + sums[2];
+            try testing.expectEqual(total, view.estimate);
+        } else {
+            try testing.expect(@abs(view.estimate - 2 * total) <= view.segments.len);
+            try testing.expectEqual(2.0, view.ratio);
+        }
+    }
+}
+
+// reference: src/agent_core/payload_test.odin:97
+test "agent payload: the kept pin supplies the system and tool rows" {
+    const gpa = testing.allocator;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const directory = try fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+    const replies: [2]fake.Reply = @splat(.{ .script = .{} });
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.parts.cwd = directory;
+    var tools: TestTools = .{};
+    h.native.tools = tools.tools();
+    const agent = h.native.agent();
+    var events: std.Io.Writer.Allocating = .init(arena);
+    try agent.prompt(.{ .text = "Synthetic task." });
+    try pull(&h.native, &events, null);
+    const fresh = try PayloadView.read(arena, &h.native);
+    try testing.expect(!fresh.pinned);
+    try testing.expectEqual(.new, fresh.why);
+    const pin = if (h.native.pin) |*value| value else return error.MissingPin;
+    const pinned_arena = pin.arena.allocator();
+    pin.head = try std.mem.concat(pinned_arena, u8, &.{ "OLD BUILD ", pin.head });
+    const description: [4000]u8 = @splat('x');
+    for (pin.tools) |*tool| tool.description = try pinned_arena.dupe(u8, &description);
+    try agent.prompt(.{ .text = "Synthetic task." });
+    try pull(&h.native, &events, null);
+    const kept = try PayloadView.read(arena, &h.native);
+    try testing.expectEqual(null, h.native.pin_why);
+    try testing.expect(kept.pinned);
+    try testing.expectEqual(.keep, kept.why);
+    {
+        var wire: std.Io.Writer.Allocating = .init(arena);
+        var runner = try Runner.open(gpa, testing.io, &wire.writer, .{
+            .root = directory,
+            .session = "s_test",
+            .launch_folder = directory,
+            .settings_files = .{},
+            .agent = agent,
+            .clock = h.clock.clock(),
+            .lock_wait_ms = 0,
+        });
+        defer runner.close();
+        wire.clearRetainingCapacity();
+        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"x-ymir/payload\"," ++
+            "\"id\":\"p1\",\"params\":{\"session\":\"s_test\"}}");
+        const Reply = struct { id: []const u8, result: struct { value: PayloadView } };
+        const reply = try std.json.parseFromSliceLeaky(Reply, arena, wire.written(), .{
+            .ignore_unknown_fields = true,
+        });
+        try testing.expectEqualStrings("p1", reply.id);
+        try testing.expectEqualDeep(kept, reply.result.value);
+    }
+    try h.finish();
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    const first = try system_text_of(arena, h.server.bodies.items[0]);
+    const json = h.server.bodies.items[1];
+    const body = try PayloadBody.read(arena, json);
+    try testing.expectEqual(.system, body.messages[0].role);
+    const system = body.messages[0].content;
+    try testing.expect(std.mem.startsWith(u8, system, "OLD BUILD "));
+    try testing.expectEqualStrings(first, system["OLD BUILD ".len..]);
+    for (body.tools) |tool| try testing.expectEqualStrings(&description, tool.function.description);
+    var tool_sum: i64 = 0;
+    var system_sum: i64 = 0;
+    for (kept.segments) |row| switch (payload_group(row.kind)) {
+        .tools => {
+            try testing.expect(row.tokens >= 1000);
+            tool_sum += row.tokens;
+        },
+        .system => system_sum += row.tokens,
+        .messages => {},
+    };
+    try testing.expectEqual(try payload_tool_sum(arena, json, body), tool_sum);
+    const system_tokens: i64 = @intCast(system.len / 4);
+    try testing.expect(system_tokens >= system_sum);
+    try testing.expect(system_tokens - system_sum <= kept.segments.len);
+}
+
+// reference: src/agent_core/payload_test.odin:225
+test "agent payload: quoted skill names round trip without joining conversation" {
+    const gpa = testing.allocator;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const directory = try fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+    const replies = [_]fake.Reply{.{ .script = .{} }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.parts.cwd = directory;
+    var tools: TestTools = .{};
+    h.native.tools = tools.tools();
+    const name = "a\"b\\c\nd";
+    const want = "skill: " ++ name;
+    const text: [600]u8 = @splat('s');
+    try h.native.history.append_text(.user, "Synthetic task.");
+    try h.native.history.append(.{ .role = .user, .blocks = &.{.{ .skill_text = .{
+        .text = &text,
+        .provenance = .{ .name = name, .action = .load },
+    } }} });
+    var events: std.Io.Writer.Allocating = .init(arena);
+    try h.native.agent().prompt(.{ .text = "" });
+    try pull(&h.native, &events, null);
+    const json = try h.native.agent().payload(arena);
+    const probe = try std.json.parseFromSliceLeaky(struct {
+        segments: []const struct { kind: enum {
+            tool,
+            base,
+            workdir,
+            instructions,
+            skills_list,
+            skill,
+            fold,
+            conversation,
+            tool_result,
+        }, name: []const u8, tokens: i64, dynamic: bool, pending: bool },
+    }, arena, json, .{ .ignore_unknown_fields = true });
+    var skill_tokens: ?i64 = null;
+    var conversation_tokens: ?i64 = null;
+    for (probe.segments) |row| switch (row.kind) {
+        .skill => {
+            try testing.expectEqualStrings(want, row.name);
+            try testing.expect(row.tokens >= 150);
+            try testing.expect(row.dynamic);
+            skill_tokens = row.tokens;
+        },
+        .conversation => conversation_tokens = row.tokens,
+        else => {},
+    };
+    const skill = skill_tokens orelse return error.MissingPayloadRow;
+    const conversation = conversation_tokens orelse return error.MissingPayloadRow;
+    try testing.expect(conversation < skill);
+    try h.finish();
+    try testing.expectEqual(1, h.server.bodies.items.len);
+    const body = try PayloadBody.read(arena, h.server.bodies.items[0]);
+    try testing.expectEqual(.user, body.messages[2].role);
+    try testing.expectEqualStrings(&text, body.messages[2].content);
 }
 
 test "agent core: a worker's wait ends the turn after its batch; a user message takes it back" {
@@ -6569,6 +6844,250 @@ test "reference contract: two folds keep one codemode digest" {
     try h.finish();
     try testing.expectEqual(2, h.server.bodies.items.len);
     try testing.expect(std.mem.find(u8, h.server.bodies.items[1], head) == null);
+}
+
+const REGIONS_SOURCE = "package a\n\nPoint :: struct {\n\tx, y: int,\n}\n\n" ++
+    "scale :: proc(p: Point, k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n" ++
+    "\nkeep :: proc() {}\n";
+const REGIONS_HEAD = "[current text] the code you were editing, as the files are now at this " ++
+    "fold (newer than your earlier reads; copy oldText from here, not from memory):";
+const REGIONS_END = "[end of current text]";
+const FOLD_PADDING = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+const FOLD_PAD = FOLD_PADDING ++ FOLD_PADDING ++ FOLD_PADDING ++ FOLD_PADDING ++
+    FOLD_PADDING ++ FOLD_PADDING ++ FOLD_PADDING ++ FOLD_PADDING;
+
+const FoldProject = struct {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Policy = @import("../policy/layers.zig").Policy;
+    const Gate = @import("../policy/gate.zig");
+
+    fixture: testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    clock: @import("../clock.zig").SystemClock,
+    root: []const u8,
+    git_env: std.process.Environ.Map,
+    harness: @import("../harness/harness.zig"),
+    gate: Gate,
+    set: @import("../mcp/tools.zig").Set,
+    catalog: @import("../runner/session_catalog.zig").SessionCatalog,
+
+    fn init(project: *FoldProject) !void {
+        project.fixture = testing.tmpDir(.{});
+        errdefer project.fixture.cleanup();
+        project.memory = .init(gpa);
+        errdefer project.memory.deinit();
+        project.clock = .init(io);
+        const arena = project.memory.allocator();
+        const dir = project.fixture.dir;
+        try dir.createDirPath(io, "repo/src");
+        try dir.createDirPath(io, "home");
+        const parent = try dir.realPathFileAlloc(io, ".", arena);
+        const home = try dir.realPathFileAlloc(io, "home", arena);
+        const root = try dir.realPathFileAlloc(io, "repo", arena);
+        project.root = root;
+        const path_env = "/usr/bin:/bin";
+        project.git_env = .init(arena);
+        try project.git_env.put("HOME", home);
+        try project.git_env.put("PATH", path_env);
+        try project.git_env.put("GIT_CEILING_DIRECTORIES", parent);
+        try project.git_env.put("GIT_CONFIG_NOSYSTEM", "1");
+        try project.git_env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+        const env = try arena.alloc([]const u8, project.git_env.count());
+        for (env, project.git_env.keys(), project.git_env.values()) |*entry, key, value| {
+            entry.* = try arena.print("{s}={s}", .{ key, value });
+        }
+        var policy = try Policy.load(gpa, &.{}, .{
+            .workspace = root,
+            .project = root,
+            .home = home,
+        });
+        policy.mode = .full;
+        project.gate = .init(gpa, io, policy, .main, project.clock.clock());
+        errdefer project.gate.deinit();
+        const guard: @import("../sandbox/guard.zig").Guard = .{
+            .kind = .passthrough,
+            .available = false,
+        };
+        try project.harness.init(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = project.clock.clock(),
+            .guard = guard,
+            .profiles = &.{null},
+            .root = root,
+            .home = home,
+            .env = env,
+            .spill_dir = home,
+            .bash = "/bin/bash",
+            .warm = false,
+        });
+        errdefer project.harness.deinit();
+        const tools = @import("../harness/agent_tools.zig").of(&project.harness);
+        project.set = try .build(arena, tools, &.{});
+        try project.catalog.start(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = project.clock.clock(),
+            .harness = &project.harness,
+            .mcp_set = &project.set,
+            .gate = project.gate.agent_gate(),
+            .root = root,
+            .grammar_root = try std.fs.path.join(arena, &.{ home, "grammars" }),
+            .env = env,
+            .path_env = path_env,
+            .guard = guard,
+            .session = "s1",
+            .policy = &project.gate,
+            .stream_mode = .off,
+        });
+    }
+
+    fn deinit(project: *FoldProject) void {
+        project.catalog.deinit();
+        project.harness.deinit();
+        project.gate.deinit();
+        project.fixture.cleanup();
+        project.memory.deinit();
+    }
+
+    fn bind(project: *FoldProject, native: *Native) void {
+        native.config.parts.cwd = project.root;
+        native.config.model = "fake/m";
+        native.config.session = "s1";
+        native.guide.git_env = &project.git_env;
+        native.guide.pieces = .{};
+        native.tools = project.catalog.tools();
+        native.gate = project.gate.agent_gate();
+        native.fold_policy = &project.gate;
+        native.set_fold_at(100_000);
+        native.set_fold_keep(800);
+    }
+};
+
+fn fold_reply(arena: std.mem.Allocator, call: types.ToolCall) !fake.Reply {
+    const codec = @import("../wire/codec.zig");
+    var buffer: std.Io.Writer.Allocating = .init(arena);
+    const writer = &buffer.writer;
+    try writer.writeAll("data: {\"choices\":[{\"index\":0,\"delta\":" ++
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":");
+    try codec.write_string(writer, call.id);
+    try writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
+    try codec.write_string(writer, call.name);
+    try writer.writeAll(",\"arguments\":");
+    try codec.write_string(writer, call.args_json);
+    try writer.writeAll("}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n");
+    return .{ .recorded = buffer.written() };
+}
+
+fn fold_script(arena: std.mem.Allocator, id: []const u8, code: []const u8) !fake.Reply {
+    return fold_reply(arena, .{
+        .id = id,
+        .name = "codemode",
+        .args_json = try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{}),
+    });
+}
+
+fn fold_result(native: *const Native, id: []const u8) error{MissingFoldResult}!types.ToolResult {
+    for (native.history.items()) |message| {
+        for (message.blocks) |block| {
+            if (block == .tool_result and std.mem.eql(u8, block.tool_result.call_id, id)) {
+                return block.tool_result;
+            }
+        }
+    }
+    return error.MissingFoldResult;
+}
+
+fn fold_padding(history: *History, arena: std.mem.Allocator, label: []const u8) !void {
+    for (0..20) |index| {
+        const line = try arena.print("{s} {d} " ++ FOLD_PAD, .{ label, index });
+        try history.append_text(.assistant, line);
+    }
+}
+
+fn expect_fold_suffix(note: []const u8, expected: []const u8) !void {
+    errdefer std.debug.print("fold note:\n{s}\n", .{note});
+    const at = std.mem.find(u8, note, REGIONS_HEAD) orelse return error.MissingFoldRegions;
+    try testing.expectEqualStrings(expected, note[at..]);
+}
+
+fn fold_turn(native: *Native, text: []const u8, id: []const u8) !void {
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    errdefer std.debug.print("fold turn:\n{s}\n", .{output.written()});
+    try native.agent().prompt(.{ .text = text });
+    try pull(native, &output, null);
+    try testing.expect(std.mem.endsWith(u8, output.written(), "done\n"));
+    native.halt();
+    const result = try fold_result(native, id);
+    try testing.expectEqual(1, result.file_calls.len);
+    const recorded = result.file_calls[0];
+    try testing.expect(recorded == .tool_call);
+    try testing.expectEqualStrings("edit", recorded.tool_call.name);
+}
+
+// reference: src/agent_core/fold_regions_test.odin:75
+// A real second fold hides its predecessor and replaces the summarizer's bogus block.
+test "fold regions reference: a second note replaces the previous regions" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: FoldProject = undefined;
+    try project.init();
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const dir = project.fixture.dir;
+    const io = testing.io;
+    const source = "repo/src/a.odin";
+    try dir.writeFile(io, .{ .sub_path = source, .data = REGIONS_SOURCE });
+    const replies = [_]fake.Reply{
+        try fold_script(arena, "c1", "tools.edit{path=\"src/a.odin\", oldText=\"a\", " ++
+            "newText=\"keep :: proc() {}\"}"),
+        // End the turn without using the reply reserved for the fold.
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "" } },
+        try fold_script(arena, "c2", "tools.edit{path=\"src/a.odin\", oldText=\"a\", " ++
+            "newText=\"\\tx := 1\"}"),
+        .{ .script = .{ .text = "ok" } },
+        .{ .script = .{ .text = "model summary: no block\n\n" ++ REGIONS_HEAD ++
+            "\nbogus\n" ++ REGIONS_END } },
+    };
+    var receiver: Harness = undefined;
+    try receiver.start(&replies, false);
+    defer receiver.close();
+    const native = &receiver.native;
+    project.bind(native);
+    const agent = native.agent();
+    try fold_turn(native, "work", "c1");
+    try fold_padding(&native.history, arena, "done");
+    native.set_fold_at(2000);
+    const first = try agent.compact(arena);
+    try testing.expect(first == .changed);
+    try testing.expectEqual(1, native.folds);
+    try expect_fold_suffix(first.changed.summary, REGIONS_HEAD ++
+        "\n== src/a.odin lines 12-12:\nkeep :: proc() {}\n" ++ REGIONS_END);
+
+    try dir.writeFile(io, .{ .sub_path = source, .data = "package a\n\nkeep :: proc() {\n" ++
+        "\tx := 1\n}\n" });
+    native.set_fold_at(100_000);
+    try fold_turn(native, "", "c2");
+    try fold_padding(&native.history, arena, "ok");
+    native.set_fold_at(2000);
+    const second = try agent.compact(arena);
+    try testing.expect(second == .changed);
+    try testing.expectEqual(2, native.folds);
+    const note = second.changed.summary;
+    try testing.expectEqualStrings(note, native.history.items()[0].blocks[0].text);
+    try testing.expectEqual(1, std.mem.count(u8, note, REGIONS_HEAD));
+    try testing.expect(std.mem.find(u8, note, "model summary: no block") != null);
+    try testing.expect(std.mem.find(u8, note, "bogus") == null);
+    try expect_fold_suffix(note, REGIONS_HEAD ++
+        "\n== src/a.odin lines 3-5:\nkeep :: proc() {\n\tx := 1\n}\n" ++ REGIONS_END);
+    try receiver.finish();
+    const captures = receiver.server.bodies.items;
+    try testing.expectEqual(replies.len, captures.len);
+    try testing.expect(std.mem.find(u8, captures[5], REGIONS_HEAD) == null);
 }
 
 fn fold_fixture_pair(

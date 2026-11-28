@@ -52,14 +52,34 @@ test "lua:87 registry pilot bytes" {
     try testing.expectEqualStrings(expected, result.text);
 }
 
-test "lua:86 match corpus completes and returns every row" {
+// reference: src/native_eval/cm_lua_match_test.odin:167
+test "lua:86 match corpus agrees with stock Lua 5.4.8" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const script = try fixture(arena.allocator(), "match_corpus.lua");
     const result = try run(arena.allocator(), script);
     try testing.expect(!result.failed);
-    const rows = 1 + std.mem.count(u8, result.text, "\n");
+    const stock = try fixture(arena.allocator(), "match_corpus.stock-5.4.8.expected");
+    const rows = 1 + std.mem.count(u8, stock, "\n");
     try testing.expect(rows > 150);
-    try testing.expectEqual(166, rows);
-    try testing.expectEqual(rows, std.mem.count(u8, result.text, ") -> "));
+    try testing.expectEqual(rows, 1 + std.mem.count(u8, result.text, "\n"));
+    var expected = std.mem.splitScalar(u8, stock, '\n');
+    var actual = std.mem.splitScalar(u8, result.text, '\n');
+    var different: usize = 0;
+    for (0..rows) |index| {
+        const left = expected.next() orelse return error.MissingOracleRow;
+        const right = actual.next() orelse return error.MissingResultRow;
+        if (std.mem.eql(u8, left, right)) continue;
+        // The reference only ignores error prose when both calls reject the same input.
+        const left_error = std.mem.cut(u8, left, ") -> ERR ");
+        const right_error = std.mem.cut(u8, right, ") -> ERR ");
+        if (left_error) |left_parts| {
+            if (right_error) |right_parts| {
+                if (std.mem.eql(u8, left_parts[0], right_parts[0])) continue;
+            }
+        }
+        std.debug.print("case {d}:\n  stock: {s}\n  native: {s}\n", .{ index + 1, left, right });
+        different += 1;
+    }
+    try testing.expectEqual(0, different);
 }
