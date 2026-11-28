@@ -103,6 +103,7 @@ pub const Inputs = struct {
     reload: ?*ReloadSlot = null,
     /// What a codemode call runs while its arguments stream (setting `codemode_stream`).
     stream_mode: Stream.Mode = .on,
+    test_reuse: Harness.TestReuse.Mode = .on,
     /// The policy of the pre-run check and of the stream's layer probe; null: neither.
     policy: ?*PolicyGate = null,
     /// The test runners and the gate of checks.json; the strings outlive the catalog.
@@ -314,7 +315,9 @@ pub const SessionCatalog = struct {
             .log_dir = inputs.harness.spill.dir,
             .secrets = inputs.harness.spill.secrets,
             .workspace = .{ .io = io, .root = inputs.root },
+            .test_harness = inputs.harness,
         };
+        inputs.harness.test_reuse.configure(io, inputs.test_reuse);
         session.codemode.explore.finder = session.trees.finder();
         if (inputs.coordination) |coordination| {
             coordination.red_green_runtime = .{ .harness = inputs.harness, .gate = inputs.gate };
@@ -3897,6 +3900,230 @@ const SpecProject = struct {
         return text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
     }
 };
+
+/// A real harness and a small runner with deterministic test output.
+fn reuse_project(project: *SpecProject) !void {
+    try project.init(true);
+    errdefer project.deinit();
+    project.tool.test_harness = &project.harness;
+    project.harness.test_reuse.configure(testing.io, .on);
+    const dir = project.tmp.dir;
+    const io = testing.io;
+    const checks = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"sh\",\"run.sh\",\"{args}\"]," ++
+        "\"env\":{\"ONLY\":\"{names}\"},\"format\":\"gotest\"}]}";
+    try dir.writeFile(io, .{ .sub_path = ".ymir/checks.json", .data = checks });
+    const runner = "echo run >> runs.log\n[ \"$(head -1 a.txt)\" = good ] || exit 1\n" ++
+        "case ${ONLY:-} in\n" ++
+        "  '') printf '%b\\n' '--- PASS: TestX (0s)' '--- PASS: TestY (0s)' 'ok\\ta\\t0s';;\n" ++
+        "  *) printf '%s\\n' \"--- PASS: $ONLY (0s)\";;\nesac\n";
+    try dir.writeFile(io, .{ .sub_path = "run.sh", .data = runner });
+}
+
+const REUSE_PASS = "local r = tests{packages={'a'}}; assert(r.ok); " ++
+    "return table.concat({r.passed, r.ran, r.failed, #r.failures, #r.leaks}, ',')";
+const REUSE_WIDE = "assert(tests{packages={'a','b'}}.ok)";
+const REUSE_NOTE = "Result of the run at line ";
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: identical helper request does not spawn" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    const result = try project.run(
+        "local a = tests{packages={'a'}}\n" ++
+            "local b = tests{packages={'a'}}\n" ++
+            "assert(a.ok and b.ok and b.cached > 0)\n" ++
+            "assert(a.passed == b.passed and a.ran == b.ran and a.failed == b.failed)\n" ++
+            "assert(#a.failures == #b.failures and #a.leaks == #b.leaks)\n" ++
+            "text(b.text)",
+    );
+    try testing.expectEqual(1, try project.runs());
+    try testing.expect(std.mem.find(u8, result, REUSE_NOTE ++ "1 of call ") != null);
+    try testing.expectEqualStrings("2,2,0,0,0", SpecProject.value(try project.run(REUSE_PASS)));
+    try testing.expectEqual(1, try project.runs());
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: an edit invalidates a pass" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    _ = try project.run(REUSE_PASS);
+    _ = try project.run(SpecProject.EDIT);
+    _ = try project.run(REUSE_PASS);
+    try testing.expectEqual(2, try project.runs());
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: a bash write invalidates a pass" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    _ = try project.run(REUSE_PASS);
+    _ = try project.run("tools.bash{command='echo changed >> a.txt'}");
+    _ = try project.run(REUSE_PASS);
+    try testing.expectEqual(2, try project.runs());
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: a failed run always runs again" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    try project.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "bad\n" });
+    _ = try project.run("assert(not tests{}.ok); assert(not tests{}.ok)");
+    try testing.expectEqual(2, try project.runs());
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: a wider pass covers a listed test name" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    _ = try project.run(REUSE_WIDE);
+    const result = try project.run("text(tests{packages={'a'}, names={'TestX'}}.text)");
+    try testing.expectEqual(1, try project.runs());
+    try testing.expect(std.mem.find(u8, result, REUSE_NOTE) != null);
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: a wider pass does not cover an unlisted name" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    _ = try project.run(REUSE_WIDE);
+    _ = try project.run("assert(tests{packages={'a'}, names={'TestZ'}}.ok)");
+    try testing.expectEqual(2, try project.runs());
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: the off setting always runs" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    const layers = @import("../settings/layers.zig");
+    var stack: layers.Stack = .initFill(.{});
+    stack.set(.project, .{ .members = &.{.{ .key = "test_reuse", .value = "\"off\"" }} });
+    project.harness.test_reuse.configure(
+        testing.io,
+        try layers.test_reuse(project.arena_state.allocator(), &stack),
+    );
+    _ = try project.run(REUSE_PASS);
+    _ = try project.run(REUSE_PASS);
+    try testing.expectEqual(2, try project.runs());
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: an identical bash test command does not spawn" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    const source = "local b = tools.bash({command='sh run.sh a'},{structured=true}); " ++
+        "assert(b.ok and b.exit == 0); text(b.text)";
+    _ = try project.run(source);
+    const result = try project.run(source);
+    try testing.expectEqual(1, try project.runs());
+    try testing.expect(std.mem.find(u8, result, REUSE_NOTE) != null);
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: runner cache and harness hit count each package once" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    const dir = project.tmp.dir;
+    const config = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"sh\",\"run.sh\",\"{args}\"]," ++
+        "\"format\":\"odin\"}]}";
+    try dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = config });
+    const runner = "echo run >> runs.log\n" ++
+        "printf '%s\\n' 'cached a' 'ok   b (1s) Finished 2 tests in 1ms.'\n";
+    try dir.writeFile(testing.io, .{ .sub_path = "run.sh", .data = runner });
+    const result = try project.run(
+        "local a = tests{packages={'a','b'}}\n" ++
+            "local b = tests{packages={'a','b'}}\n" ++
+            "assert(a.ok and a.cached == 1 and a.ran == 2)\n" ++
+            "assert(b.ok and b.cached == 2 and b.ran == a.ran and b.passed == a.passed)\n" ++
+            "text(b.text)",
+    );
+    try testing.expectEqual(1, try project.runs());
+    const note = "2 cached (passed before with these same files; not run again)";
+    try testing.expect(std.mem.find(u8, result, note) != null);
+    try testing.expect(std.mem.find(u8, result, "1 cached (") == null);
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: same-size edits and replacements with the old mtime miss" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    _ = try project.run(REUSE_PASS);
+    const dir = project.tmp.dir;
+    const io = testing.io;
+    const initial = try dir.statFile(io, "a.txt", .{});
+    try dir.writeFile(io, .{ .sub_path = "a.txt", .data = "good\nx 2\n" });
+    try dir.setTimestamps(io, "a.txt", .{ .modify_timestamp = .{ .new = initial.mtime } });
+    _ = try project.run(REUSE_PASS);
+    const edited = try dir.statFile(io, "a.txt", .{});
+    try testing.expectEqual(initial.inode, edited.inode);
+    try testing.expectEqual(initial.size, edited.size);
+    try testing.expectEqual(initial.mtime, edited.mtime);
+    try dir.writeFile(io, .{ .sub_path = "replacement", .data = "good\nx 2\n" });
+    try dir.rename("replacement", dir, "a.txt", io);
+    try dir.setTimestamps(io, "a.txt", .{ .modify_timestamp = .{ .new = initial.mtime } });
+    _ = try project.run(REUSE_PASS);
+    try testing.expectEqual(3, try project.runs());
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: counts without names cover exact requests only" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    try project.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "run.sh",
+        .data = "echo run >> runs.log\nprintf 'ok\\ta\\t0s\\n'\n",
+    });
+    _ = try project.run(REUSE_WIDE);
+    _ = try project.run(REUSE_WIDE);
+    try testing.expectEqual(1, try project.runs());
+    _ = try project.run("assert(tests{packages={'a'}, names={'TestX'}}.ok)");
+    try testing.expectEqual(2, try project.runs());
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: a passed bash command still needs permission" {
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    const code = "local b = tools.bash({command='sh run.sh a'},{structured=true}); " ++
+        "text(b.text)";
+    _ = try project.run(code);
+    const Deny = struct {
+        fn check(
+            _: *anyopaque,
+            _: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: u32,
+        ) Allocator.Error![]const u8 {
+            return "test fixture denied bash";
+        }
+    };
+    const result = try codemode_module.run(
+        testing.allocator,
+        project.arena_state.allocator(),
+        project.test_run.catalog(),
+        code,
+        .{
+            .stop = &project.stop,
+            .parent_call_id = "denied",
+            .gate = .{ .context = &project, .check = Deny.check },
+        },
+    );
+    try testing.expect(std.mem.find(u8, result.text, "test fixture denied bash") != null);
+    try testing.expect(std.mem.find(u8, result.text, REUSE_NOTE) == null);
+    try testing.expectEqual(1, try project.runs());
+}
 
 test "spec tests: a script that edits starts the last tests{}; the same tests{} claims it" {
     var project: SpecProject = undefined;

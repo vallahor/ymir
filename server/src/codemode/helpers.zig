@@ -3727,7 +3727,7 @@ fn test_run_route(
     try put(ev, command_args, "args", args);
     try put(ev, command_args, "names", filter);
     try put(ev, command_args, "seconds", seconds);
-    const c1 = try c.call_tool_with("test_run", value.table_value(command_args), .structured);
+    const c1 = try c.call_tool_with("test_run", value.table_value(command_args), .test_runner);
     if (!value.truthy(try get_field(ev, c1, "ok"))) {
         const why = try text_of(ev, try get_field(ev, c1, "text"));
         return c.context.tool_error(ev, .test_run_call, why);
@@ -3749,7 +3749,7 @@ fn test_run_route(
     try put(ev, parse_args, "log", log);
     // A timeout or a cancel: the report names which.
     if (!bash_ok) try put_text(ev, parse_args, "stopped", bash_error);
-    const p = try c.call_tool_with("test_run", value.table_value(parse_args), .structured);
+    const p = try c.call_tool_with("test_run", value.table_value(parse_args), .test_runner);
     if (!value.truthy(try get_field(ev, p, "ok"))) {
         const why = if (bash_ok) try text_of(ev, try get_field(ev, p, "text")) else bash_error;
         return parse_failed(ev, log, why);

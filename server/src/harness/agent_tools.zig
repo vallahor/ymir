@@ -53,6 +53,7 @@ fn run(
         break :result harness.run_mention(arena, call.args_json, source_left, stop);
     } else harness.run_with(arena, kind, call.args_json, .{
         .structured = structured,
+        .parent_call_id = call.id,
         .status = call.status,
     }, stop, .direct);
     const details = if (structured or kind == .grep or kind == .find) result.details_json else "";

@@ -223,12 +223,17 @@ pub fn parse_cargo(arena: Allocator, text: []const u8) Allocator.Error!Report {
     var out: Out = .{};
     var tests: Tests = .{};
     var failed: std.ArrayList([]const u8) = .empty;
+    var listed: std.ArrayList(test_report.Passed) = .empty;
     var current: ?usize = null;
     var want_message = false;
     var lines: Lines = .{ .text = text };
     while (lines.next()) |s| {
         if (starts(s, "test ") and ends(s, " ... ok")) {
             r.passed +|= 1;
+            try test_report.list_pass(arena, &listed, .{
+                .name = s["test ".len .. s.len - " ... ok".len],
+            });
+            r.listed = listed.items;
             continue;
         }
         if (starts(s, "test ") and ends(s, " ... FAILED")) {
@@ -293,9 +298,18 @@ pub fn parse_gotest(arena: Allocator, text: []const u8) Allocator.Error!Report {
     var tests: Tests = .{};
     var current: ?usize = null;
     var panicking = false;
+    var listed: std.ArrayList(test_report.Passed) = .empty;
+    var package_start: usize = 0;
     var lines: Lines = .{ .text = text };
     while (lines.next()) |s| {
         const t = trim(s);
+        if (starts(t, "ok\t")) {
+            var summary = std.mem.tokenizeScalar(u8, t["ok\t".len..], '\t');
+            if (summary.next()) |package| {
+                for (listed.items[package_start..]) |*pass| pass.package = trim(package);
+                package_start = listed.items.len;
+            }
+        }
         if (starts(t, "=== RUN ") or starts(t, "=== CONT ")) {
             const space = std.mem.findScalarPos(u8, t, 4, ' ').?;
             current = try tests.get(arena, trim(t[space + 1 ..]));
@@ -310,7 +324,11 @@ pub fn parse_gotest(arena: Allocator, text: []const u8) Allocator.Error!Report {
                     tests.items.items[index].failed = true;
                     current = index;
                 },
-                'P' => r.passed +|= 1,
+                'P' => {
+                    r.passed +|= 1;
+                    try test_report.list_pass(arena, &listed, .{ .name = name });
+                    r.listed = listed.items;
+                },
                 else => r.skipped +|= 1,
             }
             continue;
@@ -368,10 +386,15 @@ pub fn parse_pytest(arena: Allocator, text: []const u8) Allocator.Error!Report {
     var tests: Tests = .{};
     // The block's "path:line: …" lines, outermost first.
     var locations: std.ArrayList([]const u8) = .empty;
+    var listed: std.ArrayList(test_report.Passed) = .empty;
     var current: ?usize = null;
     var in_failures = false;
     var lines: Lines = .{ .text = text };
     while (lines.next()) |s| {
+        if (pytest_pass(s)) |pass| {
+            try test_report.list_pass(arena, &listed, pass);
+            r.listed = listed.items;
+        }
         const lead = leading_int(s);
         if (lead.len > 0 and (starts(s[lead.len..], " failed") or starts(
             s[lead.len..],
@@ -461,6 +484,15 @@ fn pytest_close(
     }
 }
 
+/// A verbose pytest line: path::test or path::class::test, followed by PASSED.
+fn pytest_pass(s: []const u8) ?test_report.Passed {
+    const id, const status = std.mem.cutScalar(u8, s, ' ') orelse return null;
+    if (!starts(status, "PASSED ") and !std.mem.eql(u8, status, "PASSED")) return null;
+    const first = std.mem.find(u8, id, "::") orelse return null;
+    const last = std.mem.findLast(u8, id, "::").?;
+    return .{ .name = id[last + 2 ..], .package = id[0..first] };
+}
+
 fn pytest_counts(r: *Report, s: []const u8) void {
     var parts = std.mem.splitSequence(u8, s, ", ");
     while (parts.next()) |part| {
@@ -491,6 +523,7 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
     // The open failure showed a frame: its message lines are over.
     var framed = false;
     var counted = false;
+    var listed: std.ArrayList(test_report.Passed) = .empty;
     var lines: Lines = .{ .text = text };
     while (lines.next()) |s| {
         if (open and (starts(s, " ") or starts(s, "\t"))) {
@@ -529,6 +562,10 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
             framed = false;
             continue;
         }
+        if (zig_pass(s)) |pass| {
+            try test_report.list_pass(arena, &listed, pass);
+            r.listed = listed.items;
+        }
         if (zig_counts(s)) |counts| {
             counted = true;
             r.passed = counts.passed;
@@ -560,6 +597,18 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
     r.failed = @max(r.failed, @as(u32, @intCast(failures.items.len)));
     if (!counted and failures.items.len == 0) r.ok_uncounted = 1;
     return r;
+}
+
+/// The explicit success line from zig test, such as "1/2 pkg.test.name...OK".
+fn zig_pass(s: []const u8) ?test_report.Passed {
+    if (!ends(s, "...OK")) return null;
+    const count, const full = std.mem.cutScalar(u8, s[0 .. s.len - "...OK".len], ' ') orelse
+        return null;
+    const left, const right = std.mem.cutScalar(u8, count, '/') orelse return null;
+    if (leading_int(left).len != left.len or left.len == 0) return null;
+    if (leading_int(right).len != right.len or right.len == 0) return null;
+    const module, const name = std.mem.cut(u8, full, ".test.") orelse return null;
+    return .{ .name = name, .package = module };
 }
 
 /// The full test name of an "error: 'NAME' failed:" line; null: not one.

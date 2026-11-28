@@ -78,6 +78,8 @@ outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 /// The session's speculative tests{} (SpecTests.zig). The agent runs one codemode call at a
 /// time; the start's thread is joined before the next call and at the end.
 spec: SpecTests = .{},
+/// The admitted test calls share the harness's session-local result store.
+test_harness: ?*@import("../harness/harness.zig") = null,
 /// The caller is a consultant run: it never speculates.
 consultant: bool = false,
 
@@ -237,6 +239,7 @@ fn set_request(tool: *AgentTool, text: []const u8) void {
 fn folded(context: *anyopaque) void {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
     tool.kept.drop(.fold);
+    tool.invalidate_tests();
 }
 
 fn end_stream(tool: *AgentTool, slot: *Streaming) void {
@@ -471,6 +474,11 @@ pub fn spec_link(tool: *AgentTool) SpecTests.Link {
     };
 }
 
+/// History loss, or a call outside the tracked harness, invalidates stored passes.
+pub fn invalidate_tests(tool: *AgentTool) void {
+    if (tool.test_harness) |harness| harness.test_reuse.invalidate(tool.io);
+}
+
 /// Ends the session's speculative run before a direct bash call: the call can change what the
 /// tree's print does not see (a build output).
 pub fn spec_discard(tool: *AgentTool, arena: Allocator) Allocator.Error!void {
@@ -651,6 +659,7 @@ fn run_script(
         .checks = tool.checks,
         .log_dir = tool.log_dir,
         .spec = tool.spec_link(),
+        .test_reuse = if (tool.test_harness) |harness| &harness.test_reuse else null,
         .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
         .prerun_known = if (streamed) |slot| slot.stream.?.prerun_refused(args.code) else null,
         .env = tool.env,

@@ -187,6 +187,36 @@ fn args_after(
     return out.items;
 }
 
+/// Reuse requires a single test with its own exit status. A chain can mask a test's failure
+/// or perform other work; a redirection or expansion can have effects of its own.
+pub fn single_test(
+    arena: Allocator,
+    context: Context,
+    cmd: []const u8,
+) Allocator.Error!?test_report.Format {
+    if (std.mem.findAny(u8, cmd, "\\;|&<>\n\r`$(){}*?[]~#") != null) return null;
+    const config = try context.config.reread(arena);
+    const words = try bare_words(arena, cmd);
+    if (words.len == 0) return null;
+    for (config.runners) |runner| {
+        const kind = std.meta.stringToEnum(checks_config.Kind, runner.id) orelse continue;
+        if (kind != .tests) continue;
+        const prefix = try bare_words(arena, try std.mem.join(arena, " ", runner.run));
+        var count: usize = 0;
+        for (prefix) |word| {
+            if (eql(word, "{args}")) break;
+            if (std.mem.find(u8, word, "{names}") != null) break;
+            count += 1;
+        }
+        if (count == 0 or words.len < count) continue;
+        if (same_words(prefix[0..count], words[0..count])) {
+            return if (runner.format.len == 0) .lines else test_report.format_of(runner.format);
+        }
+    }
+    const known = try known_command(arena, cmd, &config.languages, null);
+    return if (known.kind == .tests) known.format else null;
+}
+
 /// Which known test or check command `cmd` runs: the first one of its chain (a; b && c | d).
 /// `table`: the languages' commands; `project`: the project's runners and checks (null: the
 /// languages' commands only).

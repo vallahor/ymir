@@ -35,6 +35,9 @@ pub const Print = struct {
     }
 };
 
+/// A complete print for result reuse. Unlike the trace display, an incomplete scan is a miss.
+pub const Proof = [32]u8;
+
 pub const Tree = struct {
     io: Io,
     cwd: []const u8,
@@ -117,6 +120,41 @@ pub const Tree = struct {
         }
         print.hash = hash;
         return print;
+    }
+
+    /// The same project files as the trace, with identity and change time for clean files too.
+    /// A git command failure, an unreadable file or a scan limit is not proof of equality.
+    pub fn proof(tree: Tree, gpa: Allocator) Allocator.Error!?Proof {
+        var memory: std.heap.ArenaAllocator = .init(gpa);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        const listed = try git_run.run(arena, tree.io, tree.git_env, tree.cwd, &.{
+            "ls-files", "-c", "-o", "--exclude-standard", "-z",
+        }, GIT_OUTPUT_MAX);
+        var names: std.ArrayList([]const u8) = .empty;
+        if (listed.success and !listed.truncated) {
+            var parts = std.mem.splitScalar(u8, listed.output, 0);
+            while (parts.next()) |name| {
+                if (name.len == 0) continue;
+                if (names.items.len >= SCAN_ENTRIES_MAX) return null;
+                try names.append(arena, name);
+            }
+        } else {
+            if (listed.code != 128 or listed.truncated) return null;
+            if (!try proof_walk(tree, arena, &names)) return null;
+        }
+        std.mem.sort([]const u8, names.items, {}, less);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(&.{@intFromBool(listed.success)});
+        var bytes_left = proof_bytes_max;
+        for (names.items, 0..) |name, index| {
+            if (index > 0 and std.mem.eql(u8, names.items[index - 1], name)) continue;
+            const full = try std.fs.path.join(arena, &.{ tree.cwd, name });
+            hash.update(name);
+            hash.update(&.{0});
+            if (!proof_file(tree.io, full, &hash, &bytes_left)) return null;
+        }
+        return hash.finalResult();
     }
 
     /// The tree changed since `before`. A commit changes no print. A fast-forward (HEAD moves to a
@@ -221,6 +259,86 @@ fn walk(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!Print {
         }
     }
     return .{ .hash = hash };
+}
+
+/// No partial walk is suitable for reuse. Do not follow directory symlinks.
+fn proof_walk(
+    tree: Tree,
+    arena: Allocator,
+    names: *std.ArrayList([]const u8),
+) Allocator.Error!bool {
+    var queue: std.ArrayList([]const u8) = .empty;
+    try queue.append(arena, "");
+    var index: u32 = 0;
+    var seen: u32 = 0;
+    while (index < queue.items.len) : (index += 1) {
+        const relative = queue.items[index];
+        const full = try std.fs.path.join(arena, &.{ tree.cwd, relative });
+        var dir = Io.Dir.cwd().openDir(tree.io, full, .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch return false;
+        defer dir.close(tree.io);
+        var entries = dir.iterate();
+        while (seen < SCAN_ENTRIES_MAX) {
+            const entry = (entries.next(tree.io) catch return false) orelse break;
+            seen += 1;
+            // A failed git scan of a repository must not become a non-git proof.
+            if (std.mem.eql(u8, entry.name, ".git")) return false;
+            const name = try std.fs.path.join(arena, &.{ relative, entry.name });
+            if (entry.kind == .directory) {
+                try queue.append(arena, name);
+            } else {
+                try names.append(arena, name);
+            }
+        }
+        if (seen >= SCAN_ENTRIES_MAX) return false;
+    }
+    return true;
+}
+
+const ProofHash = std.crypto.hash.sha2.Sha256;
+const proof_bytes_max: u64 = 128 * 1024 * 1024;
+
+fn proof_stamp(hash: *ProofHash, stat: Io.File.Stat) void {
+    hash.update(std.mem.asBytes(&stat.inode));
+    hash.update(std.mem.asBytes(&stat.size));
+    var stamp: [32]u8 = undefined;
+    std.mem.writeInt(i128, stamp[0..16], stat.mtime.nanoseconds, .little);
+    std.mem.writeInt(i128, stamp[16..32], stat.ctime.nanoseconds, .little);
+    hash.update(&stamp);
+}
+
+fn proof_file(io: Io, path: []const u8, hash: *ProofHash, bytes_left: *u64) bool {
+    const cwd = Io.Dir.cwd();
+    // An untracked pipe or device is not a test input we can fingerprint.
+    const kind = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => {
+            hash.update(&.{0});
+            return true;
+        },
+        else => return false,
+    };
+    if (kind.kind != .file) return false;
+    const file = cwd.openFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    defer file.close(io);
+    const before = file.stat(io) catch return false;
+    if (before.kind != .file) return false;
+    hash.update(&.{1});
+    proof_stamp(hash, before);
+    if (before.size > bytes_left.*) return false;
+    bytes_left.* -= before.size;
+    var buffer: [8192]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    var left = before.size;
+    while (left > 0) {
+        const bytes = reader.interface.take(@intCast(@min(left, buffer.len))) catch return false;
+        hash.update(bytes);
+        left -= bytes.len;
+    }
+    const after = file.stat(io) catch return false;
+    return before.size == after.size and before.mtime.nanoseconds == after.mtime.nanoseconds and
+        before.ctime.nanoseconds == after.ctime.nanoseconds;
 }
 
 const testing = std.testing;

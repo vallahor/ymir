@@ -268,6 +268,7 @@ pub const Options = struct {
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     /// The session's speculative tests{} (SpecTests.zig); null: none.
     spec: ?SpecTests.Link = null,
+    test_reuse: ?*@import("../harness/TestReuse.zig") = null,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -2888,7 +2889,10 @@ fn explore_first(
     );
 }
 
-const CatalogJob = union(enum) { started: catalog_module.CallId, refused: Result };
+const CatalogJob = union(enum) {
+    started: struct { id: catalog_module.CallId, external_effect: bool = false },
+    refused: Result,
+};
 
 const NestedCall = struct {
     job: CatalogJob,
@@ -3005,6 +3009,7 @@ fn begin_nested(
         args_json,
         structured or target.is_patch(),
         number,
+        at_of(ev).line,
     );
     // A stop that ended the gate's approval wait: the call stays unfinished, the run stops.
     if (runner.gate_refused and runner.options.stop.load(.acquire)) try eval.check_stop(ev, 0);
@@ -4700,7 +4705,7 @@ fn call_catalog(
     structured: bool,
 ) LuaFailure!Result {
     try drain_handles(runner, runner.handles.len);
-    const job = try start_catalog(runner, ev.arena, name, args_json, structured, 0);
+    const job = try start_catalog(runner, ev.arena, name, args_json, structured, 0, at_of(ev).line);
     runner.job_arg_peak = @max(runner.job_arg_peak, name.len + args_json.len);
     const result = try wait_catalog(runner, ev.arena, job);
     runner.job_result_peak = @max(
@@ -4717,6 +4722,7 @@ fn start_catalog(
     args_json: []const u8,
     structured: bool,
     number: u32,
+    line: u32,
 ) Allocator.Error!CatalogJob {
     // tools.ymir_plan and the other old names: refused with the new name, before the gate.
     if (harness_catalog.new_name(name)) |now| return .{ .refused = .{
@@ -4747,9 +4753,11 @@ fn start_catalog(
             if (call.used or !std.mem.eql(u8, call.name, name)) continue;
             if (!try same_args(arena, call.args_json, args_json)) continue;
             call.used = true;
-            return .{ .started = call.id };
+            return .{ .started = .{ .id = call.id } };
         }
     }
+    const external = test_external_effect(runner, name);
+    if (external) runner.options.test_reuse.?.begin_effect(runner.options.io.?);
     const id = runner.catalog.start_with(
         name,
         args_json,
@@ -4762,6 +4770,8 @@ fn start_catalog(
                 "{s}/{d}",
                 .{ check.parent_id, runner.observed + 1 },
             ) else "",
+            .parent_call_id = runner.options.parent_call_id,
+            .line = line,
             .status = status: {
                 if (harness_catalog.kind_of(name) != .bash) break :status null;
                 const observer = runner.options.observer orelse break :status null;
@@ -4770,20 +4780,38 @@ fn start_catalog(
             },
         },
         runner.options.stop,
-    ) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.UnknownTool => return .{ .refused = .{
-            .text = try arena.print("no tool named {s}", .{name}),
-            .failed = true,
-        } },
+    ) catch |err| {
+        if (external) runner.options.test_reuse.?.end_effect(runner.options.io.?);
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.UnknownTool => .{ .refused = .{
+                .text = try arena.print("no tool named {s}", .{name}),
+                .failed = true,
+            } },
+        };
     };
     runner.stream_effects = true;
-    return .{ .started = id };
+    return .{ .started = .{ .id = id, .external_effect = external } };
+}
+
+fn test_external_effect(runner: *const Runner, name: []const u8) bool {
+    if (runner.options.test_reuse == null or runner.options.io == null) return false;
+    if (harness_catalog.kind_of(name) != null) return false; // The harness owns these effects.
+    if (std.mem.eql(u8, name, @import("test_run_tool.zig").NAME) and
+        runner.bash_purpose == .test_runner) return false;
+    for (runner.tools) |tool| {
+        if (std.mem.eql(u8, tool.name, name)) return tool.effect != .read;
+    }
+    return false;
 }
 
 fn wait_catalog(runner: *Runner, arena: Allocator, job: CatalogJob) Allocator.Error!Result {
     return switch (job) {
-        .started => |id| runner.catalog.wait(id, arena),
+        .started => |call| result: {
+            defer if (call.external_effect)
+                runner.options.test_reuse.?.end_effect(runner.options.io.?);
+            break :result runner.catalog.wait(call.id, arena);
+        },
         .refused => |result| result,
     };
 }
