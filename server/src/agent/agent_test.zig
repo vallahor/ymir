@@ -1543,6 +1543,163 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     try h.finish();
 }
 
+const ReentrantApprovalSink = struct {
+    runner: Runner = undefined,
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    line: [LINE_BYTES_MAX]u8 = undefined,
+    line_len: usize = 0,
+    decision: Decision,
+    requests: u32 = 0,
+    closures: u32 = 0,
+    resolutions: u32 = 0,
+
+    const LINE_BYTES_MAX = 64 * 1024;
+    const Decision = enum { once, cancel };
+    const Method = enum { @"request/approval", event };
+    const Event = enum { @"request.resolved" };
+    const Frame = struct {
+        method: ?[]const u8 = null,
+        id: ?u64 = null,
+        params: ?struct {
+            type: ?[]const u8 = null,
+            title: ?[]const u8 = null,
+            message: ?[]const u8 = null,
+            data: std.json.Value = .null,
+        } = null,
+    };
+
+    fn drain(
+        writer: *std.Io.Writer,
+        data: []const []const u8,
+        splat: usize,
+    ) std.Io.Writer.Error!usize {
+        const sink: *ReentrantApprovalSink = @alignCast(@fieldParentPtr("writer", writer));
+        // This sink never buffers bytes in Writer. Drain at most one nonempty slice.
+        for (data[0 .. data.len - 1]) |bytes| {
+            if (bytes.len > 0) return sink.consume(bytes);
+        }
+        return if (splat > 0) sink.consume(data[data.len - 1]) else 0;
+    }
+
+    fn consume(sink: *ReentrantApprovalSink, bytes: []const u8) std.Io.Writer.Error!usize {
+        const end = std.mem.findScalar(u8, bytes, '\n') orelse bytes.len;
+        if (end > LINE_BYTES_MAX - sink.line_len) return error.WriteFailed;
+        @memcpy(sink.line[sink.line_len..][0..end], bytes[0..end]);
+        sink.line_len += end;
+        if (end == bytes.len) return end;
+        const line = sink.line[0..sink.line_len];
+        sink.line_len = 0;
+        sink.receive(line) catch |err| {
+            std.debug.print("approval sink: {t}\n", .{err});
+            return error.WriteFailed;
+        };
+        return end + 1;
+    }
+
+    fn receive(sink: *ReentrantApprovalSink, line: []const u8) !void {
+        const parsed = try std.json.parseFromSlice(Frame, testing.allocator, line, .{
+            .ignore_unknown_fields = true,
+        });
+        defer parsed.deinit();
+        const frame = parsed.value;
+        const method = std.meta.stringToEnum(Method, frame.method orelse return) orelse return;
+        const params = frame.params orelse return error.TestUnexpectedResult;
+        switch (method) {
+            .@"request/approval" => {
+                try testing.expectEqualStrings("Allow approval?", params.title orelse "");
+                try testing.expectEqualStrings("test", params.message orelse "");
+                try testing.expectEqualStrings("ask-1", sink.runner.approval_call.items);
+                sink.requests += 1;
+                var buffer: [96]u8 = undefined;
+                const reply = try std.mem.print(
+                    &buffer,
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"decision\":\"{t}\"}}}}",
+                    .{ frame.id orelse return error.TestUnexpectedResult, sink.decision },
+                );
+                // Deliver the response in the write that publishes the complete request.
+                try sink.runner.handle_line(reply);
+                try testing.expectEqual(1, sink.resolutions);
+                try testing.expectEqualStrings("", sink.runner.open_request());
+            },
+            .event => {
+                const tag = std.meta.stringToEnum(Event, params.type orelse return) orelse return;
+                switch (tag) {
+                    .@"request.resolved" => {
+                        try testing.expectEqual(1, sink.requests);
+                        if (params.data != .object) return error.TestUnexpectedResult;
+                        const result = params.data.object.get("decision") orelse
+                            return error.TestUnexpectedResult;
+                        if (result != .string) return error.TestUnexpectedResult;
+                        const decision = std.meta.stringToEnum(Decision, result.string) orelse
+                            return error.TestUnexpectedResult;
+                        try testing.expectEqual(sink.decision, decision);
+                        sink.resolutions += 1;
+                        if (decision == .cancel) sink.closures += 1;
+                    },
+                }
+            },
+        }
+    }
+};
+
+// reference: src/agent_core/batch_progress_test.odin:130
+// Answer or cancel from the sink, before publication returns. This wire reports
+// both resolutions; only the cancel resolution corresponds to a cancelled closure.
+test "agent core: native approval publication accepts a reentrant answer or cancellation" {
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            return .{ .ask = .{ .call_id = call.id, .tool = "approval", .what = "test" } };
+        }
+    };
+    const provider_call = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{" ++
+        "\"index\":0,\"id\":\"ask-1\",\"type\":\"function\",\"function\":{\"name\":\"read\"," ++
+        "\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0," ++
+        "\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    const STEPS_MAX = 10_000;
+    for ([_]bool{ false, true }) |cancel| {
+        const gpa = testing.allocator;
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+        defer gpa.free(root);
+        var tools: TestTools = .{};
+        defer tools.runs.deinit(gpa);
+        var h: Harness = undefined;
+        const replies = [_]fake.Reply{ .{ .recorded = provider_call }, .{ .script = .{} } };
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.tools = tools.tools();
+        h.native.gate = .{ .check_fn = Gate.check };
+        h.native.config.parts.cwd = root;
+        var sink: ReentrantApprovalSink = .{ .decision = if (cancel) .cancel else .once };
+        sink.runner = try Runner.open(gpa, testing.io, &sink.writer, .{
+            .root = root,
+            .session = "s_test",
+            .launch_folder = root,
+            .settings_files = .{},
+            .agent = h.native.agent(),
+            .clock = h.clock.clock(),
+            .lock_wait_ms = 0,
+        });
+        defer sink.runner.close();
+        try sink.runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":1," ++
+            "\"params\":{\"session\":\"s_test\",\"input\":{\"text\":\"test\"}}}");
+        for (0..STEPS_MAX) |_| {
+            if (!sink.runner.busy()) break;
+            try step_mention_turn(&sink.runner);
+        }
+        try testing.expect(!sink.runner.busy());
+        try testing.expectEqual(!cancel, tools.started.load(.acquire));
+        try testing.expectEqual(1, sink.requests);
+        try testing.expectEqual(@as(u32, if (cancel) 1 else 0), sink.closures);
+        try testing.expectEqualStrings("", sink.runner.open_request());
+        h.native.mutex.lockUncancelable(testing.io);
+        defer h.native.mutex.unlock(testing.io);
+        try testing.expect(!h.native.waiting_approval);
+        try testing.expectEqualStrings("", h.native.waiting_call);
+    }
+}
+
 test "agent core: a denied ask gives the gate's mode or rule text, else the default text" {
     const Gate = struct {
         refused: ?[]const u8,
