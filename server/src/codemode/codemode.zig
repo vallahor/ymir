@@ -2121,17 +2121,58 @@ fn string_field(ev: *Eval, s: Value, k: Value, lib_value: Value) LuaFailure!Valu
 fn structured_again(ev: *Eval, runner: *Runner, call: recent_text.Call) LuaFailure!Value {
     const tool = runner.tools[call.index];
     const target: catalog_module.CallName = .decode(tool.name);
+    const args_json = try structured_read_args(ev.arena, target, call.args_json);
     const result = try nested_call(
         ev,
         runner,
         target,
-        call.args_json,
+        args_json,
         true,
         tool.effect,
         .ok,
     );
     const out = try give_result(ev, runner, target, result, .{ .structured = true });
-    return lib.arg(out, 0);
+    const data = lib.arg(out, 0);
+    if (args_json.ptr != call.args_json.ptr and data.kind == .table) {
+        try raw_read_lines(ev, data.u.t);
+    }
+    return data;
+}
+
+// reference: src/native_eval/native_eval_test.odin:382
+// An unpaged line read asks for unnumbered lines. Leave definition and range reads alone.
+fn structured_read_args(arena: Allocator, target: catalog_module.CallName, args_json: []const u8) Allocator.Error![]const u8 {
+    if (target != .builtin or target.builtin != .read) return args_json;
+    var args = try detail_object(arena, args_json);
+    if (args != .object or args.object.get("path") == null) return args_json;
+    for ([_][]const u8{ "raw", "offset", "limit", "whole", "symbol", "symbols", "kinds", "region", "outline", "body", "skeleton", "callees", "callers" }) |key| {
+        if (args.object.contains(key)) return args_json;
+    }
+    try args.object.put(arena, "raw", .{ .bool = true });
+    return std.json.Stringify.valueAlloc(arena, args, .{});
+}
+
+/// Add the line view to a reissued read that returned raw bytes, without changing those bytes.
+fn raw_read_lines(ev: *Eval, table: TableId) LuaFailure!void {
+    if (value.raw_get_str(&ev.o, table, "lines").kind != .nil) return;
+    const content = value.raw_get_str(&ev.o, table, "content");
+    if (content.kind != .string) return;
+    const bytes = try ev.arena.dupe(u8, value.as_str(&ev.o, content));
+    const lines = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var rest = bytes;
+    var index: u32 = 0;
+    while (rest.len != 0) {
+        const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+        const text = std.mem.trimEnd(u8, rest[0..end], "\r");
+        index += 1;
+        const line = try value.str_copy(&ev.o, ev.arena, text);
+        try value.raw_set(&ev.o, ev.arena, lines, value.int_value(index), line);
+        rest = if (end == rest.len) "" else rest[end + 1 ..];
+    }
+    try value.raw_set_str(&ev.o, ev.arena, table, "lines", value.table_value(lines));
+    try value.raw_set_str(&ev.o, ev.arena, table, "first", value.int_value(1));
+    try value.raw_set_str(&ev.o, ev.arena, table, "last", value.int_value(index));
+    try value.raw_set_str(&ev.o, ev.arena, table, "total", value.int_value(index));
 }
 
 /// Keeps the call of a plain text result of read, grep, bash, find or ls (string_field).
@@ -2191,8 +2232,8 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             given = value.table_value(t);
         },
         .nil, .table, .string => {},
-        else => return eval.throw_at_caller(ev, try ev.arena.print(
-            "attempt to index a {s} value (local 'a')",
+        else => return eval.throw(ev, try ev.arena.print(
+            "[string \"ymir-prelude\"]:820: attempt to index a {s} value (local 'a')",
             .{value.type_name(given)},
         )),
     }
@@ -2585,6 +2626,9 @@ const CallForm = struct {
     explicit: bool = false,
     structured: bool = false,
     status_only: bool = false,
+    raw_read_path: ?Value = null,
+    grep_fields: ?TableId = null,
+    grep_body: bool = false,
     /// What the field check of a strict tool took or ignored ("": none); after the text.
     note: []const u8 = "",
 };
@@ -2685,12 +2729,19 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     if (fields.kind == .table) {
         form.status_only = value.truthy(value.raw_get_str(&ev.o, fields.u.t, "status_only"));
     }
-    const args_json = try call_args(ev, &tool, fields, &form, dropped);
+    // The check helper forwards a non-table argument unchanged (reference tools.odin:946).
+    const scalar_check = runner.helper_call and given.kind != .nil and given.kind != .table and
+        std.meta.stringToEnum(enum { check }, tool.name) != null;
+    const args_json = if (scalar_check)
+        try ev.arena.dupe(u8, try json.encode(ev, &.{given}))
+    else
+        try call_args(ev, &tool, fields, &form, dropped);
+    const target: catalog_module.CallName = .decode(tool.name);
     if (tool.nested_refusal) |why| {
+        if (why.len == 0) return eval.throw(ev, "[string \"ymir-prelude\"]:799: attempt to concatenate a nil value (field 'reason')");
         return eval.throw(ev, try ev.arena.print("{s}: {s}", .{ tool.name, why }));
     }
     if (mode == .handle) return begin_handle(ev, runner, tool, args_json, form);
-    const target: catalog_module.CallName = .decode(tool.name);
     const result = try nested_call(
         ev,
         runner,
@@ -3514,8 +3565,15 @@ const Link = struct {
 
     const VTABLE: file_helpers.Files.VTable = .{ .read = read, .find = find, .write = write };
 
-    fn files(link: *Link) file_helpers.Files {
-        return .{ .context = link, .vtable = &VTABLE };
+    const REPLACE_VTABLE: file_helpers.Files.VTable = .{
+        .read = read_replacement,
+        .find = find,
+        .write = write_replacement,
+        .claim = claim,
+    };
+
+    fn files(link: *Link, replace: bool) file_helpers.Files {
+        return .{ .context = link, .vtable = if (replace) &REPLACE_VTABLE else &VTABLE };
     }
 
     fn effect_of(link: *Link, kind: harness_catalog.Kind) catalog_module.Effect {
@@ -3524,6 +3582,10 @@ const Link = struct {
 
     fn read(context: *anyopaque, arena: Allocator, path: []const u8) LuaFailure!file_helpers.Read {
         const link: *Link = @ptrCast(@alignCast(context));
+        // A file edit needs the exact bytes, not the default page of a public read.
+        const previous_helper = link.runner.helper_call;
+        link.runner.helper_call = true;
+        defer link.runner.helper_call = previous_helper;
         const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .raw = true }, .{});
         const result = try nested_call(
             link.ev,
@@ -3555,6 +3617,55 @@ const Link = struct {
         return .{ .content = details.content };
     }
 
+    // reference: src/cm_lib/data.odin:169
+    fn read_replacement(context: *anyopaque, arena: Allocator, path: []const u8) LuaFailure!file_helpers.Read {
+        const link: *Link = @ptrCast(@alignCast(context));
+        var data: std.ArrayList(u8) = .empty;
+        // The declared file size bounds the loop; every non-final page must add bytes.
+        while (data.items.len <= file_helpers.READ_WHOLE_MAX) {
+            const args = try std.json.Stringify.valueAlloc(arena, .{
+                .byte = data.items.len,
+                .path = path,
+                .whole = true,
+            }, .{});
+            const result = try nested_call(link.ev, link.runner, .{ .builtin = .read }, args, false, link.effect_of(.read), .ok);
+            if (result.failed) {
+                if (std.mem.find(u8, result.text, "is a binary file") != null) return .{
+                    .binary = true,
+                };
+                return .{ .err = result.text };
+            }
+            const header, const chunk = std.mem.cutScalar(u8, result.text, '\n') orelse break;
+            const size = std.fmt.parseInt(usize, header, 10) catch break;
+            if (size > file_helpers.READ_WHOLE_MAX) return .{
+                .err = try file_helpers.over_whole(arena, path, size),
+            };
+            if (chunk.len > size -| data.items.len) break;
+            try data.appendSlice(arena, chunk);
+            if (data.items.len == size) return .{ .content = data.items };
+            if (chunk.len == 0) break;
+        }
+        return .{ .err = try arena.print("{s}: incomplete whole read", .{path}) };
+    }
+
+    fn claim(context: *anyopaque, arena: Allocator, paths: []const []const u8) LuaFailure![]const u8 {
+        const link: *Link = @ptrCast(@alignCast(context));
+        // An absent scheduler cannot hold a path. The write still goes through its gate.
+        if (link.runner.catalog.find("claim") == null) return "";
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .action = "claim", .paths = paths }, .{});
+        const result = try nested_call(link.ev, link.runner, .{ .other = "claim" }, args, false, .write, .ok);
+        if (result.failed) return if (result.text.len > 0) result.text else "claim failed";
+        const why = (try claim_failure(arena, result)) orelse return "";
+        return if (why.len > 0) why else "claim did not grant the paths";
+    }
+
+    fn write_replacement(context: *anyopaque, arena: Allocator, path: []const u8, content: []const u8) LuaFailure![]const u8 {
+        const link: *Link = @ptrCast(@alignCast(context));
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .content = content, .path = path }, .{});
+        const result = try nested_call(link.ev, link.runner, .{ .builtin = .write }, args, false, link.effect_of(.write), .ok);
+        return if (result.failed) result.text else "";
+    }
+
     /// Consume the page details, not the internal read text with its continuation header.
     fn read_page(
         link: *Link,
@@ -3563,11 +3674,12 @@ const Link = struct {
         first: i64,
         byte: i64,
     ) LuaFailure!helpers.Page {
-        const Args = struct { path: []const u8, raw: bool = true, offset: i64, byte: ?i64 = null };
-        const fields: Args = .{
-            .path = path,
+        const fields = .{
+            .byte = byte,
+            .limit = @as(i64, 1_000_000_000),
             .offset = first,
-            .byte = if (byte > 0) byte else null,
+            .path = path,
+            .raw = true,
         };
         const args = try std.json.Stringify.valueAlloc(
             arena,
@@ -3597,8 +3709,8 @@ const Link = struct {
             .{ .ignore_unknown_fields = true },
         ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .err = try arena.print("read {s} gave no exact content (read " ++
-                "raw=true)", .{path}) },
+            else => return .{ .err = "[string \"ymir-prelude\"]:2027: attempt to " ++
+                "perform arithmetic on a nil value (local 'first')" },
         };
         return .{
             .content = details.content,
@@ -3616,7 +3728,7 @@ const Link = struct {
         const link: *Link = @ptrCast(@alignCast(context));
         const args = try std.json.Stringify.valueAlloc(
             arena,
-            .{ .pattern = pattern, .limit = limit },
+            .{ .limit = limit, .pattern = pattern },
             .{},
         );
         const result = try nested_call(
@@ -4023,7 +4135,7 @@ fn file_helper(
         else => return raise(ev, usage),
     };
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
-    const outcome = try helper(ev.arena, link.files(), parsed);
+    const outcome = try helper(ev.arena, link.files(helper == file_helpers.replace_all), parsed);
     if (outcome.failed) {
         // An uncaught read error names the script call. pcall gets the helper's text.
         if (outcome.read_error and ev.protected == 0) {
@@ -4201,6 +4313,17 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (payload.kind == .table) return lib.ret1(ev, helpers.text_result(ev, payload.u.t));
         return lib.ret1(ev, payload);
     }
+    if (native_wait and helper == .wait and !wait_for_runs(ev, fields)) {
+        const details = try detail_object(ev.arena, result.details_json);
+        const text = try value.str_copy(&ev.o, ev.arena, result.text);
+        const Outcome = enum { Timeout, timeout };
+        if (details != .object) return lib.ret1(ev, text);
+        const status = details.object.get("outcome") orelse return lib.ret1(ev, text);
+        if (status == .string and std.meta.stringToEnum(Outcome, status.string) != null) {
+            return lib.ret2(ev, NIL, text);
+        }
+        return lib.ret1(ev, text);
+    }
     // wait{mail=true} that no mail ended: nil and the text.
     if (helper == .wait and std.mem.eql(
         u8,
@@ -4279,6 +4402,13 @@ fn textual(helper: helpers.Helper) bool {
     };
 }
 
+/// An empty ids table requests no run; it does not take mail.
+fn wait_for_runs(ev: *Eval, fields: Value) bool {
+    if (fields.kind != .table) return false;
+    if (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "mail"))) return false;
+    return value.truthy(value.raw_get_str(&ev.o, fields.u.t, "ids"));
+}
+
 const WAIT_INTERRUPTED = "a wait in this script already ended for mail: end the script to " ++
     "read it, then wait again";
 
@@ -4287,9 +4417,7 @@ const WAIT_INTERRUPTED = "a wait in this script already ended for mail: end the 
 fn mail_poll(ev: *Eval, helper: helpers.Helper, fields: Value) bool {
     if (helper != .wait) return false;
     if (fields.kind != .table) return false;
-    const mail = value.raw_get_str(&ev.o, fields.u.t, "mail");
-    const ids = value.raw_get_str(&ev.o, fields.u.t, "ids");
-    if (!value.truthy(mail) and value.truthy(ids)) return false;
+    if (wait_for_runs(ev, fields)) return false;
     if (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "call"))) return false;
     const seconds = value.raw_get_str(&ev.o, fields.u.t, "seconds");
     return switch (seconds.kind) {
@@ -4367,14 +4495,15 @@ fn call_wait_tools(
 ) LuaFailure!Result {
     const arena = ev.arena;
     const Args = struct {
-        ids: ?[]const []const u8 = null,
+        ids: ?std.json.Value = null,
         mail: bool = false,
         call: ?i64 = null,
         seconds: f64 = 30,
     };
+    const form = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}";
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{}) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return eval.throw(ev, "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}");
+        return eval.throw(ev, form);
     };
     if (args.mail or args.ids == null) {
         const payload = try std.json.Stringify.valueAlloc(arena, .{
@@ -4395,13 +4524,19 @@ fn call_wait_tools(
         return result;
     }
     // Given ids, even none (wait{ids={}}, wait_workers{}), wait for runs, not mail.
-    const ids = args.ids.?;
-    if (ids.len == 0) return .{ .text = "{}", .details_json = "{}" };
+    const ids = switch (args.ids.?) {
+        .array => |list| list.items,
+        .object => |map| if (map.count() == 0) &.{} else return eval.throw(ev, form),
+        else => return eval.throw(ev, form),
+    };
     var rows: std.json.ObjectMap = .empty;
     var notice: ?std.json.Value = null;
-    for (ids) |id| {
+    const Action = enum { wait, status };
+    for (ids) |item| {
+        if (item != .string) return eval.throw(ev, form);
+        const id = item.string;
         const payload = try std.json.Stringify.valueAlloc(arena, .{
-            .action = "wait",
+            .action = if (notice == null) Action.wait else Action.status,
             .id = id,
             .timeout = if (notice == null) args.seconds else 0,
         }, .{});
@@ -4420,7 +4555,8 @@ fn call_wait_tools(
             return eval.throw(ev, "wait: the worker result is not JSON");
         };
         if (got == .object) {
-            if (got.object.get(id)) |row| try rows.put(arena, id, row);
+            const row = if (got.object.get(id)) |row| row else try worker_wait_row(ev, runner, id, got.object, result.text);
+            try rows.put(arena, id, row);
             if (notice == null) notice = got.object.get("notice");
         }
     }
@@ -4429,6 +4565,47 @@ fn call_wait_tools(
         .text = "",
         .details_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = rows }, .{}),
     };
+}
+
+fn detail_object(arena: Allocator, text: []const u8) Allocator.Error!std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .null,
+    };
+}
+
+// reference: src/cm_lib/control.odin:208
+fn worker_wait_row(ev: *Eval, runner: *Runner, id: []const u8, got: std.json.ObjectMap, text: []const u8) LuaFailure!std.json.Value {
+    const arena = ev.arena;
+    var row: std.json.ObjectMap = .empty;
+    const run_id = got.get("run") orelse std.json.Value{ .string = id };
+    try row.put(arena, "id", run_id);
+    try row.put(arena, "text", .{ .string = text });
+    for ([_][]const u8{ "phase", "reason", "next", "since", "verdict", "verdict_by" }) |key| {
+        const val = got.get(key) orelse continue;
+        if (val == .string and val.string.len == 0 and std.mem.eql(u8, key, "next")) continue;
+        try row.put(arena, key, val);
+    }
+    if (got.get("state")) |state| {
+        try row.put(arena, "state", state);
+        try row.put(arena, "status", state);
+        const State = enum { ended };
+        if (state == .string and std.meta.stringToEnum(State, state.string) != null) {
+            const report_text = if (std.mem.cut(u8, text, "\n\n")) |parts| parts[1] else "";
+            try row.put(arena, "report", .{ .string = report_text });
+            if (runner.catalog.find("worker_look")) |tool| {
+                const args = try std.json.Stringify.valueAlloc(arena, .{ .action = "result", .id = run_id }, .{});
+                const result = try nested_call(ev, runner, .{ .other = "worker_look" }, args, false, tool.effect, .any);
+                if (!result.failed) {
+                    const look = try detail_object(arena, result.text);
+                    if (look == .object) if (look.object.get("result")) |data| {
+                        try row.put(arena, "result", data);
+                    };
+                }
+            }
+        }
+    }
+    return .{ .object = row };
 }
 
 /// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or
@@ -4547,10 +4724,15 @@ fn lua_claim(ev: *Eval, runner: *Runner, given: Value) LuaFailure![]const Value 
 /// Claim's result: true when the outcome is granted; else its busy lines (or its text) raise,
 /// so the edit after the claim does not run.
 fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Value {
+    if (try claim_failure(ev.arena, result)) |why| return eval.throw(ev, why);
+    return lib.ret1(ev, value.TRUE);
+}
+
+fn claim_failure(arena: Allocator, result: catalog_module.Result) Allocator.Error!?[]const u8 {
     const Details = struct { outcome: []const u8 = "" };
     const details = std.json.parseFromSliceLeaky(
         Details,
-        ev.arena,
+        arena,
         result.details_json,
         .{ .ignore_unknown_fields = true },
     ) catch |err| switch (err) {
@@ -4559,7 +4741,7 @@ fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Val
     };
     const Outcome = enum { Granted, Busy };
     if (std.meta.stringToEnum(Outcome, details.outcome)) |outcome| switch (outcome) {
-        .Granted => return lib.ret1(ev, value.TRUE),
+        .Granted => return null,
         .Busy => {},
     };
     var busy: std.ArrayList(u8) = .empty;
@@ -4567,11 +4749,10 @@ fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Val
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (!std.mem.startsWith(u8, line, "busy: ")) continue;
-        if (busy.items.len > 0) try busy.append(ev.arena, '\n');
-        try busy.appendSlice(ev.arena, line);
+        if (busy.items.len > 0) try busy.append(arena, '\n');
+        try busy.appendSlice(arena, line);
     }
-    if (busy.items.len > 0) return eval.throw(ev, busy.items);
-    return eval.throw(ev, result.text);
+    return if (busy.items.len > 0) busy.items else result.text;
 }
 
 /// expect="ok"|"fail"|"any" of a table.
@@ -4603,7 +4784,7 @@ fn call_args(
     const t = fields.u.t;
     const name = tool.name;
     try read_expect(ev, name, t, form);
-    const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var copy = try value.new_table(&ev.o, ev.arena, 0, .object);
     var key = NIL;
     var count: u32 = 0;
     // A table has fewer than 2^32 keys: the loop ends at its last one.
@@ -4623,11 +4804,77 @@ fn call_args(
         try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, 0));
         count += 1;
     }
-    if (count == 0) return "{}";
+    const direct = form.structured and !runner_of(ev).helper_call;
+    const target: catalog_module.CallName = .decode(name);
+    // The helper asks for exact content rather than the public page object.
+    if (form.structured and target == .builtin and target.builtin == .read and !direct) {
+        const raw = value.raw_get_str(&ev.o, t, "raw");
+        if (raw.kind == .bool and raw.u.b) {
+            try value.raw_set_str(&ev.o, ev.arena, copy, "raw", raw);
+            count += 1;
+        }
+    }
+    if (direct and target == .builtin) {
+        switch (target.builtin) {
+            .read => copy = try structured_read_fields(ev, copy, form),
+            .grep => {
+                form.grep_fields = t;
+                form.grep_body = try structured_grep_fields(ev, copy);
+            },
+            .bash, .find, .ls, .write, .edit => {},
+        }
+    }
+    if (count == 0 and !(direct and target == .builtin and
+        (target.builtin == .read or target.builtin == .grep))) return "{}";
     if (tool.plan_lists) plan_arrays(ev, t, copy);
     const text = try json.encode(ev, &.{value.table_value(copy)});
     assert(text.len > 0 and text[0] == '{');
     return ev.arena.dupe(u8, text);
+}
+
+// reference: src/native_eval/host.odin:828
+fn structured_read_fields(ev: *Eval, table: TableId, form: *CallForm) LuaFailure!TableId {
+    const definition_keys = .{ "symbol", "symbols", "kinds", "body", "outline", "region" };
+    inline for (definition_keys) |key| {
+        if (value.truthy(value.raw_get_str(&ev.o, table, key))) {
+            try value.raw_set_str(&ev.o, ev.arena, table, "json", value.TRUE);
+            return table;
+        }
+    }
+    // The path, line range and raw flag are the only fields in a raw line request.
+    const raw = try value.new_table(&ev.o, ev.arena, 0, .object);
+    inline for (.{ "path", "offset", "limit" }) |key| {
+        try value.raw_set_str(&ev.o, ev.arena, raw, key, value.raw_get_str(&ev.o, table, key));
+    }
+    form.raw_read_path = value.raw_get_str(&ev.o, raw, "path");
+    try value.raw_set_str(&ev.o, ev.arena, raw, "raw", value.TRUE);
+    return raw;
+}
+
+// reference: src/native_eval/host.odin:841
+fn structured_grep_fields(ev: *Eval, table: TableId) LuaFailure!bool {
+    const args = &ev.o;
+    const arena = ev.arena;
+    const expand = value.raw_get_str(args, table, "expand");
+    const Expansion = enum { none };
+    const disabled = switch (expand.kind) {
+        .string => std.meta.stringToEnum(Expansion, value.as_str(args, expand)) != null,
+        .bool => !expand.u.b,
+        else => false,
+    };
+    const body = value.truthy(value.raw_get_str(args, table, "body")) and !disabled;
+    if (body) {
+        try value.raw_set_str(args, arena, table, "json", value.TRUE);
+    } else {
+        const none = try value.str_copy(args, arena, "none");
+        try value.raw_set_str(args, arena, table, "expand", none);
+        try value.raw_set_str(args, arena, table, "list", value.TRUE);
+    }
+    const limit_default = 5000;
+    if (value.raw_get_str(args, table, "limit").kind == .nil) {
+        try value.raw_set_str(args, arena, table, "limit", value.int_value(limit_default));
+    }
+    return body;
 }
 
 /// Mark only untagged empty lists in the native plan payload, not the caller's tables.
@@ -5050,11 +5297,17 @@ fn structured_value(
     if (kept == .bash and !runner_of(ev).helper_call) {
         return bash_run(ev, result.details_json, text, !result.failed, form.status_only);
     }
+    const parsed = if (!result.failed and !form.grep_body and form.grep_fields != null)
+        try structured_grep_result(ev, form.grep_fields.?, result.text)
+    else
+        NIL;
     var t: TableId = undefined;
-    const decoded = if (result.details_json.len > 0) try json.decode(
-        ev,
-        try value.str_copy(&ev.o, ev.arena, result.details_json),
-    ) else NIL;
+    const decoded = if (parsed.kind == .table)
+        parsed
+    else if (result.details_json.len > 0)
+        try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json))
+    else
+        NIL;
     if (decoded.kind == .table) {
         t = decoded.u.t;
     } else {
@@ -5074,7 +5327,9 @@ fn structured_value(
         try add_path_list(ev, t, result.text);
         ev.o.tables.items(.meta)[@backingInt(t)] = .text;
     }
-    if (!items_read and value.raw_get_str(&ev.o, t, "text").kind == .nil) {
+    if (form.raw_read_path != null and !result.failed) {
+        t = try raw_read_result(ev, form.raw_read_path.?, result.text, outcome);
+    } else if (!items_read and value.raw_get_str(&ev.o, t, "text").kind == .nil) {
         try value.raw_set_str(
             &ev.o,
             ev.arena,
@@ -5105,6 +5360,143 @@ fn add_path_list(ev: *Eval, t: TableId, text: []const u8) LuaFailure!void {
         const v = (try recent_text.list_field(ev, s, field)) orelse continue;
         try value.raw_set_str(&ev.o, ev.arena, t, @tagName(field), v);
     }
+}
+
+// reference: src/native_eval/structured.odin:61–103
+fn raw_read_result(
+    ev: *Eval,
+    path: Value,
+    raw: []const u8,
+    metatable_fields: TableId,
+) LuaFailure!TableId {
+    const header, var rest = std.mem.cutScalar(u8, raw, '\n') orelse return eval.throw(
+        ev,
+        "[string \"ymir-prelude\"]:2015: attempt to perform arithmetic on a nil value " ++
+            "(local 'nl')",
+    );
+    const invalid_header = "[string \"ymir-prelude\"]:2024: attempt to perform arithmetic on " ++
+        "a nil value (local 'first')";
+    var fields = std.mem.splitScalar(u8, header, ' ');
+    var numbers: [4]i64 = undefined;
+    for (&numbers) |*number| {
+        const field = fields.next() orelse return eval.throw(ev, invalid_header);
+        number.* = std.fmt.parseInt(i64, field, 10) catch return eval.throw(ev, invalid_header);
+    }
+    const first, _, const total, const byte = numbers;
+    if (fields.next() != null or first < 1 or byte < 0) return eval.throw(ev, invalid_header);
+    const page = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const lines = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var joined: std.ArrayList(u8) = .empty;
+    var count: u32 = 0;
+    while (rest.len > 0 and count < raw.len) {
+        const line, const next = if (std.mem.cutScalar(u8, rest, '\n')) |pair|
+            .{ std.mem.trimEnd(u8, pair[0], "\r"), pair[1] }
+        else
+            .{ rest, "" };
+        if (count > 0) try joined.append(ev.arena, '\n');
+        try joined.appendSlice(ev.arena, line);
+        count += 1;
+        try value.raw_set(
+            &ev.o,
+            ev.arena,
+            lines,
+            value.int_value(count),
+            try value.str_copy(&ev.o, ev.arena, line),
+        );
+        rest = next;
+    }
+    const last = std.math.add(i64, first - 1, count) catch return eval.throw(ev, invalid_header);
+    try value.raw_set_str(&ev.o, ev.arena, page, "path", path);
+    try value.raw_set_str(&ev.o, ev.arena, page, "first", value.int_value(first));
+    try value.raw_set_str(&ev.o, ev.arena, page, "last", value.int_value(last));
+    try value.raw_set_str(&ev.o, ev.arena, page, "lines", value.table_value(lines));
+    if (total >= 0) try value.raw_set_str(&ev.o, ev.arena, page, "total", value.int_value(total));
+    if (total < 0 or last < total) {
+        const next = std.math.add(i64, last, 1) catch return eval.throw(ev, invalid_header);
+        try value.raw_set_str(&ev.o, ev.arena, page, "next", value.int_value(next));
+    }
+    const text = try value.str_copy(&ev.o, ev.arena, joined.items);
+    try value.raw_set_str(&ev.o, ev.arena, metatable_fields, "text", text);
+    return page;
+}
+
+// reference: src/native_eval/structured.odin:110, 284
+fn structured_grep_result(ev: *Eval, fields: TableId, text: []const u8) LuaFailure!Value {
+    const grep_result = @import("grep_result.zig");
+    const parsed = try grep_result.parse(ev, fields, text);
+    const runner = runner_of(ev);
+    const name = "code_outline";
+    const tool = runner.catalog.find(name) orelse return value.table_value(parsed.result);
+    const count = value.raw_len(&ev.o, parsed.items);
+    if (count == 0) return value.table_value(parsed.result);
+
+    const request = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const locations = try value.new_table(&ev.o, ev.arena, 0, .array);
+    try value.raw_set_str(&ev.o, ev.arena, request, "items", value.table_value(locations));
+    for (1..@as(usize, @intCast(count)) + 1) |row| {
+        const index = value.int_value(@intCast(row));
+        const item = value.raw_get(&ev.o, parsed.items, index).u.t;
+        const location = try value.new_table(&ev.o, ev.arena, 0, .object);
+        inline for (.{ "path", "line", "col" }) |key| {
+            var field = value.raw_get_str(&ev.o, item, key);
+            if (comptime std.mem.eql(u8, key, "col")) {
+                if (!value.truthy(field)) field = value.int_value(0);
+            }
+            try value.raw_set_str(&ev.o, ev.arena, location, key, field);
+        }
+        try value.raw_set(&ev.o, ev.arena, locations, index, value.table_value(location));
+    }
+    const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(request)}));
+    const answer = try nested_call(
+        ev,
+        runner,
+        .{ .other = name },
+        encoded,
+        false,
+        tool.effect,
+        .any,
+    );
+    if (answer.failed) return value.table_value(parsed.result);
+    const decoded = try grep_info(ev, answer.text);
+    if (decoded.kind != .table) return value.table_value(parsed.result);
+    const expand = value.truthy(value.raw_get_str(&ev.o, fields, "expand"));
+    for (1..@as(usize, @intCast(count)) + 1) |row| {
+        const index = value.int_value(@intCast(row));
+        const info = value.raw_get(&ev.o, decoded.u.t, index);
+        if (info.kind != .table) continue;
+        const item = value.raw_get(&ev.o, parsed.items, index).u.t;
+        try grep_item_info(ev, item, info.u.t, expand);
+    }
+    return value.table_value(parsed.result);
+}
+
+fn grep_info(ev: *Eval, text: []const u8) LuaFailure!Value {
+    const previous_error = ev.err;
+    return json.decode(ev, try value.str_copy(&ev.o, ev.arena, text)) catch |err| switch (err) {
+        error.LuaError => blk: {
+            ev.err = previous_error;
+            break :blk NIL;
+        },
+        error.OutOfMemory, error.WriteFailed => |rest| return rest,
+    };
+}
+
+fn grep_item_info(ev: *Eval, item: TableId, info: TableId, expand: bool) LuaFailure!void {
+    const symbol = value.raw_get_str(&ev.o, info, "symbol");
+    const kind = value.raw_get_str(&ev.o, info, "kind");
+    const last = if (value.truthy(symbol)) value.raw_get_str(&ev.o, info, "last") else NIL;
+    try value.raw_set_str(&ev.o, ev.arena, item, "kind", kind);
+    try value.raw_set_str(&ev.o, ev.arena, item, "symbol", symbol);
+    try value.raw_set_str(&ev.o, ev.arena, item, "last", last);
+    if (!expand or !value.truthy(symbol)) return;
+    const definition = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const definition_kind = value.raw_get_str(&ev.o, info, "symbol_kind");
+    const first = value.raw_get_str(&ev.o, info, "first");
+    try value.raw_set_str(&ev.o, ev.arena, definition, "name", symbol);
+    try value.raw_set_str(&ev.o, ev.arena, definition, "kind", definition_kind);
+    try value.raw_set_str(&ev.o, ev.arena, definition, "first", first);
+    try value.raw_set_str(&ev.o, ev.arena, definition, "last", last);
+    try value.raw_set_str(&ev.o, ev.arena, item, "def", value.table_value(definition));
 }
 
 /// __index of a structured result: an outcome field, and the mark that the script read it.

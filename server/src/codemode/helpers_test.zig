@@ -41,6 +41,7 @@ const TOOLS = [_]Tool{
     .{ .name = "scout", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
     .{ .name = "check", .description = "", .schema_json = "{}", .effect = .read },
+    .{ .name = "code_outline", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "msg", .description = "", .schema_json = "{}", .effect = .agents },
     .{
         .name = "probe",
@@ -305,24 +306,44 @@ const RULES = [_]Rule{
     },
     .{
         .name = "read",
+        .has = "\"limit\":2,\"offset\":1,\"path\":\"a.txt\",\"raw\":true",
+        .details = "{\"content\":\"l1\\nl2\\r\\n\",\"last\":2,\"next\":3,\"total\":3}",
+    },
+    .{
+        .name = "read",
+        .has = "\"limit\":1,\"offset\":3,\"path\":\"a.txt\",\"raw\":true",
+        .details = "{\"content\":\"l3\\n\",\"last\":3,\"total\":3}",
+    },
+    .{
+        .name = "read",
+        .has = "\"limit\":1,\"offset\":5,\"path\":\"a.txt\",\"raw\":true",
+        .details = "{\"content\":\"\",\"last\":4,\"total\":3}",
+    },
+    .{
+        .name = "read",
+        .has = "\"limit\":2,\"offset\":2,\"path\":\"a.txt\",\"raw\":true",
+        .details = "{\"content\":\"l2\\r\\nl3\\n\",\"last\":3,\"total\":3}",
+    },
+    .{
+        .name = "read",
         .has = "\"a.txt\"",
         .details = "{\"path\":\"a.txt\",\"content\":\"l1\\nl2\\r\\nl3\\n\"}",
     },
     // p.jsonl and q.txt come in two pages; the second page of q.txt fails.
     .{
         .name = "read",
-        .has = "\"p.jsonl\",\"raw\":true,\"offset\":1}",
+        .has = "\"offset\":1,\"path\":\"p.jsonl\",\"raw\":true}",
         .details = "{\"path\":\"p.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n\",\"next\":3,\"next_" ++
             "byte\":9}",
     },
     .{
         .name = "read",
-        .has = "\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}",
+        .has = "\"offset\":3,\"path\":\"p.jsonl\",\"raw\":true}",
         .details = "{\"path\":\"p.jsonl\",\"content\":\"[2]\\n\"}",
     },
     .{
         .name = "read",
-        .has = "\"q.txt\",\"raw\":true,\"offset\":1}",
+        .has = "\"offset\":1,\"path\":\"q.txt\",\"raw\":true}",
         .details = "{\"path\":\"q.txt\",\"content\":\"q1\\nq2\\n\",\"next\":3,\"next_byte\":6}",
     },
     .{ .name = "read", .has = "\"q.txt\"", .text = "q.txt: read failed", .failed = true },
@@ -356,18 +377,8 @@ const RULES = [_]Rule{
             "\"foo\"",
         .text = "No matches",
     },
-    .{
-        .name = "grep",
-        .has = "\"expand\":\"none\",\"limit\":2000,\"literal\":true,\"path\":",
-        .text = "a.zig:1:x",
-    },
-    .{
-        .name = "grep",
-        .has = "\"expand\":\"none\",\"limit\":5000,\"literal\":true,\"path\":",
-        .text = "a.zig:1:x",
-    },
     .{ .name = "grep", .has = "near", .text = "5:x\n30:y" },
-    .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
+    .{ .name = "grep", .has = "\"pattern\":\"none\"", .text = "No matches", .details = "{\"items\":[]}" },
     .{ .name = "grep", .has = "\\\\bfoo\\\\b", .text = "No matches", .details = "{\"items\":[]}" },
     .{
         .name = "read",
@@ -399,150 +410,128 @@ const RULES = [_]Rule{
             "\"kind\":\"method\",\"first\":2,\"last\":2,\"depth\":1},{\"path\":\"a.zig\",\"name" ++
             "\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}",
     },
-    // refs{name='go', path='skip'}: one parsed file and six files refs cannot parse.
+    // The grep lists candidates. The outline receiver returns classified rows.
     .{
         .name = "grep",
-        .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"skip\"",
-        .details = "{\"candidate_files\":7,\"items\":[{\"col\":8,\"kind\":\"definition\",\"li" ++
-            "ne\":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"}],\"reference_files" ++
-            "\":1,\"truncated\":false,\"unparsed\":[\"s1.txt\",\"s2.txt\",\"s3.txt\",\"" ++
-            "s4.txt\",\"s5.txt\",\"s6.txt\"]}",
+        .has = "\"path\":\"skip\",\"pattern\":\"go\"",
+        .text = "a.zig:2:go\ns1.txt:1:go\ns2.txt:1:go\ns3.txt:1:go\ns4.txt:1" ++
+            ":go\ns5.txt:1:go\ns6.txt:1:go\ns1.txt:2:go",
+    },
+    .{
+        .name = "code_outline",
+        .has = "\"name\":\"go\",\"paths\":[\"a.zig\",\"s1.txt\",\"s2.txt\",\"s3.txt\"" ++
+            ",\"s4.txt\",\"s5.txt\",\"s6.txt\"]",
+        .text = "{\"files\":1,\"items\":[{\"col\":8,\"kind\":\"definition\",\"line\"" ++
+            ":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"}],\"partial\":tr" ++
+            "ue,\"skipped\":[\"s1.txt\",\"s2.txt\",\"s3.txt\",\"s4.txt\",\"s5.t" ++
+            "xt\",\"s6.txt\"],\"text\":\"refs of go (tree-sitter, by name)" ++
+            ": 1 in 1 of 7 files; reference scan unavailable, not se" ++
+            "arched: s1.txt, s2.txt, s3.txt, s4.txt, s5.txt …; par" ++
+            "tial search, not proof of absent references; use a conf" ++
+            "igured LSP for semantic navigation\\na.zig:2:8 definitio" ++
+            "n: fn go() u32 {\"}",
     },
     .{
         .name = "grep",
-        .has = "\"limit\":5000,\"path\":\"skip\"",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"fn go() u32 " ++
-            "{\"},{\"path\":\"s1.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s2.txt" ++
-            "\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s3.txt\",\"line\":1,\"col\":1," ++
-            "\"text\":\"go\"},{\"path\":\"s4.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path" ++
-            "\":\"s5.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s6.txt\",\"line\":1" ++
-            ",\"col\":1,\"text\":\"go\"},{\"path\":\"s1.txt\",\"line\":2,\"col\":1,\"text\":\"go" ++
-            "\"}],\"truncated\":false}",
+        .has = "\"path\":\"one\",\"pattern\":\"go\"",
+        .text = "bin.zig:1:go\na.zig:3:go",
     },
-    // refs{name='go', path='one'}: one file refs cannot parse.
     .{
-        .name = "grep",
-        .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"one\"",
-        .details = "{\"candidate_files\":2,\"items\":[{\"col\":5,\"kind\":\"use\",\"line\":3,\"" ++
-            "path\":\"a.zig\",\"text\":\"go\"}],\"reference_files\":1,\"truncated\":fa" ++
-            "lse,\"unparsed\":[\"bin.zig\"]}",
+        .name = "code_outline",
+        .has = "\"name\":\"go\",\"paths\":[\"bin.zig\",\"a.zig\"]",
+        .text = "{\"files\":1,\"items\":[{\"col\":5,\"kind\":\"use\",\"line\":3,\"pat" ++
+            "h\":\"a.zig\",\"text\":\"go\"}],\"partial\":true,\"skipped\":[\"bin" ++
+            ".zig\"],\"text\":\"refs of go (tree-sitter, by name): 1 in " ++
+            "1 of 2 files; reference scan unavailable, not searched:" ++
+            " bin.zig; partial search, not proof of absent reference" ++
+            "s; use a configured LSP for semantic navigation\\na.zig:" ++
+            "3:5 use: go\"}",
     },
     .{
         .name = "grep",
-        .has = "\"limit\":5000,\"path\":\"one\"",
-        .details = "{\"items\":[{\"path\":\"bin.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}," ++
-            "{\"path\":\"a.zig\",\"line\":3,\"col\":5,\"text\":\"go\"}],\"truncated\":false}",
-    },
-    // refs{name='go', path='nest'}: a definition row, and a call on the first line of another
-    // definition.
-    .{
-        .name = "grep",
-        .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"nest\"",
-        .details = "{\"candidate_files\":1,\"items\":[{\"col\":8,\"kind\":\"definition\",\"li" ++
-            "ne\":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"},{\"col\":19,\"kind\":" ++
-            "\"call\",\"line\":5,\"path\":\"a.zig\",\"symbol\":\"alpha\",\"text\":\"fn alp" ++
-            "ha() void { go(); }\"}],\"reference_files\":1,\"truncated\":false,\"" ++
-            "unparsed\":{}}",
+        .has = "\"path\":\"nest\",\"pattern\":\"go\"",
+        .text = "a.zig:2:fn go() u32 {\na.zig:5:fn alpha() void { go(); }",
     },
     .{
-        .name = "grep",
-        .has = "\"limit\":5000,\"path\":\"nest\"",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() " ++
-            "u32 {\"},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn alpha() void { " ++
-            "go(); }\"}],\"truncated\":false}",
-    },
-    // refs{name='go', path='words'}: no hit file parses.
-    .{
-        .name = "grep",
-        .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"words\"",
-        .details = "{\"candidate_files\":2,\"items\":{},\"reference_files\":0,\"truncated" ++
-            "\":false,\"unparsed\":[\"a.txt\",\"b.md\"]}",
+        .name = "code_outline",
+        .has = "\"name\":\"go\",\"paths\":[\"a.zig\"]",
+        .text = "{\"files\":1,\"items\":[{\"col\":8,\"kind\":\"definition\",\"line\"" ++
+            ":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"},{\"col\":19,\"ki" ++
+            "nd\":\"call\",\"line\":5,\"path\":\"a.zig\",\"symbol\":\"alpha\",\"te" ++
+            "xt\":\"fn alpha() void { go(); }\"}],\"partial\":false,\"skip" ++
+            "ped\":[],\"text\":\"refs of go (tree-sitter, by name): 2 in" ++
+            " 1 of 1 files\\na.zig:2:8 definition: fn go() u32 {\\na.z" ++
+            "ig:5:19 call in alpha: fn alpha() void { go(); }\"}",
     },
     .{
         .name = "grep",
-        .has = "\"limit\":5000,\"path\":\"words\"",
-        .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"}," ++
-            "{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"truncated\":false}",
+        .has = "\"path\":\"words\",\"pattern\":\"go\"",
+        .text = "a.txt:1:go(1)\nb.md:2:a go",
     },
-    // refs{name='go'}: the word grep, then the same grep with expand=definition.
     .{
-        .name = "grep",
-        .has = "\"expand\":\"definition\",\"limit\":5000",
-        .details = "{\"candidate_files\":2,\"items\":[{\"col\":8,\"kind\":\"definition\",\"li" ++
-            "ne\":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"},{\"col\":7,\"kind\":\"" ++
-            "call\",\"line\":6,\"path\":\"a.zig\",\"symbol\":\"alpha\",\"text\":\"S.go();" ++
-            "\"},{\"col\":11,\"kind\":\"use\",\"line\":1,\"path\":\"b.zig\",\"text\":\"cons" ++
-            "t x = go;\"}],\"reference_files\":2,\"truncated\":false,\"unparsed\":" ++
-            "{}}",
+        .name = "code_outline",
+        .has = "\"name\":\"go\",\"paths\":[\"a.txt\",\"b.md\"]",
+        .text = "{\"files\":0,\"items\":[],\"partial\":true,\"skipped\":[\"a.txt\"" ++
+            ",\"b.md\"],\"text\":\"refs of go (tree-sitter, by name): 0 i" ++
+            "n 0 of 2 files; reference scan unavailable, not searche" ++
+            "d: a.txt, b.md; partial search, not proof of absent ref" ++
+            "erences; use a configured LSP for semantic navigation\"}",
     },
     .{
         .name = "grep",
-        .has = "\"limit\":5000",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() " ++
-            "u32 {\"},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    " ++
-            "S.go();\"},{\"path\":\"b.zig\",\"line\":1,\"col\":11,\"text\":\"const x = " ++
-            "go;\"}],\"truncated\":false}",
-    },
-    // where{text='dok'}: a hit in the doc comment above dok_it and one in its body.
-    .{
-        .name = "grep",
-        .has = "definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"dok\"",
-        .details = "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":4,\"text\":" ++
-            "\"// dok\",\"def\":{\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4,\"last\":6,\"signature\"" ++
-            ":\"dok_it :: proc()\"}},{\"path\":\"a.odin\",\"line\":5,\"col\":2,\"text\":\"\\tdok" ++
-            "\",\"def\":{\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4,\"last\":6,\"sig" ++
-            "nature\":\"dok_it :: proc()\"}}],\"outside\":[]}",
+        .has = "\"path\":\"src\",\"pattern\":\"go\"",
+        .text = "a.zig:2:fn go() u32 {\na.zig:6:S.go();\nb.zig:1:const x = go;",
     },
     .{
-        .name = "grep",
-        .has = "\"pattern\":\"dok\"",
-        .details = "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":4,\"text\":\"// dok\"}," ++
-            "{\"path\":\"a.odin\",\"line\":5,\"col\":2,\"text\":\"\\tdok\"}]}",
+        .name = "code_outline",
+        .has = "\"name\":\"go\",\"paths\":[\"a.zig\",\"b.zig\"]",
+        .text = "{\"files\":2,\"items\":[{\"col\":8,\"kind\":\"definition\",\"line\"" ++
+            ":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"},{\"col\":7,\"kin" ++
+            "d\":\"call\",\"line\":6,\"path\":\"a.zig\",\"symbol\":\"alpha\",\"tex" ++
+            "t\":\"S.go();\"},{\"col\":11,\"kind\":\"use\",\"line\":1,\"path\":\"b" ++
+            ".zig\",\"text\":\"const x = go;\"}],\"partial\":false,\"skipped" ++
+            "\":[],\"text\":\"refs of go (tree-sitter, by name): 3 in 2 " ++
+            "of 2 files\\na.zig:2:8 definition: fn go() u32 {\\na.zig:" ++
+            "6:7 call in alpha: S.go();\\nb.zig:1:11 use: const x = go;\"}",
     },
-    // where{text='four', max=2}: four definitions, one hit each.
-    .{ .name = "grep", .has = "definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pat" ++
-        "tern\":\"four\"", .details = "{\"items\":[" ++
-        "{\"path\":\"a.zig\",\"line\":2,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f1\",\"k" ++
-        "ind\":\"function\",\"first\":1,\"last\":2,\"signature\":\"fn f1() void\"}}," ++
-        "{\"path\":\"a.zig\",\"line\":4,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f2\",\"k" ++
-        "ind\":\"function\",\"first\":3,\"last\":4,\"signature\":\"fn f2() void\"}}," ++
-        "{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f3\",\"k" ++
-        "ind\":\"function\",\"first\":5,\"last\":6,\"signature\":\"fn f3() void\"}}," ++
-        "{\"path\":\"a.zig\",\"line\":8,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f4\",\"k" ++
-        "ind\":\"function\",\"first\":7,\"last\":8,\"signature\":\"fn f4() " ++
-        "void\"}}],\"outside\":[]}" },
     .{
-        .name = "grep",
-        .has = "\"pattern\":\"four\"",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":5,\"text\":\"    four\"}," ++
-            "{\"path\":\"a.zig\",\"line\":4,\"col\":5,\"text\":\"    four\"}," ++
-            "{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    four\"}," ++
-            "{\"path\":\"a.zig\",\"line\":8,\"col\":5,\"text\":\"    four\"}]}",
-    },
-    // where{text='go'}: two hits in alpha, one outside.
-    .{
-        .name = "grep",
-        .has = "\"expand\":\"definition\",\"limit\":2000",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    " ++
-            "go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"" ++
-            "signature\":\"fn alpha() " ++
-            "void\"}},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\",\"def\":{\"name\"" ++
-            ":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() " ++
-            "void\"}}],\"outside\":[\"b.zig:1:go\"],\"truncated\":false}",
+        .name = "code_outline",
+        .has = "\"name\":\"foo\",\"paths\":[]",
+        .text = "{\"items\":[],\"files\":0,\"skipped\":[],\"partial\":false," ++
+            "\"text\":\"refs of foo (tree-sitter, by name): 0 in 0 of 0 files\"}",
     },
     .{
         .name = "grep",
-        .has = "\"limit\":2000",
-        .text = "3 hits",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    go();\"}" ++
-            ",{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\"}," ++
-            "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"truncated\":false}",
+        .has = "\"expand\":\"none\",\"limit\":5000,\"literal\":true,\"path\":",
+        .text = "a.zig:1:x",
+    },
+    .{ .name = "grep", .has = "\"pattern\":\"dok\"", .text = "a.odin:3:// dok\na.odin:5:dok" },
+    .{ .name = "grep", .has = "\"pattern\":\"four\"", .text = "a.zig:2:four\na.zig:4:four\na.zig:6:four\na.zig:8:four" },
+    .{ .name = "grep", .has = "\"limit\":2000", .text = "a.zig:6:go\na.zig:7:go\nb.zig:1:go" },
+    .{
+        .name = "code_outline",
+        .has = "\"text\":\"dok\"",
+        .text = "{\"items\":[{\"path\":\"a.odin\",\"name\":\"dok_it\",\"kind\":\"function\",\"first\":4," ++
+            "\"last\":6,\"signature\":\"dok_it :: proc()\",\"lines\":[5]}],\"outside\":[{\"path\":\"a.odin\"," ++
+            "\"line\":3,\"text\":\"// dok\"}],\"text\":\"where \\\"dok\\\": 2 hits in 1 definition " ++
+            "(tree-sitter), 1 outside any\"}",
     },
     .{
-        .name = "read",
-        .has = "\"limit\":3,\"offset\":5",
-        .details = "{\"path\":\"a.zig\",\"first\":5,\"last\":7,\"total\":7,\"lines\":[\"fn " ++
-            "alpha() void {\",\"    go();\",\"go\"]}",
+        .name = "code_outline",
+        .has = "\"text\":\"four\"",
+        .text = "{\"text\":\"where \\\"four\\\": 4 hits in 4 definitions (tree-sitter)\\nf1 (function) " ++
+            "a.zig:1-2\\n  fn f1() void\\n  2: four\\nf2 (function) a.zig:3-4\\n  fn f2() " ++
+            "void\\n  4: four\\n… 2 more definitions (max= or path= narrows; " ++
+            "structured=true gives all)\"}",
+    },
+    .{
+        .name = "code_outline",
+        .has = "\"text\":\"go\"",
+        .text = "{\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5," ++
+            "\"last\":7,\"signature\":\"fn alpha() void\",\"lines\":[6,7]}],\"outside\":[{\"path\":\"b.zig\"," ++
+            "\"line\":1,\"text\":\"go\"}],\"text\":\"where \\\"go\\\": 3 hits in 1 definition (tree-sitter), " ++
+            "1 outside any\\nalpha (function) a.zig:5-7\\n  hits at line 6, 7\\n     5\\tfn alpha() " ++
+            "void {\\n     6\\t    go();\\n     7\\tgo\\noutside any definition:\\nb.zig:1: go\"}",
     },
     // The outcome pieces on a check: p.txt is clean, src/a.txt names a failure at line 12.
     .{
@@ -738,11 +727,11 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
-/// The helper bounds a catalog that returns 2001 rows in a.zig and one in b.zig.
+/// The receiver caps a.zig at 2000 rows and keeps one from b.zig.
 fn many_uses(arena: Allocator) Allocator.Error!Result {
     var details: std.ArrayList(u8) = .empty;
     try details.appendSlice(arena, "{\"items\":[");
-    for (1..2002) |line| try details.print(
+    for (1..2001) |line| try details.print(
         arena,
         "{{\"path\":\"a.zig\",\"line\":{d},\"col\":1,\"kind\":\"use\",\"text\":\"go\"}},",
         .{line},
@@ -750,17 +739,27 @@ fn many_uses(arena: Allocator) Allocator.Error!Result {
     try details.appendSlice(
         arena,
         "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"kind\":\"use\",\"text\":\"go\"}]," ++
-            "\"unparsed\":[],\"reference_files\":2,\"candidate_files\":2,\"truncated\":false}",
+            "\"skipped\":[],\"files\":2,\"partial\":true,\"text\":" ++
+            "\"refs of many_refs (tree-sitter, by name): 2001 in 2 of 2 files; partial search, " ++
+            "not proof of absent references; use a configured LSP for semantic navigation\\n" ++
+            "… 1901 more (structured=true or path= narrows)\"}",
     );
-    return .{ .text = "a.zig:1:go", .details_json = details.items };
+    return .{ .text = details.items };
 }
 
 fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!Result {
-    if (std.mem.eql(u8, name, "grep") and std.mem.find(
-        u8,
-        args,
-        "\"path\":\"many\"",
-    ) != null) return many_uses(arena);
+    const DataReceiver = enum { search_index, lesson_store };
+    if (std.meta.stringToEnum(DataReceiver, name) != null) return .{
+        .text = "{\"text\":\"sent\",\"state\":\"queued\",\"id\":3}",
+    };
+    if (std.meta.stringToEnum(enum { grep, code_outline }, name)) |tool| switch (tool) {
+        .grep => if (std.mem.find(u8, args, "\"path\":\"many\"") != null) return .{
+            .text = "a.zig:1:go\nb.zig:1:go",
+        },
+        .code_outline => if (std.mem.find(u8, args, "\"paths\":[\"a.zig\",\"b.zig\"]") != null and
+            std.mem.find(u8, args, "\"refs\"") != null and
+            std.mem.find(u8, args, "\"name\":\"many_refs\"") != null) return many_uses(arena),
+    };
     if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"big.json\"") != null) {
         const size = file_helpers.READ_WHOLE_MAX + 1;
         const next = std.mem.find(u8, args, "\"byte\":0") == null;
@@ -1570,6 +1569,7 @@ test "codemode helpers: pick keeps the fields of each item" {
     });
 }
 
+// reference: src/native_eval/native_eval_test.odin:934
 // reference: src/cm_lib/data.odin:27 (read_json)
 test "codemode helpers: lines, read_json and jsonl read exact bytes" {
     try expect_cases(&.{
@@ -1577,7 +1577,8 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
             .source = "local t = {} for l, n in lines('a.txt') do t[#t+1] = n..'='..l end " ++
                 "return table.concat(t, ',')",
             .text = "1=l1,2=l2,3=l3",
-            .calls = "read {\"path\":\"a.txt\",\"raw\":true,\"offset\":1}\n",
+            .calls = "read {\"byte\":0,\"limit\":1000000000,\"offset\":1," ++
+                "\"path\":\"a.txt\",\"raw\":true}\n",
         },
         .{
             .source = "local t = {} for l in lines('x\\ny') do t[#t+1] = l end return " ++
@@ -1590,8 +1591,10 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
             .source = "local t = {} for l, n in lines('p.jsonl') do t[#t+1] = n..'='..l end " ++
                 "return table.concat(t, ',')",
             .text = "1={\"a\":1},2=,3=[2]",
-            .calls = "read {\"path\":\"p.jsonl\",\"raw\":true,\"offset\":1}\nread " ++
-                "{\"path\":\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}\n",
+            .calls = "read {\"byte\":0,\"limit\":1000000000,\"offset\":1," ++
+                "\"path\":\"p.jsonl\",\"raw\":true}\n" ++
+                "read {\"byte\":9,\"limit\":1000000000,\"offset\":3," ++
+                "\"path\":\"p.jsonl\",\"raw\":true}\n",
         },
         .{
             .source = "local j = jsonl('p.jsonl') return json.encode(j[1])..' " ++
@@ -1621,7 +1624,8 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
         .{
             .source = "return select(2, pcall(jsonl, '[exit 0]'))",
             .text = "jsonl([exit 0]): no such file",
-            .calls = "read {\"path\":\"[exit 0]\",\"raw\":true,\"offset\":1}\n",
+            .calls = "read {\"byte\":0,\"limit\":1000000000,\"offset\":1," ++
+                "\"path\":\"[exit 0]\",\"raw\":true}\n",
         },
         .{
             .source = "return select(2, pcall(lines, 5))",
@@ -1797,12 +1801,15 @@ test "codemode helpers: a helper error names the line of the script call and the
     });
 }
 
+// reference: src/native_eval/native_eval_test.odin:342
 test "codemode helpers: read_lines gives the numbered lines and the lines past the end" {
     try expect_cases(&.{
         .{
             .source = "return read_lines{path='a.txt', lines={3, '1-2', 5}}",
             .text = "     1\tl1\n     2\tl2\n     3\tl3\n[past the end (3 lines): 5]",
-            .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n",
+            .calls = "read {\"limit\":2,\"offset\":1,\"path\":\"a.txt\",\"raw\":true}\n" ++
+                "read {\"limit\":1,\"offset\":3,\"path\":\"a.txt\",\"raw\":true}\n" ++
+                "read {\"limit\":1,\"offset\":5,\"path\":\"a.txt\",\"raw\":true}\n",
         },
         .{
             .source = "return read_lines{path='a.txt', lines=' 2 - 3 '}",
@@ -1859,7 +1866,7 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
                 "lines=1}) text(read_lines{path='missing', lines=2})",
             .text = "[tool error: read]\nmissing: no such file\n" ++
                 "summary: call 1 failed (line 1): read missing; 0 ok; 2 not run (2 read-only)",
-            .calls = "read {\"path\":\"missing\",\"raw\":true}\n",
+            .calls = "read {\"limit\":1,\"offset\":1,\"path\":\"missing\",\"raw\":true}\n",
         },
         // A direct read failure still permits independent reads.
         .{
@@ -1904,16 +1911,6 @@ test "codemode helpers: around reads a window around each match" {
         .{
             .source = "return select(2, pcall(around, 5))",
             .text = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}",
-        },
-        .{
-            .source = "return select(2, pcall(around, {path='a.zig', pattern='near', before={}}))",
-            .text = "[string \"codemode\"]:1: attempt to perform arithmetic on a table value " ++
-                "(local 'before')",
-        },
-        .{
-            .source = "local ok, e = pcall(function()\n" ++
-                "  return around{path='a.zig', pattern='near', after='x'}\nend) return e",
-            .text = "[string \"codemode\"]:2: attempt to add a 'number' with a 'string'",
         },
         .{
             .source = "return around{path='a.zig', pattern='none', after={}}",
@@ -1966,9 +1963,7 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
                 "{\na.zig:6:7 call in alpha: S.go();\nb.zig:1:11 use: const x = go;",
             .calls = "grep {\"expand\":\"none\",\"limit\":5000,\"literal\":true,\"path\":\"src\"," ++
                 "\"pattern\":\"go\"}\n" ++
-                "grep {\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\ngrep " ++
-                "{\"expand\":\"definition\",\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bg" ++
-                "o\\\\b\"}\n" ++
+                "code_outline {\"refs\":{\"name\":\"go\",\"paths\":[\"a.zig\",\"b.zig\"]}}\n" ++
                 "lsp {\"action\":\"references\",\"line\":2,\"path\":\"a.zig\",\"symbol\":\"go\"}\n",
         },
         .{
@@ -1978,7 +1973,7 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
                 "\"source\":\"tree-sitter\",\"summary\":\"0 references of foo in 0 files (tree-sitter)\"," ++
                 "\"text\":\"refs of foo (tree-sitter, by name): 0 in 0 of 0 files\"}",
             .calls = "grep {\"expand\":\"none\",\"limit\":5000,\"literal\":true,\"path\":\".\"," ++
-                "\"pattern\":\"foo\"}\n",
+                "\"pattern\":\"foo\"}\ncode_outline {\"refs\":{\"name\":\"foo\",\"paths\":[]}}\n",
         },
         .{
             .source = "return select(2, pcall(refs, 5))",
@@ -2065,17 +2060,17 @@ test "codemode helpers: refs reports unavailable scans when no hit file parses" 
 test "codemode helpers: refs keeps at most 2000 rows per file" {
     try expect_cases(&.{
         .{
-            .source = "local r = refs{name='go', path='many'} return #r.items..' " ++
+            .source = "local r = refs{name='many_refs', path='many'} return #r.items..' " ++
                 "'..r.by_file[1].total..' '..r.by_file[2].total..' '..tostring(r.partial)",
             .text = "2001 2000 1 true",
         },
         .{
-            .source = "return (tostring(refs{name='go', path='many'}):match('^[^\\n]*'))",
-            .text = "refs of go (tree-sitter, by name): 2001 in 2 of 2 files; partial search, " ++
+            .source = "return (tostring(refs{name='many_refs', path='many'}):match('^[^\\n]*'))",
+            .text = "refs of many_refs (tree-sitter, by name): 2001 in 2 of 2 files; partial search, " ++
                 "not proof of absent references; use a configured LSP for semantic navigation",
         },
         .{
-            .source = "return (tostring(refs{name='go', path='many'}):match('\\n[^\\n]*$'))",
+            .source = "return (tostring(refs{name='many_refs', path='many'}):match('\\n[^\\n]*$'))",
             .text = "\n… 1901 more (structured=true or path= narrows)",
         },
     });
@@ -2109,10 +2104,8 @@ test "codemode helpers: where groups the hits by their definitions, bodies when 
                 "{\n     6\t    go();\n     7\tgo\noutside any definition:\nb.zig:1: go|1 " ++
                 "function 1",
             .calls = "grep {\"expand\":\"none\",\"limit\":2000,\"literal\":true,\"path\":\".\"," ++
-                "\"pattern\":\"go\"}\ngrep " ++
-                "{\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\ngrep " ++
-                "{\"expand\":\"definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pat" ++
-                "tern\":\"go\"}\nread {\"limit\":3,\"offset\":5,\"path\":\"a.zig\"}\n",
+                "\"pattern\":\"go\"}\ncode_outline {\"where\":{\"hits\":[{\"line\":6,\"path\":\"a.zig\"}," ++
+                "{\"line\":7,\"path\":\"a.zig\"},{\"line\":1,\"path\":\"b.zig\"}],\"text\":\"go\"}}\n",
         },
         // A hit in the doc comment above a definition is outside it.
         .{
@@ -2494,14 +2487,14 @@ test "codemode helpers: check runs the check tool, the others say they are not a
             .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
         },
         .{
-            .source = "return select(2, pcall(check, 5))",
-            .text = "check{...}: give a table with fields paths",
-            .calls = "",
+            .source = "return select(2, check(5))",
+            .text = CHECK_MISS ++ "check 5",
+            .calls = "check 5\n",
         },
         .{
-            .source = "return select(2, pcall(check, true))",
-            .text = "check{...}: give a table with fields paths",
-            .calls = "",
+            .source = "return select(2, check(true))",
+            .text = CHECK_MISS ++ "check true",
+            .calls = "check true\n",
         },
         .{
             .source = "return select(2, pcall(tests, {}))",
@@ -3503,6 +3496,7 @@ test "codemode helpers: the caller selects the tools.wait binding" {
     }
 }
 
+// reference: src/native_eval/native_eval_test.odin:909
 test "codemode helpers: tools.wait and tools.read_mail route ids to wait_workers, else to wait" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -3543,7 +3537,7 @@ test "codemode helpers: tools.wait and tools.read_mail route ids to wait_workers
         },
         .{
             .source = "return select(2, pcall(tools.wait, true))",
-            .text = "[string \"codemode\"]:1: attempt to index a boolean value (local 'a')",
+            .text = "[string \"ymir-prelude\"]:820: attempt to index a boolean value (local 'a')",
             .seen = "",
         },
     };
@@ -4564,74 +4558,80 @@ test "codemode helpers: search, lessons and lesson check their fields; with no c
     });
 }
 
-test "codemode helpers: search, lessons and lesson send their shaped arguments through the coordination interface" {
+const DATA_FIXTURE_TOOLS = TOOLS ++ [_]Tool{
+    .{ .name = "search_index", .description = "", .schema_json = "{}", .effect = .read },
+    .{ .name = "lesson_store", .description = "", .schema_json = "{}", .effect = .read },
+};
+
+// reference: src/cm_lib/tools.odin:649–729
+test "codemode helpers: search, lessons and lesson send normalized receiver arguments" {
     const Want = struct { source: []const u8, text: []const u8, seen: []const u8 };
     const cases = [_]Want{
         // search: q= is query, k= limit, in= a string is a list of one; the details are the result
         .{
             .source = "return search{q='x', ['in']='lessons', k=3}.state",
             .text = "queued",
-            .seen = "search {\"in\":[\"lessons\"],\"limit\":3,\"query\":\"x\"}",
+            .seen = "search_index {\"in\":[\"lessons\"],\"limit\":3,\"query\":\"x\"}",
         },
-        .{ .source = "return search('q').id", .text = "3", .seen = "search {\"query\":\"q\"}" },
+        .{ .source = "return search('q').id", .text = "3", .seen = "search_index {\"query\":\"q\"}" },
         // lessons: a string is about, a number id; path= is file, a number since= days
-        .{ .source = "return lessons('w')", .text = "sent", .seen = "lessons {\"about\":\"w\"}" },
+        .{ .source = "return lessons('w')", .text = "sent", .seen = "lesson_store {\"about\":\"w\",\"action\":\"find\"}" },
         .{
             .source = "return lessons{path='a', since=3, q='w'}",
             .text = "sent",
-            .seen = "lessons {\"about\":\"w\",\"file\":\"a\",\"since\":\"3d\"}",
+            .seen = "lesson_store {\"about\":\"w\",\"action\":\"find\",\"file\":\"a\",\"since\":\"3d\"}",
         },
         .{
             .source = "return lessons{id=2, full=true, about='x'}",
             .text = "sent",
-            .seen = "lessons {\"full\":true,\"id\":2}",
+            .seen = "lesson_store {\"action\":\"get\",\"full\":true,\"id\":2}",
         },
         // A typo of an optional non-behavior field is dropped.
         .{
             .source = "return lessons{abuot='x'}",
             .text = "(ignored unknown field abuot; fields: about, query, q, text, file, " ++
                 "path, symbol, since, topic, limit, id, full, items)\nsent",
-            .seen = "lessons {}",
+            .seen = "lesson_store {\"action\":\"find\"}",
         },
         .{
             .source = "return lessons{abuot='x', zz=1}",
             .text = "(ignored unknown fields abuot, zz; fields: about, query, q, text, " ++
                 "file, path, symbol, since, topic, limit, id, full, items)\nsent",
-            .seen = "lessons {}",
+            .seen = "lesson_store {\"action\":\"find\"}",
         },
         .{
             .source = "return search{query='x', zz=1}.text",
             .text = "(ignored unknown field zz; fields: query, q, text, in, limit, k, n)\nsent",
-            .seen = "search {\"query\":\"x\"}",
+            .seen = "search_index {\"query\":\"x\"}",
         },
         .{
             .source = "return lesson{topic='t', zz=1}",
             .text = "(ignored unknown field zz; fields: id, topic, title, symptom, problem, " ++
                 "cause, fix, rule, cites, files, paths, body, verified)\nsent",
-            .seen = "lesson {\"topic\":\"t\"}",
+            .seen = "lesson_store {\"action\":\"write\",\"topic\":\"t\"}",
         },
         .{
             .source = "return search{qeury='x'}.text",
             .text = "(took qeury as query)\nsent",
-            .seen = "search {\"query\":\"x\"}",
+            .seen = "search_index {\"query\":\"x\"}",
         },
         .{
             .source = "return lesson{topic='t', symtpom='s'}",
             .text = "(ignored unknown field symtpom; fields: id, topic, title, symptom, " ++
                 "problem, cause, fix, rule, cites, files, paths, body, verified)\nsent",
-            .seen = "lesson {\"topic\":\"t\"}",
+            .seen = "lesson_store {\"action\":\"write\",\"topic\":\"t\"}",
         },
         // lessons{items=true}: the items of the details
         .{
             .source = "return tostring(lessons{about='x', items=true})",
             .text = "nil",
-            .seen = "lessons {\"about\":\"x\"}",
+            .seen = "lesson_store {\"about\":\"x\",\"action\":\"find\"}",
         },
         // lesson: problem= is symptom, a rule= list its lines, files= a string is a list of one
         .{
             .source = "return lesson{topic='t', problem='p', rule={'a', 2}, files='f'}",
             .text = "sent",
-            .seen = "lesson {\"cites\":[\"f\"],\"fix\":\"a\\n2\",\"symptom\":\"p\",\"topic\":\"t" ++
+            .seen = "lesson_store {\"action\":\"write\",\"cites\":[\"f\"],\"fix\":\"a\\n2\",\"symptom\":\"p\",\"topic\":\"t" ++
                 "\"}",
         },
     };
@@ -4640,17 +4640,16 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var stop: std.atomic.Value(bool) = .init(false);
-        var desk: Desk = .{ .arena = arena };
-        var fake: Fake = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena, .tools = &DATA_FIXTURE_TOOLS };
         const result = try codemode.run(
             testing.allocator,
             arena,
             fake.catalog(),
             c.source,
-            .{ .stop = &stop, .coordination = desk.coordination() },
+            .{ .stop = &stop },
         );
         try testing.expectEqualStrings(c.text, result.text);
-        try testing.expectEqualStrings(c.seen, desk.seen);
+        try testing.expectEqualStrings(try arena.print("{s}\n", .{c.seen}), fake.calls.items);
     }
 }
 

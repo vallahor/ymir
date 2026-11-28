@@ -64,12 +64,16 @@ const TOOL_NAMES = [_][]const u8{
     "plan",
     "msg",
     "worker",
+    "worker_look",
     "claim",
     "check",
     "lsp",
     "decisions",
     "proc_stack",
     "git_state",
+    "code_outline",
+    "search_index",
+    "lesson_store",
 };
 
 fn effect_of(name: []const u8) catalog_module.Effect {
@@ -172,9 +176,10 @@ const Fake = struct {
 /// answer depends on the helper and the argument text.
 const Desk = struct {
     fake: *Fake,
+    native_wait: bool = false,
 
     fn coordination(desk: *Desk) helpers.Coordination {
-        return .{ .context = desk, .call = call };
+        return .{ .context = desk, .call = call, .native_wait = desk.native_wait };
     }
 
     fn call(
@@ -504,18 +509,6 @@ fn answer(
     files: ?std.json.Value,
 ) Allocator.Error!Result {
     const eql = std.mem.eql;
-    if (eql(u8, name, "proc_stack")) {
-        // No pid of the golden is a process of this test.
-        const colon = std.mem.findScalar(u8, args, ':') orelse 0;
-        const pid = std.mem.trimEnd(u8, args[colon + 1 ..], "}");
-        return .{
-            .text = try arena.print(
-                "stacks: pid {s} is not a running process this agent started",
-                .{pid},
-            ),
-            .failed = true,
-        };
-    }
     if (eql(u8, name, "bash") and has(args, "\"fail\"")) return .{
         .text = "bash failed",
         .failed = true,
@@ -653,10 +646,8 @@ fn answer(
             "},{\"path\":\"a.odin\",\"line\":20,\"col\":1,\"text\":\"three\"}],\"truncated\":tru" ++
             "e}" else "",
     };
-    if (eql(u8, name, "grep") and structured and has(args, "\"pattern\":\"\\\\b")) return refs_grep(
-        arena,
-        args,
-    );
+    if (std.meta.stringToEnum(enum { code_outline }, name) != null and has(args, "\"refs\""))
+        return outline_refs(arena, args, number);
     if (eql(u8, name, "grep") and has(args, "hit")) return .{
         .text = "a.odin:12:x\n7: y\n:3:z\nb:c:9:w\n99999999999999999999:q",
         .details_json = if (!structured) "" else if (has(args, "\"expand\":\"definition\""))
@@ -690,13 +681,18 @@ fn answer(
     if (eql(u8, name, "claim") and has(args, "busy")) return .{
         .text = "busy: a.odin held by w1\nother\r\nbusy: b.odin held by w2\n",
     };
+    if (eql(u8, name, "claim") and has(args, ".txt")) return .{
+        .text = "claimed",
+        .details_json = "{\"outcome\":\"Granted\"}",
+    };
     if (control(name, args)) |r| return r;
     if (eql(u8, name, "grep") and structured) return .{
         .text = try arena.print("grep result {d}: {s}\nline two", .{ number, args }),
         .details_json = "{\"items\":[],\"truncated\":false}",
     };
-    // The host tool git_state answers with JSON, as its text.
-    if (eql(u8, name, "git_state")) return .{
+    // Reference: native_eval_test.odin:55. These receivers answer with JSON text.
+    const JsonReceiver = enum { git_state, code_outline, search_index, lesson_store };
+    if (std.meta.stringToEnum(JsonReceiver, name) != null) return .{
         .text = try arena.print("{{\"text\":\"{s} result {d}\",\"args\":{s},\"items\":[1,2]}}", .{
             name, number, args,
         }),
@@ -704,40 +700,18 @@ fn answer(
     return .{ .text = try arena.print("{s} result {d}: {s}\nline two", .{ name, number, args }) };
 }
 
-/// A word grep of refs: the definition of the name, a call and a use, in two files.
-fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
-    const Args = struct { pattern: []const u8 };
-    const parsed = std.json.parseFromSliceLeaky(
-        Args,
-        arena,
-        args,
-        .{ .ignore_unknown_fields = true },
-    ) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => Args{ .pattern = "\\bx\\b" },
-    };
-    const word = parsed.pattern[2 .. parsed.pattern.len - 2];
-    if (std.mem.eql(u8, word, "foo")) return .{
-        .text = "",
-        .details_json = "{\"items\":[],\"truncated\":false}",
-    };
-    return .{
-        .text = try arena.print(
-            "a.odin:3:{0s} :: proc() {{  [in {0s} 3-8]\nb.odin:5:  {0s}(1)\na.odin:9:x := {0s}  " ++
-                "[in other 9-12]",
-            .{word},
-        ),
-        .details_json = try arena.print(
-            "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"col\":1,\"kind\":\"definition\"," ++
-                "\"text\":\"{0s} :: proc() {{\"}}," ++
-                "{{\"path\":\"b.odin\",\"line\":5,\"col\":3,\"kind\":\"call\"," ++
-                "\"text\":\"{0s}(1)\"}}," ++
-                "{{\"path\":\"a.odin\",\"line\":9,\"col\":6,\"kind\":\"use\"," ++
-                "\"text\":\"x := {0s}\",\"symbol\":\"other\"}}]," ++
-                "\"reference_files\":2,\"candidate_files\":2,\"truncated\":false}}",
-            .{word},
-        ),
-    };
+/// Reference: native_eval_test.odin:50–53. The fake receives the name and candidate paths.
+fn outline_refs(arena: Allocator, args: []const u8, number: usize) Allocator.Error!Result {
+    const mixed = if (has(args, "mixed"))
+        ",{\"path\":\"c.py\",\"line\":1,\"kind\":\"use\"}"
+    else
+        "";
+    return .{ .text = try arena.print(
+        "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"kind\":\"definition\"}}," ++
+            "{{\"path\":\"b.odin\",\"line\":5,\"kind\":\"call\"}}," ++
+            "{{\"path\":\"a.odin\",\"line\":9,\"kind\":\"use\"}}{s}],\"text\":\"outline {d}\"}}",
+        .{ mixed, number },
+    ) };
 }
 
 /// The exact bytes a raw read (`raw=true`) gives, by path.
@@ -760,7 +734,6 @@ const FILES_FAILED = [_]struct { []const u8, []const u8 }{
     .{ "gone", "gone.txt: no such file" },
     .{ "e.txt", "e.txt: read failed" },
     .{ "missing", "missing: no such file" },
-    .{ "[exit 0 · 3 ms]", "no such file" },
 };
 
 /// The lines of one raw page of the fake: small, so a case reads more than one page.
@@ -774,6 +747,7 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
         path: []const u8 = "",
         offset: ?u64 = null,
         byte: ?u64 = null,
+        limit: ?u32 = null,
         whole: bool = false,
     };
     const parsed = std.json.parseFromSliceLeaky(
@@ -789,16 +763,24 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
     if (std.mem.eql(u8, path, "e.txt") and parsed.offset == 1) {
         return .{
             .text = "e1\n",
-            .details_json = "{\"path\":\"e.txt\",\"content\":\"e1\\n\",\"next\":2,\"next_byte\":3}",
+            .details_json = "{\"path\":\"e.txt\",\"content\":\"q\",\"next\":2,\"next_byte\":5}",
         };
     }
     for (FILES_FAILED) |f| {
         if (has(path, f[0])) return .{ .text = f[1], .failed = true };
     }
-    if (std.mem.eql(u8, path, "bad.txt")) return .{ .text = "zzz\nq" };
+    if (has(path, "[exit ") or std.mem.eql(u8, path, "bad.txt")) return .{ .text = "zzz\nq" };
+    // reference: src/native_eval/native_eval_test.odin:78
+    if (!parsed.whole and std.mem.eql(u8, path, "a.txt") and parsed.offset == null) return .{
+        .text = "1 0 10 99\n",
+        .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":0,\"total\":10,\"lines\":[]}",
+    };
     var content: []const u8 = FILE_DEFAULT;
-    for (FILES) |f| {
-        if (std.mem.eql(u8, path, f[0])) content = f[1];
+    // The line-page fixture and the replacement fixture use different content for a.txt.
+    if (!parsed.whole or !std.mem.eql(u8, path, "a.txt")) {
+        for (FILES) |f| {
+            if (std.mem.eql(u8, path, f[0])) content = f[1];
+        }
     }
     if (files) |own| {
         if (own.object.get(path)) |c| content = c.string;
@@ -807,7 +789,19 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
         const from = @min(parsed.byte orelse 0, content.len);
         return .{ .text = try arena.print("{d}\n{s}", .{ content.len, content[from..] }) };
     }
-    if (parsed.offset) |offset| return page(arena, path, content, offset, parsed.byte orelse 0);
+    if (parsed.offset) |offset| {
+        // reference: src/native_eval/native_eval_test.odin:102
+        if (std.mem.eql(u8, path, "l.txt")) return if (offset == 1) .{
+            .text = "x\r\ny",
+            .details_json = "{\"content\":\"x\\r\\ny\",\"next\":3,\"next_byte\":9}",
+        } else .{ .text = "z", .details_json = "{\"content\":\"z\"}" };
+        if (std.mem.eql(u8, path, "j.jsonl")) return if (offset == 1) .{
+            .text = "{\"a\":1}\n \t\r\n[2,3]",
+            .details_json = "{\"content\":\"{\\\"a\\\":1}\\n \\t\\r\\n[2,3]\"," ++
+                "\"next\":4,\"next_byte\":20}",
+        } else .{ .text = "not json", .details_json = "{\"content\":\"not json\"}" };
+        return page(arena, path, content, offset, parsed.byte orelse 0, parsed.limit);
+    }
     const details = std.json.Stringify.valueAlloc(
         arena,
         .{ .path = path, .content = content },
@@ -823,6 +817,7 @@ fn page(
     content: []const u8,
     first: u64,
     byte: u64,
+    limit: ?u32,
 ) Allocator.Error!Result {
     var start: usize = @min(byte, content.len);
     if (byte == 0) {
@@ -832,16 +827,29 @@ fn page(
         }
     }
     var end = start;
-    for (0..PAGE_LINES) |_| {
+    const span = byte == 0 and limit != null and limit.? <= 400;
+    const page_lines = if (span) @min(limit.?, 5) else PAGE_LINES;
+    var kept: u64 = 0;
+    for (0..page_lines) |_| {
         if (end >= content.len) break;
         end = if (std.mem.findScalarPos(u8, content, end, '\n')) |e| e + 1 else content.len;
+        kept += 1;
     }
     const more = end < content.len;
-    const Page = struct { path: []const u8, content: []const u8, next: ?u64, next_byte: ?usize };
+    const Page = struct {
+        path: []const u8,
+        content: []const u8,
+        last: u64,
+        total: ?u64,
+        next: ?u64,
+        next_byte: ?usize,
+    };
     const fields: Page = .{
         .path = path,
         .content = content[start..end],
-        .next = if (more) first + PAGE_LINES else null,
+        .last = first + kept - 1,
+        .total = if (span) std.mem.count(u8, content, "\n") else null,
+        .next = if (more) first + kept else null,
         .next_byte = if (more) end else null,
     };
     const details = std.json.Stringify.valueAlloc(
@@ -875,6 +883,9 @@ fn control(name: []const u8, args: []const u8) ?Result {
         .text = "w1 · ended\n\nthe report\nline 2",
         .details_json = "{\"run\":\"yw_r1\",\"state\":\"ended\",\"phase\":\"done\",\"reason\":\"" ++
             "pass\",\"next\":\"review\",\"since\":9,\"verdict\":\"approve\",\"verdict_by\":\"rv\"}",
+    };
+    if (eql(u8, name, "worker_look") and has(args, "\"action\":\"result\"")) return .{
+        .text = "{\"result\":{\"status\":\"pass\",\"summary\":\"s\"}}",
     };
     if (eql(u8, name, "worker") and has(args, "\"action\":\"list\"") and has(
         args,
@@ -924,7 +935,7 @@ fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
         const o = item.object;
         const name = o.get("name").?.string;
         const nested = if (o.get("nested")) |n| n.bool else true;
-        const reason = if (o.get("reason")) |r| r.string else "not admitted";
+        const reason = if (o.get("reason")) |r| r.string else "";
         tool.* = .{
             .name = name,
             .description = if (o.get("description")) |d| d.string else "",
@@ -978,6 +989,17 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
     return writer.buffered();
 }
 
+// reference: src/native_eval/native_eval_test.odin:192
+// Rows 9–10: src/native_eval/native_eval_test.odin:836.
+// Rows 23, 28, 36: src/native_eval/native_eval_test.odin:342.
+// Row 27: src/native_eval/native_eval_test.odin:314.
+// Row 31: src/native_eval/native_eval_test.odin:629.
+// Row 37: src/native_eval/native_eval_test.odin:795.
+// Row 42: src/native_eval/native_eval_test.odin:880.
+// Row 43: src/native_eval/native_eval_test.odin:520.
+// Row 49: src/native_eval/native_eval_test.odin:362.
+// Row 52: src/native_eval/native_eval_test.odin:909.
+// Row 54: src/native_eval/native_eval_test.odin:382.
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
     var want_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;
@@ -997,15 +1019,19 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             line,
             .{ .ignore_unknown_fields = true },
         );
-        var fake: Fake = .{
-            .arena = arena,
-            .tools = try tools_of(arena, row.catalog),
-            .files = row.files,
+        // These signature cases have no catalog entries to describe.
+        const tools: []const Tool = switch (number) {
+            18 => &.{}, // reference: src/native_eval/native_eval_test.odin:313
+            56 => &.{}, // reference: src/native_eval/native_eval_test.odin:893
+            else => try tools_of(arena, row.catalog),
         };
+        var fake: Fake = .{ .arena = arena, .tools = tools, .files = row.files };
         fake.process = number >= 57 and number <= 59;
         // The host of process_test.odin also has the tool test_run.
         if (fake.process) fake.tools = try with_test_run(arena, fake.tools);
-        var desk: Desk = .{ .fake = &fake };
+        // With a ready coordinator the wait alias calls the catalog mail tool.
+        // reference: src/native_eval/native_eval_test.odin:377
+        var desk: Desk = .{ .fake = &fake, .native_wait = number == 34 or number == 52 };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(
             testing.allocator,
@@ -1052,6 +1078,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
     try testing.expectEqual(number, passed);
 }
 
+// reference: src/native_eval/native_eval_test.odin:308
 test "codemode vm_golden: an uncaught replace_all read error names the script line" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1068,7 +1095,10 @@ test "codemode vm_golden: an uncaught replace_all read error names the script li
         result.text,
         "[string \"codemode\"]:2: replace_all: gone.txt: no such file",
     ));
-    try testing.expectEqualStrings("read {\"path\":\"gone.txt\",\"raw\":true}\n", fake.calls.items);
+    try testing.expectEqualStrings(
+        "read {\"byte\":0,\"path\":\"gone.txt\",\"whole\":true}\n",
+        fake.calls.items,
+    );
 }
 
 test "codemode vm_golden: a missing helper fails the comparison" {

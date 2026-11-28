@@ -426,6 +426,19 @@ fn defs_entry(
     return tree_finder.line.finder().defs(arena, path, data);
 }
 
+/// The definitions captured by a grammar, without the line finder's guesses.
+pub fn outline_defs(
+    source_finder: Finder,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+) Allocator.Error!?[]const Def {
+    if (source_finder.vtable != &VTABLE) return null;
+    const owner: *TreeFinder = @ptrCast(@alignCast(source_finder.context));
+    const grammar = owner.grammar_of(path) orelse return null;
+    return owner.defs_watched(arena, grammar, data, null, true);
+}
+
 fn defs_with_metadata_entry(
     context: *anyopaque,
     arena: Allocator,

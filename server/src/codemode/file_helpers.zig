@@ -73,6 +73,8 @@ pub const Files = struct {
             pattern: []const u8,
             limit: u32,
         ) Failure!Found,
+        /// Claim the batch before the first write; "": granted.
+        claim: ?*const fn (context: *anyopaque, arena: Allocator, paths: []const []const u8) Failure![]const u8 = null,
         /// "": written; else why not.
         write: *const fn (
             context: *anyopaque,
@@ -870,6 +872,10 @@ pub fn replace_all(arena: Allocator, files: Files, args: JsonValue) Failure!Outc
     if (!dry and changed.items.len > 0) {
         const names = try arena.alloc([]const u8, changed.items.len);
         for (changed.items, names) |f, *name| name.* = f.path;
+        if (files.vtable.claim) |claim| {
+            const why = try claim(files.context, arena, names);
+            if (why.len > 0) return fail(arena, "replace_all: {s}\nNo file was written.", .{why});
+        }
         if (try write_all(
             arena,
             files,
@@ -1111,6 +1117,7 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
             .{read.err},
         );
         read_count += 1;
+        // Offsets and line endings belong to the whole input, not a page of its text.
         const original = read.content;
         if (original.len + extra > TEXT_MAX) {
             try big.append(arena, path);

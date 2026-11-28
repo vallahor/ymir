@@ -237,7 +237,7 @@ pub const SessionCatalog = struct {
                 .check = scout_read_refusal,
             } else null,
         };
-        session.harness_view = try .init(gpa, inputs.harness.tool_catalog());
+        session.harness_view = try .init(gpa, inputs.harness.script_catalog());
         errdefer session.harness_view.deinit(gpa);
         session.harness_view.set_outcome(inputs.outcome);
         session.scout_catalog = try .init(gpa, session.harness_view.catalog(), &session.scout);
@@ -4529,6 +4529,113 @@ test "codemode reference: a public read ignores the raw field" {
     );
 }
 
+// reference: src/native_eval/native_eval_test.odin:376 and src/native_eval/structured.odin:61
+test "codemode reference: a default raw page does not limit an edit" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const page_lines = @import("../harness/files.zig").READ_LINES_MAX;
+    const prefix = try arena.alloc(u8, 3 * page_lines);
+    for (0..page_lines) |index| @memcpy(prefix[index * 3 ..][0..3], "x\r\n");
+    const original = try arena.print("{s}old\r\nend", .{prefix});
+    try project.write("fixture.txt", original);
+    try project.start();
+    defer project.session.deinit();
+
+    const page = try project.run("cm-read-raw", "local r=tools.read(" ++
+        "{path='fixture.txt'},{structured=true}); " ++
+        "return table.concat({r.first,r.last,#r.lines,r.next,r.lines[1],r.lines[#r.lines]}," ++
+        "'\\n')", true);
+    try testing.expect(!page.is_error);
+    try testing.expectEqualStrings(try arena.print("1\n{d}\n{d}\n{d}\nx\nx", .{
+        page_lines, page_lines, page_lines + 1,
+    }), page.text);
+
+    const edited = try project.run("cm-edit-whole", "return edit_files{" ++
+        "paths={'fixture.txt'},steps={{find='old',with='new'}},expect=1}", true);
+    try testing.expect(!edited.is_error);
+    try testing.expectEqualStrings(
+        try arena.print("{s}new\r\nend", .{prefix}),
+        try project.read("fixture.txt"),
+    );
+}
+
+// reference: src/native_eval/native_eval_test.odin:352 and src/native_eval/structured.odin:284
+test "codemode reference: structured grep adds the enclosing definition" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("main.c", "int target(void) {\n    return 0;\n}\n");
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.run("cm-grep-outline", "local r=tools.grep(" ++
+        "{pattern='return',path='main.c',literal=true,expand='definition'}," ++
+        "{structured=true}); local it=r.items[1]; " ++
+        "return table.concat({it.symbol,it.last,it.def.name,it.def.first,it.def.last," ++
+        "r.paths[1]},'\\n')", true);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("target\n3\ntarget\n1\n3\nmain.c", result.text);
+}
+
+// reference: src/agent_core/code_outline_test.odin:47
+test "codemode reference: code_outline classifies hits and names their enclosing declarations" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.odin", "package a\n\n// helper doubles n.\n" ++
+        "helper :: proc(n: int) -> int {\n\treturn n * 2\n}\n\nuse :: proc() {\n" ++
+        "\tx := helper(3) // helper here\n\t_ = x\n}\n");
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.run("cm-outline", "return tools.code_outline{items={" ++
+        "{path='a.odin',line=4,col=1},{path='a.odin',line=9,col=7}," ++
+        "{path='a.odin',line=9,col=20},{path='a.odin',line=3,col=4}," ++
+        "{path='missing.odin',line=1,col=1},{path='a.odin',line=99,col=1}}}", true);
+    try testing.expectEqualStrings(
+        "[{\"kind\":\"definition\",\"symbol\":\"helper\",\"symbol_kind\":\"function\"," ++
+            "\"first\":4,\"last\":6},{\"kind\":\"call\",\"symbol\":\"use\"," ++
+            "\"symbol_kind\":\"function\",\"first\":8,\"last\":11},{\"kind\":\"comment\"," ++
+            "\"symbol\":\"use\",\"symbol_kind\":\"function\",\"first\":8,\"last\":11}," ++
+            "{\"kind\":\"comment\"},{},{}]",
+        result.text,
+    );
+    try testing.expect(!result.is_error);
+    for (project.session.tools().schemas()) |schema| {
+        try testing.expect(!std.mem.eql(u8, schema.name, "code_outline"));
+    }
+    try project.write("../home/.ssh/private.txt", "fixture marker\n");
+    const denied = try project.run("cm-outline-denied", "return tools.code_outline{" ++
+        "where={text='fixture',hits={{path='../home/.ssh/private.txt',line=1}}}}", true);
+    try testing.expect(!denied.is_error);
+    try testing.expectEqualStrings(
+        "{\"items\":[],\"outside\":[],\"text\":\"where \\\"fixture\\\": " ++
+            "0 hits in 0 definitions (tree-sitter)\"}",
+        denied.text,
+    );
+}
+
+// reference: src/agent_core/code_outline.odin:28
+test "codemode reference: code_outline refuses missing arguments in dispatch order" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.start();
+    defer project.session.deinit();
+    for ([_][2][]const u8{
+        .{ "{refs={}, where={}, items={}}", "code_outline: refs needs a name" },
+        .{ "{items=false}", "code_outline: items must be an array of {path, line, col}" },
+    }) |example| {
+        const script = try project.memory.allocator().print(
+            "local ok, why = pcall(tools.code_outline, {s}); assert(not ok); return why",
+            .{example[0]},
+        );
+        const result = try project.run("cm-outline-refusal", script, true);
+        try testing.expectEqualStrings(example[1], result.text);
+        try testing.expect(!result.is_error);
+    }
+}
+
 // reference: src/agent_core/code_outline_test.odin:62
 test "codemode reference: refs counts identifier uses and reports unsearched files" {
     var project: ReferenceProject = undefined;
@@ -4552,6 +4659,12 @@ test "codemode reference: refs counts identifier uses and reports unsearched fil
         "#src/a.odin:7:7 use use",
         "#6 definition src/notes.txt files=3",
     }) |want| try reference_success(result, want);
+    const receiver = try project.run("cm-refs-receiver", "local r=json.decode(" ++
+        "tools.code_outline{refs={name='helper',paths={'src/a.odin','src/b.py'," ++
+        "'src/c.ts','src/notes.txt'}}}); return r.text", true);
+    try reference_success(receiver, "refs of helper (tree-sitter, by name): 6 in 3 of 4 files");
+    try reference_success(receiver, "src/a.odin:6:2 use in use: helper() // helper");
+    try reference_success(receiver, "reference scan unavailable, not searched: src/notes.txt");
     const notes_script = "text(refs{name=\"helper\", path=\"src/notes.txt\"})";
     const notes = try project.run("cm-refs", notes_script, true);
     try reference_success(notes, "reference scan unavailable, not searched: src/notes.txt");
@@ -4595,6 +4708,13 @@ test "codemode reference: where groups hits and rejects a literal before calls r
         "#src/b.py Store.load method 2-3 3",
         "#outside 3",
     }) |want| try reference_success(grouped, want);
+    const receiver = try project.run("cm-where-receiver", "local r=json.decode(" ++
+        "tools.code_outline{where={text='no such file',hits={{path='src/a.odin',line=5}," ++
+        "{path='src/b.py',line=3},{path='src/notes.txt',line=1}}}}); return r.text", true);
+    try reference_success(receiver, "where \"no such file\": " ++
+        "3 hits in 2 definitions (tree-sitter), 1 outside any\n");
+    try reference_success(receiver, "Store.load (method) src/b.py:2-3\n  hits at line 3\n");
+    try reference_success(receiver, "outside any definition:\nsrc/notes.txt:1: no such file");
     const cap_script = "text(where{text=\"o\", path=\"src\", max=1})";
     const capped = try project.run("cm-where", cap_script, true);
     try reference_success(capped, "more definitions (max= or path= narrows");

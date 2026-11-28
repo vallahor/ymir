@@ -84,10 +84,14 @@ const Fake = struct {
         const call = try fake.gpa.print("{s} {s}", .{ name, args_json });
         errdefer fake.gpa.free(call);
         try fake.calls.append(fake.gpa, call);
-        const failed = std.mem.find(u8, args_json, "\"fail\":true") != null or stop.load(.acquire);
         const target: catalog_module.CallName = .decode(name);
         const is_read = target == .builtin and target.builtin == .read;
         const whole_read = is_read and std.mem.find(u8, args_json, "\"whole\":true") != null;
+        // Raw reads fail on a missing file, not on a synthetic argument stripped by the sender.
+        const missing_read = is_read and
+            std.mem.find(u8, args_json, "\"path\":\"gone.txt\"") != null;
+        const failed = std.mem.find(u8, args_json, "\"fail\":true") != null or
+            stop.load(.acquire) or missing_read;
         const raw_read = is_read and std.mem.find(
             u8,
             args_json,
@@ -99,6 +103,8 @@ const Fake = struct {
             completion
         else if (failed)
             "{\"exit\":1}"
+        else if (raw_read and std.mem.find(u8, args_json, "lines.txt") != null)
+            "{\"path\":\"lines.txt\",\"content\":\"one\\ntwo\\n\"}"
         else if (raw_read)
             "{\"path\":\"a.txt\",\"content\":\"old x\\n\"}"
         else if (std.mem.eql(u8, name, "find"))
@@ -115,11 +121,23 @@ const Fake = struct {
             "{\"items\":[1,2,3],\"truncated\":false}"
         else
             "{\"n\":1}";
-        const text = try fake.gpa.dupe(u8, if (whole_read and !failed) "6\nold x\n" else call);
+        const text = try fake.gpa.dupe(u8, if (failed)
+            call
+        else if (whole_read)
+            "6\nold x\n"
+        else if (raw_read)
+            if (structured) "1 1 1 6\nold x\n" else "old x\n"
+        else if (structured and target == .builtin and target.builtin == .grep and
+            std.mem.find(u8, args_json, "\"list\":true") != null)
+            "1:x\n2:x\n3:x"
+        else
+            call);
         errdefer fake.gpa.free(text);
         const id: CallId = @fromBackingInt(@intCast(fake.pending.items.len));
-        const wire = if (structured and std.mem.eql(u8, name, "grep"))
+        const wire = if (structured and target == .builtin and target.builtin == .grep)
             "{\"search\":\"rg\"}"
+        else if (structured and raw_read and !failed)
+            "{\"n\":1}"
         else
             "";
         try fake.pending.append(
@@ -418,6 +436,7 @@ test "codemode: a call returns its text, the args drop expect, prints come first
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"calls\":1") != null);
 }
 
+// reference: src/native_eval/native_eval_test.odin:382
 test "codemode recent text: data fields of a plain result call its tool again as data" {
     var r: Run = .init();
     defer r.deinit();
@@ -433,9 +452,9 @@ test "codemode recent text: data fields of a plain result call its tool again as
         \\text(b.text == b and "same" or "other")
     , r.opts());
     try testing.expectEqual(7, r.fake.calls.items.len);
-    try testing.expectEqualStrings("read {\"path\":\"lines.txt\"}", r.fake.calls.items[1]);
+    try testing.expectEqualStrings("read {\"path\":\"lines.txt\",\"raw\":true}", r.fake.calls.items[1]);
     try testing.expectEqualStrings("grep {\"pattern\":\"x\"}", r.fake.calls.items[4]);
-    try testing.expectEqualStrings("read {\"path\":\"lines.txt\"}", r.fake.calls.items[3]);
+    try testing.expectEqualStrings("read {\"path\":\"lines.txt\",\"raw\":true}", r.fake.calls.items[3]);
     try testing.expectEqualStrings("bash {\"command\":\"x\"}", r.fake.calls.items[6]);
     const want = "two 2\nread {\"path\":\"lines.txt\"}\n3\n0 true bash {\"command\":\"x\"}\nsame";
     try testing.expectEqualStrings(want, r.result.text[0..@min(want.len, r.result.text.len)]);
@@ -1009,7 +1028,7 @@ test "codemode: a failed structured call raises its tool error; a structured bas
     try r.go(
         \\local b = tools.bash({command="t", fail=true}, {structured=true})
         \\print(b.exit)
-        \\local g = tools.read({path="x", fail=true}, {structured=true})
+        \\local g = tools.read({path="gone.txt"}, {structured=true})
         \\print("not reached", g)
     , r.opts());
     errdefer std.debug.print("{s}\n", .{r.result.text});
@@ -1083,7 +1102,7 @@ test "codemode: failed calls include the note for an ignored field" {
         \\local ok, err = pcall(tools.read, {path="x", fail=true, colour="red"})
         \\assert(not ok)
         \\print(err)
-        \\tools.read({path="y", fail=true, colour="blue"}, {structured=true})
+        \\tools.read({path="gone.txt", fail=true, colour="blue"}, {structured=true})
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
@@ -1091,9 +1110,9 @@ test "codemode: failed calls include the note for an ignored field" {
         \\(ignored unknown field colour; fields: fail, path)
         \\
         \\[tool error: read]
-        \\read {"fail":true,"path":"y"}
+        \\read {"path":"gone.txt","raw":true}
         \\(ignored unknown field colour; fields: fail, path)
-        \\summary: call 2 failed (line 4): read y; 0 ok; 0 not run
+        \\summary: call 2 failed (line 4): read gone.txt; 0 ok; 0 not run
         \\calls[1]{n,status,tool,arg:raw}:
         \\  1,failed,read,x
     , r.result.text);
@@ -1531,8 +1550,8 @@ test "codemode: a structured grep's item shows the wire details, the script its 
     try r.go("local g = tools.grep({pattern='x'}, {structured=true})\ntext(#g.items)", o);
     try testing.expectEqualStrings("3", r.result.text);
     try testing.expectEqualStrings(
-        "start 1 grep {\"pattern\":\"x\"}\n" ++
-            "end 1 grep {\"pattern\":\"x\"} [{\"search\":\"rg\"}]\n",
+        "start 1 grep {\"expand\":\"none\",\"limit\":5000,\"list\":true,\"pattern\":\"x\"}\n" ++
+            "end 1 1:x\n2:x\n3:x [{\"search\":\"rg\"}]\n",
         observed.lines.items,
     );
 }
@@ -2107,13 +2126,20 @@ test "codemode: replace_all finds, reads raw and writes through the catalog; rea
     try testing.expectEqualStrings("1 a.txt true\n\n[returned]\nold x\n", r.result.text);
     try testing.expectEqual(@as(usize, 4), r.fake.calls.items.len);
     try testing.expectEqualStrings(
-        "find {\"pattern\":\"*.txt\",\"limit\":10000}",
+        "find {\"limit\":10000,\"pattern\":\"*.txt\"}",
         r.fake.calls.items[0],
     );
-    try testing.expectEqualStrings("read {\"path\":\"a.txt\",\"raw\":true}", r.fake.calls.items[1]);
     try testing.expectEqualStrings(
-        "write {\"path\":\"a.txt\",\"content\":\"new x\\n\"}",
+        "read {\"byte\":0,\"path\":\"a.txt\",\"whole\":true}",
+        r.fake.calls.items[1],
+    );
+    try testing.expectEqualStrings(
+        "write {\"content\":\"new x\\n\",\"path\":\"a.txt\"}",
         r.fake.calls.items[2],
+    );
+    try testing.expectEqualStrings(
+        "read {\"byte\":0,\"bytes\":true,\"path\":\"a.txt\",\"whole\":true}",
+        r.fake.calls.items[3],
     );
     try r.go("text(select(2, pcall(replace_all, {expect='1'})))", r.opts());
     try testing.expectEqualStrings(
@@ -2327,7 +2353,8 @@ test "codemode stream on: the calls that ran while the arguments streamed reach 
     try testing.expect(result.nested[0].structured);
     try testing.expect(!result.nested[1].structured);
     try testing.expectEqualStrings(
-        "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} [{\"n\":1}]\n" ++
+        "start 1 read {\"path\":\"a\",\"raw\":true}\n" ++
+            "end 1 1 1 1 6\nold x\n [{\"n\":1}]\n" ++
             "start 2 write {\"content\":\"x\",\"path\":\"b.txt\"}\n" ++
             "end 2 write {\"content\":\"x\",\"path\":\"b.txt\"} [{\"n\":1}]\n",
         observed.lines.items,

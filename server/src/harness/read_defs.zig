@@ -159,7 +159,7 @@ pub fn wanted(args: Args) bool {
 }
 
 /// The definitions of `defs` (in line order) with their parents and depths.
-fn entries_of(
+pub fn entries_of(
     arena: Allocator,
     shown: []const u8,
     defs: []const Def,
