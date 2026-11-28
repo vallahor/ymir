@@ -3852,3 +3852,89 @@ test "scout reference: listings page to fit" {
     try expect_contains(second.text, paths[rows].path[4..]);
     try testing.expect(!has_text(second.text, paths[rows - 1].path[4..]));
 }
+// reference: src/harness/scout_render_test.odin:78
+test "scout reference: render the symbol screenshot" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const checkout = "/Users/vallahor/projects/odin/ymir/.ymir/local/worktrees/yw_5d305c09e8fdf3c8";
+    const native_path = checkout ++ "/src/codemode/lua_precheck.odin";
+    const result_id = "scout:d1966f4c-0297-43ae-83d2-10d096dac06e:1";
+    const target_id = result_id ++ ":t1";
+    const screenshot = "{\"queries\":[{\"id\":\"run\",\"op\":\"symbols\"," ++
+        "\"status\":\"no_match\",\"partial\":false,\"groups\":[]}," ++
+        "{\"id\":\"precheck\",\"op\":\"symbols\",\"status\":\"ok\",\"partial\":false," ++
+        "\"groups\":[{\"path\":\"" ++ native_path ++ "\",\"symbols\":[{\"path\":\"" ++
+        native_path ++ "\",\"kind\":\"function\",\"name\":\"lua_precheck\"," ++
+        "\"first\":463,\"last\":584}]}]}]," ++
+        "\"retention\":{\"status\":\"available\",\"result_id\":\"" ++ result_id ++
+        "\",\"targets\":[{\"id\":\"" ++ target_id ++ "\",\"path\":\"" ++ native_path ++
+        "\",\"name\":\"lua_precheck\",\"first\":463,\"last\":584,\"body\":\"omitted\"}]}," ++
+        "\"usage\":{\"harness_io_bytes\":79816,\"semantic_io_reserved_bytes\":1441802," ++
+        "\"metadata_entries\":0,\"semantic_calls\":0}}";
+    const FixturePacket = struct {
+        queries: [2]struct {
+            id: []const u8,
+            op: packet_module.Op,
+            status: packet_module.Status,
+            partial: bool,
+            groups: []const struct { path: []const u8, symbols: [1]packet_module.Symbol },
+        },
+        retention: struct {
+            status: enum { available },
+            result_id: []const u8,
+            targets: [1]struct {
+                id: []const u8,
+                path: []const u8,
+                name: []const u8,
+                first: u32,
+                last: u32,
+                body: enum { omitted },
+            },
+        },
+        usage: packet_module.Usage,
+    };
+    const input = try std.json.parseFromSliceLeaky(FixturePacket, arena, screenshot, .{
+        .ignore_unknown_fields = true,
+    });
+    var packet: packet_module.Packet = .{ .usage = input.usage };
+    // Scout's typed renderer receives paths in the scan namespace, not absolute wire paths.
+    for (input.queries) |row| {
+        var result: packet_module.QueryResult = .{
+            .id = row.id,
+            .op = row.op,
+            .status = row.status,
+            .partial = row.partial,
+        };
+        for (row.groups) |entry| {
+            const path = tree_module.relative(checkout, entry.path) orelse entry.path;
+            const group = try result.group(arena, path);
+            var symbol = entry.symbols[0];
+            symbol.path = tree_module.relative(checkout, symbol.path) orelse symbol.path;
+            try group.symbols.append(arena, symbol);
+        }
+        try packet.queries.append(arena, result);
+    }
+    const target = input.retention.targets[0];
+    packet.retention = .{ .available = .{
+        .result_id = input.retention.result_id,
+        .targets = &.{.{
+            .id = target.id,
+            .path = tree_module.relative(checkout, target.path) orelse target.path,
+            .name = target.name,
+            .first = target.first,
+            .last = target.last,
+            .version = 0,
+            .body = switch (target.body) {
+                .omitted => .@"omitted; expand body",
+            },
+        }},
+    } };
+    const actual = try render.render(arena, &packet, .null);
+    const expected = "run (symbols): no_match\nprecheck (symbols): ok\n" ++
+        "  \"src/codemode/lua_precheck.odin\"[1]{lines,kind,name,target}:\n" ++
+        "    463-584,function,lua_precheck,t1\n" ++
+        "  body: tools.scout{path=\".\",expand={result_id=\"" ++ result_id ++
+        "\",targets={\"" ++ target_id ++ "\"},op=\"body\"},view=\"full\"}\n";
+    try testing.expectEqualStrings(expected, actual);
+}
