@@ -1193,13 +1193,32 @@ fn near_of(args: Args) u64 {
     return @intCast(n);
 }
 
+const EditForm = enum { text, patch, structured };
+
 pub fn edit(
     arena: std.mem.Allocator,
     context: *const Context,
     args: Args,
     structured: bool,
 ) error{OutOfMemory}!Result {
-    var result = try edit_batch(arena, context, args, structured);
+    return edit_with_form(arena, context, args, if (structured) .structured else .text);
+}
+
+pub fn edit_script(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    args: Args,
+) error{OutOfMemory}!Result {
+    return edit_with_form(arena, context, args, .patch);
+}
+
+fn edit_with_form(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    args: Args,
+    form: EditForm,
+) error{OutOfMemory}!Result {
+    var result = try edit_batch(arena, context, args, form);
     if (result.failed)
         result.text = try std.mem.concat(arena, u8, &.{ result.text, edit_match.NOTHING_WRITTEN });
     return result;
@@ -1209,7 +1228,7 @@ fn edit_batch(
     arena: std.mem.Allocator,
     context: *const Context,
     args: Args,
-    structured: bool,
+    form: EditForm,
 ) error{OutOfMemory}!Result {
     if (try write_edit_problem(arena, args, .edit)) |problem|
         return fail(arena, "invalid edit arguments: {s}", .{problem});
@@ -1339,14 +1358,20 @@ fn edit_batch(
             );
         }
     }
-    const change = if (structured) try change_patch(arena, original, content) else ChangePatch{};
-    const details = if (structured) try change_details(arena, EditDetails, .{
-        .path = shown_path,
-        .edits = count,
-        .line = first_line,
-        .patch = change.patch,
-        .patch_coarse = change.patch_coarse,
-    }) else "";
+    const change = if (form == .text) ChangePatch{} else try change_patch(arena, original, content);
+    const details = switch (form) {
+        .text => "",
+        .patch => try change_details(arena, struct { patch: []const u8 }, .{
+            .patch = change.patch orelse "",
+        }),
+        .structured => try change_details(arena, EditDetails, .{
+            .path = shown_path,
+            .edits = count,
+            .line = first_line,
+            .patch = change.patch,
+            .patch_coarse = change.patch_coarse,
+        }),
+    };
     return .{ .text = text.items, .details_json = details };
 }
 

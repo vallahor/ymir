@@ -283,7 +283,10 @@ fn run_prepared(
     var result = try switch (kind) {
         .read => files.read(arena, context, args, structured),
         .write => files.write(arena, context, args, structured),
-        .edit => files.edit(arena, context, args, structured),
+        .edit => if (options.script and structured)
+            files.edit_script(arena, context, args)
+        else
+            files.edit(arena, context, args, structured),
         .grep => files.grep(arena, context, args, structured, search),
         .find => files.find(arena, context, args, structured, search),
         .ls => files.ls(arena, context, args, structured),

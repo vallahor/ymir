@@ -3262,6 +3262,60 @@ test "codemode helpers: blame with an empty dir reads in the working directory" 
     try testing.expectEqualStrings("blame: only-here.txt is empty", result.text);
 }
 
+const WireDetails = struct { job_result_retained_peak: usize };
+
+fn wire_details(arena: std.mem.Allocator) !WireDetails {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "a\n" });
+    var clock: FakeClock = .{ .wall = 1 };
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{},
+        .spill_dir = root,
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    var view: HarnessView = try .init(gpa, harness.tool_catalog());
+    defer view.deinit(gpa);
+    const stop: std.atomic.Value(bool) = .init(false);
+    var tool: AgentTool = .{ .gpa = gpa, .io = io, .catalog = view.catalog() };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"tools.edit{path=\\\"a\\\",oldText=\\\"a\\\",newText=\\\"b\\\"}; " ++
+        "error(\\\"later failure\\\")\",\"language\":\"lua\"}";
+    _ = tools.stream(.{ .id = "c1", .name = "codemode", .args_json = args });
+    const result = tools.run(
+        arena,
+        .{ .id = "c1", .name = "codemode", .args_json = args },
+        &stop,
+    );
+    try testing.expect(result.is_error);
+    return std.json.parseFromSliceLeaky(WireDetails, arena, result.details, .{
+        .ignore_unknown_fields = true,
+    });
+}
+
+// no reference test: git grep -n 'result_peak\|patch_details(' a0301b53d -- '*_test.odin'
+// expected from: the reference binary, WIRECASE / c1 (completed result).
+test "harness codemode wire: retained result bytes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const details = try wire_details(memory.allocator());
+    try testing.expectEqual(56, details.job_result_retained_peak);
+}
+
 test "session catalog: a job argument allocation failure leaves no admitted calls" {
     const gpa = testing.allocator;
     var memory: std.heap.ArenaAllocator = .init(gpa);
