@@ -120,7 +120,7 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
                 .phase = .blocked,
                 .reason = .needs_answer,
             } else .{ .phase = .idle, .reason = .waiting_reply },
-            .worker => .{ .phase = .idle, .reason = .waiting_worker },
+            .worker, .typed => .{ .phase = .idle, .reason = .waiting_worker },
             .children => .{ .phase = .idle, .reason = .waiting_children },
             .timer => .{ .phase = .idle, .reason = .waiting_timer },
             // A limit hold waits for a resume or the limit's release: no reason of its own.

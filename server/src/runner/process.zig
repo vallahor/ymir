@@ -282,7 +282,12 @@ fn worker_prompt(
     var refusal: store.Refusal = undefined;
     var db = store.open(.project, path_z, .read_write, &refusal) catch return head;
     defer db.close();
-    const mails = worker_db.mail_take(db, arena, run_row.id, WORKER_MAIL_MAX) catch return head;
+    const order: worker_db.MailOrder = if (run_row.wait_kind == .typed) .{
+        .targets_json = run_row.wait_arg,
+        .hold_matches = run_row.wait_until > 0,
+    } else .{};
+    const mails = worker_db.mail_take_ordered(db, arena, run_row.id, WORKER_MAIL_MAX, order) catch
+        return head;
     if (mails.len == 0) return head;
     var text: std.Io.Writer.Allocating = .init(arena);
     try text.writer.writeAll(head);
@@ -1067,6 +1072,7 @@ pub fn run(
         coordination.planner_db,
         coordination.coordinator.caller.id,
     );
+    if (note_sources.workers) |*workers| workers.wait_order = true;
     if (worker_run) |run_row| if (focus_role_of(run_row.agent) != .off) {
         const state = try worker_focus(gpa, arena, run_row, if (coordinated)
             coordination.planner_db
@@ -1456,6 +1462,7 @@ pub fn run(
             try resume_note.text(arena, io, &run_row, log)
         else
             "";
+        if (coordinated) try coordination.restore_saved_wait(&run_row);
         const first_prompt = try worker_prompt(arena, root, run_row, note);
         if (run_row.resume_text.len == 0) {
             const start_context = @import("../workers/start_context.zig");
@@ -1519,6 +1526,9 @@ pub fn run(
         else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
         // A user's shell line streams its output: poll it.
         if (runner.command_runs()) timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
+        if (waits) |service| if (service.has_saved_wait()) {
+            timeout = @min(timeout orelse AGENT_POLL_NS, AGENT_POLL_NS);
+        };
         // An idle main watches its mail too: the same period.
         // A holder serves its workers' approvals while it works too.
         if (runner.oracle_wants_check() or !runner.busy() or runner.approvals != null)
@@ -1529,7 +1539,14 @@ pub fn run(
             try drain(&runner, &reader, out);
         }
         // A wake or the poll timeout: pull again; an empty pull waits again.
-        if (waits) |service| service.poll_script_wait();
+        if (waits) |service| {
+            if (runner.mail_wait_cancelled) {
+                try service.clear_saved_wait();
+                runner.mail_wait_cancelled = false;
+            }
+            service.poll_script_wait();
+            runner.holds_mail_wait = service.has_saved_wait();
+        }
         runner.agent_woke();
         try publish_grammar_notices(gpa, &runner, &session_catalog.store);
         if (runner.wants_step()) runner.step() catch |err| switch (err) {
@@ -1548,14 +1565,20 @@ pub fn run(
         try runner.reload_poll();
         try runner.find_poll();
         try runner.grammar_poll();
-        runner.oracle_check() catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return err,
-            else => {},
-        };
-        runner.mail_watch() catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return err,
-            else => {},
-        };
+        const saved_wait = if (waits) |service|
+            try supervisor_wait_poll(gpa, &runner, service)
+        else
+            false;
+        if (!saved_wait) {
+            runner.oracle_check() catch |err| switch (err) {
+                error.OutOfMemory, error.WriteFailed => return err,
+                else => {},
+            };
+            runner.mail_watch() catch |err| switch (err) {
+                error.OutOfMemory, error.WriteFailed => return err,
+                else => {},
+            };
+        }
         runner.approval_watch() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
@@ -1587,24 +1610,7 @@ fn worker_turn(
     const failed_before = runner.failed_calls;
     var sent: u32 = 0;
     try start_worker_turn(gpa, runner, session_id, prompt_text);
-    const handling_turns_max = 256;
-    for (0..handling_turns_max) |_| {
-        try drive_worker_turn(runner, loop, drift, waits, &sent, out);
-        if (runner.last_status != .completed) break;
-        const service = waits orelse break;
-        if (service.turn_wait() != null) break;
-        var memory: std.heap.ArenaAllocator = .init(gpa);
-        defer memory.deinit();
-        const arena = memory.allocator();
-        const wake = try wait_after_handling(service, runner, loop, arena) orelse break;
-        const input = try worker_prompt(arena, service.root, .{
-            .id = session_id,
-            .resume_text = wake,
-        }, "");
-        try start_worker_turn(gpa, runner, session_id, input);
-    } else if (runner.busy()) {
-        return error.WorkerWaitTurnsLimit;
-    }
+    try drive_worker_turn(runner, loop, drift, waits, &sent, out);
     // The calls of the turn's last outputs.
     runner.report_calls() catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return err,
@@ -1615,9 +1621,13 @@ fn worker_turn(
     // A call that ended in an error is a turn of the run too: the end notice counts it.
     const failed = runner.failed_calls - failed_before;
     if (failed > 0) try worker_wire.write_usage(out, .{ .calls = failed });
+    const turn_wait = if (waits) |coordination|
+        coordination.turn_wait() orelse coordination.saved_worker_wait()
+    else
+        null;
     const end: worker_wire.End = switch (runner.last_status) {
         // A wait tool ended the turn: the run sleeps until what it waits for comes.
-        .completed => if (if (waits) |coordination| coordination.turn_wait() else null) |wait| .{
+        .completed => if (turn_wait) |wait| .{
             .status = .wait,
             .text = runner.last_text.items,
             .wait = wait,
@@ -1722,27 +1732,33 @@ fn drive_worker_turn(
     }
 }
 
-fn wait_after_handling(
-    waits: *Coordination,
-    runner: *Runner,
-    loop: *Loop,
-    arena: std.mem.Allocator,
-) !?[]const u8 {
-    var events: [EVENTS_MAX]Loop.Event = undefined;
-    // The saved deadline bounds the loop. No agent turn runs until an actual wake.
-    while (true) switch (try waits.resume_script_wait(arena)) {
-        .none => return null,
-        .wake => |text| return text,
-        .pending => |left| {
-            const delay: u64 = @intCast(@min(left, @divExact(AGENT_POLL_NS, std.time.ns_per_ms)));
-            _ = try loop.wait(&events, delay * std.time.ns_per_ms);
-            try runner.reload_poll();
-            runner.approval_watch() catch |err| switch (err) {
-                error.OutOfMemory, error.WriteFailed => return err,
-                else => {},
-            };
+fn supervisor_wait_poll(gpa: std.mem.Allocator, runner: *Runner, waits: *Coordination) !bool {
+    if (runner.busy() or runner.command_runs()) return false;
+    if (runner.last_status != .completed or !waits.has_saved_wait()) {
+        try waits.clear_saved_wait();
+        return false;
+    }
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    switch (try waits.resume_script_wait(arena)) {
+        .none => return false,
+        .pending => return true,
+        .wake => |text| {
+            const mail = try worker_db.mail_take_ordered(
+                waits.db,
+                arena,
+                waits.coordinator.caller.id,
+                NoteSources.MAIL_MAX,
+                try worker_db.mail_order_get(waits.db, arena),
+            );
+            const input_text = if (mail.len == 0) text else try arena.print("{s}\n\n{s}", .{
+                text, try NoteSources.mail_delivery(arena, runner.io, mail),
+            });
+            try runner.begin_mail_turn(input_text);
+            return true;
         },
-    };
+    }
 }
 
 /// Writes the runner's last usage report as a usage line when it is new, and flushes it: the
@@ -8104,22 +8120,30 @@ const CoordinationRig = struct {
         errdefer rig.tmp.cleanup();
         rig.arena_state = .init(testing.allocator);
         errdefer rig.arena_state.deinit();
-        rig.system_clock = .init(io);
         const arena = rig.arena_state.allocator();
-        try rig.tmp.dir.createDirPath(io, "root/.ymir/local");
-        try rig.tmp.dir.createDirPath(io, "home");
-        try rig.tmp.dir.createDirPath(io, "state");
         rig.base = try paths.real_path(
             arena,
             io,
             try rig.tmp.dir.realPathFileAlloc(io, ".", arena),
         );
+        try rig.init_at(run_row);
+    }
+
+    fn init_at(rig: *CoordinationRig, run_row: WorkerRun) !void {
+        const testing = std.testing;
+        const io = testing.io;
+        const arena = rig.arena_state.allocator();
+        rig.system_clock = .init(io);
         rig.root = try std.fs.path.join(arena, &.{ rig.base, "root" });
         rig.home = try std.fs.path.join(arena, &.{ rig.base, "home" });
         rig.layout = .{
             .root = try std.fs.path.join(arena, &.{ rig.base, "state" }),
             .settings_file = "",
         };
+        const dir = std.Io.Dir.cwd();
+        try dir.createDirPath(io, try arena.print("{s}/.ymir/local", .{rig.root}));
+        try dir.createDir(io, rig.home, .default_dir);
+        try dir.createDir(io, rig.layout.root, .default_dir);
         rig.session_id = run_row.id;
         rig.bash = "";
         rig.policy = "";
@@ -9231,6 +9255,190 @@ test "typed worker wait: a named end has typed data and keeps two nested calls" 
     try testing.expectEqual(2, output.worker_calls);
     const expected = "typed end" ++ comptime trace_tail(1, "  1,wait,ok,-");
     try testing.expectEqualStrings(expected, output.text);
+}
+
+// No reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
+test "typed worker wait: the runner handles mail and sleeps until a named end" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fake = @import("../providers/fake.zig");
+    const Scheduler = @import("../workers/scheduler.zig");
+    var rig: CoordinationRig = undefined;
+    rig.arena_state = .init(gpa);
+    defer rig.arena_state.deinit();
+    const arena = rig.arena_state.allocator();
+    rig.base = try safe_root.create(arena, io, null);
+    const dir = std.Io.Dir.cwd();
+    defer dir.deleteTree(io, rig.base) catch |err| std.log.warn("wait fixture: {t}", .{err});
+    try rig.init_at(.{ .id = "yw_1", .agent = .worker });
+    defer rig.coordination.deinit();
+    const db = rig.coordination.db;
+    try safe_root.init_git(gpa, io, rig.base, rig.root);
+    const temp = try arena.print("{s}/tmp", .{rig.base});
+    try dir.createDir(io, temp, .default_dir);
+    try dir.writeFile(io, .{
+        .sub_path = try arena.print("{s}/settings.json", .{rig.layout.root}),
+        .data = "{\"sandbox\":\"off\"}",
+    });
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = rig.system_clock.clock().wall_ms() };
+    var runners: WorkerProviderRunners = .{};
+    var scheduler: Scheduler = .init(gpa, db, clock.clock(), .{
+        .runners = .{ .context = &runners, .vtable = &.{
+            .spawn = WorkerProviderRunners.spawn,
+            .kill = WorkerProviderRunners.kill,
+        } },
+        .preparer = .{ .context = &runners, .begin_fn = WorkerProviderRunners.begin },
+    });
+    defer scheduler.deinit();
+    var row: WorkerRun = .{ .worktree = false, .model = "fake/m" };
+    try row.set(gpa, "id", "yw_1");
+    try row.set(gpa, "parent", "sup:s_1");
+    try row.set(gpa, "task", "Wait for the reviewer.");
+    const index = try scheduler.start(row);
+    var reviewer: WorkerRun = .{ .worktree = false };
+    try reviewer.set(gpa, "id", "yw_review");
+    try reviewer.set(gpa, "name", "reviewer");
+    try reviewer.set(gpa, "parent", rig.session_id);
+    _ = try scheduler.start(reviewer);
+    const before_sleep = runners.spawned;
+
+    const replies: []const fake.Reply = &.{
+        .{ .script = .{
+            .tool =
+            \\local w = wait{ids={'reviewer'}, seconds=3600}
+            \\assert(w.woke and not w.matched and w.remaining_ms > 3590000, json.encode(w))
+            \\assert(#w.events == 1 and w.events[1].run == 'yw_review', json.encode(w))
+            \\return 'named mail left the park'
+            ,
+            .tool_name = "codemode",
+            .tool_arg = "code",
+        } },
+        .{ .script = .{ .text = "Handled the review mail." } },
+        .{ .script = .{ .text = "Handled the end." } },
+    };
+    var provider = try fake.Server.init(io, 0, replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var url: [64]u8 = undefined;
+    try env.put("HOME", rig.home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("TMPDIR", temp);
+    try env.put("YMIR_MODEL", "fake/m");
+    try env.put("YMIR_STATE_DIR", rig.layout.root);
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
+    try env.put("YMIR_TRUST_ROOTS", rig.root);
+    try env.put(WORKERS_DIR_ENV, try arena.print("{s}/.ymir/local", .{rig.root}));
+    const start: std.process.SpawnOptions = .{
+        .argv = &.{
+            try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+            "--run",
+            "--worker",
+            "--cwd",
+            rig.root,
+            "--session",
+            rig.session_id,
+            "--model",
+            "fake/m",
+            "--session-db",
+            try arena.print("{s}/session.db", .{rig.base}),
+        },
+        .environ_map = &env,
+        .cwd = .{ .path = rig.root },
+        .stdin = .ignore,
+        .stdout = .pipe,
+    };
+    var worker = try std.process.spawn(io, start);
+    defer worker.kill(io);
+    const opened = try read_worker_output(worker.stdout.?, "\"type\":\"active_tool\"");
+    defer gpa.free(opened);
+    const now = rig.system_clock.clock().wall_ms();
+    const text = "The reviewer asks for a clarification.";
+    _ = try worker_db.mail_send(db, .{
+        .event_kind = .message,
+        .sender = "yw_review",
+        .recipient = rig.session_id,
+        .text = text,
+    }, now);
+    const bytes = try read_worker_output(worker.stdout.?, "\"type\":\"end\"");
+    defer gpa.free(bytes);
+    try testing.expect((try worker.wait(io)).success());
+    const end = worker_wire.find_end(arena, bytes) orelse return error.NoWorkerEnd;
+    try testing.expectEqual(.wait, end.status);
+    try testing.expectEqualStrings("Handled the review mail.", end.text);
+    const waiting = end.wait orelse return error.NoWorkerWait;
+    try testing.expectEqual(.typed, waiting.kind);
+    try testing.expect(waiting.until_ms >= clock.wall + 3_600_000);
+    try testing.expect(waiting.until_ms <= now + 3_600_000);
+    try scheduler.send(.{ .turn_ended = .{ .run = index, .end = .{ .wait = waiting } } });
+    try testing.expectEqual(.sleeping, scheduler.actor.get(index).state);
+    try testing.expectEqual(waiting.until_ms, scheduler.actor.get(index).wait_until);
+    try testing.expectEqual(2, fake_served(&provider, io));
+    clock.set_wall_ms(now + 100);
+    _ = try worker_db.mail_send(db, .{
+        .event_kind = .child_end,
+        .sender = worker_db.SENDER_YMIR,
+        .recipient = rig.session_id,
+        .child_end = .{ .run = "yw_other", .status = .pass, .exit = 0 },
+    }, clock.wall);
+    try scheduler.send(.tick);
+    try scheduler.send(.tick);
+    try testing.expectEqual(.sleeping, scheduler.actor.get(index).state);
+    try testing.expectEqual(before_sleep, runners.spawned);
+    try testing.expectEqual(2, fake_served(&provider, io));
+
+    clock.set_wall_ms(now + 200);
+    _ = try worker_db.mail_send(db, .{
+        .event_kind = .child_end,
+        .sender = worker_db.SENDER_YMIR,
+        .recipient = rig.session_id,
+        .child_end = .{
+            .run = "yw_review",
+            .status = .blocked,
+            .exit = 7,
+            .tip = "abc",
+            .verdict = .changes,
+        },
+    }, clock.wall);
+    try scheduler.send(.tick);
+    try testing.expectEqual(before_sleep + 1, runners.spawned);
+    const wake = try arena.print("[ymir wake] yw_review ended\n" ++
+        "{{\"woke\":true,\"matched\":true,\"status\":\"blocked\",\"events\":[" ++
+        "{{\"kind\":\"child_end\",\"run\":\"yw_review\",\"status\":\"blocked\",\"exit\":7," ++
+        "\"tip\":\"abc\",\"verdict\":\"changes\"}}]," ++
+        "\"remaining_ms\":{d}}}", .{waiting.until_ms - clock.wall});
+    try testing.expectEqualStrings(wake, scheduler.actor.get(index).resume_text);
+    var resumed = try std.process.spawn(io, start);
+    defer resumed.kill(io);
+    gpa.free(try read_worker_output(resumed.stdout.?, "\"type\":\"end\""));
+    try testing.expect((try resumed.wait(io)).success());
+    try serving.await(io);
+    try testing.expectEqual(3, provider.bodies.items.len);
+    const Message = struct { role: []const u8, content: ?[]const u8 = null };
+    const Request = struct { messages: []const Message };
+    const handled = try codec.decode(Request, arena, provider.bodies.items[1], null);
+    var saw_mail = false;
+    var saw_result = false;
+    for (handled.messages) |message| {
+        const content = message.content orelse continue;
+        if (std.mem.find(u8, content, text) != null) saw_mail = true;
+        if (std.mem.find(u8, content, "named mail left the park") != null) saw_result = true;
+    }
+    try testing.expect(saw_mail);
+    try testing.expect(saw_result);
+    const resumed_request = try codec.decode(Request, arena, provider.bodies.items[2], null);
+    var saw_wake = false;
+    for (resumed_request.messages) |message| {
+        const content = message.content orelse continue;
+        if (std.mem.startsWith(u8, content, wake)) saw_wake = true;
+    }
+    try testing.expect(saw_wake);
 }
 
 test "runner process: native worker wait failures name the worker tool" {

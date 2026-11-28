@@ -420,9 +420,114 @@ pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
 const MAIL_COLUMNS = "id, at, sender, recipient, text, urgent, call, reply_to, read, " ++
     "hops, chain, delivered, failed, kind, run, status, exit, tip, priority, verdict";
 
-// Priority is wake metadata, not the delivery order.
-const MAIL_ORDER_SQL = " ORDER BY CASE priority WHEN 'interrupt' THEN 0 " ++
+// The stored class is never changed by a wait. `?3` is the wait's JSON target object.
+const MAIL_NAMED = "(CASE WHEN kind = 'child_end' THEN run ELSE sender END) " ++
+    "IN (SELECT value FROM json_each(nullif(?3, ''), '$.targets'))";
+const MAIL_CLASS = "CASE WHEN priority = 'interrupt' THEN 0 WHEN (" ++ MAIL_NAMED ++
+    ") AND kind IN ('message','urgent','steer','call','reply','finding','child_end') THEN 0 " ++
+    "WHEN priority = 'first' OR kind = 'child_end' THEN 1 ELSE 2 END";
+const MAIL_ORDER_SQL = " ORDER BY " ++ MAIL_CLASS ++ ", urgent DESC, id";
+const MAIL_HOLD_MATCH = " AND (?4 = 0 OR kind != 'child_end' OR NOT (" ++ MAIL_NAMED ++ "))";
+const ORACLE_ORDER_SQL = " ORDER BY CASE priority WHEN 'interrupt' THEN 0 " ++
     "WHEN 'first' THEN 1 ELSE 2 END, urgent DESC, id";
+
+pub const MailOrder = struct {
+    targets_json: []const u8 = "",
+    /// Do not deliver a match as ordinary mail before the saved wait can report it.
+    hold_matches: bool = false,
+};
+pub const MailFingerprint = struct { hash: u64, count: u32 };
+pub const WaitMailError = Error || error{WaitMailLimit};
+
+/// Only sorted pending IDs go through the scheduler on an unchanged inbox.
+pub fn pending_fingerprint(db: Db, recipient: []const u8) WaitMailError!MailFingerprint {
+    var statement = try db.prepare("SELECT id FROM mail WHERE recipient = ?1 " ++
+        "AND read = 0 ORDER BY id LIMIT ?2");
+    defer statement.finalize();
+    try statement.bind_text(1, recipient);
+    try statement.bind_int(2, ROWS_MAX + 1);
+    var hash: std.hash.Wyhash = .init(0);
+    var count: u32 = 0;
+    while (try statement.step()) {
+        if (count == ROWS_MAX) return error.WaitMailLimit;
+        const id = statement.column_int(0);
+        hash.update(std.mem.asBytes(&id));
+        count += 1;
+    }
+    hash.update(std.mem.asBytes(&count));
+    return .{ .hash = hash.final(), .count = count };
+}
+
+pub const WaitInbox = struct {
+    recipient: []const u8,
+    targets_json: []const u8,
+    /// An already-ended run keeps its usual result, unless its own end mail is pending.
+    terminal_id: []const u8 = "",
+};
+
+pub const WaitMail = struct { row: Mail, matched: bool };
+
+/// Read the first effective interrupt without taking it. A request boundary delivers it.
+pub fn wait_interrupt(
+    db: Db,
+    arena: std.mem.Allocator,
+    inbox: WaitInbox,
+    previous: *?MailFingerprint,
+) WaitMailError!?WaitMail {
+    const fingerprint = try pending_fingerprint(db, inbox.recipient);
+    if (previous.*) |seen| {
+        if (std.meta.eql(seen, fingerprint)) return null;
+    }
+    if (fingerprint.count > 0) {
+        var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ ", " ++ MAIL_NAMED ++
+            " FROM mail WHERE recipient = ?1 AND read = 0 AND kind NOT IN " ++
+            "('approval','copy') AND id != coalesce(json_extract(?3, '$.handled_id'), 0) " ++
+            "AND (kind != 'call' OR (NOT EXISTS (SELECT 1 FROM mail r " ++
+            "WHERE r.reply_to = mail.id) AND NOT EXISTS (SELECT 1 FROM kv WHERE " ++
+            "kv.key = 'route:' || mail.id))) AND (" ++ MAIL_CLASS ++ ") = 0 AND " ++
+            "(?2 = '' OR (kind = 'child_end' AND run = ?2))" ++
+            " ORDER BY urgent DESC, id LIMIT 1");
+        defer statement.finalize();
+        try statement.bind_text(1, inbox.recipient);
+        try statement.bind_text(3, inbox.targets_json);
+        try statement.bind_text(2, inbox.terminal_id);
+        if (try statement.step()) {
+            const row = try mail_row(&statement, arena);
+            return .{
+                .row = row,
+                .matched = row.kind() == .child_end and statement.column_int(20) != 0,
+            };
+        }
+    }
+    previous.* = fingerprint;
+    return null;
+}
+
+/// The ordering context belongs to the runner connection, not to a sender or a mail row.
+pub fn mail_order_init(db: Db) Error!void {
+    try db.exec("CREATE TEMP TABLE wait_mail_order " ++
+        "(id INTEGER PRIMARY KEY, targets TEXT, hold_matches INTEGER)");
+}
+
+pub fn mail_order_set(db: Db, order: MailOrder) Error!void {
+    var statement = try db.prepare("INSERT OR REPLACE INTO temp.wait_mail_order VALUES(1, ?1, ?2)");
+    defer statement.finalize();
+    try statement.bind_text(1, order.targets_json);
+    try statement.bind_int(2, @intFromBool(order.hold_matches));
+    _ = try statement.step();
+}
+
+pub fn mail_order_get(db: Db, arena: std.mem.Allocator) Error!MailOrder {
+    var statement = try db.prepare(
+        "SELECT targets, hold_matches FROM temp.wait_mail_order WHERE id = 1",
+    );
+    defer statement.finalize();
+    if (!try statement.step()) return .{};
+    return .{
+        .targets_json = try arena.dupe(u8, statement.column_text(0)),
+        .hold_matches = statement.column_int(1) != 0,
+    };
+}
 
 /// Marks a row delivered at the wall time of the database, once: its sender sees how long
 /// the delivery took. The takes have no clock of their own.
@@ -529,7 +634,17 @@ fn read_child_end(statement: *sqlite.Statement, gpa: std.mem.Allocator) Error!Ch
 /// most `limit`, and marks them read and delivered in the same transaction. Replies to the
 /// recipient's own open calls stay unread: `reply_wait` takes them.
 pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u32) Error![]Mail {
-    return take_mail(db, gpa, recipient, limit, .all);
+    return mail_take_ordered(db, gpa, recipient, limit, .{});
+}
+
+pub fn mail_take_ordered(
+    db: Db,
+    gpa: std.mem.Allocator,
+    recipient: []const u8,
+    limit: u32,
+    order: MailOrder,
+) Error![]Mail {
+    return take_mail(db, gpa, recipient, limit, order, .all);
 }
 
 /// Whether this run has a child row, regardless of its state or whether it is in memory.
@@ -552,7 +667,17 @@ pub fn run_parent(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?[]const
 /// Takes the unread rows of `recipient` that are not calls: a busy agent's next request
 /// gets them. Its calls stay unread for the mail watch and the oracle.
 pub fn notice_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u32) Error![]Mail {
-    return take_mail(db, gpa, recipient, limit, .no_call);
+    return notice_take_ordered(db, gpa, recipient, limit, .{});
+}
+
+pub fn notice_take_ordered(
+    db: Db,
+    gpa: std.mem.Allocator,
+    recipient: []const u8,
+    limit: u32,
+    order: MailOrder,
+) Error![]Mail {
+    return take_mail(db, gpa, recipient, limit, order, .no_call);
 }
 
 pub const STEER_PREFIX = "[ymir steer from ";
@@ -574,7 +699,7 @@ pub fn steer_take(
     recipient: []const u8,
     limit: u32,
 ) Error![]Mail {
-    return take_mail(db, gpa, recipient, limit, .steer);
+    return take_mail(db, gpa, recipient, limit, .{}, .steer);
 }
 
 fn take_mail(
@@ -582,6 +707,7 @@ fn take_mail(
     gpa: std.mem.Allocator,
     recipient: []const u8,
     limit: u32,
+    order: MailOrder,
     comptime selection: MailSelection,
 ) Error![]Mail {
     const max = @min(limit, ROWS_MAX);
@@ -600,10 +726,12 @@ fn take_mail(
             .all => "",
             .steer => " AND " ++ STEER_SQL,
             .no_call => " AND call = 0",
-        }) ++ MAIL_ORDER_SQL ++ " LIMIT ?2");
+        }) ++ MAIL_HOLD_MATCH ++ MAIL_ORDER_SQL ++ " LIMIT ?2");
         defer statement.finalize();
         try statement.bind_text(1, recipient);
         try statement.bind_int(2, max);
+        try statement.bind_text(3, order.targets_json);
+        try statement.bind_int(4, @intFromBool(order.hold_matches));
         while (try statement.step()) {
             var mail = try mail_row(&statement, gpa);
             mails.append(gpa, mail) catch |err| {
@@ -1141,7 +1269,7 @@ pub fn oracle_take(
     if (oracle.len > 0 and std.mem.eql(u8, active, oracle)) {
         {
             var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE " ++
-                CALL_WAITS ++ MAIL_ORDER_SQL ++ " LIMIT ?2");
+                CALL_WAITS ++ ORACLE_ORDER_SQL ++ " LIMIT ?2");
             defer statement.finalize();
             try statement.bind_text(1, recipient);
             try statement.bind_int(2, @min(limit, ROWS_MAX));
@@ -1737,6 +1865,65 @@ test "workers db: mail is taken once, urgent first; a delivered call is not answ
 
 fn alive_odd(_: *const anyopaque, pid: i64) bool {
     return @mod(pid, 2) == 1;
+}
+
+// no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'
+test "typed worker wait: delivery promotes an unrelated end to first class" {
+    const gpa = std.testing.allocator;
+    var refusal: store.Refusal = undefined;
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    const plain = try mail_send(db, .{
+        .event_kind = .message,
+        .sender = "yw_a",
+        .recipient = "yw_p",
+    }, 1);
+    const ended = try mail_send(db, .{
+        .event_kind = .child_end,
+        .sender = SENDER_YMIR,
+        .recipient = "yw_p",
+        .child_end = .{ .run = "yw_b", .status = .pass, .exit = 0 },
+    }, 2);
+    const inbox = try mail_take(db, gpa, "yw_p", 2);
+    defer Mail.free_all(gpa, inbox);
+    try std.testing.expectEqual(2, inbox.len);
+    try std.testing.expectEqual(ended, inbox[0].id);
+    try std.testing.expectEqual(plain, inbox[1].id);
+    try std.testing.expectEqual(.normal, inbox[0].priority);
+}
+
+// No reference test: git grep -ni 'fingerprint' a0301b53d -- '*_test.odin'.
+test "typed worker wait: unchanged pending IDs skip the second mail pass" {
+    var fixture = try TestDb.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const inbox: WaitInbox = .{ .recipient = "yw_p", .targets_json = "{\"targets\":[]}" };
+    const id = try mail_send(fixture.db, .{
+        .event_kind = .message,
+        .sender = "yw_other",
+        .recipient = inbox.recipient,
+    }, 1);
+    var previous: ?MailFingerprint = null;
+    try testing.expect((try wait_interrupt(fixture.db, arena, inbox, &previous)) == null);
+    try testing.expectEqual(1, (previous orelse return error.NoFingerprint).count);
+    // Only the test changes a stored class. A second mail pass would now see this interrupt.
+    {
+        var promote = try fixture.db.prepare("UPDATE mail SET priority = 'interrupt' WHERE id=?1");
+        defer promote.finalize();
+        try promote.bind_int(1, id);
+        _ = try promote.step();
+    }
+    try testing.expect((try wait_interrupt(fixture.db, arena, inbox, &previous)) == null);
+    _ = try mail_send(fixture.db, .{
+        .event_kind = .message,
+        .sender = "yw_other",
+        .recipient = inbox.recipient,
+    }, 2);
+    const ready = (try wait_interrupt(fixture.db, arena, inbox, &previous)) orelse
+        return error.NoInterrupt;
+    try testing.expectEqual(id, ready.row.id);
 }
 
 test "workers db: bells by owner, and rows of dead processes are pruned" {

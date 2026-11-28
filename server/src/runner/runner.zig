@@ -223,6 +223,9 @@ command_stop: std.atomic.Value(bool) = .init(false),
 /// The client and the model share one session's skill selection and payload.
 skills: ?*@import("skill_session.zig") = null,
 coordinator: ?*@import("../workers/tools.zig") = null,
+/// The process loop gates automatic turns while it owns a saved wait.
+holds_mail_wait: bool = false,
+mail_wait_cancelled: bool = false,
 continuation: Continuation = .{},
 /// The agent's totals at the last usage report.
 calls_seen: agent_module.Stats = .{},
@@ -1398,6 +1401,15 @@ pub fn mail_watch(runner: *Runner) !void {
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
     const text = try NoteSources.mail_delivery(arena_state.allocator(), runner.io, mails);
+    try runner.begin_mail_turn(text);
+}
+
+pub const MailTurnError = @typeInfo(@typeInfo(
+    @TypeOf(begin_turn),
+).@"fn".return_type.?).error_union.error_set;
+
+/// Submit a wake as mail, not as a user instruction.
+pub fn begin_mail_turn(runner: *Runner, text: []const u8) MailTurnError!void {
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
     try runner.begin_turn(user_id, .{ .text = text }, .steer, LOCAL_AUTHOR);
@@ -4219,6 +4231,7 @@ pub fn continuation_poll(runner: *Runner) !void {
     if (!runner.continuation.live() or runner.busy() or runner.user_command != null) return;
     if (runner.queue.len() != 0) return;
     const owner = runner.coordinator orelse return;
+    if (runner.holds_mail_wait) return;
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5178,6 +5191,7 @@ fn turn_interrupt(
     }
     // The agent's stop flag is set also when no turn runs: the next prompt clears it.
     const aborted = runner.agent.abort();
+    runner.mail_wait_cancelled = true;
     if (!runner.busy() or !aborted) {
         // No turn runs: the stop is no refusal. It ends the continuation, a then-input
         // starts a turn, and the reply is the seq.

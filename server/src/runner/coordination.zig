@@ -14,6 +14,7 @@ const helpers_module = @import("../codemode/helpers.zig");
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
+const typed_wait = @import("../workers/typed_wait.zig");
 const NoteSources = @import("note_sources.zig");
 const Bell = @import("../workers/bell.zig");
 const Bus = @import("../workers/bus.zig");
@@ -89,7 +90,8 @@ script_wait_mutex: std.Io.Mutex = .init,
 script_wait_done: std.Io.Condition = .init,
 script_wait_mode: enum { local, session, worker, closed } = .local,
 script_wait: ?ScriptWait = null,
-saved_run_wait: ?SavedRunWait = null,
+saved_wait: ?SavedWait = null,
+mail_order_active: bool = false,
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -124,6 +126,7 @@ pub fn open(
     var refusal: store.Refusal = .{};
     var db = try store.open(.project, options.project_db, .read_write, &refusal);
     errdefer db.close();
+    try db_module.mail_order_init(db);
     var planner_db = try store.open(.planner, options.planner_db, .read_write, &refusal);
     errdefer planner_db.close();
     var bell = try Bell.open(io);
@@ -807,8 +810,13 @@ fn native_msg(
         .read => {
             const seconds = @max(0, @min(args.timeout orelse 30, 120));
             const stopped: std.atomic.Value(bool) = .init(false);
-            return coordination.wait_mail(arena, args.id, @intFromFloat(seconds * 1000), coordination.coordinator.stop orelse &stopped) catch |err|
-                failed(arena, "msg", err);
+            return coordination.wait_mail(
+                arena,
+                args.id,
+                @intFromFloat(seconds * 1000),
+                coordination.coordinator.stop orelse &stopped,
+                coordination.coordinator.wait_targets != null,
+            ) catch |err| failed(arena, "msg", err);
         },
         .send, .call, .reply => {
             const shaped: MsgArgs = .{
@@ -2248,14 +2256,14 @@ fn wait_helper(
         args.call,
         wait_ms,
         stop,
+        true,
     ) catch |err| failed(arena, "wait", err);
     var out: std.Io.Writer.Allocating = .init(arena);
     var text: std.Io.Writer.Allocating = .init(arena);
     var notice: []const u8 = "";
     var outcome: WaitOutcome = .{};
     var fingerprint: ?MailFingerprint = null;
-    const named = coordination.coordinator.wait_targets;
-    const targets = if (named.len != 0) named else for_ids: {
+    const targets = coordination.coordinator.wait_targets orelse for_ids: {
         const names = try arena.alloc([]const u8, ids.len);
         for (ids, names) |id, *name| {
             if (id != .string) return .{
@@ -2268,6 +2276,9 @@ fn wait_helper(
     };
     const resolved = coordination.wait_targets(arena, targets) catch |err|
         return failed(arena, "wait", err);
+    const targets_json = try std.json.Stringify.valueAlloc(arena, typed_wait.Targets{
+        .targets = resolved,
+    }, .{});
     out.writer.writeByte('{') catch return error.OutOfMemory;
     for (ids, 0..) |item, index| {
         const id = switch (item) {
@@ -2284,7 +2295,7 @@ fn wait_helper(
         else
             coordination.wait_run(arena, .{
                 .name = id,
-                .targets = resolved,
+                .targets_json = targets_json,
                 .deadline_ms = coordination.clock.wall_ms() +| wait_ms,
             }, &fingerprint, &outcome, stop) catch |err| return failed(arena, "wait", err);
         if (view == .wait) notice = outcome.notice;
@@ -2344,13 +2355,11 @@ fn wait_helper(
     if (ids.len > 0) {
         const event = outcome.event;
         const events: []const WaitEvent = if (event) |row| &.{row} else &.{};
-        const typed = try std.json.Stringify.valueAlloc(arena, .{
-            .woke = event != null,
-            .matched = outcome.matched,
-            .status = if (event) |row| row.status else null,
-            .events = events,
-            .remaining_ms = outcome.remaining_ms,
-        }, .{});
+        const typed = try std.json.Stringify.valueAlloc(
+            arena,
+            typed_wait.Result.init(events, outcome.matched, outcome.remaining_ms),
+            .{},
+        );
         details = try std.mem.concat(arena, u8, &.{
             typed[0 .. typed.len - 1], ",", details[1..],
         });
@@ -5241,12 +5250,13 @@ const MAIL_SAVED_WAIT_NOTE = "It joins your conversation when this script ends; 
 
 const RunWait = struct {
     name: []const u8,
-    targets: []const []const u8,
+    targets_json: []const u8,
     deadline_ms: i64,
 };
 
 const MailWait = struct {
     call: i64,
+    explicit: bool,
     duration_ms: i64,
     deadline_ms: i64,
 };
@@ -5266,21 +5276,13 @@ const ScriptWait = struct {
     };
 };
 
-const SavedRunWait = struct {
-    memory: std.heap.ArenaAllocator,
-    args: RunWait,
-    fingerprint: ?MailFingerprint,
-    handled_id: i64,
+const SavedWait = struct {
+    targets_json: []const u8,
+    deadline_ms: i64,
+    fingerprint: ?MailFingerprint = null,
 };
 
-const WaitEvent = struct {
-    kind: db_module.MailKind,
-    run: []const u8,
-    status: ?db_module.EndStatus = null,
-    exit: ?i64 = null,
-    tip: ?[]const u8 = null,
-    verdict: ?db_module.ReviewVerdict = null,
-};
+const WaitEvent = typed_wait.Event;
 
 const WaitOutcome = struct {
     event: ?WaitEvent = null,
@@ -5291,10 +5293,7 @@ const WaitOutcome = struct {
     saved: bool = false,
 };
 
-const MailFingerprint = struct {
-    hash: u64,
-    count: u32,
-};
+const MailFingerprint = db_module.MailFingerprint;
 
 /// Resolve only names of the caller's own runs. A later nested call still has to pass its gate.
 fn wait_targets(
@@ -5347,6 +5346,15 @@ fn await_script_wait(
         .session, .worker => {},
     }
     if (coordination.script_wait != null) return error.WaitInFlight;
+    // Reading mail during the handling turn does not replace a saved wait.
+    const replaces = switch (args) {
+        .run => true,
+        .mail => |mail| mail.explicit,
+    };
+    if (replaces) {
+        coordination.drop_saved_wait();
+        try coordination.set_mail_order(.{});
+    }
     coordination.script_wait = .{ .args = args, .arena = arena, .stop = stop };
     defer coordination.script_wait = null;
     // There is no sleep or inbox scan in the tool. The condition hands back its one result.
@@ -5385,13 +5393,18 @@ fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?Scrip
                 &waiting.fingerprint,
                 &outcome,
                 stopped,
-                0,
             )) |found| {
-                if (coordination.script_wait_mode == .worker and outcome.notice.len > 0 and
-                    outcome.remaining_ms > 0 and !stopped and !found.steered)
-                {
-                    try coordination.keep_run_wait(args, waiting.fingerprint, outcome.event_id);
-                    outcome.saved = true;
+                const role = coordination.coordinator.caller.role;
+                if (outcome.event != null and (role == .worker or role == .main)) {
+                    outcome.saved = !outcome.matched and outcome.remaining_ms > 0;
+                    if (outcome.saved) try coordination.save_interrupted_wait(arena, .{
+                        .targets_json = args.targets_json,
+                        .deadline_ms = args.deadline_ms,
+                    }, outcome.event_id);
+                    try coordination.set_mail_order(.{
+                        .targets_json = args.targets_json,
+                        .hold_matches = outcome.saved,
+                    });
                 }
                 return .{ .run = .{ .found = found, .outcome = outcome } };
             }
@@ -5406,59 +5419,100 @@ fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?Scrip
     return null;
 }
 
-fn keep_run_wait(
+fn save_interrupted_wait(
     coordination: *Coordination,
-    waiting: RunWait,
-    fingerprint: ?MailFingerprint,
-    event_id: i64,
-) Allocator.Error!void {
-    if (coordination.saved_run_wait != null) return;
-    var memory: std.heap.ArenaAllocator = .init(coordination.gpa);
-    errdefer memory.deinit();
-    const arena = memory.allocator();
-    const name = try arena.dupe(u8, waiting.name);
-    const targets = try arena.alloc([]const u8, waiting.targets.len);
-    for (targets, waiting.targets) |*owned, target| owned.* = try arena.dupe(u8, target);
-    coordination.saved_run_wait = .{
-        .memory = memory,
-        .args = .{ .name = name, .targets = targets, .deadline_ms = waiting.deadline_ms },
-        .fingerprint = fingerprint,
-        .handled_id = event_id,
+    arena: Allocator,
+    saved: SavedWait,
+    id: i64,
+) FailError!void {
+    var targets = std.json.parseFromSliceLeaky(
+        typed_wait.Targets,
+        arena,
+        saved.targets_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadRow,
     };
+    targets.handled_id = id;
+    const owned = try std.json.Stringify.valueAlloc(coordination.gpa, targets, .{});
+    coordination.drop_saved_wait();
+    coordination.saved_wait = .{ .targets_json = owned, .deadline_ms = saved.deadline_ms };
 }
 
 fn drop_saved_wait(coordination: *Coordination) void {
-    if (coordination.saved_run_wait) |*saved| saved.memory.deinit();
-    coordination.saved_run_wait = null;
+    if (coordination.saved_wait) |saved| coordination.gpa.free(saved.targets_json);
+    coordination.saved_wait = null;
 }
 
-pub const ResumeWait = union(enum) { none, pending: i64, wake: []const u8 };
-
-/// The agent finished handling mail. Poll the same wait with no new request to the model.
-pub fn resume_script_wait(coordination: *Coordination, arena: Allocator) FailError!ResumeWait {
-    const saved = if (coordination.saved_run_wait) |*waiting| waiting else return .none;
-    var outcome: WaitOutcome = .{};
-    const found = (try coordination.poll_run_wait(
-        arena,
-        saved.args,
-        &saved.fingerprint,
-        &outcome,
-        false,
-        saved.handled_id,
-    )) orelse return .{ .pending = outcome.remaining_ms };
-    const wake = @import("../workers/actor.zig").WAKE_PREFIX;
-    const text = if (found.steered or outcome.notice.len > 0)
-        wake ++ "a message came"
-    else if (outcome.matched or if (found.state) |state| state.terminal() else false)
-        try arena.print(wake ++ "{s} ended", .{if (outcome.event) |event| event.run else found.id})
-    else
-        try arena.print(wake ++ "waited until the time limit (worker {s})", .{found.id});
-    if (outcome.notice.len > 0 and outcome.remaining_ms > 0) {
-        saved.handled_id = outcome.event_id;
-    } else {
-        coordination.drop_saved_wait();
+/// Rebuild the wait after a scheduler wake. A matched or expired wait only orders delivery.
+pub fn restore_saved_wait(coordination: *Coordination, run: *const run_module.Run) FailError!void {
+    if (run.wait_kind != .typed) return;
+    try coordination.set_mail_order(.{
+        .targets_json = run.wait_arg,
+        .hold_matches = run.wait_until > 0,
+    });
+    if (run.wait_until > 0) {
+        coordination.saved_wait = .{
+            .targets_json = try coordination.gpa.dupe(u8, run.wait_arg),
+            .deadline_ms = run.wait_until,
+        };
     }
-    return .{ .wake = text };
+}
+
+/// The same end line that puts a reference worker wait to sleep, with the original deadline.
+pub fn saved_worker_wait(coordination: *const Coordination) ?worker_wire.Wait {
+    const saved = coordination.saved_wait orelse return null;
+    // The scheduler reports timeout even if the handling turn used up the time left.
+    return .{ .kind = .typed, .arg = saved.targets_json, .until_ms = saved.deadline_ms };
+}
+
+pub fn has_saved_wait(coordination: *Coordination) bool {
+    coordination.script_wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.script_wait_mutex.unlock(coordination.io);
+    return coordination.saved_wait != null;
+}
+
+fn set_mail_order(coordination: *Coordination, order: db_module.MailOrder) db_module.Error!void {
+    if (!coordination.mail_order_active and order.targets_json.len == 0) return;
+    try db_module.mail_order_set(coordination.db, order);
+    coordination.mail_order_active = order.targets_json.len > 0;
+}
+
+pub fn clear_saved_wait(coordination: *Coordination) db_module.Error!void {
+    coordination.script_wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.script_wait_mutex.unlock(coordination.io);
+    try coordination.set_mail_order(.{});
+    coordination.drop_saved_wait();
+}
+
+pub const ResumeWait = union(enum) { none, pending, wake: []const u8 };
+
+/// An idle supervisor sleeps in its loop, without submitting a turn until a wake.
+pub fn resume_script_wait(coordination: *Coordination, arena: Allocator) FailError!ResumeWait {
+    coordination.script_wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.script_wait_mutex.unlock(coordination.io);
+    const saved = if (coordination.saved_wait) |*waiting| waiting else return .none;
+    const left = @max(0, saved.deadline_ms -| coordination.clock.wall_ms());
+    const wake = try db_module.wait_interrupt(coordination.db, arena, .{
+        .recipient = coordination.coordinator.caller.id,
+        .targets_json = saved.targets_json,
+    }, &saved.fingerprint);
+    if (wake == null and left > 0) return .pending;
+    const matched = if (wake) |ready| ready.matched else false;
+    const events: []const WaitEvent = if (wake) |ready|
+        &.{WaitEvent.from_row(&ready.row)}
+    else
+        &.{};
+    const keep = wake != null and !matched and left > 0;
+    try coordination.set_mail_order(.{
+        .targets_json = saved.targets_json,
+        .hold_matches = keep,
+    });
+    if (keep) {
+        try coordination.save_interrupted_wait(arena, saved.*, wake.?.row.id);
+    } else coordination.drop_saved_wait();
+    return .{ .wake = try typed_wait.Result.init(events, matched, left).wake_text(arena) };
 }
 
 /// The catalog receives the result of its admitted wait, or runs on its own without a loop.
@@ -5481,7 +5535,6 @@ fn wait_run(
             fingerprint,
             outcome,
             stop.load(.acquire),
-            0,
         )) |found| return found;
         _ = coordination.bell.wait(coordination.io, @min(outcome.remaining_ms, WAIT_SLICE_MS));
     }
@@ -5494,12 +5547,11 @@ fn poll_run_wait(
     fingerprint: *?MailFingerprint,
     outcome: *WaitOutcome,
     stopped: bool,
-    handled_id: i64,
 ) FailError!?RunState {
     var scratch: std.heap.ArenaAllocator = .init(coordination.gpa);
     defer scratch.deinit();
     const found = try coordination.run_state(scratch.allocator(), waiting.name);
-    outcome.remaining_ms = @max(0, waiting.deadline_ms - coordination.clock.wall_ms());
+    outcome.remaining_ms = @max(0, waiting.deadline_ms -| coordination.clock.wall_ms());
     const steered = try coordination.steer_pending();
     if (stopped or steered) {
         var result = try coordination.run_state(arena, waiting.name);
@@ -5508,110 +5560,22 @@ fn poll_run_wait(
     }
     const state = found.state orelse return .{ .id = waiting.name, .state = null };
     const terminal = state.terminal() and !found.held;
-    const targets = if (terminal) &.{found.id} else waiting.targets;
-    try coordination.wait_mail_pass(arena, targets, fingerprint, outcome, handled_id, terminal);
+    // A terminal target changes the predicate, even if the pending IDs did not change.
+    if (terminal) fingerprint.* = null;
+    if (try db_module.wait_interrupt(coordination.db, arena, .{
+        .recipient = coordination.coordinator.caller.id,
+        .targets_json = waiting.targets_json,
+        .terminal_id = if (terminal) found.id else "",
+    }, fingerprint)) |wake| {
+        outcome.event_id = wake.row.id;
+        outcome.event = WaitEvent.from_row(&wake.row);
+        outcome.matched = wake.matched;
+        if (!wake.matched) outcome.notice = try wait_notice(arena, &wake.row);
+    }
     if (outcome.event != null or outcome.remaining_ms == 0 or terminal) {
         return try coordination.run_state(arena, waiting.name);
     }
     return null;
-}
-
-/// Read only ids on an unchanged inbox. The count also participates in the fingerprint.
-fn pending_fingerprint(coordination: *Coordination) !MailFingerprint {
-    var statement = try coordination.db.prepare("SELECT id FROM mail WHERE recipient = ?1 " ++
-        "AND read = 0 ORDER BY id LIMIT ?2");
-    defer statement.finalize();
-    try statement.bind_text(1, coordination.coordinator.caller.id);
-    try statement.bind_int(2, db_module.ROWS_MAX + 1);
-    var hash: std.hash.Wyhash = .init(0);
-    var count: u32 = 0;
-    while (try statement.step()) {
-        if (count == db_module.ROWS_MAX) return error.WaitMailLimit;
-        const id = statement.column_int(0);
-        hash.update(std.mem.asBytes(&id));
-        count += 1;
-    }
-    hash.update(std.mem.asBytes(&count));
-    return .{ .hash = hash.final(), .count = count };
-}
-
-/// Look for the first effective interrupt. Unrelated ends get first class, not interrupt.
-/// Leave the rows for the usual delivery path, which still owns the inbox text and order.
-fn wait_mail_pass(
-    coordination: *Coordination,
-    arena: Allocator,
-    targets: []const []const u8,
-    previous: *?MailFingerprint,
-    outcome: *WaitOutcome,
-    handled_id: i64,
-    terminal: bool,
-) !void {
-    const fingerprint = try coordination.pending_fingerprint();
-    if (previous.*) |seen| {
-        if (std.meta.eql(seen, fingerprint)) return;
-    }
-    if (fingerprint.count == 0) {
-        previous.* = fingerprint;
-        return;
-    }
-    var statement = try coordination.db.prepare("SELECT id, sender, kind, run, priority, " ++
-        "EXISTS (SELECT 1 FROM mail r WHERE r.reply_to = mail.id) OR EXISTS (SELECT 1 FROM kv " ++
-        "WHERE kv.key = 'route:' || mail.id) FROM mail WHERE recipient = ?1 AND read = 0 " ++
-        "ORDER BY id LIMIT ?2");
-    defer statement.finalize();
-    try statement.bind_text(1, coordination.coordinator.caller.id);
-    try statement.bind_int(2, db_module.ROWS_MAX);
-    while (try statement.step()) {
-        const id = statement.column_int(0);
-        if (id <= handled_id) continue;
-        const kind = try db_module.read_mail_kind(statement.column_text(2));
-        if (kind == .approval or kind == .copy) continue;
-        if (kind == .call and statement.column_int(5) != 0) continue;
-        const sender = statement.column_text(1);
-        const subject = statement.column_text(3);
-        const named = matches_target(targets, if (kind == .child_end) subject else sender);
-        if (terminal and !(kind == .child_end and named)) continue;
-        const stored = try db_module.read_mail_priority(statement.column_text(4));
-        if (effective_priority(kind, stored, named) != .interrupt) continue;
-        const row = try db_module.mail_get(coordination.db, arena, id) orelse continue;
-        if (row.read) continue;
-        const end = row.child_end;
-        outcome.event_id = id;
-        outcome.event = .{
-            .kind = row.kind(),
-            .run = if (end) |value| value.run else row.sender,
-            .status = if (end) |value| value.status else null,
-            .exit = if (end) |value| value.exit else null,
-            .tip = if (end) |value| value.tip else null,
-            .verdict = if (end) |value| value.verdict else null,
-        };
-        outcome.matched = kind == .child_end and named;
-        outcome.notice = if (outcome.matched) "" else try wait_notice(arena, &row);
-        break;
-    }
-    previous.* = fingerprint;
-}
-
-fn matches_target(targets: []const []const u8, run_id: []const u8) bool {
-    if (run_id.len == 0) return false;
-    for (targets) |target| {
-        if (std.mem.eql(u8, target, run_id)) return true;
-    }
-    return false;
-}
-
-fn effective_priority(
-    kind: db_module.MailKind,
-    stored: db_module.MailPriority,
-    named: bool,
-) db_module.MailPriority {
-    if (stored == .interrupt) return .interrupt;
-    if (named) switch (kind) {
-        .message, .urgent, .child_end, .finding, .reply => return .interrupt,
-        .steer, .call, .notice, .copy, .decision, .approval => {},
-    };
-    if (kind == .child_end) return .first;
-    return stored;
 }
 
 fn wait_notice(arena: Allocator, row: *const db_module.Mail) Allocator.Error![]const u8 {
@@ -6030,9 +5994,11 @@ fn wait_mail(
     call: i64,
     wait_ms: i64,
     stop: *const std.atomic.Value(bool),
+    explicit: bool,
 ) !catalog_module.Result {
     const args: MailWait = .{
         .call = call,
+        .explicit = explicit,
         .duration_ms = wait_ms,
         .deadline_ms = coordination.clock.wall_ms() +| wait_ms,
     };
@@ -6062,7 +6028,10 @@ fn poll_mail_wait(
     const expired = args.deadline_ms <= coordination.clock.wall_ms();
     if (try coordination.steer_pending()) return .{ .text = STEER_NOTE, .failed = true };
     if (stopped) return .{ .text = "wait: stopped", .failed = true };
-    const fingerprint = try coordination.pending_fingerprint();
+    const fingerprint = try db_module.pending_fingerprint(
+        coordination.db,
+        coordination.coordinator.caller.id,
+    );
     const unchanged = if (previous.*) |seen| std.meta.eql(seen, fingerprint) else false;
     if (!unchanged) {
         if (try coordination.take_wait_mail(arena, args.call)) |result| return result;
@@ -6082,11 +6051,13 @@ fn take_wait_mail(
     call: i64,
 ) db_module.Error!?catalog_module.Result {
     if (call == 0) {
-        const mails = try db_module.mail_take(
+        const order = try db_module.mail_order_get(coordination.db, arena);
+        const mails = try db_module.mail_take_ordered(
             coordination.db,
             arena,
             coordination.coordinator.caller.id,
             NoteSources.MAIL_MAX,
+            order,
         );
         if (mails.len == 0) return null;
         return .{
@@ -8213,6 +8184,71 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
     try testing.expect(std.mem.find(u8, called.details_json, "Still going: you get a " ++
         "message when it ends. A call from yw_other came for you; It joins your " ++
         "conversation when this script ends;") != null);
+}
+
+// No reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
+test "typed supervisor wait: the next tick returns named mail and keeps the absolute deadline" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+    const db = coordination.db;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_review",
+        .parent = "sup:s_1",
+        .state = .running,
+    }, "s_1", null);
+    const deadline = clock.wall + 3_600_000;
+    const stop: std.atomic.Value(bool) = .init(false);
+    coordination.serve_script_waits(false);
+    // Install the same admitted ticket that the tool thread hands to the loop.
+    coordination.script_wait = .{
+        .args = .{ .run = .{
+            .name = "yw_review",
+            .targets_json = "{\"targets\":[\"yw_review\"]}",
+            .deadline_ms = deadline,
+        } },
+        .stop = &stop,
+        .arena = arena,
+    };
+    coordination.poll_script_wait();
+    try testing.expect(coordination.script_wait.?.reply == null);
+    _ = try db_module.mail_send(db, .{
+        .event_kind = .message,
+        .sender = "yw_review",
+        .recipient = "sup:s_1",
+        .text = "Please clarify.",
+    }, clock.wall);
+    clock.advance_ns(100 * std.time.ns_per_ms);
+    coordination.poll_script_wait();
+    const reply = try (coordination.script_wait.?.reply orelse return error.StillParked);
+    try testing.expect(reply == .run);
+    try testing.expect(!reply.run.outcome.matched);
+    const event = reply.run.outcome.event orelse return error.NoInterrupt;
+    try testing.expectEqual(.message, event.kind);
+    try testing.expectEqualStrings("yw_review", event.run);
+    try testing.expectEqual(3_599_900, reply.run.outcome.remaining_ms);
+    try testing.expect(reply.run.outcome.saved);
+    coordination.script_wait = null;
+    const saved = coordination.saved_wait orelse return error.NoSavedWait;
+    try testing.expectEqual(deadline, saved.deadline_ms);
+    // The handling turn uses the rest of the time. The first idle poll must report timeout.
+    clock.set_wall_ms(deadline);
+    const expired = try coordination.resume_script_wait(arena);
+    try testing.expect(expired == .wake);
+    const timeout = "[ymir wake] waited until the time limit\n" ++
+        "{\"woke\":false,\"matched\":false,\"status\":null,\"events\":[],\"remaining_ms\":0}";
+    try testing.expectEqualStrings(timeout, expired.wake);
+    try testing.expect(!coordination.has_saved_wait());
 }
 
 test "runner coordination: a review run that ended without a verdict says so in its wait" {

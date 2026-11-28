@@ -27,6 +27,7 @@ const progress = @import("progress.zig");
 const store = @import("../store/store.zig");
 const red_green = @import("red_green.zig");
 const Status = @import("status.zig");
+const typed_wait = @import("typed_wait.zig");
 const planner = @import("planner.zig");
 
 const Actor = actor_module;
@@ -518,6 +519,7 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     if (msg == .tick) {
         scheduler.save_unsaved(.due);
         scheduler.adopt_due();
+        scheduler.check_typed_waits();
     }
     // The full last answer goes on the row before the end notice reads it.
     // A failed write keeps the answer for a later tick (`answer_put`): the run still takes
@@ -1244,7 +1246,7 @@ pub fn check_mail(scheduler: *Scheduler) Error!void {
         const reply_to: i64 = switch (run.wait_kind) {
             .message => 0,
             .reply => std.fmt.parseInt(i64, run.wait_arg, 10) catch continue,
-            .none, .worker, .children, .timer, .paused, .limit => continue,
+            .none, .worker, .children, .timer, .typed, .paused, .limit => continue,
         };
         const sender_filter = if (run.wait_kind == .message) run.wait_arg else "";
         const sender = (try db_module.mail_pending(
@@ -1256,6 +1258,51 @@ pub fn check_mail(scheduler: *Scheduler) Error!void {
         )) orelse continue;
         try scheduler.send(.{ .mail = .{ .run = index, .sender = sender, .reply_to = reply_to } });
     }
+}
+
+fn check_typed_waits(scheduler: *Scheduler) void {
+    const now = scheduler.clock.wall_ms();
+    for (0..scheduler.actor.entries.items.len) |i| {
+        const index: u32 = @intCast(i);
+        const run = scheduler.actor.get(index);
+        if (run.state != .sleeping or run.wait_kind != .typed) continue;
+        scheduler.check_typed_wait(index, now) catch |err| std.log.warn(
+            "workers: saved wait of run {d} was not checked: {t}",
+            .{ index, err },
+        );
+    }
+}
+
+fn check_typed_wait(scheduler: *Scheduler, index: u32, now: i64) !void {
+    const entry = &scheduler.actor.entries.items[index];
+    const run = &entry.run;
+    const remaining = @max(0, run.wait_until -| now);
+    var memory: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const wake = try db_module.wait_interrupt(scheduler.db, arena, .{
+        .recipient = run.id,
+        .targets_json = run.wait_arg,
+    }, &entry.wait_mail_fingerprint);
+    if (wake == null and remaining > 0) return;
+    const events: []const typed_wait.Event = if (wake) |event|
+        &.{typed_wait.Event.from_row(&event.row)}
+    else
+        &.{};
+    const matched = if (wake) |event| event.matched else false;
+    const next_arg = if (wake != null and !matched and remaining > 0) next: {
+        var targets = try std.json.parseFromSliceLeaky(typed_wait.Targets, arena, run.wait_arg, .{});
+        targets.handled_id = wake.?.row.id;
+        break :next try std.json.Stringify.valueAlloc(arena, targets, .{});
+    } else null;
+    const result = typed_wait.Result.init(events, matched, remaining);
+    var effects: Effects = .{};
+    try scheduler.actor.receive(.{ .typed_wake = .{
+        .run = index,
+        .text = try result.wake_text(arena),
+        .next_arg = next_arg,
+    } }, now, &effects);
+    try scheduler.run_effects(&effects, null);
 }
 
 /// Every `ADOPT_CHECK_MS`: adopts the live rows that no entry holds.

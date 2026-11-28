@@ -100,6 +100,7 @@ pub const Wait = struct {
     fn valid(wait: Wait) bool {
         return switch (wait.kind) {
             .message, .reply, .worker, .children, .timer => true,
+            .typed => wait.until_ms > 0 and wait.arg.len > 0,
             .none, .paused, .limit => false,
         };
     }

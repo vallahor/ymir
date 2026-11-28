@@ -324,6 +324,8 @@ pub const WaitKind = enum {
     worker,
     children,
     timer,
+    /// An inline wait interrupted by mail, saved across the handling turn.
+    typed,
     /// The app quit with "stop and save": only a resume wakes it.
     paused,
     /// A limit plugin holds it: only a resume wakes it; `error` holds the plugin's reason.
@@ -777,7 +779,7 @@ pub const Run = struct {
     released: bool = false,
     restart: Restart = .transient,
     wait_kind: WaitKind = .none,
-    /// The sender, the call's mail id, the worker id.
+    /// The sender, the call's mail id, the worker id, or the typed wait targets.
     wait_arg: []const u8 = "",
     /// A timer's end or the wait's timeout; 0: none.
     wait_until: i64 = 0,

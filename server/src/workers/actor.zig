@@ -165,6 +165,8 @@ pub const Msg = union(enum) {
     },
     /// The bell rang for a new mail row to `run`.
     mail: struct { run: u32, sender: []const u8, reply_to: i64 = 0 },
+    /// The scheduler found the interrupt, match, or deadline of a saved inline wait.
+    typed_wake: struct { run: u32, text: []const u8, next_arg: ?[]const u8 },
     /// The end notice of `run` reached its parent (after the scheduler's hold point).
     told: struct { run: u32 },
     /// The time passed: timers and wait timeouts end.
@@ -230,6 +232,7 @@ const TICK_ACTIVE_MS_MAX: i64 = 10_000;
 pub const Entry = struct {
     run: Run,
     preparing: bool = false,
+    wait_mail_fingerprint: ?@import("db.zig").MailFingerprint = null,
     retained_ready: bool = false,
     /// The wall time its active time was last counted; 0: not since its start.
     tick_ms: i64 = 0,
@@ -491,7 +494,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                         m.reply_to == call
                     else |_|
                         false,
-                .none, .worker, .children, .timer, .paused, .limit => false,
+                .none, .worker, .children, .timer, .typed, .paused, .limit => false,
             };
             if (wakes) try actor.wake(
                 m.run,
@@ -499,6 +502,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                 out,
             );
         },
+        .typed_wake => |ready| try actor.wake_typed(ready, out),
         .told => |t| {
             const run = actor.get(t.run);
             run.told = true;
@@ -521,7 +525,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                 if (run.wait_until == 0 or run.wait_until > now_ms) continue;
                 const held_start = run.state == .queued and run.wait_kind == .limit;
                 if (run.state != .sleeping and !held_start) continue;
-                if (run.wait_kind == .paused) continue;
+                if (run.wait_kind == .paused or run.wait_kind == .typed) continue;
                 if (run.wait_kind == .limit) {
                     run.wait_until = now_ms + actor.config.limit_recheck_ms;
                     try out.add(.{ .usage = .{ .run = @intCast(index), .point = .hold } });
@@ -650,6 +654,7 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
         .failed => |f| try actor.fail(index, f.cause, f.@"error", now_ms, out),
         .wait => |w| {
             run.retries = .{};
+            actor.entries.items[index].wait_mail_fingerprint = null;
             run.state = .sleeping;
             run.wait_kind = w.kind;
             try run.set(actor.gpa, "wait_arg", w.arg);
@@ -901,6 +906,22 @@ fn wake(actor: *Actor, index: u32, why: Wake, out: *Effects) Error!void {
     try out.add(.{ .persist = index });
 }
 
+fn wake_typed(actor: *Actor, ready: @FieldType(Msg, "typed_wake"), out: *Effects) Error!void {
+    const run = actor.get(ready.run);
+    assert(run.state == .sleeping);
+    assert(run.wait_kind == .typed);
+    const deadline = run.wait_until;
+    try run.set(actor.gpa, "resume_text", ready.text);
+    try run.set(actor.gpa, "note", "");
+    if (ready.next_arg) |arg| try run.set(actor.gpa, "wait_arg", arg);
+    run.resume_task = false;
+    actor.requeue(ready.run);
+    // The new process needs the delivery order, even if this wake used up the wait.
+    run.wait_kind = .typed;
+    if (ready.next_arg != null) run.wait_until = deadline;
+    try out.add(.{ .persist = ready.run });
+}
+
 /// Ends a run: its state, cause, end time, the end notice, and what the end does to
 /// its group and its children.
 fn end(
@@ -1000,7 +1021,7 @@ fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
     const wakes = switch (waiting.wait_kind) {
         .worker => std.mem.eql(u8, waiting.wait_arg, run.id),
         .children => actor.live_children(parent) == 0,
-        .none, .message, .reply, .timer, .paused, .limit => false,
+        .none, .message, .reply, .timer, .typed, .paused, .limit => false,
     };
     if (wakes) try actor.wake(
         parent,

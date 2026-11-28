@@ -89,8 +89,8 @@ pub const StartOptions = struct {
     bash_purpose: BashPurpose = .tool,
     /// The call comes from a codemode script, not straight from the model.
     script: bool = false,
-    /// All names in one wait helper. The nested worker calls keep their own arguments.
-    wait_targets: []const []const u8 = &.{},
+    /// Null for ordinary calls; empty for a mail wait; all target names for a run wait.
+    wait_targets: ?[]const []const u8 = null,
     /// A codemode helper's own call (git, tail, procs, tests, ...): a bash call's details also
     /// keep `output`, the command's output with no trailer, which the helper reads.
     helper: bool = false,

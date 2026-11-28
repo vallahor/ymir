@@ -95,6 +95,7 @@ pub const Workers = struct {
     db: sqlite.Db,
     planner_db: sqlite.Db,
     push: Push,
+    wait_order: bool = false,
 
     pub fn init(
         gpa: Allocator,
@@ -203,7 +204,7 @@ const HANDLER_BYTES_MAX = 128;
 fn take_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const []const u8 {
     const workers = if (from(context).workers) |*workers| workers else return &.{};
     const me = workers.push.me;
-    return mail_notices(arena, workers.io, workers.db, me) catch |err| switch (err) {
+    return mail_notices(arena, workers, me) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |other| {
             std.log.warn("the agent's mail was not read: {t}", .{other});
@@ -215,16 +216,26 @@ fn take_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const []co
 /// Each group of mail is one delivery (`mail_delivery`): the parent's, then the rest.
 fn mail_notices(
     arena: Allocator,
-    io: std.Io,
-    db: sqlite.Db,
+    workers: *const Workers,
     me: []const u8,
 ) (worker_db.Error || Allocator.Error)![]const []const u8 {
+    const db = workers.db;
+    const io = workers.io;
+    const order: worker_db.MailOrder = if (workers.wait_order)
+        try worker_db.mail_order_get(db, arena)
+    else
+        .{};
+    const mail = try worker_db.notice_take_ordered(db, arena, me, MAIL_MAX, order);
+    if (mail.len == 0) return &.{};
+    if (order.targets_json.len > 0) {
+        const texts = try arena.alloc([]const u8, 1);
+        texts[0] = try mail_delivery(arena, io, mail);
+        return texts;
+    }
     const parent = if (std.mem.startsWith(u8, me, SESSION_PREFIX))
         ""
     else
         try worker_db.run_parent(db, arena, me) orelse "";
-    const mail = try worker_db.notice_take(db, arena, me, MAIL_MAX);
-    if (mail.len == 0) return &.{};
     var from_parent: std.ArrayList(worker_db.Mail) = try .initCapacity(arena, mail.len);
     var rest: std.ArrayList(worker_db.Mail) = try .initCapacity(arena, mail.len);
     for (mail) |message| {

@@ -3007,7 +3007,7 @@ fn nested_call(
     effect: catalog_module.Effect,
     expect: Expect,
 ) LuaFailure!Result {
-    return nested_with_targets(ev, runner, target, args_json, structured, effect, expect, &.{});
+    return nested_with_targets(ev, runner, target, args_json, structured, effect, expect, null);
 }
 
 fn nested_with_targets(
@@ -3018,7 +3018,7 @@ fn nested_with_targets(
     structured: bool,
     effect: catalog_module.Effect,
     expect: Expect,
-    wait_targets: []const []const u8,
+    wait_targets: ?[]const []const u8,
 ) LuaFailure!Result {
     if (effect != .read) try drain_handles(runner, runner.handles.len);
     const call = try begin_nested(
@@ -3053,7 +3053,7 @@ fn begin_nested(
     structured: bool,
     effect: catalog_module.Effect,
     expect: Expect,
-    wait_targets: []const []const u8,
+    wait_targets: ?[]const []const u8,
 ) LuaFailure!NestedCall {
     const name = target.spelling();
     if (effect != .read) {
@@ -3196,7 +3196,7 @@ fn begin_handle(
         form.structured_transport(),
         tool.effect,
         form.expect,
-        &.{},
+        null,
     );
     runner.handle_arg_bytes += size;
     runner.job_arg_peak = @max(runner.job_arg_peak, runner.handle_arg_bytes);
@@ -4600,7 +4600,7 @@ fn call_wait_tools(
             .id = args.call,
             .timeout = args.seconds,
         }, .{ .emit_null_optional_fields = false });
-        const result = try nested_call(
+        const result = try nested_with_targets(
             ev,
             runner,
             .{ .other = "msg" },
@@ -4608,6 +4608,7 @@ fn call_wait_tools(
             false,
             .agents,
             .ok,
+            &.{},
         );
         if (result.failed) return tool_error(ev, "msg", result.text);
         return result;
@@ -5140,7 +5141,7 @@ fn call_catalog(
         structured,
         0,
         at_of(ev).line,
-        &.{},
+        null,
     );
     runner.job_arg_peak = @max(runner.job_arg_peak, name.len + args_json.len);
     const result = try wait_catalog(runner, ev.arena, job);
@@ -5159,7 +5160,7 @@ fn start_catalog(
     structured: bool,
     number: u32,
     line: u32,
-    wait_targets: []const []const u8,
+    wait_targets: ?[]const []const u8,
 ) Allocator.Error!CatalogJob {
     // tools.ymir_plan and the other old names: refused with the new name, before the gate.
     if (harness_catalog.new_name(name)) |now| return .{ .ready = .{
