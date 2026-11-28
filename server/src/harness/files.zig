@@ -617,6 +617,21 @@ fn load_opened(
     stamp: ?*?Stamp,
     probe_stat: ?Io.File.Stat,
 ) LoadError![]u8 {
+    return load_opened_with_size(arena, context, full, file, max, stamp, probe_stat, .known);
+}
+
+const ReadSize = enum { known, zero_is_unknown };
+
+fn load_opened_with_size(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    file: Io.File,
+    max: usize,
+    stamp: ?*?Stamp,
+    probe_stat: ?Io.File.Stat,
+    size_mode: ReadSize,
+) LoadError![]u8 {
     const before = probe_stat orelse if (stamp != null or context.file_lease != .none)
         file.stat(context.io) catch null
     else
@@ -629,7 +644,9 @@ fn load_opened(
     };
     const size = if (before) |stat| (if (stat.kind == .file) stat.size else null) else null;
     var reader: Io.File.Reader = .initSize(file, context.io, &.{}, size);
-    if (size == null) reader.mode = .positional_simple;
+    // For a text page, a zero size does not establish EOF. Read the stream to find it.
+    if (size == null or (size_mode == .zero_is_unknown and size == 0))
+        reader.mode = .positional_simple;
     const bytes = reader.interface.allocRemaining(arena, .limited(max + 1)) catch |err| switch (err) {
         error.ReadFailed => return reader.err.?,
         else => |other| return other,
@@ -998,7 +1015,7 @@ pub fn read(
     }
     const ranged = args.int("offset") != null or args.int("limit") != null;
     const with_nav = ranged and !structured and !raw;
-    const bytes = hit orelse load_opened(
+    const bytes = hit orelse load_opened_with_size(
         arena,
         context,
         full,
@@ -1006,6 +1023,7 @@ pub fn read(
         max,
         if (with_nav) &stamp else null,
         probe_stat,
+        if (raw or structured) .known else .zero_is_unknown,
     ) catch |err| switch (err) {
         error.StreamTooLong, error.FileTooBig => return if (raw)
             raw_too_big(arena, context, full, shown_path)
@@ -4605,6 +4623,132 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
         "src is a folder, not a file: list it with ls{path=...} or find{pattern=\"dir/**/*.ext\"}",
         folder.text,
     );
+}
+
+// reference: src/harness/nav_hint_test.odin:90
+// The read result exposes the navigation line, not the parser's absolute path.
+test "reference read range definition" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+    fixture.context.finder = trees.finder();
+    try fixture.put("src/a.odin", "package a\n\nFoo :: struct {\n\tx: int,\n}\n\n" ++
+        "helper :: proc(n: int) -> int {\n\treturn n * 2\n}\n");
+    try fixture.put("py/b.py", "class Box:\n    def get(self):\n        return 1\n\n" ++
+        "def top(a):\n    return a\n");
+    var many: Io.Writer.Allocating = .init(fixture.arena_state.allocator());
+    try many.writer.writeAll("package many\n\n");
+    for (0..8) |index| try many.writer.print("p{d} :: proc() {{}}\n\n", .{index});
+    try fixture.put("many/c.odin", many.written());
+    try fixture.put("many/d.py", "def a():\n    pass\ndef b():\n    pass\ndef c():\n    pass\n" ++
+        "def d():\n    pass\ndef e():\n    pass\ndef f():\n    pass\n");
+    try fixture.put("txt/notes.txt", "type foo\nstruct bar\n");
+    const cases = [_]struct { args: []const u8, line: []const u8 }{
+        .{
+            .args = "{\"path\":\"src/a.odin\",\"offset\":8,\"limit\":2}",
+            .line = "[in helper 7-9]",
+        },
+        .{ .args = "{\"path\":\"py/b.py\",\"offset\":3,\"limit\":1}", .line = "[in Box.get 2-3]" },
+        .{ .args = "{\"path\":\"src/a.odin\",\"offset\":1,\"limit\":2}", .line = "" },
+        .{ .args = "{\"path\":\"src/a.odin\"}", .line = "" },
+        .{ .args = "{\"path\":\"src/a.odin\",\"symbol\":\"helper\"}", .line = "" },
+        .{ .args = "{\"path\":\"src/a.odin\",\"offset\":8,\"raw\":true}", .line = "" },
+        .{ .args = "{\"path\":\"txt/notes.txt\",\"offset\":1,\"limit\":2}", .line = "" },
+    };
+    for (cases) |case| {
+        const result = try fixture.call(read, case.args, false);
+        errdefer std.debug.print("{s}: {s}\n", .{ case.args, result.text });
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings(case.line, result.nav);
+    }
+}
+
+// reference: src/harness/bounded_read_test.odin:192 (positional read cases)
+// FileReadPositional returns bytes or an error, not a terminal status with bytes.
+test "reference bounded read stream errors" {
+    const Input = struct {
+        var source: []const u8 = "";
+        var chunk_bytes: usize = 0;
+        var snapshot_bytes: u64 = 0;
+        var terminal: ?Io.File.ReadPositionalError = null;
+
+        fn read_at(
+            _: ?*anyopaque,
+            _: Io.File,
+            dest: []const []u8,
+            at: u64,
+        ) Io.File.ReadPositionalError!usize {
+            if (at >= source.len) {
+                if (terminal) |err| return err;
+                return 0;
+            }
+            const start: usize = @intCast(at);
+            const count = @min(source.len - start, chunk_bytes, dest[0].len);
+            @memcpy(dest[0][0..count], source[start..][0..count]);
+            return count;
+        }
+
+        fn stat(ctx: ?*anyopaque, file: Io.File) Io.File.StatError!Io.File.Stat {
+            var result = try testing.io.vtable.fileStat(ctx, file);
+            result.size = snapshot_bytes;
+            return result;
+        }
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("fixture", "");
+    var vtable = testing.io.vtable.*;
+    vtable.fileReadPositional = Input.read_at;
+    vtable.fileStat = Input.stat;
+    fixture.context.io.vtable = &vtable;
+    const arena = fixture.arena_state.allocator();
+    const unicode_line = "é😀\r\n";
+    const source = try arena.alloc(u8, unicode_line.len * 5000);
+    for (0..5000) |index| {
+        const start = index * unicode_line.len;
+        @memcpy(source[start..][0..unicode_line.len], unicode_line);
+    }
+    Input.source = source;
+    Input.terminal = null;
+    Input.snapshot_bytes = 0;
+    for ([_]usize{ 1, 3, 65536 }) |chunk_bytes| {
+        Input.chunk_bytes = chunk_bytes;
+        const args = "{\"path\":\"fixture\",\"offset\":1,\"limit\":1000}";
+        const page = try fixture.call(read, args, false);
+        try testing.expect(!page.failed);
+        try testing.expect(std.mem.find(u8, page.text, "\nlines: 1-1000 of 5000\n") != null);
+        try testing.expect(std.mem.find(u8, page.text, "read on") == null);
+    }
+
+    // The file interface supplies InputOutput for a late I/O error, not Invalid_Argument.
+    const line = "long line\n";
+    const long_source = try arena.alloc(u8, line.len * 10000);
+    for (0..10000) |index| @memcpy(long_source[index * line.len ..][0..line.len], line);
+    Input.chunk_bytes = 1024;
+    Input.terminal = error.InputOutput;
+    for ([_][]const u8{ long_source, "\x00binary" }) |data| {
+        Input.source = data;
+        const args = "{\"path\":\"fixture\",\"offset\":1,\"limit\":100000}";
+        const page = try fixture.call(read, args, false);
+        try testing.expect(page.failed);
+        try testing.expect(std.mem.startsWith(u8, page.text, "cannot read fixture:"));
+    }
+
+    Input.chunk_bytes = 2;
+    Input.terminal = null;
+    const args = "{\"path\":\"fixture\",\"offset\":1,\"limit\":1}";
+    const expected = "path: fixture\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1\tabc\n";
+    Input.source = "abc";
+    Input.snapshot_bytes = 100;
+    const shrunk = try fixture.call(read, args, false);
+    try testing.expectEqualStrings(expected, shrunk.text);
+    Input.source = "abc\nlater";
+    Input.snapshot_bytes = 3;
+    const grown = try fixture.call(read, args, false);
+    try testing.expectEqualStrings(expected, grown.text);
 }
 
 test "harness files: a ranged folder read keeps the folder refusal" {

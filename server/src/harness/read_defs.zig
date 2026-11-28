@@ -2912,6 +2912,49 @@ test "read defs: symbol= shows the definition's numbered lines" {
         "{\n     9\t        return run(1);\n    10\t    }\n", result.text);
 }
 
+// reference: src/agent_core/code_outline_test.odin:47
+// Classify each point and keep the empty entries in their original positions.
+test "reference code outline answer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.odin",
+        .data = "package a\n\n// helper doubles n.\nhelper :: proc(n: int) -> int {\n" ++
+            "\treturn n * 2\n}\n\nuse :: proc() {\n\tx := helper(3) // helper here\n\t_ = x\n}\n",
+    });
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(testing.io, &root_buffer);
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+    const context: files.Context = .{
+        .io = testing.io,
+        .root = root_buffer[0..length],
+        .finder = trees.finder(),
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const items = "[{\"path\":\"a.odin\",\"line\":4,\"col\":1}," ++
+        "{\"path\":\"a.odin\",\"line\":9,\"col\":7},{\"path\":\"a.odin\",\"line\":9,\"col\":20}," ++
+        "{\"path\":\"a.odin\",\"line\":3,\"col\":4}," ++
+        "{\"path\":\"missing.odin\",\"line\":1,\"col\":1}," ++
+        "{\"path\":\"a.odin\",\"line\":99,\"col\":1}]";
+    const result = try @import("code_outline.zig").run(
+        arena_state.allocator(),
+        &context,
+        "{\"items\":" ++ items ++ "}",
+    );
+    try testing.expect(!result.failed);
+    try testing.expectEqualStrings(
+        "[{\"kind\":\"definition\",\"symbol\":\"helper\",\"symbol_kind\":\"function\"," ++
+            "\"first\":4,\"last\":6}," ++
+            "{\"kind\":\"call\",\"symbol\":\"use\",\"symbol_kind\":\"function\"," ++
+            "\"first\":8,\"last\":11}," ++
+            "{\"kind\":\"comment\",\"symbol\":\"use\",\"symbol_kind\":\"function\"," ++
+            "\"first\":8,\"last\":11},{\"kind\":\"comment\"},{},{}]",
+        result.text,
+    );
+}
+
 test "read defs: a range read names the definition it starts in, a whole read names none" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -4427,10 +4470,13 @@ test "read defs: a byte cut names the total and the next offset, a long line its
         "[1 long lines cut at 2000 bytes; codemode read_all(path) gives the exact bytes]\n") != null);
 }
 
+// reference: src/harness/bounded_read_test.odin:232 (direct calls)
 test "read defs: fractional and text offsets read as the defaults, a cancel flag is ignored" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    // This reference directory has only the file "a".
+    try fixture.tmp.dir.deleteTree(testing.io, "src");
     try fixture.put("a", "first\r\nsecond\n");
     // A direct read never checks the cancel flag; a batch checks it before the start.
     var stop: std.atomic.Value(bool) = .init(true);
@@ -4459,7 +4505,10 @@ test "read defs: fractional and text offsets read as the defaults, a cancel flag
     }
     const absent = try fixture.call(files.read, "{\"path\":\"absent\"}", false);
     try testing.expect(absent.failed);
-    try testing.expect(std.mem.startsWith(u8, absent.text, "cannot read absent: Not_Exist"));
+    try testing.expectEqualStrings(
+        "cannot read absent: Not_Exist\nNearest folder that exists: .. It has: a.",
+        absent.text,
+    );
 }
 
 test "read defs: a C struct field is a variable in the outline, a nested struct a struct" {

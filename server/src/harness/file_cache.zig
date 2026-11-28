@@ -201,6 +201,160 @@ test "script file cache: hits own bytes, changed files miss, and clear invalidat
         }
     }
 }
+// reference: src/harness/file_cache_test.odin:32
+// Use the real range and edit routes with a lease, and count reads on the same file.
+test "reference same-file cache" {
+    const testing = std.testing;
+    const Probe = struct {
+        var reads: usize = 0;
+
+        fn read_positional(
+            userdata: ?*anyopaque,
+            file: Io.File,
+            data: []const []u8,
+            offset: u64,
+        ) Io.File.ReadPositionalError!usize {
+            reads += 1;
+            return testing.io.vtable.fileReadPositional(userdata, file, data, offset);
+        }
+    };
+    const path = "a.odin";
+    const source = "package a\n\none :: proc() {\n\tx := 1\n}\n\ntwo :: proc() {\n\ty := 2\n}\n";
+    const first_args = "{\"path\":\"a.odin\",\"offset\":4,\"limit\":1}";
+    const second_args = "{\"path\":\"a.odin\",\"offset\":8,\"limit\":1}";
+    const tools = @import("files.zig");
+    const Args = tools.Args;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const full = try std.fs.path.join(arena, &.{ root, path });
+    var trees: @import("../syntax/tree_finder.zig") = .{ .io = testing.io };
+    defer trees.deinit();
+    var vtable = testing.io.vtable.*;
+    vtable.fileReadPositional = Probe.read_positional;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    const lease = Lease.acquire(io);
+    try testing.expect(lease != .none);
+    defer lease.release(io);
+    const plain: tools.Context = .{ .io = io, .root = root, .finder = trees.finder() };
+    var cached = plain;
+    cached.file_lease = lease;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = source });
+    const cold = try tools.read(arena, &plain, Args.parse(arena, first_args), false);
+    const first = try tools.read(arena, &cached, Args.parse(arena, first_args), false);
+    try testing.expectEqualStrings(cold.nav, first.nav);
+    try testing.expectEqualStrings("[in one 3-5]", first.nav);
+    {
+        const opened = try tmp.dir.openFile(io, path, .{});
+        defer opened.close(io);
+        const stat = try opened.stat(io);
+        const kept = try lease.bytes(io, arena, full, stat, BYTES_MAX) orelse
+            return error.MissingHit;
+        try testing.expectEqualStrings(source, kept);
+    }
+    Probe.reads = 0;
+    const second = try tools.read(arena, &cached, Args.parse(arena, second_args), false);
+    try testing.expectEqualStrings("[in two 7-9]", second.nav);
+    try testing.expectEqual(0, Probe.reads);
+
+    const edits = [_][]const u8{
+        "{\"path\":\"a.odin\",\"oldText\":\"x := 1\",\"newText\":\"x := 10\"}",
+        "{\"path\":\"a.odin\",\"oldText\":\"z := 3\",\"newText\":\"z := 4\"}",
+        "{\"path\":\"a.odin\",\"oldText\":\"x := 10\",\"newText\":\"x := 11\\n\\tw := 0\"}",
+        "{\"path\":\"a.odin\",\"oldText\":\"x := 10\",\"newText\":\"x := 11\"}",
+    };
+    var want: [edits.len]@import("catalog.zig").Result = undefined;
+    for (edits, &want) |args, *result|
+        result.* = try tools.edit(arena, &plain, Args.parse(arena, args), false);
+    const want_file = try tmp.dir.readFileAlloc(io, path, arena, .limited(128));
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = source });
+    const failed = [_]bool{ false, true, false, true };
+    for (edits, want, failed) |args, expected, is_error| {
+        const result = try tools.edit(arena, &cached, Args.parse(arena, args), false);
+        try testing.expectEqualStrings(expected.text, result.text);
+        try testing.expectEqual(expected.failed, result.failed);
+        try testing.expectEqual(is_error, result.failed);
+    }
+    const got_file = try tmp.dir.readFileAlloc(io, path, arena, .limited(128));
+    try testing.expectEqualStrings(want_file, got_file);
+    const moved_args = "{\"path\":\"a.odin\",\"offset\":9,\"limit\":1}";
+    const moved = try tools.read(arena, &cached, Args.parse(arena, moved_args), false);
+    try testing.expectEqualStrings("[in two 8-10]", moved.nav);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "package a\n\nthree :: proc() {}\n" });
+    const change = "{\"path\":\"a.odin\",\"oldText\":\"three\",\"newText\":\"four\"}";
+    const edited = try tools.edit(arena, &cached, Args.parse(arena, change), false);
+    try testing.expect(!edited.failed);
+    const now = try tmp.dir.readFileAlloc(io, path, arena, .limited(128));
+    try testing.expectEqualStrings("package a\n\nfour :: proc() {}\n", now);
+    try expect_reload_after_external_edits(io, tmp.dir, arena, &cached, full);
+}
+
+const ReloadTestError = Io.File.OpenError || Io.File.SetTimestampsError || Io.File.StatError ||
+    Io.Dir.WriteFileError || Io.Dir.RenameError || Io.File.WritePositionalError ||
+    Allocator.Error || error{ MissingHit, TestExpectedEqual, TestUnexpectedResult };
+
+// Preserve size and mtime. A replacement changes the inode; an in-place write does not.
+fn expect_reload_after_external_edits(
+    io: Io,
+    dir: Io.Dir,
+    arena: Allocator,
+    context: *const @import("files.zig").Context,
+    full: []const u8,
+) ReloadTestError!void {
+    const testing = std.testing;
+    const tools = @import("files.zig");
+    const path = "a.odin";
+    const args = tools.Args.parse(arena, "{\"path\":\"a.odin\",\"raw\":true}");
+    const stamp: Io.Timestamp = .{ .nanoseconds = 1_000_000_000 };
+    const original = try dir.openFile(io, path, .{ .mode = .read_write });
+    defer original.close(io);
+    try original.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
+    const initial = try tools.read(arena, context, args, false);
+    try testing.expect(!initial.failed);
+    try testing.expectEqualStrings("package a\n\nfour :: proc() {}\n", initial.text);
+    const before = try original.stat(io);
+    const lease = context.file_lease;
+    const cached_original = try lease.bytes(io, arena, full, before, BYTES_MAX) orelse
+        return error.MissingHit;
+    try testing.expectEqualStrings(initial.text, cached_original);
+    const replacement_bytes = "package a\n\nfive :: proc() {}\n";
+    try dir.writeFile(io, .{ .sub_path = "replacement", .data = replacement_bytes });
+    const replacement = try dir.openFile(io, "replacement", .{ .mode = .read_write });
+    defer replacement.close(io);
+    try replacement.setTimestamps(io, .{ .modify_timestamp = .{ .new = before.mtime } });
+    try dir.rename("replacement", dir, path, io);
+    const replaced = try replacement.stat(io);
+    try testing.expect(before.inode != replaced.inode);
+    try testing.expectEqual(before.size, replaced.size);
+    try testing.expectEqual(before.mtime.nanoseconds, replaced.mtime.nanoseconds);
+    const after_replace = try tools.read(arena, context, args, false);
+    try testing.expect(!after_replace.failed);
+    try testing.expectEqualStrings(replacement_bytes, after_replace.text);
+    const cached_replacement = try lease.bytes(io, arena, full, replaced, BYTES_MAX) orelse
+        return error.MissingHit;
+    try testing.expectEqualStrings(replacement_bytes, cached_replacement);
+
+    const in_place_bytes = "package a\n\nnine :: proc() {}\n";
+    try replacement.writePositionalAll(io, in_place_bytes, 0);
+    try replacement.setTimestamps(io, .{ .modify_timestamp = .{ .new = replaced.mtime } });
+    const after = try replacement.stat(io);
+    try testing.expectEqual(replaced.inode, after.inode);
+    try testing.expectEqual(replaced.size, after.size);
+    try testing.expectEqual(replaced.mtime.nanoseconds, after.mtime.nanoseconds);
+    const after_edit = try tools.read(arena, context, args, false);
+    try testing.expect(!after_edit.failed);
+    try testing.expectEqualStrings(in_place_bytes, after_edit.text);
+    const kept = try lease.bytes(io, arena, full, after, BYTES_MAX) orelse return error.MissingHit;
+    try testing.expectEqualStrings(in_place_bytes, kept);
+    lease.clear(io);
+    try testing.expectEqual(null, try lease.bytes(io, arena, full, after, BYTES_MAX));
+}
+
 test "script file cache: exceeding 32 MiB drops the old set" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
