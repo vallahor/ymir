@@ -4319,6 +4319,191 @@ const ReferenceProject = struct {
     }
 };
 
+// reference: src/agent_core/nav_hint_test.odin:14
+test "reference: navigation hints arrive after script output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/a.odin", "package a\n\nhelper :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n");
+    try project.write("b.py", "class Box:\n    def get(self):\n        return 1\n");
+    try project.write("notes.txt", "a\nb\nc\n");
+    try project.start();
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const range = "{\"path\":\"src/a.odin\",\"offset\":4,\"limit\":1}";
+    const python = "{\"path\":\"b.py\",\"offset\":3,\"limit\":1}";
+    const cases = [_][2][]const u8{
+        .{ range, "[in helper 3-5]" },
+        .{ "{\"path\":\"src/a.odin\",\"offset\":1,\"limit\":1}", "" },
+        .{ range, "[in helper 3-5]" },
+        .{ range, "[in helper 3-5]" },
+        .{ python, "[in Box.get 2-3]" },
+        .{ "{\"path\":\"src/a.odin\"}", "" },
+        .{ "{\"path\":\"src/a.odin\",\"symbol\":\"helper\"}", "" },
+        .{ "{\"path\":\"notes.txt\",\"offset\":2,\"limit\":1}", "" },
+    };
+    for (cases) |case| {
+        const result = project.harness.run(arena, .read, case[0], false, &project.stop, .direct);
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings(case[1], result.nav);
+    }
+    var stopped: std.atomic.Value(bool) = .init(true);
+    const refused = project.harness.run(arena, .read, range, false, &stopped, .direct);
+    try testing.expect(refused.failed);
+    try testing.expectEqualStrings("", refused.nav);
+    const sed = project.harness.run(
+        arena,
+        .bash,
+        "{\"command\":\"sed -n 3,5p src/a.odin\"}",
+        true,
+        &project.stop,
+        .direct,
+    );
+    try testing.expect(!sed.failed);
+    const sed_hint = "hint: read{path=\"src/a.odin\", offset=3, limit=3}";
+    try testing.expect(std.mem.startsWith(u8, sed.nav, sed_hint));
+    const cat = project.harness.run(
+        arena,
+        .bash,
+        "{\"command\":\"cat notes.txt\"}",
+        true,
+        &project.stop,
+        .direct,
+    );
+    try testing.expect(!cat.failed);
+    try testing.expectEqualStrings("", cat.nav);
+    const nested = try project.run("nav",
+        \\local s=tools.read{path="b.py", offset=2, limit=2};
+        \\assert(not s:find("[in Box", 1, true), s); text(s)
+        \\local b=tools.bash{command="cat src/a.odin"};
+        \\assert(not b:find("hint: ", 1, true), b); text(b)
+        \\text(#tools.read({path="src/a.odin", offset=4, limit=1}, {structured=true}).lines)
+    , false);
+    errdefer std.debug.print("navigation run: {s}\n", .{nested.text});
+    try testing.expect(!nested.is_error);
+    try testing.expectEqual(1, std.mem.count(u8, nested.text, "[in Box.get 2-3]"));
+    try testing.expectEqual(1, std.mem.count(u8, nested.text, "hint: read{path=\"src/a.odin\"}"));
+    const count = std.mem.find(u8, nested.text, "\n1\n") orelse return error.MissingLineCount;
+    const hint = std.mem.find(u8, nested.text, "[in Box.get 2-3") orelse return error.MissingHint;
+    try testing.expect(count < hint);
+    const direct = project.session.tools().run(arena, .{
+        .id = "e",
+        .name = "read",
+        .args_json = python,
+    }, &project.stop);
+    try testing.expect(!direct.is_error);
+    try testing.expect(std.mem.endsWith(u8, direct.text, "[in Box.get 2-3]"));
+}
+
+// reference: src/agent_core/outcome_test.odin:131
+test "reference: outcome pass follows actual workspace changes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const pass = outcome_pieces.Pieces.initOne(.pass);
+    const check = "local ok, rep = check{paths={\"a.txt\"}}; assert(ok, rep); text(rep)";
+    const check_line = "\n" ++ outcome_pieces.CHECK_PASS_LINE;
+    const pass_line = "\n" ++ outcome_pieces.PASS_LINE;
+    for ([_]bool{ true, false }) |in_git| {
+        var project: ReferenceProject = undefined;
+        try project.init(.auto);
+        defer project.deinit();
+        try project.write("a.txt", "one\n");
+        try project.write("src/pk/p_test.odin", "package pk\n\nimport \"core:testing\"\n\n" ++
+            "@(test)\ntest_one :: proc(t: ^testing.T) {\n\tx := 1\n" ++
+            "\ttesting.expect_value(t, x, 2)\n}\n");
+        if (in_git) {
+            const arena = project.memory.allocator();
+            const commands = [_][]const u8{
+                "git init -q",
+                "git add -A",
+                "git -c user.name=test -c user.email=test@example.com commit -qm base",
+            };
+            for (commands) |command| {
+                const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
+                const result = project.harness.run(
+                    arena,
+                    .bash,
+                    args,
+                    false,
+                    &project.stop,
+                    .script,
+                );
+                errdefer std.debug.print("{s}: {s}\n", .{ command, result.text });
+                try testing.expect(!result.failed);
+            }
+        }
+        const arena = project.memory.allocator();
+        var git_env: std.process.Environ.Map = .init(arena);
+        defer git_env.deinit();
+        const fixture_dir = try project.fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+        const home = try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena);
+        try git_env.put("HOME", home);
+        try git_env.put("PATH", "/opt/homebrew/bin:/usr/bin:/bin");
+        // Ignore the synthetic parent marker and any enclosing checkout.
+        try git_env.put("GIT_CEILING_DIRECTORIES", fixture_dir);
+        try project.write(".ymir/checks.json",
+            \\{"checks":[{"id":"txt","include":["*.txt"],"run":["/bin/sh","-c",
+            \\"exit 0","check","{files}"],"per":"file"}],"runners":[{"id":"tests",
+            \\"run":["/bin/sh","-c","printf 'ok   pk (1s) \\n'; exit 0","tests","{args}"],
+            \\"format":"odin","dirs":["src/{arg}"]}]}
+        );
+        {
+            const session = if (in_git) "pass-git" else "pass";
+            try project.start_with(.{ .outcome = pass, .session = session }, null);
+            defer project.session.deinit();
+            project.session.codemode.outcome = pass;
+            if (project.session.codemode.workspace) |*workspace| workspace.git_env = &git_env;
+            const first = try outcome_pass_text(&project, check);
+            try testing.expect(std.mem.find(u8, first, "Passed after") == null);
+            const noop = "tools.bash{command=\"echo same\"}; " ++ check;
+            const same = try outcome_pass_text(&project, noop);
+            try testing.expect(std.mem.find(u8, same, "Passed after") == null);
+            _ = try outcome_pass_text(&project, "tools.bash{command=\"echo two >> a.txt\"}");
+            const changed = try outcome_pass_text(&project, check);
+            errdefer std.debug.print("after bash, git={}: {s}\n", .{ in_git, changed });
+            try testing.expect(std.mem.endsWith(u8, changed, check_line));
+            try testing.expect(std.mem.find(u8, changed, outcome_pieces.PASS_LINE) == null);
+            const tested = try outcome_pass_text(&project, "local r = tests{packages={'pk'}}; " ++
+                "assert(r.ok and r.outcome_note == nil, r.text); text(r.text)");
+            try testing.expect(std.mem.endsWith(u8, tested, pass_line));
+        }
+        {
+            try project.start_with(.{ .outcome = pass, .session = "pass-edit" }, null);
+            defer project.session.deinit();
+            project.session.codemode.outcome = pass;
+            const first = try outcome_pass_text(&project, check);
+            try testing.expect(std.mem.find(u8, first, outcome_pieces.PASS_LINE) == null);
+            const edit = "tools.edit{path=\"a.txt\",oldText=\"one\",newText=\"ONE\"}; " ++ check;
+            const edited = try outcome_pass_text(&project, edit);
+            try testing.expect(std.mem.endsWith(u8, edited, check_line));
+        }
+        {
+            try project.start_with(.{ .outcome = .empty, .session = "pass-off" }, null);
+            defer project.session.deinit();
+            project.session.codemode.outcome = .empty;
+            const edit = "tools.edit{path=\"a.txt\",oldText=\"ONE\",newText=\"one\"}; ";
+            const bash = "tools.bash{command=\"echo three >> a.txt\"}; " ++ check;
+            const quiet = try outcome_pass_text(&project, edit ++ bash);
+            try testing.expect(std.mem.find(u8, quiet, "Passed after") == null);
+        }
+    }
+}
+
+const OutcomePassTestError = error{ OutOfMemory, CodemodeFailed };
+
+fn outcome_pass_text(
+    project: *ReferenceProject,
+    script: []const u8,
+) OutcomePassTestError![]const u8 {
+    const result = try project.run("outcome-pass", script, true);
+    if (result.is_error) {
+        std.debug.print("{s}: {s}\n", .{ script, result.text });
+        return error.CodemodeFailed;
+    }
+    return result.text;
+}
+
 // reference: src/agent_core/outcome_test.odin:64
 test "reference: failures get source context only with the context piece" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
