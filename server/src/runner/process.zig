@@ -8436,6 +8436,12 @@ test "runner process: standalone claim refuses worker state added after startup"
 // no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
 test "runner process: standalone claim blocks a later scheduled worker until exit" {
     try test_headless_claim(.handover);
+    try test_headless_claim(.handover_alias);
+}
+
+// no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
+test "runner process: standalone claim refuses a checkout alias that no longer resolves" {
+    try test_headless_claim(.missing_alias);
 }
 
 // reference: src/agent_core/workers.odin:1300-1308
@@ -8449,7 +8455,22 @@ test "runner process: claim{} keeps the hosted refusal if the planner did not op
     try test_headless_claim(.hosted_failure);
 }
 
-const HeadlessClaimCase = enum { empty, late_worker, handover, scheduled, hosted_failure };
+const HeadlessClaimCase = enum {
+    empty,
+    late_worker,
+    handover,
+    handover_alias,
+    missing_alias,
+    scheduled,
+    hosted_failure,
+
+    fn uses_alias(case: HeadlessClaimCase) bool {
+        return switch (case) {
+            .handover_alias, .missing_alias => true,
+            else => false,
+        };
+    }
+};
 const CLAIM_SCRIPT =
     \\local ok, result = pcall(claim, {paths={'a'}})
     \\if ok then return tostring(result) end
@@ -8475,9 +8496,15 @@ fn test_headless_claim(case: HeadlessClaimCase) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const root = try safe_root.create(arena, io, null);
+    const fixture = try safe_root.create(arena, io, null);
     const dir = std.Io.Dir.cwd();
-    defer dir.deleteTree(io, root) catch |err| std.log.warn("claim fixture: {t}", .{err});
+    defer dir.deleteTree(io, fixture) catch |err| std.log.warn("claim fixture: {t}", .{err});
+    const root = if (case.uses_alias()) checkout: {
+        const checkout = try arena.print("{s}/checkout", .{fixture});
+        try dir.createDir(io, checkout, .default_dir);
+        try dir.writeFile(io, .{ .sub_path = try arena.print("{s}/a", .{checkout}), .data = "" });
+        break :checkout checkout;
+    } else fixture;
     const home = try arena.print("{s}/home", .{root});
     const state = try arena.print("{s}/state", .{root});
     const temp = try arena.print("{s}/tmp", .{root});
@@ -8590,11 +8617,18 @@ fn test_claim_session(
     const gpa = testing.allocator;
     var driver: ClaimTestRunner = undefined;
     const script = if (case == .empty) EMPTY_CLAIM_SCRIPT else CLAIM_SCRIPT;
+    const standalone_root = if (case.uses_alias()) link: {
+        const parent = std.fs.path.dirname(root) orelse return error.NoDirectory;
+        const alias = try arena.print("{s}/alias", .{parent});
+        try std.Io.Dir.cwd().symLink(io, root, alias, .{ .is_directory = true });
+        break :link alias;
+    } else root;
     try driver.start(&.{
-        binary, "--run", "--root", root, "--session", "s_claim", "--backend", "ymir",
+        binary, "--run", "--root", standalone_root, "--session", "s_claim", "--backend", "ymir",
     }, root, env, script);
     defer driver.deinit();
     try driver.read("\"method\":\"runner/ready\"");
+    if (case == .missing_alias) try std.Io.Dir.cwd().deleteFile(io, standalone_root);
     var db = try sqlite_claim_test_open(db_path);
     defer db.close();
     if (case == .late_worker) try worker_db.run_put(db, gpa, &.{
@@ -8611,13 +8645,17 @@ fn test_claim_session(
     const claim_turn_ms_max = 5_000;
     try testing.expect(started.untilNow(io, .awake).toMilliseconds() < claim_turn_ms_max);
     try driver.expect_result(arena, switch (case) {
-        .empty, .handover => "true",
-        .late_worker => "false: claim refused: scheduler state is unknown " ++
+        .empty, .handover, .handover_alias => "true",
+        .late_worker, .missing_alias => "false: claim refused: scheduler state is unknown " ++
             "(scheduler_state_unknown)|scheduler_state_unknown",
         .hosted_failure => "false: a: the session host's worker scheduler did not answer|nil",
         .scheduled => unreachable,
     });
-    if (case == .handover) {
+    if (case == .missing_alias) {
+        const bus = try worker_db.bus_load(db, arena);
+        try testing.expectEqual(0, bus.holds.items.len);
+    }
+    if (case == .handover or case == .handover_alias) {
         var host: ClaimTestScheduler = undefined;
         try host.init(db);
         defer host.deinit();

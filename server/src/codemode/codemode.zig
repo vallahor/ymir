@@ -4735,14 +4735,19 @@ fn reserve_standalone_claims(
 ) worker_db.StandaloneClaimError!void {
     const claimant = options.standalone_claims orelse unreachable;
     const io = options.io orelse return error.SchedulerStateUnknown;
-    const path = platform_paths.project_file(arena, .native, options.root, .project_db) catch |err|
+    // The scheduler builds relative claims from the real path of the worker's cwd.
+    const root = platform_paths.real_path(arena, io, options.root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.SchedulerStateUnknown,
+    };
+    const path = platform_paths.project_file(arena, .native, root, .project_db) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.SchedulerStateUnknown,
         };
     const patterns = try arena.alloc([]const u8, paths.len);
     for (paths, patterns) |given, *pattern| {
-        pattern.* = try worker_db.claim_pattern(arena, options.root, given);
+        pattern.* = try worker_db.claim_pattern(arena, root, given);
     }
     // Do not wait for a busy store. A failed check or write cannot grant the paths.
     var db = try sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_write);
