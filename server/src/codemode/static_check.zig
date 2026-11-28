@@ -16,7 +16,8 @@ const NodeId = ast_module.NodeId;
 const helpers = @import("helpers.zig");
 const tool_fields = @import("tool_fields.zig");
 const name_check = @import("name_check.zig");
-const Tool = @import("catalog.zig").Tool;
+const catalog = @import("catalog.zig");
+const Tool = catalog.Tool;
 
 /// The most problems one check names; the rest are counted.
 pub const PROBLEMS_SHOWN: u32 = 8;
@@ -146,12 +147,17 @@ fn literal_fields(
 ) Allocator.Error!?[]const Field {
     const args = tree.span_ids(call.list);
     if (args.len == 0) return null;
-    return table_fields(arena, tree, args[0]);
+    return table_fields(arena, tree, args[0], false);
 }
 
 /// The named fields of the table node `id`; null: no table, or a table with a positional item
-/// or a computed key. A field set to nil is absent.
-fn table_fields(arena: Allocator, tree: *const Ast, id: NodeId) Allocator.Error!?[]const Field {
+/// or a computed key. Keep nil expect values only to find the last assignment to expect.
+fn table_fields(
+    arena: Allocator,
+    tree: *const Ast,
+    id: NodeId,
+    keep_nil_expect: bool,
+) Allocator.Error!?[]const Field {
     const table = tree.full(id);
     if (table.kind != .table) return null;
     const keys = tree.span_ids(table.list2);
@@ -162,8 +168,12 @@ fn table_fields(arena: Allocator, tree: *const Ast, id: NodeId) Allocator.Error!
         if (key == 0) return null;
         const key_node = tree.full(key);
         if (key_node.kind != .string) return null;
-        if (tree.nodes.items(.kind)[v] == .nil) continue;
-        fields.appendAssumeCapacity(.{ .key = tree.str_text(@intCast(key_node.v)), .value = v });
+        const text = tree.str_text(@intCast(key_node.v));
+        if (tree.nodes.items(.kind)[v] == .nil) {
+            if (!keep_nil_expect or
+                std.meta.stringToEnum(catalog.ResultOption, text) != .expect) continue;
+        }
+        fields.appendAssumeCapacity(.{ .key = text, .value = v });
     }
     return fields.items;
 }
@@ -244,16 +254,16 @@ fn options_problem(
             else => {},
         };
     }
-    const fields = try table_fields(arena, tree, args[1]) orelse return null;
+    const fields = try table_fields(arena, tree, args[1], true) orelse return null;
     // The key in its first place, with its last value.
     var last: std.StringArrayHashMapUnmanaged(NodeId) = .empty;
     for (fields) |field| try last.put(arena, field.key, field.value);
     if (args.len == 3) {
-        if (try table_fields(arena, tree, args[2])) |more| {
+        if (try table_fields(arena, tree, args[2], true)) |more| {
             const from_options = last.count();
             for (more) |field| {
                 if (last.getIndex(field.key)) |at| {
-                    if (at < from_options) continue;
+                    if (at < from_options and kinds[last.values()[at]] != .nil) continue;
                 }
                 try last.put(arena, field.key, field.value);
             }
@@ -261,12 +271,47 @@ fn options_problem(
     }
     for (last.keys(), last.values()) |key, v| {
         const literal = literal_type(kinds[v]) orelse continue;
-        const is_structured = std.mem.eql(u8, key, "structured");
-        if (is_structured and literal == .boolean) continue;
-        if (is_structured) return refused;
-        return try arena.print("{s}; {s} is not a field of tools.{s}", .{ refused, key, name });
+        switch (std.meta.stringToEnum(catalog.ResultOption, key) orelse {
+            return try arena.print("{s}; {s} is not a field of tools.{s}", .{ refused, key, name });
+        }) {
+            .structured => if (literal != .boolean) return refused,
+            .expect => {
+                if (literal != .string) {
+                    return try arena.print(
+                        "{s}; {s} is not a field of tools.{s}",
+                        .{ refused, key, name },
+                    );
+                }
+                const text = tree.str_text(@intCast(tree.full(v).v));
+                const result_expect = std.meta.stringToEnum(catalog.Expect, text) orelse
+                    continue; // The call already names invalid expect values.
+                const argument = try argument_expect(arena, tree, args[0]) orelse continue;
+                if (argument == result_expect) continue;
+                return try arena.print("{s}: " ++ catalog.EXPECT_CONFLICT, .{
+                    name, argument, result_expect,
+                });
+            },
+        }
     }
     return null;
+}
+
+fn argument_expect(
+    arena: Allocator,
+    tree: *const Ast,
+    id: NodeId,
+) Allocator.Error!?catalog.Expect {
+    const fields = try table_fields(arena, tree, id, true) orelse return null;
+    var argument: ?catalog.Expect = null;
+    for (fields) |field| {
+        if (std.meta.stringToEnum(catalog.ResultOption, field.key) != .expect) continue;
+        const node = tree.full(field.value);
+        argument = if (node.kind == .string)
+            std.meta.stringToEnum(catalog.Expect, tree.str_text(@intCast(node.v)))
+        else
+            null;
+    }
+    return argument;
 }
 
 /// The catalog tool of `tools.NAME`, also through a client prefix; null: none.

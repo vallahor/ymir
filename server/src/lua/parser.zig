@@ -921,6 +921,12 @@ fn primary_exp(p: *Parser) Fail!Exp {
             return .{ .node = e.node };
         },
         .name => return p.single_var(),
+        .string => {
+            if (try p.lookahead() != ch(':')) return p.syntax_error("unexpected symbol");
+            const n = try p.str_node(p.t);
+            try p.next();
+            return .{ .node = n };
+        },
         else => return p.syntax_error("unexpected symbol"),
     }
 }
@@ -932,9 +938,13 @@ fn parenthesized(p: *Parser, e: Exp) Allocator.Error!Exp {
 }
 
 fn suffixed_exp(p: *Parser) Fail!Exp {
-    // lparser.c: the call's line and check_match's line are where the expression starts.
-    const line = p.lx.line;
-    var e = try p.primary_exp();
+    // The call's line is where the expression starts.
+    const line = if (p.t.kind == .string) p.t.line else p.lx.line;
+    return p.exp_suffix(try p.primary_exp(), line);
+}
+
+fn exp_suffix(p: *Parser, base: Exp, line: i32) Fail!Exp {
+    var e = base;
     // Each turn consumes a token: bounded by the source.
     while (true) {
         switch (p.t.kind) {
@@ -982,7 +992,13 @@ fn simple_exp(p: *Parser) Fail!Exp {
                 p.set(n, .flags, .{ .non_decimal = hex or t.value > std.math.maxInt(i64) });
             }
         },
-        .string => n = try p.str_node(t),
+        .string => {
+            const e: Exp = .{ .node = try p.str_node(t) };
+            try p.next();
+            // Only a method call can start a suffix on an unparenthesized string.
+            if (p.t.kind == ch(':')) return p.exp_suffix(e, t.line);
+            return e;
+        },
         .kw_nil => n = try p.new_node(.nil, t.line),
         .kw_true => n = try p.new_node(.true, t.line),
         .kw_false => n = try p.new_node(.false, t.line),
@@ -1358,9 +1374,9 @@ fn for_stat(p: *Parser, line: i32, tline: i32) Fail!void {
     try p.enter_block(true);
     try p.next();
     const tok = try p.check_name();
-    const attrib: Attrib = if (p.options.loop_const) .loop else .regular;
     switch (p.t.kind) {
         ch('=') => {
+            const attrib: Attrib = if (p.options.loop_const) .loop else .regular;
             // lparser.c fornum: 3 internal slots.
             for (0..3) |_| try p.new_hidden();
             const v = try p.new_localvar(@intCast(tok.value), tok.line);
@@ -1382,16 +1398,15 @@ fn for_stat(p: *Parser, line: i32, tline: i32) Fail!void {
             try p.push(n);
         },
         ch(','), .kw_in => {
+            // The iterator has its own control slot; its results are ordinary locals.
             // lparser.c forlist: 4 internal slots.
             for (0..4) |_| try p.new_hidden();
             const mark = p.stack.items.len;
             const v = try p.new_localvar(@intCast(tok.value), tok.line);
-            p.ast.vars.items[v].attrib = attrib;
             try p.push(v);
             while (try p.test_next(ch(','))) {
                 const nt = try p.check_name();
                 const w = try p.new_localvar(@intCast(nt.value), nt.line);
-                p.ast.vars.items[w].attrib = attrib;
                 try p.push(w);
             }
             const nvars: u32 = @intCast(p.stack.items.len - mark);
@@ -1414,7 +1429,7 @@ fn for_stat(p: *Parser, line: i32, tline: i32) Fail!void {
     try p.leave_block();
 }
 
-/// lparser.c check_readonly; loop variables are read-only under Options.loop_const.
+/// lparser.c check_readonly; numeric loop variables are read-only under Options.loop_const.
 fn check_readonly(p: *Parser, e: Exp) Fail!void {
     var name: NameId = 0;
     var attrib: Attrib = .regular;

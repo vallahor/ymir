@@ -43,6 +43,11 @@ pub const CallName = union(enum) {
 /// was not read (codemode.zig, outcomes).
 pub const Effect = enum { read, write, process, agents };
 
+pub const Expect = enum { ok, fail, any };
+pub const ResultOption = enum { structured, expect };
+pub const EXPECT_CONFLICT = "expect=\"{t}\" in the argument table conflicts with " ++
+    "expect=\"{t}\" in the result options table";
+
 pub const Tool = struct {
     name: []const u8,
     description: []const u8,

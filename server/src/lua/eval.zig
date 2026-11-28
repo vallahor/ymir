@@ -919,7 +919,14 @@ fn arith_meta(ev: *Eval, op: Op, a: Value, b: Value, xok: bool, id: NodeId) Erro
     if (h.kind != .nil) return meta.mm_call1(ev, h, &.{ a, b });
     const c = ev.cur();
     const line = c.nodes.items(.line)[id];
-    // a string operand: the string metatable's __add (lstrlib.c trymt) raises
+    // A string operand: the string metatable's __add (lstrlib.c trymt) raises.
+    if (op == .add and a.kind == .string and b.kind == .string) {
+        return rt_error(
+            ev,
+            line,
+            "attempt to add a 'string' with a 'string'; use .. to join text",
+        );
+    }
     if (a.kind == .string or b.kind == .string) {
         return rt_errorf(
             ev,
