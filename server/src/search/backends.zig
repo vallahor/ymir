@@ -1228,6 +1228,14 @@ test "search backends: a cancel and the deadline end an fff search (YMIR_FFF_LIB
     try testing.expectEqual(Backend.fff, found.backend);
     try testing.expectEqual(1, found.paths.len);
     try testing.expectEqualStrings("a.txt", found.paths[0]);
+    // reference: src/harness/search_cancel_test.odin:84
+    // The real index is warm; call fff directly, not the dispatcher's stop gate.
+    const canceled_at = Io.Clock.Timestamp.now(testing.io, .awake);
+    try testing.expectError(error.Canceled, searcher.by_fff(arena, root, query, 200, .{
+        .io = testing.io,
+        .flag = &flag,
+    }));
+    try testing.expect(canceled_at.untilNow(testing.io).raw.toMilliseconds() < 1_000);
     // A file written after the scan: a noted change rescans before the next search.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "word\n" });
     searcher.note_change();

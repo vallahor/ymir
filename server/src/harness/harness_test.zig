@@ -3310,6 +3310,81 @@ test "search receiver: scratch stays out of find, grep and scout" {
     try testing.expect(std.mem.find(u8, got.text, "a.odin") != null);
 }
 
+const CANCEL_START_POLLS_MAX = 1000;
+const CancelStart = (Io.Cancelable || error{RgDidNotStart})!Io.Clock.Timestamp;
+
+fn cancel_after_rg_starts(
+    dir: Io.Dir,
+    stop: *std.atomic.Value(bool),
+    outcome_slot: *CancelStart,
+) void {
+    defer stop.store(true, .release);
+    outcome_slot.* = wait_for_rg(dir);
+}
+
+fn wait_for_rg(dir: Io.Dir) CancelStart {
+    for (0..CANCEL_START_POLLS_MAX) |_| {
+        if (dir.access(testing.io, "root/rg.pid", .{})) {
+            try testing.io.sleep(.fromMilliseconds(50), .awake);
+            return Io.Clock.Timestamp.now(testing.io, .awake);
+        } else |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.FileNotFound => {},
+            else => return error.RgDidNotStart,
+        }
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.RgDidNotStart;
+}
+
+// reference: src/harness/search_cancel_test.odin:24
+test "search receiver: cancel does not start rg or leave its started process alive" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    try put_file(fixture.root, "a.txt", "needle\n");
+    // exec keeps the sleeping process at the PID the fixture records.
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = "rg",
+        .data = "#!/bin/sh\nprintf '%s\\n' \"$$\" > rg.pid\nexec /bin/sleep 30\n",
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+    const rg = try fixture.tmp.dir.realPathFileAlloc(io, "rg", arena);
+    try fixture.harness.search.configure(.{ .order = .rg, .rg = rg });
+    try testing.expect(fixture.harness.search.rg != null);
+    const args = "{\"pattern\":\"needle\"}";
+    fixture.no_stop.store(true, .release);
+    var started = Io.Clock.Timestamp.now(io, .awake);
+    const before = search_receiver_call(&fixture, .grep, args);
+    try testing.expect(before.failed);
+    try testing.expectEqualStrings(catalog.INTERRUPTED, before.text);
+    try testing.expect(started.untilNow(io).raw.toMilliseconds() < 1000);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "root/rg.pid", .{}));
+
+    fixture.no_stop.store(false, .release);
+    var cancel_start: CancelStart = error.RgDidNotStart;
+    const watcher = try std.Thread.spawn(.{}, cancel_after_rg_starts, .{
+        fixture.tmp.dir, &fixture.no_stop, &cancel_start,
+    });
+    started = Io.Clock.Timestamp.now(io, .awake);
+    const result = search_receiver_call(&fixture, .grep, args);
+    const ended = Io.Clock.Timestamp.now(io, .awake);
+    watcher.join();
+    const canceled = try cancel_start;
+    const raw = try fixture.tmp.dir.readFileAlloc(io, "root/rg.pid", arena, .limited(32));
+    const pid = try std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, raw, "\r\n"), 10);
+    try testing.expect(pid > 0);
+    try testing.expectEqual(.SRCH, std.c.errno(std.c.kill(pid, @fromBackingInt(0))));
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings(catalog.INTERRUPTED, result.text);
+    const after_ms = canceled.durationTo(ended).raw.toMilliseconds();
+    try testing.expect(after_ms >= 0 and after_ms < 1000);
+    try testing.expect(started.durationTo(ended).raw.toMilliseconds() < 15_000);
+}
+
 test "harness: a grep past the cap names its spill file; a read stops at the read cap" {
     var fixture: Fixture = undefined;
     try fixture.init();
