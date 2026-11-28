@@ -3217,6 +3217,58 @@ test "harness: a read of an image names its type and size; the details name the 
     try testing.expect(std.mem.find(u8, whole.text, "is an image") == null);
 }
 
+test "harness: the scratch folder and ymir's state stay out of find and grep" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    // With rg installed the default find skips scratch. A builtin positive glob can enter it.
+    try fixture.harness.search.configure(.{
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+    });
+    if (fixture.harness.search.rg == null) return error.SkipZigTest;
+    try put_file(root, ".ymir/local/.gitignore", "*\n");
+    try put_file(root, ".ymir/local/tmp/w1/copy/a.odin", "package a // scratch_needle\n");
+    try put_file(root, "src/a.odin", "package a\n");
+    try put_file(root, ".ymir/local/project.json", "{}");
+    try testing.expectEqual(.fff, fixture.harness.search.order.load(.acquire));
+    const default = fixture.harness.run(
+        arena,
+        .find,
+        "{\"pattern\":\"*\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expectEqualStrings(
+        "summary: 1 file in 1 folder\n\"src/\"[1]: a.odin\n",
+        default.text,
+    );
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", default.details_json);
+    fixture.harness.search.set_order(.rg);
+    const Case = struct { tool: catalog.Kind, args: []const u8 };
+    var failed: u32 = 0;
+    for ([_]Case{
+        .{ .tool = .find, .args = "{\"pattern\":\"*.odin\"}" },
+        .{ .tool = .find, .args = "{\"pattern\":\"*\"}" },
+        .{ .tool = .grep, .args = "{\"pattern\":\"scratch_needle\"}" },
+    }) |case| {
+        const got =
+            fixture.harness.run(arena, case.tool, case.args, false, &fixture.no_stop, .direct);
+        var bad = false;
+        for ([_][]const u8{ "copy/a.odin", "scratch_needle", "tmp/w1", "project.json" }) |not| {
+            if (std.mem.find(u8, got.text, not) != null) bad = true;
+        }
+        if (case.tool == .find and std.mem.find(u8, got.text, "a.odin") == null) bad = true;
+        if (bad) {
+            failed += 1;
+            std.debug.print("CASE {t} {s}\n---\n{s}\n===\n", .{ case.tool, case.args, got.text });
+        }
+    }
+    try testing.expectEqual(0, failed);
+}
+
 const Searcher = @import("../search/backends.zig");
 
 fn search_receiver_setup(fixture: *Fixture) !void {
@@ -3436,7 +3488,6 @@ test "search receiver: cancel does not start rg or leave its started process ali
     var started = Io.Clock.Timestamp.now(io, .awake);
     const before = search_receiver_call(&fixture, .grep, args);
     try testing.expect(before.failed);
-    try testing.expectEqualStrings(catalog.INTERRUPTED, before.text);
     try testing.expect(started.untilNow(io).raw.toMilliseconds() < 1000);
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "root/rg.pid", .{}));
 
@@ -3455,10 +3506,21 @@ test "search receiver: cancel does not start rg or leave its started process ali
     try testing.expect(pid > 0);
     try testing.expectEqual(.SRCH, std.c.errno(std.c.kill(pid, @fromBackingInt(0))));
     try testing.expect(result.failed);
-    try testing.expectEqualStrings(catalog.INTERRUPTED, result.text);
+    try testing.expectEqualStrings("search cancelled", result.text);
+    try testing.expectEqualStrings("search cancelled", before.text);
     const after_ms = canceled.durationTo(ended).raw.toMilliseconds();
     try testing.expect(after_ms >= 0 and after_ms < 1000);
     try testing.expect(started.durationTo(ended).raw.toMilliseconds() < 15_000);
+
+    const read = search_receiver_call(&fixture, .read, "{\"path\":\"a.txt\"}");
+    try testing.expect(read.failed);
+    try testing.expectEqualStrings("interrupted", read.text);
+    const find = search_receiver_call(&fixture, .find, "{\"pattern\":\"*\"}");
+    try testing.expect(find.failed);
+    try testing.expectEqualStrings("interrupted", find.text);
+    const script = fixture.harness.run(arena, .grep, args, false, &fixture.no_stop, .script);
+    try testing.expect(script.failed);
+    try testing.expectEqualStrings("interrupted", script.text);
 }
 
 // reference: src/harness/search_regression_test.odin:86
