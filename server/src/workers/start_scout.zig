@@ -360,6 +360,10 @@ fn receive_packets(
 }
 
 test "workers tools: scout clone checks the sender and gives the receiver a new recall" {
+    // reference: src/agent_core/worker_scout.odin:81 (start decision) and :286 (legacy budget).
+    // reference: src/agent_core/scout_clone_test.odin:28 (unknown ID) and :47 (receiver recall).
+    // reference: src/harness/scout_evidence.odin:344 (sender denial) and :380 (receiver denial).
+    // The exact denial and budget fixtures, including the absent recall check, are Zig-specific.
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();

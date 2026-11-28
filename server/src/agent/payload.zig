@@ -214,6 +214,9 @@ pub fn write(w: *Writer, last: Last) codec.EncodeError!void {
 }
 
 test "agent payload: the request's segments by group and size; instructions by path" {
+    // reference: src/agent_core/payload_test.odin:62 (segment sums and group/size order).
+    // reference: src/agent_core/payload.odin:149 (one row per instruction path).
+    // The exact fixture and counts are Zig-specific.
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
