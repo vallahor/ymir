@@ -1000,8 +1000,8 @@ test "agent payload: the kept pin supplies the system and tool rows" {
         });
         defer runner.close();
         wire.clearRetainingCapacity();
-        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"x-ymir/payload\",\"id\":\"p1\"," ++
-            "\"params\":{\"session\":\"s_test\"}}");
+        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"x-ymir/payload\"," ++
+            "\"id\":\"p1\",\"params\":{\"session\":\"s_test\"}}");
         const Reply = struct { id: []const u8, result: struct { value: PayloadView } };
         const reply = try std.json.parseFromSliceLeaky(Reply, arena, wire.written(), .{
             .ignore_unknown_fields = true,
