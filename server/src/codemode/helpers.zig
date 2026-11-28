@@ -6691,12 +6691,9 @@ fn blame_range(
     var kind: []const u8 = "";
     if (symbol.len > 0) {
         if (from != 0 or to != 0) return c.fail("blame: give symbol or from/to, not both");
-        // The text of this refusal is the reference's exact bytes: its format verbs had no
-        // arguments there, so they print as missing.
+        // Use the reference format string's intended text (lesson 96).
         const declared = decl_lines.find_decl(lines, symbol) orelse return c.failf(
-            "blame: {f} is not in {s} (git%!(MISSING ARGUMENT)%!(MISSING CLOSE BRACE)" ++
-                "lame=%!(MISSING ARGUMENT)%!(MISSING CLOSE BRACE)ath=..., from=, to=}} " ++
-                "takes lines)",
+            "blame: {f} is not in {s} (git{{blame={{path=..., from=, to=}}}} takes lines)",
             .{ std.json.fmt(symbol, .{}), path },
         );
         if (decl_lines.enclosing(lines, declared)) |around| {
