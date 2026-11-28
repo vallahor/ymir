@@ -4607,6 +4607,46 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     );
 }
 
+// reference: src/harness/nav_hint_test.odin:90
+// The read result exposes the navigation line, not the parser's absolute path.
+test "reference read range definition" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+    fixture.context.finder = trees.finder();
+    try fixture.put("src/a.odin", "package a\n\nFoo :: struct {\n\tx: int,\n}\n\n" ++
+        "helper :: proc(n: int) -> int {\n\treturn n * 2\n}\n");
+    try fixture.put("py/b.py", "class Box:\n    def get(self):\n        return 1\n\n" ++
+        "def top(a):\n    return a\n");
+    var many: Io.Writer.Allocating = .init(fixture.arena_state.allocator());
+    try many.writer.writeAll("package many\n\n");
+    for (0..8) |index| try many.writer.print("p{d} :: proc() {{}}\n\n", .{index});
+    try fixture.put("many/c.odin", many.written());
+    try fixture.put("many/d.py", "def a():\n    pass\ndef b():\n    pass\ndef c():\n    pass\n" ++
+        "def d():\n    pass\ndef e():\n    pass\ndef f():\n    pass\n");
+    try fixture.put("txt/notes.txt", "type foo\nstruct bar\n");
+    const cases = [_]struct { args: []const u8, line: []const u8 }{
+        .{
+            .args = "{\"path\":\"src/a.odin\",\"offset\":8,\"limit\":2}",
+            .line = "[in helper 7-9]",
+        },
+        .{ .args = "{\"path\":\"py/b.py\",\"offset\":3,\"limit\":1}", .line = "[in Box.get 2-3]" },
+        .{ .args = "{\"path\":\"src/a.odin\",\"offset\":1,\"limit\":2}", .line = "" },
+        .{ .args = "{\"path\":\"src/a.odin\"}", .line = "" },
+        .{ .args = "{\"path\":\"src/a.odin\",\"symbol\":\"helper\"}", .line = "" },
+        .{ .args = "{\"path\":\"src/a.odin\",\"offset\":8,\"raw\":true}", .line = "" },
+        .{ .args = "{\"path\":\"txt/notes.txt\",\"offset\":1,\"limit\":2}", .line = "" },
+    };
+    for (cases) |case| {
+        const result = try fixture.call(read, case.args, false);
+        errdefer std.debug.print("{s}: {s}\n", .{ case.args, result.text });
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings(case.line, result.nav);
+    }
+}
+
 test "harness files: a ranged folder read keeps the folder refusal" {
     var fixture: Fixture = undefined;
     try fixture.init();
