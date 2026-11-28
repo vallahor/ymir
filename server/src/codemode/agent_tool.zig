@@ -41,6 +41,8 @@ mode: Stream.Mode = .on,
 probe: ?Stream.Probe = null,
 /// The coordination helpers of the run's caller; null: they raise "not available".
 coordination: ?helpers.Coordination = null,
+/// This runner started without a host or project store. Claim still checks current state.
+standalone_claims: bool = false,
 /// The test runners and the gate of checks.json; the strings outlive the tool.
 checks: checks_config.Config = .{},
 /// The folder where a gate runner step writes its log and exit file: the session's spill
@@ -379,6 +381,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .prerun = codemode.Prerun.bind(tool.prerun, pick.id[0..id.len]),
         .probe = tool.probe,
         .coordination = tool.coordination,
+        .standalone_claims = tool.standalone_claims,
         .checks = tool.checks,
         .log_dir = tool.log_dir,
         .spec = tool.spec_link(),
@@ -648,6 +651,7 @@ fn run_script(
             .ended = NestedPolicy.ended,
         },
         .coordination = tool.coordination,
+        .standalone_claims = tool.standalone_claims,
         .checks = tool.checks,
         .log_dir = tool.log_dir,
         .spec = tool.spec_link(),

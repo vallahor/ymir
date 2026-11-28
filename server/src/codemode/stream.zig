@@ -146,6 +146,8 @@ pub const Config = struct {
     probe: ?Probe = null,
     /// The coordination helpers (claim, msg, ...); null: they raise "not available".
     coordination: ?helpers.Coordination = null,
+    /// The runner's startup proof for the local claim path.
+    standalone_claims: bool = false,
     /// The test runners and the gate of checks.json.
     checks: checks_config.Config = .{},
     /// The folder where a gate runner step writes its log and exit file: the session's spill
@@ -572,6 +574,7 @@ fn run_main(stream: *Stream) void {
         .prerun = stream.config.prerun,
         .gate = .{ .context = stream, .check = check_gate, .ended = ended_gate },
         .coordination = stream.config.coordination,
+        .standalone_claims = stream.config.standalone_claims,
         .checks = stream.config.checks,
         .log_dir = stream.config.log_dir,
         .spec = stream.config.spec,

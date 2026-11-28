@@ -59,6 +59,9 @@ const tree_print = @import("../agent/tree_print.zig");
 const Finder = @import("../scout/finder.zig");
 const git_report = @import("git_report.zig");
 const git_run = @import("../git/run.zig");
+const platform_paths = @import("../platform/paths.zig");
+const sqlite = @import("../store/sqlite.zig");
+const worker_db = @import("../workers/db.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -231,6 +234,8 @@ pub const Options = struct {
     job_bytes: usize = JOB_BYTES,
     /// The run, plan and mail helpers; null: each raises "not available in this server yet".
     coordination: ?helpers.Coordination = null,
+    /// The runner started with neither a host nor a project store.
+    standalone_claims: bool = false,
     /// The test runners and the gate of checks.json, as the runner read them at its start.
     checks: checks_config.Config = .{},
     /// The folder where a gate runner step writes its log and exit file: the session's spill
@@ -2957,7 +2962,7 @@ fn explore_first(
     );
 }
 
-const CatalogJob = union(enum) { started: catalog_module.CallId, refused: Result };
+const CatalogJob = union(enum) { started: catalog_module.CallId, ready: Result };
 
 const NestedCall = struct {
     job: CatalogJob,
@@ -4714,38 +4719,71 @@ test "codemode wait cap: a wait gets at most what is left; the cap reads in whol
     );
 }
 
-/// The answer of each claimed path when no session host (and so no scheduler) serves the
-/// session, as the reference's claim_tool gives it when its scheduler ask cannot be posted.
-const NO_SCHEDULER = "the session host's worker scheduler did not answer";
+const ClaimRefusal = enum { scheduler_state_unknown };
+const STANDALONE_CLAIM_PATHS_MAX = 1024;
 
-/// claim{} in a session with no session host: each path fails, and the run ends with the
-/// tool error of claim.
-fn claim_without_host(ev: *Eval, args_json: []const u8) LuaFailure {
-    const runner = runner_of(ev);
-    const Args = struct { paths: []const []const u8 = &.{} };
+/// The session runner opens its project store for metadata even without a host. Do not
+/// interpret the missing claim tool as an empty store; a host could have opened it since.
+fn standalone_claim_is_safe(arena: Allocator, options: *const Options) Allocator.Error!bool {
+    if (!options.standalone_claims) return false;
+    if (options.root.len == 0) return false;
+    const path = platform_paths.project_file(arena, .native, options.root, .project_db) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+    // Use a read-only connection without the store's busy timeout. Read all evidence from
+    // one snapshot. A failed read, a pending request, or any worker state is unknown.
+    var db = sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_only) catch return false;
+    defer db.close();
+    var query = db.prepare("SELECT NOT (EXISTS(SELECT 1 FROM bell) " ++
+        "OR EXISTS(SELECT 1 FROM request) OR EXISTS(SELECT 1 FROM run) " ++
+        "OR EXISTS(SELECT 1 FROM kv WHERE key = ?1))") catch return false;
+    defer query.finalize();
+    query.bind_text(1, worker_db.KEY_BUS) catch return false;
+    if (query.step() catch return false) return query.column_int(0) == 1;
+    return false;
+}
+
+fn claim_without_host(
+    arena: Allocator,
+    options: *const Options,
+    args_json: []const u8,
+) Allocator.Error!Result {
+    const Args = struct {
+        action: enum { claim, release } = .claim,
+        paths: []const []const u8 = &.{},
+        priority: i64 = 0,
+    };
     const args = std.json.parseFromSliceLeaky(
         Args,
-        ev.arena,
+        arena,
         args_json,
         .{ .ignore_unknown_fields = true },
-    ) catch Args{};
-    var text: std.ArrayList(u8) = .empty;
-    if (args.paths.len == 0) try text.appendSlice(ev.arena, "claim: which paths?");
-    for (args.paths) |path| {
-        if (text.items.len > 0) try text.append(ev.arena, '\n');
-        try text.appendSlice(ev.arena, try ev.arena.print("{s}: {s}", .{ path, NO_SCHEDULER }));
-    }
-    if (runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
-        runner.arena,
-        .{
-            .name = "claim",
-            .what = "claim",
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .text = "claim: the arguments are not JSON", .failed = true },
+    };
+    if (args.action == .release) return .{ .text = "no tool named claim", .failed = true };
+    if (args.paths.len == 0) return .{ .text = "claim: which paths?", .failed = true };
+    if (try standalone_claim_is_safe(arena, options)) {
+        if (args.paths.len > STANDALONE_CLAIM_PATHS_MAX) return .{
+            .text = "claim: too many paths",
             .failed = true,
-            .stmt = ev.stmt_index,
-            .run = runner.top_started -| 1,
-        },
-    );
-    return tool_error(ev, "claim", text.items);
+        };
+        var out: std.Io.Writer.Allocating = .init(arena);
+        for (args.paths, 0..) |path, index| {
+            if (index > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
+            out.writer.print("{s}: granted", .{path}) catch return error.OutOfMemory;
+        }
+        return .{ .text = out.written(), .details_json = "{\"outcome\":\"Granted\",\"count\":0}" };
+    }
+    const reason: ClaimRefusal = .scheduler_state_unknown;
+    return .{
+        .text = "claim refused: scheduler state is unknown (" ++ @tagName(reason) ++ ")",
+        .details_json = "{\"reason\":\"" ++ @tagName(reason) ++ "\"}",
+        .failed = true,
+    };
 }
 
 /// Claim is a write through the same gate and call record as tools.claim.
@@ -4754,7 +4792,6 @@ fn lua_claim(ev: *Eval, runner: *Runner, given: Value) LuaFailure![]const Value 
     const fields = try helpers.claim_args(ev, given) orelse
         return eval.throw(ev, helpers.CLAIM_USAGE);
     const args_json = try json.encode(ev, &.{try args_value(ev, fields, 0)});
-    if (runner.catalog.find(name) == null) return claim_without_host(ev, args_json);
     const result = try nested_call(ev, runner, .{ .other = name }, args_json, false, .write, .ok);
     if (result.failed) return tool_error(ev, name, result.text);
     return claim_result(ev, result);
@@ -5008,7 +5045,7 @@ fn start_catalog(
     number: u32,
 ) Allocator.Error!CatalogJob {
     // tools.ymir_plan and the other old names: refused with the new name, before the gate.
-    if (harness_catalog.new_name(name)) |now| return .{ .refused = .{
+    if (harness_catalog.new_name(name)) |now| return .{ .ready = .{
         .text = try arena.print(harness_catalog.RENAMED_REFUSAL, .{ name, now, now }),
         .failed = true,
     } };
@@ -5019,7 +5056,7 @@ fn start_catalog(
         runner.clock.add_gate_wait(before);
         if (refused.len > 0) {
             runner.gate_refused = true;
-            return .{ .refused = .{ .text = refused, .failed = true } };
+            return .{ .ready = .{ .text = refused, .failed = true } };
         }
     }
     // A call with effects drops the kept run (a tool the script names at run time too).
@@ -5037,6 +5074,11 @@ fn start_catalog(
             if (!try same_args(arena, call.args_json, args_json)) continue;
             call.used = true;
             return .{ .started = call.id };
+        }
+    }
+    if (std.meta.stringToEnum(helpers.Helper, name) == .claim) {
+        if (runner.catalog.find(name) == null) {
+            return .{ .ready = try claim_without_host(arena, &runner.options, args_json) };
         }
     }
     const id = runner.catalog.start_with(
@@ -5061,7 +5103,7 @@ fn start_catalog(
         runner.options.stop,
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.UnknownTool => return .{ .refused = .{
+        error.UnknownTool => return .{ .ready = .{
             .text = try arena.print("no tool named {s}", .{name}),
             .failed = true,
         } },
@@ -5073,7 +5115,7 @@ fn start_catalog(
 fn wait_catalog(runner: *Runner, arena: Allocator, job: CatalogJob) Allocator.Error!Result {
     return switch (job) {
         .started => |id| runner.catalog.wait(id, arena),
-        .refused => |result| result,
+        .ready => |result| result,
     };
 }
 

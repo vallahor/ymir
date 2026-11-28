@@ -829,7 +829,7 @@ pub fn run(
     // The coordination tools; they outlive the session's catalog, which points at them.
     var coordination: Coordination = undefined;
     const own_db = session_db orelse try session.db_path(arena, root, session_id);
-    const coordinated = open_coordination(
+    const coordination_opened: ?bool = open_coordination(
         &coordination,
         gpa,
         io,
@@ -843,8 +843,9 @@ pub fn run(
         worker_run,
     ) catch |err| no_tools: {
         std.log.warn("coordination: the tools did not open: {t}", .{err});
-        break :no_tools false;
+        break :no_tools null;
     };
+    const coordinated = coordination_opened == true;
     defer if (coordinated) coordination.deinit();
     // A worker's chain takes the denies and asks of the policy in force.
     if (coordinated) coordination.coordinator.policy = gate.chain_source();
@@ -1349,6 +1350,9 @@ pub fn run(
         );
     };
     defer runner.close();
+    // A failed coordination open and a host launch are not proof of an empty project.
+    session_catalog.codemode.standalone_claims = coordination_opened == false and
+        prompt_role == .main and !init.environ_map.contains(lifeline.OWNER_ENV);
     // The backlog's project key: the runner's, so the wire methods and the agent see one list.
     if (coordinated) coordination.backlog_project = try arena.dupe(u8, runner.backlog_project());
     gate.db = runner.writer.db;
@@ -8402,6 +8406,106 @@ test "runner process: an empty table in a coordination helper gives the referenc
         "an array. " ++ form ++ "\nplan.steps[1].accept[2] must be string. " ++ form ++
         "\n{}\nworker start: skills must be an array of skill names\n" ++
         "claim: the arguments are not JSON\n"));
+}
+
+// no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
+// The reference's standalone failure is in ref-r2, message 15; see lesson 96.
+test "runner process: standalone claim grants without a scheduler" {
+    try test_headless_claim(false, "true");
+}
+
+// no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
+test "runner process: standalone claim refuses unknown ownership state" {
+    try test_headless_claim(true, "false: claim refused: scheduler state is unknown " ++
+        "(scheduler_state_unknown)|scheduler_state_unknown");
+}
+
+fn test_headless_claim(unknown: bool, expected: []const u8) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const dir = std.Io.Dir.cwd();
+    defer dir.deleteTree(io, root) catch |err| std.log.warn("claim fixture: {t}", .{err});
+    const home = try arena.print("{s}/home", .{root});
+    const state = try arena.print("{s}/state", .{root});
+    const temp = try arena.print("{s}/tmp", .{root});
+    for ([_][]const u8{ home, state, temp }) |path| try dir.createDir(io, path, .default_dir);
+    try safe_root.init_git(gpa, io, root, root);
+    if (unknown) {
+        // A project store exists, but coordination cannot open its planner store.
+        const project_state = try paths.project_file(arena, .native, root, .state);
+        try dir.createDirPath(io, project_state);
+        const project_db = try paths.project_file(arena, .native, root, .project_db);
+        var refusal: store.Refusal = .{};
+        const db_path = try arena.dupeSentinel(u8, project_db, 0);
+        var db = try store.open(.project, db_path, .read_write, &refusal);
+        db.close();
+        try dir.createDir(io, try arena.print("{s}/planner.db", .{state}), .default_dir);
+    }
+
+    const fake = @import("../providers/fake.zig");
+    const script =
+        \\local ok, result = pcall(claim, {paths={"src/runner/runner.odin",
+        \\    "src/agent/api_events.odin"}})
+        \\if ok then return tostring(result) end
+        \\local details = outcome()
+        \\return "false: " .. result .. "|" .. tostring(details and details.reason)
+    ;
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var url: [64]u8 = undefined;
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("TMPDIR", temp);
+    try env.put("YMIR_MODEL", "fake/m");
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
+    try env.put("YMIR_TRUST_ROOTS", root);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{
+            try dir.realPathFileAlloc(io, exe, arena), "--run", "--root",    root,
+            "--state",                                 state,   "--session", "s_claim",
+            "--backend",                               "ymir",
+        },
+        .environ_map = &env,
+        .cwd = .{ .path = root },
+        .stdin = .pipe,
+        .stdout = .pipe,
+    });
+    defer child.kill(io);
+    const started = std.Io.Timestamp.now(io, .awake);
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"s_claim\",\"input\":{\"text\":\"claim\"}}}\n";
+    try child.stdin.?.writeStreamingAll(io, request);
+    const wire = try read_worker_output(child.stdout.?, "\"type\":\"turn.completed\"");
+    defer gpa.free(wire);
+    const claim_turn_ms_max = 5_000;
+    try testing.expect(started.untilNow(io, .awake).toMilliseconds() < claim_turn_ms_max);
+    child.stdin.?.close(io);
+    child.stdin = null;
+    try testing.expect((try child.wait(io)).success());
+    try serving.await(io);
+    try testing.expectEqual(2, provider.bodies.items.len);
+    const Request = struct { messages: []const struct { role: []const u8, content: []const u8 } };
+    const received = try codec.decode(Request, arena, provider.bodies.items[1], null);
+    const result = received.messages[received.messages.len - 1];
+    try testing.expectEqualStrings("tool", result.role);
+    const end = std.mem.indexOfScalar(u8, result.content, '\n') orelse result.content.len;
+    try testing.expectEqualStrings(expected, result.content[0..end]);
 }
 
 // reference: src/agent_core/workers_test.odin:959
