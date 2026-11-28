@@ -6049,6 +6049,7 @@ test "codemode helpers: worker look reads the stored task, mail, branch and chil
 
 // The reference test of worker activity and brief: a running worker with 2 commits, an
 // uncommitted file, a plan step, a child, a steer, a mail and a transcript.
+// reference: src/agent_core/worker_look_test.odin:26
 test "worker look: the activity line and the brief give the reference text" {
     const gpa = testing.allocator;
     const io = testing.io;
