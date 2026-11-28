@@ -1347,9 +1347,9 @@ fn for_stat(p: *Parser, line: i32, tline: i32) Fail!void {
     try p.enter_block(true);
     try p.next();
     const tok = try p.check_name();
-    const attrib: Attrib = if (p.options.loop_const) .loop else .regular;
     switch (p.t.kind) {
         ch('=') => {
+            const attrib: Attrib = if (p.options.loop_const) .loop else .regular;
             // lparser.c fornum: 3 internal slots.
             for (0..3) |_| try p.new_hidden();
             const v = try p.new_localvar(@intCast(tok.value), tok.line);
@@ -1371,16 +1371,15 @@ fn for_stat(p: *Parser, line: i32, tline: i32) Fail!void {
             try p.push(n);
         },
         ch(','), .kw_in => {
+            // The iterator has its own control slot; its results are ordinary locals.
             // lparser.c forlist: 4 internal slots.
             for (0..4) |_| try p.new_hidden();
             const mark = p.stack.items.len;
             const v = try p.new_localvar(@intCast(tok.value), tok.line);
-            p.ast.vars.items[v].attrib = attrib;
             try p.push(v);
             while (try p.test_next(ch(','))) {
                 const nt = try p.check_name();
                 const w = try p.new_localvar(@intCast(nt.value), nt.line);
-                p.ast.vars.items[w].attrib = attrib;
                 try p.push(w);
             }
             const nvars: u32 = @intCast(p.stack.items.len - mark);
@@ -1403,7 +1402,7 @@ fn for_stat(p: *Parser, line: i32, tline: i32) Fail!void {
     try p.leave_block();
 }
 
-/// lparser.c check_readonly; loop variables are read-only under Options.loop_const.
+/// lparser.c check_readonly; numeric loop variables are read-only under Options.loop_const.
 fn check_readonly(p: *Parser, e: Exp) Fail!void {
     var name: NameId = 0;
     var attrib: Attrib = .regular;

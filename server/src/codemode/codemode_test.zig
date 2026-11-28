@@ -1369,6 +1369,28 @@ test "codemode: a refused nested test runner never reaches its handler" {
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
+test "codemode: a generic for variable is a local of each iteration" {
+    // no reference test: git grep -n -F 'l = l:gsub' a0301b53d -- '*test*'
+    // lua-causes.md:89 (census-odin-bench.tsv:10):
+    // l = l:gsub("^%s+",""):gsub("%s+$","")
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local out = {}
+        \\for l in string.lines(" a \n  b ") do
+        \\    l = l:gsub("^%s+",""):gsub("%s+$","")
+        \\    out[#out+1] = function() return l end
+        \\end
+        \\return out[1]() .. out[2]()
+    , r.opts());
+    try testing.expectEqualStrings("ab", r.result.text);
+
+    // Writes to the visible first variable must not change the iterator's control value.
+    try r.go("local n = 0; for i, v in ipairs({'a', 'b'}) do " ++
+        "n = n + i; i = 100; v = '' end; return n", r.opts());
+    try testing.expectEqualStrings("3", r.result.text);
+}
+
 test "codemode: expect in the result options uses the call outcome" {
     // no reference test: git grep -n -F "expect is not a field" a0301b53d -- '*test*'
     // lua-causes.md:895 (census-zig.tsv:1240):
