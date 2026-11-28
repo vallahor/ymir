@@ -94,8 +94,7 @@ ependency with no useful work left; no polling. Verify acceptance, review and in
 ,text}.\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work en
 ds (never closes a step).\nclose{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner close
 s a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan
-=ID.\nmsg{to?=parent, text, call?, reply?, urgent?, priority?, kind?} (to an ended own child: re
-sumes it). worker{id,c
+=ID.\nmsg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,c
 ancel?|model?|brief?}. wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}
 . Also consult{question,handoff}, decisions, ask_user; checkpoint and rewind act after the scrip
 t.\nOutcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failur
@@ -154,7 +153,7 @@ ion notice for review-ready delivery, not an extra FYI/ACK exchange.\nInterrupt 
  wait only when necessary to unblock work or deliver a consequential correction, not for status 
 or routine coordination. Use call for a blocking question and reply with its id, not send. Plain
  sends join the next request and do not interrupt an explicit worker wait. For a concrete action
-able finding, set kind=\"finding\" on the send. Use urgent only for a correction that mu
+able finding, start send text with \"[ymir finding] \". Use urgent only for a correction that mu
 st steer the next request; it grants no cancellation authority. User Stop, steer and cancel take
  precedence.\nmsg send and call return each message's id and state (queued, delivered, answered,
  or undeliverable with the reason, at once); msg sent lists your recent messages and their state

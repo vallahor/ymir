@@ -197,10 +197,7 @@ const MSG_SCHEMA =
     ":\"string\",\"enum\":[\"progress\",\"send\",\"call\",\"reply\",\"read\",\"forward\"" ++
     ",\"sent\"]},\"to\":{\"type\":\"string\"},\"text\":{\"type\":\"string\",\"descriptio" ++
     "n\":\"plain English sentences with normal spaces (\\\"exit 0\\\", not \\\"exit0\\\"" ++
-    ")\"},\"urgent\":{\"type\":\"boolean\"}," ++
-    "\"priority\":{\"type\":\"string\",\"enum\":[\"interrupt\",\"first\",\"normal\"]}," ++
-    "\"kind\":{\"type\":\"string\",\"enum\":[\"finding\",\"decision\"]}," ++
-    "\"id\":{\"type\":\"integer\",\"description\"" ++
+    ")\"},\"urgent\":{\"type\":\"boolean\"},\"id\":{\"type\":\"integer\",\"description\"" ++
     ":\"reply/forward: the message number; read: a call of yours to wait for; sent: a me" ++
     "ssage of yours\"},\"timeout\":{\"type\":\"number\",\"description\":\"read id: secon" ++
     "ds to wait, max 120\"}}}";
@@ -264,10 +261,10 @@ const WORKER_DESCRIPTION =
 const MSG_DESCRIPTION =
     "to: worker id/name, supervisor or * (tree). progress: useful history only, no wake; do n" ++
     "ot send routine progress or ACKs. send: next-request delivery; returns each id and state" ++
-    " (queued, or undeliverable when the recipient ended); set kind=finding for a finding or " ++
-    "kind=decision for a relayed user decision. urgent=true sets interrupt priority, not " ++
-    "cancellation. call: a blocking question; returns at once, the answer comes as mail. " ++
-    "reply: id. read: unread (id: wait for that call). forward: id to" ++
+    " (queued, or undeliverable when the recipient ended); prefix concrete findings with [ymi" ++
+    "r finding] and relayed user decisions with [ymir decision] to interrupt a wait. urgent s" ++
+    "teers the next request, not cancellation. call: a blocking question; returns at once, th" ++
+    "e answer comes as mail. reply: id. read: unread (id: wait for that call). forward: id to" ++
     " your supervisor when you cannot decide; text is your note. sent: your last messages and" ++
     " their states (queued, delivered, answered, undeliverable); id: one.";
 
@@ -2131,8 +2128,6 @@ pub const MsgArgs = struct {
     call: bool = false,
     reply: i64 = 0,
     urgent: bool = false,
-    priority: ?db_module.MailPriority = null,
-    kind: ?SendKind = null,
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
 };
@@ -2144,8 +2139,6 @@ const MsgToolArgs = struct {
     to: []const u8 = "",
     text: []const u8 = "",
     urgent: bool = false,
-    priority: ?db_module.MailPriority = null,
-    kind: ?SendKind = null,
     id: i64 = 0,
     timeout: f64 = 0,
 };
@@ -2302,8 +2295,6 @@ fn msg_native(coordinator: *Coordinator, arena: Allocator, input: std.json.Value
             .call = action == .call,
             .reply = if (action == .reply) args.id else 0,
             .urgent = args.urgent,
-            .priority = args.priority,
-            .kind = args.kind,
             .direct = true,
         }),
         .read, .progress, .forward, .sent => coordinator.refuse(
@@ -2404,7 +2395,7 @@ fn forward(coordinator: *Coordinator, arena: Allocator, args: MsgToolArgs) CallE
     const now = coordinator.clock.wall_ms();
     const id = try db_module.mail_send(db, .{
         .event_kind = .call,
-        .priority = outgoing_priority(args.priority, args.urgent, .call),
+        .priority = outgoing_priority(args.urgent, .call),
         .sender = me,
         .recipient = up,
         .text = text,
@@ -2579,26 +2570,26 @@ fn mail_state_text(
     });
 }
 
-pub const SendKind = enum { finding, decision };
+const BodyKind = enum { finding, decision };
+const BODY_KINDS = std.StaticStringMap(BodyKind).initComptime(.{
+    .{ "[ymir finding] ", .finding },
+    .{ "[ymir decision] ", .decision },
+});
 
 fn outgoing_kind(args: MsgArgs) db_module.MailKind {
     if (args.call) return .call;
-    if (args.kind) |kind| return switch (kind) {
+    const close = std.mem.findScalar(u8, args.text, ']') orelse return .message;
+    if (close + 2 > args.text.len) return .message;
+    return switch (BODY_KINDS.get(args.text[0 .. close + 2]) orelse return .message) {
         .finding => .finding,
         .decision => .decision,
     };
-    return .message;
 }
 
-fn outgoing_priority(
-    given: ?db_module.MailPriority,
-    urgent: bool,
-    kind: db_module.MailKind,
-) db_module.MailPriority {
-    if (urgent or kind == .decision) return .interrupt;
-    if (given) |priority| return priority;
+fn outgoing_priority(urgent: bool, kind: db_module.MailKind) db_module.MailPriority {
+    if (urgent) return .interrupt;
     return switch (kind) {
-        .call, .reply, .finding => .interrupt,
+        .call, .reply, .finding, .decision => .interrupt,
         else => .normal,
     };
 }
@@ -2664,7 +2655,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     if (args.reply != 0) {
         const mail: db_module.Mail = .{
             .event_kind = .reply,
-            .priority = outgoing_priority(args.priority, args.urgent, .reply),
+            .priority = outgoing_priority(args.urgent, .reply),
             .sender = coordinator.caller.id,
             .recipient = to,
             .text = args.text,
@@ -2738,7 +2729,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     var id: i64 = 0;
     var state: []const u8 = "";
     const kind = outgoing_kind(args);
-    const priority = outgoing_priority(args.priority, args.urgent, kind);
+    const priority = outgoing_priority(args.urgent, kind);
     for (recipients) |recipient| {
         if (lines.written().len > 0) try lines.writer.writeByte('\n');
         // An ended recipient: undeliverable at once, kept with the reason.
@@ -2750,7 +2741,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
             .recipient = recipient,
             .text = args.text,
             .call = args.call,
-            .urgent = priority == .interrupt and (args.urgent or args.priority == .interrupt),
+            .urgent = args.urgent,
             .read = dead.len > 0,
             .failed = dead,
         }, now);

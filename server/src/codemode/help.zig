@@ -80,10 +80,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "review", "review{verdict:\"approve\"|\"changes\", text:string, step?:integer, plan?} -> {verdict, " ++
         "text}: the verdict entry; approve never closes the step." },
     .{ "msg", "msg{to?:string (default: your parent), text:string, call?:boolean, reply?:integer, " ++
-        "urgent?:boolean, priority?:\"interrupt\"|\"first\"|\"normal\", " ++
-        "kind?:\"finding\"|\"decision\"} -> " ++
-        "{resumed?:string, text}: to an ended child of yours resumes it with the text " ++
-        "(resumed is its id). urgent=true sets interrupt priority." },
+        "urgent?:boolean} -> {resumed?:string, text}: to an ended child of yours resumes it " ++
+        "with the text (resumed is its id)." },
     .{ "worker", "worker{id:string, cancel?:boolean | model?:string | brief?:boolean, effort?} -> " ++
         "{text}: status by default." },
     .{ "wait", "wait{ids:string[], seconds?} -> wait_workers{}'s table; wait{mail=true, seconds?} " ++
@@ -562,7 +560,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "msg", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "to", "text", "call", "reply", "urgent", "priority", "kind" },
+            .fields = &.{ "to", "text", "call", "reply", "urgent" },
             .required = &.{"text"},
         },
     } } },

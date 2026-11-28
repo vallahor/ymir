@@ -743,8 +743,6 @@ const MsgArgs = struct {
     call: bool = false,
     reply: i64 = 0,
     urgent: bool = false,
-    priority: ?db_module.MailPriority = null,
-    kind: ?Coordinator.SendKind = null,
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
 };
@@ -760,8 +758,6 @@ fn native_msg(
         to: []const u8 = "",
         text: std.json.Value = .null,
         urgent: bool = false,
-        priority: ?db_module.MailPriority = null,
-        kind: ?Coordinator.SendKind = null,
         id: i64 = 0,
         timeout: ?f64 = null,
     };
@@ -784,8 +780,6 @@ fn native_msg(
                 .call = args.action == .call,
                 .reply = if (args.action == .reply) args.id else 0,
                 .urgent = args.urgent,
-                .priority = args.priority,
-                .kind = args.kind,
                 .direct = true,
             };
             return coordination.msg(arena, try std.json.Stringify.valueAlloc(arena, shaped, .{}));
@@ -860,8 +854,6 @@ fn msg(
         .call = args.call,
         .reply = args.reply,
         .urgent = args.urgent,
-        .priority = args.priority,
-        .kind = args.kind,
         .direct = args.direct,
     });
     if (result.failed) return result;

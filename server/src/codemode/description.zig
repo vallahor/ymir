@@ -122,9 +122,7 @@ pub const TAIL =
     "start{task,step?,of?,scout|scout_skip} -> {run,text}.\n" ++
     \\done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).
     \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
-    ++ "\n" ++
-    "msg{to?=parent, text, call?, reply?, urgent?, priority?, kind?} (to an ended own " ++
-    "child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}." ++ "\n" ++
+    \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
     \\Reads: query{from="steps"|"runs"|"mail"|...}. Also consult{question,handoff}, decisions, ask_user; checkpoint and rewind act after the script.
     ;
 /// The end of the `Helpers (` line for a worker that must file a report.

@@ -1399,42 +1399,27 @@ test "workers tools: wait gives the reference refusals and hands each kind to th
     try testing.expectEqual(@as(f64, 0.5), rig.direct.turn_wait.?.seconds);
 }
 
-// reference: src/worker_host/wdb.odin:238 (oldest first within each delivery class)
-// no reference test: git grep -n 'priority' a0301b53d -- src/worker_host/mail_state_test.odin
-// The delivery classes extend the reference's ordering without changing message text.
-test "supervisor stall A1: explicit priority and urgent reach the mail queue" {
+// no reference test: git grep -n 'finding' a0301b53d -- src/worker_host/*test.odin
+// Kind is typed in storage; the model still sends the same body.
+test "typed waits: model finding prefix sets the stored kind" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const arena = rig.arena.allocator();
     try db_module.run_put(rig.db, testing.allocator, &.{
         .id = "yw_x",
         .parent = "sup:s1",
         .state = .queued,
     }, "s1", null);
-    const cases = [_][]const u8{
-        "{\"action\":\"send\",\"to\":\"yw_x\",\"text\":\"one\"}",
-        "{\"action\":\"send\",\"to\":\"yw_x\",\"text\":\"two\"}",
-        "{\"action\":\"send\",\"to\":\"yw_x\",\"text\":\"three\"}",
-        "{\"action\":\"send\",\"to\":\"yw_x\",\"text\":\"first\",\"priority\":\"first\"}",
-        "{\"action\":\"send\",\"to\":\"yw_x\",\"text\":\"urgent\",\"urgent\":true}",
-    };
-    for (cases) |args| {
-        const sent = try rig.coordinator.call(arena, .msg, args);
-        try testing.expect(!sent.failed);
-    }
-    const bad = try rig.coordinator.call(
-        arena,
+    const sent = try rig.coordinator.call(
+        rig.arena.allocator(),
         .msg,
-        "{\"action\":\"send\",\"to\":\"yw_x\",\"text\":\"no\",\"priority\":\"future\"}",
+        "{\"action\":\"send\",\"to\":\"yw_x\",\"text\":\"[ymir finding] Needs a fix\"}",
     );
-    try testing.expect(bad.failed);
-    const mail = try db_module.mail_take(rig.db, testing.allocator, "yw_x", cases.len);
+    if (sent.failed) return error.TestSendFailed;
+    const mail = try db_module.mail_take(rig.db, testing.allocator, "yw_x", 1);
     defer db_module.Mail.free_all(testing.allocator, mail);
-    try testing.expectEqual(cases.len, mail.len);
-    for (mail, [_][]const u8{ "urgent", "first", "one", "two", "three" }) |row, expected| {
-        try testing.expectEqualStrings(expected, row.text);
-    }
+    if (mail.len != 1) return error.TestNoMail;
+    try testing.expectEqual(db_module.MailKind.finding, mail[0].kind());
 }
 
 test "workers tools: approval: msg refuses the wake prefix and a reply to a wake mail" {
