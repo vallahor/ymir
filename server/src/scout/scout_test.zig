@@ -2192,6 +2192,93 @@ test "scout inventory: a cursor advances to the next root without reading past i
     try testing.expectEqual(2, fixture.memory.reads);
 }
 
+// reference: src/harness/scout_scopes_test.odin:9-37
+test "reference scout: scope inventory and cursor" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var checkout = testing.tmpDir(.{});
+    defer checkout.cleanup();
+    var external = testing.tmpDir(.{});
+    defer external.cleanup();
+    try checkout.dir.createDirPath(io, "src");
+    try checkout.dir.writeFile(io, .{ .sub_path = "src/a.py", .data = "def alpha():\n    pass\n" });
+    try checkout.dir.writeFile(io, .{ .sub_path = "src/b.py", .data = "def beta():\n    pass\n" });
+    for ([_]File{
+        .{ .path = "credentials.json", .data = "NEVER_EMIT_SECRET" },
+        .{ .path = "session.db", .data = "NEVER_EMIT_DATABASE" },
+        .{ .path = ".env", .data = "NEVER_EMIT_ENV" },
+        .{ .path = ".ignore", .data = "ignored.txt\n" },
+        .{ .path = "ignored.txt", .data = "NEVER_EMIT_IGNORED" },
+    }) |file| try external.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    try external.dir.symLink(io, "credentials.json", "link", .{});
+    const root = try checkout.dir.realPathFileAlloc(io, ".", arena);
+    const outside = try external.dir.realPathFileAlloc(io, ".", arena);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = checkout.dir };
+    var finder: TreeFinder = .{ .io = io };
+    defer finder.deinit();
+    var scout: tool.Scout = .{
+        .io = io,
+        .tree = disk.tree(),
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+    };
+    scout.tree.checkout = root;
+    var args = try arena.print("{{\"paths\":[\"src\",{f}],\"limit\":1,\"json\":true}}", .{
+        std.json.fmt(outside, .{}),
+    });
+    const single = try arena.print("{{\"path\":{f}}}", .{
+        std.json.fmt(try std.fs.path.join(arena, &.{ outside, "credentials.json" }), .{}),
+    });
+    try expect_refusal(&scout, arena, args, "external source requires read_scope");
+    try expect_refusal(&scout, arena, single, "external source requires read_scope");
+
+    // The external scope is not an implicit grant. Permit only these two fixture roots.
+    const Scope = struct {
+        roots: [2][]const u8,
+
+        fn check(context: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+            const scope: *const @This() = @ptrCast(@alignCast(context));
+            for (scope.roots) |prefix| {
+                if (tree_module.relative(prefix, path) != null) return "";
+            }
+            return "outside fixture scope";
+        }
+    };
+    var scope: Scope = .{ .roots = .{ root, outside } };
+    scout.read_scope = .{ .context = &scope, .check = Scope.check };
+    for ([_][]const u8{ "a.py", "b.py" }, 0..) |expected, turn| {
+        const result = try scout.call(arena, args, false);
+        try testing.expect(!result.failed);
+        try expect_contains(result.text, "credentials.json");
+        try expect_contains(result.text, "session.db");
+        try expect_absent(result.text, "NEVER_EMIT");
+        try expect_absent(result.text, "ignored.txt");
+        try expect_absent(result.text, "\"path\":\"link\"");
+        const packet = try decode_packet(arena, result.text);
+        const items = try elements(try packet_field(packet, "items"));
+        try testing.expectEqual(1, items.len);
+        const path = try packet_field(try item_at(items, 0), "path");
+        try testing.expect(path == .string);
+        try expect_text(expected, path.string);
+        var next = try packet_field(packet, "next");
+        try testing.expect(next == .object);
+        const offset = try packet_field(next, "offset");
+        try testing.expect(offset == .integer);
+        const cursor: i64 = if (turn == 0) 1 else 20_001;
+        try testing.expectEqual(cursor, offset.integer);
+        try next.object.put(arena, "json", .{ .bool = true });
+        args = try std.json.Stringify.valueAlloc(arena, next, .{});
+    }
+    const result = try scout.call(arena, single, false);
+    try testing.expect(!result.failed);
+    try expect_absent(result.text, "NEVER_EMIT");
+    scout.read_scope = null;
+    try expect_refusal(&scout, arena, args, "external source requires read_scope");
+}
+
 test "scout inventory: trim the first rich row and reserve source for enrichment" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
