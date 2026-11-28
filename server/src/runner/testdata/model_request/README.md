@@ -29,12 +29,3 @@ paired loopback captures. It does not pin the preceding codemode result.
 The checkout root and worker ID are the only replacements. The test checks
 out the fixture commit, discovers its instructions and skill, and sends the
 worker brief and the checkout notice to the loopback receiver.
-
-Two sentences in every file except `chat_guide` were inserted by hand after the capture:
-"When an outside source defines the expected result (a reference implementation, a
-specification, a recorded output, an existing test), take each input and expected value from
-that source and cite it; there, a test whose expected value comes from your own code proves
-nothing." after "...states its own assertion.", and ", with the source of each expected value
-in its tests," after "Review its diff and acceptance evidence". They are an approved difference
-from the pin (user, 2026-11-26); the reference holds them after the pin, in
-`src/agent_core/prompt.odin` lines 44-45. Every other byte is the capture.

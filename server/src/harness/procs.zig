@@ -108,6 +108,7 @@ ready: Io.Event = .unset,
 start_failed: bool = false,
 quit: std.atomic.Value(bool) = .init(false),
 mutex: Io.Mutex = .init,
+external_epoch: u64 = 0,
 slots: [TOTAL_SLOTS]Slot = @splat(.{}),
 
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -235,6 +236,8 @@ const Channel = enum(u8) { socket, err, cwd };
 
 pub const Request = struct {
     command: []const u8,
+    /// A test whose caller compares the project file state before and after the run.
+    tracked_test: bool = false,
     /// A shell-quoted export before the command; not part of its size limit.
     status_export: []const u8 = "",
     add_stderr: bool = false,
@@ -1352,6 +1355,7 @@ pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!voi
         try list.append(memory, try memory.print("{s}={s}", .{ change.name, value }));
     }
     procs.env_next = list.items;
+    procs.external_epoch += 1;
     procs.wake();
 }
 
@@ -1449,6 +1453,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     slot.command.clearRetainingCapacity();
     try slot.command.appendSlice(procs.gpa, request.status_export);
     try slot.command.appendSlice(procs.gpa, request.command);
+    if (!request.tracked_test) procs.external_epoch += 1;
     procs.warm_profile = request.profile;
     procs.warm_plain = plain;
     for (&procs.slots) |*idle| {
@@ -1670,6 +1675,20 @@ pub fn result_with_notice(
         .cwd = if (slot.cwd_over) "" else try arena.dupe(u8, slot.cwd.items),
         .ms = (slot.ended_ns -| slot.started_ns) / std.time.ns_per_ms,
     };
+}
+
+/// The generation of untracked shell work; null while a shell can still change files.
+pub fn quiet_epoch(procs: *Procs) ?u64 {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    for (procs.slots) |slot| switch (slot.phase) {
+        .start_pending, .command_pending, .running => return null,
+        .free, .warming, .warm, .ended, .releasing => {},
+    };
+    for (procs.groups) |entry| if (entry) |group| {
+        if (!group.empty()) return null;
+    };
+    return procs.external_epoch;
 }
 
 /// A background job runs now.

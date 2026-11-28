@@ -1,5 +1,4 @@
 [
   {"id": "code_tooling_grammars", "about": "the <code_tooling> line names more built-in grammars here (Tree-sitter covers .js .py: against .js:); approved by the user", "pattern": "Tree-sitter covers [^:]*:"},
-  {"id": "default_tools_mode", "about": "the default tools mode is codemode here and all on the reference; approved by the user; every case sets YMIR_TOOLS on both servers"},
-  {"id": "expected_value_source", "about": "the two sentences of 2026-11-26 on the source of each expected value (the test rule and the review of a worker's tests); approved by the user; present in the reference after the pin; the Content-Length header of a whole-request capture (s1) changes with them: +329 bytes", "pattern": "^Content-Length: \\d+$|states its own assertion\\.(?: When an outside source defines the expected result \\(a reference implementation, a specification, a recorded output, an existing test\\), take each input and expected value from that source and cite it; there, a test whose expected value comes from your own code proves nothing\\.)?|acceptance evidence,(?: with the source of each expected value in its tests,)? then inspect gaps\\."}
+  {"id": "default_tools_mode", "about": "the default tools mode is codemode here and all on the reference; approved by the user; every case sets YMIR_TOOLS on both servers"}
 ]

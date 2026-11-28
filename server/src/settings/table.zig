@@ -223,6 +223,7 @@ pub const Key = enum(u8) {
     review_timeout,
     languages,
     test_parsers,
+    test_reuse,
     auto_download,
     grammar_offer,
     search,
@@ -431,6 +432,13 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .test_parsers = .{ .kind = .test_parsers, .layers = ALL, .effect = "Test-output parsers " ++
             "in Lua by format name, over the bundled ones; null removes a name. Only the " ++
             "global layer may name a .lua file." },
+        .test_reuse = .{
+            .kind = .choice,
+            .choices = &ON_OFF,
+            .default = "\"on\"",
+            .layers = ALL,
+            .effect = "Reuse passing test results when no project file changed; off always runs.",
+        },
         .auto_download = .{
             .kind = .choice,
             .choices = &OFF_ON,

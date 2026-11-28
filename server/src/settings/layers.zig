@@ -831,6 +831,17 @@ comptime {
         assert(std.meta.stringToEnum(StreamMode, text) != null);
 }
 
+pub const TestReuseMode = enum { on, off };
+
+/// Reuse is on unless a settings layer turns it off.
+pub fn test_reuse(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!TestReuseMode {
+    const merged = try merge(gpa, stack, "test_reuse");
+    return std.meta.stringToEnum(TestReuseMode, plain_string(merged.value.?).?).?;
+}
+
 /// The `effort_escalate` setting as the escalation's mode.
 pub fn effort_escalate(
     gpa: std.mem.Allocator,
@@ -1073,6 +1084,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .review_model,
         => null,
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
+        .test_reuse => null,
         .claude_attribution => null,
     };
 }

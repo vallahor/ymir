@@ -91,7 +91,21 @@ pub const ScriptResult = struct {
     screenshot: []const u8 = "",
 };
 
+/// An explicit pass from the runner. An empty package means the format did not name it.
+pub const Passed = struct { name: []const u8, package: []const u8 = "" };
+pub const LISTED_MAX: u32 = 1024;
+
+pub fn list_pass(
+    arena: Allocator,
+    listed: *std.ArrayList(Passed),
+    pass: Passed,
+) Allocator.Error!void {
+    if (pass.name.len == 0 or listed.items.len >= LISTED_MAX) return;
+    try listed.append(arena, pass);
+}
+
 pub const Report = struct {
+    listed: []const Passed = &.{},
     passed: u32 = 0,
     failed: u32 = 0,
     skipped: u32 = 0,
@@ -246,6 +260,7 @@ const TAP_YAML_MARKERS = std.StaticStringMap(TapYamlMarker).initComptime(.{
 pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
     var report: Report = .{};
     var failures: std.ArrayList(Failure) = .empty;
+    var listed: std.ArrayList(Passed) = .empty;
     // The failure the YAML block and comments belong to.
     var current: ?usize = null;
     var in_yaml = false;
@@ -335,6 +350,8 @@ pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
         }
         if (!not) {
             report.passed +|= 1;
+            try list_pass(arena, &listed, .{ .name = std.mem.trim(u8, description, WHITESPACE) });
+            report.listed = listed.items;
             current = null;
             continue;
         }
@@ -406,6 +423,7 @@ const Junit = struct {
     arena: Allocator,
     report: Report = .{},
     failures: std.ArrayList(Failure) = .empty,
+    listed: std.ArrayList(Passed) = .empty,
     /// The testcase being read: its depth, attributes and outcome.
     case_depth: u32 = 0,
     case_attributes: []const Attribute = &.{},
@@ -589,6 +607,11 @@ const Junit = struct {
                 j.report.skipped +|= 1;
             } else if (!j.bad) {
                 j.report.passed +|= 1;
+                try list_pass(j.arena, &j.listed, .{
+                    .name = attribute(j.case_attributes, "name"),
+                    .package = attribute(j.case_attributes, "classname"),
+                });
+                j.report.listed = j.listed.items;
             }
         }
     }

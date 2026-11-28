@@ -25,6 +25,9 @@ const checks_config = @import("../codemode/checks_config.zig");
 const Searcher = @import("../search/backends.zig");
 
 const Result = catalog.Result;
+pub const TestReuse = @import("TestReuse.zig");
+const tree_print = @import("../agent/tree_print.zig");
+const bash_known = @import("bash_known.zig");
 
 gpa: std.mem.Allocator,
 context: files.Context,
@@ -44,6 +47,7 @@ shell: shell_hints.Shell = .{},
 /// The project's test runners (checks.json), for the runner line of a bash call; the
 /// strings outlive the harness. Set after `init`.
 checks: checks_config.Config = .{},
+test_reuse: TestReuse = .{},
 /// The backends of grep and find: the walk alone until `search.configure`.
 search: Searcher,
 /// The hidden-path grant and the ask_user{} state for a refused bash command's lines. Set
@@ -124,6 +128,7 @@ pub fn deinit(harness: *Harness) void {
     harness.search.deinit();
     harness.library_roots.deinit();
     harness.changed.deinit();
+    harness.test_reuse.deinit();
     harness.gpa.free(harness.context.root);
     harness.gpa.free(harness.context.home);
     harness.* = undefined;
@@ -285,6 +290,9 @@ fn run_prepared(
         .write, .edit, .bash => harness.search.note_change(),
         .read, .grep, .find, .ls => {},
     }
+    const patch = kind == .write or kind == .edit;
+    if (patch) harness.test_reuse.begin_effect(context.io);
+    defer if (patch) harness.test_reuse.end_effect(context.io);
     var result = try switch (kind) {
         .read => read: {
             // Only the script's structured read decodes a page without an explicit offset.
@@ -304,24 +312,7 @@ fn run_prepared(
         .grep => files.grep(arena, context, args, structured, search),
         .find => files.find(arena, context, args, structured, search),
         .ls => files.ls(arena, context, args, structured),
-        .bash => bash.run(
-            arena,
-            harness.shells(),
-            &harness.spill,
-            args,
-            options.call_id,
-            .{
-                .structured = structured,
-                .output = options.helper,
-                .status = options.status,
-                .merged = options.bash_purpose == .test_runner,
-            },
-            stop,
-            presentation,
-            if (options.bash_purpose == .tool) harness.sandbox_lines else null,
-            &harness.changed,
-            .{ .io = harness.context.io, .config = harness.checks },
-        ),
+        .bash => harness.run_bash(arena, args, options, stop, presentation),
     };
     // The call was open at the interrupt (01 section 6.9).
     if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
@@ -355,6 +346,51 @@ fn run_prepared(
     }
     if (guessed.len > 0) result.text = try std.mem.concat(arena, u8, &.{ guessed, result.text });
     return dispatch.with_problems(arena, result);
+}
+
+/// The cache requires both a complete file print and a quiet shell runtime.
+pub fn test_stamp(
+    harness: *Harness,
+    arena: std.mem.Allocator,
+) std.mem.Allocator.Error!?TestReuse.Stamp {
+    const io = harness.context.io;
+    const shells_running = harness.shells() orelse return null;
+    const generation = harness.test_reuse.generation_if_idle(io) orelse return null;
+    const epoch = shells_running.quiet_epoch() orelse return null;
+    const tree: tree_print.Tree = .{ .io = io, .cwd = harness.context.root };
+    const files_proof = (try tree.proof(arena)) orelse return null;
+    if (shells_running.quiet_epoch() != epoch) return null;
+    if (harness.test_reuse.generation_if_idle(io) != generation) return null;
+    return .{ .files = files_proof, .generation = generation, .shells = epoch };
+}
+
+fn run_bash(
+    harness: *Harness,
+    arena: std.mem.Allocator,
+    args: files.Args,
+    options: catalog.StartOptions,
+    stop: *const std.atomic.Value(bool),
+    presentation: bash.Presentation,
+) std.mem.Allocator.Error!Result {
+    return bash.run(
+        arena,
+        harness.shells(),
+        &harness.spill,
+        args,
+        options.call_id,
+        .{
+            .structured = options.structured,
+            .output = options.helper,
+            .status = options.status,
+            .merged = options.bash_purpose == .test_runner,
+        },
+        stop,
+        presentation,
+        if (options.bash_purpose == .tool) harness.sandbox_lines else null,
+        &harness.changed,
+        .{ .io = harness.context.io, .config = harness.checks },
+        .{ .harness = harness, .options = options },
+    );
 }
 
 /// An ordered list past the cap: the head only, as its first rows rank first, then the cut
@@ -481,6 +517,8 @@ pub fn check(
         .state = .not_started,
         .report = "not started: " ++ bash.NO_BASH,
     };
+    harness.test_reuse.begin_effect(harness.context.io);
+    defer harness.test_reuse.end_effect(harness.context.io);
     return bash.check(arena, procs, command, timeout_s, parser, stop);
 }
 

@@ -47,6 +47,8 @@ pub const Result = struct {
     failed: bool = false,
     /// Structured grep annotated a nonempty set of hits.
     outline_read: bool = false,
+    /// A foreground shell exited successfully by itself. Not sent over the wire.
+    test_passed: bool = false,
     /// A navigation line for the model ("[in Name first-last]"; "" none): it follows a direct
     /// call's text and a script's output, never the text a script gets.
     nav: []const u8 = "",
@@ -93,6 +95,10 @@ pub const StartOptions = struct {
     /// The id of the tool call (a script's call: `<script call id>/<n>`): the first part of a
     /// bash spill file name. "": `call`.
     call_id: []const u8 = "",
+    /// Source line in a codemode call; zero for a direct call.
+    line: u32 = 0,
+    /// The enclosing codemode call ID, not a synthetic child ID.
+    parent_call_id: []const u8 = "",
 };
 
 pub const Catalog = struct {

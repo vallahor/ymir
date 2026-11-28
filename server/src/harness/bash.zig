@@ -16,6 +16,8 @@ const guard = @import("../sandbox/guard.zig");
 const bash_facts = @import("bash_facts.zig");
 const ChangedFiles = @import("changed_files.zig");
 const bash_known = @import("bash_known.zig");
+const Harness = @import("harness.zig");
+const TestReuse = Harness.TestReuse;
 const proc_stacks = @import("../platform/proc_stacks.zig");
 
 const Result = catalog.Result;
@@ -668,7 +670,14 @@ fn command_end(
         try details_of(arena, finished, streams, details_facts, preview, presentation, want.output)
     else
         "";
-    return .{ .text = out.written(), .details_json = details, .failed = facts.failed() };
+    return .{
+        .text = out.written(),
+        .details_json = details,
+        .failed = facts.failed(),
+        .test_passed = finished.stop == .none and finished.end == .exited and
+            finished.end.exited == 0 and !finished.cut and !finished.err.cut and
+            changed.len == 0 and preview.spill.len == 0,
+    };
 }
 
 /// The details JSON of a foreground command: the facts of its end, the size of its whole
@@ -834,6 +843,23 @@ fn scratch_export(
     });
 }
 
+const test_report = @import("../codemode/test_report.zig");
+
+fn clean_test_pass(
+    arena: std.mem.Allocator,
+    format: test_report.Format,
+    finished: Procs.Finished,
+) error{OutOfMemory}!bool {
+    const output = try arena.print("{s}\n{s}", .{ finished.output, finished.err.output });
+    const report = try test_report.parse(arena, format, output);
+    return report.failed == 0 and report.failures.len == 0 and !report.timed_out;
+}
+
+pub const ReuseCall = struct {
+    harness: *Harness,
+    options: catalog.StartOptions,
+};
+
 /// The bash tool. `procs` is null when the machine has no bash.
 pub fn run(
     arena: std.mem.Allocator,
@@ -847,6 +873,7 @@ pub fn run(
     lines: ?SandboxLines,
     changed: *ChangedFiles,
     known: bash_known.Context,
+    reuse: ReuseCall,
 ) error{OutOfMemory}!Result {
     const shells = procs orelse {
         const job: []const u8 = args.string("job") orelse "";
@@ -898,6 +925,54 @@ pub fn run(
         return files.fail(arena, "command is empty", .{});
     const limit: Limit = .of(args, command);
     const background = args.boolean("background");
+    if (command.len > Procs.COMMAND_MAX)
+        return files.fail(arena, "the command is longer than {d} bytes", .{Procs.COMMAND_MAX});
+    if (std.mem.findScalar(u8, command, 0) != null)
+        return files.fail(arena, "the command has a NUL byte", .{});
+    if (stop.load(.acquire)) return interrupted();
+
+    const harness = reuse.harness;
+    const options = reuse.options;
+    const io = shells.io;
+    const cache = &harness.test_reuse;
+    const source_call = if (options.parent_call_id.len > 0)
+        options.parent_call_id
+    else
+        options.call_id;
+    const helper = options.bash_purpose == .test_runner and !background and
+        cache.matches_shell(io, command, .hit);
+    if (helper) if (try harness.test_stamp(arena)) |stamp| {
+        if (!stop.load(.acquire) and cache.skip_shell(io, command, stamp)) return .{
+            .text = "",
+            .details_json = "{\"exit\":0,\"ms\":0}",
+        };
+    };
+    const eligible = !background and options.bash_purpose == .tool and source_call.len > 0 and
+        presentation != .user and cache.generation_if_idle(io) != null;
+    const format = if (eligible) try bash_known.single_test(arena, known, command) else null;
+    const stamp = if (format != null) try harness.test_stamp(arena) else null;
+    const query: TestReuse.Query = .{ .key = if (stamp != null) TestReuse.key(try arena.print(
+        "{t}:{d}:{d}:{t}:{s}",
+        .{
+            presentation,
+            @intFromBool(want.structured),
+            @intFromBool(want.output),
+            format.?,
+            command,
+        },
+    )) else @splat(0) };
+    if (stamp) |before| if (try cache.lookup(arena, io, .bash, before, query)) |hit| {
+        if (stop.load(.acquire)) return interrupted();
+        var result = hit.result;
+        result.text = try TestReuse.append_note(arena, result.text, hit.note);
+        return result;
+    };
+
+    const known_test = stamp != null or (!background and options.bash_purpose == .test_runner and
+        cache.matches_shell(io, command, .ticket));
+    cache.begin_run(io, known_test);
+    var running = true;
+    defer if (running) cache.end_effect(io);
     // A job has no time limit unless the call gives one: it ends with the session.
     const job_limit_s: f64 = if (background) job_limit(args) else 0;
     const repository = if (background or ChangedFiles.looks_only(command))
@@ -923,6 +998,7 @@ pub fn run(
     const started = std.Io.Timestamp.now(changed.io, .real);
     const id = shells.submit(.{
         .status_export = export_line,
+        .tracked_test = known_test,
         .add_stderr = !background,
         .direct = presentation == .direct,
         .keep_group = !background,
@@ -977,7 +1053,7 @@ pub fn run(
         try changed.since(arena, root, started)
     else
         &.{};
-    return command_end(
+    const result = try command_end(
         arena,
         spill,
         call_id,
@@ -991,6 +1067,22 @@ pub fn run(
         known,
         stack,
     );
+    cache.end_effect(io);
+    running = false;
+    if (stamp) |before| if (result.test_passed and !stop.load(.acquire) and
+        try clean_test_pass(arena, format.?, finished))
+    {
+        if (try harness.test_stamp(arena)) |after| if (std.meta.eql(before, after)) {
+            try cache.save(harness.gpa, io, .{
+                .kind = .bash,
+                .stamp = before,
+                .query = query,
+                .origin = .{ .call = source_call, .line = options.line },
+                .result = result,
+            });
+        };
+    };
+    return result;
 }
 
 /// Waits for a foreground command until its limit. Post the timeout before attempting

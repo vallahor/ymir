@@ -16,6 +16,8 @@ const helpers = @import("helpers.zig");
 const red_green = @import("../workers/red_green.zig");
 const SpecTests = @import("SpecTests.zig");
 const spill_module = @import("../harness/spill.zig");
+const Harness = @import("../harness/harness.zig");
+const TestReuse = Harness.TestReuse;
 
 pub const NAME = "test_run";
 
@@ -72,6 +74,9 @@ pub const Context = struct {
     stop: ?*const std.atomic.Value(bool) = null,
     /// The worker's coordination: parse records each run for red-green evidence.
     coordination: ?helpers.Coordination = null,
+    /// Set only on the helper route, not on an explicit test_run command or parse.
+    reuse: ?*Harness = null,
+    origin: TestReuse.Origin = .{ .call = "" },
 };
 
 const Fields = ?std.json.ObjectMap;
@@ -127,20 +132,21 @@ pub fn call(
     };
     const names = try list_of(arena, fields, "names");
     const a = action orelse return refused(ACTION_REFUSAL);
+    const args: ParseArgs = .{
+        .kind = k,
+        .format = format,
+        .runner = r,
+        .parsers = checks.parsers,
+        .log = text_of(fields, "log"),
+        .items = items,
+        .names = names,
+        .command = try checks_config.words(arena, r, items, names),
+        .stopped = text_of(fields, "stopped"),
+    };
     return switch (a) {
         .runners => .{ .text = try runners_json(arena, checks) },
-        .command => command(arena, context, k, r, items, names, int_of(fields, "seconds")),
-        .parse => parse(arena, context, .{
-            .kind = k,
-            .format = format,
-            .runner = r,
-            .parsers = checks.parsers,
-            .log = text_of(fields, "log"),
-            .items = items,
-            .names = names,
-            .command = try checks_config.words(arena, r, items, names),
-            .stopped = text_of(fields, "stopped"),
-        }),
+        .command => command(arena, context, args, int_of(fields, "seconds")),
+        .parse => parse(arena, context, args),
     };
 }
 
@@ -150,35 +156,51 @@ pub fn call(
 fn command(
     arena: Allocator,
     context: Context,
-    kind: checks_config.Kind,
-    r: *const checks_config.Runner,
-    items: []const []const u8,
-    names: []const []const u8,
+    args: ParseArgs,
     seconds: i64,
 ) Allocator.Error!catalog_module.Result {
+    const kind = args.kind;
     if (context.log_dir.len == 0) return refused(NO_LOG_FOLDER);
     var spill: spill_module.Spill = .{ .io = context.io, .dir = context.log_dir };
     const log = (try spill.path(arena, @tagName(kind))) orelse return refused(NO_LOG_FOLDER);
     // The empty log (0600, its folder made) before the shell writes it: the redirect keeps it.
     if (!try spill.write_at(arena, log, "")) std.log.debug("test_run: no log file {s}", .{log});
     var timeout: i64 = seconds;
-    if (timeout <= 0) timeout = r.timeout_s;
+    if (timeout <= 0) timeout = args.runner.timeout_s;
     if (timeout <= 0) timeout = switch (kind) {
         .tests => TESTS_TIMEOUT_S,
         .headless => HEADLESS_TIMEOUT_S,
     };
-    const key = try checks_config.words(arena, r, items, names);
+    const key = args.command;
     var shell: []const u8 = try arena.print("{s} > {s} 2>&1; echo $? > {s}", .{
         key,
         try checks_config.shell_quote(arena, log),
         try checks_config.shell_quote(arena, try arena.print("{s}.rc", .{log})),
     });
+    var claimed_run = false;
     if (kind == .tests) {
         if (context.spec) |link| {
-            if (try SpecTests.claim_log(link, arena, key, log, shell)) |claimed| shell = claimed;
+            if (try SpecTests.claim_log(link, arena, key, log, shell)) |claimed| {
+                shell = claimed;
+                claimed_run = true;
+            }
             if (link.on) try link.state.set_last(link.gpa, link.io, key, timeout);
         }
     }
+    if (kind == .tests and !claimed_run) if (context.reuse) |harness| {
+        if (try harness.test_stamp(arena)) |stamp| {
+            const query = try reuse_query(arena, &args);
+            const cache = &harness.test_reuse;
+            const hit = try cache.lookup(arena, context.io, .helper, stamp, query);
+            try cache.expect_log(harness.gpa, context.io, .{
+                .log = TestReuse.key(log),
+                .shell = TestReuse.key(shell),
+                .key = query.key,
+                .stamp = stamp,
+                .hit = hit,
+            });
+        }
+    };
     assert(timeout > 0);
     const answer = "{{\"command\":{s},\"log\":{s},\"timeout\":{d},\"key\":{s}}}";
     return .{ .text = try arena.print(answer, .{
@@ -236,6 +258,14 @@ fn parse(
     args: ParseArgs,
 ) Allocator.Error!catalog_module.Result {
     if (!is_log_of(context.log_dir, args.log)) return refused(NOT_A_LOG);
+    const ticket = if (context.reuse) |harness| try harness.test_reuse.take_log(
+        arena,
+        context.io,
+        args.log,
+    ) else null;
+    if (ticket) |pending| if (pending.hit) |hit| {
+        if (args.stopped.len == 0) return .{ .text = try replay_report(arena, hit) };
+    };
     const cwd = std.Io.Dir.cwd();
     const limit: std.Io.Limit = .limited(LOG_BYTES_MAX);
     const output = cwd.readFileAlloc(context.io, args.log, arena, limit) catch |err|
@@ -332,7 +362,92 @@ fn parse(
         if (std.mem.eql(u8, f.name, test_report.NO_MATCH)) no_match = true;
     }
     if (!no_match) try test_record(arena, context, args, report, ok, exit_code);
-    return .{ .text = try report_json(arena, report, ok, args.kind, args.log, exit_code) };
+    const result = try report_json(arena, report, ok, args.kind, args.log, exit_code);
+    if (ticket) |pending| {
+        if (ok and args.stopped.len == 0 and !report.timed_out and report.not_ran.len == 0) {
+            try save_pass(arena, context, &args, pending, report, result);
+        }
+    }
+    return .{ .text = result };
+}
+
+fn reuse_query(arena: Allocator, args: *const ParseArgs) Allocator.Error!TestReuse.Query {
+    const command_key = TestReuse.key(try std.json.Stringify.valueAlloc(arena, .{
+        .command = args.command,
+        .items = args.items,
+        .names = args.names,
+        .format = args.format,
+        .parsers = args.parsers,
+        .dirs = args.runner.dirs,
+        .report = args.runner.report,
+    }, .{}));
+    var filters_names = false;
+    for (args.runner.run) |word| {
+        if (std.mem.find(u8, word, "{names}") != null) filters_names = true;
+    }
+    for (args.runner.env) |pair| {
+        if (std.mem.find(u8, pair.value, "{names}") != null) filters_names = true;
+    }
+    if (!filters_names) return .{ .key = command_key };
+    const runner = TestReuse.key(try std.json.Stringify.valueAlloc(arena, .{
+        .runner = args.runner.*,
+        .format = args.format,
+        .parsers = args.parsers,
+    }, .{}));
+    return .{ .key = command_key, .scope = .{
+        .runner = runner,
+        .packages = args.items,
+        .names = args.names,
+    } };
+}
+
+fn save_pass(
+    arena: Allocator,
+    context: Context,
+    args: *const ParseArgs,
+    pending: TestReuse.Pending,
+    report: test_report.Report,
+    result: []const u8,
+) Allocator.Error!void {
+    const harness = context.reuse.?;
+    const query = try reuse_query(arena, args);
+    if (!std.mem.eql(u8, &query.key, &pending.key)) return;
+    const after = (try harness.test_stamp(arena)) orelse return;
+    if (!std.meta.eql(pending.stamp, after)) return;
+    var display = report;
+    // Runner marker counts are already included in the requested packages. Do not add
+    // the marker count to the number of packages supplied by the caller.
+    display.cached = @max(1, @max(report.cached, @as(u32, @intCast(args.items.len))));
+    display.cached_tests = 0;
+    display.ok_uncounted = 0;
+    const cached_text = try test_report.report_text(arena, display, true, args.kind, 0, 0);
+    try harness.test_reuse.save(harness.gpa, context.io, .{
+        .kind = .helper,
+        .stamp = after,
+        .query = query,
+        .origin = context.origin,
+        .result = .{ .text = result, .details_json = cached_text },
+        .passed = report.listed,
+        .cached_count = display.cached,
+    });
+}
+
+fn replay_report(arena: Allocator, hit: TestReuse.Hit) Allocator.Error![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        hit.result.text,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => unreachable, // The stored report came from report_json.
+    };
+    var object = parsed.object;
+    const cached = object.getPtr("cached").?;
+    cached.integer = hit.cached_count;
+    const body = object.getPtr("text").?;
+    body.string = try TestReuse.append_note(arena, hit.result.details_json, hit.note);
+    return std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = object }, .{});
 }
 
 /// The project's check of the cached packages' dirs: each error is a "build" failure.

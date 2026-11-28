@@ -966,6 +966,7 @@ pub fn run(
         ),
         .policy = &gate,
         .checks = checks_with_parsers,
+        .test_reuse = try settings_layers.test_reuse(arena, &loaded.stack),
     }) catch return fail.send(
         out,
         session_id,
@@ -2389,6 +2390,7 @@ const TrustFeed = struct {
         feed.harness.checks = checks;
         feed.harness.library_roots.trust();
         feed.codemode.checks = checks;
+        feed.codemode.invalidate_tests();
         var parts = feed.models.base.parts;
         parts.instructions = loads.instructions;
         parts.skills = catalog;
@@ -2541,6 +2543,7 @@ const PolicyFeed = struct {
         const fold_at = try settings_layers.context_at(scratch.allocator(), stack);
         const fold_keep = try settings_layers.context_keep(scratch.allocator(), stack);
         const attribution = try settings_layers.claude_attribution(scratch.allocator(), stack);
+        const reuse = try settings_layers.test_reuse(scratch.allocator(), stack);
         var tools_settings = try feed.models.tools_settings_of(stack);
         errdefer tools_settings.arena.deinit();
         var next = try feed.gate.build(stack, mode_written);
@@ -2565,6 +2568,7 @@ const PolicyFeed = struct {
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.catalog) |catalog| {
             catalog.set_preferred(preferred);
+            catalog.harness.test_reuse.configure(catalog.io, reuse);
             catalog.harness.library_roots.set_file(roots_file);
         }
         if (feed.search) |searcher| searcher.set_order(search_order);
