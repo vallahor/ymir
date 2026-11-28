@@ -580,6 +580,7 @@ const Scan = struct {
     partial: bool = false,
     entries_out: bool = false,
     blocked: bool = false,
+    generated: @import("inventory_rules.zig").Generated = .{},
 
     fn admit(scan: *Scan, path: []const u8) Allocator.Error!bool {
         const denied = try scan.tree.denied(scan.arena, path);
@@ -841,20 +842,25 @@ fn needed(queries: []const Query, path: []const u8) bool {
     return false;
 }
 
-fn load(scan: *Scan, source: *Source) Allocator.Error!void {
+const Loaded = enum { retain, generated };
+
+fn load(scan: *Scan, source: *Source) Allocator.Error!Loaded {
     const bytes_max = @min(scan.bounds.file_bytes_max, scan.source_left);
     const read = try scan.tree.read(scan.arena, source.path, bytes_max);
     if (read.too_big) {
         source.source_limit = true;
         scan.partial = true;
-        return;
+        return .retain;
     }
-    if (read.missing) return;
+    if (read.missing) return .retain;
     scan.source_left -= @intCast(read.data.len);
     const probe = read.data[0..@min(read.data.len, BINARY_PROBE_BYTES)];
-    if (std.mem.findScalar(u8, probe, 0) != null) return;
+    if (std.mem.findScalar(u8, probe, 0) != null) return .retain;
+    // The banner is measured source, not a filename heuristic. Charge its read before omitting it.
+    if (try scan.generated.detect(scan.arena, source.path, read.data)) return .generated;
     source.data = read.data;
     source.measured = true;
+    return .retain;
 }
 
 /// Every file and folder under the roots, once, in tier order; the files a query reads are
@@ -885,7 +891,9 @@ fn collect(
                 .root = root,
                 .alone = true,
             };
-            if (needed(queries, root)) try load(scan, &source);
+            if (needed(queries, root)) {
+                if (try load(scan, &source) == .generated) continue;
+            }
             try sources.append(scan.arena, source);
             continue;
         }
@@ -901,7 +909,9 @@ fn collect(
                     .root = root,
                     .alone = false,
                 };
-                if (node.kind == .file and needed(queries, node.path)) try load(scan, &source);
+                if (node.kind == .file and needed(queries, node.path)) {
+                    if (try load(scan, &source) == .generated) continue;
+                }
                 try sources.append(scan.arena, source);
             }
         }

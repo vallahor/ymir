@@ -4,6 +4,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ignore = @import("../search/ignore.zig");
 const Tree = @import("tree.zig").Tree;
+const languages = @import("../settings/languages.zig");
+const comments = @import("../codemode/file_helpers.zig");
 
 pub const Levels = Ignore.Levels;
 pub const NONE = Ignore.LEVELS_NONE;
@@ -148,3 +150,57 @@ pub fn join(arena: Allocator, dir: []const u8, name: []const u8) Allocator.Error
     if (dir.len == 0 or std.mem.eql(u8, dir, ".")) return name;
     return arena.print("{s}/{s}", .{ std.mem.trimEnd(u8, dir, "/"), name });
 }
+
+/// Classify only leading comment banners in source already admitted and loaded.
+pub const Generated = struct {
+    languages: ?languages.Table = null,
+
+    const SNIFF_BYTES_MAX = 8000;
+
+    pub fn detect(
+        generated: *Generated,
+        arena: Allocator,
+        path: []const u8,
+        data: []const u8,
+    ) Allocator.Error!bool {
+        const head = data[0..@min(SNIFF_BYTES_MAX, data.len)];
+        if (std.ascii.findIgnoreCase(head, "do not edit") == null) return false;
+        if (generated.languages == null) generated.languages = try languages.merge(arena, &.{});
+        const syntax = try comments.comment_of(arena, &generated.languages.?, path);
+        const open = syntax.block[0];
+        const close = if (syntax.block[2].len > 0) syntax.block[2] else syntax.block[1];
+        var block = false;
+        var lines = std.mem.splitScalar(u8, head, '\n');
+        while (lines.next()) |raw| {
+            var line = std.mem.trim(u8, raw, std.ascii.whitespace[0..]);
+            if (line.len == 0 or std.mem.startsWith(u8, line, "#!")) continue;
+            if (open.len != 0 and std.mem.startsWith(u8, line, open)) {
+                block = true;
+                line = line[open.len..];
+            } else if (!block) {
+                if (syntax.line.len == 0 or !std.mem.startsWith(u8, line, syntax.line)) break;
+                line = line[syntax.line.len..];
+            }
+            const end = if (close.len > 0) std.mem.find(u8, line, close) else null;
+            if (block) if (end) |i| {
+                line = line[0..i];
+                block = false;
+            };
+            line = std.mem.trim(u8, line, std.ascii.whitespace[0..]);
+            if (block and std.mem.startsWith(u8, line, "*")) {
+                line = std.mem.trimStart(u8, line[1..], std.ascii.whitespace[0..]);
+            }
+            for ([_][]const u8{
+                "code generated",
+                "generated",
+                "auto-generated",
+                "automatically generated",
+            }) |prefix| {
+                if (std.ascii.startsWithIgnoreCase(line, prefix) and
+                    std.ascii.findIgnoreCase(line, "do not edit") != null) return true;
+            }
+            if (end != null) break;
+        }
+        return false;
+    }
+};

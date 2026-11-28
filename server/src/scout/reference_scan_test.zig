@@ -294,6 +294,60 @@ test "reference scout: direct scan finds Go and Rust definitions" {
         try testing.expect(found);
     }
 }
+// reference: src/harness/scout_query_boundary_test.odin:71
+// Composed queries have no inventory grant in this receiver; vary the real read scope.
+test "scout public pin: external source policy and generated exclusions" {
+    var host: Fixture = undefined;
+    host.init();
+    defer host.deinit();
+    var external: Fixture = undefined;
+    external.init();
+    defer external.deinit();
+    try external.files(&.{
+        .{ "safe/a.odin", "package fixture\nalpha :: proc() { allowed := 31; _ = allowed }\n" },
+        .{ "safe/private.odin", "package fixture\nDENIED_CANARY :: 1\n" },
+        .{ "safe/vendor/dep.odin", "package fixture\nDEPENDENCY_CANARY :: 1\n" },
+        .{ "safe/generated.odin", "// Code generated automatically. DO NOT EDIT.\n" ++
+            "package fixture\nGENERATED_CANARY :: 1\n" },
+        .{ "safe/.ignore", "ignored.odin\n" },
+        .{ "safe/ignored.odin", "package fixture\nIGNORED_CANARY :: 1\n" },
+    });
+    const arena = host.arena();
+    const safe = try external.tmp.dir.realPathFileAlloc(testing.io, "safe", arena);
+    const private = try std.fs.path.join(arena, &.{ safe, "private.odin" });
+    try external.tmp.dir.symLink(testing.io, private, "safe/link.odin", .{});
+    const args = try arena.print(
+        "{{\"path\":{f},\"queries\":[{{\"id\":\"a\",\"op\":\"occurrences\"," ++
+            "\"pattern\":\"CANARY\"}}],\"view\":\"full\"}}",
+        .{std.json.fmt(safe, .{})},
+    );
+    var receiver = try host.scout();
+    var deny_root = true;
+    receiver.read_scope = .{ .context = &deny_root, .check = external_source_scope };
+    const denied = try receiver.call(arena, args, false);
+    errdefer std.debug.print("denied:\n{s}\n", .{denied.text});
+    try testing.expect(denied.failed);
+    try testing.expect(!contains(denied.text, "CANARY"));
+    deny_root = false;
+    const allowed = try receiver.call(arena, args, false);
+    errdefer std.debug.print("allowed:\n{s}\n", .{allowed.text});
+    try testing.expect(!allowed.failed);
+    try testing.expect(!contains(allowed.text, "CANARY"));
+    try testing.expect(!contains(allowed.text, "private.odin"));
+    try testing.expect(!contains(allowed.text, "link.odin"));
+}
+
+fn external_source_scope(
+    context: *anyopaque,
+    _: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const deny_root: *const bool = @ptrCast(context);
+    if (deny_root.*) return "no source permission";
+    if (std.mem.endsWith(u8, path, "private.odin")) return "private";
+    return "";
+}
+
 // reference: src/harness/scout_render.odin:399
 // no reference test: grep scout_render_narrow; the prefix test stops before the read hint.
 // Approved format-slip difference: live case PROBE162docs, without the session ID.
