@@ -3187,6 +3187,106 @@ test "reference scout: registry capacity and integer selectors" {
     try expect_contains(raw.text, "\"first\":2");
 }
 
+// reference: src/harness/scout_registry_test.odin:10-57
+test "reference scout: registry fresh named queries" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files = [_]File{.{
+        .path = "src/a.odin",
+        .data = "package a\nalpha :: proc() -> int {return 1}\n",
+    }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.session = "one";
+    const initial = try fixture.scout.call(arena,
+        \\{"json":true,"path":"src","queries":[{"id":"s","op":"symbols","symbol":"alpha"},
+        \\{"id":"b","op":"body","from":"s"}],"run":["b"],"view":"full"}
+    , false);
+    try testing.expect(!initial.failed);
+    const id = try reference_investigation_id(arena, initial.text);
+    files[0].data = "package a\nalpha :: proc() -> int {return 2}\n";
+    const run_args = try registry_args(arena, id, "\"run\":[\"b\"],\"view\":\"full\"");
+    const fresh = try fixture.scout.call(arena, run_args, false);
+    try testing.expect(!fresh.failed);
+    try expect_contains(fresh.text, "return 2");
+    try expect_absent(fresh.text, "return 1");
+    for ([_][]const u8{
+        try registry_args(arena, id, "\"run\":[\"b\"],\"json\":{}"),
+        try std.json.Stringify.valueAlloc(arena, .{
+            .path = "src",
+            .expand = .{ .result_id = id, .targets = .{"fake"}, .op = "body" },
+        }, .{}),
+        try registry_args(arena, id, "\"run\":[\"unknown\"]"),
+        try arena.print("{{\"path\":\".\",\"investigation_id\":\"{s}\",\"run\":[\"b\"]}}", .{id}),
+        try registry_args(arena, id,
+            \\"queries":[{"id":"cycle","op":"body","from":"cycle"}],"run":["cycle"]
+        ),
+    }) |args| {
+        try testing.expect((try fixture.scout.call(arena, args, false)).failed);
+    }
+    const update = try fixture.scout.call(arena, try registry_args(arena, id,
+        \\"queries":[{"id":"s","op":"symbols","symbol":"absent"}],"run":["b"]
+    ), false);
+    try testing.expect(!update.failed);
+    try expect_contains(update.text, "unresolved");
+    try expect_absent(update.text, "return 2");
+    const restored = try fixture.scout.call(arena, try registry_args(arena, id,
+        \\"queries":[{"id":"s","op":"symbols","symbol":"alpha"}],"run":["b"],"view":"full"
+    ), false);
+    try testing.expect(!restored.failed);
+    try check_reference_registry_authority(arena, &fixture, id, run_args);
+    fixture.scout.store = null;
+    const standalone = try fixture.scout.call(arena,
+        \\{"path":"src","queries":[{"id":"o","op":"orient"}],"run":["o"]}
+    , false);
+    try testing.expect(!standalone.failed);
+    try expect_contains(standalone.text, "retention unavailable");
+}
+
+fn check_reference_registry_authority(
+    arena: Allocator,
+    fixture: *Fixture,
+    id: []const u8,
+    args: []const u8,
+) !void {
+    var context: u8 = 0;
+    fixture.scout.read_scope = .{ .context = &context, .check = struct {
+        fn check(_: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+            return if (std.mem.endsWith(u8, path, "a.odin")) "child denied" else "";
+        }
+    }.check };
+    const hidden = try fixture.scout.call(arena, args, false);
+    try expect_absent(hidden.text, "return 2");
+    fixture.scout.read_scope = null;
+    fixture.scout.session = "two";
+    try testing.expect((try fixture.scout.call(arena, args, false)).failed);
+    fixture.scout.session = "one";
+    fixture.scout.read_scope = .{ .context = &context, .check = struct {
+        fn check(_: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
+            return "denied now";
+        }
+    }.check };
+    const refused = try fixture.scout.call(arena, args, false);
+    try testing.expect(refused.failed);
+    try expect_absent(refused.text, "return 2");
+    fixture.scout.read_scope = null;
+    var aged = false;
+    for (&fixture.store.slots) |*slot| {
+        if (!slot.used) continue;
+        const entry = slot.record.investigation orelse continue;
+        if (!std.mem.eql(u8, entry.id, id)) continue;
+        slot.record.at_ms -= Store.REGISTRY_TTL_MS + 1000;
+        aged = true;
+        break;
+    }
+    try testing.expect(aged);
+    const expired = try fixture.scout.call(arena, args, false);
+    try testing.expect(expired.failed);
+    try expect_contains(expired.text, "expired");
+}
+
 test "scout tool: a recipe that expires during execution gives fresh evidence and retry advice" {
     const Expiration = struct {
         store: *Store,
