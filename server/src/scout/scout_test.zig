@@ -2312,6 +2312,66 @@ test "reference scout: scope admission and stop" {
     try testing.expectEqual(0, fixture.memory.attempts);
 }
 
+// reference: src/harness/scout_scopes_test.odin:84-98
+test "reference scout: scope inventory truncation refuses offset" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var checkout = testing.tmpDir(.{});
+    defer checkout.cleanup();
+    var external = testing.tmpDir(.{});
+    defer external.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |name| {
+        try external.dir.writeFile(io, .{ .sub_path = name, .data = "data" });
+    }
+    const root = try checkout.dir.realPathFileAlloc(io, ".", arena);
+    const outside = try external.dir.realPathFileAlloc(io, ".", arena);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = checkout.dir };
+    var finder: TreeFinder = .{ .io = io };
+    defer finder.deinit();
+    const Scope = struct { prefix: []const u8 };
+    var allowed: Scope = .{ .prefix = outside };
+    var scout: tool.Scout = .{
+        .io = io,
+        .tree = disk.tree(),
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+        .bounds = .{ .entries_max = 2 },
+        .read_scope = .{ .context = &allowed, .check = struct {
+            fn check(
+                context: *anyopaque,
+                _: Allocator,
+                path: []const u8,
+            ) Allocator.Error![]const u8 {
+                const scope: *const Scope = @ptrCast(@alignCast(context));
+                return if (tree_module.relative(scope.prefix, path) != null) "" else "denied";
+            }
+        }.check },
+    };
+    scout.tree.checkout = root;
+    const args = try arena.print("{{\"path\":{f},\"limit\":1,\"json\":true}}", .{
+        std.json.fmt(outside, .{}),
+    });
+    const result = try scout.call(arena, args, false);
+    try testing.expect(!result.failed);
+    const packet = try decode_packet(arena, result.text);
+    const partial = try packet_field(packet, "scan_partial");
+    try testing.expect(partial == .bool and partial.bool);
+    const more = try packet_field(packet, "more");
+    try testing.expect(more == .bool and !more.bool);
+    const coverage = try packet_field(packet, "coverage");
+    try testing.expect(coverage == .string);
+    try expect_contains(coverage.string, "omitted entries unknown");
+    const retry = try arena.print("{{\"path\":{f},\"limit\":1,\"offset\":1,\"json\":true}}", .{
+        std.json.fmt(outside, .{}),
+    });
+    const resumed = try scout.call(arena, retry, false);
+    try testing.expect(resumed.failed);
+    try expect_contains(resumed.text, "cannot resume");
+}
+
 test "scout inventory: trim the first rich row and reserve source for enrichment" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
