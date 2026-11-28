@@ -4227,10 +4227,19 @@ const ReferenceProject = struct {
     const Setup = struct {
         outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
         path: []const u8 = "/opt/homebrew/bin:/usr/bin:/bin",
+        session: []const u8 = "s_reference",
     };
 
     fn start(project: *ReferenceProject) !void {
         return project.start_with(.{}, null);
+    }
+
+    fn start_with_session(project: *ReferenceProject, session: []const u8) !void {
+        return project.start_with(.{ .session = session }, null);
+    }
+
+    fn start_with_outcome(project: *ReferenceProject, outcome: outcome_pieces.Pieces) !void {
+        return project.start_with(.{ .outcome = outcome }, null);
     }
 
     fn start_with(project: *ReferenceProject, setup: Setup, skills: ?*SkillSession) !void {
@@ -4260,7 +4269,7 @@ const ReferenceProject = struct {
             }),
             .path_env = setup.path,
             .guard = .{ .kind = .passthrough, .available = false },
-            .session = "s_reference",
+            .session = setup.session,
             .policy = &project.gate,
             .checks = config,
             .outcome = setup.outcome,
@@ -4573,6 +4582,308 @@ fn reference_success(result: tools_module.Result, expected: []const u8) !void {
     try reference_contains(result.text, expected);
     try testing.expect(!result.is_error);
 }
+// no reference test: git grep -n 'unknown field raw' a0301b53d -- '*_test.odin'
+// expected from: the reference binary, live raw page; see tool_catalog_test.odin:175–203.
+test "codemode reference: a public read ignores the raw field" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("fixture", "a\r\n\nb\nlast");
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.run("read-field", "return tools.read{path=\"fixture\", " ++
+        "raw=true, offset=2, limit=3}", true);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings(
+        "path: fixture\nlines: 2-4 of 4\ntext[3\t]{line\ttext:raw}:\n" ++
+            "  2\t\n  3\tb\n  4\tlast\n\n(ignored unknown field raw; fields: " ++
+            "body, callees, callers, full, kinds, limit, offset, outline, path, region, " ++
+            "skeleton, symbol, symbols)",
+        result.text,
+    );
+}
+
+// reference: src/agent_core/code_outline_test.odin:62
+test "codemode reference: refs counts identifier uses and reports unsearched files" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/a.odin", "package a\n\nhelper :: proc() {}\n\nuse :: proc() {\n" ++
+        "\thelper() // helper\n\tf := helper\n\t_ = \"helper\"\n}\n");
+    try project.write("src/b.py", "def helper():\n    pass\n\n# helper\nhelper()\n");
+    try project.write("src/c.ts", "export function run() {\n  return helper('helper')\n}\n");
+    try project.write("src/notes.txt", "helper\n");
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.run("cm-refs", "local r=refs{name=\"helper\", path=\"src\"}; " ++
+        "for _,it in ipairs(r.items) do " ++
+        "text(fmt(\"#%s:%d:%d %s %s\", it.path, it.line, it.col, it.kind, it.symbol or \"\")) " ++
+        "end; text(fmt(\"#%d %s %s files=%d\", #r.items, r.items[1].kind, " ++
+        "r.skipped[1], r.files))", true);
+    for ([_][]const u8{
+        "#src/a.odin:3:1 definition",
+        "#src/a.odin:6:2 use use",
+        "#src/a.odin:7:7 use use",
+        "#6 definition src/notes.txt files=3",
+    }) |want| try reference_success(result, want);
+    const notes_script = "text(refs{name=\"helper\", path=\"src/notes.txt\"})";
+    const notes = try project.run("cm-refs", notes_script, true);
+    try reference_success(notes, "reference scan unavailable, not searched: src/notes.txt");
+    try reference_success(notes, "not proof of absent references");
+    const single = try project.run("cm-refs", "local r=refs{name=\"helper\", " ++
+        "path=\"src/a.odin\"}; text(r.source); text(r)", true);
+    try testing.expect(!single.is_error);
+    try testing.expect(std.mem.startsWith(u8, single.text, "lsp\n3 references in 1 file") or
+        std.mem.startsWith(u8, single.text, "tree-sitter\nrefs of helper"));
+    const invalid = try project.run("cm-refs", "refs{name=\"a b\"}", true);
+    try testing.expect(invalid.is_error);
+    try reference_contains(invalid.text, "name is one identifier");
+}
+
+// reference: src/agent_core/code_outline_test.odin:100
+test "codemode reference: where groups hits and rejects a literal before calls run" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/a.odin", "package a\n\n// no such file here\n" ++
+        "open_it :: proc() -> string {\n\treturn \"no such file\"\n}\n");
+    try project.write("src/b.py", "class Store:\n    def load(self):\n" ++
+        "        raise IOError('no such file')\n\nMSG = 'no such file'\n");
+    try project.write("src/notes.txt", "no such file\n");
+    try project.start();
+    defer project.session.deinit();
+    const grouped = try project.run("cm-where", "local r=where{text=\"no such file\", " ++
+        "path=\"src\"}; text(r); for _,it in ipairs(r.items) do " ++
+        "text(fmt(\"#%s %s %s %d-%d %s\", it.path, it.name, it.kind, it.first, it.last, " ++
+        "table.concat(it.lines, \",\"))) end; text(fmt(\"#outside %d\", #r.outside))", true);
+    for ([_][]const u8{
+        "where \"no such file\": 5 hits in 2 definitions (tree-sitter), 3 outside any\n",
+        "open_it (function) src/a.odin:4-6\n  hits at line 5\n" ++
+            "     4\topen_it :: proc() -> string {\n",
+        "Store.load (method) src/b.py:2-3\n  hits at line 3\n",
+        "outside any definition:\n",
+        "src/a.odin:3: // no such file here",
+        "src/b.py:5: MSG = 'no such file'",
+        "src/notes.txt:1: no such file",
+        "#src/a.odin open_it function 4-6 5",
+        "#src/b.py Store.load method 2-3 3",
+        "#outside 3",
+    }) |want| try reference_success(grouped, want);
+    const cap_script = "text(where{text=\"o\", path=\"src\", max=1})";
+    const capped = try project.run("cm-where", cap_script, true);
+    try reference_success(capped, "more definitions (max= or path= narrows");
+    const literal = try project.run("cm-where", "text(where{text=\"zzz nothing\"}); where{}", true);
+    try testing.expect(literal.is_error);
+    try reference_contains(literal.text, ":1:34: where: text is required");
+    try reference_contains(literal.text, "no code ran");
+    try testing.expect(std.mem.find(u8, literal.text, "No matches") == null);
+    const dynamic_script = "local none = {}; text(where{text=\"zzz nothing\"}); where(none)";
+    const dynamic = try project.run("cm-where", dynamic_script, true);
+    try testing.expect(dynamic.is_error);
+    try reference_contains(dynamic.text, "No matches");
+    try reference_contains(dynamic.text, "where: text is required");
+}
+
+fn reference_explore_files(project: *ReferenceProject) !void {
+    try project.write("src/a/a.odin", "package a\n\nadd_two :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n");
+    try project.write("src/a/a_test.odin", "package a\n\nuse :: proc() {\n\t_ = add_two(1)\n}\n");
+}
+
+// reference: src/agent_core/explore_test.odin:57
+test "explore reference: the first search runs once per request and can be off" {
+    const Pieces = @import("../harness/explore.zig").Pieces;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try reference_explore_files(&project);
+    for ([_]bool{ true, false }) |on| {
+        try project.start();
+        defer project.session.deinit();
+        project.session.codemode.explore.pieces = if (on) Pieces.initOne(.first) else .empty;
+        project.session.tools().request("Fix add_two so that it adds.");
+        const rounds = 2;
+        for (0..rounds) |round| {
+            const result = try project.run("explore", "local r=tools.grep({pattern=\"add_two\"," ++
+                "path=\"src\"},{structured=true}); text(#r.items); " ++
+                "text(tools.grep{pattern=\"add_two\",path=\"src/a/a.odin\"})", false);
+            try testing.expect(!result.is_error);
+            try testing.expect(std.mem.startsWith(u8, result.text, "2\n"));
+            const shown = on and round == 0;
+            const ranges = std.mem.count(u8, result.text, "src/a/a.odin:3-5 ");
+            try testing.expectEqual(@as(usize, @intFromBool(shown)), ranges);
+            if (shown) {
+                try reference_contains(result.text, " add_two (tests: src/a/a_test.odin)\n" ++
+                    "3: add_two :: proc(n: int) -> int {");
+                const occurrence =
+                    "{id=\"u1\",op=\"occurrences\",path=\"src/a\",pattern=\"add_two\"}";
+                try reference_contains(result.text, occurrence);
+                const heading = "Definitions this request names";
+                const definition = std.mem.find(u8, result.text, heading) orelse
+                    return error.MissingDefinitions;
+                // Single-file grep omits the path; the pinned index comparison uses -1.
+                const grep = std.mem.find(u8, result.text, "a.odin:3:");
+                const index: i64 = if (grep) |found| @intCast(found) else -1;
+                try testing.expect(@as(i64, @intCast(definition)) > index);
+            }
+        }
+        if (on) {
+            project.session.tools().request("Now rename add_two.");
+            const script = "text(tools.grep{pattern=\"x\",path=\"src\"})";
+            const result = try project.run("explore", script, false);
+            try reference_contains(result.text, "src/a/a.odin:3-5 ");
+        }
+    }
+}
+
+// reference: src/agent_core/explore_test.odin:120
+test "explore reference: the result and guide give only one filled template" {
+    const explore = @import("../harness/explore.zig");
+    const Guide = @import("../agent/guide.zig");
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const cwd = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
+    try reference_explore_files(&project);
+    for ([_]bool{ true, false }) |on| {
+        try project.start();
+        defer project.session.deinit();
+        project.session.codemode.explore.pieces = if (on) explore.pieces_of("first") else .empty;
+        project.session.tools().request("Fix add_two so that it adds.");
+        const script = "text(tools.grep{pattern=\"add_two\",path=\"src\"})";
+        const result = try project.run("c1", script, false);
+        const next = "If you need the callers or the tests of these definitions before you act: " ++
+            "this one call returns each line that names them";
+        try testing.expectEqual(@as(usize, @intFromBool(on)), std.mem.count(u8, result.text, next));
+        const nested = try arena.alloc(Guide.Call, result.nested.len);
+        for (nested, result.nested) |*call, made| call.* = .{
+            .name = made.name,
+            .args = made.args_json,
+            .text = made.text,
+            .failed = made.failed,
+            .refused = made.refused,
+            .structured = made.structured,
+            .created_plan = made.created_plan,
+        };
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        guide.pieces = .initOne(.guide);
+        const explored = std.mem.find(u8, result.text, explore.HEAD) != null;
+        const line = try guide.turn(arena, .{ .io = testing.io, .cwd = cwd }, &.{.{
+            .name = "codemode",
+            .args = "{\"code\":\"x\"}",
+            .text = result.text,
+            .failed = result.is_error,
+            .nested = nested,
+        }}, explored);
+        const occurrences = std.mem.find(u8, line, "op=\"occurrences\",pattern=\"add_two\"");
+        try testing.expectEqual(!on, occurrences != null);
+        if (on) {
+            const expected = "[ymir guide] No change yet. Next: the remaining reads in one " ++
+                "call. Edit when you can name the place, the existing code it reuses and " ++
+                "the done check; for a question, answer from what you read.";
+            try testing.expect(std.mem.startsWith(u8, line, expected));
+        }
+    }
+}
+
+const ReferenceSystem = struct {
+    fn read(project: *ReferenceProject) ![]const u8 {
+        const io = testing.io;
+        const gpa = testing.allocator;
+        const arena = project.memory.allocator();
+        const fake = @import("../providers/fake.zig");
+        const Native = @import("../agent/agent.zig");
+        const Descriptor = @import("../providers/descriptor.zig").Descriptor;
+        const replies = [_]fake.Reply{.{ .script = .{ .text = "done" } }};
+        var provider = try fake.Server.init(io, 0, &replies);
+        defer provider.deinit(io, gpa);
+        var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+        defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+        var url_buffer: [64]u8 = undefined;
+        const descriptor: Descriptor = .{
+            .id = "fake",
+            .base_url = provider.url(&url_buffer),
+            .auth = .bearer,
+            .wire = .chat,
+            .flags = .{ .keepwarm = false },
+        };
+        var native: Native = .init(gpa, io, project.clock.clock(), .{
+            .descriptor = &descriptor,
+            .credential = .{ .secret = "test-key" },
+            .model = "m",
+            .session = "s_reference",
+            .parts = .{
+                .cwd = try project.fixture.dir.realPathFileAlloc(io, "repo", arena),
+                .date = "2026-11-26",
+            },
+            .keepwarm = false,
+        });
+        defer native.deinit();
+        native.tools = project.session.tools();
+        const agent = native.agent();
+        try agent.prompt(.{ .text = "go" });
+        const poll_count_max = 10_000;
+        for (0..poll_count_max) |_| {
+            const output = agent.next() orelse return error.MissingTurn;
+            switch (output) {
+                .done => break,
+                .failure, .ended => return error.UnexpectedTurnEnd,
+                .pending => try io.sleep(.fromMilliseconds(1), .awake),
+                else => {},
+            }
+        } else return error.TurnTimeout;
+        try serving.await(io);
+        try testing.expectEqual(1, provider.bodies.items.len);
+        const request = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            provider.bodies.items[0],
+            .{ .allocate = .alloc_always },
+        );
+        const messages = request.object.get("messages") orelse return error.MissingMessages;
+        if (messages.array.items.len == 0) return error.MissingSystem;
+        const system = messages.array.items[0].object;
+        const role = system.get("role") orelse return error.MissingSystemRole;
+        try testing.expectEqualStrings("system", role.string);
+        const content = system.get("content") orelse return error.MissingSystemContent;
+        return content.string;
+    }
+};
+
+// reference: src/agent_core/explore_test.odin:38
+test "explore reference: pieces do not change the prompt or tool catalog" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const Snapshot = struct { system: []const u8, catalog: []const types.ToolSchema };
+    var values: [2]Snapshot = undefined;
+    for ([_]bool{ false, true }, &values) |on, *value| {
+        try project.start();
+        defer project.session.deinit();
+        const explore = @import("../harness/explore.zig");
+        project.session.codemode.explore.pieces = if (on) explore.pieces_of("all") else .empty;
+        const catalog = project.session.tools().schemas();
+        const copy = try arena.dupe(types.ToolSchema, catalog);
+        for (copy) |*schema| {
+            schema.name = try arena.dupe(u8, schema.name);
+            schema.description = try arena.dupe(u8, schema.description);
+            schema.schema = try arena.dupe(u8, schema.schema);
+        }
+        value.* = .{ .system = try ReferenceSystem.read(&project), .catalog = copy };
+    }
+    const off, const on = values;
+    try testing.expectEqualStrings(off.system, on.system);
+    try testing.expectEqual(off.catalog.len, on.catalog.len);
+    for (off.catalog, on.catalog) |before, after| {
+        try testing.expectEqualStrings(before.name, after.name);
+        try testing.expectEqualStrings(before.description, after.description);
+        try testing.expectEqualStrings(before.schema, after.schema);
+    }
+}
+
 fn reference_finite_corpus(index: ?usize) !void {
     const cases = [_]struct { code: []const u8, edited: bool = false }{
         .{ .code = "local a=tools.read{path='input.txt'}; " ++
@@ -4888,4 +5199,51 @@ test "codemode reference: finite corpus JSON" {
 // reference: src/agent_core/codemode_test.odin:112
 test "codemode reference: finite corpus caught failure" {
     try reference_finite_corpus(3);
+}
+
+// reference: src/agent_core/scout_query_acceptance_test.odin:33
+test "scout reference: normal codemode acceptance" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const fixture_files = [_]struct { []const u8, []const u8 }{
+        .{ "README.md", @embedFile("testdata/scout_query/README.md") },
+        .{ "AGENTS.md", @embedFile("testdata/scout_query/AGENTS.md") },
+        .{ "Makefile", @embedFile("testdata/scout_query/Makefile") },
+        .{ "build.sh", @embedFile("testdata/scout_query/build.sh") },
+        .{
+            "src/pricing/pricing.odin",
+            @embedFile("testdata/scout_query/src/pricing/pricing.odin"),
+        },
+        .{
+            "src/pricing/callers.odin",
+            @embedFile("testdata/scout_query/src/pricing/callers.odin"),
+        },
+        .{ "src/pricing/other.odin", @embedFile("testdata/scout_query/src/pricing/other.odin") },
+        .{
+            "services/reporting/reporting.odin",
+            @embedFile("testdata/scout_query/services/reporting/reporting.odin"),
+        },
+        .{
+            "services/reporting/README.md",
+            @embedFile("testdata/scout_query/services/reporting/README.md"),
+        },
+        .{
+            "services/reporting/AGENTS.md",
+            @embedFile("testdata/scout_query/services/reporting/AGENTS.md"),
+        },
+        .{ "duplicate/pricing.odin", @embedFile("testdata/scout_query/duplicate/pricing.odin") },
+        .{ "tests/pricing_test.odin", @embedFile("testdata/scout_query/tests/pricing_test.odin") },
+    };
+    for (fixture_files) |file| try project.write(file[0], file[1]);
+    try project.start_with_session("scout-query-acceptance");
+    defer project.session.deinit();
+    const result = try project.run(
+        "scout-query-acceptance",
+        @embedFile("testdata/scout_query/acceptance.lua"),
+        false,
+    );
+    try project.write("acceptance-receipt.jsonl", result.text);
+    try reference_success(result, "scout-query-normal-acceptance");
 }

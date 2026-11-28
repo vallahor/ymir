@@ -807,7 +807,7 @@ fn caller_value(
     const word = std.meta.stringToEnum(enum { me, mine }, value.string) orelse return value;
     return switch (word) {
         .me => if (ref.column.kind != .text) value else .{ .string = if (builder.from == .mail or
-            builder.caller.role != .main) builder.caller.id else builder.caller.session },
+            worker_caller(builder.caller)) builder.caller.id else caller_session(builder.caller) },
         .mine => switch (ref.column.name) {
             .plan => if (builder.caller.plan != 0)
                 .{ .integer = builder.caller.plan }
@@ -886,7 +886,8 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
             if (builder.from == .plan_sessions and has_field(where, .session)) return;
             try out.writeAll(" AND t.plan = ?");
             try builder.bind(.{ .integer = caller.plan });
-            if (caller.role != .main and (builder.from == .criteria or builder.from == .entries) and
+            const has_step = builder.from == .criteria or builder.from == .entries;
+            if (worker_caller(caller) and has_step and
                 builder.step != 0 and
                 !has_field(where, .n))
             {
@@ -909,7 +910,7 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
             });
         },
         .events => {
-            if (caller.role == .main or has_field(where, .run)) return;
+            if (!worker_caller(caller) or has_field(where, .run)) return;
             try out.writeAll(" AND t.run = ?");
             try builder.bind(.{ .string = caller.id });
             builder.scope_text = try arena.print("{s}; run {s} (yours)", .{
@@ -962,10 +963,10 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         selection.len = @intCast(entity.shown.len);
     }
     var sql: Writer.Allocating = .init(arena);
-    try sql.writer.writeAll("WITH root(id) AS (SELECT COALESCE(NULLIF((SELECT supervisor " ++
-        "FROM main.run WHERE id=?1),''),?2)), tree(id) AS (SELECT id FROM root UNION SELECT " ++
-        "'sup:'||id FROM root UNION SELECT id FROM main.run WHERE supervisor IN root UNION " ++
-        "SELECT ?1 UNION SELECT ?2) SELECT ");
+    try sql.writer.writeAll("WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
+        "), tree(id) AS (SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
+        "SELECT id FROM main.run WHERE supervisor IN root UNION SELECT ?1 UNION SELECT ?2) " ++
+        "SELECT ");
     try builder.bind(.{ .string = builder.caller.id });
     try builder.bind(.{ .string = builder.caller.session });
     try projections(builder, &sql.writer, selection.names[0..selection.len]);
@@ -1104,16 +1105,22 @@ pub fn bind(statement: sqlite.Statement, arguments: []const Value) sqlite.Error!
     }
 }
 
+/// The trusted caller's address (?1) names a main or an oracle's source, or a worker.
+pub fn tree_root_sql(comptime database: []const u8) []const u8 {
+    return "CASE WHEN substr(?1,1,4)='sup:' THEN substr(?1,5) ELSE " ++
+        "coalesce(nullif((SELECT supervisor FROM " ++ database ++
+        ".run WHERE id=?1),''),?1) END";
+}
+
 pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
     if (std.mem.eql(u8, id, place.caller.session)) return true;
     if (std.mem.eql(u8, id, place.caller.id)) return true;
     var statement = try place.project.prepare("WITH root(id) AS (SELECT " ++
-        "COALESCE(NULLIF((SELECT supervisor FROM run WHERE id=?2),''),?3)) SELECT 1 " ++
-        "WHERE ?1 IN root OR EXISTS (SELECT 1 FROM run WHERE id=?1 AND supervisor IN root)");
+        (comptime tree_root_sql("main")) ++ ") SELECT 1 WHERE ?2 IN root OR " ++
+        "EXISTS (SELECT 1 FROM main.run WHERE id=?2 AND supervisor IN root)");
     defer statement.finalize();
-    try statement.bind_text(1, id);
-    try statement.bind_text(2, place.caller.id);
-    try statement.bind_text(3, place.caller.session);
+    try statement.bind_text(1, place.caller.id);
+    try statement.bind_text(2, id);
     return statement.step();
 }
 
@@ -1267,26 +1274,74 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
     };
 }
 
+fn worker_caller(caller: Caller) bool {
+    return switch (caller.role) {
+        .main, .oracle => false,
+        .worker, .reviewer, .consultant => true,
+    };
+}
+
+fn caller_session(caller: Caller) []const u8 {
+    if (caller.role == .oracle and std.mem.startsWith(u8, caller.id, "sup:")) {
+        return caller.id["sup:".len..];
+    }
+    return caller.session;
+}
+
 fn caller_step(place: Place, builder: *Builder) sqlite.Error!void {
-    if (place.caller.role != .main) {
-        var row = try place.project.prepare(
-            "SELECT CAST(plan AS INTEGER), step FROM run WHERE id=?",
+    const caller = place.caller;
+    if (worker_caller(caller)) {
+        var run_row = try place.project.prepare(
+            "SELECT CAST(plan AS INTEGER), step FROM run WHERE id=? AND CAST(plan AS INTEGER)>0",
         );
-        defer row.finalize();
-        try row.bind_text(1, place.caller.id);
-        if (try row.step()) {
-            const plan = row.column_int(0);
-            if (plan != 0) builder.caller.plan = plan;
-            builder.step = row.column_int(1);
+        defer run_row.finalize();
+        try run_row.bind_text(1, caller.id);
+        if (try run_row.step()) {
+            builder.caller.plan = run_row.column_int(0);
+            builder.step = run_row.column_int(1);
+            return;
+        }
+        var assignment = try place.planner.prepare("SELECT p.id, s.n FROM step s JOIN plan p " ++
+            "ON p.id=s.plan WHERE p.state=0 AND s.state=1 AND s.who=? " ++
+            "ORDER BY p.updated DESC, s.n LIMIT 1");
+        defer assignment.finalize();
+        try assignment.bind_text(1, caller.id);
+        if (try assignment.step()) {
+            builder.caller.plan = assignment.column_int(0);
+            builder.step = assignment.column_int(1);
+            return;
         }
     }
-    if (builder.step != 0 or builder.caller.plan == 0) return;
-    var row = try place.planner.prepare("SELECT n FROM step WHERE plan=? AND who=? " ++
-        "AND state=1 ORDER BY n LIMIT 1");
-    defer row.finalize();
-    try row.bind_int(1, builder.caller.plan);
-    try row.bind_text(2, builder.caller.id);
-    if (try row.step()) builder.step = row.column_int(0);
+    try caller_plan(place.planner, builder, caller);
+}
+
+fn caller_plan(planner_db: sqlite.Db, builder: *Builder, caller: Caller) sqlite.Error!void {
+    var owned = try planner_db.prepare("SELECT id FROM plan WHERE cwd=? AND session=? " ++
+        "AND session<>'' AND state=0 ORDER BY id DESC LIMIT 2");
+    defer owned.finalize();
+    try owned.bind_text(1, caller.cwd);
+    try owned.bind_text(2, caller.session);
+    const newest = if (try owned.step()) owned.column_int(0) else 0;
+    builder.caller.plan = newest;
+    if (newest != 0 and try owned.step()) return;
+    var own = newest;
+    if (caller.plan != 0) {
+        var selected = try planner_db.prepare("SELECT session FROM plan WHERE id=? AND state=0");
+        defer selected.finalize();
+        try selected.bind_int(1, caller.plan);
+        if (try selected.step()) {
+            builder.caller.plan = caller.plan;
+            if (std.mem.eql(u8, selected.column_text(0), caller.session)) own = caller.plan;
+        }
+    }
+    if (own == 0 or own != builder.caller.plan or worker_caller(caller)) return;
+    var active = try planner_db.prepare("SELECT n, who IN ('', 'main') AS mine FROM step " ++
+        "WHERE plan=? AND state=1 ORDER BY mine DESC, n LIMIT 2");
+    defer active.finalize();
+    try active.bind_int(1, own);
+    if (!try active.step()) return;
+    const first = active.column_int(0);
+    if (active.column_int(1) != 0 or !try active.step()) builder.step = first;
 }
 
 fn read_failure(arena: Allocator, err: ReadError) Allocator.Error!Result {
@@ -1701,8 +1756,8 @@ test "query map: rules 17: limit at its max" {
     try expect_good(GOOD[16]);
 }
 
-/// project.db and planner.db files with the run and step columns that `run` reads for the
-/// caller's step; the session database is in memory.
+/// project.db and planner.db files with the run, plan and step columns that `run` reads for the
+/// caller's plan and step; the session database is in memory.
 const TestPlace = struct {
     tmp: testing.TmpDir,
     project: sqlite.Db,
@@ -1727,7 +1782,8 @@ const TestPlace = struct {
             0,
         ), .read_write_create);
         errdefer fixture.planner.close();
-        try fixture.planner.exec("CREATE TABLE step (plan, n, who, state)");
+        try fixture.planner.exec("CREATE TABLE step (plan, n, who, state);" ++
+            "CREATE TABLE plan (id, cwd, session, state, updated)");
     }
 
     fn deinit(fixture: *TestPlace) void {

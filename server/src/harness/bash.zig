@@ -1859,3 +1859,103 @@ test "harness reference bash: fresh shell times out after closing its streams" {
     try testing.expectEqual(3, exit_code(ended.end));
     try testing.expectEqual(.none, ended.stop);
 }
+
+// reference: src/harness/harness_test.odin:492
+test "harness reference: reap a fresh bash" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock: @import("../clock.zig").SystemClock = .init(io);
+    var shells: Procs = undefined;
+    try shells.start(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = "/tmp",
+        .env = &.{"PATH=/bin:/usr/bin"},
+        .spill_dir = state,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer shells.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var call: status.Call = .{};
+    const started = std.Io.Timestamp.now(io, .awake);
+    const id = try shells.submit(.{ .command = "exec >&- 2>&-; sleep 20", .keep_group = true });
+    const stack = (try wait_foreground(
+        arena,
+        &shells,
+        id,
+        &stop,
+        .{ .seconds = 0.2 },
+        io,
+        &call,
+        null,
+    )) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Procs.Stop.timeout, (try shells.take(id, arena)).stop);
+    if (builtin.os.tag == .macos) {
+        errdefer std.debug.print("stack: {s}\n", .{stack});
+        try testing.expect(std.mem.startsWith(u8, stack, "stack of sleep (pid "));
+    }
+    const reap_s_max = 5;
+    try testing.expect(started.untilNow(io, .awake).toSeconds() < reap_s_max);
+    const next = try shells.submit(.{ .command = "echo hi; exit 3" });
+    try testing.expect(shells.wait(next, &stop, 10 * std.time.ns_per_s, true));
+    const finished = try shells.take(next, arena);
+    try testing.expectEqualStrings("hi\n", finished.output);
+    try testing.expectEqual(3, finished.end.exited);
+    try testing.expectEqual(Procs.Stop.none, finished.stop);
+}
+
+// reference: src/harness/cap_test.odin:204
+test "harness reference cap: failed spill has no link and saved names are unique" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var spill: Spill = .{ .io = io, .dir = dir };
+    const text = try cap_test_repeat(arena, "x234567890123456789012345678901234567890\n", 1500);
+    try testing.expect(!try spill.write_at(arena, "/dev/null/no/x.txt", text));
+    const no_link = try cap.cap_text(arena, text, "");
+    try testing.expect(no_link.len < cap.OUT_MAX + 200 and no_link.len > cap.OUT_MAX - 200);
+    try expect_reference_contains(no_link, " bytes cut (lines ");
+    try testing.expect(std.mem.find(u8, no_link, "whole output") == null);
+
+    // Bash owns the basename. The same non-directory parent refuses the generated path.
+    var failed_spill: Spill = .{ .io = io, .dir = "/dev/null/no" };
+    var finished = split_finished(text, "", "");
+    finished.end = .{ .exited = 0 };
+    const failed = try cap_test_result(arena, &failed_spill, "y", finished, &.{});
+    try testing.expect(failed.text.len > cap.OUT_MAX - 200);
+    try testing.expect(std.mem.find(u8, failed.text, "whole output") == null);
+
+    const path = (try spill.path(arena, "toolu_1")) orelse return error.TestUnexpectedResult;
+    try testing.expect(try spill.write_at(arena, path, text));
+    try testing.expect(!std.mem.eql(u8, text, try cap.cap_text(arena, text, path)));
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+    const empty = (try spill.path(arena, "")) orelse return error.TestUnexpectedResult;
+    try expect_reference_contains(empty, "/call-");
+    const collision = (try spill.path(arena, "a.b")) orelse return error.TestUnexpectedResult;
+    const alternate = (try spill.path(arena, "a_b")) orelse return error.TestUnexpectedResult;
+    try testing.expect(!std.mem.eql(u8, collision, alternate));
+    const first = (try spill.path(arena, "x")) orelse return error.TestUnexpectedResult;
+    const second = (try spill.path(arena, "x")) orelse return error.TestUnexpectedResult;
+    try testing.expect(!std.mem.eql(u8, first, second));
+    const long_id: [500]u8 = @splat('z');
+    const long = (try spill.path(arena, &long_id)) orelse return error.TestUnexpectedResult;
+    try testing.expect(long.len < dir.len + 100);
+}

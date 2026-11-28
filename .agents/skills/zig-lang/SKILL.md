@@ -60,8 +60,9 @@ Each line has its std citations, its use and its pitfall in std-patterns.md, by 
 - Run `zig version` first. Pin `.minimum_zig_version` in build.zig.zon. Use the LLVM backend:
   the self-hosted backend (`-fno-llvm`) hangs on aarch64-macos with 0.17.1.
 - Iterate with a type check, not a full build: `zig build check` (watch: build-test.md section 1).
-- When the change is done: `zig build test --summary all`, then `zig fmt` on the changed files.
-  Read the first `error:` and its `note:` lines.
+- When the change is done: the tests of the changed area (`zig build test -Dfilter=NAME`), then
+  `zig fmt` on the changed files. Read the first `error:` and its `note:` lines. The project says
+  when the whole suite runs (often once, when the work is integrated).
 - For `std.c` and OS calls, read the definitions for each target and ABI. Type-check the
   affected roots for each supported target triple. Record the triples and exits; a cross-build
   checks types and sentinels, not runtime behavior.

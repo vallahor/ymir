@@ -41,7 +41,7 @@ if #answers > 7 and not LAZY then
   io.stderr:write('payload_anthropic_fake: 7 answers at most\n')
   os.exit(2)
 end
-local DEFAULT = {text = spec.text or 'TURN-DONE'}
+local DEFAULT = type(spec.text) == 'table' and spec.text or {text = spec.text or 'TURN-DONE'}
 local MAIN = spec.main
 -- The time a new nc listener takes to bind, with a margin: listeners bind in this order.
 local BIND_WAIT = 0.2
@@ -83,7 +83,8 @@ local function stream(n, a)
       {'{"type":"input_json_delta","partial_json":' .. q(args) .. '}'})
   end
   out[#out + 1] = event('message_delta', '{"type":"message_delta","delta":{"stop_reason":"'
-    .. (a.tool and 'tool_use' or 'end_turn') .. '","stop_sequence":null},"usage":{"output_tokens":5}}')
+    .. (a.stop or (a.tool and 'tool_use' or 'end_turn'))
+    .. '","stop_sequence":null},"usage":{"output_tokens":5}}')
   out[#out + 1] = event('message_stop', '{"type":"message_stop"}')
   return table.concat(out)
 end

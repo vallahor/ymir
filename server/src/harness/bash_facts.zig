@@ -576,3 +576,41 @@ test "bash facts: exit 1 of a search, a diff or a test is an answer, not a failu
         try testing.expectEqual(c.want, exit1_benign(c.command, 1, .none, c.stderr, true));
     }
 }
+
+// reference: src/harness/harness_test.odin:184
+test "harness reference: bash default timeout hint" {
+    const testing = std.testing;
+    try testing.expectEqual(120, TIMEOUT_S_DEFAULT);
+    const output_bytes_max = 1024;
+    var buffer: [output_bytes_max]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    var facts: Facts = .{
+        .command = "make",
+        .code = -1,
+        .ms = 0,
+        .stop = .timeout,
+        .limit_s = TIMEOUT_S_DEFAULT,
+        .default_limit = true,
+    };
+    try write_trailer(&writer, facts);
+    try testing.expect(facts.failed());
+    try testing.expect(std.mem.find(u8, writer.buffered(), "timed out after 120 s") != null);
+    try testing.expect(std.mem.find(u8, writer.buffered(), "timeout=N") != null);
+    try testing.expect(std.mem.find(u8, writer.buffered(), "background=true") != null);
+
+    facts.limit_s = 300;
+    facts.default_limit = false;
+    writer = .fixed(&buffer);
+    try write_trailer(&writer, facts);
+    try testing.expect(std.mem.find(u8, writer.buffered(), "background=true") == null);
+
+    try testing.expectEqual(150, plain_sleeps("cd x && sleep 150; echo ready"));
+    try testing.expectEqual(3, plain_sleeps("sleep 1s && sleep 2;"));
+    try testing.expectEqual(0, plain_sleeps("while true; do sleep 5; done"));
+    try testing.expectEqual(0, plain_sleeps("make"));
+
+    facts.command = "until test -f x; do sleep 1; done";
+    writer = .fixed(&buffer);
+    try write_trailer(&writer, facts);
+    try testing.expect(std.mem.find(u8, writer.buffered(), "background=true") != null);
+}

@@ -403,10 +403,10 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"skip\"",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"fn go() u32 " ++
-            "{\",\"def\":{\"name\":\"go\",\"kind\":\"function\",\"first\":2,\"last\":4,\"signatu" ++
-            "re\":\"fn go() u32\"}}],\"outside\":[],\"unparsed\":[\"s1.txt\",\"s2.txt\",\"s3.txt" ++
-            "\",\"s4.txt\",\"s5.txt\",\"s6.txt\"],\"truncated\":false}",
+        .details = "{\"candidate_files\":7,\"items\":[{\"col\":8,\"kind\":\"definition\",\"li" ++
+            "ne\":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"}],\"reference_files" ++
+            "\":1,\"truncated\":false,\"unparsed\":[\"s1.txt\",\"s2.txt\",\"s3.txt\",\"" ++
+            "s4.txt\",\"s5.txt\",\"s6.txt\"]}",
     },
     .{
         .name = "grep",
@@ -423,8 +423,9 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"one\"",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":3,\"col\":5,\"text\":\"go\"}],\"out" ++
-            "side\":[],\"unparsed\":[\"bin.zig\"],\"truncated\":false}",
+        .details = "{\"candidate_files\":2,\"items\":[{\"col\":5,\"kind\":\"use\",\"line\":3,\"" ++
+            "path\":\"a.zig\",\"text\":\"go\"}],\"reference_files\":1,\"truncated\":fa" ++
+            "lse,\"unparsed\":[\"bin.zig\"]}",
     },
     .{
         .name = "grep",
@@ -437,12 +438,11 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"nest\"",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() " ++
-            "u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"sig" ++
-            "nature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn " ++
-            "alpha() void { go(); " ++
-            "}\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":5,\"sign" ++
-            "ature\":\"fn alpha() void\"}}],\"outside\":[],\"unparsed\":[],\"truncated\":false}",
+        .details = "{\"candidate_files\":1,\"items\":[{\"col\":8,\"kind\":\"definition\",\"li" ++
+            "ne\":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"},{\"col\":19,\"kind\":" ++
+            "\"call\",\"line\":5,\"path\":\"a.zig\",\"symbol\":\"alpha\",\"text\":\"fn alp" ++
+            "ha() void { go(); }\"}],\"reference_files\":1,\"truncated\":false,\"" ++
+            "unparsed\":{}}",
     },
     .{
         .name = "grep",
@@ -455,9 +455,8 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"words\"",
-        .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"}," ++
-            "{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"outside\":[],\"unpars" ++
-            "ed\":[\"a.txt\",\"b.md\"],\"truncated\":false}",
+        .details = "{\"candidate_files\":2,\"items\":{},\"reference_files\":0,\"truncated" ++
+            "\":false,\"unparsed\":[\"a.txt\",\"b.md\"]}",
     },
     .{
         .name = "grep",
@@ -469,12 +468,12 @@ const RULES = [_]Rule{
     .{
         .name = "grep",
         .has = "\"expand\":\"definition\",\"limit\":5000",
-        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() " ++
-            "u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"sig" ++
-            "nature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    " ++
-            "S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7," ++
-            "\"signature\":\"fn alpha() void\"}}],\"outside\":[\"b.zig:1:const x = " ++
-            "go;\"],\"truncated\":false}",
+        .details = "{\"candidate_files\":2,\"items\":[{\"col\":8,\"kind\":\"definition\",\"li" ++
+            "ne\":2,\"path\":\"a.zig\",\"text\":\"fn go() u32 {\"},{\"col\":7,\"kind\":\"" ++
+            "call\",\"line\":6,\"path\":\"a.zig\",\"symbol\":\"alpha\",\"text\":\"S.go();" ++
+            "\"},{\"col\":11,\"kind\":\"use\",\"line\":1,\"path\":\"b.zig\",\"text\":\"cons" ++
+            "t x = go;\"}],\"reference_files\":2,\"truncated\":false,\"unparsed\":" ++
+            "{}}",
     },
     .{
         .name = "grep",
@@ -739,21 +738,20 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
-/// The grep answer of refs{name='go', path='many'}: 2001 uses in a.zig, one in b.zig.
+/// The helper bounds a catalog that returns 2001 rows in a.zig and one in b.zig.
 fn many_uses(arena: Allocator) Allocator.Error!Result {
     var details: std.ArrayList(u8) = .empty;
     try details.appendSlice(arena, "{\"items\":[");
     for (1..2002) |line| try details.print(
         arena,
-        "{{\"path\":\"a.zig\",\"line\":{d},\"col\":1,\"text\":\"go\"}},",
+        "{{\"path\":\"a.zig\",\"line\":{d},\"col\":1,\"kind\":\"use\",\"text\":\"go\"}},",
         .{line},
     );
     try details.appendSlice(
         arena,
-        "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"outside\":[],\"unparsed\":" ++
-            "[],\"truncated\":false}",
+        "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"kind\":\"use\",\"text\":\"go\"}]," ++
+            "\"unparsed\":[],\"reference_files\":2,\"candidate_files\":2,\"truncated\":false}",
     );
-    // The plain literal grep reads only the text: one hit line.
     return .{ .text = "a.zig:1:go", .details_json = details.items };
 }
 
@@ -764,18 +762,14 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!
         "\"path\":\"many\"",
     ) != null) return many_uses(arena);
     if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"big.json\"") != null) {
-        const content = try arena.alloc(u8, file_helpers.READ_WHOLE_MAX + 1);
+        const size = file_helpers.READ_WHOLE_MAX + 1;
+        const next = std.mem.find(u8, args, "\"byte\":0") == null;
+        const content = try arena.alloc(u8, if (next) 1 else size - 1);
         @memset(content, '1');
-        return .{
-            .text = "",
-            .details_json = try arena.print(
-                "{{\"path\":\"big.json\",\"content\":\"{s}\"}}",
-                .{content},
-            ),
-        };
+        return .{ .text = try arena.print("{d}\n{s}", .{ size, content }) };
     }
-    if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"bytes\":true") != null) {
-        const Page = struct { path: []const u8, byte: usize, bytes: bool, whole: bool };
+    if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"whole\":true") != null) {
+        const Page = struct { path: []const u8, byte: usize, bytes: bool = false, whole: bool };
         const page = std.json.parseFromSliceLeaky(Page, arena, args, .{}) catch
             return .{ .text = "invalid read form", .failed = true };
         if (std.mem.eql(u8, page.path, "piece.bin")) {
@@ -1576,6 +1570,7 @@ test "codemode helpers: pick keeps the fields of each item" {
     });
 }
 
+// reference: src/cm_lib/data.odin:27 (read_json)
 test "codemode helpers: lines, read_json and jsonl read exact bytes" {
     try expect_cases(&.{
         .{
@@ -1640,7 +1635,11 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
             .source = "local ok, e = pcall(function() return read_all('') end) return e",
             .text = "[string \"codemode\"]:1: read_all(): a path string is required",
         },
-        .{ .source = "return json.encode(read_json('b.json'))", .text = "{\"k\":[1,2]}" },
+        .{
+            .source = "return json.encode(read_json('b.json'))",
+            .text = "{\"k\":[1,2]}",
+            .calls = "read {\"byte\":0,\"path\":\"b.json\",\"whole\":true}\n",
+        },
         .{
             .source = "return (select(2, pcall(read_json, " ++
                 "'c.jsonl')):match('^read_json%(c.jsonl%): '))",
@@ -1658,30 +1657,42 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
     });
 }
 
-test "codemode helpers: a file helper takes the exact bytes of one raw read, within its limits" {
+test "codemode helpers: whole reads return exact bytes within their limits" {
     try expect_cases(&.{
         .{
+            // reference: src/native_eval/cm_lua_helpers_test.odin:55-66
             .source = "return read_all('a.txt')",
             .text = "l1\nl2\r\nl3\n",
-            .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n",
+            .calls = "read {\"byte\":0,\"bytes\":true,\"path\":\"a.txt\",\"whole\":true}\n",
         },
         .{
-            .source = "return select(2, pcall(read_json, 'big.json'))",
-            .text = "read_json(big.json): the file is 1.0 MiB, over the 1 MiB one JSON value " ++
-                "takes; nothing decoded. A file of JSON lines: for v in jsonl(path) do ... " ++
-                "end; any file: for l, n in lines(path) do ... end; a part of one big value: " ++
-                "tools.bash{command=\"jq ...\"}",
-        },
-        .{
-            .source = "return select(2, pcall(read_all, 'bin.dat'))",
-            .text = "[string \"codemode\"]:1: read_all(bin.dat): is a binary file",
+            // reference: src/agent_core/read_image_test.odin:33-37 (binary byte form)
+            .source = "return read_all('piece.bin') == string.char(65,0,255,66,13,10,67)",
+            .text = "true",
+            .calls = "read {\"byte\":0,\"bytes\":true,\"path\":\"piece.bin\",\"whole\":true}\n" ++
+                "read {\"byte\":3,\"bytes\":true,\"path\":\"piece.bin\",\"whole\":true}\n" ++
+                "read {\"byte\":6,\"bytes\":true,\"path\":\"piece.bin\",\"whole\":true}\n",
         },
     });
 }
 
+// reference: src/cm_lib/data.odin:36
+test "codemode helpers: a file helper takes the exact bytes of one raw read, within its limits" {
+    try expect_cases(&.{.{
+        .source = "return select(2, pcall(read_json, 'big.json'))",
+        .text = "read_json(big.json): the file is 1.0 MiB, over the 1 MiB one JSON value " ++
+            "takes; nothing decoded. A file of JSON lines: for v in jsonl(path) do ... " ++
+            "end; any file: for l, n in lines(path) do ... end; a part of one big value: " ++
+            "tools.bash{command=\"jq ...\"}",
+        .calls = "read {\"byte\":0,\"path\":\"big.json\",\"whole\":true}\n" ++
+            "read {\"byte\":1048576,\"path\":\"big.json\",\"whole\":true}\n",
+    }});
+}
+
+// reference: src/agent_core/read_image_test.odin:33 (byte reads through the host)
 test "codemode io: read binary pieces by byte offset and stop at EOF" {
-    const prefix = "read {\"path\":\"piece.bin\",\"whole\":true,\"byte\":";
-    const end = ",\"bytes\":true}\n";
+    const prefix = "read {\"byte\":";
+    const end = ",\"bytes\":true,\"path\":\"piece.bin\",\"whole\":true}\n";
     try expect_cases(&.{
         .{
             .source = "local f = assert(io.open('piece.bin','rb')); " ++
@@ -1692,17 +1703,18 @@ test "codemode io: read binary pieces by byte offset and stop at EOF" {
         .{
             .source = "local f = assert(io.open('empty.bin','rb')); return #f:read('*a')",
             .text = "0",
-            .calls = "read {\"path\":\"empty.bin\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+            .calls = "read {\"byte\":0,\"bytes\":true,\"path\":\"empty.bin\",\"whole\":true}\n",
         },
     });
 }
 
+// no reference test: git grep for io.open on a folder in the native evaluator tests.
 test "codemode io: open of a folder gives nil, the read's folder text and errno 13" {
     try expect_cases(&.{.{
         .source = "local f, m, e = io.open('folder') return tostring(f) .. '|' .. m .. '|' .. e",
         .text = "nil|folder: folder is a folder, not a file: list it with ls{path=...} or " ++
             "find{pattern=\"dir/**/*.ext\"}|13",
-        .calls = "read {\"path\":\"folder\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+        .calls = "read {\"byte\":0,\"bytes\":true,\"path\":\"folder\",\"whole\":true}\n",
     }});
 }
 
@@ -1723,12 +1735,13 @@ test "codemode files: absent module shows candidates and clean read row paths" {
     try testing.expect(std.mem.find(u8, received.text, rows) != null);
 }
 
+// reference: src/native_eval/load_test.odin:81
 test "codemode files: loadfile, dofile and require read each file through the read tool" {
     try expect_cases(&.{
         .{
             .source = "return select(2, loadfile('missing'))",
             .text = "cannot open missing: No such file or directory",
-            .calls = "read {\"path\":\"missing\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+            .calls = "read {\"byte\":0,\"bytes\":true,\"path\":\"missing\",\"whole\":true}\n",
         },
         .{
             .source = "return select(2, pcall(dofile, 'missing'))",
@@ -1739,14 +1752,14 @@ test "codemode files: loadfile, dofile and require read each file through the re
             .source = "local m, f = require('mod') local m2 = require('mod') " ++
                 "return m.name..' '..m.file..' '..f..' '..tostring(m == m2)",
             .text = "mod ./mod.lua ./mod.lua true",
-            .calls = "read {\"path\":\"./mod.lua\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+            .calls = "read {\"byte\":0,\"bytes\":true,\"path\":\"./mod.lua\",\"whole\":true}\n",
         },
         .{
             .source = "return select(2, pcall(require, 'nope'))",
             .text = "module 'nope' not found:\n\tno field package.preload['nope']\n\t" ++
                 "no file './nope.lua'\n\tno file './nope/init.lua'",
-            .calls = "read {\"path\":\"./nope.lua\",\"whole\":true,\"byte\":0,\"bytes\":true}\n" ++
-                "read {\"path\":\"./nope/init.lua\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+            .calls = "read {\"byte\":0,\"bytes\":true,\"path\":\"./nope.lua\",\"whole\":true}\n" ++
+                "read {\"byte\":0,\"bytes\":true,\"path\":\"./nope/init.lua\",\"whole\":true}\n",
         },
         .{
             .source = "return (select(2, pcall(require, 'bad')):match('^[^\\n]*\\n\\t[^:]*:1:'))",
@@ -2028,23 +2041,23 @@ test "codemode helpers: refs names the files it cannot parse and leaves out thei
     });
 }
 
-test "codemode helpers: refs answers from the word grep when no hit file parses" {
+// reference: src/agent_core/code_outline.odin:138
+test "codemode helpers: refs reports unavailable scans when no hit file parses" {
     try expect_cases(&.{
-        // The head names grep, and a name before ( is a use too.
         .{
             .source = "return tostring(refs{name='go', path='words'})",
-            .text = "refs of go (grep, by name): 2 in 2 of 2 files\na.txt:1:1 use: " ++
-                "go(1)\nb.md:2:3 use: a go",
+            .text = "refs of go (tree-sitter, by name): 0 in 0 of 2 files; reference scan " ++
+                "unavailable, not searched: a.txt, b.md; partial search, not proof of absent " ++
+                "references; use a configured LSP for semantic navigation",
         },
         .{
             .source = "local r = refs{name='go', path='words'} return r.source..' " ++
-                "'..r.items[1].kind..' '..#r.skipped..' '..tostring(r.partial)",
-            .text = "grep use 0 false",
+                "'..#r.items..' '..#r.skipped..' '..tostring(r.partial)",
+            .text = "tree-sitter 0 2 true",
         },
         .{
             .source = "return refs{name='go', path='words'}.summary",
-            .text = "2 references of go in 2 files (grep): a.txt 1 (0 def, 0 call, 1 use); b.md " ++
-                "1 (0 def, 0 call, 1 use)",
+            .text = "0 references of go in 0 files (tree-sitter)",
         },
     });
 }

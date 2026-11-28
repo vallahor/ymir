@@ -43,9 +43,10 @@
 
 ## Handoff and review
 
-- A lane delivers one topic in 25 to 60 turns, from the merged main. Before `done{}`: merge main, run the check,
-  the whole `zig build test` once (a narrow filter hides failures in other areas) and `zig fmt`, and do
-  the "Before handoff" list of the `zig-lang` skill on `git diff <base>...HEAD`. Report each item of the list.
+- A lane delivers one topic in 25 to 60 turns, from the merged main. Before `done{}`: `zig build check`, the
+  `-Dfilter` tests of the areas it touched, `zig fmt` on its changed files, and the "Before handoff" list of
+  the `zig-lang` skill on `git diff <base>...HEAD`. Report each item of the list. A lane does not run the whole
+  suite or other gate steps: the integrator runs the gate once per batch, before the merge into main.
 - Model-visible text: take each refusal text and the order of the argument checks from the reference lines. Compare
   the refusal and error paths with both binaries, not only the normal case.
 - Tests of ported behavior: write the reference test itself as a Zig test, with the same fixture and the same expected
@@ -54,10 +55,11 @@
   expected string of a reference test to make it pass.
 - A test without a reference line needs `no reference test: <the search that showed it>`, and then the proof is the
   output of both binaries.
-- Run `zig build reference_tests -- <base>` before handoff; the integrator reports the ledger counts (missing, differs)
-  before and after.
-- A lane is accepted when its requirement runs on the real binary in the shipped configuration (the output of both
-  binaries, or a measurement), not when its tests pass. Only policy, sandbox and trust changes get an independent
+- The integrator runs `zig build reference_tests -- <base>` in the gate and reports the ledger counts (missing,
+  differs) before and after.
+- A lane is accepted when its reference test went red, then green, and, for a model-visible row whose test does
+  not run the real route, one probe gives the same output on the reference binary and on the lane's build. A
+  measurement is needed only for a speed claim. Only policy, sandbox and trust changes get an independent
   review; a review does not ask for more than the reference does.
 - Before a speed lane: write how the reference runs the route (file and lines), then measure, then change.
 - A review blocks only on: an acceptance criterion of the brief that fails; a model-visible byte that differs (with
@@ -84,7 +86,8 @@
 - Hash both `a0301b53d` binaries; match the [pins](.ymir/local/runs/parity-run-recipe.md).
 - Run `zig build codemode_parity -Dparity_reference=BIN` with the recipe's adjacent `fake_provider`. It runs each
   search case on three arms (fff, rg, the walk) and needs `YMIR_FFF_LIB` and rg in `/opt/homebrew/bin`.
-- Give each archive gate lane private `.zig-cache`, `zig-out` and `TMPDIR` paths; compare paths.
+- The gate runs in the integration worktree with HOME and TMPDIR outside any git repository: a path inside this
+  checkout lets rg, fff and marker searches see its `.gitignore` and files.
 - In the build slot, check for at least 13 GiB free and a local cache below 976562 KiB.
 - A bench, a probe and the gate run the configuration that the release ships: the fff library present
   (`YMIR_FFF_LIB`), `rg` on `PATH`, the default settings. Each search row names the backend that answered

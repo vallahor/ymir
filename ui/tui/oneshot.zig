@@ -1031,6 +1031,42 @@ test "oneshot: a run that --max-cost stops has the cap note: with the costs on s
     );
 }
 
+// reference: src/one_shot/one_shot_test.odin:148
+test "oneshot: the cap checks the session and worker total and is off by default" {
+    const gpa = testing.allocator;
+    var state: Run = .{ .gpa = gpa, .session = "s1", .max_cost = 1.0 };
+    defer state.deinit();
+    const stats = try std.json.parseFromSlice(wire.SessionStats, gpa, "{\"cost\":0.6}", .{});
+    defer stats.deinit();
+    state.stats_cost = stats.value.cost orelse return error.MissingCost;
+    try testing.expect(!state.over_cap());
+    state.worker_cost = 0.4;
+    try testing.expect(state.over_cap());
+    state.capped = true;
+    state.status = .interrupted;
+    try testing.expectEqual(Exit.capped, state.exit());
+
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err_out: Writer.Allocating = .init(gpa);
+    defer err_out.deinit();
+    try write_result(&state, .json, &out.writer, &err_out.writer);
+    const parsed = try std.json.parseFromSlice(ResultLine, gpa, out.written(), .{});
+    defer parsed.deinit();
+    try testing.expectEqual(ResultStatus.cost_cap, parsed.value.status);
+    try testing.expectEqual(1.0, parsed.value.cost);
+    try testing.expect(parsed.value.is_error);
+    try testing.expectEqualStrings(
+        "the one-shot run reached its cost cap (--max-cost)",
+        parsed.value.@"error" orelse return error.MissingNote,
+    );
+
+    var uncapped: Run = .{ .gpa = gpa, .session = "s1", .max_cost = null };
+    defer uncapped.deinit();
+    uncapped.stats_cost = 1000;
+    try testing.expect(!uncapped.over_cap());
+}
+
 test "oneshot: the cost is the session's own plus the worker tree of workers/list" {
     const events =
         \\{"session":"s1","type":"turn.started","at":"t","data":{}}
