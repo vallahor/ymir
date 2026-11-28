@@ -2279,6 +2279,39 @@ test "reference scout: scope inventory and cursor" {
     try expect_refusal(&scout, arena, args, "external source requires read_scope");
 }
 
+// reference: src/harness/scout_scopes_test.odin:39-51
+test "reference scout: scope admission and stop" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{});
+    defer fixture.deinit();
+    var context: u8 = 0;
+    fixture.scout.read_scope = .{ .context = &context, .check = struct {
+        fn check(_: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+            return if (std.mem.endsWith(u8, path, "blocked")) "DENIED" else "";
+        }
+    }.check };
+    const denied = try fixture.scout.call(arena, "{\"paths\":[\"missing\",\"blocked\"]}", false);
+    try testing.expect(denied.failed);
+    try expect_contains(denied.text, "DENIED");
+    const stop = try fixture.scout.call(arena,
+        \\{"paths":["missing","also-missing"],"watch":false}
+    , false);
+    try testing.expect(!stop.failed);
+    for ([_][]const u8{
+        "{\"path\":\"src\",\"paths\":[\"src\"]}",
+        "{\"paths\":[]}",
+        "{\"paths\":[1]}",
+        "{\"paths\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}",
+    }) |args| {
+        const bad = try fixture.scout.call(arena, args, false);
+        try testing.expect(bad.failed);
+    }
+    try testing.expectEqual(0, fixture.memory.attempts);
+}
+
 test "scout inventory: trim the first rich row and reserve source for enrichment" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
