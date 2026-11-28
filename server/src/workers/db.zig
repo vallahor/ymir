@@ -520,6 +520,82 @@ pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u
     return take_mail(db, gpa, recipient, limit, .all);
 }
 
+/// Fingerprints all pending IDs in SQL order. Do not load mail bodies on this path.
+pub const MailFingerprint = struct { hash: u64, count: u64 };
+
+pub fn wait_fingerprint(db: Db, recipient: []const u8) Error!MailFingerprint {
+    var ids = try db.prepare("SELECT id FROM mail WHERE recipient = ?1 AND read = 0 " ++
+        "ORDER BY id LIMIT ?2");
+    defer ids.finalize();
+    try ids.bind_text(1, recipient);
+    const pending_max = 65_536;
+    try ids.bind_int(2, pending_max + 1);
+    var hash: std.hash.Wyhash = .init(0);
+    for (0..pending_max + 1) |count| {
+        if (!try ids.step()) return .{ .hash = hash.final(), .count = count };
+        if (count == pending_max) return error.BadRow;
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(i64, &bytes, ids.column_int(0), .little);
+        hash.update(&bytes);
+    }
+    unreachable;
+}
+
+pub const WaitMail = struct {
+    targets_json: []const u8 = "[]",
+    inbox: bool = false,
+    call: i64 = 0,
+    limit: u32,
+};
+
+/// Select by effective class without editing the sender's class. The reply filter is scoped
+/// to this recipient; a read of another call does not take that call's reply.
+pub fn wait_mail_rows(
+    db: Db,
+    arena: std.mem.Allocator,
+    recipient: []const u8,
+    options: WaitMail,
+) Error![]Mail {
+    var rows = try db.prepare("WITH targets AS (SELECT value FROM json_each(?2)) SELECT " ++
+        MAIL_COLUMNS ++ ", CASE " ++
+        "WHEN priority = 'interrupt' OR (kind = 'child_end' AND run IN targets) OR " ++
+        "(kind != 'child_end' AND sender IN targets) THEN 0 " ++
+        "WHEN priority = 'first' OR kind = 'child_end' THEN 1 ELSE 2 END AS class " ++
+        "FROM mail WHERE recipient = ?1 AND read = 0 " ++
+        "AND (NOT ?4 OR reply_to = 0) AND kind NOT IN ('approval', 'steer') " ++
+        "AND (?4 OR class = 0 OR (?3 != 0 AND reply_to = ?3)) " ++
+        "AND failed = '' AND (call = 0 OR ?4 OR (NOT EXISTS " ++
+        "(SELECT 1 FROM mail r WHERE r.reply_to = mail.id) " ++
+        "AND NOT EXISTS (SELECT 1 FROM kv WHERE kv.key = 'route:' || mail.id))) " ++
+        "ORDER BY class, id LIMIT ?5");
+    defer rows.finalize();
+    try rows.bind_text(1, recipient);
+    try rows.bind_text(2, options.targets_json);
+    try rows.bind_int(3, options.call);
+    try rows.bind_int(4, @intFromBool(options.inbox));
+    const limit = @min(options.limit, ROWS_MAX);
+    try rows.bind_int(5, limit);
+    var mail: std.ArrayList(Mail) = .empty;
+    for (0..limit) |_| {
+        if (!try rows.step()) break;
+        try mail.append(arena, try mail_row(&rows, arena));
+    }
+    return mail.items;
+}
+
+/// Another reader can deliver or remove the row between prefetch and handling.
+pub fn wait_mail_claim(db: Db, recipient: []const u8, id: i64) Error!bool {
+    var claim = try db.prepare("UPDATE mail SET read = 1, " ++ DELIVERED_NOW ++
+        " WHERE id = ?1 AND recipient = ?2 AND read = 0 RETURNING id");
+    defer claim.finalize();
+    try claim.bind_int(1, id);
+    try claim.bind_text(2, recipient);
+    if (!try claim.step()) return false;
+    std.debug.assert(claim.column_int(0) == id);
+    if (try claim.step()) return error.BadRow;
+    return true;
+}
+
 /// The parent of run `id`; null: no such run.
 pub fn run_parent(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?[]const u8 {
     var statement = try db.prepare("SELECT parent FROM run WHERE id = ?1");

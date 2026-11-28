@@ -3287,6 +3287,8 @@ pub const CoordCatalog = struct {
             .details_json = try arena.dupe(u8, slot.result.details_json),
             .failed = slot.result.failed,
             .mail_taken = slot.result.mail_taken,
+            .wait_woke = slot.result.wait_woke,
+            .wait_interrupted = slot.result.wait_interrupted,
             .created_plan = slot.result.created_plan,
         };
     }

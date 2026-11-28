@@ -1124,7 +1124,7 @@ pub fn run(
         .descriptor = undefined,
         .model = "",
         .model_control = if (model_control.db != null) model_control.source() else null,
-        .turn_wait = if (coordinated and worker_run != null)
+        .turn_wait = if (coordinated)
             coordination.turn_wait_hook()
         else
             null,

@@ -83,6 +83,8 @@ shells: ?*Procs = null,
 /// `arg` is owned (gpa). Null: none. Tool calls of a batch may run at once: `wait_mutex`.
 pending_wait: ?worker_wire.Wait = null,
 wait_mutex: std.Io.Mutex = .init,
+saved_wait: ?Await = null,
+handling_mail: []const u8 = "",
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -181,6 +183,8 @@ pub fn deinit(coordination: *Coordination) void {
     coordination.bell.close(coordination.io);
     if (coordination.ymir_db) |*ymir_db| ymir_db.close();
     if (coordination.pending_wait) |pending| coordination.gpa.free(pending.arg);
+    if (coordination.saved_wait) |*old| old.deinit();
+    coordination.gpa.free(coordination.handling_mail);
     coordination.planner_db.close();
     coordination.db.close();
     coordination.* = undefined;
@@ -233,7 +237,22 @@ fn wait_jobs_refusal(arena: Allocator, numbers: []const u32) Allocator.Error![]c
 
 /// The agent's hook of the wait tool: after a batch, whether a wait ends the turn.
 pub fn turn_wait_hook(coordination: *Coordination) native_module.TurnWait {
-    return .{ .context = coordination, .ending_fn = wait_ending, .settle_fn = wait_settle };
+    return .{
+        .context = coordination,
+        .ending_fn = wait_ending,
+        .settle_fn = wait_settle,
+        .resume_fn = resume_wait,
+        .mail_fn = fetch_handling_mail,
+        .clear_fn = clear_saved_wait,
+    };
+}
+
+fn clear_saved_wait(context: *anyopaque) void {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    if (coordination.take_saved_wait()) |value| {
+        var owned = value;
+        owned.deinit();
+    }
 }
 
 fn wait_ending(context: *anyopaque) bool {
@@ -770,8 +789,12 @@ fn native_msg(
         .read => {
             const seconds = @max(0, @min(args.timeout orelse 30, 120));
             const stopped: std.atomic.Value(bool) = .init(false);
-            return coordination.wait_mail(arena, args.id, @intFromFloat(seconds * 1000), coordination.coordinator.stop orelse &stopped) catch |err|
-                failed(arena, "msg", err);
+            return coordination.wait_inbox(
+                arena,
+                args.id,
+                @intFromFloat(seconds * 1000),
+                coordination.coordinator.stop orelse &stopped,
+            ) catch |err| failed(arena, "msg", err);
         },
         .send, .call, .reply => {
             const shaped: MsgArgs = .{
@@ -2205,35 +2228,49 @@ fn wait_helper(
             .failed = true,
         },
     } else &.{};
-    // Given ids, even none, wait for runs: wait{ids={}} gives an empty table.
-    if (args.mail or args.ids == null) return coordination.wait_mail(
-        arena,
-        args.call,
-        wait_ms,
-        stop,
+    if (args.mail or args.ids == null) return coordination.wait_inbox(
+        arena, args.call, wait_ms, stop,
     ) catch |err| failed(arena, "wait", err);
+    const invalid: catalog_module.Result = .{
+        .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}",
+        .failed = true,
+    };
+    if (ids.len > WAIT_TARGETS_MAX) return invalid;
+    var targets: [WAIT_TARGETS_MAX][]const u8 = undefined;
+    for (ids, targets[0..ids.len]) |item, *target| {
+        if (item != .string) return invalid;
+        const found = coordination.run_state(arena, item.string) catch |err|
+            return failed(arena, "wait", err);
+        if (found.state == null) return .{
+            .text = try arena.print("worker: no worker {s}", .{item.string}), .failed = true,
+        };
+        target.* = found.id;
+    }
+    var waiting: ?Await = .init(coordination.gpa, coordination.clock, .runs, wait_ms);
+    defer if (waiting) |*owned| owned.deinit();
+    try waiting.?.set_ids(targets[0..ids.len]);
+    var scratch: std.heap.ArenaAllocator = .init(coordination.gpa);
+    defer scratch.deinit();
+    const waiting_result: WaitRead = if (ids.len == 0) .ready else
+        coordination.poll_wait(&scratch, &waiting.?, stop) catch |err|
+            return failed(arena, "wait", err);
+    if (waiting_result == .steered) return .{ .text = STEER_NOTE, .failed = true };
+    const typed: ?Await.Result = if (waiting_result == .mail)
+        try wait_result(arena, &waiting.?, coordination.clock, waiting_result.mail)
+    else null;
+    const notice: []const u8 = if (typed) |result|
+        if (result.matched) "" else try wait_mail_name(arena, &waiting_result.mail[0])
+    else "";
     var out: std.Io.Writer.Allocating = .init(arena);
     var text: std.Io.Writer.Allocating = .init(arena);
-    var notice: []const u8 = "";
     out.writer.writeByte('{') catch return error.OutOfMemory;
-    for (ids, 0..) |item, index| {
-        const id = switch (item) {
-            .string => |s| s,
-            else => return .{
-                .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}",
-                .failed = true,
-            },
-        };
-        // After mail ended a wait, the later runs get their status without a wait.
-        const view: WorkerView = if (notice.len == 0) .wait else .status;
-        const ended = coordination.wait_run(arena, id, if (notice.len == 0)
-            wait_ms
-        else
-            0, &notice, stop) catch |err| return failed(arena, "wait", err);
-        if (ended.steered) return .{ .text = STEER_NOTE, .failed = true };
+    for (ids, targets[0..ids.len], 0..) |item, target, index| {
+        const id = item.string;
+        const view: WorkerView = if (notice.len == 0 or index == 0) .wait else .status;
+        const ended = coordination.run_state(arena, target) catch |err|
+            return failed(arena, "wait", err);
         if (ended.state == null) return .{
-            .text = try arena.print("worker: no worker {s}", .{id}),
-            .failed = true,
+            .text = try arena.print("worker: no worker {s}", .{id}), .failed = true,
         };
         const shown = coordination.worker_text(
             arena,
@@ -2281,7 +2318,63 @@ fn wait_helper(
         text.writer.writeAll(notice) catch return error.OutOfMemory;
     }
     out.writer.writeByte('}') catch return error.OutOfMemory;
-    return .{ .text = text.written(), .details_json = out.written() };
+    var result: catalog_module.Result = .{ .text = text.written(), .details_json = out.written() };
+    if (typed) |outcome| {
+        // The next model request receives these rows, not a second claim of the inbox.
+        try coordination.park_mail(try NoteSources.mail_delivery(
+            arena, coordination.io, waiting_result.mail,
+        ));
+        if (!outcome.matched and outcome.remaining_ms > 0) coordination.suspend_wait(&waiting);
+        result.details_json = try add_wait_result(arena, result.details_json, outcome);
+        result.wait_woke = true;
+        result.wait_interrupted = !outcome.matched;
+    }
+    return result;
+}
+
+fn add_wait_result(
+    arena: Allocator,
+    existing: []const u8,
+    result: Await.Result,
+) Allocator.Error![]const u8 {
+    const typed = try std.json.Stringify.valueAlloc(arena, result, .{});
+    if (existing.len <= 2) return typed;
+    return arena.print("{s},{s}", .{ existing[0 .. existing.len - 1], typed[1..] });
+}
+
+fn wait_inbox(
+    coordination: *Coordination,
+    arena: Allocator,
+    call: i64,
+    wait_ms: i64,
+    stop: *const std.atomic.Value(bool),
+) (db_module.Error || error{WaitPollLimit})!catalog_module.Result {
+    var waiting: ?Await = .init(coordination.gpa, coordination.clock,
+        if (call == 0) .inbox else .reply, wait_ms);
+    defer if (waiting) |*owned| owned.deinit();
+    waiting.?.call = call;
+    var scratch: std.heap.ArenaAllocator = .init(coordination.gpa);
+    defer scratch.deinit();
+    switch (try coordination.poll_wait(&scratch, &waiting.?, stop)) {
+        .ready => return wait_timeout(arena, call, wait_ms),
+        .stopped => return .{ .text = "wait: stopped", .failed = true },
+        .steered => return .{ .text = STEER_NOTE, .failed = true },
+        .mail => |rows| {
+            const typed = try wait_result(arena, &waiting.?, coordination.clock, rows);
+            const text = try NoteSources.mail_delivery(arena, coordination.io, rows);
+            if (!typed.matched and typed.remaining_ms > 0) {
+                try coordination.park_mail(text);
+                coordination.suspend_wait(&waiting);
+            }
+            return .{
+                .text = text,
+                .details_json = try std.json.Stringify.valueAlloc(arena, typed, .{}),
+                .mail_taken = typed.matched,
+                .wait_woke = true,
+                .wait_interrupted = !typed.matched,
+            };
+        },
+    }
 }
 
 fn wait_workers(
@@ -4898,112 +4991,169 @@ const RunState = struct {
     /// Its whole answer.
     answer: []const u8 = "",
     held: bool = false,
-    steered: bool = false,
 };
 
-/// Waits up to `wait_ms` for run `name` (an id, or the name of the caller's child) to
-/// end; mail for the caller sets `notice` and ends the wait. A stop ends it too. A done
-/// run whose end notice the host holds for its risk review has not ended for the wait:
-/// the wait ends at the release, with the verdict.
-fn wait_run(
+const Await = @import("Await.zig");
+const WAIT_TARGETS_MAX = 64;
+const WAIT_POLLS_MAX = 200_000;
+
+const WaitRead = union(enum) {
+    ready,
+    stopped,
+    steered,
+    mail: []db_module.Mail,
+};
+
+fn poll_wait(
     coordination: *Coordination,
-    arena: Allocator,
-    name: []const u8,
-    wait_ms: i64,
-    notice: *[]const u8,
+    scratch: *std.heap.ArenaAllocator,
+    waiting: *Await,
     stop: *const std.atomic.Value(bool),
-) !RunState {
-    const deadline = coordination.clock.wall_ms() + wait_ms;
-    while (true) {
-        var found = try coordination.run_state(arena, name);
-        found.steered = try coordination.steer_pending();
-        if (found.steered) return found;
-        const state = found.state orelse return found;
-        if (state.terminal() and !found.held) return found;
-        const mail = try coordination.mail_event(arena, found.id);
-        if (mail.len > 0) {
-            notice.* = mail;
-            return found;
-        }
-        const left = deadline - coordination.clock.wall_ms();
-        if (left <= 0 or stop.load(.acquire)) return found;
-        _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
-    }
-}
-
-/// What a wait that mail ended says after the mail's name: the script goes on, the mail
-/// comes after it.
-const MAIL_WAIT_NOTE = "It joins your conversation when this script ends; a later wait in " ++
-    "this script raises. The worker wait is still pending: after handling the message, wait " ++
-    "again for unfinished workers. Earlier calls ran; do not replay them.";
-
-/// The unread rows a wait reads at most for mail worth ending it.
-const MAIL_EVENT_ROWS_MAX = 64;
-
-/// The mail for the caller worth ending a wait on run `awaited`, as the wait names it;
-/// empty: none. Calls, replies, urgent mail, findings, mail from main and the host's notices
-/// count, but not the awaited run's own end; plain sends stay unread for the next request.
-/// Then a call to the caller that nobody answered and no handler took.
-fn mail_event(
-    coordination: *Coordination,
-    arena: Allocator,
-    awaited: []const u8,
-) (db_module.Error || Allocator.Error)![]const u8 {
+) (db_module.Error || error{WaitPollLimit})!WaitRead {
     const me = coordination.coordinator.caller.id;
-    var unread = try coordination.db.prepare("SELECT sender, text, kind, run, priority, " ++
-        "EXISTS (SELECT 1 FROM mail r WHERE r.reply_to = mail.id) OR EXISTS (SELECT 1 FROM kv " ++
-        "WHERE kv.key = 'route:' || mail.id) FROM mail WHERE recipient = ?1 AND read = 0 " ++
-        "ORDER BY id LIMIT ?2");
-    defer unread.finalize();
-    try unread.bind_text(1, me);
-    try unread.bind_int(2, MAIL_EVENT_ROWS_MAX);
-    const lost = try arena.print(" to {s} ", .{awaited});
-    while (try unread.step()) {
-        const sender = unread.column_text(0);
-        const text = unread.column_text(1);
-        const who = mail_who(sender);
-        switch (try db_module.read_mail_kind(unread.column_text(2))) {
-            .approval, .copy => {},
-            .child_end => {
-                if (std.mem.eql(u8, unread.column_text(3), awaited)) continue;
-                return "A notice";
-            },
-            .notice => {
-                // The awaited run's end makes its unread mail undeliverable: its end tells it.
-                if (std.mem.startsWith(u8, text, "[ymir undeliverable]") and
-                    std.mem.find(u8, text, lost) != null) continue;
-                return "A notice";
-            },
-            .call => if (unread.column_int(5) == 0) {
-                return arena.print("A call from {s}", .{who});
-            },
-            .decision => return arena.print("A user decision from {s}", .{who}),
-            .reply, .finding => return arena.print("A message from {s}", .{who}),
-            .urgent, .steer => {
-                if (std.mem.eql(u8, sender, db_module.SENDER_YMIR)) return "A notice";
-                return arena.print("A message from {s}", .{who});
-            },
-            .message => switch (try db_module.read_mail_priority(unread.column_text(4))) {
-                .interrupt => return arena.print("A message from {s}", .{who}),
-                .normal => if (std.mem.startsWith(u8, sender, "sup:")) {
-                    return arena.print("A message from {s}", .{who});
-                },
-                .first => {},
-            },
+    for (0..WAIT_POLLS_MAX) |_| {
+        _ = scratch.reset(.retain_capacity);
+        const arena = scratch.allocator();
+        if (try coordination.steer_pending()) return .steered;
+        if (stop.load(.acquire)) return .stopped;
+        const rows = try waiting.poll(coordination.db, arena, me, NoteSources.MAIL_MAX);
+        if (rows.len > 0) {
+            var taken: usize = 0;
+            for (rows) |*row| {
+                if (try db_module.wait_mail_claim(coordination.db, me, row.id)) {
+                    rows[taken] = row.*;
+                    taken += 1;
+                }
+            }
+            if (taken > 0) return .{ .mail = rows[0..taken] };
+        }
+        if (waiting.mode == .runs) {
+            var pending = false;
+            for (waiting.ids) |id| {
+                const found = try coordination.run_state(arena, id);
+                if (found.state) |state| if (!state.terminal() or found.held) {
+                    pending = true;
+                    break;
+                };
+            }
+            if (!pending) return .ready;
+        }
+        const left = waiting.remaining_ms(coordination.clock);
+        if (left == 0) return .ready;
+        const slice_ms = @min(left, @as(u64, WAIT_SLICE_MS));
+        _ = coordination.bell.wait(coordination.io, @intCast(slice_ms));
+    }
+    return error.WaitPollLimit;
+}
+
+fn wait_result(
+    arena: Allocator,
+    waiting: *const Await,
+    clock: clock_module.Clock,
+    rows: []const db_module.Mail,
+) Allocator.Error!Await.Result {
+    const events = try arena.alloc(Await.Event, rows.len);
+    var matched = false;
+    var status: ?db_module.EndStatus = null;
+    for (rows, events) |*row, *event| {
+        event.* = .of(row);
+        if (waiting.matches(row)) {
+            matched = true;
+            if (status == null) status = event.status;
         }
     }
-    var calls = try coordination.db.prepare("SELECT id, sender FROM mail WHERE recipient = ?1 " ++
-        "AND call = 1 AND reply_to = 0 AND failed = '' AND NOT EXISTS (SELECT 1 FROM mail r " ++
-        "WHERE r.reply_to = mail.id) AND NOT EXISTS (SELECT 1 FROM kv WHERE kv.key = 'route:' " ++
-        "|| mail.id) ORDER BY id LIMIT 1");
-    defer calls.finalize();
-    try calls.bind_text(1, me);
-    if (!try calls.step()) return "";
-    const id = calls.column_int(0);
-    return arena.print("Unanswered call #{d} from {s} (msg reply id={d})", .{
-        id, mail_who(calls.column_text(1)), id,
-    });
+    return .{
+        .matched = matched,
+        .status = status,
+        .events = events,
+        .remaining_ms = waiting.remaining_ms(clock),
+    };
 }
+
+fn wait_mail_name(arena: Allocator, row: *const db_module.Mail) Allocator.Error![]const u8 {
+    const who = mail_who(row.sender);
+    return switch (row.kind()) {
+        .child_end, .notice => "A notice",
+        .call => arena.print("A call from {s}", .{who}),
+        .decision => arena.print("A user decision from {s}", .{who}),
+        else => arena.print("A message from {s}", .{who}),
+    };
+}
+
+/// Keep the original deadline and resolved targets, not the Lua call or its arena.
+fn suspend_wait(coordination: *Coordination, waiting: *?Await) void {
+    coordination.wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.wait_mutex.unlock(coordination.io);
+    if (coordination.saved_wait) |*old| old.deinit();
+    coordination.saved_wait = waiting.*;
+    waiting.* = null;
+}
+
+fn park_mail(coordination: *Coordination, text: []const u8) Allocator.Error!void {
+    coordination.wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.wait_mutex.unlock(coordination.io);
+    if (coordination.handling_mail.len == 0) {
+        coordination.handling_mail = try coordination.gpa.dupe(u8, text);
+    } else {
+        const both = try coordination.gpa.print("{s}\n\n{s}", .{
+            coordination.handling_mail, text,
+        });
+        coordination.gpa.free(coordination.handling_mail);
+        coordination.handling_mail = both;
+    }
+}
+
+fn fetch_handling_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    coordination.wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.wait_mutex.unlock(coordination.io);
+    const text = try arena.dupe(u8, coordination.handling_mail);
+    coordination.gpa.free(coordination.handling_mail);
+    coordination.handling_mail = "";
+    return text;
+}
+
+fn take_saved_wait(coordination: *Coordination) ?Await {
+    coordination.wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.wait_mutex.unlock(coordination.io);
+    const kept = coordination.saved_wait;
+    coordination.saved_wait = null;
+    return kept;
+}
+
+fn resume_wait(context: *anyopaque, stop: *const std.atomic.Value(bool)) Allocator.Error!bool {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    var waiting: ?Await = coordination.take_saved_wait() orelse return false;
+    defer if (waiting) |*owned| owned.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(coordination.gpa);
+    defer scratch.deinit();
+    const read = coordination.poll_wait(&scratch, &waiting.?, stop) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("wait: resume failed: {t}", .{err});
+            return false;
+        },
+    };
+    switch (read) {
+        .ready, .stopped => return false,
+        .steered => {
+            coordination.suspend_wait(&waiting);
+            return true;
+        },
+        .mail => |rows| {
+            const arena = scratch.allocator();
+            try coordination.park_mail(try NoteSources.mail_delivery(arena, coordination.io, rows));
+            const result = try wait_result(arena, &waiting.?, coordination.clock, rows);
+            if (!result.matched and result.remaining_ms > 0) coordination.suspend_wait(&waiting);
+            return true;
+        },
+    }
+}
+
+/// What a wait that mail ended says after the mail's name.
+const MAIL_WAIT_NOTE = "It joins your conversation when this script ends; a later wait in " ++
+    "this script raises. The wait resumes after you handle the message. Earlier calls ran; " ++
+    "do not replay them.";
 
 /// A mail address as a wait names it: main is the supervisor.
 fn mail_who(address: []const u8) []const u8 {
@@ -5017,7 +5167,11 @@ fn mail_who(address: []const u8) []const u8 {
 /// line of its answer; state null when no run has that id or name. A done run whose end
 /// notice waits for its risk review gives `risk_review.HELD`; a finished review follows
 /// the first line.
-fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !RunState {
+fn run_state(
+    coordination: *Coordination,
+    arena: Allocator,
+    name: []const u8,
+) db_module.Error!RunState {
     var statement = try coordination.db.prepare("SELECT id, state, answer, data FROM run " ++
         "WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
     defer statement.finalize();
@@ -5398,44 +5552,7 @@ fn write_status_line(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Err
     if (end < line.len) try writer.writeAll("…");
 }
 
-/// The first mail of the caller (or the reply to call `call`) within `wait_ms`, taken. A
-/// stop ends the wait with no mail taken.
-fn wait_mail(
-    coordination: *Coordination,
-    arena: Allocator,
-    call: i64,
-    wait_ms: i64,
-    stop: *const std.atomic.Value(bool),
-) !catalog_module.Result {
-    const gpa = coordination.gpa;
-    const deadline = coordination.clock.wall_ms() + wait_ms;
-    while (true) {
-        if (try coordination.steer_pending()) return .{ .text = STEER_NOTE, .failed = true };
-        if (call == 0) {
-            // All the unread mail, as the next request would give it: the host's notices
-            // without a mail head.
-            const mails = try db_module.mail_take(
-                coordination.db,
-                arena,
-                coordination.coordinator.caller.id,
-                NoteSources.MAIL_MAX,
-            );
-            if (mails.len > 0) return .{
-                .text = try NoteSources.mail_delivery(arena, coordination.io, mails),
-                .mail_taken = true,
-            };
-        } else if (try db_module.mail_reply_take(coordination.db, gpa, call)) |reply| {
-            var got = reply;
-            defer got.deinit(gpa);
-            var text: std.Io.Writer.Allocating = .init(arena);
-            got.write_prompt(&text.writer) catch return error.OutOfMemory;
-            return .{ .text = text.written(), .mail_taken = true };
-        }
-        if (stop.load(.acquire)) return .{ .text = "wait: stopped", .failed = true };
-        const left = deadline - coordination.clock.wall_ms();
-        if (left <= 0) break;
-        _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
-    }
+fn wait_timeout(arena: Allocator, call: i64, wait_ms: i64) Allocator.Error!catalog_module.Result {
     if (call == 0 and wait_ms == 0) return .{ .text = "No unread messages." };
     return .{
         .text = try arena.print("No mail after {d} s.", .{@divTrunc(wait_ms, 1000)}),
@@ -7452,7 +7569,7 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
     defer arena.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
     const args = "{\"ids\":[\"yw_child\"],\"seconds\":0}";
-    // A plain send from a sibling and the awaited run's own end do not end the wait.
+    // A plain send and an unrelated child end do not end an explicit run wait.
     _ = try db_module.mail_send(coordination.db, .{
         .event_kind = .message,
         .sender = "yw_other",
@@ -7462,10 +7579,10 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
     _ = try db_module.mail_send(coordination.db, .{
         .event_kind = .child_end,
         .priority = .first,
-        .child_end = .{ .run = "yw_child", .status = .pass, .exit = 0 },
+        .child_end = .{ .run = "yw_other", .status = .pass, .exit = 0 },
         .sender = db_module.SENDER_YMIR,
         .recipient = "yw_wait",
-        .text = "[ymir_worker completed] **worker** (runId `yw_child`, exit 0)",
+        .text = "[ymir_worker completed] **worker** (runId `yw_other`, exit 0)",
     }, 1);
     const quiet = try coordination.wait_helper(arena.allocator(), args, &stop);
     try testing.expect(!quiet.failed);
@@ -7565,6 +7682,180 @@ test "runner coordination: a review run that ended without a verdict says so in 
         filed.details_json,
         "\"result\":{\"status\":\"pass\",\"line\":\"p\"}}}",
     ));
+}
+
+const TypedWaitFixture = struct {
+    coordination: Coordination,
+    memory: std.heap.ArenaAllocator,
+    time: clock_module.FakeClock = .{ .wall = 1000 },
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn init(fixture: *TypedWaitFixture) !void {
+        fixture.* = .{ .coordination = undefined, .memory = .init(testing.allocator) };
+        errdefer fixture.memory.deinit();
+        try fixture.coordination.open(testing.allocator, testing.io, fixture.time.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{ .id = "yw_wait", .session = "s_1", .cwd = "/p" },
+        });
+        errdefer fixture.coordination.deinit();
+        try db_module.run_put(fixture.coordination.db, testing.allocator, &.{
+            .id = "yw_review", .name = "reviewer", .parent = "yw_wait", .state = .running,
+        }, "s_1", null);
+    }
+
+    fn deinit(fixture: *TypedWaitFixture) void {
+        fixture.coordination.deinit();
+        fixture.memory.deinit();
+    }
+
+    fn send(fixture: *TypedWaitFixture, mail: db_module.Mail) !i64 {
+        var row = mail;
+        row.recipient = "yw_wait";
+        return db_module.mail_send(fixture.coordination.db, row, 1000);
+    }
+
+    fn wait(fixture: *TypedWaitFixture, args: []const u8) !catalog_module.Result {
+        return Coordination.helper_call(
+            &fixture.coordination, fixture.memory.allocator(), .wait, args, &fixture.stop,
+        );
+    }
+
+    fn details(fixture: *TypedWaitFixture, result: catalog_module.Result) !std.json.ObjectMap {
+        const root = try std.json.parseFromSliceLeaky(
+            std.json.Value, fixture.memory.allocator(), result.details_json, .{},
+        );
+        if (root != .object) return error.TestNoObject;
+        return root.object;
+    }
+
+    fn events(fixture: *TypedWaitFixture, result: catalog_module.Result) ![]const std.json.Value {
+        const record = try fixture.details(result);
+        const rows = record.get("events") orelse return error.TestNoEvents;
+        if (rows != .array) return error.TestNoEvents;
+        return rows.array.items;
+    }
+};
+
+// reference: src/agent_core/workers_test.odin:572 (a ring wakes the blocked receiver).
+test "wait state: interrupt wakes a one-hour wait in under one second" {
+    var fixture: TypedWaitFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const Sender = struct {
+        fn post(target: *TypedWaitFixture, finished: *std.Io.Event) !void {
+            try testing.io.sleep(.fromMilliseconds(100), .awake);
+            _ = try target.send(.{
+                .event_kind = .message,
+                .priority = .interrupt,
+                .sender = "yw_other",
+                .text = "wake",
+            });
+            const bell = &target.coordination.bell;
+            var sender = try Bell.open(testing.io);
+            defer sender.close(testing.io);
+            sender.ring(testing.io, bell.port());
+            finished.waitTimeout(testing.io, .{ .duration = .{
+                .raw = .fromMilliseconds(1100), .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout, error.Canceled => target.stop.store(true, .release),
+            };
+        }
+    };
+    var finished: std.Io.Event = .unset;
+    var sender = try io.concurrent(Sender.post, .{ &fixture, &finished });
+    defer sender.cancel(io) catch |err| std.log.warn("wait test sender: {t}", .{err});
+    const started = std.Io.Timestamp.now(io, .awake);
+    defer finished.set(io);
+    const result = try fixture.wait("{\"ids\":[\"reviewer\"],\"seconds\":3600}");
+    try testing.expect(started.untilNow(io, .awake).toMilliseconds() < 1000);
+    try testing.expect(result.wait_interrupted);
+}
+
+// no reference test: git grep -n 'priority' a0301b53d -- src/agent_core/workers_test.odin
+// A1 stores the class; the wait must observe it before reading any normal send.
+test "wait state: interrupt behind three normals is the first event" {
+    var fixture: TypedWaitFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for (0..3) |_| _ = try fixture.send(.{ .event_kind = .message, .sender = "yw_other" });
+    _ = try fixture.send(.{
+        .event_kind = .finding, .priority = .interrupt, .sender = "yw_finding",
+    });
+    const rows = try fixture.events(try fixture.wait("{\"mail\":true,\"seconds\":0}"));
+    if (rows.len == 0) return error.TestNoEvents;
+    try testing.expectEqualStrings("finding", rows[0].object.get("kind").?.string);
+}
+
+// no reference test: git grep -n 'priority' a0301b53d -- src/agent_core/workers_test.odin
+test "wait state: a normal send from the named reviewer interrupts" {
+    var fixture: TypedWaitFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    _ = try fixture.send(.{ .event_kind = .message, .sender = "yw_review" });
+    const result = try fixture.wait("{\"ids\":[\"reviewer\"],\"seconds\":0}");
+    const details = try fixture.details(result);
+    try testing.expect((details.get("woke") orelse .{ .bool = false }).bool);
+}
+
+// no reference test: git grep -n 'child_end' a0301b53d -- src/agent_core/workers_test.odin
+test "wait state: an unrelated child end does not interrupt" {
+    var fixture: TypedWaitFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    _ = try fixture.send(.{
+        .event_kind = .child_end, .priority = .first, .sender = db_module.SENDER_YMIR,
+        .child_end = .{ .run = "yw_other", .status = .pass, .exit = 0 },
+    });
+    const result = try fixture.wait("{\"ids\":[\"reviewer\"],\"seconds\":0}");
+    const entry = (try fixture.details(result)).get("reviewer") orelse return error.TestNoRun;
+    try testing.expectEqualStrings("timeout", entry.object.get("state").?.string);
+}
+
+// no reference test: git grep -n 'child_end' a0301b53d -- src/agent_core/workers_test.odin
+test "wait state: an unrelated child end sorts ahead of normal mail" {
+    var fixture: TypedWaitFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    _ = try fixture.send(.{ .event_kind = .message, .sender = "yw_other" });
+    _ = try fixture.send(.{
+        .event_kind = .child_end, .priority = .first, .sender = db_module.SENDER_YMIR,
+        .child_end = .{ .run = "yw_other", .status = .pass, .exit = 0 },
+    });
+    const rows = try fixture.events(try fixture.wait("{\"mail\":true,\"seconds\":0}"));
+    if (rows.len == 0) return error.TestNoEvents;
+    try testing.expectEqualStrings("child_end", rows[0].object.get("kind").?.string);
+}
+
+// no reference test: git grep -n 'child_end' a0301b53d -- src/agent_core/workers_test.odin
+test "wait state: a named blocked end returns the blocked enum" {
+    var fixture: TypedWaitFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    _ = try fixture.send(.{
+        .event_kind = .child_end, .priority = .first, .sender = db_module.SENDER_YMIR,
+        .child_end = .{ .run = "yw_review", .status = .blocked, .exit = 1 },
+        .text = "not a status line",
+    });
+    const result = try fixture.wait("{\"ids\":[\"reviewer\"],\"seconds\":0}");
+    const details = try fixture.details(result);
+    const status = details.get("status") orelse return error.TestNoStatus;
+    try testing.expectEqual(@as(?db_module.EndStatus, .blocked), std.meta.stringToEnum(
+        db_module.EndStatus,
+        status.string,
+    ));
+}
+
+// reference: src/agent_core/workers_test.odin:248 (nil and the timeout text).
+test "wait state: plain mail timeout keeps the reference shape" {
+    var fixture: TypedWaitFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = try fixture.wait("{\"call\":42,\"seconds\":0}");
+    try testing.expectEqualDeep(catalog_module.Result{
+        .text = "No mail after 0 s.", .details_json = "{\"outcome\":\"timeout\"}",
+    }, result);
 }
 
 test "runner coordination: a stop ends wait{} at once" {
