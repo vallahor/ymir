@@ -151,6 +151,19 @@ pub fn run(
     res: *Result,
     diagnostics: ?*Diagnostics,
 ) (Error || Allocator.Error)!void {
+    // String replacement can scan several batches of the same pattern in one request.
+    var cache: regex.Cache = .empty;
+    defer cache.deinit(gpa);
+    return run_request(gpa, req, res, diagnostics, if (req.op == 's') &cache else null);
+}
+
+fn run_request(
+    gpa: Allocator,
+    req: Request,
+    res: *Result,
+    diagnostics: ?*Diagnostics,
+    cache: ?*regex.Cache,
+) (Error || Allocator.Error)!void {
     const s = req.s;
     if (req.lua and req.flags.len > 0) return error.BadRequest;
     res.more = -1;
@@ -173,7 +186,7 @@ pub fn run(
                         diagnostics,
                     )
                 else
-                    try regex.exec(
+                    try regex.exec_cached(
                         gpa,
                         s,
                         req.pattern,
@@ -184,6 +197,7 @@ pub fn run(
                         false,
                         regex.INTS_MAX,
                         -1,
+                        cache,
                     );
             }
         },
@@ -216,6 +230,7 @@ pub fn run(
                 want,
                 &res.ints,
                 diagnostics,
+                cache,
             );
             const per = 2 * res.groups;
             var more = want > 0 and res.ints.items.len / per == want;
@@ -226,7 +241,7 @@ pub fn run(
             }
             res.more = if (more) 1 else 0;
         },
-        's', 'l' => try replace(gpa, req, req.op == 'l', res, diagnostics),
+        's', 'l' => try replace(gpa, req, req.op == 'l', res, diagnostics, cache),
         else => return error.BadRequest,
     }
 }
@@ -246,6 +261,7 @@ fn scan(
     max_n: usize,
     ints: *std.ArrayList(i64),
     diagnostics: ?*Diagnostics,
+    cache: ?*regex.Cache,
 ) (Error || Allocator.Error)!usize {
     if (literal) {
         if (pattern.len == 0) return error.EmptyLiteral;
@@ -270,7 +286,7 @@ fn scan(
         last,
         diagnostics,
     );
-    return regex.exec(
+    return regex.exec_cached(
         gpa,
         s,
         pattern,
@@ -281,6 +297,7 @@ fn scan(
         false,
         std.math.maxInt(usize),
         last,
+        cache,
     );
 }
 
@@ -292,6 +309,7 @@ fn replace(
     literal: bool,
     res: *Result,
     diagnostics: ?*Diagnostics,
+    cache: ?*regex.Cache,
 ) (Error || Allocator.Error)!void {
     const s = req.s;
     const ints = &res.ints;
@@ -313,6 +331,7 @@ fn replace(
         @min(limit, regex.MATCHES_MAX),
         ints,
         diagnostics,
+        cache,
     );
     const per = 2 * groups;
     var count = ints.items.len / per;
@@ -351,6 +370,7 @@ fn replace(
                         @min(limit - total, regex.MATCHES_MAX),
                         ints,
                         diagnostics,
+                        cache,
                     );
                 }
                 const k = ints.items.len / per;
@@ -525,6 +545,69 @@ fn substitute(
 }
 
 const testing = std.testing;
+
+// reference: src/codemode/lua_runtime_cache_test.odin:7
+test "reference contract: regex request cache" {
+    const gpa = testing.allocator;
+    var cache: regex.Cache = .empty;
+    defer cache.deinit(gpa);
+    const cases = [_]struct { subject: []const u8, pattern: []const u8, flags: []const u8 }{
+        .{ .subject = "caf\xc3\xa9 old_name", .pattern = "old_\\w+", .flags = "" },
+        .{ .subject = "\xff old_name", .pattern = "old_\\w+", .flags = "" },
+        .{ .subject = "caf\xc3\xa9 old_name", .pattern = "old_\\w+", .flags = "" },
+        .{ .subject = "OLD_NAME", .pattern = "old_\\w+", .flags = "i" },
+        .{ .subject = "a\nb", .pattern = "(?m)^b", .flags = "" },
+        .{ .subject = "\xe9", .pattern = "\xe9", .flags = "" },
+        .{ .subject = "abc", .pattern = "(", .flags = "" },
+        .{ .subject = "abc", .pattern = "a", .flags = "?" },
+        .{ .subject = "abc", .pattern = "()", .flags = "" },
+        .{ .subject = "abc", .pattern = "z", .flags = "" },
+    };
+    for (0..3) |_| {
+        for (cases) |case| {
+            const request: Request = .{
+                .op = 'g',
+                .n = "10",
+                .s = case.subject,
+                .pattern = case.pattern,
+                .flags = case.flags,
+            };
+            var uncached: Result = .{};
+            defer uncached.deinit(gpa);
+            var cached: Result = .{};
+            defer cached.deinit(gpa);
+            const want = try request_error_text(run_request(gpa, request, &uncached, null, null));
+            const got = try request_error_text(run_request(gpa, request, &cached, null, &cache));
+            try testing.expectEqual(uncached.groups, cached.groups);
+            try testing.expectEqualStrings(want, got);
+            try testing.expectEqualSlices(i64, uncached.ints.items, cached.ints.items);
+        }
+    }
+    // An early work-budget error must not poison the scratch allocator or next call.
+    var result: Result = .{};
+    defer result.deinit(gpa);
+    const big = try gpa.alloc(u8, regex.RUN_CELLS / 2);
+    defer gpa.free(big);
+    @memset(big, 'a');
+    var request: Request = .{ .op = 'g', .n = "1", .s = big, .pattern = "(a)" };
+    const failed = try request_error_text(run_request(gpa, request, &result, null, &cache));
+    try testing.expect(std.mem.find(u8, failed, "subject too large") != null);
+    result.ints.clearRetainingCapacity();
+    request.s = "a";
+    try run_request(gpa, request, &result, null, &cache);
+    try testing.expectEqual(4, result.ints.items.len);
+    // These are distinct compile slots. Equivalence alone also passes if both arms bypass them.
+    try testing.expect(cache.entries[0] != null);
+    try testing.expect(cache.entries[1] != null);
+}
+
+fn request_error_text(result: (Error || Allocator.Error)!void) Allocator.Error![]const u8 {
+    result catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |failure| return describe(failure, .{}),
+    };
+    return "";
+}
 
 test "gsub requests replace with captures, counts and limits" {
     // Goal: the 's' results; method: run on small subjects, out and count compared.

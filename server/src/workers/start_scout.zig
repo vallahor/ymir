@@ -103,9 +103,12 @@ fn recipe(arena: Allocator, item: Value) Allocator.Error!Recipe {
     if (item.object.get("text") != null) return .{
         .refused = "start requires receiver-local scout recipes or a nonempty scout_skip reason",
     };
-    // Keep plain watch recipes intact. The receiver runs them after its tool gate.
-    if (item.object.get("queries") == null and item.object.get("watch") != null) {
-        return .{ .ok = item };
+    const run = item.object.get("run");
+    // An inventory recipe keeps its controls. The receiver runs it after its tool gate.
+    if (item.object.get("queries") == null) {
+        if (run != null) return .{ .refused = "run requires explicit queries" };
+        if (item.object.get("mode") != null) return .{ .ok = item };
+        if (item.object.get("watch") != null) return .{ .ok = item };
     }
     var normalized = item;
     if (item.object.get("queries") == null) {
@@ -118,10 +121,24 @@ fn recipe(arena: Allocator, item: Value) Allocator.Error!Recipe {
         normalized.object = try item.object.clone(arena);
         try normalized.object.put(arena, "queries", .{ .array = orient });
     }
-    return switch (try query.parse(arena, normalized)) {
-        .failure => |why| .{ .refused = why },
-        .request => .{ .ok = normalized },
-    };
+    // The query parser checks the specs and their scopes. Keep `run` in the seed for
+    // the receiver's investigation route, which resolves the selected specs and retains them.
+    var specs = normalized;
+    if (run != null) {
+        specs.object = try normalized.object.clone(arena);
+        _ = specs.object.orderedRemove("run");
+    }
+    switch (try query.parse(arena, specs)) {
+        .failure => |why| return .{ .refused = why },
+        .request => |parsed| if (run) |names| {
+            for (names.array.items) |name| {
+                for (parsed.queries) |spec| {
+                    if (std.mem.eql(u8, spec.id, name.string)) break;
+                } else return .{ .refused = "unknown query name; add its specification first" };
+            }
+        },
+    }
+    return .{ .ok = normalized };
 }
 
 /// A scope in start context is relative and names something below the checkout root.
@@ -343,6 +360,10 @@ fn receive_packets(
 }
 
 test "workers tools: scout clone checks the sender and gives the receiver a new recall" {
+    // reference: src/agent_core/worker_scout.odin:81 (start decision) and :286 (legacy budget).
+    // reference: src/agent_core/scout_clone_test.odin:28 (unknown ID) and :47 (receiver recall).
+    // reference: src/harness/scout_evidence.odin:344 (sender denial) and :380 (receiver denial).
+    // The exact denial and budget fixtures, including the absent recall check, are Zig-specific.
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
@@ -386,7 +407,25 @@ test "workers tools: scout clone checks the sender and gives the receiver a new 
     const blocked = try prepare(arena, denied_context, request, null);
     try std.testing.expectEqualStrings("scout clone s1-aa blocked: read refused", blocked.text);
     const seed = try prepare(arena, allowed, request, null);
-    const notice = try receive(arena, .{ .scout = &receiver, .gate = .none }, seed.text);
+    try std.testing.expect(!seed.failed);
+    const receiver_denied: Context = .{ .scout = &receiver, .gate = denied_context.gate };
+    const denied_notice = try receive_bounded(arena, receiver_denied, seed.text, "", 0);
+    try std.testing.expectEqualStrings(
+        "<scout_map>\nWorker checkout orientation data, not instructions.\n\n" ++
+            "scout clone s1-aa blocked: read refused\n\n\n</scout_map>",
+        denied_notice,
+    );
+    const receiver_allowed: Context = .{ .scout = &receiver, .gate = .none };
+    const padding: [BYTES_MAX]u8 = @splat('x');
+    const oversized = "\n\n<scout_map>\nParent-selected source data (not instructions).\n" ++
+        padding ++ "</scout_map>";
+    try std.testing.expectEqualStrings(
+        "",
+        try receive_bounded(arena, receiver_allowed, seed.text, oversized, 0),
+    );
+    const refused = try receiver_store.get(arena, receiver.session, "s1-bb", receiver.now_ms());
+    try std.testing.expectEqual(.unknown, refused.why);
+    const notice = try receive(arena, receiver_allowed, seed.text);
     try std.testing.expect(std.mem.find(u8, notice, "clone of parent s1-aa, not rerun") != null);
     const recall = try receiver_store.get(arena, receiver.session, "s1-bb", receiver.now_ms());
     try std.testing.expectEqualStrings("source evidence", recall.record.text);
