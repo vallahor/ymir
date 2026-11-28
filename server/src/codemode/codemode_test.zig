@@ -2834,6 +2834,37 @@ test "codemode stream on: a local function before a syntax error ran no code" {
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
+test "codemode: a mismatched delimiter names the opener" {
+    // The old headline is also pinned by src/native_eval/cm_lua_test.odin:344.
+    // no reference test: git grep -n -F 'ls "..Q}})' a0301b53d -- '*test*'
+    // lua-causes.md:63 (census-zig.tsv:758): ls "..Q}})
+    // lua-causes.md:73 (census-zig.tsv:41): ... SSH agent socket" {]=]});
+    const cases = [_]struct { source: []const u8, headline: []const u8, hint: []const u8 }{
+        .{
+            .source = "local Q='-a'\ntools.bash({command=\"ls \"..Q}})",
+            .headline = ":2: ')' expected near '}'",
+            .hint = "the '(' opened at line 2 is still open at '}' (expected ')')",
+        },
+        .{
+            .source = "tools.edit(\n{newText=[=[test \"sandbox denies the runner's SSH " ++
+                "agent socket\" {]=],);",
+            .headline = ":2: unexpected symbol near ')'",
+            .hint = "the '{' opened at line 2 is still open at ')' (expected '}')",
+        },
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    for (cases) |case| {
+        try r.go(case.source, r.opts());
+        errdefer std.debug.print("{s}\n", .{r.result.text});
+        try testing.expect(r.result.failed);
+        try testing.expect(std.mem.find(u8, r.result.text, case.headline) != null);
+        const hint = try r.arena.allocator().print("\nhint: {s}\n", .{case.hint});
+        try testing.expect(std.mem.find(u8, r.result.text, hint) != null);
+    }
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
 test "codemode: long literal hint gives the closer after a streamed effect" {
     // The reference has whole-run cases at src/native_eval/cm_lua_test.odin:352-365.
     // no reference test: git grep -n -F 'the streamed run stopped' a0301b53d -- '*test*'

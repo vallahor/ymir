@@ -3,7 +3,8 @@
 //! text, a missing ',', a closer with no opener or a bracket left open, a quoted string that a
 //! line break ends, and the operators != ! += and = of other languages. A hint is given only
 //! when its fix is proven: the script with the fix parses whole, or fails only past the line
-//! the fix ends on.
+//! the fix ends on. When a closing delimiter does not match, name the opener without guessing
+//! a fix.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -89,7 +90,7 @@ pub fn hint(arena: Allocator, src: []const u8) Allocator.Error![]const u8 {
     if (try operator_slip(&slip)) |text| return text;
     if (try comma_slip(&slip)) |text| return text;
     if (try closer_slip(&slip)) |text| return text;
-    return "";
+    return mismatched_closer(&slip);
 }
 
 /// Reads the tokens before the error's: the one before it, the last long string and the
@@ -460,6 +461,20 @@ fn closer_slip(slip: *Slip) Allocator.Error!?[]const u8 {
         },
     );
     return fixed(slip, pos, pos, with, text);
+}
+
+/// If no fix was proven, the token scan can still name a mismatched opener.
+fn mismatched_closer(slip: *const Slip) Allocator.Error![]const u8 {
+    const at = slip.at.kind;
+    if (at != ch(')') and at != ch('}') and at != ch(']')) return "";
+    const open = slip.scan.open.getLastOrNull() orelse return "";
+    if (open.kind != ch('(') and open.kind != ch('{')) return "";
+    if (closer_of(open.kind) == at) return "";
+    if (std.mem.find(u8, slip.message, "(to close ") != null) return "";
+    return slip.arena.print(
+        "the '{c}' opened at line {d} is still open at '{c}' (expected '{c}')",
+        .{ byte_of(open.kind), open.line, byte_of(at), byte_of(closer_of(open.kind)) },
+    );
 }
 
 fn closer_of(kind: Tk) Tk {
