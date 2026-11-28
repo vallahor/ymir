@@ -33,6 +33,13 @@ pub fn make(
     settings: ?*const @import("../settings/languages.zig").Table,
     client: ?*@import("../lsp/client.zig").Client,
 ) Allocator.Error!Outcome {
+    // Check before a filesystem cancellation can look like a missing root or an empty scan.
+    ctx.io.checkCancel() catch |err| switch (err) {
+        error.Canceled => {
+            ctx.io.recancel();
+            return .{ .failure = "scout cancelled" };
+        },
+    };
     const multi = request.object.get("paths") != null;
     const selected = if (multi) options.offset / controls.ROOT_STRIDE else 0;
     if (selected >= roots.len) return .{ .failure = "offset exceeds selected roots" };
