@@ -1231,3 +1231,68 @@ pub const ScoutCatalog = struct {
         return result;
     }
 };
+
+// reference: src/harness/scout_render_test.odin:113
+test "ledger scout: render bound and status" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk: tree_module.DiskTree = .{ .io = testing.io, .root = tmp.dir };
+    var find: @import("line_finder.zig").LineFinder = .{};
+    var scout: Scout = .{
+        .io = testing.io,
+        .tree = disk.tree(),
+        .finder = find.finder(),
+        .store = null,
+        .session = "",
+    };
+    var ready: followup.Ready = .{ .result = .{ .packet = .{} }, .roots = &.{}, .json = false };
+    const dispatch: LibraryRoots.Dispatch = .{ .request = .null };
+    const packet = &ready.result.packet;
+    var query_result: packet_module.QueryResult = .{ .id = "q", .op = .body, .coverage = .lsp };
+    const group = try query_result.group(arena, "a.odin");
+    const huge = try arena.alloc(u8, query.PACKET_BYTES_MAX);
+    @memset(huge, 'x');
+    try group.ranges.append(arena, .{ .path = "a.odin", .first = 1, .last = 1, .text = huge });
+    try packet.queries.append(arena, query_result);
+    const bounded = try scout.finish(arena, &dispatch, &ready, false);
+    try testing.expect(bounded.failed);
+    try testing.expect(std.mem.find(u8, bounded.text, "exceeds output bound") != null);
+
+    packet.queries.clearRetainingCapacity();
+    try packet.queries.appendSlice(arena, &.{
+        .{
+            .id = "syntax",
+            .op = .symbols,
+            .status = .unavailable,
+            .partial = true,
+            .coverage = .lsp,
+            .detail = "grammar unavailable; shared budget exhausted",
+        },
+        .{
+            .id = "budget",
+            .op = .body,
+            .status = .budget_exhausted,
+            .partial = true,
+            .coverage = .lsp,
+        },
+    });
+    const states = try scout.finish(arena, &dispatch, &ready, false);
+    for ([_][]const u8{
+        "unavailable; partial",      "grammar unavailable; shared budget exhausted",
+        "budget_exhausted; partial",
+    }) |expected| try testing.expect(std.mem.find(u8, states.text, expected) != null);
+
+    const recipe = try std.json.parseFromSliceLeaky(JsonValue, arena,
+        \\[{"id":"body","op":"body","path":"SECRET_PATH","symbol":"SECRET_SYMBOL",
+        \\ "text":"SECRET_BODY"}]
+    , .{});
+    packet.queries.clearRetainingCapacity();
+    packet.investigation = .{ .id = "scout:stored", .mode = .{ .listing = recipe.array.items } };
+    const listing = try scout.finish(arena, &dispatch, &ready, false);
+    try testing.expect(std.mem.find(u8, listing.text, "[stored; not executed]") != null);
+    try testing.expect(std.mem.find(u8, listing.text, "SECRET") == null);
+}
