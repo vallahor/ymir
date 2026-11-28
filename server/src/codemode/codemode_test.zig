@@ -1739,6 +1739,7 @@ fn gate_seam(_: ?*anyopaque, call: agent_seam.ToolCall) agent_seam.GateResult {
 }
 
 // reference: src/agent_core/codemode_test.odin:14
+// Exact refusal: src/agent_core/codemode.odin:1014.
 test "codemode reference: language selection" {
     var run: Run = .init();
     defer run.deinit();
@@ -1772,10 +1773,12 @@ test "codemode reference: language selection" {
             .name = "codemode",
             .args_json = args,
         }, &run.stop);
-        if (!result.is_error or std.mem.find(u8, result.text, "Lua only") == null) {
-            std.debug.print("language {s}: {s}\n", .{ v, result.text });
-            return error.TestUnexpectedResult;
-        }
+        errdefer std.debug.print("language {s}: {s}\n", .{ v, result.text });
+        try testing.expect(result.is_error);
+        try testing.expectEqualStrings(
+            "codemode runs Lua only: write the code in Lua",
+            result.text,
+        );
     }
 }
 
