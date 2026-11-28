@@ -1117,6 +1117,7 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
             .{read.err},
         );
         read_count += 1;
+        // Offsets and line endings belong to the whole input, not a page of its text.
         const original = read.content;
         if (original.len + extra > TEXT_MAX) {
             try big.append(arena, path);

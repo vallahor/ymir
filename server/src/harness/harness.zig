@@ -285,7 +285,16 @@ fn run_prepared(
         .read, .grep, .find, .ls => {},
     }
     var result = try switch (kind) {
-        .read => files.read(arena, context, args, structured),
+        .read => read: {
+            // Public structured raw reads start at the default page. Internal raw file
+            // reads keep their exact content; helper pages already have an offset.
+            if (structured and !options.helper and args.boolean("raw")) {
+                if (args.int("offset") == null) {
+                    try args.object.?.put(arena, "offset", .{ .integer = 1 });
+                }
+            }
+            break :read try files.read(arena, context, args, structured);
+        },
         .write => files.write(arena, context, args, structured),
         .edit => files.edit(arena, context, args, structured),
         .grep => files.grep(arena, context, args, structured, search),

@@ -4340,6 +4340,55 @@ test "codemode reference: a public read ignores the raw field" {
     );
 }
 
+// reference: src/native_eval/native_eval_test.odin:376 and src/native_eval/structured.odin:61
+test "codemode reference: a default raw page does not limit an edit" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const page_lines = @import("../harness/files.zig").READ_LINES_MAX;
+    const prefix = try arena.alloc(u8, 3 * page_lines);
+    for (0..page_lines) |index| @memcpy(prefix[index * 3 ..][0..3], "x\r\n");
+    const original = try arena.print("{s}old\r\nend", .{prefix});
+    try project.write("fixture.txt", original);
+    try project.start();
+    defer project.session.deinit();
+
+    const page = try project.run("cm-read-raw", "local r=tools.read(" ++
+        "{path='fixture.txt'},{structured=true}); " ++
+        "return table.concat({r.first,r.last,#r.lines,r.next,r.lines[1],r.lines[#r.lines]}," ++
+        "'\\n')", true);
+    try testing.expect(!page.is_error);
+    try testing.expectEqualStrings(try arena.print("1\n{d}\n{d}\n{d}\nx\nx", .{
+        page_lines, page_lines, page_lines + 1,
+    }), page.text);
+
+    const edited = try project.run("cm-edit-whole", "return edit_files{" ++
+        "paths={'fixture.txt'},steps={{find='old',with='new'}},expect=1}", true);
+    try testing.expect(!edited.is_error);
+    try testing.expectEqualStrings(
+        try arena.print("{s}new\r\nend", .{prefix}),
+        try project.read("fixture.txt"),
+    );
+}
+
+// reference: src/native_eval/native_eval_test.odin:352 and src/native_eval/structured.odin:284
+test "codemode reference: structured grep adds the enclosing definition" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("main.c", "int target(void) {\n    return 0;\n}\n");
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.run("cm-grep-outline", "local r=tools.grep(" ++
+        "{pattern='return',path='main.c',literal=true,expand='definition'}," ++
+        "{structured=true}); local it=r.items[1]; " ++
+        "return table.concat({it.symbol,it.last,it.def.name,it.def.first,it.def.last," ++
+        "r.paths[1]},'\\n')", true);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("target\n3\ntarget\n1\n3\nmain.c", result.text);
+}
+
 // reference: src/agent_core/code_outline_test.odin:47
 test "codemode reference: code_outline classifies hits and names their enclosing declarations" {
     var project: ReferenceProject = undefined;
