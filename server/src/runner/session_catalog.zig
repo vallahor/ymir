@@ -3262,9 +3262,14 @@ test "codemode helpers: blame with an empty dir reads in the working directory" 
     try testing.expectEqualStrings("blame: only-here.txt is empty", result.text);
 }
 
-const WireDetails = struct { job_result_retained_peak: usize };
+const WireDetails = struct {
+    job_result_retained_peak: usize,
+    native_scratch_capacity: usize,
+};
 
-fn wire_details(arena: std.mem.Allocator) !WireDetails {
+const WIRE_CODE = "tools.edit{path=\"a\",oldText=\"a\",newText=\"b\"}; error(\"later failure\")";
+
+fn wire_details(arena: std.mem.Allocator, code: []const u8) !WireDetails {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -3292,8 +3297,7 @@ fn wire_details(arena: std.mem.Allocator) !WireDetails {
     var tool: AgentTool = .{ .gpa = gpa, .io = io, .catalog = view.catalog() };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"tools.edit{path=\\\"a\\\",oldText=\\\"a\\\",newText=\\\"b\\\"}; " ++
-        "error(\\\"later failure\\\")\",\"language\":\"lua\"}";
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .code = code, .language = "lua" }, .{});
     _ = tools.stream(.{ .id = "c1", .name = "codemode", .args_json = args });
     const result = tools.run(
         arena,
@@ -3312,8 +3316,29 @@ test "harness codemode wire: retained result bytes" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
-    const details = try wire_details(memory.allocator());
+    const details = try wire_details(memory.allocator(), WIRE_CODE);
     try testing.expectEqual(56, details.job_result_retained_peak);
+}
+
+// reference: src/codemode/lua_json.odin:12–29
+// The reference reserves an arena. This evaluator reuses its JSON byte buffer instead.
+test "harness codemode wire: native scratch capacity" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const baseline = try wire_details(arena, "error(\"later failure\")");
+    const small = try wire_details(arena, WIRE_CODE);
+    const args = "{\"path\":\"a\",\"oldText\":\"a\",\"newText\":\"b\"}";
+    try testing.expect(small.native_scratch_capacity >= args.len);
+    const bytes = 4096;
+    const code = try arena.print("json.encode(string.rep(\"x\", {d})); error(\"later failure\")", .{
+        bytes,
+    });
+    const large = try wire_details(arena, code);
+    try testing.expect(large.native_scratch_capacity >= bytes + 2);
+    try testing.expect(large.native_scratch_capacity > small.native_scratch_capacity);
+    try testing.expect(large.native_scratch_capacity > baseline.native_scratch_capacity);
 }
 
 test "session catalog: a job argument allocation failure leaves no admitted calls" {

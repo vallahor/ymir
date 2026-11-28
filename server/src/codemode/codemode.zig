@@ -419,6 +419,8 @@ const Runner = struct {
     /// Monotonic allocation charge and its ceiling in the evaluator, not the arena capacity.
     lua_bytes: usize = 0,
     lua_bytes_max: usize = 0,
+    /// Reserved bytes of the evaluator's reusable JSON buffer.
+    native_scratch_capacity: usize = 0,
     /// Bytes charged to the Lua output limit, before report formatting.
     lua_output_bytes: u32 = 0,
     elapsed_ms: u64 = 0,
@@ -846,6 +848,10 @@ fn run_parsed(
         // The engine reports a Lua error as an error output.
         error.LuaError => unreachable,
     };
+    // The engine rejects an oversized tree before it initializes the evaluator.
+    if (parser.ast.nodes.len <= ast_module.NODES_MAX) {
+        runner.native_scratch_capacity = ev.json_buf.capacity;
+    }
     if (runner.write_failed) return error.OutOfMemory;
     const gated = try gate_end(&runner, end);
     const keep = if (kept) |k|
@@ -958,6 +964,7 @@ fn resume_run(
     try drain_handles(&runner, runner.handles.len);
     runner.lua_bytes = k.guard.used;
     runner.lua_bytes_max = k.guard.limit;
+    runner.native_scratch_capacity = k.ev.json_buf.capacity;
     runner.elapsed_ms = @intCast(@max(0, runner.clock.since(runner.clock.started_ms)));
     const end = resumed catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1220,6 +1227,7 @@ pub fn stream_run(
     };
     if (s.kept) |k| s.end.memory_bytes = k.guard.used;
     s.runner.lua_bytes = s.end.memory_bytes;
+    s.runner.native_scratch_capacity = s.end.native_scratch_capacity;
     s.runner.lua_bytes_max = engine.MEM_BOUND_FACTOR * options.mem_limit;
     s.runner.elapsed_ms = @intCast(@max(0, s.runner.clock.since(s.runner.clock.started_ms)));
     // A stop ends the source: the statements after it never came.
@@ -5492,11 +5500,12 @@ fn run_details(
     line: u32,
     open: u32,
 ) Allocator.Error![]const u8 {
-    // The codec uses the run allocator, not a dedicated scratch buffer. The job API does not
-    // expose a scheduler queue count. Zero denotes those untracked facilities.
+    // The codec keeps a growable byte buffer, not a fixed scratch arena. It does not track
+    // scratch use separately. The job API does not expose a scheduler queue count.
     return arena.print(
         "{{\"engine\":\"native\"{s},\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d}," ++
-            "\"lua_peak_bytes\":{d},\"native_scratch_capacity\":0,\"native_scratch_peak_used\":0," ++
+            "\"lua_peak_bytes\":{d},\"native_scratch_capacity\":{d}," ++
+            "\"native_scratch_peak_used\":0," ++
             "\"job_arg_retained_peak\":{d},\"job_result_retained_peak\":{d},\"queued\":0," ++
             "\"near_limits\":[{s}],\"error_line\":{d},\"open_line\":{d}}}",
         .{
@@ -5505,6 +5514,7 @@ fn run_details(
             code_bytes,
             output_bytes,
             if (runner) |r| r.lua_bytes else 0,
+            if (runner) |r| r.native_scratch_capacity else 0,
             if (runner) |r| r.job_arg_peak else 0,
             if (runner) |r| r.job_result_peak else 0,
             if (runner) |r| try near_limits(arena, r) else "",

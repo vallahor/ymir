@@ -356,6 +356,8 @@ pub const StreamEnd = struct {
     syntax_error: bool = false,
     /// Bytes charged to the engine memory guard before the run arena is destroyed.
     memory_bytes: usize = 0,
+    /// Reserved bytes of the JSON buffer before the run arena is destroyed.
+    native_scratch_capacity: usize = 0,
 };
 
 /// The check before a batch of streamed statements runs (codemode's static and pre-run checks).
@@ -452,6 +454,7 @@ pub fn run_streamed_at(
         },
         else => |x| return x,
     };
+    s.native_scratch_capacity = ev.json_buf.capacity;
     return s;
 }
 
