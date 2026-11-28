@@ -255,10 +255,15 @@ pub fn new_handle(store: *const Store, arena: Allocator, io: std.Io) Allocator.E
 
 fn by_handle(store: *Store, id: []const u8, now_ms: i64) ?*Slot {
     store.expire(now_ms);
+    const slot = store.find_handle(id) orelse return null;
+    if (now_ms - slot.record.at_ms >= REGISTRY_TTL_MS) return null;
+    return slot;
+}
+
+fn find_handle(store: *Store, id: []const u8) ?*Slot {
     if (id.len == 0) return null;
     for (&store.slots) |*slot| {
         if (!slot.used) continue;
-        if (now_ms - slot.record.at_ms >= REGISTRY_TTL_MS) continue;
         const handle = if (slot.record.investigation) |entry| entry.id else slot.record.result_id;
         if (std.mem.eql(u8, handle, id)) return slot;
     }
@@ -310,23 +315,44 @@ pub fn update_recipe(
 
 pub const Selected = union(enum) {
     targets: []const Target,
+    unavailable,
+    explicit_ids,
     expired,
     investigation,
     foreign,
     duplicate,
     unknown,
+
+    pub fn refusal_text(selection: Selected) []const u8 {
+        return switch (selection) {
+            .targets => "",
+            .unavailable => "retention unavailable",
+            .explicit_ids => "explicit target IDs required",
+            .expired => "retained result unavailable or expired",
+            .investigation => "investigation ID requires named query execution, " ++
+                "not target expansion",
+            .foreign => "retained result belongs to another session or worktree",
+            .duplicate => "duplicate target ID",
+            .unknown => "unknown target ID",
+        };
+    }
 };
 
 pub fn select_targets(
-    store: *Store,
+    retention: ?*Store,
     arena: Allocator,
     session: []const u8,
     id: []const u8,
     targets: []const []const u8,
     now_ms: i64,
 ) Allocator.Error!Selected {
-    const slot = store.by_handle(id, now_ms) orelse return .expired;
+    const store = retention orelse return .unavailable;
+    if (session.len == 0) return .unavailable;
+    if (targets.len == 0 or targets.len > TARGETS_MAX) return .explicit_ids;
+    store.expire(now_ms);
+    const slot = store.find_handle(id) orelse return .expired;
     if (slot.record.investigation != null) return .investigation;
+    if (now_ms - slot.record.at_ms >= REGISTRY_TTL_MS) return .expired;
     if (!store.owned(&slot.record, session)) return .foreign;
     const selected = try arena.alloc(Target, targets.len);
     for (targets, 0..) |requested, index| {
@@ -567,6 +593,7 @@ test "scout store: evidence-only records never evict a retained result with targ
     try std.testing.expectEqualStrings("/tree/a", selected.targets[0].path);
 }
 
+// reference: src/harness/scout_store_test.odin:8
 test "scout store: target selection checks the store, session, root, ids and expiry" {
     var store: Store = .init(std.testing.allocator, "ab".*);
     defer store.deinit();
@@ -583,34 +610,55 @@ test "scout store: target selection checks the store, session, root, ids and exp
     };
     targets[1].path = "/tree/b";
     targets[1].version = 2;
-    try test_retain(&store, arena, "scout:x:1", &targets, 0);
-    try test_retain(&other, arena, "scout:y:1", &.{test_target("scout:y:1:t1", "a")}, 0);
+    const id = try store.new_handle(arena, std.testing.io);
+    const other_id = try other.new_handle(arena, std.testing.io);
+    try std.testing.expect(!std.mem.eql(u8, id, other_id));
+    try test_retain(&store, arena, id, &targets, 0);
+    try test_retain(&other, arena, other_id, &targets, 0);
+    try std.testing.expectEqual(2, store.slots[0].record.targets.len);
     // A handle of another store is unknown here.
-    try std.testing.expect(try test_select(&store, arena, "s", "scout:y:1", "scout:y:1:t1", 0) ==
+    try std.testing.expect(try test_select(&store, arena, "s", other_id, "scout:x:1:t1", 0) ==
         .expired);
-    const got = try test_select(&store, arena, "s", "scout:x:1", "scout:x:1:t1", 0);
+    const got = try test_select(&store, arena, "s", id, "scout:x:1:t1", 0);
     try std.testing.expect(got == .targets);
     try std.testing.expectEqual(1, got.targets.len);
     try std.testing.expectEqualStrings("selected a", got.targets[0].recipe_json);
     try std.testing.expectEqual(1, got.targets[0].version);
-    try std.testing.expect(try test_select(&store, arena, "o", "scout:x:1", "scout:x:1:t1", 0) ==
+    try std.testing.expect(try test_select(&store, arena, "o", id, "scout:x:1:t1", 0) ==
         .foreign);
     store.root = "/other";
-    try std.testing.expect(try test_select(&store, arena, "s", "scout:x:1", "scout:x:1:t1", 0) ==
+    try std.testing.expect(try test_select(&store, arena, "s", id, "scout:x:1:t1", 0) ==
         .foreign);
     store.root = "/tree";
-    try std.testing.expect(try test_select(&store, arena, "s", "scout:x:1", "unknown", 0) ==
+    try std.testing.expect(try test_select(&store, arena, "s", id, "unknown", 0) ==
         .unknown);
     const twice: []const []const u8 = &.{ "scout:x:1:t1", "scout:x:1:t1" };
-    try std.testing.expect(try store.select_targets(arena, "s", "scout:x:1", twice, 0) ==
+    try std.testing.expect(try store.select_targets(arena, "s", id, twice, 0) ==
         .duplicate);
     try std.testing.expect(try test_select(&store, arena, "s", "", "scout:x:1:t1", 0) == .expired);
-    // The last moment before the TTL still selects; the TTL itself expires.
+    const empty = try store.select_targets(arena, "s", id, &.{}, 0);
+    try std.testing.expect(empty != .targets);
+    try std.testing.expectEqualStrings("explicit target IDs required", empty.refusal_text());
+    const many: [TARGETS_MAX + 1][]const u8 = @splat(targets[0].id);
+    const excess = try store.select_targets(arena, "s", id, &many, 0);
+    try std.testing.expectEqualStrings("explicit target IDs required", excess.refusal_text());
+    const no_session = try store.select_targets(arena, "", id, &.{}, 0);
+    try std.testing.expectEqualStrings("retention unavailable", no_session.refusal_text());
+    const no_store = try Store.select_targets(null, arena, "s", id, &.{}, 0);
+    try std.testing.expectEqualStrings("retention unavailable", no_store.refusal_text());
+    // Bounds come before lookup, ownership and expiry.
     const ttl = REGISTRY_TTL_MS;
-    const last = try test_select(&store, arena, "s", "scout:x:1", "scout:x:1:t1", ttl - 1);
+    const missing = try store.select_targets(arena, "o", "missing", &.{}, ttl);
+    try std.testing.expectEqualStrings("explicit target IDs required", missing.refusal_text());
+    const foreign = try store.select_targets(arena, "o", id, &.{}, 0);
+    try std.testing.expectEqualStrings("explicit target IDs required", foreign.refusal_text());
+    try std.testing.expect(store.slots[0].used);
+    // The last moment before the TTL still selects; the TTL itself expires.
+    const last = try test_select(&store, arena, "s", id, "scout:x:1:t1", ttl - 1);
     try std.testing.expect(last == .targets);
-    const expired = try test_select(&store, arena, "s", "scout:x:1", "scout:x:1:t1", ttl);
+    const expired = try test_select(&store, arena, "s", id, "scout:x:1:t1", ttl);
     try std.testing.expect(expired == .expired);
+    try std.testing.expect(!store.slots[0].used);
     // The returned copy stays valid after the record expires.
     try std.testing.expectEqualStrings("selected a", got.targets[0].recipe_json);
 }

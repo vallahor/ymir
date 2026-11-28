@@ -4282,3 +4282,353 @@ test "scout reference: render the symbol screenshot" {
         "\",targets={\"" ++ target_id ++ "\"},op=\"body\"},view=\"full\"}\n";
     try testing.expectEqualStrings(expected, actual);
 }
+
+fn reference_deny_blocked(
+    _: *anyopaque,
+    _: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    return if (std.mem.endsWith(u8, path, "blocked")) "DENIED" else "";
+}
+
+// reference: src/harness/scout_scopes_test.odin:39
+test "ledger scout: scope admission and stop" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{});
+    defer fixture.deinit();
+    fixture.scout.read_scope = .{ .context = &fixture, .check = reference_deny_blocked };
+    const refused = try fixture.scout.call(arena, "{\"paths\":[\"missing\",\"blocked\"]}", false);
+    try testing.expect(refused.failed);
+    try expect_contains(refused.text, "DENIED");
+    const stopped = try fixture.scout.call(arena,
+        \\{"paths":["missing","also-missing"],"watch":false}
+    , false);
+    try testing.expect(!stopped.failed);
+    try testing.expectEqual(0, fixture.memory.attempts);
+    for ([_][]const u8{
+        "{\"path\":\"src\",\"paths\":[\"src\"]}",
+        "{\"paths\":[]}",
+        "{\"paths\":[1]}",
+        "{\"paths\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}",
+    }) |request| {
+        try testing.expect((try fixture.scout.call(arena, request, false)).failed);
+    }
+}
+
+// reference: src/harness/scout_scopes_test.odin:84
+test "ledger scout: inventory truncation cannot resume" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var memory: MemoryTree = .{ .files = &.{
+        .{ .path = "a", .data = "data" },
+        .{ .path = "b", .data = "data" },
+        .{ .path = "c", .data = "data" },
+    } };
+    const inventory = @import("inventory_external.zig");
+    const first = try inventory.page(arena, memory.tree(), ".", ".", .{ .limit = 1 }, 2, 2048);
+    try testing.expect(first == .page);
+    try testing.expect(first.page.scan_partial and !first.page.more);
+    try expect_contains(first.page.coverage, "omitted entries unknown");
+    const resumed = try inventory.page(arena, memory.tree(), ".", ".", .{
+        .limit = 1,
+        .offset = 1,
+    }, 2, 2048);
+    try testing.expect(resumed == .failure);
+    try expect_contains(resumed.failure, "cannot resume");
+}
+
+// reference: src/harness/scout_render_test.odin:95
+test "ledger scout: render evidence and paths" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var packet: packet_module.Packet = .{ .retention = .{ .available = .{
+        .result_id = "scout:exact",
+        .targets = &.{
+            .{
+                .id = "scout:exact:t1",
+                .path = "src/a.odin",
+                .name = "alpha",
+                .first = 2,
+                .last = 3,
+                .version = 0,
+                .body = .present,
+            },
+            .{
+                .id = "scout:exact:t2",
+                .path = "unselected.odin",
+                .name = "other",
+                .first = 1,
+                .last = 4,
+                .version = 0,
+                .body = .present,
+            },
+        },
+    } } };
+    var body: packet_module.QueryResult = .{ .id = "body", .op = .body };
+    const source = try body.group(arena, "src/a.odin");
+    try source.symbols.append(arena, .{
+        .path = source.path,
+        .name = "alpha",
+        .kind = .function,
+        .first = 2,
+        .last = 3,
+    });
+    try source.ranges.append(arena, .{
+        .path = source.path,
+        .name = "alpha",
+        .first = 2,
+        .last = 3,
+        .text = "alpha :: proc() {\n\treturn\n}",
+    });
+    var calls: packet_module.QueryResult = .{ .id = "calls", .op = .occurrences };
+    const hits = try calls.group(arena, "/external/a.odin");
+    try hits.ranges.append(arena, .{
+        .path = hits.path,
+        .first = 9,
+        .last = 9,
+        .text = "  alpha() // verbatim",
+    });
+    try packet.queries.appendSlice(arena, &.{ body, calls });
+    const actual = try render.render(arena, &packet, .null, "/work");
+    for ([_][]const u8{
+        "src/a.odin",
+        "/external/a.odin",
+        "function alpha:2-3",
+        "```\n2: alpha :: proc() {\n3: \treturn\n4: }\n```\n",
+        "\"/external/a.odin\"[1]{line,text:raw}:\n    9,alpha() // verbatim",
+    }) |expected| try expect_contains(actual, expected);
+    for ([_][]const u8{
+        "Range:", "target_id", "unselected", "Text omitted", "/work/", "Usage:", "Coverage:",
+    }) |absent| try testing.expect(!has_text(actual, absent));
+    try testing.expectEqual(1, std.mem.count(u8, actual, "alpha :: proc()"));
+    try testing.expectEqual(1, std.mem.count(u8, actual, ":2-3"));
+
+    source.path = "a.odin";
+    source.symbols.items[0].path = source.path;
+    source.symbols.items[0].last = 9;
+    source.ranges.items[0].path = source.path;
+    source.ranges.items[0].last = 4;
+    source.ranges.items[0].text = "partial body";
+    packet.retention = .none;
+    packet.queries.items.len = 1;
+    const truncated = try render.render(arena, &packet, .null, "");
+    try expect_contains(truncated, "Body truncated at line 4.");
+    try testing.expectEqual(1, std.mem.count(u8, truncated, "alpha:"));
+    try testing.expectEqual(1, std.mem.count(u8, truncated, "partial body"));
+
+    packet.queries.clearRetainingCapacity();
+    var files: packet_module.QueryResult = .{ .id = "q", .op = .files };
+    _ = try files.group(arena, "/work-other/a.odin");
+    try packet.queries.append(arena, files);
+    try expect_contains(try render.render(arena, &packet, .null, "/work"), "/work-other/a.odin");
+}
+
+// reference: src/harness/scout_evidence_test.odin:131
+test "ledger scout: expired evidence handles" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files: []const File = &.{.{
+        .path = "src/a.odin",
+        .data = "package a\nalpha :: proc() -> int {return 7}\n",
+    }};
+    var fixture: Fixture = undefined;
+    fixture.init(files);
+    defer fixture.deinit();
+    fixture.scout.session = "evidence";
+    const first = try fixture.scout.call(arena,
+        \\{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"alpha"}]}
+    , false);
+    try testing.expect(!first.failed);
+    try expect_contains(first.text, "expand={result_id=\"scout:");
+    try testing.expect(!has_text(first.text, "result_id: "));
+    const short = "s1-ab";
+    try expect_contains(first.text, "Evidence " ++ short);
+    const args = "{\"recall\":\"" ++ short ++ "\"}";
+    const live = try fixture.scout.call(arena, args, false);
+    try testing.expect(!live.failed and !has_text(live.text, "Expired"));
+    for (&fixture.store.slots) |*slot| {
+        if (slot.used and std.mem.eql(u8, slot.record.short, short)) {
+            slot.record.at_ms -= 16 * 60 * 1000;
+        }
+    }
+    const rerun = "rerun for live ones: " ++
+        "tools.scout{path=\"src\",queries={{id=\"s\",op=\"symbols\",symbol=\"alpha\"}}}";
+    const old = try fixture.scout.call(arena, args, false);
+    try testing.expect(!old.failed);
+    try expect_contains(old.text, "Expired: ");
+    try expect_contains(old.text, rerun);
+    const seed = try fixture.store.get(arena, "evidence", short, fixture.scout.now_ms());
+    try testing.expectEqual(Store.Why.found, seed.why);
+    var worker: Fixture = undefined;
+    worker.init(files);
+    defer worker.deinit();
+    worker.scout.session = "worker";
+    var received: std.Io.Writer.Allocating = .init(arena);
+    try worker.scout.receive_clone(&received.writer, arena, seed.record, null);
+    try expect_contains(received.written(), "Expired: ");
+    try expect_contains(received.written(), rerun);
+}
+
+// reference: src/harness/scout_render_test.odin:151
+test "ledger scout: render partial syntax once" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var packet: packet_module.Packet = .{ .partial = true };
+    try packet.queries.appendSlice(arena, &.{
+        .{ .id = "sw", .op = .symbols, .status = .no_match, .partial = true, .incomplete = true },
+        .{
+            .id = "sb",
+            .op = .body,
+            .status = .unresolved,
+            .partial = true,
+            .coverage = .unresolved,
+        },
+        .{
+            .id = "s2",
+            .op = .occurrences,
+            .status = .budget_exhausted,
+            .partial = true,
+            .coverage = .text,
+            .incomplete = true,
+        },
+    });
+    const expected = "Partial: incomplete symbols/occurrences scan; narrow path and rerun. " ++
+        "Missing results do not prove absence.\n" ++
+        "sw (symbols): no_match; partial; inconclusive\n" ++
+        "sb (body): unresolved; partial\n" ++
+        "  dependency has no resolved targets; inspect its status and partial coverage\n" ++
+        "s2 (occurrences): budget_exhausted; partial\n";
+    try testing.expectEqualStrings(expected, try render.render(arena, &packet, .null, ""));
+    const exact = try packet_module.details(arena, &packet, null);
+    try testing.expectEqual(2, std.mem.count(u8, exact, "no_match is not proof of absence"));
+}
+
+// reference: src/harness/scout_query_semantic_test.odin:10
+test "ledger scout: semantic root seed and page" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "first/a.odin", .data = "package fixture\nalpha :: proc() {}\n" },
+        .{
+            .path = "first/use.odin",
+            .data = "package fixture\nuse :: proc() { alpha(); alpha() }\n",
+        },
+        .{ .path = "second/b.odin", .data = "package fixture\nbeta :: proc() {}\n" },
+    });
+    defer fixture.deinit();
+    for (0..2) |offset| {
+        const first: u32 = @intCast(offset + 2);
+        var fake: FakeSemantic = .{ .answers = &.{.{
+            .status = .confirmed,
+            .detail = "semantic fixture page",
+            .rows = &.{.{ .path = "first/use.odin", .first = first, .last = first }},
+            .partial = offset == 0,
+            .more = offset == 0,
+            .next = if (offset == 0) 1 else 0,
+        }} };
+        fixture.scout.semantic = fake.semantic();
+        const args = try arena.print(
+            "{{\"json\":true,\"paths\":[\"first\",\"second\"],\"queries\":[{{\"id\":\"r\"," ++
+                "\"op\":\"references\",\"path\":\"first/a.odin\",\"symbol\":\"alpha\"," ++
+                "\"offset\":{d},\"limit\":1}}]}}",
+            .{offset},
+        );
+        const reply = try fixture.scout.call(arena, args, false);
+        try testing.expect(!reply.failed);
+        try testing.expectEqual(1, fake.asked);
+        const question = fake.questions[0];
+        try testing.expect(@hasField(query.SemanticQuestion, "root"));
+        if (@hasField(query.SemanticQuestion, "root")) {
+            try testing.expectEqualStrings("first", question.root);
+        }
+        try testing.expectEqualStrings("first/a.odin", question.path);
+        try testing.expectEqual(2, question.line);
+        try testing.expectEqual(query.Relation.references, question.relation);
+        const page = try object(arena, reply.text);
+        const row = (try reference_field(page, "queries", .array)).array.items[0];
+        try testing.expectEqualStrings("confirmed", (try packet_field(row, "status")).string);
+        try testing.expectEqual(offset == 0, (try packet_field(row, "more")).bool);
+        const groups = (try packet_field(row, "groups")).array.items;
+        var found = false;
+        for (groups) |group| {
+            const path = (try packet_field(group, "path")).string;
+            if (!std.mem.endsWith(u8, path, "use.odin")) continue;
+            const spans = (try packet_field(group, "ranges")).array.items;
+            try testing.expectEqual(1, spans.len);
+            try testing.expectEqual(first, (try packet_field(spans[0], "first")).integer);
+            found = true;
+        }
+        try testing.expect(found);
+    }
+}
+
+// reference: src/harness/scout_scopes_test.odin:9
+test "ledger scout: inventory and cursor" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var host = testing.tmpDir(.{});
+    defer host.cleanup();
+    var external = testing.tmpDir(.{});
+    defer external.cleanup();
+    try host.dir.createDirPath(io, "src");
+    try host.dir.writeFile(io, .{ .sub_path = "src/a.py", .data = "def alpha():\n    pass\n" });
+    try host.dir.writeFile(io, .{ .sub_path = "src/b.py", .data = "def beta():\n    pass\n" });
+    const files: []const File = &.{
+        .{ .path = "credentials.json", .data = "NEVER_EMIT_SECRET" },
+        .{ .path = "session.db", .data = "NEVER_EMIT_DATABASE" },
+        .{ .path = ".env", .data = "NEVER_EMIT_ENV" },
+        .{ .path = ".ignore", .data = "ignored.txt\n" },
+        .{ .path = "ignored.txt", .data = "NEVER_EMIT_IGNORED" },
+    };
+    for (files) |file| {
+        try external.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    }
+    try external.dir.symLink(io, "credentials.json", "link", .{});
+    const outside = try external.dir.realPathFileAlloc(io, ".", arena);
+    const pins: []const tree_module.Pin = &.{.{ .prefix = outside, .dir = external.dir }};
+    var disk: tree_module.DiskTree = .{ .io = io, .root = host.dir, .pins = pins };
+    var fixture: Fixture = undefined;
+    fixture.init(&.{});
+    defer fixture.deinit();
+    fixture.scout.tree = disk.tree();
+    var grant: Denied = .{ .path = "/not-this-source" };
+    fixture.scout.read_scope = .{ .context = &grant, .check = deny };
+    var args = try arena.print(
+        "{{\"paths\":[\"src\",{f}],\"limit\":1,\"json\":true}}",
+        .{std.json.fmt(outside, .{})},
+    );
+    for ([_][]const u8{ "a.py", "b.py" }, 0..) |name, turn| {
+        const reply = try fixture.scout.call(arena, args, false);
+        errdefer std.debug.print("Inventory reply: {s}\n", .{reply.text});
+        try testing.expect(!reply.failed);
+        try expect_contains(reply.text, "credentials.json");
+        try expect_contains(reply.text, "session.db");
+        for ([_][]const u8{ "NEVER_EMIT", "ignored.txt", "\"path\":\"link\"" }) |absent| {
+            try testing.expect(!has_text(reply.text, absent));
+        }
+        const page = try object(arena, reply.text);
+        const items = (try reference_field(page, "items", .array)).array.items;
+        try testing.expect(items.len > 0);
+        try testing.expectEqualStrings(name, (try packet_field(items[0], "path")).string);
+        if (turn == 0) {
+            const next = try std.json.Stringify.valueAlloc(arena, page.get("next"), .{});
+            args = try arena.print("{s},\"json\":true}}", .{next[0 .. next.len - 1]});
+        }
+    }
+    const single = try fixture.scout.call(arena, try arena.print(
+        "{{\"path\":\"{s}/credentials.json\"}}",
+        .{outside},
+    ), false);
+    try testing.expect(!single.failed and !has_text(single.text, "NEVER_EMIT"));
+}
