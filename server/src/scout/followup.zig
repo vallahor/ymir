@@ -376,16 +376,19 @@ pub fn expand(context: *const Context, arena: Allocator, request: Value) Allocat
     };
     if (try blocked_source(arena, context.tree, roots)) |reason| return .{ .failure = reason };
     const handle = string_of(get(expansion, "result_id")) orelse "";
-    const unavailable = Outcome{ .failure = "retention unavailable; rerun scout discovery" };
-    const store = context.store orelse return unavailable;
-    if (context.session.len == 0) return unavailable;
-    const targets = switch (try store.select_targets(arena, context.session, handle, ids[0..values.len], context.now())) {
+    const selection = try Store.select_targets(
+        context.store,
+        arena,
+        context.session,
+        handle,
+        ids[0..values.len],
+        context.now(),
+    );
+    const targets = switch (selection) {
         .targets => |selected| selected,
-        .expired => return .{ .failure = "retained result unavailable or expired; rerun scout discovery" },
-        .investigation => return .{ .failure = "investigation ID requires named query execution, not target expansion; rerun scout discovery" },
-        .foreign => return .{ .failure = "retained result belongs to another session or worktree; rerun scout discovery" },
-        .duplicate => return .{ .failure = "duplicate target ID; rerun scout discovery" },
-        .unknown => return .{ .failure = "unknown target ID; rerun scout discovery" },
+        else => return .{ .failure = try arena.print("{s}; rerun scout discovery", .{
+            selection.refusal_text(),
+        }) },
     };
     const parsed: query.Request = .{ .roots = roots, .queries = &.{}, .view = view, .json = flag(raw) };
     return run_expansion(context, arena, .{
