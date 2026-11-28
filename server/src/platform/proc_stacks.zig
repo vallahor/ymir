@@ -62,7 +62,15 @@ pub fn hang_stack(arena: std.mem.Allocator, io: Io, root: i32) error{OutOfMemory
     const buffer = try arena.alloc(Entry, ENTRIES_MAX);
     const entries = buffer[0..list(io, buffer)];
     const found = try deepest(arena, entries, root) orelse return "";
-    return stack_text(arena, io, found.pid, found.name);
+    var effects: StackEffects = .{};
+    return (try stack_text(
+        arena,
+        io,
+        .{ .diagnostic = found.pid },
+        found.name,
+        StackEffects,
+        &effects,
+    )) orelse "";
 }
 
 /// The deepest live descendant of `root` in `entries` (root when it has none; null when root
@@ -106,6 +114,88 @@ pub fn own_pid() i32 {
 }
 
 extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
+extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
+
+pub const Identity = struct {
+    pid: i32,
+    group: i32,
+    session: i32,
+    start: u64,
+};
+
+/// Read the group and session only while the process with this start time is live.
+pub fn identify(io: Io, pid: i32) ?Identity {
+    if (pid <= 1) return null;
+    const before = lifeline.identify(io, pid) orelse return null;
+    const group = group_of(pid);
+    const session = getsid(pid);
+    const after = lifeline.identify(io, pid) orelse return null;
+    if (before.start != after.start or after.start == 0) return null;
+    if (group <= 1 or session <= 1) return null;
+    return .{ .pid = pid, .group = group, .session = session, .start = after.start };
+}
+
+extern "c" fn proc_listpids(u32, u32, *anyopaque, c_int) c_int;
+const PROC_PGRP_ONLY = 2;
+const GROUP_MEMBERS_MAX = 64;
+
+/// A bounded snapshot of identities, independent of the number used for group cleanup.
+pub const GroupMembers = struct {
+    identities: [GROUP_MEMBERS_MAX]Identity = undefined,
+    count: u32 = 0,
+
+    pub fn contains(members: *const GroupMembers, identity: Identity) bool {
+        for (members.identities[0..members.count]) |member| {
+            if (std.meta.eql(member, identity)) return true;
+        }
+        return false;
+    }
+
+    fn collect(members: *GroupMembers, io: Io, pid: i32, group: i32, session: i32) bool {
+        const member = identify(io, pid) orelse return true;
+        if (member.group != group or member.session != session) return true;
+        if (members.count == GROUP_MEMBERS_MAX) return false;
+        members.identities[members.count] = member;
+        members.count += 1;
+        return true;
+    }
+};
+
+/// Take the snapshot while the caller holds the session leader's wait right. Even if the
+/// pooled command's group number has already been reused, it cannot name a foreign session.
+pub fn group_members(io: Io, group: i32, session: i32) GroupMembers {
+    if (group <= 1 or session <= 1) return .{};
+    var result: GroupMembers = .{};
+    switch (builtin.os.tag) {
+        .macos => {
+            var pids: [GROUP_MEMBERS_MAX + 1]i32 = undefined;
+            const bytes = proc_listpids(
+                PROC_PGRP_ONLY,
+                @intCast(group),
+                &pids,
+                @sizeOf(@TypeOf(pids)),
+            );
+            if (bytes <= 0 or bytes >= @sizeOf(@TypeOf(pids))) return .{};
+            for (pids[0..@divTrunc(@as(usize, @intCast(bytes)), @sizeOf(i32))]) |pid| {
+                if (!result.collect(io, pid, group, session)) return .{};
+            }
+        },
+        .linux => {
+            var dir = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return .{};
+            defer dir.close(io);
+            var entries = dir.iterate();
+            for (0..PROC_ENTRIES_MAX) |_| {
+                const item = (entries.next(io) catch return .{}) orelse return result;
+                const pid = std.fmt.parseInt(i32, item.name, 10) catch continue;
+                if (group_of(pid) != group) continue;
+                if (!result.collect(io, pid, group, session)) return .{};
+            }
+            return .{};
+        },
+        else => return .{},
+    }
+    return result;
+}
 
 /// The process group of the live process `pid`; 0 when it is gone or no process groups exist.
 pub fn group_of(pid: i32) i32 {
@@ -221,41 +311,96 @@ fn stat_entry(pid: i32, text: []const u8) ?Entry {
     return .init(pid, ppid, text[open + 1 .. close]);
 }
 
-/// The stack of `pid` as text: "stack of NAME (pid N, via TOOL):", then each thread with its
-/// top STACK_FRAMES frames, cut near STACK_MAX bytes. "" when no tool can read it.
-pub fn stack_text(
+/// Sample an admitted process. Null means the process changed or stopped.
+pub fn stack_owned(
     arena: std.mem.Allocator,
     io: Io,
-    pid: i32,
+    target: Identity,
+    comptime Effects: type,
+    effects: *Effects,
+) error{OutOfMemory}!?[]const u8 {
+    const name = try effects.read_name(arena, io, target.pid);
+    const admitted: StackTarget = .{ .admitted = target };
+    const stack = (try stack_text(arena, io, admitted, name, Effects, effects)) orelse return null;
+    // The tools use a PID, not a checked handle. Discard the output if identity changed.
+    const after = effects.read_identity(io, target.pid) orelse return null;
+    return if (std.meta.eql(target, after)) stack else null;
+}
+
+pub const StackEffects = struct {
+    fn read_identity(_: *StackEffects, io: Io, pid: i32) ?Identity {
+        return identify(io, pid);
+    }
+
+    fn read_name(
+        _: *StackEffects,
+        arena: std.mem.Allocator,
+        io: Io,
+        pid: i32,
+    ) error{OutOfMemory}![]const u8 {
+        return name_of(arena, io, pid);
+    }
+
+    fn run(
+        _: *StackEffects,
+        arena: std.mem.Allocator,
+        io: Io,
+        argv: []const []const u8,
+    ) error{OutOfMemory}![]const u8 {
+        return run_tool(arena, io, argv);
+    }
+};
+
+const StackTarget = union(enum) {
+    admitted: Identity,
+    diagnostic: i32,
+};
+
+/// The stack of `target` as text: "stack of NAME (pid N, via TOOL):", then each thread with its
+/// top STACK_FRAMES frames, cut near STACK_MAX bytes. "" when no tool can read it.
+fn stack_text(
+    arena: std.mem.Allocator,
+    io: Io,
+    target: StackTarget,
     name: []const u8,
-) error{OutOfMemory}![]const u8 {
+    comptime Effects: type,
+    effects: *Effects,
+) error{OutOfMemory}!?[]const u8 {
+    const pid = switch (target) {
+        .admitted => |identity| identity.pid,
+        .diagnostic => |pid| pid,
+    };
     if (pid <= 1) return "";
     var pid_buffer: [16]u8 = undefined;
     const pid_text = std.mem.print(&pid_buffer, "{d}", .{pid}) catch unreachable;
     var body: []const u8 = "";
     var tool: Tool = .sample;
     if (std.ascii.findIgnoreCase(name, "python") != null) {
-        body = try thread_frames(arena, try run_tool(arena, io, &.{
+        const output = (try read_tool(arena, io, target, Effects, effects, &.{
             "py-spy", "dump", "--pid", pid_text,
-        }));
+        })) orelse return null;
+        body = try thread_frames(arena, output);
         tool = .@"py-spy";
     }
     if (body.len == 0) switch (builtin.os.tag) {
         .macos => {
-            body = try sample_frames(arena, try run_tool(arena, io, &.{
+            const output = (try read_tool(arena, io, target, Effects, effects, &.{
                 "/usr/bin/sample", pid_text, "1", "-file", "/dev/stdout",
-            }));
+            })) orelse return null;
+            body = try sample_frames(arena, output);
             tool = .sample;
         },
         .linux => {
-            body = try thread_frames(arena, try run_tool(arena, io, &.{
+            const output = (try read_tool(arena, io, target, Effects, effects, &.{
                 "eu-stack", "-p", pid_text,
-            }));
+            })) orelse return null;
+            body = try thread_frames(arena, output);
             tool = .@"eu-stack";
             if (body.len == 0) {
-                body = try thread_frames(arena, try run_tool(arena, io, &.{
+                const fallback = (try read_tool(arena, io, target, Effects, effects, &.{
                     "gdb", "-p", pid_text, "-batch", "-nx", "-ex", "thread apply all bt",
-                }));
+                })) orelse return null;
+                body = try thread_frames(arena, fallback);
                 tool = .gdb;
             }
         },
@@ -270,7 +415,24 @@ pub fn stack_text(
     });
     if (text.len <= STACK_MAX) return text;
     const cut = std.mem.findScalarLast(u8, text[0 .. STACK_MAX - 16], '\n') orelse 0;
-    return arena.print("{s}\n… (cut at {d} B)\n", .{ text[0..cut], STACK_MAX });
+    return try arena.print("{s}\n… (cut at {d} B)\n", .{ text[0..cut], STACK_MAX });
+}
+
+fn read_tool(
+    arena: std.mem.Allocator,
+    io: Io,
+    target: StackTarget,
+    comptime Effects: type,
+    effects: *Effects,
+    argv: []const []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    // Check before every attempt, not just before the first tool in the fallback chain.
+    if (target == .admitted) {
+        const expected = target.admitted;
+        const current = effects.read_identity(io, expected.pid) orelse return null;
+        if (!std.meta.eql(expected, current)) return null;
+    }
+    return try effects.run(arena, io, argv);
 }
 
 /// The stdout of `argv`; "" when it does not start or does not end in time.

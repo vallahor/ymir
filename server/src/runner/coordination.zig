@@ -8,6 +8,7 @@ const Coordination = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const catalog_module = @import("../codemode/catalog.zig");
 const helpers_module = @import("../codemode/helpers.zig");
 const clock_module = @import("../clock.zig");
@@ -544,12 +545,46 @@ fn coordination_of(context: *anyopaque) *Coordination {
     return @ptrCast(@alignCast(context));
 }
 
-/// proc_stack: the stack of a live process that descends from this one, or that is in the
-/// group of a running background job (`Procs.owns`).
+fn stack_refused(arena: Allocator, pid: i64) Allocator.Error!catalog_module.Result {
+    return refused(arena, "stacks: pid {d} is not a running process this agent started", .{pid});
+}
+
+const LiveStack = struct {
+    fn identify(_: *LiveStack, io: Io, pid: i32) ?proc_stacks.Identity {
+        return proc_stacks.identify(io, pid);
+    }
+
+    fn descends(_: *LiveStack, arena: Allocator, io: Io, pid: i32) Allocator.Error!bool {
+        return proc_stacks.descends_from(arena, io, pid, proc_stacks.own_pid());
+    }
+
+    fn sample(
+        _: *LiveStack,
+        arena: Allocator,
+        io: Io,
+        target: proc_stacks.Identity,
+    ) Allocator.Error!?[]const u8 {
+        var effects: proc_stacks.StackEffects = .{};
+        return proc_stacks.stack_owned(arena, io, target, proc_stacks.StackEffects, &effects);
+    }
+};
+
 fn proc_stack(
     coordination: *Coordination,
     arena: Allocator,
     input: std.json.Value,
+) Allocator.Error!catalog_module.Result {
+    var source: LiveStack = .{};
+    return coordination.proc_stack_with(arena, input, LiveStack, &source);
+}
+
+/// Admit the process before asking the source to sample it.
+fn proc_stack_with(
+    coordination: *Coordination,
+    arena: Allocator,
+    input: std.json.Value,
+    comptime Source: type,
+    source: *Source,
 ) Allocator.Error!catalog_module.Result {
     const given = input.object.get("pid") orelse std.json.Value.null;
     const pid: i64 = switch (given) {
@@ -562,15 +597,10 @@ fn proc_stack(
     };
     const process = std.math.cast(i32, pid) orelse 0;
     const io = coordination.io;
-    const job_member = if (coordination.shells) |shells| shells.owns(process) else false;
-    const own = proc_stacks.own_pid();
-    if (!job_member and !try proc_stacks.descends_from(arena, io, process, own)) {
-        return refused(arena, "stacks: pid {d} is not a running process this agent started", .{
-            pid,
-        });
-    }
-    const name = try proc_stacks.name_of(arena, io, process);
-    const text = try proc_stacks.stack_text(arena, io, process, name);
+    const identity = source.identify(io, process) orelse return stack_refused(arena, pid);
+    const job_member = if (coordination.shells) |shells| shells.owns_process(identity) else false;
+    if (!job_member and !try source.descends(arena, io, process)) return stack_refused(arena, pid);
+    const text = (try source.sample(arena, io, identity)) orelse return stack_refused(arena, pid);
     if (text.len == 0) return .{ .text = try arena.print(
         "stacks: no stack for pid {d} (no tool could read it: macOS sample; Linux eu-stack " ++
             "or gdb; Python py-spy)",
@@ -4593,6 +4623,219 @@ test "runner coordination: wait{} keeps the wait for the turn's end; a running j
     try testing.expectEqual(run_module.WaitKind.worker, last.kind);
     try testing.expectEqualStrings("yw_c", last.arg);
     try testing.expectEqual(@as(i64, 0), last.until_ms);
+}
+
+const StackEffectFixture = struct {
+    change: Change,
+    samples: u32 = 0,
+    identity: proc_stacks.Identity = .{ .pid = 4242, .group = 42, .session = 20, .start = 10 },
+
+    const Change = enum { none, with_output, without_output };
+    const refusal = "stacks: pid 4242 is not a running process this agent started";
+
+    pub fn read_identity(fixture: *StackEffectFixture, _: Io, pid: i32) ?proc_stacks.Identity {
+        return if (fixture.identity.pid == pid) fixture.identity else null;
+    }
+
+    const identify = read_identity;
+
+    fn descends(fixture: *StackEffectFixture, _: Allocator, _: Io, pid: i32) Allocator.Error!bool {
+        return fixture.identity.pid == pid;
+    }
+
+    pub fn read_name(
+        _: *StackEffectFixture,
+        _: Allocator,
+        _: Io,
+        _: i32,
+    ) Allocator.Error![]const u8 {
+        return "python3";
+    }
+
+    pub fn run(
+        fixture: *StackEffectFixture,
+        _: Allocator,
+        _: Io,
+        _: []const []const u8,
+    ) Allocator.Error![]const u8 {
+        fixture.samples += 1;
+        if (fixture.change != .none) fixture.identity.start = 11;
+        if (fixture.change == .without_output) return "";
+        return "Thread 1 (idle):\n    fixture_frame (fixture.py:1)\n";
+    }
+
+    fn sample(
+        fixture: *StackEffectFixture,
+        arena: Allocator,
+        io: Io,
+        identity: proc_stacks.Identity,
+    ) Allocator.Error!?[]const u8 {
+        return proc_stacks.stack_owned(arena, io, identity, StackEffectFixture, fixture);
+    }
+
+    fn expect_stack(change: Change, refusal_expected: bool, text: []const u8) !void {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        var clock: clock_module.FakeClock = .{};
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{ .id = "yw_stack", .session = "s_1", .cwd = "/p", .role = .worker },
+        });
+        defer coordination.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var fixture: StackEffectFixture = .{ .change = change };
+        var input: std.json.ObjectMap = .empty;
+        try input.put(arena, "pid", .{ .integer = fixture.identity.pid });
+        const result = try coordination.proc_stack_with(
+            arena,
+            .{ .object = input },
+            StackEffectFixture,
+            &fixture,
+        );
+        try testing.expectEqual(refusal_expected, result.failed);
+        try testing.expectEqualStrings(text, result.text);
+        try testing.expectEqual(1, fixture.samples);
+    }
+};
+
+// no reference test: git_state_test.odin and stacks_test.odin do not check PID replacement.
+test "runner coordination: H275 stack refuses replacement after sampling" {
+    try StackEffectFixture.expect_stack(
+        .none,
+        false,
+        "stack of python3 (pid 4242, via py-spy):\nThread 1 (idle):\n" ++
+            "  fixture_frame (fixture.py:1)\n",
+    );
+    try StackEffectFixture.expect_stack(.with_output, true, StackEffectFixture.refusal);
+}
+
+// no reference test: git_state_test.odin and stacks_test.odin do not check PID replacement.
+test "runner coordination: H275 stack refuses replacement before fallback" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    try StackEffectFixture.expect_stack(.without_output, true, StackEffectFixture.refusal);
+}
+
+const StackFixture = struct {
+    identity: ?proc_stacks.Identity = null,
+    samples: u32 = 0,
+
+    fn identify(fixture: *StackFixture, _: Io, pid: i32) ?proc_stacks.Identity {
+        const identity = fixture.identity orelse return null;
+        return if (identity.pid == pid) identity else null;
+    }
+
+    fn descends(_: *StackFixture, _: Allocator, _: Io, _: i32) Allocator.Error!bool {
+        return false;
+    }
+
+    fn sample(
+        fixture: *StackFixture,
+        _: Allocator,
+        _: Io,
+        _: proc_stacks.Identity,
+    ) Allocator.Error!?[]const u8 {
+        fixture.samples += 1;
+        return "stack fixture";
+    }
+
+    fn read_stack(
+        fixture: *StackFixture,
+        coordination: *Coordination,
+        arena: Allocator,
+        input: std.json.ObjectMap,
+    ) Allocator.Error!catalog_module.Result {
+        return coordination.proc_stack_with(arena, .{ .object = input }, StackFixture, fixture);
+    }
+};
+
+// no reference test: git_state_test.odin tests owned and foreign PIDs, not group reuse.
+test "runner coordination: refuse a reused foreground group before sampling" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock: clock_module.SystemClock = .init(io);
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_stack", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const options: Procs.Options = .{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{ "PATH=/usr/bin:/bin", try arena.print("HOME={s}", .{root}) },
+        .spill_dir = root,
+        .bash = "/bin/bash",
+        .warm = false,
+    };
+    var first: Procs = undefined;
+    try first.start(options);
+    defer first.deinit();
+    var other: Procs = undefined;
+    try other.start(options);
+    defer other.deinit();
+
+    const ticket = try first.submit(.{
+        .command = "sleep 30 >/dev/null 2>&1 & echo $!",
+        .keep_group = true,
+        .streams = .split,
+    });
+    const stop: std.atomic.Value(bool) = .init(false);
+    try testing.expect(first.wait(ticket, &stop, 5 * std.time.ns_per_s, true));
+    const call = try first.take(ticket, arena);
+    try testing.expectEqual(0, call.end.exited);
+    const pid = try std.fmt.parseInt(i32, std.mem.trim(u8, call.output, " \n"), 10);
+    const retained = proc_stacks.identify(io, pid) orelse return error.TestUnexpectedResult;
+    var input: std.json.ObjectMap = .empty;
+    try input.put(arena, "pid", .{ .integer = pid });
+    var source: StackFixture = .{ .identity = retained };
+    const refusal = try arena.print(
+        "stacks: pid {d} is not a running process this agent started",
+        .{pid},
+    );
+
+    coordination.shells = &first;
+    const owned = try source.read_stack(&coordination, arena, input);
+    try testing.expect(!owned.failed);
+    try testing.expectEqualStrings("stack fixture", owned.text);
+    try testing.expectEqual(1, source.samples);
+
+    coordination.shells = &other;
+    const foreign = try source.read_stack(&coordination, arena, input);
+    try testing.expect(foreign.failed);
+    try testing.expectEqualStrings(refusal, foreign.text);
+    try testing.expectEqual(1, source.samples);
+
+    coordination.shells = &first;
+    source.identity = null;
+    const ended = try source.read_stack(&coordination, arena, input);
+    try testing.expect(ended.failed);
+    try testing.expectEqualStrings(refusal, ended.text);
+    try testing.expectEqual(1, source.samples);
+
+    // The old group is gone. The same PID and PGID now name a different process.
+    source.identity = retained;
+    source.identity.?.start += 1;
+    const reused = try source.read_stack(&coordination, arena, input);
+    try testing.expectEqual(1, source.samples);
+    try testing.expect(reused.failed);
+    try testing.expectEqualStrings(refusal, reused.text);
 }
 
 test "runner coordination: stacks reads a process in a running job's group, not after the job" {
