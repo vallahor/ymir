@@ -915,15 +915,20 @@ fn primary_exp(p: *Parser) Fail!Exp {
             const e = try p.expr();
             try p.check_match(ch(')'), ch('('), line);
             if (e.k == .call or e.k == .vararg) {
-                const n = try p.new_node(.paren, p.get(e.node, .line));
-                p.set(n, .a, e.node);
-                return .{ .node = n };
+                return p.parenthesized(e);
             }
+            if (p.options.preserve_expressions) return p.parenthesized(e);
             return .{ .node = e.node };
         },
         .name => return p.single_var(),
         else => return p.syntax_error("unexpected symbol"),
     }
+}
+
+fn parenthesized(p: *Parser, e: Exp) Allocator.Error!Exp {
+    const n = try p.new_node(.paren, p.get(e.node, .line));
+    p.set(n, .a, e.node);
+    return .{ .node = n };
 }
 
 fn suffixed_exp(p: *Parser) Fail!Exp {
@@ -970,6 +975,12 @@ fn simple_exp(p: *Parser) Fail!Exp {
         .int => {
             n = try p.new_node(.int, t.line);
             p.set(n, .v, t.value);
+            if (p.options.preserve_expressions) {
+                const token = p.ast.source[t.start..t.end];
+                const hex = token.len >= 2 and token[0] == '0' and
+                    (token[1] == 'x' or token[1] == 'X');
+                p.set(n, .flags, .{ .non_decimal = hex or t.value > std.math.maxInt(i64) });
+            }
         },
         .string => n = try p.str_node(t),
         .kw_nil => n = try p.new_node(.nil, t.line),
@@ -1532,7 +1543,8 @@ fn local_stat(p: *Parser, tline: i32) Fail!void {
         last = list.last;
         nexps = list.n;
     }
-    if (nvars == nexps and p.ast.vars.items[last_var].attrib == .constant and
+    if (!p.options.preserve_expressions and nvars == nexps and
+        p.ast.vars.items[last_var].attrib == .constant and
         p.is_lua_const(last.node))
     {
         p.ast.vars.items[last_var].attrib = .compile_const;
@@ -1638,7 +1650,7 @@ fn num_node(p: *Parser, r: Num, line: i32) Allocator.Error!NodeId {
 
 /// lcode.c luaK_prefix.
 fn prefix(p: *Parser, op: Op, e: Exp, line: i32) Allocator.Error!Exp {
-    switch (op) {
+    if (!p.options.preserve_expressions) switch (op) {
         .neg, .bnot => {
             if (p.numeral(e.node)) |a| {
                 if (arith(op, a, .{ .is_int = true })) |r| {
@@ -1652,7 +1664,7 @@ fn prefix(p: *Parser, op: Op, e: Exp, line: i32) Allocator.Error!Exp {
             else => {},
         },
         else => {},
-    }
+    };
     const n = try p.new_node(.unary, line);
     p.set(n, .op, op);
     p.set(n, .a, e.node);
@@ -1661,7 +1673,7 @@ fn prefix(p: *Parser, op: Op, e: Exp, line: i32) Allocator.Error!Exp {
 
 /// lcode.c luaK_posfix.
 fn posfix(p: *Parser, op: Op, e1: Exp, e2: Exp, line: i32) Allocator.Error!Exp {
-    switch (op) {
+    if (!p.options.preserve_expressions) switch (op) {
         .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr => {
             if (p.numeral(e1.node)) |a| {
                 if (p.numeral(e2.node)) |b| {
@@ -1690,7 +1702,7 @@ fn posfix(p: *Parser, op: Op, e1: Exp, e2: Exp, line: i32) Allocator.Error!Exp {
             }
         },
         else => {},
-    }
+    };
     const n = try p.new_node(.binary, line);
     p.set(n, .op, op);
     p.set(n, .a, e1.node);

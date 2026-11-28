@@ -2200,7 +2200,8 @@ test "codemode: edit_files names what its paths are when they are not a list of 
     }
 }
 
-test "codemode stream: reads start while the arguments stream; effects wait; a read after a write runs again" {
+// no reference test: git grep -n -E 'stream.*prefetch|prefetch.*stream' a0301b53d -- src
+test "codemode stream prefetch: a write stops later reads from starting early" {
     var r: Run = .init();
     defer r.deinit();
     var tool: AgentTool = .{
@@ -2211,9 +2212,9 @@ test "codemode stream: reads start while the arguments stream; effects wait; a r
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args =
-        \\{"code":"local a = tools.read{path=\"a.txt\"}\ntools.write{path=\"b.txt\", content=\"x\"}\nlocal c = tools.read{path=\"c.txt\"}\nprint(a)\nprint(c)\n"}
-    ;
+    const args = "{\"code\":\"local a = tools.read{path=\\\"a.txt\\\"}\\n" ++
+        "tools.write{path=\\\"a.txt\\\", content=\\\"x\\\"}\\n" ++
+        "local c = tools.read{path=\\\"a.txt\\\", limit=2}\\nprint(a)\\nprint(c)\\n\"}";
     var index: usize = 0;
     while (index < args.len) : (index += 4) {
         _ = tools.stream(
@@ -2224,10 +2225,9 @@ test "codemode stream: reads start while the arguments stream; effects wait; a r
             },
         );
     }
-    // Both literal reads started early; the write waits for the run.
-    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    // The first read starts early. The write and the next read wait for the run.
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expectEqualStrings("read {\"path\":\"a.txt\"}", r.fake.calls.items[0]);
-    try testing.expectEqualStrings("read {\"path\":\"c.txt\"}", r.fake.calls.items[1]);
     const result = tools.run(
         r.arena.allocator(),
         .{ .id = "s1", .name = "codemode", .args_json = args },
@@ -2235,16 +2235,16 @@ test "codemode stream: reads start while the arguments stream; effects wait; a r
     );
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings(
-        "read {\"path\":\"a.txt\"}\nread {\"path\":\"c.txt\"}",
+        "read {\"path\":\"a.txt\"}\nread {\"limit\":2,\"path\":\"a.txt\"}",
         result.text,
     );
-    // The first read came from the stream; the write ran; the read after the write ran again.
-    try testing.expectEqual(@as(usize, 4), r.fake.calls.items.len);
+    // The first read came from the stream; the write and second read ran in order.
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
     try testing.expectEqualStrings(
-        "write {\"content\":\"x\",\"path\":\"b.txt\"}",
-        r.fake.calls.items[2],
+        "write {\"content\":\"x\",\"path\":\"a.txt\"}",
+        r.fake.calls.items[1],
     );
-    try testing.expectEqualStrings("read {\"path\":\"c.txt\"}", r.fake.calls.items[3]);
+    try testing.expectEqualStrings("read {\"limit\":2,\"path\":\"a.txt\"}", r.fake.calls.items[2]);
 }
 
 test "codemode stream: a script that does not parse at its end names the reads that ran early" {
