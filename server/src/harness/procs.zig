@@ -99,8 +99,8 @@ records: [RECORDS_MAX]JobRecord = @splat(.{}),
 records_next: u32 = 0,
 
 loop: Loop = undefined,
-// Only the loop thread can transfer or release a group.
-groups: [GROUPS_MAX]?Child.Group = @splat(null),
+// Only the loop thread transfers or releases group handles. Readers hold `mutex`.
+groups: [GROUPS_MAX]?RetainedGroup = @splat(null),
 group_files: [GROUPS_MAX]?group_records.Record = @splat(null),
 retired: [READER_SETS_MAX]std.EnumArray(Channel, Fd) = @splat(.initFill(-1)),
 thread: ?std.Thread = null,
@@ -113,6 +113,14 @@ slots: [TOTAL_SLOTS]Slot = @splat(.{}),
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = if (IS_WINDOWS) i32 else std.c.fd_t;
+
+const RetainedGroup = struct {
+    handle: Child.Group,
+    /// A Linux pidfd does not carry the group number in the handle value.
+    number: i32,
+};
+
+extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
 
 /// The most shells, jobs and warm shells at once.
 pub const SLOTS_MAX: u32 = 16;
@@ -1686,7 +1694,7 @@ pub fn quiet_epoch(procs: *Procs) ?u64 {
         .free, .warming, .warm, .ended, .releasing => {},
     };
     for (procs.groups) |entry| if (entry) |group| {
-        if (!group.empty()) return null;
+        if (!group.handle.empty()) return null;
     };
     return procs.external_epoch;
 }
@@ -1724,17 +1732,26 @@ pub fn running_job_numbers(procs: *Procs, out: *[SLOTS_MAX]u32) []const u32 {
     return out[0..count];
 }
 
-/// Whether `pid` is in the process group of a running background job: each job's shell leads
-/// its own group, and what the job starts stays in it after its parent ends (it is then no
-/// descendant of this process). When a shell ends its whole group ends, so only a live job
-/// shell names a group.
+/// Whether `pid` is in a live job or a group the run retained after its shell ended.
 pub fn owns(procs: *Procs, pid: i32) bool {
-    const group = proc_stacks.group_of(pid);
-    if (group <= 1) return false;
+    if (IS_WINDOWS or pid <= 1) return false;
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
+    const group = proc_stacks.group_of(pid);
+    if (group <= 1) return false;
     for (&procs.slots) |*slot| {
         if (slot.job and slot.pid.load(.acquire) == group) return true;
+    }
+    const session = getsid(pid);
+    for (procs.groups) |entry| {
+        const retained = entry orelse continue;
+        switch (retained.handle) {
+            .leader => |leader| if (group == leader) return true,
+            .session => |leader| if (session == leader) return true,
+            .descriptor => if (group == retained.number) {
+                if (!retained.handle.empty()) return true;
+            },
+        }
     }
     return false;
 }
@@ -1939,8 +1956,12 @@ fn thread_main(procs: *Procs) void {
     }
     for (0..TOTAL_SLOTS) |index| procs.release(index);
     if (!IS_WINDOWS) {
-        for (procs.groups, 0..) |entry, i| {
-            if (entry) |group| procs.end_recorded(group, procs.group_files[i]);
+        for (&procs.groups, 0..) |*entry, i| {
+            procs.mutex.lockUncancelable(procs.io);
+            const retained = entry.*;
+            entry.* = null;
+            procs.mutex.unlock(procs.io);
+            if (retained) |group| procs.end_recorded(group.handle, procs.group_files[i]);
         }
         for (0..READER_SETS_MAX) |i| procs.close_retired(i);
     }
@@ -1994,7 +2015,11 @@ fn dispatch(procs: *Procs, ev: Event) void {
                         if (slot.stop != .none) procs.end_eof_group(slot);
                     } else {
                         for (std.enums.values(Channel)) |ch| procs.read_channel(index, ch);
-                        slot.group_full = !procs.keep_group(group, slot.group_file);
+                        slot.group_full = !procs.keep_group(
+                            group,
+                            slot.pid.load(.acquire),
+                            slot.group_file,
+                        );
                         procs.retire_channels(slot);
                         slot.group_file = null;
                         procs.close_channels(index);
@@ -2050,26 +2075,29 @@ fn dispatch(procs: *Procs, ev: Event) void {
 }
 
 /// If no entry is free, end the new group before its identity can be lost.
-fn keep_group(procs: *Procs, group: Child.Group, file: ?group_records.Record) bool {
+fn keep_group(procs: *Procs, group: Child.Group, number: i32, file: ?group_records.Record) bool {
     if (!group.empty()) {
+        procs.mutex.lockUncancelable(procs.io);
         var count: u32 = 0;
         for (procs.groups) |entry| count += @intFromBool(entry != null);
         if (count >= 32) {
             for (&procs.groups, 0..) |*entry, i| {
                 const old = entry.* orelse continue;
-                if (!old.empty()) continue;
-                procs.end_recorded(old, procs.group_files[i]);
+                if (!old.handle.empty()) continue;
+                procs.end_recorded(old.handle, procs.group_files[i]);
                 procs.group_files[i] = null;
                 entry.* = null;
             }
         }
         for (&procs.groups, 0..) |*entry, i| {
             if (entry.* != null) continue;
-            if (file) |record| group_records.remember(procs.io, procs.records_dir, record);
-            entry.* = group;
+            entry.* = .{ .handle = group, .number = number };
             procs.group_files[i] = file;
+            procs.mutex.unlock(procs.io);
+            if (file) |record| group_records.remember(procs.io, procs.records_dir, record);
             return true;
         }
+        procs.mutex.unlock(procs.io);
         procs.end_recorded(group, file);
         return false;
     }
@@ -2646,7 +2674,11 @@ fn check_end(procs: *Procs, index: usize) void {
             procs.mutex.unlock(procs.io);
             if (!IS_WINDOWS) if (slot.eof_group) |group| {
                 if (slot.stop == .none) {
-                    slot.group_full = !procs.keep_group(group, slot.group_file);
+                    slot.group_full = !procs.keep_group(
+                        group,
+                        slot.pid.load(.acquire),
+                        slot.group_file,
+                    );
                 } else procs.end_recorded(group, slot.group_file);
                 slot.eof_group = null;
                 slot.group_file = null;
@@ -2735,7 +2767,7 @@ fn pool_end(procs: *Procs, index: usize) void {
         if (!IS_WINDOWS) {
             const group: Child.Group = .{ .leader = slot.pool_job };
             if (slot.keep_group and slot.stop == .none) {
-                slot.group_full = !procs.keep_group(group, null);
+                slot.group_full = !procs.keep_group(group, slot.pool_job, null);
             } else procs.end_recorded(group, null);
         }
     } else if (keep and slot.pool_job > 1) {

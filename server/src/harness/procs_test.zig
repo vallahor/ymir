@@ -1330,6 +1330,9 @@ test "harness procs: a foreground group survives its shell but not its run" {
             if (warm) try first.wait_warm(1);
             const member = try left_sleep(&first, warm);
             if (last) |old| try testing.expect(member != old);
+            try testing.expect(first.procs.owns(@intCast(member)));
+            try testing.expect(!other.procs.owns(@intCast(member)));
+            try testing.expect(!first.procs.owns(@intCast(other_pid)));
             try testing.expect(try sleep_runs(&other.procs, arena, member));
             break :live member;
         };

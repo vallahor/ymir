@@ -1899,9 +1899,12 @@ test "harness reference bash: fresh shell times out after closing its streams" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     var clock: @import("../clock.zig").SystemClock = .init(io);
     var shells: Procs = undefined;
     try shells.start(.{
@@ -1910,8 +1913,8 @@ test "harness reference bash: fresh shell times out after closing its streams" {
         .clock = clock.clock(),
         .guard = .{ .kind = .passthrough, .available = false },
         .profiles = &.{null},
-        .root = "/tmp",
-        .env = &.{"PATH=/bin:/usr/bin"},
+        .root = root,
+        .env = &.{ "PATH=/bin:/usr/bin", try arena.print("HOME={s}", .{root}) },
         .spill_dir = "",
         .bash = "/bin/bash",
         .warm = false,
@@ -1974,8 +1977,8 @@ test "harness reference: reap a fresh bash" {
         .clock = clock.clock(),
         .guard = .{ .kind = .passthrough, .available = false },
         .profiles = &.{null},
-        .root = "/tmp",
-        .env = &.{"PATH=/bin:/usr/bin"},
+        .root = state,
+        .env = &.{ "PATH=/bin:/usr/bin", try arena.print("HOME={s}", .{state}) },
         .spill_dir = state,
         .bash = "/bin/bash",
         .warm = false,
