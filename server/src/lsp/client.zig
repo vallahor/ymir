@@ -210,6 +210,7 @@ pub const Options = struct {
     workspace: []const u8,
     /// The PATH the servers are looked for in.
     path_env: []const u8,
+    checks_files: config_module.ChecksFiles = config_module.NO_CHECKS,
     /// The finder that answers a file without a server; null: none.
     fallback: ?Finder = null,
     /// The session harness owns this store and outlives the client.
@@ -418,7 +419,7 @@ pub const Client = struct {
         var installed: u32 = 0;
         var absent: Absence = .{};
         const preferred = client.preferences.get(std.fs.path.extension(doc.path)) orelse "";
-        for (try config_module.candidates(arena, table, doc.path)) |candidate| {
+        for (try client.candidates(arena, table, doc.path)) |candidate| {
             const config = candidate.config;
             if (clock.monotonic_ns() >= deadline) return late;
             if (skipped_folder(client.options.workspace, doc.path, config.skip)) |folder| {
@@ -1009,7 +1010,7 @@ pub const Client = struct {
         const preferred = client.preferences.get(extension) orelse "";
         var installed: std.ArrayList(Probe) = .empty;
         var absence: Absence = .{};
-        for (try config_module.candidates(arena, table, path)) |candidate| {
+        for (try client.candidates(arena, table, path)) |candidate| {
             const config = candidate.config;
             if (skipped_folder(workspace, path, config.skip)) |folder| {
                 try absence.skipped.append(arena, .{ .server = config.server, .detail = folder });
@@ -1151,7 +1152,14 @@ pub const Client = struct {
         path: []const u8,
         server: []const u8,
     ) Allocator.Error!Selection {
-        const config = switch (try config_module.of_server(arena, table, path, server)) {
+        const config = switch (try config_module.of_server_with_checks(
+            arena,
+            client.options.io,
+            client.options.checks_files,
+            table,
+            path,
+            server,
+        )) {
             .config => |config| config,
             .disabled => return .refuse(try arena.print(
                 "lsp: server {f} is disabled in the settings (\"enabled\": true in {s} turns it on)",
@@ -1220,6 +1228,21 @@ pub const Client = struct {
         return .{ .text = "lsp: give path (no server matches the project's files)", .failed = true };
     }
 
+    fn candidates(
+        client: *const Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        path: []const u8,
+    ) Allocator.Error![]const config_module.Candidate {
+        return config_module.candidates_with_checks(
+            arena,
+            client.options.io,
+            client.options.checks_files,
+            table,
+            path,
+        );
+    }
+
     fn find_program(client: *Client, arena: Allocator, config: config_module.Config) Allocator.Error!?[]const u8 {
         return config_module.find_program(arena, client.options.io, client.options.path_env, config.command[0]);
     }
@@ -1259,7 +1282,7 @@ pub const Client = struct {
                     break :child child orelse continue;
                 },
                 else => file: {
-                    for (try config_module.candidates(arena, table, item.name)) |candidate| {
+                    for (try client.candidates(arena, table, item.name)) |candidate| {
                         if (best) |current| {
                             if (candidate.priority >= current.priority) break;
                         }

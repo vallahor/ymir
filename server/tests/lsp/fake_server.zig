@@ -24,6 +24,9 @@ const Mode = enum {
     slow_reply,
     reject_init,
     close_after_init,
+    ledger_reject,
+    ledger_silent,
+    ledger_definition,
 };
 
 const MESSAGES_MAX: u32 = 100_000;
@@ -37,6 +40,9 @@ pub fn main(init: std.process.Init) !u8 {
         std.meta.stringToEnum(Mode, args[1]) orelse return 2
     else
         .serve;
+    if (mode == .ledger_reject) {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "launches", .data = "launch\n" });
+    }
     var in_buffer: [64 * 1024]u8 = undefined;
     var in_file = std.Io.File.stdin().reader(io, &in_buffer);
     const in = &in_file.interface;
@@ -72,7 +78,13 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         }
         if (std.mem.eql(u8, method, "initialize")) {
-            if (mode == .reject_init) {
+            if (mode == .reject_init or mode == .ledger_reject) {
+                if (mode == .ledger_reject) {
+                    try std.Io.Dir.cwd().writeFile(io, .{
+                        .sub_path = "requests",
+                        .data = text,
+                    });
+                }
                 try send(arena, out, try arena.print(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":-32002,\"message\":\"fixture failure\"}}}}",
                     .{std.json.fmt(id.?, .{})},
@@ -109,6 +121,12 @@ pub fn main(init: std.process.Init) !u8 {
             const version = document.object.get("version").?.integer;
             if (std.mem.endsWith(u8, uri, "/repaired.zig")) definition_moved = version > 1;
             if (std.mem.endsWith(u8, uri, "/broken_outline.zig")) outline_broken = version > 1;
+            if (mode == .ledger_definition) {
+                if (std.mem.eql(u8, method, "textDocument/didChange") and
+                    std.mem.find(u8, text, "Foo new") != null) definition_moved = true;
+                continue;
+            }
+            if (mode == .ledger_silent) continue;
             if (mode == .end_on_open) return 0;
             if (mode == .pull or std.mem.endsWith(u8, uri, "/quiet.fk") or
                 std.mem.endsWith(u8, uri, "/quiet.fkf")) continue;
@@ -124,10 +142,36 @@ pub fn main(init: std.process.Init) !u8 {
             continue;
         }
         const request_id = id orelse continue;
+        if (mode == .ledger_definition and std.mem.eql(u8, method, "textDocument/definition")) {
+            const uri = params.object.get("textDocument").?.object.get("uri").?.string;
+            const line: u32 = if (definition_moved) 1 else 0;
+            const result = try std.json.Stringify.valueAlloc(arena, .{.{
+                .uri = uri,
+                .range = .{
+                    .start = .{ .line = line, .character = 0 },
+                    .end = .{ .line = line, .character = 3 },
+                },
+            }}, .{});
+            try reply(arena, out, request_id, result);
+            continue;
+        }
         switch (mode) {
             .crash => return 3,
             .hang => continue,
-            .serve, .settle, .pull, .pull_fail, .drop_open, .end_on_open, .block_write, .slow_reply, .reject_init, .close_after_init => {},
+            .serve,
+            .settle,
+            .pull,
+            .pull_fail,
+            .drop_open,
+            .end_on_open,
+            .block_write,
+            .slow_reply,
+            .reject_init,
+            .close_after_init,
+            .ledger_reject,
+            .ledger_silent,
+            .ledger_definition,
+            => {},
         }
         if (mode == .slow_reply and std.mem.eql(u8, method, "workspace/symbol")) {
             try io.sleep(.fromMilliseconds(800), .awake);

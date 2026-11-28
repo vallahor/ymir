@@ -3464,7 +3464,7 @@ fn outcome_check(runner: *const Runner, arena: Allocator, result: *Result) Alloc
         error.OutOfMemory => return error.OutOfMemory,
         else => Said{},
     };
-    const clean = std.meta.stringToEnum(CheckOutcome, said.outcome) == .clean;
+    const clean = check_outcome.tag_from_wire(said.outcome) == .clean;
     const note = if (clean and !result.failed)
         (if (outcome_passed(runner)) "\n" ++ outcome_pieces.CHECK_PASS_LINE else "")
     else
@@ -3559,7 +3559,7 @@ fn json_place(
 }
 
 /// The outcome of a check tool's details (`checks/Check.zig`).
-const CheckOutcome = enum { unknown, clean, diagnostics, failed, cancelled, timeout };
+const check_outcome = @import("../checks/outcome.zig");
 
 /// A helper's call in place of the last `replaced` bash calls it made (helpers.Amend); it stops
 /// at a record of another tool.

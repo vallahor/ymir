@@ -20,7 +20,6 @@ const seam = @import("agent.zig");
 const native_agent = @import("../agent/agent.zig");
 const Harness = @import("../harness/harness.zig");
 const harness_catalog = @import("../harness/catalog.zig");
-const files = @import("../harness/files.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
 const SpecTests = @import("../codemode/SpecTests.zig");
@@ -38,6 +37,7 @@ const RecallStore = @import("../scout/store.zig");
 const DiskTree = @import("../scout/tree.zig").DiskTree;
 const LspServers = @import("../lsp/servers.zig");
 const lsp_client = @import("../lsp/client.zig");
+const lsp_config = @import("../lsp/config.zig");
 const lsp_tool = @import("../lsp/tool.zig");
 const languages = @import("../settings/languages.zig");
 const mcp = @import("../mcp/root.zig");
@@ -143,7 +143,7 @@ pub const SessionCatalog = struct {
     agent_tools: AgentTools,
     probe: tooling.SystemProbe,
     /// The project's code file types, listed once at the first tooling block.
-    file_types: ?[]const tooling.FileType = null,
+    file_types: union(enum) { pending, unavailable, listed: []const tooling.FileType },
     file_types_arena: std.heap.ArenaAllocator,
 
     /// The language table until the runner gives the session's (`set_table`).
@@ -200,6 +200,9 @@ pub const SessionCatalog = struct {
             .env = inputs.env,
         });
         errdefer session.servers.deinit();
+        var checks_files = lsp_config.NO_CHECKS;
+        const checks_count = @min(inputs.checks.files.len, checks_files.len);
+        @memcpy(checks_files[0..checks_count], inputs.checks.files[0..checks_count]);
         session.client = .init(.{
             .gpa = gpa,
             .io = io,
@@ -208,6 +211,7 @@ pub const SessionCatalog = struct {
             .admission = &session.harness.admission,
             .workspace = inputs.root,
             .path_env = inputs.path_env,
+            .checks_files = checks_files,
             .fallback = session.trees.finder(),
             .library_roots = &inputs.harness.library_roots,
         });
@@ -312,6 +316,7 @@ pub const SessionCatalog = struct {
             .catalog = top,
             .gate = inputs.gate,
             .mode = inputs.stream_mode,
+            .outcome = inputs.outcome,
             .checks = inputs.checks,
             .log_dir = inputs.harness.spill.dir,
             .secrets = inputs.harness.spill.secrets,
@@ -335,7 +340,8 @@ pub const SessionCatalog = struct {
         errdefer comptime unreachable;
         session.probe = .init(gpa, io, &EMPTY_TABLE, inputs.path_env);
         session.probe.store = &session.store;
-        session.file_types = null;
+        session.probe.checks_files = checks_files;
+        session.file_types = .pending;
         session.file_types_arena = .init(gpa);
         // The read and grep definition forms use the same finder.
         inputs.harness.context.finder = session.trees.finder();
@@ -440,29 +446,31 @@ pub const SessionCatalog = struct {
         arena: Allocator,
         root: []const u8,
     ) Allocator.Error![]const u8 {
-        const file_types = session.file_types orelse listed: {
-            const kept = session.file_types_arena.allocator();
-            const walked = try files.walk(arena, session.io, root);
-            var listing: std.ArrayList(u8) = .empty;
-            for (walked.files.items, 0..) |path, index| {
-                if (index == tooling.FILES_MAX) break;
-                if (index > 0) try listing.append(arena, 0);
-                try listing.appendSlice(arena, path);
+        if (session.file_types == .pending) {
+            if (try tooling.list_files(arena, session.io, root, session.check.env)) |listing| {
+                const table = if (session.probe.table.entries.len == 0)
+                    try languages.merge(arena, &.{})
+                else
+                    session.probe.table.*;
+                const kept = session.file_types_arena.allocator();
+                session.file_types = .{ .listed = try tooling.file_types(kept, listing, &table) };
+            } else {
+                session.file_types = .unavailable;
             }
-            const found = try tooling.file_types(kept, listing.items);
-            session.file_types = found;
-            break :listed found;
+        }
+        return switch (session.file_types) {
+            .pending => unreachable,
+            .unavailable => "",
+            .listed => |listed| tooling.section(arena, listed, session.probe.probe()),
         };
-        return tooling.section(arena, file_types, session.probe.probe());
     }
 
     /// The codemode description of `options` in the agent's schemas from now on, with the LSP
     /// and tree-sitter lines of the file types `tooling_block` listed against the probe now.
     pub fn describe(session: *SessionCatalog, options: description.Options) Allocator.Error!void {
-        const file_types = session.file_types orelse &.{};
         var full = options;
-        full.lsp = tooling.covers_any(file_types, session.probe.probe(), .lsp);
-        full.tree_sitter = tooling.covers_any(file_types, session.probe.probe(), .tree_sitter);
+        full.lsp = session.covers(.lsp);
+        full.tree_sitter = session.covers(.tree_sitter);
         return session.agent_tools.describe(full);
     }
 
@@ -487,13 +495,18 @@ pub const SessionCatalog = struct {
     /// it sent; the notice names the lines it lacks (tooling.Block.notice).
     fn tooling_again(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
         const session: *SessionCatalog = @ptrCast(@alignCast(context));
-        const file_types = session.file_types orelse &.{};
-        const probe = session.probe.probe();
-        try session.agent_tools.retool(
-            tooling.covers_any(file_types, probe, .lsp),
-            tooling.covers_any(file_types, probe, .tree_sitter),
-        );
-        return tooling.section(arena, file_types, probe);
+        try session.agent_tools.retool(session.covers(.lsp), session.covers(.tree_sitter));
+        return switch (session.file_types) {
+            .pending, .unavailable => "",
+            .listed => |listed| tooling.section(arena, listed, session.probe.probe()),
+        };
+    }
+
+    fn covers(session: *SessionCatalog, tool: tooling.Tool) bool {
+        return switch (session.file_types) {
+            .pending, .unavailable => true,
+            .listed => |listed| tooling.covers_any(listed, session.probe.probe(), tool),
+        };
     }
 };
 
@@ -4793,6 +4806,7 @@ const ReferenceProject = struct {
             .env = try arena.dupe([]const u8, &.{
                 try arena.print("PATH={s}", .{setup.path}),
                 try arena.print("HOME={s}", .{home}),
+                try arena.print("GIT_CEILING_DIRECTORIES={s}", .{std.fs.path.dirname(root).?}),
             }),
             .path_env = setup.path,
             .guard = .{ .kind = .passthrough, .available = false },
@@ -5674,6 +5688,10 @@ test "explore reference: the result and guide give only one filled template" {
 
 const ReferenceSystem = struct {
     fn read(project: *ReferenceProject) ![]const u8 {
+        return read_with_block(project, "");
+    }
+
+    fn read_with_block(project: *ReferenceProject, block: []const u8) ![]const u8 {
         const io = testing.io;
         const gpa = testing.allocator;
         const arena = project.memory.allocator();
@@ -5706,6 +5724,7 @@ const ReferenceSystem = struct {
         });
         defer native.deinit();
         native.tools = project.session.tools();
+        try native.set_tooling_block(block);
         const agent = native.agent();
         try agent.prompt(.{ .text = "go" });
         const poll_count_max = 10_000;
@@ -6619,4 +6638,333 @@ test "reference contracts: live planner and test reports" {
     const code = CONTRACT_ASSERTIONS ++ PLANNER_CONTRACT_SCRIPT;
     const result = try project.run("contract", code, false);
     try reference_success(result, "conforms");
+}
+// reference: src/agent_core/guide_test.odin:680
+test "ledger tools: default revert without a revert bit" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.txt", "one\n");
+    try project.start();
+    defer project.session.deinit();
+    try testing.expect(!outcome_pieces.DEFAULT.contains(.revert));
+    try testing.expect(outcome_pieces.revert_on(outcome_pieces.DEFAULT));
+    const code = "local e = tools.edit({path='a.txt', oldText='one', newText='two'}, " ++
+        "{structured=true}); e:revert(); local m = mark{}; " ++
+        "tools.edit{path='a.txt', oldText='one', newText='three'}; revert(m)";
+    const result = try project.run("c1", code, false);
+    errdefer std.debug.print("Revert result: {s}\n", .{result.text});
+    try testing.expectEqualStrings("one\n", try project.read("a.txt"));
+    const without = outcome_pieces.DEFAULT.differenceWith(.initOne(.composite));
+    try testing.expect(!outcome_pieces.revert_on(without));
+}
+
+fn ledger_schema(schemas: []const types.ToolSchema, name: []const u8) !types.ToolSchema {
+    for (schemas) |schema| if (std.mem.eql(u8, schema.name, name)) return schema;
+    return error.MissingToolSchema;
+}
+
+// reference: src/agent_core/tool_catalog_test.odin:371
+test "ledger tools: worker provider catalog in codemode-only mode" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.start_with_session("yw_x");
+    defer project.session.deinit();
+    try project.session.describe(.{ .form = .worker });
+    const full = project.session.tools().schemas();
+    const only = native_agent.schemas_for(full, .codemode);
+    try testing.expectEqual(1, only.len);
+    try testing.expectEqualStrings("codemode", only[0].name);
+    const off = native_agent.schemas_for(full, .all);
+    try testing.expect(off.len > 1);
+    const default = native_agent.schemas_for(full, tools_module.Mode.all);
+    try testing.expectEqual(off.len, default.len);
+    for (default, off) |left, right| try testing.expectEqualStrings(left.name, right.name);
+    const arena = project.memory.allocator();
+    var without: std.ArrayList(types.ToolSchema) = .empty;
+    for (full) |schema| {
+        if (!std.mem.eql(u8, schema.name, "codemode")) try without.append(arena, schema);
+    }
+    try testing.expectEqual(
+        native_agent.schemas_for(without.items, .all).len,
+        native_agent.schemas_for(without.items, .codemode).len,
+    );
+    const direct = "Direct calls stay for one isolated operation or a project script; ";
+    const on = try arena.dupe(u8, only[0].description);
+    try reference_contains(on, direct);
+    try testing.expect(prompt.preferred_of(only));
+    project.session.set_tools_only(true);
+    const filtered = native_agent.schemas_for(project.session.tools().schemas(), .codemode);
+    const split = std.mem.cut(u8, on, direct) orelse return error.MissingDirectClause;
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ split[0], split[1] }),
+        filtered[0].description,
+    );
+    try testing.expect(prompt.preferred_of(filtered));
+    try testing.expect(!prompt.preferred_of(&.{.{
+        .name = "codemode",
+        .description = "Run Lua 5.4 code.",
+        .schema = "{}",
+    }}));
+    const refusal = try arena.print(native_agent.CODEMODE_ONLY_REFUSAL, .{ "read", "read" });
+    try reference_contains(refusal, "codemode");
+    try reference_contains(refusal, "tools.read{");
+    const head = "Direct tool calls are off for this model: read did not run.";
+    try testing.expect(std.mem.startsWith(u8, refusal, head));
+    try testing.expect(std.mem.find(u8, refusal, "YMIR_") == null);
+}
+
+const ledger_tooling_none = [_][2][]const u8{
+    .{ "a.hs", "main = 1\n" }, .{ "b.hs", "x = 2\n" }, .{ "README.md", "# r\n" },
+};
+const ledger_tooling_lua = [_][2][]const u8{
+    .{ "a.lua", "local x = 1\n" }, .{ "b.lua", "return 2\n" }, .{ "README.md", "# r\n" },
+};
+fn ledger_git_init(project: *ReferenceProject) !void {
+    const arena = project.memory.allocator();
+    const args = "{\"command\":\"git init -q && git add -- .\"}";
+    const result = project.harness.run(arena, .bash, args, false, &project.stop, .direct);
+    errdefer std.debug.print("Git fixture: {s}\n", .{result.text});
+    try testing.expect(!result.failed);
+}
+
+const ledger_tooling_config =
+    \\{"servers":[{"id":"fakels","include":["*.hs"],"command":["/usr/bin/true"]}]}
+;
+
+const ledger_tooling_both = [_][2][]const u8{
+    .{ "a.hs", "main = 1\n" }, .{ "a.lua", "local x = 1\n" },
+};
+const ledger_tooling_shell = [_][2][]const u8{
+    .{ "a.sh", "echo 1\n" }, .{ "b.sh", "echo 2\n" },
+};
+
+fn ledger_tooling_case(
+    fixture: []const [2][]const u8,
+    server: bool,
+    tree_sitter: []const u8,
+    lsp_extension: []const u8,
+) !void {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    for (fixture) |file| try project.write(file[0], file[1]);
+    try ledger_git_init(&project);
+    if (server) try project.write(".ymir/checks.json", ledger_tooling_config);
+    const arena = project.memory.allocator();
+    try project.start();
+    defer project.session.deinit();
+    const root = project.harness.context.root;
+    const block = try project.session.tooling_block(arena, root);
+    try project.session.describe(.{ .form = .main });
+    const desc = (try ledger_schema(project.session.tools().schemas(), "codemode")).description;
+    const system = try ReferenceSystem.read_with_block(&project, block);
+    try testing.expect(std.mem.find(u8, system, "Use lsp") == null);
+    try reference_contains(system, "Check edited code before builds/tests.");
+    const has_tree_sitter = tree_sitter.len != 0;
+    const has_lsp = lsp_extension.len != 0;
+    const has_block = std.mem.find(u8, system, "<code_tooling>") != null;
+    try testing.expectEqual(has_tree_sitter or has_lsp, has_block);
+    const tree_line = try arena.print("Tree-sitter covers {s}:", .{tree_sitter});
+    const lsp_line = try arena.print("LSP covers {s}:", .{lsp_extension});
+    try testing.expectEqual(has_tree_sitter, std.mem.find(u8, system, tree_line) != null);
+    try testing.expectEqual(has_lsp, std.mem.find(u8, system, lsp_line) != null);
+    try testing.expectEqual(has_tree_sitter, std.mem.find(u8, desc, description.TS_LINE) != null);
+    try testing.expectEqual(has_lsp, std.mem.find(u8, desc, description.LSP_LINE) != null);
+    try reference_contains(desc, "Scout: text(tools.scout{");
+}
+
+// reference: src/agent_core/tooling_test.odin:38
+test "ledger tools: tooling without a grammar or server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try ledger_tooling_case(&ledger_tooling_none, false, "", "");
+}
+
+// reference: src/agent_core/tooling_test.odin:39
+test "ledger tools: tooling with a Lua grammar only" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try ledger_tooling_case(&ledger_tooling_lua, false, ".lua", "");
+}
+
+// reference: src/agent_core/tooling_test.odin:40
+test "ledger tools: tooling with a Haskell server only" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try ledger_tooling_case(&.{.{ "a.hs", "main = 1\n" }}, true, "", ".hs");
+}
+
+// reference: src/agent_core/tooling_test.odin:41
+test "ledger tools: tooling with a Lua grammar and Haskell server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try ledger_tooling_case(&ledger_tooling_both, true, ".lua", ".hs");
+}
+
+// reference: src/agent_core/tooling_test.odin:28
+test "ledger tools: tooling with an outline-free grammar and outside a checkout" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try ledger_tooling_case(&ledger_tooling_shell, false, "", "");
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.fixture.dir.deleteDir(testing.io, ".git");
+    try project.start();
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const block = try project.session.tooling_block(arena, project.harness.context.root);
+    try project.session.describe(.{ .form = .main });
+    const system = try ReferenceSystem.read_with_block(&project, block);
+    try testing.expect(std.mem.find(u8, system, "<code_tooling>") == null);
+    const desc = (try ledger_schema(project.session.tools().schemas(), "codemode")).description;
+    try reference_contains(desc, description.TS_LINE);
+    try reference_contains(desc, description.LSP_LINE);
+}
+
+fn ledger_language_table(
+    project: *ReferenceProject,
+    id: []const u8,
+    mode: []const u8,
+) !languages.Table {
+    const arena = project.memory.allocator();
+    const program = @import("test_options").fake_lsp;
+    const server = .{ .id = id, .command = .{ program, mode } };
+    try project.write(".ymir/checks.json", try std.json.Stringify.valueAlloc(arena, .{
+        .servers = .{.{ .id = id, .command = server.command, .include = .{"*.fixture"} }},
+    }, .{}));
+    const layer = try std.json.Stringify.valueAlloc(arena, .{.{
+        .id = "fixture",
+        .extensions = .{".fixture"},
+        .lsp = server,
+    }}, .{});
+    return languages.merge(arena, &.{layer});
+}
+
+// reference: src/agent_core/codemode_navigation_test.odin:114
+test "ledger tools: edit moves an LSP definition in the same script" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("input.fixture", "Foo old\n");
+    const server_id = "codemode-local-fixture";
+    const table = try ledger_language_table(&project, server_id, "ledger_definition");
+    try project.start();
+    defer project.session.deinit();
+    project.session.set_table(&table);
+    const code =
+        \\local before=tools.lsp{action='definition',path='input.fixture',line=1,column=1}
+        \\assert(outcome().outcome=='Found' and outcome().count==1)
+        \\assert(string.find(before,'Foo old',1,true))
+        \\tools.edit{path='input.fixture',oldText=[=[Foo old
+        \\]=],newText=[=[padding
+        \\Foo new
+        \\]=]}
+        \\local after=tools.lsp{action='definition',path='input.fixture',line=2,column=1}
+        \\assert(outcome().outcome=='Found' and outcome().count==1)
+        \\assert(string.find(after,'input.fixture:2:1: Foo new',1,true),after)
+        \\assert(not string.find(after,'Foo old',1,true))
+        \\text(after)
+    ;
+    const result = try project.run("edit-definition", code, true);
+    try reference_success(result, "input.fixture:2:1: Foo new");
+    try testing.expectEqualStrings("padding\nFoo new\n", try project.read("input.fixture"));
+}
+
+// reference: src/agent_core/codemode_navigation_test.odin:59
+test "ledger tools: initialize failure hint stays out of caught Lua text" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("input.fixture", "Foo\n");
+    const table = try ledger_language_table(&project, "hint-fixture", "ledger_reject");
+    try project.start_with_outcome(.empty);
+    defer project.session.deinit();
+    project.session.client.introduced.store(true, .release);
+    project.session.set_table(&table);
+    const code =
+        \\local ok,e=pcall(tools.lsp,{action='symbols',path='input.fixture'})
+        \\local want='lsp: hint-fixture did not start: initialize: fixture failure'
+        \\assert(not ok and e==want,tostring(e))
+        \\assert(outcome().outcome=='Failed' and outcome().count==0)
+        \\tools.write{path='caught.txt',content=e}
+        \\text('script finished')
+    ;
+    const result = try project.run("pcall-lsp", code, false);
+    try reference_success(result, "script finished\nSyntax-only fallback:");
+    try testing.expectEqual(1, std.mem.count(u8, result.text, "Syntax-only fallback:"));
+    try testing.expectEqualStrings(
+        "lsp: hint-fixture did not start: initialize: fixture failure",
+        try project.read("caught.txt"),
+    );
+    try testing.expectEqualStrings("launch\n", try project.read("launches"));
+    const requests = try project.read("requests");
+    try testing.expectEqual(1, std.mem.count(u8, requests, "\"method\":\"initialize\""));
+}
+
+// reference: src/agent_core/codemode_navigation_test.odin:257
+test "ledger tools: unanswered diagnostics do not give a clean check" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.fixture", "x\n");
+    try project.write("a.dead", "x\n");
+    try project.write("a.fake", "synthetic");
+    const program = @import("test_options").fake_lsp;
+    const silent = .{
+        .id = "silentls",
+        .command = .{ program, "ledger_silent" },
+        .push_grace_ms = 300,
+    };
+    const dead = .{ .id = "deadls", .command = .{"/usr/bin/true"} };
+    const arena = project.memory.allocator();
+    try project.write(".ymir/checks.json", try std.json.Stringify.valueAlloc(arena, .{
+        .checks = .{.{
+            .id = "evidence-fake",
+            .include = .{"*.fake"},
+            .run = .{ "/usr/bin/true", "{files}" },
+            .per = "file",
+        }},
+        .servers = .{
+            .{
+                .id = silent.id,
+                .command = silent.command,
+                .include = .{"*.fixture"},
+                .push_grace_ms = silent.push_grace_ms,
+            },
+            .{ .id = dead.id, .command = dead.command, .include = .{"*.dead"} },
+        },
+    }, .{}));
+    const layer = try std.json.Stringify.valueAlloc(arena, .{
+        .{ .id = "fixture", .extensions = .{".fixture"}, .lsp = silent },
+        .{ .id = "dead", .extensions = .{".dead"}, .lsp = dead },
+    }, .{});
+    const table = try languages.merge(arena, &.{layer});
+    try project.start();
+    defer project.session.deinit();
+    project.session.set_table(&table);
+    const direct = project.session.tools().run(arena, .{
+        .id = "direct",
+        .name = "check",
+        .args_json = "{\"paths\":[\"a.fixture\"]}",
+    }, &project.stop);
+    try reference_contains(direct.text, "lsp silentls: no diagnostics of a.fixture (");
+    try reference_contains(direct.text, "; not a clean result)");
+    const code =
+        \\local function o() return tostring(outcome() and outcome().outcome) end
+        \\local function contains(t, s) return string.find(t, s, 1, true) end
+        \\local ok,t=check{paths={'a.fixture'}}
+        \\assert(not ok and o()~='Clean' and contains(t,'; not a clean result)'), o()..': '..t)
+        \\ok,t=check{paths={'a.fake','a.fixture'}}
+        \\assert(not ok and o()~='Clean', 'mixed: '..o()..': '..t)
+        \\ok,t=check{paths={'a.dead'}}
+        \\assert(not ok and o()~='Clean' and contains(t,'lsp deadls: no diagnostics of a.dead'),
+        \\  'dead: '..o()..': '..t)
+        \\ok,t=check{paths={'a.fake','a.dead'}}
+        \\assert(not ok and o()~='Clean', 'mixed dead: '..o()..': '..t)
+        \\ok,t=check{paths={'a.fake'}}
+        \\assert(ok and o()=='Clean', 'clean: '..o()..': '..t)
+        \\text('unanswered-not-clean')
+    ;
+    try reference_success(try project.run("unanswered-check", code, true), "unanswered-not-clean");
 }

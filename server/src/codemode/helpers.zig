@@ -3220,7 +3220,7 @@ fn paths_table(ev: *Eval, paths: Value) LuaFailure!Value {
 
 /// The outcome a check tool's details name (`outcome`); codemode admits clean and diagnostics as
 /// answered outcomes.
-const CheckOutcome = enum { unknown, clean, diagnostics, failed, cancelled, timeout };
+const check_outcome = @import("../checks/outcome.zig");
 
 /// check{paths} or check(path) or check{path, ...}: ok, text, items of the check tool. ok: the
 /// outcome is clean, or no check covers the files ("no check for: ") and the outcome is not
@@ -3264,10 +3264,10 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const text = try get_field(ev, r, "text");
     const report = try text_of(ev, text);
     const said = try get_field(ev, r, "outcome");
-    const outcome = if (said.kind == .string) std.meta.stringToEnum(
-        CheckOutcome,
-        value.as_str(&ev.o, said),
-    ) else null;
+    const outcome = if (said.kind == .string)
+        check_outcome.tag_from_wire(value.as_str(&ev.o, said))
+    else
+        null;
     const uncovered = std.mem.startsWith(
         u8,
         report,
