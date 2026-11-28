@@ -4172,6 +4172,81 @@ fn proof_frames(arena: std.mem.Allocator, wire: @import("../providers/descriptor
     }
 }
 
+const HeldApproval = struct {
+    reached_gate: std.Io.Event = .unset,
+    asked: std.atomic.Value(bool) = .init(false),
+
+    fn preview(context: ?*anyopaque, _: seam.ToolCall) bool {
+        const held: *HeldApproval = @ptrCast(@alignCast(context.?));
+        held.reached_gate.set(testing.io);
+        return false;
+    }
+
+    fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+        return .{ .ask = .{ .call_id = call.id, .what = "proof" } };
+    }
+
+    fn wait(
+        context: *anyopaque,
+        _: seam.Approval,
+    ) std.mem.Allocator.Error!seam.ApprovalWait.Outcome {
+        const held: *HeldApproval = @ptrCast(@alignCast(context));
+        held.asked.store(true, .release);
+        return .allow;
+    }
+};
+
+// reference: src/agent_core/cm_stream_test.odin:30
+test "agent core: a native streamed call holds its approval until the arguments end" {
+    const Stream = @import("../codemode/stream.zig");
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const stop: std.atomic.Value(bool) = .init(false);
+    for ([_]Stream.Mode{ .on, .off }) |mode| {
+        var memory: std.heap.ArenaAllocator = .init(gpa);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var proof: StreamProof = .{ .wait_ms = 0 };
+        var held: HeldApproval = .{};
+        var tool: tools_module.codemode = .{
+            .gpa = gpa,
+            .io = io,
+            .catalog = proof.catalog(),
+            .mode = mode,
+            .gate = .{
+                .context = &held,
+                .preview_fn = HeldApproval.preview,
+                .check_fn = HeldApproval.check,
+            },
+            .outcome = .{},
+        };
+        defer tool.deinit();
+        const tools = tool.tools();
+        var call: tools_module.Call = .{
+            .id = "call_proof",
+            .name = "codemode",
+            .args_json = PROOF_PREFIX,
+            .approval = .{ .context = &held, .wait = HeldApproval.wait },
+        };
+        const streaming = tools.stream(call);
+        try testing.expectEqual(mode == .on, streaming);
+        if (streaming) {
+            try held.reached_gate.waitTimeout(io, .{
+                .duration = .{ .raw = .fromSeconds(10), .clock = .awake },
+            });
+            try io.sleep(.fromMilliseconds(30), .awake);
+            try testing.expect(!held.asked.load(.acquire));
+            call.args_json = PROOF_TAIL;
+            try testing.expect(tools.stream(call));
+        }
+        call.args_json = PROOF_PREFIX ++ PROOF_TAIL;
+        const result = tools.run(arena, call, &stop);
+        try testing.expect(held.asked.load(.acquire));
+        try testing.expect(!result.is_error);
+        try testing.expectEqual(1, proof.count);
+    }
+}
+
 fn row_object(arena: std.mem.Allocator, row: []const u8) !std.json.ObjectMap {
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, row, .{})).object;
 }
