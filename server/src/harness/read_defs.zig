@@ -4467,10 +4467,13 @@ test "read defs: a byte cut names the total and the next offset, a long line its
         "[1 long lines cut at 2000 bytes; codemode read_all(path) gives the exact bytes]\n") != null);
 }
 
+// reference: src/harness/bounded_read_test.odin:232 (direct calls)
 test "read defs: fractional and text offsets read as the defaults, a cancel flag is ignored" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    // This reference directory has only the file "a".
+    try fixture.tmp.dir.deleteTree(testing.io, "src");
     try fixture.put("a", "first\r\nsecond\n");
     // A direct read never checks the cancel flag; a batch checks it before the start.
     var stop: std.atomic.Value(bool) = .init(true);
@@ -4499,7 +4502,10 @@ test "read defs: fractional and text offsets read as the defaults, a cancel flag
     }
     const absent = try fixture.call(files.read, "{\"path\":\"absent\"}", false);
     try testing.expect(absent.failed);
-    try testing.expect(std.mem.startsWith(u8, absent.text, "cannot read absent: Not_Exist"));
+    try testing.expectEqualStrings(
+        "cannot read absent: Not_Exist\nNearest folder that exists: .. It has: a.",
+        absent.text,
+    );
 }
 
 test "read defs: a C struct field is a variable in the outline, a nested struct a struct" {
