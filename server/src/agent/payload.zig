@@ -12,9 +12,8 @@ const codec = @import("../wire/codec.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-/// The segment kinds, in the wire's tokens. Skills, skill lists and folds have no segment of
-/// their own here: their text counts in the conversation.
-pub const Kind = enum { tool, base, workdir, instructions, conversation, tool_result };
+/// The segment kinds, in the wire's tokens.
+pub const Kind = enum { tool, base, workdir, instructions, skill, conversation, tool_result };
 
 const Group = enum { tools, system, messages };
 
@@ -22,7 +21,7 @@ fn group_of(kind: Kind) Group {
     return switch (kind) {
         .tool => .tools,
         .base, .workdir, .instructions => .system,
-        .conversation, .tool_result => .messages,
+        .skill, .conversation, .tool_result => .messages,
     };
 }
 
@@ -72,6 +71,13 @@ pub fn segments(
     );
     try system_segments(arena, &list, request.system);
     for (request.messages) |*message| {
+        if (message.blocks.len == 1 and message.blocks[0] == .skill_text) {
+            const skill = message.blocks[0].skill_text;
+            const name = if (skill.provenance.name.len > 0) skill.provenance.name else "?";
+            const label = try arena.print("skill: {s}", .{name});
+            try add(arena, &list, .skill, label, fold.tokens(message[0..1]), true);
+            continue;
+        }
         const kind: Kind = for (message.blocks) |block| {
             if (block == .tool_result) break .tool_result;
         } else .conversation;

@@ -864,7 +864,7 @@ fn payload_group(kind: payload_module.Kind) enum { tools, system, messages } {
     return switch (kind) {
         .tool => .tools,
         .base, .workdir, .instructions => .system,
-        .conversation, .tool_result => .messages,
+        .skill, .conversation, .tool_result => .messages,
     };
 }
 
@@ -1033,6 +1033,69 @@ test "agent payload: the kept pin supplies the system and tool rows" {
     const system_tokens: i64 = @intCast(system.len / 4);
     try testing.expect(system_tokens >= system_sum);
     try testing.expect(system_tokens - system_sum <= kept.segments.len);
+}
+
+// reference: src/agent_core/payload_test.odin:225
+test "agent payload: quoted skill names round trip without joining conversation" {
+    const gpa = testing.allocator;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const directory = try fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+    const replies = [_]fake.Reply{.{ .script = .{} }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.parts.cwd = directory;
+    var tools: TestTools = .{};
+    h.native.tools = tools.tools();
+    const name = "a\"b\\c\nd";
+    const want = "skill: " ++ name;
+    const text: [600]u8 = @splat('s');
+    try h.native.history.append_text(.user, "Synthetic task.");
+    try h.native.history.append(.{ .role = .user, .blocks = &.{.{ .skill_text = .{
+        .text = &text,
+        .provenance = .{ .name = name, .action = .load },
+    } }} });
+    var events: std.Io.Writer.Allocating = .init(arena);
+    try h.native.agent().prompt(.{ .text = "" });
+    try pull(&h.native, &events, null);
+    const json = try h.native.agent().payload(arena);
+    const probe = try std.json.parseFromSliceLeaky(struct {
+        segments: []const struct { kind: enum {
+            tool,
+            base,
+            workdir,
+            instructions,
+            skills_list,
+            skill,
+            fold,
+            conversation,
+            tool_result,
+        }, name: []const u8, tokens: i64, dynamic: bool, pending: bool },
+    }, arena, json, .{ .ignore_unknown_fields = true });
+    var skill_tokens: ?i64 = null;
+    var conversation_tokens: ?i64 = null;
+    for (probe.segments) |row| switch (row.kind) {
+        .skill => {
+            try testing.expectEqualStrings(want, row.name);
+            try testing.expect(row.tokens >= 150);
+            try testing.expect(row.dynamic);
+            skill_tokens = row.tokens;
+        },
+        .conversation => conversation_tokens = row.tokens,
+        else => {},
+    };
+    const skill = skill_tokens orelse return error.MissingPayloadRow;
+    const conversation = conversation_tokens orelse return error.MissingPayloadRow;
+    try testing.expect(conversation < skill);
+    try h.finish();
+    try testing.expectEqual(1, h.server.bodies.items.len);
+    const body = try PayloadBody.read(arena, h.server.bodies.items[0]);
+    try testing.expectEqual(.user, body.messages[2].role);
+    try testing.expectEqualStrings(&text, body.messages[2].content);
 }
 
 test "agent core: a worker's wait ends the turn after its batch; a user message takes it back" {
