@@ -176,7 +176,8 @@ test "reference scout: watch stability ignores relation and navigation rows" {
     const timed_out = timeout ++ tail;
     try std.testing.expectEqualStrings(try stable(arena, confirmed), try stable(arena, timed_out));
     try std.testing.expectEqualStrings(try stable(arena, timed_out), head ++ tail);
-    const edited = timeout ++ "map.odin (2 lines) odin\n  2-2 struct Beta\n[end of selected rows]\n";
+    const edited = timeout ++
+        "map.odin (2 lines) odin\n  2-2 struct Beta\n[end of selected rows]\n";
     try std.testing.expect(!std.mem.eql(
         u8,
         try stable(arena, edited),
