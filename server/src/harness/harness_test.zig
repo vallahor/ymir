@@ -3269,6 +3269,105 @@ test "harness: the scratch folder and ymir's state stay out of find and grep" {
     try testing.expectEqual(0, failed);
 }
 
+fn search_receiver_setup(fixture: *Fixture) (std.mem.Allocator.Error ||
+    std.process.Environ.GetAllocError || error{ SkipZigTest, MissingSearchProgram })!void {
+    const arena = fixture.arena_state.allocator();
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    try fixture.harness.search.configure(.{
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+        .fff = .{ .override = library },
+    });
+    if (fixture.harness.search.rg == null) return error.MissingSearchProgram;
+}
+
+fn search_receiver_call(fixture: *Fixture, tool: catalog.Kind, args: []const u8) catalog.Result {
+    return fixture.harness.run(
+        fixture.arena_state.allocator(),
+        tool,
+        args,
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+}
+
+fn expect_scratch_not_searched(
+    text: []const u8,
+    failed: bool,
+    sees_project: bool,
+) error{TestUnexpectedResult}!void {
+    errdefer std.debug.print("search result: {q}\n", .{text});
+    try testing.expect(!failed);
+    for ([_][]const u8{ "copy/a.odin", "scratch_needle", "tmp/w1", "project.json" }) |name| {
+        try testing.expect(std.mem.find(u8, text, name) == null);
+    }
+    if (sees_project) try testing.expect(std.mem.find(u8, text, "a.odin") != null);
+}
+
+// reference: src/harness/miss_hint_test.odin:72
+test "search receiver: the default keeps scratch out of find, grep and scout" {
+    var fixture: Fixture = undefined;
+    try fixture.init_with_scratch("/bin/bash", &.{null}, ".ymir/local/tmp/w1");
+    defer fixture.deinit();
+    try search_receiver_setup(&fixture);
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    try put_file(root, ".ymir/local/.gitignore", "*\n");
+    try put_file(root, ".ymir/local/tmp/w1/copy/a.odin", "package a // scratch_needle\n");
+    try put_file(root, "src/a.odin", "package a\n");
+    try put_file(root, ".ymir/local/project.json", "{}");
+
+    try testing.expectEqual(.fff, fixture.harness.search.order.load(.acquire));
+    for ([_][]const u8{ "{\"pattern\":\"*.odin\"}", "{\"pattern\":\"*\"}" }) |args| {
+        const found = search_receiver_call(&fixture, .find, args);
+        try expect_scratch_not_searched(found.text, found.failed, true);
+        try testing.expectEqualStrings("{\"search\":\"rg\"}", found.details_json);
+    }
+    const missed = search_receiver_call(&fixture, .grep, "{\"pattern\":\"scratch_needle\"}");
+    try expect_scratch_not_searched(missed.text, missed.failed, false);
+    try testing.expectEqualStrings("{\"search\":\"fff\"}", missed.details_json);
+
+    const dir = try Io.Dir.cwd().openDir(testing.io, root, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var disk: @import("../scout/tree.zig").DiskTree = .{ .io = testing.io, .root = dir };
+    var tree = disk.tree();
+    tree.checkout = root;
+    var finder: TreeFinder = .{ .io = testing.io };
+    defer finder.deinit();
+    var scout: @import("../scout/tool.zig").Scout = .{
+        .io = testing.io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+    };
+    const tree_result = try scout.call(
+        arena,
+        "{\"mode\":\"tree\",\"depth\":6,\"json\":true}",
+        false,
+    );
+    try expect_scratch_not_searched(tree_result.text, tree_result.failed, true);
+
+    // The same default route finds the same needle when it is under src, after a real write.
+    const written = search_receiver_call(
+        &fixture,
+        .write,
+        "{\"path\":\"src/a.odin\",\"content\":\"package a // scratch_needle\\n\"}",
+    );
+    try testing.expect(!written.failed);
+    const control = search_receiver_call(
+        &fixture,
+        .grep,
+        "{\"pattern\":\"scratch_needle\",\"expand\":\"none\"}",
+    );
+    try testing.expect(!control.failed);
+    try testing.expectEqualStrings("src/a.odin:1:package a // scratch_needle\n", control.text);
+    try testing.expectEqualStrings("{\"search\":\"fff\"}", control.details_json);
+}
+
 test "harness: a grep past the cap names its spill file; a read stops at the read cap" {
     var fixture: Fixture = undefined;
     try fixture.init();
