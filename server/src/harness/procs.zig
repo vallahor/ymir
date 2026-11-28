@@ -118,9 +118,9 @@ const RetainedGroup = struct {
     handle: Child.Group,
     /// A Linux pidfd does not carry the group number in the handle value.
     number: i32,
+    /// Non-null for a pooled shell. Its numeric cleanup handle grants no access.
+    pool_members: ?proc_stacks.GroupMembers = null,
 };
-
-extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
 
 /// The most shells, jobs and warm shells at once.
 pub const SLOTS_MAX: u32 = 16;
@@ -1734,17 +1734,25 @@ pub fn running_job_numbers(procs: *Procs, out: *[SLOTS_MAX]u32) []const u32 {
 
 /// Whether `pid` is in a live job or a group the run retained after its shell ended.
 pub fn owns(procs: *Procs, pid: i32) bool {
-    if (IS_WINDOWS or pid <= 1) return false;
+    return procs.owns_process(proc_stacks.identify(procs.io, pid) orelse return false);
+}
+
+/// Check a live process observation against this run's job and retained group records.
+pub fn owns_process(procs: *Procs, process_identity: proc_stacks.Identity) bool {
+    if (IS_WINDOWS) return false;
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
-    const group = proc_stacks.group_of(pid);
-    if (group <= 1) return false;
+    const group = process_identity.group;
     for (&procs.slots) |*slot| {
         if (slot.job and slot.pid.load(.acquire) == group) return true;
     }
-    const session = getsid(pid);
-    for (procs.groups) |entry| {
-        const retained = entry orelse continue;
+    const session = process_identity.session;
+    for (&procs.groups) |*entry| {
+        const retained = if (entry.*) |*value| value else continue;
+        if (retained.pool_members) |*members| {
+            if (members.contains(process_identity)) return true;
+            continue;
+        }
         switch (retained.handle) {
             .leader => |leader| if (group == leader) return true,
             .session => |leader| if (session == leader) return true,
@@ -2016,8 +2024,7 @@ fn dispatch(procs: *Procs, ev: Event) void {
                     } else {
                         for (std.enums.values(Channel)) |ch| procs.read_channel(index, ch);
                         slot.group_full = !procs.keep_group(
-                            group,
-                            slot.pid.load(.acquire),
+                            .{ .handle = group, .number = slot.pid.load(.acquire) },
                             slot.group_file,
                         );
                         procs.retire_channels(slot);
@@ -2075,7 +2082,8 @@ fn dispatch(procs: *Procs, ev: Event) void {
 }
 
 /// If no entry is free, end the new group before its identity can be lost.
-fn keep_group(procs: *Procs, group: Child.Group, number: i32, file: ?group_records.Record) bool {
+fn keep_group(procs: *Procs, retained: RetainedGroup, file: ?group_records.Record) bool {
+    const group = retained.handle;
     if (!group.empty()) {
         procs.mutex.lockUncancelable(procs.io);
         var count: u32 = 0;
@@ -2091,7 +2099,7 @@ fn keep_group(procs: *Procs, group: Child.Group, number: i32, file: ?group_recor
         }
         for (&procs.groups, 0..) |*entry, i| {
             if (entry.* != null) continue;
-            entry.* = .{ .handle = group, .number = number };
+            entry.* = retained;
             procs.group_files[i] = file;
             procs.mutex.unlock(procs.io);
             if (file) |record| group_records.remember(procs.io, procs.records_dir, record);
@@ -2675,8 +2683,7 @@ fn check_end(procs: *Procs, index: usize) void {
             if (!IS_WINDOWS) if (slot.eof_group) |group| {
                 if (slot.stop == .none) {
                     slot.group_full = !procs.keep_group(
-                        group,
-                        slot.pid.load(.acquire),
+                        .{ .handle = group, .number = slot.pid.load(.acquire) },
                         slot.group_file,
                     );
                 } else procs.end_recorded(group, slot.group_file);
@@ -2767,7 +2774,17 @@ fn pool_end(procs: *Procs, index: usize) void {
         if (!IS_WINDOWS) {
             const group: Child.Group = .{ .leader = slot.pool_job };
             if (slot.keep_group and slot.stop == .none) {
-                slot.group_full = !procs.keep_group(group, slot.pool_job, null);
+                const members: proc_stacks.GroupMembers = if (slot.child_live and
+                    !slot.child.os.reaped) proc_stacks.group_members(
+                    procs.io,
+                    slot.pool_job,
+                    slot.child.os.pid,
+                ) else .{};
+                slot.group_full = !procs.keep_group(.{
+                    .handle = group,
+                    .number = slot.pool_job,
+                    .pool_members = members,
+                }, null);
             } else procs.end_recorded(group, null);
         }
     } else if (keep and slot.pool_job > 1) {

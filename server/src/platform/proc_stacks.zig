@@ -106,6 +106,88 @@ pub fn own_pid() i32 {
 }
 
 extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
+extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
+
+pub const Identity = struct {
+    pid: i32,
+    group: i32,
+    session: i32,
+    start: u64,
+};
+
+/// Read the group and session only while the process with this start time is live.
+pub fn identify(io: Io, pid: i32) ?Identity {
+    if (pid <= 1) return null;
+    const before = lifeline.identify(io, pid) orelse return null;
+    const group = group_of(pid);
+    const session = getsid(pid);
+    const after = lifeline.identify(io, pid) orelse return null;
+    if (before.start != after.start or after.start == 0) return null;
+    if (group <= 1 or session <= 1) return null;
+    return .{ .pid = pid, .group = group, .session = session, .start = after.start };
+}
+
+extern "c" fn proc_listpids(u32, u32, *anyopaque, c_int) c_int;
+const PROC_PGRP_ONLY = 2;
+const GROUP_MEMBERS_MAX = 64;
+
+/// A bounded snapshot of identities, independent of the number used for group cleanup.
+pub const GroupMembers = struct {
+    identities: [GROUP_MEMBERS_MAX]Identity = undefined,
+    count: u32 = 0,
+
+    pub fn contains(members: *const GroupMembers, identity: Identity) bool {
+        for (members.identities[0..members.count]) |member| {
+            if (std.meta.eql(member, identity)) return true;
+        }
+        return false;
+    }
+
+    fn collect(members: *GroupMembers, io: Io, pid: i32, group: i32, session: i32) bool {
+        const member = identify(io, pid) orelse return true;
+        if (member.group != group or member.session != session) return true;
+        if (members.count == GROUP_MEMBERS_MAX) return false;
+        members.identities[members.count] = member;
+        members.count += 1;
+        return true;
+    }
+};
+
+/// Take the snapshot while the caller holds the session leader's wait right. Even if the
+/// pooled command's group number has already been reused, it cannot name a foreign session.
+pub fn group_members(io: Io, group: i32, session: i32) GroupMembers {
+    if (group <= 1 or session <= 1) return .{};
+    var result: GroupMembers = .{};
+    switch (builtin.os.tag) {
+        .macos => {
+            var pids: [GROUP_MEMBERS_MAX + 1]i32 = undefined;
+            const bytes = proc_listpids(
+                PROC_PGRP_ONLY,
+                @intCast(group),
+                &pids,
+                @sizeOf(@TypeOf(pids)),
+            );
+            if (bytes <= 0 or bytes >= @sizeOf(@TypeOf(pids))) return .{};
+            for (pids[0..@divTrunc(@as(usize, @intCast(bytes)), @sizeOf(i32))]) |pid| {
+                if (!result.collect(io, pid, group, session)) return .{};
+            }
+        },
+        .linux => {
+            var dir = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return .{};
+            defer dir.close(io);
+            var entries = dir.iterate();
+            for (0..PROC_ENTRIES_MAX) |_| {
+                const item = (entries.next(io) catch return .{}) orelse return result;
+                const pid = std.fmt.parseInt(i32, item.name, 10) catch continue;
+                if (group_of(pid) != group) continue;
+                if (!result.collect(io, pid, group, session)) return .{};
+            }
+            return .{};
+        },
+        else => return .{},
+    }
+    return result;
+}
 
 /// The process group of the live process `pid`; 0 when it is gone or no process groups exist.
 pub fn group_of(pid: i32) i32 {
