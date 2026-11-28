@@ -2007,6 +2007,38 @@ test "runner: opening a session makes the project id and the local folder's .git
     try testing.expectEqualStrings(expected, json);
 }
 
+// reference: src/project_db/project_db.odin:32; src/project/project_test.odin:101
+test "runner: a bare repository has no project state" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const bare = fixture.root;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    const git = try std.process.run(arena, io, .{
+        .argv = &.{ "/usr/bin/git", "init", "-q", "--bare" },
+        .cwd = .{ .path = bare },
+        .environ_map = &env,
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, git.term);
+    if (fixture.open()) |runner| {
+        var unexpected = runner;
+        unexpected.close();
+        return error.UnexpectedBareProject;
+    } else |err| {
+        try testing.expectEqual(error.Project, err);
+    }
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, ".ymir", .{}));
+}
+
 /// Opens the runner with a project local and a session settings file in the fixture's root.
 fn open_with_files(fixture: *Fixture, local: []const u8, session_file: []const u8) !Runner {
     var options = fixture.options(fixture.root, null);
