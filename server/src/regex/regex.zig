@@ -40,6 +40,50 @@ pub const ExecError = error{
     IntsLimit,
 };
 
+/// A request owns one compiled program per subject mode.
+pub const Cache = struct {
+    entries: [2]?Entry = @splat(null),
+
+    pub const empty: Cache = .{};
+
+    const Entry = struct {
+        memory: std.heap.ArenaAllocator.State,
+        pattern: []const u8,
+        flags: pike.Flags,
+        program: pike.Program,
+    };
+
+    pub fn deinit(cache: *Cache, gpa: Allocator) void {
+        for (cache.entries) |entry| {
+            if (entry) |old| old.memory.promote(gpa).deinit();
+        }
+        cache.* = undefined;
+    }
+
+    fn compile(
+        cache: *Cache,
+        gpa: Allocator,
+        pattern: []const u8,
+        flags: pike.Flags,
+    ) (ExecError || Allocator.Error)!pike.Program {
+        const slot = &cache.entries[if (flags.unicode) 0 else 1];
+        if (slot.*) |entry| {
+            if (std.meta.eql(entry.flags, flags) and std.mem.eql(u8, entry.pattern, pattern)) {
+                return entry.program;
+            }
+            entry.memory.promote(gpa).deinit();
+            slot.* = null;
+        }
+        var memory: std.heap.ArenaAllocator = .init(gpa);
+        errdefer memory.deinit();
+        const arena = memory.allocator();
+        const key = try arena.dupe(u8, pattern);
+        const program = try compile_program(arena, key, flags);
+        slot.* = .{ .memory = memory.state, .pattern = key, .flags = flags, .program = program };
+        return program;
+    }
+};
+
 /// The matches of pattern in s from byte init (0-based), at most
 /// max_matches. out gets, per match, the byte offsets (start, end; -1 when a group did not
 /// take part) of the whole match and of each group. flags: i (ignore case), x (ignore spaces),
@@ -57,6 +101,35 @@ pub fn exec(
     strict: bool,
     out_max: usize,
     last: isize,
+) (ExecError || Allocator.Error)!usize {
+    return exec_cached(
+        gpa,
+        s,
+        pattern_in,
+        flag_text_in,
+        init,
+        max_matches,
+        out,
+        strict,
+        out_max,
+        last,
+        null,
+    );
+}
+
+/// `exec` with optional request-owned compiled programs. Each scan has its own VM state.
+pub fn exec_cached(
+    gpa: Allocator,
+    s: []const u8,
+    pattern_in: []const u8,
+    flag_text_in: []const u8,
+    init: isize,
+    max_matches: usize,
+    out: *std.ArrayList(i64),
+    strict: bool,
+    out_max: usize,
+    last: isize,
+    cache: ?*Cache,
 ) (ExecError || Allocator.Error)!usize {
     if (pattern_in.len > PATTERN_MAX) return error.PatternTooLong;
     if (init < 0 or init > s.len) return error.InitPastEnd;
@@ -95,22 +168,10 @@ pub fn exec(
         &compile_buffer,
         arena_state.allocator(),
     );
-    const arena = compile_state.allocator();
-    var compiled = pattern;
-    if (!flags.unicode) {
-        // byte mode compiles literal code points to one byte: each pattern byte as its code point
-        var b: std.ArrayList(u8) = .empty;
-        for (pattern) |c| {
-            var buf: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(c, &buf) catch unreachable;
-            try b.appendSlice(arena, buf[0..n]);
-        }
-        compiled = b.items;
-    }
-    const program = pike.create(arena, compiled, flags) catch |err| switch (err) {
-        error.BadRegex => return if (has_lookaround(pattern)) error.Lookaround else error.BadRegex,
-        else => |rest| return rest,
-    };
+    const program = if (cache) |owner|
+        try owner.compile(gpa, pattern, flags)
+    else
+        try compile_program(compile_state.allocator(), pattern, flags);
     const groups = program.save_top / 2 + 1;
     var m = try pike.Machine.init(gpa, &program, RUN_BYTES);
     defer m.deinit(gpa);
@@ -145,6 +206,28 @@ pub fn exec(
     }
     if (scan.found > max_matches) return error.RegexMatchLimit;
     return groups;
+}
+
+fn compile_program(
+    arena: Allocator,
+    pattern: []const u8,
+    flags: pike.Flags,
+) (ExecError || Allocator.Error)!pike.Program {
+    var compiled = pattern;
+    if (!flags.unicode) {
+        // Byte mode compiles each pattern byte as its code point.
+        var bytes: std.ArrayList(u8) = .empty;
+        for (pattern) |byte| {
+            var buffer: [4]u8 = undefined;
+            const size = std.unicode.utf8Encode(byte, &buffer) catch unreachable;
+            try bytes.appendSlice(arena, buffer[0..size]);
+        }
+        compiled = bytes.items;
+    }
+    return pike.create(arena, compiled, flags) catch |err| switch (err) {
+        error.BadRegex => if (has_lookaround(pattern)) error.Lookaround else error.BadRegex,
+        else => |rest| rest,
+    };
 }
 
 /// POSIX classes and the group depth, checked before the parse.
