@@ -1500,6 +1500,116 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     );
 }
 
+// reference: src/harness/scout_evidence_test.odin:10-16,19-66
+test "reference scout: exact recall across edit and ownership" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files = [_]File{.{
+        .path = "src/a.odin",
+        .data = "package a\nalpha :: proc() -> int {return 7}\n",
+    }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.session = "evidence";
+    const first = try fixture.scout.call(arena,
+        \\{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"alpha"},
+        \\{"id":"b","op":"body","from":"s"}],"view":"full"}
+    , false);
+    try testing.expect(!first.failed);
+    const header = "Evidence s1-ab (src); recall: tools.scout{recall=\"s1-ab\"}\n";
+    try testing.expectStringStartsWith(first.text, header);
+    const retained = first.text[header.len..];
+    try expect_contains(retained, "return 7");
+
+    const args = "{\"recall\":\"s1-ab\"}";
+    const recall = try fixture.scout.call(arena, args, false);
+    try testing.expect(!recall.failed);
+    try expect_contains(recall.text, "recalled, not rerun (scope: src;");
+    const unchanged = "Source: unchanged since (1 file checked).\n";
+    try expect_contains(recall.text, unchanged);
+    const body_start = std.mem.find(u8, recall.text, unchanged) orelse return error.MissingSource;
+    try expect_text(retained, recall.text[body_start + unchanged.len ..]);
+    const structured = try fixture.scout.call(arena, "{\"json\":true,\"recall\":\"s1-ab\"}", false);
+    try testing.expect(!structured.failed);
+    try expect_contains(structured.text, "return 7");
+    try testing.expectStringEndsWith(structured.text, retained);
+
+    files[0].data = "package a\nalpha :: proc() -> int {return 8}\n";
+    const stale = try fixture.scout.call(arena, args, false);
+    try testing.expect(!stale.failed);
+    try expect_contains(stale.text, "Source: changed or unreadable since: src/a.odin.");
+    try testing.expectStringEndsWith(stale.text, retained);
+    try expect_absent(stale.text, "return 8");
+    try check_reference_recall_refusals(arena, &fixture, args);
+
+    const symbols = "\"path\":\"src\",\"queries\":[" ++
+        "{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"alpha\"}]";
+    const raw = try fixture.scout.call(arena, "{\"json\":true," ++ symbols ++ "}", false);
+    try testing.expect(!raw.failed);
+    try expect_absent(raw.text, "Evidence s");
+    fixture.scout.store = null;
+    const bare = try fixture.scout.call(arena, "{" ++ symbols ++ "}", false);
+    try testing.expect(!bare.failed);
+    try expect_absent(bare.text, "Evidence s");
+}
+
+fn check_reference_recall_refusals(arena: Allocator, fixture: *Fixture, args: []const u8) !void {
+    const Policy = struct {
+        const Rule = enum { file, root };
+
+        fn check(context: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+            const rule: *const Rule = @ptrCast(@alignCast(context));
+            return switch (rule.*) {
+                .file => if (std.mem.endsWith(u8, path, "a.odin")) "private" else "",
+                .root => if (std.mem.endsWith(u8, path, "/src")) "private root" else "",
+            };
+        }
+    };
+    const attempts = fixture.memory.attempts;
+    for ([_]struct {
+        args: []const u8,
+        session: []const u8 = "evidence",
+        rule: ?Policy.Rule = null,
+        want: []const u8,
+    }{
+        .{ .args = args, .session = "other", .want = "another session" },
+        .{ .args = "{\"recall\":\"s9-zz\"}", .want = "unknown or expired scout id" },
+        .{ .args = args, .rule = .file, .want = "recall blocked: private" },
+        .{ .args = args, .rule = .root, .want = "recall blocked: private root" },
+        .{
+            .args = "{\"path\":\"src\",\"recall\":\"s1-ab\"}",
+            .want = "recall takes only recall=<id>",
+        },
+    }) |refusal| {
+        var rule = refusal.rule;
+        fixture.scout.session = refusal.session;
+        fixture.scout.read_scope = if (rule) |*active|
+            .{ .context = active, .check = Policy.check }
+        else
+            null;
+        const result = try fixture.scout.call(arena, refusal.args, false);
+        try testing.expect(result.failed);
+        try expect_contains(result.text, refusal.want);
+        try expect_absent(result.text, "return");
+        fixture.scout.read_scope = null;
+    }
+    try testing.expectEqual(attempts, fixture.memory.attempts);
+    const tree = try fixture.scout.call(arena, "{\"path\":\"src\",\"mode\":\"tree\"}", false);
+    try testing.expect(!tree.failed);
+    try testing.expectStringStartsWith(tree.text, "Evidence ");
+    const end = std.mem.find(u8, tree.text, " (") orelse return error.MissingRecallId;
+    const tree_args = try arena.print("{{\"recall\":\"{s}\"}}", .{tree.text["Evidence ".len..end]});
+    const again = try fixture.scout.call(arena, tree_args, false);
+    try testing.expect(!again.failed);
+    try expect_contains(again.text, "Source: not tracked for this result");
+    var root: Policy.Rule = .root;
+    fixture.scout.read_scope = .{ .context = &root, .check = Policy.check };
+    defer fixture.scout.read_scope = null;
+    try expect_refusal(&fixture.scout, arena, tree_args, "recall blocked: private root");
+}
+
 test "scout tool: readable output bound" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
