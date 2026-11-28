@@ -898,6 +898,7 @@ const Recorded = struct {
         _: helpers.Helper,
         _: []const u8,
         _: *const std.atomic.Value(bool),
+        _: ?i64,
     ) Allocator.Error!catalog_module.Result {
         return .{ .text = "" };
     }

@@ -975,6 +975,7 @@ const Desk = struct {
         helper: helpers.Helper,
         args_json: []const u8,
         _: *const std.atomic.Value(bool),
+        _: ?i64,
     ) Allocator.Error!Result {
         const desk: *Desk = @ptrCast(@alignCast(context));
         desk.seen = try desk.arena.print("{s} {s}", .{ @tagName(helper), args_json });

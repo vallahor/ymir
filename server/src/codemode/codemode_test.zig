@@ -4469,6 +4469,7 @@ const SlowWaits = struct {
         _: helpers_module.Helper,
         args_json: []const u8,
         _: *const std.atomic.Value(bool),
+        _: ?i64,
     ) std.mem.Allocator.Error!Result {
         const slow: *SlowWaits = @ptrCast(@alignCast(context));
         _ = arena;
@@ -4493,6 +4494,7 @@ test "codemode case 35: the transcript page keeps its continuation flag and refu
             helper: helpers_module.Helper,
             args: []const u8,
             _: *const std.atomic.Value(bool),
+            _: ?i64,
         ) std.mem.Allocator.Error!Result {
             const page: *@This() = @ptrCast(@alignCast(context));
             page.calls += 1;

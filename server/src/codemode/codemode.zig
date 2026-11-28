@@ -1642,6 +1642,7 @@ fn host_store(
     json_text: []const u8,
 ) Allocator.Error![]const u8 {
     const runner: *Runner = @ptrCast(@alignCast(context));
+    if (host_stop(runner)) return "";
     const kept_key = try store_key(runner.arena, key);
     const bytes = kept_key.len + json_text.len;
     if (bytes > STORE_BYTES_MAX - runner.stored_bytes) return "store budget exceeded";
@@ -3015,6 +3016,15 @@ fn nested_call(
     return recorded;
 }
 
+/// A pending message stops the run at its next tool call, not at a Lua instruction.
+fn check_call_stop(ev: *Eval, runner: *Runner) LuaFailure!void {
+    try eval.check_stop(ev, 0);
+    if (runner.options.steered) |steered| {
+        if (steered.load(.acquire)) runner.stop = .steered;
+    }
+    try eval.check_stop(ev, 0);
+}
+
 /// Check stop, limits and policy before dispatching a catalog call.
 fn begin_nested(
     ev: *Eval,
@@ -3030,12 +3040,8 @@ fn begin_nested(
         try refuse_after_read_error(ev, runner);
         runner.effect_ran = true;
     }
-    try eval.check_stop(ev, 0);
-    // A steer reaches a running script at its next call: the run stops with its output so far.
-    if (runner.options.steered) |steered| {
-        if (steered.load(.acquire)) runner.stop = .steered;
-    }
-    if (runner.stop == null and runner.observed >= runner.options.calls_max) {
+    try check_call_stop(ev, runner);
+    if (runner.observed >= runner.options.calls_max) {
         try drain_handles(runner, runner.handles.len);
         runner.limit_err = try runner.arena.print(
             "tool call limit ({d})",
@@ -4274,11 +4280,19 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);
+    try check_call_stop(ev, runner);
     const native_wait = waits and if (runner.options.coordination) |link| link.native_wait else false;
     const result = if (native_wait)
         try call_wait_tools(ev, runner, call_json)
     else if (runner.options.coordination) |link|
-        try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
+        try link.call(
+            link.context,
+            ev.arena,
+            helper,
+            call_json,
+            runner.options.stop,
+            if (runner.clock.io != null) runner.clock.deadline else null,
+        )
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
     else if (helper == .wait_workers and runner.catalog.find("wait") != null)
@@ -4312,6 +4326,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             .run = runner.top_started -| 1,
         },
     );
+    // Count the admitted call before latching a stop; Lua must not catch the timeout.
+    try eval.check_stop(ev, 0);
     if (result.failed and db_query) return tool_error(ev, "db_query", result.text);
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
@@ -6403,6 +6419,75 @@ const AdmissionFixture = struct {
         return .{ .text = "" };
     }
 };
+
+// reference: src/codemode/owner_tools_test.odin:12
+test "codemode: admitted owner timeout blocks later effects" {
+    const testing = std.testing;
+    const Owner = struct {
+        owners: u32 = 0,
+
+        fn call(
+            context: *anyopaque,
+            _: Allocator,
+            _: helpers.Helper,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) Allocator.Error!Result {
+            const runner: *Runner = @ptrCast(@alignCast(context));
+            const owner: *@This() = @ptrCast(@alignCast(runner.catalog.context));
+            owner.owners += 1;
+            runner.clock.deadline = runner.clock.mark() - 1000;
+            return .{ .text = "owner timed out after admission" };
+        }
+    };
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var owner: Owner = .{};
+    var jobs: AdmissionFixture = .{};
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    const io = testing.io;
+    var runner: Runner = .{
+        .arena = arena,
+        .catalog = .{ .context = &owner, .vtable = &.{
+            .list = AdmissionFixture.list,
+            .start = AdmissionFixture.start,
+            .wait = AdmissionFixture.wait,
+        } },
+        .options = .{ .stop = &cancelled, .io = io },
+        .tools = AdmissionFixture.list(&jobs),
+        .clock = .{ .io = io, .deadline = Clock.now_ms(io) + 60_000 },
+        .revert = null,
+    };
+    runner.options.coordination = .{ .context = &runner, .call = Owner.call };
+    var ev: Eval = undefined;
+    try ev.init(arena, .{ .ctx = &runner, .vtable = &HOST_VTABLE });
+    ev.lib_ctx = &runner;
+    // Use the synchronous owner boundary; the fixture replaces only the owner effect.
+    const owner_fn = try lib.builtin(&ev, "owner", lua_coordination);
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(owner_fn.u.func))] =
+        try arena.dupe(Value, &.{value.int_value(@backingInt(helpers.Helper.transcript))});
+    try testing.expect(!host_stop(&runner));
+    try testing.expectError(error.LuaError, eval.call_value(&ev, owner_fn, &.{}));
+    try testing.expectEqual(1, owner.owners);
+    try testing.expectEqual(@as(?Stop, .timed_out), runner.stop);
+    try testing.expect(ev.stopped);
+    try testing.expectEqual(1, runner.calls.items.len);
+
+    // Simulate a caught return and try both native boundaries even though the run stopped.
+    runner.catalog.context = &jobs;
+    try testing.expectError(
+        error.LuaError,
+        nested_call(&ev, &runner, .{ .builtin = .write }, "{}", false, .write, .ok),
+    );
+    _ = try host_store(&runner, "next", "true");
+    try testing.expectEqual(0, jobs.starts);
+    try testing.expectEqual(0, runner.local_store.values.count());
+    try testing.expectEqual(1, runner.calls.items.len);
+    try testing.expectEqual(@as(?Stop, .timed_out), runner.stop);
+    try testing.expect(ev.stopped);
+}
 
 // reference: src/codemode/lua_jobs_test.odin:150
 test "reference contract: expired or cancelled calls admit no jobs" {

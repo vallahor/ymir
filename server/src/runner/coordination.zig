@@ -278,7 +278,7 @@ pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
         .context = coordination,
         .native_wait = coordination.coord_ready,
         .worker_wait = coordination.coordinator.worker_caller(),
-        .call = helper_call,
+        .call = owner_helper_call,
         .test_record = record_test,
         .claims = claims_of_caller,
     };
@@ -305,6 +305,17 @@ fn helper_call(
     args_json: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
+    return owner_helper_call(context, arena, helper, args_json, stop, null);
+}
+
+fn owner_helper_call(
+    context: *anyopaque,
+    arena: Allocator,
+    helper: helpers_module.Helper,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+    deadline_ms: ?i64,
+) Allocator.Error!catalog_module.Result {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
     coordination.coordinator.in_script = true;
     return switch (helper) {
@@ -325,6 +336,7 @@ fn helper_call(
             arena,
             args_json,
             stop,
+            deadline_ms,
             coordination.db_notes,
         ),
         .transcript => db_read.transcript(
@@ -333,6 +345,7 @@ fn helper_call(
             arena,
             args_json,
             stop,
+            deadline_ms,
             .{ .through = coordination.transcript_capture() },
         ),
         .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
@@ -4675,6 +4688,75 @@ test "runner coordination: stacks reads a process in a running job's group, not 
     }
     try testing.expect(ended.failed);
     try testing.expectEqualStrings(refusal, ended.text);
+}
+
+// reference: src/agent_core/db_query_test.odin:102
+test "runner coordination: db deadline and steer" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "repo/.ymir/local");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/a.txt", .data = "x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/local/.keep", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const project_path = try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0);
+    // The runner opens its declared schema; both queries are independent of the empty run table.
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_path,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    var steered: std.atomic.Value(bool) = .init(false);
+    var options: codemode.Options = .{
+        .stop = &stop,
+        .steered = &steered,
+        .coordination = coordination.helpers(),
+        .io = io,
+    };
+    const warm = try codemode.run(gpa, arena, tools_catalog, "text(\"warm\")", options);
+    try testing.expect(!warm.failed);
+    options.timeout_ms = 1500;
+    const slow = "local n = 0\nwhile true do\n  text(\"call \" .. n)\n" ++
+        "  pcall(db, {sql=\"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c " ++
+        "WHERE x < 100000000) SELECT count(*) AS n FROM c\"})\n  n = n + 1\nend";
+    const started = std.Io.Timestamp.now(io, .awake);
+    const timed = try codemode.run(gpa, arena, tools_catalog, slow, options);
+    const elapsed = started.untilNow(io, .awake).toMilliseconds();
+    try testing.expect(elapsed < 5000);
+    try testing.expect(timed.failed);
+    try testing.expect(std.mem.find(u8, timed.text, "timed out") != null);
+    try testing.expect(std.mem.find(u8, timed.text, "call 0") != null);
+    errdefer std.debug.print("owner calls count: {s}\n", .{timed.details_json});
+    try testing.expect(std.mem.find(u8, timed.details_json, "\"calls\":1") != null or
+        std.mem.find(u8, timed.details_json, "\"calls\":2") != null);
+
+    options.timeout_ms = 60_000;
+    steered.store(true, .release);
+    const steer_started = std.Io.Timestamp.now(io, .awake);
+    const stopped = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "text(\"before\")\nwhile true do db{sql=\"SELECT 1\"} end",
+        options,
+    );
+    try testing.expect(steer_started.untilNow(io, .awake).toMilliseconds() < 3000);
+    try testing.expect(stopped.failed);
+    try testing.expect(std.mem.find(u8, stopped.text, "before") != null);
+    try testing.expect(std.mem.find(u8, stopped.text, "[stopped]\nsteered") != null);
 }
 
 test "runner coordination: a db miss names the tables or columns, in db{} and tools.db_query" {
