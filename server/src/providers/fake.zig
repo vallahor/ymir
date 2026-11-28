@@ -510,3 +510,41 @@ test "fake provider: a missing request ends the server at its deadline" {
     }));
     try std.testing.expectEqual(0, server.bodies.items.len);
 }
+
+// reference: src/agent_core/native_fixture_test.odin:369
+test "fake provider: missing or incomplete requests are finite" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const deadline_ms = 100;
+    const elapsed_ms_max = 2000;
+    for ([_]bool{ false, true }) |partial| {
+        var server = try Server.init(io, 0, &.{.{ .script = .{} }});
+        defer server.deinit(io, gpa);
+        const start = std.Io.Timestamp.now(io, .awake);
+        var serving = try io.concurrent(Server.serve_until, .{ &server, io, gpa, std.Io.Timeout{
+            .duration = .{ .raw = .fromMilliseconds(deadline_ms), .clock = .awake },
+        } });
+        defer if (serving.cancel(io)) |_| {} else |err| std.log.debug("fake server: {t}", .{err});
+        var client: ?net.Stream = null;
+        defer if (client) |connection| connection.close(io);
+        if (partial) {
+            const address = try net.IpAddress.parseIp4("127.0.0.1", server.port);
+            const connection = try address.connect(io, .{ .mode = .stream });
+            client = connection;
+            var buffer: [128]u8 = undefined;
+            var output = connection.writer(io, &buffer);
+            try output.interface.writeAll(
+                "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 9\r\n\r\nx",
+            );
+            try output.interface.flush();
+        }
+        // Await before closing the client. EOF must not release the incomplete read.
+        const result = serving.await(io);
+        try testing.expect(start.untilNow(io, .awake).toMilliseconds() < elapsed_ms_max);
+        try testing.expectEqual(@as(u32, if (partial) 1 else 0), server.accepted);
+        try testing.expectEqual(0, server.bodies.items.len);
+        try testing.expectEqual(partial, server.failure != null);
+        try testing.expectError(server.failure orelse error.Timeout, result);
+    }
+}
