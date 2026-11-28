@@ -556,11 +556,12 @@ fn spec_start_run(tool: *AgentTool, edits: []const []const u8) Allocator.Error!v
     if (refused.len > 0) return;
     const print = try tree_print.of(tool.gpa, tool.io, link.root, .{});
     if (!print.git) return;
+    const reuse_stamp = if (tool.test_harness) |harness| try harness.test_stamp(arena) else null;
     const id = tool.catalog.start_with("bash", args_json, .{
         .structured = true,
         .script = true,
         .helper = true,
-        .bash_purpose = .test_runner,
+        .bash_purpose = if (reuse_stamp != null) .spec_test else .test_runner,
     }, SpecTests.never()) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownTool => return,
@@ -583,6 +584,7 @@ fn spec_start_run(tool: *AgentTool, edits: []const []const u8) Allocator.Error!v
         .key = command,
         .log = log,
         .print = print,
+        .reuse_stamp = reuse_stamp,
     });
 }
 

@@ -723,7 +723,7 @@ const JOB_TIMEOUT_S_MAX: f64 = 1 << 32;
 const JOB_READ_MAX: u32 = 1 << 20;
 
 /// The number of a job id `bN`; null for any other text.
-fn job_number_of(id: []const u8) ?u32 {
+pub fn job_number_of(id: []const u8) ?u32 {
     if (id.len < 2 or id.len > 11 or id[0] != 'b' or id[1] == '0') return null;
     for (id[1..]) |byte| {
         if (!std.ascii.isDigit(byte)) return null;
@@ -968,8 +968,11 @@ pub fn run(
         return result;
     };
 
-    const known_test = stamp != null or (!background and options.bash_purpose == .test_runner and
-        cache.matches_shell(io, command, .ticket));
+    const known_test = switch (options.bash_purpose) {
+        .spec_test => background,
+        .test_runner => !background and cache.matches_shell(io, command, .ticket),
+        .tool, .git_query, .refs_scan => stamp != null,
+    };
     cache.begin_run(io, known_test);
     var running = true;
     defer if (running) cache.end_effect(io);

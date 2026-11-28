@@ -506,6 +506,15 @@ fn pytest_counts(r: *Report, s: []const u8) void {
 
 // ---- zig test and zig build test ----
 
+/// A `zig build test` summary identifies the format even when run through a script.
+pub fn has_zig_build_counts(text: []const u8) bool {
+    var lines: Lines = .{ .text = text };
+    while (lines.next()) |line| {
+        if (starts(line, "Build Summary: ") and zig_counts(line) != null) return true;
+    }
+    return false;
+}
+
 /// The bytes of a Zig failure's message: its lines before the first frame.
 const ZIG_MESSAGE_MAX: usize = 600;
 

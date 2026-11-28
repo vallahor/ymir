@@ -50,6 +50,7 @@ pub const Pending = struct {
     shell: Key,
     key: Key,
     stamp: Stamp,
+    spec_job: ?u32 = null,
     hit: ?Hit = null,
     served: bool = false,
 };

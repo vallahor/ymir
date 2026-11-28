@@ -3102,7 +3102,7 @@ fn begin_nested(
         .helper_query = target == .builtin and target.builtin == .bash and
             switch (runner.bash_purpose) {
                 .git_query => true,
-                .tool, .test_runner, .refs_scan => false,
+                .tool, .test_runner, .spec_test, .refs_scan => false,
             },
         .change = change,
         .untimed_from = untimed_from,

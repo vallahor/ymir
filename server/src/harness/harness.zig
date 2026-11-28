@@ -364,6 +364,18 @@ pub fn test_stamp(
     return .{ .files = files_proof, .generation = generation, .shells = epoch };
 }
 
+/// The speculative shell writes its exit file just before it leaves. Wait for that shell
+/// to settle before taking the after stamp. This wait does not run or cancel the job.
+pub fn settle_test_job(harness: *Harness, number: u32, stop: *const std.atomic.Value(bool)) void {
+    const settle_ns_max = std.time.ns_per_s;
+    const shells_running = harness.shells() orelse return;
+    const job = shells_running.find_job(number) orelse return;
+    switch (job) {
+        .slot => |id| _ = shells_running.wait(id, stop, settle_ns_max, false),
+        .record => {},
+    }
+}
+
 fn run_bash(
     harness: *Harness,
     arena: std.mem.Allocator,
