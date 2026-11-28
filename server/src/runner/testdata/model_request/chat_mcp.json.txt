@@ -149,7 +149,8 @@ ps={{title,accept?,needs?,task?,scout_skip?}}} creates and starts the tasks; pla
 one{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never
  closes a step).\nclose{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step
  (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nms
-g{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|m
+g{to?=parent, text, call?, reply?, urgent?, priority?, kind?} (to an ended own child: resumes it
+). worker{id,cancel?|m
 odel?|brief?}. wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also c
 onsult{question,handoff}, decisions, ask_user; checkpoint and rewind act after the script.\nOutc
 omes: every call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the sc
@@ -221,8 +222,8 @@ ings once. Prefer the final report and completion notice for review-ready delive
  FYI/ACK exchange.\nInterrupt another worker's wait only when necessary to unblock work or deliv
 er a consequential correction, not for status or routine coordination. Use call for a blocking q
 uestion and reply with its id, not send. Plain sends join the next request and do not interrupt
- an explicit worker wait. For a concrete actionable finding, start send text with \"[ymir findin
-g] \". Use urgent only for a correction that must steer the next request; it grants no cancellat
+ an explicit worker wait. For a concrete actionable finding, set kind=\"finding\" on the send. U
+se urgent only for a correction that must steer the next request; it grants no cancellat
 ion authority. User Stop, steer and cancel take precedence.\nmsg send and call return each messa
 ge's id and state (queued, delivered, answered, or undeliverable with the reason, at once); msg
  sent lists your recent messages and their states. An unanswered call is reported to you after 3

@@ -197,7 +197,10 @@ const MSG_SCHEMA =
     ":\"string\",\"enum\":[\"progress\",\"send\",\"call\",\"reply\",\"read\",\"forward\"" ++
     ",\"sent\"]},\"to\":{\"type\":\"string\"},\"text\":{\"type\":\"string\",\"descriptio" ++
     "n\":\"plain English sentences with normal spaces (\\\"exit 0\\\", not \\\"exit0\\\"" ++
-    ")\"},\"urgent\":{\"type\":\"boolean\"},\"id\":{\"type\":\"integer\",\"description\"" ++
+    ")\"},\"urgent\":{\"type\":\"boolean\"}," ++
+    "\"priority\":{\"type\":\"string\",\"enum\":[\"interrupt\",\"first\",\"normal\"]}," ++
+    "\"kind\":{\"type\":\"string\",\"enum\":[\"finding\",\"decision\"]}," ++
+    "\"id\":{\"type\":\"integer\",\"description\"" ++
     ":\"reply/forward: the message number; read: a call of yours to wait for; sent: a me" ++
     "ssage of yours\"},\"timeout\":{\"type\":\"number\",\"description\":\"read id: secon" ++
     "ds to wait, max 120\"}}}";
@@ -261,10 +264,10 @@ const WORKER_DESCRIPTION =
 const MSG_DESCRIPTION =
     "to: worker id/name, supervisor or * (tree). progress: useful history only, no wake; do n" ++
     "ot send routine progress or ACKs. send: next-request delivery; returns each id and state" ++
-    " (queued, or undeliverable when the recipient ended); prefix concrete findings with [ymi" ++
-    "r finding] and relayed user decisions with [ymir decision] to interrupt a wait. urgent s" ++
-    "teers the next request, not cancellation. call: a blocking question; returns at once, th" ++
-    "e answer comes as mail. reply: id. read: unread (id: wait for that call). forward: id to" ++
+    " (queued, or undeliverable when the recipient ended); set kind=finding for a finding or " ++
+    "kind=decision for a relayed user decision. urgent=true sets interrupt priority, not " ++
+    "cancellation. call: a blocking question; returns at once, the answer comes as mail. " ++
+    "reply: id. read: unread (id: wait for that call). forward: id to" ++
     " your supervisor when you cannot decide; text is your note. sent: your last messages and" ++
     " their states (queued, delivered, answered, undeliverable); id: one.";
 
@@ -327,7 +330,7 @@ pub const TOOLS = [_]Tool{
         .description = MSG_DESCRIPTION,
         .schema_json = MSG_SCHEMA,
         .effect = .agents,
-        .fields = &.{ "action", "id", "text", "timeout", "to", "urgent" },
+        .fields = &.{ "action", "id", "kind", "priority", "text", "timeout", "to", "urgent" },
         .strict = true,
     },
     .{
@@ -2128,6 +2131,8 @@ pub const MsgArgs = struct {
     call: bool = false,
     reply: i64 = 0,
     urgent: bool = false,
+    priority: ?db_module.MailPriority = null,
+    kind: ?SendKind = null,
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
 };
@@ -2139,6 +2144,8 @@ const MsgToolArgs = struct {
     to: []const u8 = "",
     text: []const u8 = "",
     urgent: bool = false,
+    priority: ?db_module.MailPriority = null,
+    kind: ?SendKind = null,
     id: i64 = 0,
     timeout: f64 = 0,
 };
@@ -2229,7 +2236,7 @@ fn msg_action(coordinator: *Coordinator, arena: Allocator, input: std.json.Value
                 "msg reply: no message #{d} of yours",
                 .{args.id},
             );
-            if (std.mem.startsWith(u8, mail.?.text, MAIL_APPROVAL_PREFIX)) {
+            if (mail.?.kind() == .approval) {
                 return coordinator.refuse(arena, MSG_APPROVAL_REFUSED, .{});
             }
             if (coordinator.caller.role != .oracle) {
@@ -2295,6 +2302,8 @@ fn msg_native(coordinator: *Coordinator, arena: Allocator, input: std.json.Value
             .call = action == .call,
             .reply = if (action == .reply) args.id else 0,
             .urgent = args.urgent,
+            .priority = args.priority,
+            .kind = args.kind,
             .direct = true,
         }),
         .read, .progress, .forward, .sent => coordinator.refuse(
@@ -2350,6 +2359,7 @@ fn progress(
     const recipients = try msg_recipients(coordinator.db, arena, coordinator.caller, to);
     for (recipients) |recipient| {
         _ = try db_module.mail_send(coordinator.db, .{
+            .event_kind = .message,
             .sender = coordinator.caller.id,
             .recipient = recipient,
             .text = text,
@@ -2393,6 +2403,8 @@ fn forward(coordinator: *Coordinator, arena: Allocator, args: MsgToolArgs) CallE
     }
     const now = coordinator.clock.wall_ms();
     const id = try db_module.mail_send(db, .{
+        .event_kind = .call,
+        .priority = outgoing_priority(args.priority, args.urgent, .call),
         .sender = me,
         .recipient = up,
         .text = text,
@@ -2567,6 +2579,30 @@ fn mail_state_text(
     });
 }
 
+pub const SendKind = enum { finding, decision };
+
+fn outgoing_kind(args: MsgArgs) db_module.MailKind {
+    if (args.call) return .call;
+    if (args.kind) |kind| return switch (kind) {
+        .finding => .finding,
+        .decision => .decision,
+    };
+    return .message;
+}
+
+fn outgoing_priority(
+    given: ?db_module.MailPriority,
+    urgent: bool,
+    kind: db_module.MailKind,
+) db_module.MailPriority {
+    if (urgent or kind == .decision) return .interrupt;
+    if (given) |priority| return priority;
+    return switch (kind) {
+        .call, .reply, .finding => .interrupt,
+        else => .normal,
+    };
+}
+
 fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
     var to = args.to;
     var asked: ?Call = null;
@@ -2579,7 +2615,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
             args.reply,
             coordinator.caller.id,
         )) orelse return coordinator.refuse(arena, "msg reply: no message #{d} of yours", .{args.reply});
-        if (approval_like(asked.?.text)) return coordinator.refuse(
+        if (asked.?.kind == .approval) return coordinator.refuse(
             arena,
             MSG_APPROVAL_REFUSED,
             .{},
@@ -2627,6 +2663,8 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     const now = coordinator.clock.wall_ms();
     if (args.reply != 0) {
         const mail: db_module.Mail = .{
+            .event_kind = .reply,
+            .priority = outgoing_priority(args.priority, args.urgent, .reply),
             .sender = coordinator.caller.id,
             .recipient = to,
             .text = args.text,
@@ -2643,6 +2681,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
             answer.reply_to = f.original;
             _ = try db_module.mail_send(coordinator.db, answer, now);
             _ = try db_module.mail_send(coordinator.db, .{
+                .event_kind = .message,
                 .sender = coordinator.caller.id,
                 .recipient = by,
                 .text = try arena.print(
@@ -2676,6 +2715,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
                 .{ args.reply, question.sender, question.text, args.text },
             );
             _ = try db_module.mail_send(coordinator.db, .{
+                .event_kind = .notice,
                 .sender = db_module.SENDER_YMIR,
                 .recipient = coordinator.caller.id,
                 .text = notice,
@@ -2697,16 +2737,20 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     // A call has one recipient: its id and where it is.
     var id: i64 = 0;
     var state: []const u8 = "";
+    const kind = outgoing_kind(args);
+    const priority = outgoing_priority(args.priority, args.urgent, kind);
     for (recipients) |recipient| {
         if (lines.written().len > 0) try lines.writer.writeByte('\n');
         // An ended recipient: undeliverable at once, kept with the reason.
         const dead = try dead_end(coordinator.db, arena, recipient);
         id = try db_module.mail_send(coordinator.db, .{
+            .event_kind = kind,
+            .priority = priority,
             .sender = coordinator.caller.id,
             .recipient = recipient,
             .text = args.text,
             .call = args.call,
-            .urgent = args.urgent,
+            .urgent = priority == .interrupt and (args.urgent or args.priority == .interrupt),
             .read = dead.len > 0,
             .failed = dead,
         }, now);
@@ -2770,6 +2814,7 @@ fn copy_to_supervisor(
     const supervisor = (try parent_of(coordinator.db, arena, recipient)) orelse return;
     if (std.mem.eql(u8, supervisor, me)) return;
     _ = try db_module.mail_send(coordinator.db, .{
+        .event_kind = .copy,
         .sender = db_module.SENDER_YMIR,
         .recipient = supervisor,
         .text = try arena.print(db_module.COPY_PREFIX ++ "main {s} your worker {s} (#{d}):\n{s}", .{
@@ -3020,7 +3065,7 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
     };
 }
 
-const Call = struct { sender: []const u8, text: []const u8 };
+const Call = struct { sender: []const u8, text: []const u8, kind: db_module.MailKind };
 
 /// The call row `call_id`, if it belongs to the caller: who asked and what.
 pub fn call_of(
@@ -3030,7 +3075,7 @@ pub fn call_of(
     recipient: []const u8,
 ) db_module.Error!?Call {
     var statement = try db.prepare(
-        "SELECT sender, text FROM mail WHERE id = ?1 AND recipient = ?2",
+        "SELECT sender, text, kind FROM mail WHERE id = ?1 AND recipient = ?2",
     );
     defer statement.finalize();
     try statement.bind_int(1, call_id);
@@ -3039,6 +3084,7 @@ pub fn call_of(
     return .{
         .sender = try arena.dupe(u8, statement.column_text(0)),
         .text = try arena.dupe(u8, statement.column_text(1)),
+        .kind = try db_module.read_mail_kind(statement.column_text(2)),
     };
 }
 

@@ -148,8 +148,9 @@ ion (implicit run, plan, step, parent; a refusal names the fix): plan{title,step
  a step; plan{} shows. start{task,step?,of?,scout|scout_skip} -> {run,text}.\ndone{status=pass|i
 ssues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).\n
 close{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check per crite
-rion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent,text,c
-all?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait
+rion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent, text,
+ call?, reply?, urgent?, priority?, kind?} (to an ended own child: resumes it). worker{id,cancel
+?|model?|brief?}. wait
 {ids?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also consult{question,han
 doff}, decisions, ask_user; checkpoint and rewind act after the script.\nOutcomes: every call an
 d helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not read 
@@ -219,7 +220,7 @@ mpletion notice for review-ready delivery, not an extra FYI/ACK exchange.\nInter
 ker's wait only when necessary to unblock work or deliver a consequential correction, not for st
 atus or routine coordination. Use call for a blocking question and reply with its id, not send. 
 Plain sends join the next request and do not interrupt an explicit worker wait. For a concrete a
-ctionable finding, start send text with \"[ymir finding] \". Use urgent only for a correction th
+ctionable finding, set kind=\"finding\" on the send. Use urgent only for a correction th
 at must steer the next request; it grants no cancellation authority. User Stop, steer and cancel
  take precedence.\nmsg send and call return each message's id and state (queued, delivered, answ
 ered, or undeliverable with the reason, at once); msg sent lists your recent messages and their 

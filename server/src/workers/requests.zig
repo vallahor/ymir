@@ -129,7 +129,12 @@ pub fn serve_with(scheduler: *Scheduler, housekeeper: ?Housekeeper) Scheduler.Er
     for (rows) |row| {
         const op = std.meta.stringToEnum(RowOp, row.op);
         if (op == .control) {
-            const call: db_module.Mail = .{ .sender = row.sender, .id = row.seq, .text = row.body };
+            const call: db_module.Mail = .{
+                .event_kind = .call,
+                .sender = row.sender,
+                .id = row.seq,
+                .text = row.body,
+            };
             if (try dispatch(scheduler, arena, call, housekeeper)) |reply| {
                 try answer(scheduler, arena, row.sender, row.seq, reply);
             }
@@ -453,12 +458,18 @@ test "worker model change: scheduler rejects another session and keeps the run" 
     try db_module.run_put(t.db, gpa, &worker, "s_1", "keep this answer");
     const pick =
         "{\"kind\":\"model\",\"id\":\"yw_1\",\"model\":\"fake/new\",\"thinking\":\"high\"}";
-    const refused = (try dispatch(&scheduler, arena, .{ .sender = "sup:s_2", .text = pick }, null)) orelse
-        return error.NoReply;
+    const refused = (try dispatch(&scheduler, arena, .{
+        .event_kind = .call,
+        .sender = "sup:s_2",
+        .text = pick,
+    }, null)) orelse return error.NoReply;
     try testing.expect(!refused.ok);
     try testing.expectEqualStrings("fake/old", scheduler.actor.get(0).model);
-    const accepted = (try dispatch(&scheduler, arena, .{ .sender = "sup:s_1", .text = pick }, null)) orelse
-        return error.NoReply;
+    const accepted = (try dispatch(&scheduler, arena, .{
+        .event_kind = .call,
+        .sender = "sup:s_1",
+        .text = pick,
+    }, null)) orelse return error.NoReply;
     try testing.expect(accepted.ok);
     const rows = try db_module.run_load(t.db, arena, false);
     try testing.expectEqual(@as(usize, 1), rows.len);

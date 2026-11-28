@@ -799,6 +799,8 @@ pub const Run = struct {
     plan: i64 = 0,
     step: u32 = 0,
     cause: EndCause = .none,
+    /// The process code of an unexpected exit.
+    death_code: ?i64 = null,
     /// Automatic retries spent per cause.
     retries: Retries = .{},
     /// The report{} status of the current attempt.

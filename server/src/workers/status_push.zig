@@ -304,7 +304,14 @@ test "status push: the step, the hold, the call to this agent and idle are in th
     try put(db, .{ .id = "yw_q", .parent = ME, .state = .queued, .held = .session });
     const call = try db_module.mail_send(
         db,
-        .{ .sender = "yw_s", .recipient = ME, .text = "which one?", .call = true },
+        .{
+            .event_kind = .call,
+            .priority = .interrupt,
+            .sender = "yw_s",
+            .recipient = ME,
+            .text = "which one?",
+            .call = true,
+        },
         5,
     );
     const want = try arena.print("[ymir status] yw_q: queued · held by the session limit\n" ++

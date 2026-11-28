@@ -48,7 +48,7 @@ ort and completion notice for review-ready delivery, not an extra FYI/ACK exchan
 nother worker's wait only when necessary to unblock work or deliver a consequential correction,
  not for status or routine coordination. Use call for a blocking question and reply with its id,
  not send. Plain sends join the next request and do not interrupt an explicit worker wait. For a
- concrete actionable finding, start send text with \"[ymir finding] \". Use urgent only for a co
+ concrete actionable finding, set kind=\"finding\" on the send. Use urgent only for a co
 rrection that must steer the next request; it grants no cancellation authority. User Stop, steer
  and cancel take precedence.\nmsg send and call return each message's id and state (queued, deli
 vered, answered, or undeliverable with the reason, at once); msg sent lists your recent messages
@@ -223,7 +223,8 @@ tep=N,state=?,brief=?} changes a step; plan{} shows. start{task,step?,of?,scout|
 run,text}.\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work
  ends (never closes a step).\nclose{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner cl
 oses a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: p
-lan=ID.\nmsg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{i
+lan=ID.\nmsg{to?=parent, text, call?, reply?, urgent?, priority?, kind?} (to an ended own child:
+ resumes it). worker{i
 d,cancel?|model?|brief?}. wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|.
 ..}. Also consult{question,handoff}, decisions, ask_user; checkpoint and rewind act after the sc
 ript.\nOutcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A fai
