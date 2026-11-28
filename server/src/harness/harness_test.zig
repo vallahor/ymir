@@ -3310,6 +3310,82 @@ test "search receiver: scratch stays out of find, grep and scout" {
     try testing.expect(std.mem.find(u8, got.text, "a.odin") != null);
 }
 
+// reference: src/harness/search_regression_test.odin:312
+// a0301b53d:src/harness/fff_search.odin:138-172
+test "search receiver: fff, rg and walk give all permitted match lines" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try search_receiver_setup(&fixture);
+    try put_file(fixture.root, "case.txt", "lower\nLOWER\nSpace WORD\n\n" ++
+        "literal.dot\nliteralXdot\n_AZaz09\n");
+    try put_file(fixture.root, "second.txt", "other\n");
+    // H408: a positive glob cannot admit a secret, even if it matches the pattern.
+    try put_file(fixture.root, "src/.env", "literal\n");
+    for ([_]Searcher.Order{ .fff, .rg, .builtin }) |order| {
+        fixture.harness.search.set_order(order);
+        const cut = search_receiver_call(
+            &fixture,
+            .grep,
+            "{\"pattern\":\"literal\",\"limit\":1,\"expand\":\"none\"}",
+        );
+        try testing.expect(!cut.failed);
+        try testing.expectEqualStrings(
+            "[cut: 1 of 2 lines shown; the last line says more]\ncase.txt:5:literal.dot\n" ++
+                "[1 more lines: 1 of 2 lines shown (2 matching lines in 1 files); " ++
+                "narrow the pattern or the path, or raise limit]\n",
+            cut.text,
+        );
+        const details = switch (order) {
+            .fff => "{\"search\":\"fff\"}",
+            .rg => "{\"search\":\"rg\"}",
+            .builtin => "{\"search\":\"odin\"}",
+        };
+        try testing.expectEqualStrings(details, cut.details_json);
+        const all = search_receiver_call(
+            &fixture,
+            .grep,
+            "{\"pattern\":\"literal\",\"expand\":\"none\"}",
+        );
+        try testing.expect(!all.failed);
+        try testing.expectEqualStrings(
+            "case.txt:5:literal.dot\ncase.txt:6:literalXdot\n",
+            all.text,
+        );
+        try testing.expectEqualStrings(details, all.details_json);
+        const glob = search_receiver_call(
+            &fixture,
+            .grep,
+            "{\"pattern\":\"literal\",\"glob\":\"*\",\"expand\":\"none\"}",
+        );
+        try testing.expect(!glob.failed);
+        try testing.expectEqualStrings(all.text, glob.text);
+        try testing.expectEqualStrings(
+            if (order == .fff) "{\"search\":\"rg\"}" else details,
+            glob.details_json,
+        );
+    }
+
+    fixture.harness.search.set_order(.fff);
+    const written = search_receiver_call(
+        &fixture,
+        .write,
+        "{\"path\":\"new.txt\",\"content\":\"literal\\n\"}",
+    );
+    try testing.expect(!written.failed);
+    const rescanned = search_receiver_call(
+        &fixture,
+        .grep,
+        "{\"pattern\":\"literal\",\"expand\":\"none\"}",
+    );
+    try testing.expect(!rescanned.failed);
+    try testing.expectEqualStrings(
+        "case.txt:5:literal.dot\ncase.txt:6:literalXdot\nnew.txt:1:literal\n",
+        rescanned.text,
+    );
+    try testing.expectEqualStrings("{\"search\":\"fff\"}", rescanned.details_json);
+}
+
 const CANCEL_START_POLLS_MAX = 1000;
 const CancelStart = (Io.Cancelable || error{RgDidNotStart})!Io.Clock.Timestamp;
 
