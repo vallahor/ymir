@@ -3217,56 +3217,97 @@ test "harness: a read of an image names its type and size; the details name the 
     try testing.expect(std.mem.find(u8, whole.text, "is an image") == null);
 }
 
-test "harness: the scratch folder and ymir's state stay out of find and grep" {
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
+const Searcher = @import("../search/backends.zig");
+
+fn search_receiver_setup(fixture: *Fixture) !void {
     const arena = fixture.arena_state.allocator();
-    const root = fixture.root;
-    // With rg installed the default find skips scratch. A builtin positive glob can enter it.
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
     try fixture.harness.search.configure(.{
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
+        .fff = .{ .override = library },
     });
-    if (fixture.harness.search.rg == null) return error.SkipZigTest;
-    try put_file(root, ".ymir/local/.gitignore", "*\n");
-    try put_file(root, ".ymir/local/tmp/w1/copy/a.odin", "package a // scratch_needle\n");
-    try put_file(root, "src/a.odin", "package a\n");
-    try put_file(root, ".ymir/local/project.json", "{}");
-    try testing.expectEqual(.fff, fixture.harness.search.order.load(.acquire));
-    const default = fixture.harness.run(
-        arena,
-        .find,
-        "{\"pattern\":\"*\"}",
+    try testing.expect(fixture.harness.search.rg != null);
+}
+
+fn search_receiver_call(fixture: *Fixture, tool: catalog.Kind, args: []const u8) catalog.Result {
+    return fixture.harness.run(
+        fixture.arena_state.allocator(),
+        tool,
+        args,
         false,
         &fixture.no_stop,
         .direct,
     );
-    try testing.expectEqualStrings(
-        "summary: 1 file in 1 folder\n\"src/\"[1]: a.odin\n",
-        default.text,
-    );
-    try testing.expectEqualStrings("{\"search\":\"rg\"}", default.details_json);
-    fixture.harness.search.set_order(.rg);
-    const Case = struct { tool: catalog.Kind, args: []const u8 };
-    var failed: u32 = 0;
-    for ([_]Case{
-        .{ .tool = .find, .args = "{\"pattern\":\"*.odin\"}" },
-        .{ .tool = .find, .args = "{\"pattern\":\"*\"}" },
-        .{ .tool = .grep, .args = "{\"pattern\":\"scratch_needle\"}" },
-    }) |case| {
-        const got =
-            fixture.harness.run(arena, case.tool, case.args, false, &fixture.no_stop, .direct);
-        var bad = false;
-        for ([_][]const u8{ "copy/a.odin", "scratch_needle", "tmp/w1", "project.json" }) |not| {
-            if (std.mem.find(u8, got.text, not) != null) bad = true;
-        }
-        if (case.tool == .find and std.mem.find(u8, got.text, "a.odin") == null) bad = true;
-        if (bad) {
-            failed += 1;
-            std.debug.print("CASE {t} {s}\n---\n{s}\n===\n", .{ case.tool, case.args, got.text });
-        }
+}
+
+fn expect_no_scratch(text: []const u8) !void {
+    for ([_][]const u8{ "copy/a.odin", "scratch_needle", "tmp/w1", "project.json" }) |name| {
+        try testing.expect(std.mem.find(u8, text, name) == null);
     }
-    try testing.expectEqual(0, failed);
+}
+
+// reference: src/harness/miss_hint_test.odin:72
+test "search receiver: scratch stays out of find, grep and scout" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try search_receiver_setup(&fixture);
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    try put_file(root, ".ymir/local/.gitignore", "*\n");
+    try put_file(root, ".ymir/local/tmp/w1/copy/a.odin", "package a // scratch_needle\n");
+    try put_file(root, "src/a.odin", "package a\n");
+    try put_file(root, ".ymir/local/project.json", "{}");
+
+    try testing.expectEqual(.fff, fixture.harness.search.order.load(.acquire));
+    for ([_]Searcher.Order{ .fff, .rg, .builtin }) |order| {
+        fixture.harness.search.set_order(order);
+        const listing = if (order == .builtin) "{\"search\":\"odin\"}" else "{\"search\":\"rg\"}";
+        // The reference runs these on the default order. fff declines a find glob.
+        // An explicit walk is a glob override on both hosts (the H336 ledger note).
+        if (order != .builtin) {
+            for ([_][]const u8{ "{\"pattern\":\"*.odin\"}", "{\"pattern\":\"*\"}" }) |args| {
+                const got = search_receiver_call(&fixture, .find, args);
+                errdefer std.debug.print("find {t} {s}: {q}\n", .{ order, args, got.text });
+                try testing.expect(!got.failed);
+                try expect_no_scratch(got.text);
+                try testing.expectEqualStrings(
+                    "summary: 1 file in 1 folder\n\"src/\"[1]: a.odin\n",
+                    got.text,
+                );
+                try testing.expectEqualStrings(listing, got.details_json);
+            }
+        }
+        const got = search_receiver_call(&fixture, .grep, "{\"pattern\":\"scratch_needle\"}");
+        errdefer std.debug.print("grep {t}: {q}\n", .{ order, got.text });
+        try testing.expect(!got.failed);
+        try expect_no_scratch(got.text);
+        const details = if (order == .fff) "{\"search\":\"fff\"}" else listing;
+        try testing.expectEqualStrings(details, got.details_json);
+    }
+
+    const dir = try Io.Dir.cwd().openDir(testing.io, root, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var disk: @import("../scout/tree.zig").DiskTree = .{ .io = testing.io, .root = dir };
+    var tree = disk.tree();
+    tree.checkout = root;
+    var finder: TreeFinder = .{ .io = testing.io };
+    defer finder.deinit();
+    var scout: @import("../scout/tool.zig").Scout = .{
+        .io = testing.io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+    };
+    const got = try scout.call(arena, "{\"mode\":\"tree\",\"depth\":6,\"json\":true}", false);
+    errdefer std.debug.print("scout: {q}\n", .{got.text});
+    try testing.expect(!got.failed);
+    try expect_no_scratch(got.text);
+    try testing.expect(std.mem.find(u8, got.text, "a.odin") != null);
 }
 
 test "harness: a grep past the cap names its spill file; a read stops at the read cap" {
