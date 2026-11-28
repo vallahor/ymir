@@ -18,6 +18,8 @@ const FILE_BYTES_MAX = 4096;
 pub const Error = error{
     /// The folder is not absolute or does not exist.
     NotFound,
+    /// Git has no working tree here, so the folder cannot own project state.
+    NoWorkTree,
     /// `create` is false and the project has no project.json yet.
     NoId,
     /// project.json exists but is not a valid version 1 file; it is never overwritten.
@@ -53,6 +55,7 @@ pub fn resolve(
         else => return error.NotFound,
     };
     defer gpa.free(real);
+    try require_work_tree_or_folder(gpa, io, real);
     const probe_state: paths.FileSystemProbe = .{ .io = io };
     const root = paths.project_root(
         gpa,
@@ -74,10 +77,54 @@ pub fn resolve(
 /// The id of `root`, a project root: read from its project.json, else made with the local
 /// folder's .gitignore, as `resolve` with `create` does for a folder in the project.
 pub fn ensure_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) Error![ID_LEN]u8 {
+    try require_work_tree_or_folder(gpa, io, root);
     var id: [ID_LEN]u8 = undefined;
     if (try read_id(gpa, io, root, &id)) return id;
     try make_id(gpa, io, root, &id);
     return id;
+}
+
+const WorkTreeError = error{ NoWorkTree, NotFound, Io, OutOfMemory };
+
+/// Check that `folder` can own project state. Ordinary folders need no Git worktree.
+pub fn require_work_tree_or_folder(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    folder: []const u8,
+) WorkTreeError!void {
+    const dir = std.Io.Dir.cwd().openDir(io, folder, .{}) catch return error.NotFound;
+    defer dir.close(io);
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    const git = if (@import("builtin").os.tag == .windows) "git.exe" else "/usr/bin/git";
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ git, "rev-parse", "--is-inside-git-dir", "--is-inside-work-tree" },
+        .cwd = .{ .dir = dir },
+        .environ_map = &env,
+        .stdout_limit = .limited(64),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    }) catch |err| switch (err) {
+        error.FileNotFound => return, // Folders can still be used when Git is not installed.
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Io,
+    };
+    if (result.term != .exited) return error.Io;
+    if (result.term.exited != 0) return; // Git does not recognize the folder as a repository.
+    const inside_git, const inside_work = std.mem.cutScalar(u8, result.stdout, '\n') orelse
+        return error.Io;
+    const Answer = enum { true, false };
+    const git_dir = std.meta.stringToEnum(Answer, std.mem.trimEnd(u8, inside_git, "\r")) orelse
+        return error.Io;
+    const work_tree = std.meta.stringToEnum(Answer, std.mem.trimEnd(u8, inside_work, "\r\n")) orelse
+        return error.Io;
+    if (git_dir == .true) {
+        if (work_tree == .false) return error.NoWorkTree;
+    }
 }
 
 pub fn valid_id(id: []const u8) bool {
@@ -227,6 +274,40 @@ test "project: the id is made once and read again" {
         error.NotFound,
         resolve(testing.allocator, testing.io, "relative", true),
     );
+}
+
+// reference: src/project/project_test.odin:102 (bare repository assertions)
+test "project: a bare repository has no project state" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Bound a marker-only fallback to this fixture even when the test runs inside Git.
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.createDirPath(io, "bare.git");
+    const bare = try tmp.dir.realPathFileAlloc(io, "bare.git", gpa);
+    defer gpa.free(bare);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    const git = try std.process.run(arena, io, .{
+        .argv = &.{ "/usr/bin/git", "init", "-q", "--bare" },
+        .cwd = .{ .path = bare },
+        .environ_map = &env,
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, git.term);
+    try testing.expectError(error.NoWorkTree, resolve(arena, io, bare, true));
+    try testing.expectError(error.NoWorkTree, resolve(arena, io, bare, false));
+    const trust = @import("../settings/trust.zig");
+    try testing.expectError(error.NoTreeRoot, trust.tree_root(arena, io, bare));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "bare.git/.ymir", .{}));
 }
 
 test "project: home and the state folder are refused" {
