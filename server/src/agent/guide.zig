@@ -2310,6 +2310,7 @@ test "guide: Delegate starts the ready steps of a new plan; never in a worker" {
     );
 }
 
+// reference: src/agent_core/guide_hint_test.odin:273
 test "guide: Tests names the sibling test file once, before the first edit" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2347,7 +2348,8 @@ test "guide: Tests names the sibling test file once, before the first edit" {
         const edit = [_]Call{
             .{ .name = "edit", .args = "{\"path\":\"c.zig\",\"oldText\":\"a\",\"newText\":\"b\"}" },
         };
-        _ = try run_batch(&guide, &arena, context, &edit);
+        // The turn classifies the edit before the hint renderer runs.
+        _ = try guide.turn(arena.allocator(), context, &edit, false);
         const read_b = [_]Call{.{ .name = "read", .args = "{\"path\":\"b.zig\"}" }};
         try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &read_b));
     }
