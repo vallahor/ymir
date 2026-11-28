@@ -34,9 +34,15 @@ const SPACE = " \t\r\n\x0b\x0c";
 /// The last sentence of every failed edit.
 pub const NOTHING_WRITTEN = " Nothing from this call was written to the target file.";
 
+pub const MissingOptions = struct {
+    /// True for one edit when near is enabled.
+    offer_retry: bool,
+    /// Set only when a fresh read confirms the original disk bytes.
+    exact_span: ?[]const u8,
+};
+
 /// The failure of edit `number` whose oldText is not in the file. `original`: the file on
-/// disk; `path`: the path as the call gave it (the retry repeats it). `offer_retry` is true for
-/// one edit when near is enabled.
+/// disk; `path`: the path as the call gave it (the retry repeats it).
 pub fn missing(
     arena: Allocator,
     original: []const u8,
@@ -45,7 +51,7 @@ pub fn missing(
     number: usize,
     shown_path: []const u8,
     path: []const u8,
-    offer_retry: bool,
+    options: MissingOptions,
 ) Allocator.Error![]const u8 {
     assert(number >= 1);
     assert(old.len > 0);
@@ -64,12 +70,63 @@ pub fn missing(
         hint = try miss_hint(arena, file, want);
         if (try near_place(arena, file, want)) |place| {
             near = try near_text(arena, file, want.len, place, shown_path);
-            if (offer_retry) retry_text = try retry(arena, file, want.len, place, old, new, path);
+            if (options.offer_retry)
+                retry_text = try retry(arena, file, want.len, place, old, new, path);
         }
     };
+    const exact = if (options.exact_span) |span|
+        try arena.print("\noldText (exact file bytes, Lua string): {f}{s}", .{
+            Quoted{ .text = span }, if (near.len == 0) "\n" else "",
+        })
+    else
+        "";
+    const args = .{ number, shown_path, stage, clue, hint, exact, near, retry_text };
     return arena.print("edit {d}: oldText not found in {s}{s} (it must match exactly, " ++
         "whitespace included).{s} Original disk context (earlier edits in this batch were not " ++
-        "applied): {s}{s}{s}", .{ number, shown_path, stage, clue, hint, near, retry_text });
+        "applied): {s}{s}{s}{s}", args);
+}
+
+/// Find a short, unique span that differs only in leading spaces or tabs. Keep the disk
+/// bytes and the anchor's final newline shape; do not use this search to apply an edit.
+pub fn exact_indent_span(original: []const u8, old: []const u8) ?[]const u8 {
+    assert(old.len > 0);
+    if (old.len > RETRY_BYTES or trim(old).len == 0) return null;
+    const final_newline = old[old.len - 1] == '\n';
+    const anchor = old[0 .. old.len - @intFromBool(final_newline)];
+    var found: ?[]const u8 = null;
+    var offset: usize = 0;
+    var lines = std.mem.splitScalar(u8, original, '\n');
+    while (lines.next()) |line| {
+        defer offset += line.len + 1;
+        const bytes = indent_match_bytes(original[offset..], anchor, final_newline) orelse
+            continue;
+        if (found != null) return null;
+        found = original[offset..][0..bytes];
+    }
+    const span = found orelse return null;
+    if (span.len > RETRY_BYTES or !std.unicode.utf8ValidateSlice(span)) return null;
+    if (std.mem.find(u8, original, old) != null) return null;
+    // The edit tool also searches inside lines, not only at their starts.
+    const first = std.mem.find(u8, original, span) orelse unreachable;
+    if (std.mem.findPos(u8, original, first + 1, span) != null) return null;
+    return span;
+}
+
+fn indent_match_bytes(disk: []const u8, anchor: []const u8, final_newline: bool) ?usize {
+    var disk_lines = std.mem.splitScalar(u8, disk, '\n');
+    var anchor_lines = std.mem.splitScalar(u8, anchor, '\n');
+    var bytes: usize = 0;
+    while (anchor_lines.next()) |want| {
+        const line = disk_lines.next() orelse return null;
+        const body = std.mem.trimStart(u8, line, " \t");
+        if (!std.mem.eql(u8, body, std.mem.trimStart(u8, want, " \t"))) return null;
+        bytes += line.len;
+        if (anchor_lines.peek() != null or final_newline) {
+            if (bytes == disk.len) return null;
+            bytes += 1;
+        }
+    }
+    return bytes;
 }
 
 /// The failure of edit `number` whose oldText matches more than once in `text`. `staged`:
@@ -832,7 +889,10 @@ test "harness edit match: a file over HINT_LINES_MAX lines gets no hint" {
     @memset(file, '\n');
     try testing.expectEqualStrings("edit 1: oldText not found in f.txt (it must match exactly, " ++
         "whitespace included). Original disk context (earlier edits in this batch were not " ++
-        "applied): ", try missing(arena, file, "x", "y", 1, "f.txt", "f.txt", true));
+        "applied): ", try missing(arena, file, "x", "y", 1, "f.txt", "f.txt", .{
+        .offer_retry = true,
+        .exact_span = null,
+    }));
 }
 
 test "harness edit match: a staged span merges the earlier spans its oldText touches" {

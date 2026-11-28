@@ -1297,6 +1297,24 @@ fn edit_with_form(
     return result;
 }
 
+// Do not advertise a ready anchor from an unverified or changed snapshot.
+fn edit_snapshot_matches(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    original: []const u8,
+    original_stamp: ?Stamp,
+) bool {
+    const before = original_stamp orelse return false;
+    var uncached = context.*;
+    uncached.file_lease = .none;
+    var after: ?Stamp = null;
+    const current = load_stamped(arena, &uncached, full, original.len, &after) catch return false;
+    defer arena.free(current);
+    const stamp = after orelse return false;
+    return std.meta.eql(before, stamp) and std.mem.eql(u8, original, current);
+}
+
 fn edit_batch(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -1332,11 +1350,13 @@ fn edit_batch(
     const staging = context.outcome.contains(.staged);
     const full = try resolve(arena, context, path);
     const shown_path = display(context, full);
-    const original: []const u8 = load(
+    var original_stamp: ?Stamp = null;
+    const original: []const u8 = load_stamped(
         arena,
         context,
         full,
         FILE_BYTES_MAX,
+        &original_stamp,
     ) catch |err| return open_error(arena, context, "read", full, err);
     if (original.len > FILE_BYTES_MAX) return file_error(arena, shown_path, error.FileTooBig);
     const single = replacements.items.len == 1;
@@ -1380,7 +1400,13 @@ fn edit_batch(
                 edit_match.staged_at(original, replacement.old, replacement.near, spans.items)
             else
                 null;
-            at = staged orelse
+            at = staged orelse {
+                const candidate = edit_match.exact_indent_span(original, replacement.old);
+                const exact_span = if (candidate != null and
+                    edit_snapshot_matches(arena, context, full, original, original_stamp))
+                    candidate
+                else
+                    null;
                 return .{ .text = try edit_match.missing(
                     arena,
                     original,
@@ -1389,8 +1415,12 @@ fn edit_batch(
                     number,
                     shown_path,
                     path,
-                    single and context.outcome.contains(.near),
+                    .{
+                        .offer_retry = single and context.outcome.contains(.near),
+                        .exact_span = exact_span,
+                    },
                 ), .failed = true };
+            };
             from_original = true;
         }
         try edit_match.staged_keep(
@@ -5439,6 +5469,67 @@ test "harness edit: batch diagnostics use original disk bytes" {
     , false);
     try testing.expect(!chained.failed);
     try testing.expectEqualStrings("C", try disk(&fixture, "file.txt"));
+}
+
+// no reference test: git grep 'oldText (exact file bytes' at a0301b53d.
+test "harness edit: exact indentation hint uses only a unique original disk span" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const original = "\t\tanchor(\"file\")\n";
+    try fixture.put("f.txt", original);
+    const miss = try fixture.call(edit,
+        \\{"path":"f.txt","oldText":"\t\t\tanchor(\"file\")\n","newText":"x"}
+    , false);
+    try testing.expect(miss.failed);
+    try expect_edit_text(
+        miss.text,
+        "\noldText (exact file bytes, Lua string): \"\\t\\tanchor(\\\"file\\\")\\n\"\n",
+    );
+    try testing.expectEqualStrings(original, try disk(&fixture, "f.txt"));
+
+    const batch = try fixture.call(edit,
+        \\{"path":"f.txt","edits":[{"oldText":"\t\t","newText":" "},
+    ++
+        \\{"oldText":"\t\t\tanchor(\"file\")","newText":"x"}]}
+    , false);
+    try testing.expect(batch.failed);
+    try expect_edit_text(
+        batch.text,
+        "\noldText (exact file bytes, Lua string): \"\\t\\tanchor(\\\"file\\\")\"\n",
+    );
+    try testing.expectEqualStrings(original, try disk(&fixture, "f.txt"));
+
+    const ambiguous = original ++ "    anchor(\"file\")\n";
+    try fixture.put("f.txt", ambiguous);
+    const repeated = try fixture.call(edit,
+        \\{"path":"f.txt","oldText":"\t\t\tanchor(\"file\")","newText":"x"}
+    , false);
+    try testing.expect(repeated.failed);
+    try testing.expect(std.mem.find(u8, repeated.text, "oldText (exact file bytes") == null);
+    try testing.expectEqualStrings(ambiguous, try disk(&fixture, "f.txt"));
+
+    const regular = try fixture.call(edit,
+        \\{"path":"f.txt","oldText":"not in file","newText":"x"}
+    , false);
+    try testing.expect(regular.failed);
+    try testing.expectEqualStrings(
+        "edit 1: oldText not found in f.txt (it must match exactly, whitespace included). " ++
+            "Original disk context (earlier edits in this batch were not applied): " ++
+            "No line of oldText is in the file: read the file again. " ++
+            "Nothing from this call was written to the target file.",
+        regular.text,
+    );
+
+    const arena = fixture.arena_state.allocator();
+    const full = try resolve(arena, &fixture.context, "f.txt");
+    var stamp: ?Stamp = null;
+    const snapshot = try load_stamped(arena, &fixture.context, full, FILE_BYTES_MAX, &stamp);
+    try testing.expect(edit_snapshot_matches(arena, &fixture.context, full, snapshot, stamp));
+    try fixture.put("f.txt", " " ++ ambiguous[1..]);
+    try testing.expect(!edit_snapshot_matches(arena, &fixture.context, full, snapshot, stamp));
+    try fixture.tmp.dir.deleteFile(testing.io, "f.txt");
+    try testing.expect(!edit_snapshot_matches(arena, &fixture.context, full, snapshot, stamp));
 }
 
 // reference: src/harness/edit_retry_test.odin:11
