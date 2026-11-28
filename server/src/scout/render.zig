@@ -11,6 +11,7 @@ const Writer = std.Io.Writer;
 const JsonValue = std.json.Value;
 const packet_module = @import("packet.zig");
 const query_module = @import("query.zig");
+const tree_module = @import("tree.zig");
 
 const Packet = packet_module.Packet;
 const QueryResult = packet_module.QueryResult;
@@ -305,12 +306,17 @@ fn narrow(
     arena: Allocator,
     request: JsonValue,
     q: *const QueryResult,
+    checkout: []const u8,
 ) (Writer.Error || Allocator.Error)!void {
     var part = q.focus;
     if (q.unsearched.items.len > 0 and !std.mem.eql(u8, q.unsearched.items[0].path, "…")) {
         var unread = false;
         for (q.unsearched.items) |u| unread = unread or std.mem.eql(u8, u.path, part);
         if (!unread) part = q.unsearched.items[0].path;
+    }
+    if (checkout.len > 0 and std.fs.path.isAbsolute(part)) {
+        const root = try tree_module.slash_path(arena, checkout);
+        if (tree_module.relative(root, part)) |tail| part = if (tail.len > 0) tail else ".";
     }
     var spec: ?JsonValue = null;
     if (get(request, "queries")) |all| {
@@ -325,7 +331,7 @@ fn narrow(
     }
     var scope = string_of(get(spec.?, "path"));
     if (scope.len == 0) scope = string_of(get(request, "path"));
-    if (scope.len > 0 and std.mem.eql(u8, std.mem.trimEnd(u8, scope, "/"), part)) {
+    if (scope.len > 0 and try same_scope(arena, checkout, scope, part)) {
         try w.writeAll("no narrower scope than ");
         try label(w, part);
         try w.writeAll("; read known line ranges with tools.read{path=");
@@ -342,6 +348,20 @@ fn narrow(
     try call.put(arena, "queries", try chain(arena, request, q.id, "", 0, true));
     try w.writeAll("tools.scout");
     try lua_value(w, arena, .{ .object = call }, 0);
+}
+
+// The displayed focus can be relative even when the caller gave an absolute path.
+fn same_scope(
+    arena: Allocator,
+    checkout: []const u8,
+    scope: []const u8,
+    focus: []const u8,
+) Allocator.Error!bool {
+    if (std.mem.eql(u8, std.mem.trimEnd(u8, scope, "/"), focus)) return true;
+    if (checkout.len == 0) return false;
+    const original = try tree_module.canonical(arena, checkout, scope);
+    const next = try tree_module.canonical(arena, checkout, focus);
+    return std.mem.eql(u8, original, next);
 }
 
 fn symbol_key(arena: Allocator, s: Symbol) Allocator.Error![]const u8 {
@@ -561,6 +581,7 @@ pub fn render(
     arena: Allocator,
     packet: *const Packet,
     request: JsonValue,
+    checkout: []const u8,
 ) (Writer.Error || Allocator.Error)![]const u8 {
     var out: Writer.Allocating = .init(arena);
     try write_investigation(&out.writer, packet);
@@ -607,6 +628,7 @@ pub fn render(
         arena,
         q,
         request,
+        checkout,
         packet,
         &bodies,
         &shown_bodies,
@@ -629,6 +651,7 @@ fn render_query(
     arena: Allocator,
     q: *const QueryResult,
     request: JsonValue,
+    checkout: []const u8,
     packet: *const Packet,
     bodies: *const std.StringHashMapUnmanaged(Range),
     shown_bodies: *std.StringHashMapUnmanaged(void),
@@ -717,7 +740,7 @@ fn render_query(
         {
             try w.writeAll("denied paths stay unread; no rerun reaches them");
         } else {
-            try narrow(w, arena, request, q);
+            try narrow(w, arena, request, q, checkout);
         }
         try w.writeByte('\n');
     } else if (q.status == .no_match and q.searched > 0) {
@@ -985,6 +1008,7 @@ fn render_query(
     }
 }
 // reference: src/harness/scout_followup_test.odin:64
+// reference: src/harness/scout_followup_test.odin:64-78
 test "reference scout: quote narrow and continue follow-up calls" {
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
@@ -1003,7 +1027,9 @@ test "reference scout: quote narrow and continue follow-up calls" {
             "\"view\":\"full\"}",
         .{},
     );
-    try narrow(&text.writer, arena, request, &.{ .id = "b", .op = .body, .focus = "src" });
+    const checkout = "/w";
+    const dependency: QueryResult = .{ .id = "b", .op = .body, .focus = "/w/src" };
+    try narrow(&text.writer, arena, request, &dependency, checkout);
     try std.testing.expectEqualStrings(
         "tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\",pattern=\"x\"}," ++
             "{from=\"h\",id=\"b\",op=\"body\"}},view=\"full\"}",
@@ -1013,19 +1039,23 @@ test "reference scout: quote narrow and continue follow-up calls" {
     const file_args = "{\"path\":\"big.odin\",\"queries\":[" ++
         "{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\":\"x\"}]}";
     const file = try std.json.parseFromSliceLeaky(JsonValue, arena, file_args, .{});
-    try narrow(&text.writer, arena, file, &.{ .id = "h", .op = .occurrences, .focus = "big.odin" });
+    const file_result: QueryResult = .{ .id = "h", .op = .occurrences, .focus = "/w/big.odin" };
+    try narrow(&text.writer, arena, file, &file_result, checkout);
     try std.testing.expectStringStartsWith(text.written(), "no narrower scope than big.odin");
     text.clearRetainingCapacity();
     const run_args = "{\"path\":\"src\",\"investigation_id\":\"scout:i\",\"run\":[\"h\"]}";
     const investigation = try std.json.parseFromSliceLeaky(JsonValue, arena, run_args, .{});
-    const spec_args = "{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\":\"x\",\"offset\":0}";
-    const spec = try std.json.parseFromSliceLeaky(JsonValue, arena, spec_args, .{});
+    const meta_args =
+        \\{"id":"scout:i","continue":[{"id":"h","op":"occurrences","pattern":"x","offset":0}]}
+    ;
+    const Meta = struct { id: []const u8, @"continue": [1]JsonValue };
+    const meta = try std.json.parseFromSliceLeaky(Meta, arena, meta_args, .{});
     try continuation(&text.writer, arena, investigation, "h", 9, .{
-        .id = "scout:i",
+        .id = meta.id,
         .mode = .{ .run = .{
             .names = &.{"h"},
             .executed = &.{"h"},
-            .next_specs = &.{spec},
+            .next_specs = &meta.@"continue",
         } },
     });
     try std.testing.expectEqualStrings(
@@ -1088,7 +1118,7 @@ test "scout display: alias escaped paths without changing evidence payloads" {
     try testing.expectEqualStrings(native, group.ranges.items[0].path);
     try testing.expectEqualStrings(native, packet.retention.available.targets[0].path);
 
-    const text = try render(arena, &shown, .null);
+    const text = try render(arena, &shown, .null, "");
     try testing.expect(std.mem.find(u8, text, "\"lib:file\\\"with\\\\tab\\t.zig\"") != null);
     try testing.expect(std.mem.find(u8, text, "1: " ++ native ++ "\n") != null);
 
@@ -1135,7 +1165,7 @@ test "scout display: use aliases in Lua call roots before escaping" {
         .focus = native,
     });
     const projected = try packet_module.display_packet(arena, &packet, ESCAPED_ALIASES);
-    const rendered = try render(arena, &projected, shown);
+    const rendered = try render(arena, &projected, shown, "");
     const part = "path=\"lib:file\\\"with\\\\tab\\t.zig\"";
     try testing.expect(std.mem.find(u8, rendered, "Next: tools.scout{" ++ part) != null);
     const roots = "paths={\"lib:file\\\"with\\\\tab\\t.zig\",\"/outside/other\"}";
@@ -1173,6 +1203,6 @@ test "scout reference: render an orient directory once" {
     }
     try std.testing.expectEqualStrings(
         "o (orient): ok\n  src/c/\n    a.odin\n    b.odin\none (files): ok\n  src/c/a.odin\n",
-        try render(arena, &packet, .null),
+        try render(arena, &packet, .null, ""),
     );
 }
