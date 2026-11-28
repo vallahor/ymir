@@ -430,7 +430,8 @@ local function case_policy(home, project)
   local run = "yw_00000000000000a1"
   local request = json.encode({ kind = "start", run = { id = run, parent = "sup:" .. session, name = "guarded",
     task = "remove the file", cwd = project, policy = json.encode({ rules = { { deny = "exec rm *" } } }) } })
-  local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
+  local sql = ("INSERT INTO mail (at, sender, recipient, text, call, kind, priority)" ..
+    " VALUES (%d, 'sup:%s', 'host', '%s', 1, 'call', 'interrupt')")
     :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
   local db = path.join(project, ".ymir", "local", "project.db")
   local inserted = sqlite_run(project, db, sql, false)
@@ -467,7 +468,8 @@ local function case_consult(home, project)
   local run = "yw_00000000000000d1"
   local request = json.encode({ kind = "start", run = { id = run, parent = "sup:" .. session, task = "remove the file",
     cwd = project, agent = "consultant", security = "read-only", restart = "temporary" } })
-  local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
+  local sql = ("INSERT INTO mail (at, sender, recipient, text, call, kind, priority)" ..
+    " VALUES (%d, 'sup:%s', 'host', '%s', 1, 'call', 'interrupt')")
     :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
   local db = path.join(project, ".ymir", "local", "project.db")
   local inserted = sqlite_run(project, db, sql, false)
@@ -776,9 +778,8 @@ local function case_restart(home, project)
   time.sleep(1.2)
   local kept = project_rows(project, ("SELECT state FROM run WHERE id = '%s'"):format(run))
   local runners = proc.run({ "pgrep", "-f", "--session " .. run })
-  local mailed = sqlite_run(project, db, ("INSERT INTO mail (at, sender, recipient, text)"
-    .. " VALUES (%d, 'sup:%s', '%s', " ..
-    "'please go on')"):format(math.floor(time.now() * 1000), session, run), false)
+  local mailed = sqlite_run(project, db, ("INSERT INTO mail (at, sender, recipient, text, kind, priority)"
+    .. " VALUES (%d, 'sup:%s', '%s', 'please go on', 'message', 'normal')"):format(math.floor(time.now() * 1000), session, run), false)
   local state, data = run_end(project, run)
   local dumped = session_dump(project, run)
   c.conn:close()
@@ -819,7 +820,8 @@ local function case_cleanup(home, project)
   local session = session_of(c:call("session/create", { root = project }))
   local db = path.join(project, ".ymir", "local", "project.db")
   local insert = function(id, request)
-    local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
+    local sql = ("INSERT INTO mail (at, sender, recipient, text, call, kind, priority)" ..
+      " VALUES (%d, 'sup:%s', 'host', '%s', 1, 'call', 'interrupt')")
       :format(math.floor(time.now() * 1000), session, json.encode(request):gsub("'", "''"))
     return sqlite_run(project, db, sql, false)
   end
@@ -966,7 +968,8 @@ local function case_oracle(home, project)
   c:call("turn/start", { session = session, input = { text = "talk long" } })
   local delta = c:wait(function(e) return e.type == "item.delta" end)
   local question = "which db holds the runs?"
-  local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, '%s', 'sup:%s', '%s', 1)")
+  local sql = ("INSERT INTO mail (at, sender, recipient, text, call, kind, priority)" ..
+    " VALUES (%d, '%s', 'sup:%s', '%s', 1, 'call', 'interrupt')")
     :format(math.floor(time.now() * 1000), run, session, question)
   local db = path.join(project, ".ymir", "local", "project.db")
   local inserted = sqlite_run(project, db, sql, false)
