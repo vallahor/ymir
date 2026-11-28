@@ -197,6 +197,7 @@ const SystemClock = @import("../clock.zig").SystemClock;
 
 const SessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
 const McpSet = @import("../mcp/tools.zig").Set;
+const PolicyGate = @import("../policy/gate.zig");
 
 fn file_catalog(
     harness: *FileHarness,
@@ -205,6 +206,7 @@ fn file_catalog(
     arena: std.mem.Allocator,
     root: []const u8,
     clock: *SystemClock,
+    policy: ?*PolicyGate,
 ) error{ OutOfMemory, SystemResources, FixtureSetupFailed }!void {
     try harness.init(.{
         .gpa = testing.allocator,
@@ -227,7 +229,8 @@ fn file_catalog(
         .clock = clock.clock(),
         .harness = harness,
         .mcp_set = mcp_set,
-        .gate = .none,
+        .gate = if (policy) |gate| gate.agent_gate() else .none,
+        .policy = policy,
         .root = root,
         .grammar_root = try arena.print("{s}/grammar-cache", .{root}),
         .env = &.{"PATH=/usr/bin:/bin"},
@@ -262,7 +265,7 @@ test "codemode parity replay: read all large files" {
     var harness: FileHarness = undefined;
     var session: SessionCatalog = undefined;
     var mcp_set: McpSet = undefined;
-    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
     defer harness.deinit();
     defer session.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
@@ -329,7 +332,7 @@ test "codemode parity replay: show a structured find" {
     var harness: FileHarness = undefined;
     var session: SessionCatalog = undefined;
     var mcp_set: McpSet = undefined;
-    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
     defer harness.deinit();
     defer session.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
@@ -366,7 +369,7 @@ test "codemode parity replay: structured grep past the text default" {
     var harness: FileHarness = undefined;
     var session: SessionCatalog = undefined;
     var mcp_set: McpSet = undefined;
-    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
     defer harness.deinit();
     defer session.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
@@ -395,7 +398,7 @@ test "codemode parity replay: structured grep keeps the rows before the script c
     var harness: FileHarness = undefined;
     var session: SessionCatalog = undefined;
     var mcp_set: McpSet = undefined;
-    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock);
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
     defer harness.deinit();
     defer session.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
@@ -2548,6 +2551,160 @@ test "codemode stream on: a policy layer set mid-stream holds the next statement
     try testing.expect(std.mem.find(u8, result.text, "no call ran") == null);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
+}
+
+const PolicyRead = struct {
+    finished: std.Io.Event = .unset,
+
+    fn observer(read: *PolicyRead) catalog_module.Observer {
+        return .{ .context = read, .started = started, .ended = ended };
+    }
+
+    fn started(_: *anyopaque, _: u32, _: []const u8, _: []const u8) void {}
+
+    fn ended(
+        context: *anyopaque,
+        number: u32,
+        name: []const u8,
+        _: []const u8,
+        _: []const u8,
+        failed: bool,
+    ) void {
+        const read: *PolicyRead = @ptrCast(@alignCast(context));
+        const tool = catalog_module.CallName.decode(name);
+        if (number == 1 and tool == .builtin and tool.builtin == .read and !failed) {
+            read.finished.set(testing.io);
+        }
+    }
+};
+
+// reference: src/agent_core/policy_audit.odin:8–39; src/agent_core/policy.odin:363–395
+test "W4 policy audit at the public codemode receiver" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const Policy = @import("../policy/layers.zig").Policy;
+    const audit = @import("../policy/audit.zig");
+    const Store = @import("../store/store.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocked.txt", .data = "sentinel\n" });
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try Policy.load(gpa, &.{
+        null,                                     null, null,
+        "{\"rules\":[{\"deny\":\"exec rm *\"}]}",
+    }, .{ .workspace = root, .project = root }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    gate.run = "run-fixture";
+    var refusal: Store.Refusal = .{};
+    var db = try Store.open(.run_session, ":memory:", .read_write, &refusal);
+    defer db.close();
+    gate.db = db;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const write = "tools.write{path='admitted.txt',content='ran'}\n";
+    const literal = "tools.bash{command='rm -f blocked.txt'}";
+    const read = "local first = tools.read{path='blocked.txt'}\n";
+    const computed = "local cmd=string.format('rm -f %s','blocked.txt')\n" ++
+        "tools.bash{command=cmd}";
+    const rule = "deny exec rm *";
+    const policy_text = "Blocked by the session policy rule \"" ++ rule ++ "\".";
+    const Route = enum { held, late, dispatch };
+    for ([_]Route{ .held, .late, .dispatch }, 1..) |route, count| {
+        var early: PolicyRead = .{};
+        const code = switch (route) {
+            .held => write ++ literal,
+            .late => read ++ write ++ literal,
+            .dispatch => write ++ computed,
+        };
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{});
+        var call: agent_tools.Call = .{
+            .id = @tagName(route),
+            .name = "codemode",
+            .args_json = "",
+        };
+        if (route == .late) {
+            const split = std.mem.find(u8, args, literal) orelse return error.MissingStatement;
+            call.args_json = args[0..split];
+            try testing.expect(tools.stream(call));
+            const stream = session.codemode.streams[0].stream orelse return error.NoStream;
+            stream.show_live(early.observer());
+            defer stream.show_live(null);
+            try early.finished.waitTimeout(io, .{ .duration = .{
+                .raw = .fromSeconds(5),
+                .clock = .awake,
+            } });
+            call.args_json = args[split..];
+        } else {
+            call.args_json = args;
+        }
+        try testing.expect(tools.stream(call));
+        call.args_json = args;
+        try testing.expectEqual(null, tools.settle_stream(arena, call, &stop, true));
+        const result = tools.run(arena, call, &stop);
+        errdefer std.debug.print("{t}: {s}\n", .{ route, result.text });
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.find(u8, result.text, policy_text) != null);
+        switch (route) {
+            .held => {
+                try testing.expect(!result.streamed);
+                try testing.expectEqual(0, result.nested.len);
+                try testing.expectEqualStrings(
+                    "[script error]\nRefused before the script ran (no call ran): " ++
+                        "its tools.bash{...} (bash rm -f blocked.txt) call. " ++ policy_text,
+                    result.text,
+                );
+            },
+            .late => {
+                try testing.expect(result.streamed);
+                try testing.expectEqual(1, result.nested.len);
+                try testing.expectEqualStrings("read", result.nested[0].name);
+                try testing.expect(!result.nested[0].failed);
+                try testing.expect(std.mem.find(u8, result.text, "Refused at the end of the streamed arguments: the earlier read-only " ++
+                    "calls ran, no effect ran:") != null);
+            },
+            .dispatch => {
+                try testing.expect(result.streamed);
+                try testing.expectEqual(2, result.nested.len);
+                try testing.expectEqualStrings("write", result.nested[0].name);
+                try testing.expect(!result.nested[0].failed);
+                try testing.expectEqualStrings("bash", result.nested[1].name);
+                try testing.expect(result.nested[1].refused);
+                try testing.expect(std.mem.find(u8, result.text, "Refused before") == null);
+            },
+        }
+        if (route == .dispatch) {
+            const admitted = try tmp.dir.readFileAlloc(io, "admitted.txt", arena, .limited(8));
+            try testing.expectEqualStrings("ran", admitted);
+        } else {
+            try testing.expectError(error.FileNotFound, tmp.dir.access(io, "admitted.txt", .{}));
+        }
+        const blocked = try tmp.dir.readFileAlloc(io, "blocked.txt", arena, .limited(16));
+        try testing.expectEqualStrings("sentinel\n", blocked);
+        const rows = try audit.read_log(arena, db, 0);
+        try testing.expectEqual(count, rows.len);
+        const row = rows[0];
+        try testing.expectEqualStrings("run-fixture", row.run);
+        const expected_id = if (route == .dispatch) "dispatch/2" else call.id;
+        try testing.expectEqualStrings(expected_id, row.call_id);
+        try testing.expectEqualStrings("bash", row.tool);
+        try testing.expectEqualStrings("exec rm -f blocked.txt", row.action);
+        try testing.expectEqual(.deny, row.decision);
+        try testing.expectEqualStrings(rule, row.rule);
+        try testing.expectEqualStrings("session", row.layer);
+        try testing.expectEqualStrings("", row.answer);
+    }
 }
 
 fn refuse_deny(
