@@ -59,7 +59,8 @@ const Unit = struct {
     files: std.ArrayList([]const u8) = .empty,
 };
 const Args = struct { paths: []const std.json.Value = &.{}, path: []const u8 = "" };
-const Outcome = enum { unknown, clean, diagnostics, failed, cancelled, timeout };
+const CheckOutcome = @import("outcome.zig");
+const Outcome = CheckOutcome.Tag;
 const Stop = *const std.atomic.Value(bool);
 const Failure = Allocator.Error;
 
@@ -291,8 +292,14 @@ fn run_units(
     }
     const user_file = if (check.checks.files.len > 0) check.checks.files[0] else "~/.ymir/checks.json";
     try report.skipped_files(arena, &writer, skipped, cwd, user_file);
-    if (completed) try check.diagnose(arena, &writer, skipped, cwd, &outcome, &state.bad, began, stop);
-    return result(arena, std.mem.trimEnd(u8, writer.items, &std.ascii.whitespace), outcome, state.bad, structured);
+    if (completed) try check.diagnose(arena, &writer, skipped, cwd, &outcome, &state, began, stop);
+    return result_with_count(
+        arena,
+        std.mem.trimEnd(u8, writer.items, &std.ascii.whitespace),
+        .{ .tag = outcome, .count = state.diagnostics },
+        state.bad,
+        structured,
+    );
 }
 
 const Batch = struct {
@@ -421,12 +428,23 @@ fn timed_exec(
 }
 
 fn result(arena: Allocator, message: []const u8, outcome: Outcome, bad: bool, structured: bool) Failure!catalog.Result {
+    return result_with_count(arena, message, .{ .tag = outcome }, bad, structured);
+}
+
+fn result_with_count(
+    arena: Allocator,
+    message: []const u8,
+    outcome: CheckOutcome,
+    bad: bool,
+    structured: bool,
+) Failure!catalog.Result {
     return .{
         .text = message,
         .failed = bad,
-        .details_json = if (structured) try std.json.Stringify.valueAlloc(arena, .{
-            .outcome = outcome,
-        }, .{}) else "",
+        .details_json = if (structured)
+            try std.json.Stringify.valueAlloc(arena, outcome.wire(), .{})
+        else
+            "",
     };
 }
 
@@ -689,7 +707,7 @@ fn diagnose(
     skipped: []const []const u8,
     cwd: []const u8,
     outcome: *Outcome,
-    bad: *bool,
+    state: *report.State,
     began: Io.Timestamp,
     stop: Stop,
 ) Failure!void {
@@ -723,7 +741,8 @@ fn diagnose(
                 answered = true;
                 if (batch.total > 0 and (outcome.* == .clean or outcome.* == .unknown))
                     outcome.* = .diagnostics;
-                bad.* = bad.* or batch.errors > 0;
+                state.diagnostics += batch.total;
+                state.bad = state.bad or batch.errors > 0;
                 continue;
             }
         } else {

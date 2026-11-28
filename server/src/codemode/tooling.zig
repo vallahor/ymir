@@ -10,7 +10,6 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Language = @import("../scout/line_finder.zig").Language;
 const language_of = @import("../scout/line_finder.zig").language_of;
 const grammars = @import("../syntax/grammars.zig");
 const languages = @import("../settings/languages.zig");
@@ -20,6 +19,8 @@ const description = @import("description.zig");
 
 /// Listed files read at most.
 pub const FILES_MAX: u32 = 20_000;
+const GIT_OUTPUT_BYTES_MAX = 8 * 1024 * 1024;
+const GIT_WAIT_MS_MAX = 5_000;
 /// A code file type under this share of the code files is left out.
 pub const SHARE_MIN_PERCENT: u32 = 5;
 /// File types listed at most.
@@ -78,26 +79,6 @@ fn covers_none(_: *anyopaque, _: FileType, _: Tool) bool {
     return false;
 }
 
-/// One file name of each language: the grammar is found by it.
-const SAMPLE = std.EnumArray(Language, []const u8).init(.{
-    .zig = "a.zig",
-    .lua = "a.lua",
-    .odin = "a.odin",
-    .go = "a.go",
-    .python = "a.py",
-    .javascript = "a.js",
-    .typescript = "a.ts",
-    .rust = "a.rs",
-    .c = "a.c",
-    .cpp = "a.cpp",
-    .shell = "a.sh",
-    .ruby = "a.rb",
-    .markdown = "a.md",
-    .json = "a.json",
-    .yaml = "a.yaml",
-    .toml = "a.toml",
-});
-
 /// The probe of the running server: tree-sitter covers a language when a grammar with an outline
 /// query is present (built in, or installed in the store) for its files; a grammar that can be
 /// downloaded but is not installed does not count. LSP covers a type when the language table
@@ -109,6 +90,7 @@ pub const SystemProbe = struct {
     table: *const languages.Table,
     /// The PATH the servers start with.
     path_env: []const u8,
+    checks_files: lsp_config.ChecksFiles = lsp_config.NO_CHECKS,
     /// Each answer's scratch memory, reset per call.
     scratch: std.heap.ArenaAllocator,
     /// The grammar store: its user grammars cover their types too. Null: the built-in and
@@ -137,7 +119,7 @@ pub const SystemProbe = struct {
         const system: *SystemProbe = @ptrCast(@alignCast(context));
         return switch (tool) {
             .tree_sitter => {
-                const extension = grammars.extension_of(SAMPLE.get(file_type.language));
+                const extension = file_type.extension[1..];
                 if (grammars.known_of_extension(extension)) |known| switch (known) {
                     .builtin => return grammars.outline_of(known).len > 0,
                     .download => {},
@@ -159,7 +141,13 @@ pub const SystemProbe = struct {
     /// servers still covers the type, since lsp{server=...} picks one.
     fn server_installed(system: *SystemProbe, path: []const u8) Allocator.Error!bool {
         const arena = system.scratch.allocator();
-        for (try lsp_config.candidates(arena, system.table, path)) |candidate| {
+        for (try lsp_config.candidates_with_checks(
+            arena,
+            system.io,
+            system.checks_files,
+            system.table,
+            path,
+        )) |candidate| {
             if (lsp_config.skipped_folder(path, candidate.config.skip) != null) continue;
             const program = candidate.config.command[0];
             if (try lsp_config.find_program(arena, system.io, system.path_env, program) != null)
@@ -172,40 +160,77 @@ pub const SystemProbe = struct {
 pub const FileType = struct {
     /// ".zig": lower case, the dot included.
     extension: []const u8,
-    language: Language,
     /// The first listed file of the type, relative to the workspace: the language server is
     /// found by it.
     path: []const u8,
 };
 
-/// Prose and data have no code tooling.
-fn is_code(language: Language) bool {
-    return switch (language) {
-        .markdown, .json, .yaml, .toml => false,
-        .zig,
-        .lua,
-        .odin,
-        .go,
-        .python,
-        .javascript,
-        .typescript,
-        .rust,
-        .c,
-        .cpp,
-        .shell,
-        .ruby,
-        => true,
+const NON_CODE = std.StaticStringMap(void).initComptime(.{
+    .{"markdown"}, .{"html"},   .{"xml"},  .{"svg"},    .{"yaml"}, .{"toml"},  .{"ini"},
+    .{"conf"},     .{"config"}, .{"git"},  .{"docker"}, .{"make"}, .{"cmake"}, .{"text"},
+    .{"json"},     .{"csv"},    .{"lock"},
+});
+
+fn code_extensions(
+    arena: Allocator,
+    table: *const languages.Table,
+) Allocator.Error!std.StringHashMapUnmanaged(void) {
+    var extensions: std.StringHashMapUnmanaged(void) = .empty;
+    for (table.entries) |entry| {
+        if (NON_CODE.has(entry.id) or entry.get("comment") == null) continue;
+        const raw = entry.get("extensions") orelse continue;
+        const names = std.json.parseFromSliceLeaky([]const []const u8, arena, raw, .{}) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+        for (names) |name| {
+            if (name.len > EXTENSION_MAX) continue;
+            const lower = std.ascii.lowerString(try arena.alloc(u8, name.len), name);
+            try extensions.put(arena, lower, {});
+        }
+    }
+    return extensions;
+}
+
+/// List tracked files. A failed listing is different from an empty checkout.
+pub fn list_files(
+    arena: Allocator,
+    io: Io,
+    root: []const u8,
+    env: []const []const u8,
+) Allocator.Error!?[]const u8 {
+    var environment: std.process.Environ.Map = .init(arena);
+    defer environment.deinit();
+    for (env) |assignment| {
+        const name, const value = std.mem.cutScalar(u8, assignment, '=') orelse continue;
+        try environment.put(name, value);
+    }
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ "git", "-C", root, "ls-files", "-z" },
+        .environ_map = if (env.len == 0) null else &environment,
+        .stdout_limit = .limited(GIT_OUTPUT_BYTES_MAX),
+        .stderr_limit = .limited(GIT_OUTPUT_BYTES_MAX),
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(GIT_WAIT_MS_MAX), .clock = .awake } },
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
     };
+    return if (result.term.success()) result.stdout else null;
 }
 
 /// The code file types of `listing` (paths split by NUL), in extension order.
-pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const FileType {
+pub fn file_types(
+    arena: Allocator,
+    listing: []const u8,
+    table: *const languages.Table,
+) Allocator.Error![]const FileType {
     const Count = struct {
         extension: []const u8,
-        language: Language,
         files: u32,
         path: []const u8,
     };
+    const eligible = try code_extensions(arena, table);
     var counts: std.ArrayList(Count) = .empty;
     var total: u32 = 0;
     var files: u32 = 0;
@@ -219,11 +244,10 @@ pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const
         const extension = base[dot..];
         assert(extension[0] == '.');
         if (extension.len > EXTENSION_MAX) continue;
-        const language = language_of(base) orelse continue;
-        if (!is_code(language)) continue;
-        total += 1;
         var buffer: [EXTENSION_MAX]u8 = undefined;
         const lower = std.ascii.lowerString(&buffer, extension);
+        if (!eligible.contains(lower)) continue;
+        total += 1;
         for (counts.items) |*count| {
             if (std.mem.eql(u8, count.extension, lower)) {
                 count.files += 1;
@@ -233,7 +257,6 @@ pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const
             if (counts.items.len == TYPES_MAX) continue;
             try counts.append(arena, .{
                 .extension = try arena.dupe(u8, lower),
-                .language = language,
                 .files = 1,
                 .path = try arena.dupe(u8, path),
             });
@@ -246,7 +269,6 @@ pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const
         if (count.files * 100 < total * SHARE_MIN_PERCENT) continue;
         try out.append(arena, .{
             .extension = count.extension,
-            .language = count.language,
             .path = count.path,
         });
     }
@@ -352,9 +374,10 @@ const testing = std.testing;
 
 const FakeProbe = struct {
     fn covers(_: *anyopaque, file_type: FileType, tool: Tool) bool {
+        const language = language_of(file_type.path);
         return switch (tool) {
-            .tree_sitter => file_type.language == .zig or file_type.language == .lua,
-            .lsp => file_type.language == .zig,
+            .tree_sitter => language == .zig or language == .lua,
+            .lsp => language == .zig,
         };
     }
 };
@@ -368,7 +391,8 @@ test "tooling: file types by share, the block per tool, and the notice on a chan
     for (0..15) |i| try listing.print(arena, "src/f{d}.zig\x00", .{i});
     for (0..4) |i| try listing.print(arena, "tools/t{d}.LUA\x00", .{i});
     try listing.appendSlice(arena, "run.sh\x00README.md\x00.gitignore");
-    const types = try file_types(arena, listing.items);
+    const table = try languages.merge(arena, &.{});
+    const types = try file_types(arena, listing.items, &table);
     try testing.expectEqual(@as(usize, 3), types.len);
     try testing.expectEqualStrings(".lua", types[0].extension);
     try testing.expectEqualStrings(".sh", types[1].extension);
@@ -452,9 +476,9 @@ test "tooling: the system probe fills the block when a grammar or a server cover
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();
     const types = [_]FileType{
-        .{ .extension = ".js", .language = .javascript, .path = "a.js" },
-        .{ .extension = ".ts", .language = .typescript, .path = "a.ts" },
-        .{ .extension = ".zig", .language = .zig, .path = "src/a.zig" },
+        .{ .extension = ".js", .path = "a.js" },
+        .{ .extension = ".ts", .path = "a.ts" },
+        .{ .extension = ".zig", .path = "src/a.zig" },
     };
     try testing.expectEqualStrings(OPEN ++
         "Tree-sitter covers .js .ts .zig: outline, symbols, callers, refs and region work on " ++
@@ -468,7 +492,7 @@ test "tooling: a missing server gives no LSP line; another installed server of t
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const types = [_]FileType{.{ .extension = ".zig", .language = .zig, .path = "a.zig" }};
+    const types = [_]FileType{.{ .extension = ".zig", .path = "a.zig" }};
     const tree_sitter = "Tree-sitter covers .zig: outline, symbols, callers, refs and " ++
         "region work on these files.\n";
     const missing = try languages.merge(arena, &.{
@@ -506,13 +530,13 @@ test "tooling: a server that skips the folder of the first file of a type gives 
     const tree_sitter = OPEN ++ "Tree-sitter covers .zig: outline, symbols, callers, refs and " ++
         "region work on these files.\n";
     const skipped = [_]FileType{
-        .{ .extension = ".zig", .language = .zig, .path = "lib/vendor/a.zig" },
+        .{ .extension = ".zig", .path = "lib/vendor/a.zig" },
     };
     try testing.expectEqualStrings(
         tree_sitter ++ CLOSE,
         try section(arena, &skipped, system.probe()),
     );
-    const read = [_]FileType{.{ .extension = ".zig", .language = .zig, .path = "lib/a.zig" }};
+    const read = [_]FileType{.{ .extension = ".zig", .path = "lib/a.zig" }};
     try testing.expectEqualStrings(tree_sitter ++
         "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
         CLOSE, try section(arena, &read, system.probe()));
@@ -526,6 +550,6 @@ test "tooling: the system probe gives no block when no grammar and no server cov
     const table = try languages.merge(arena, &.{});
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();
-    const types = [_]FileType{.{ .extension = ".sh", .language = .shell, .path = "a.sh" }};
+    const types = [_]FileType{.{ .extension = ".sh", .path = "a.sh" }};
     try testing.expectEqualStrings("", try section(arena, &types, system.probe()));
 }

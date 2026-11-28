@@ -24,6 +24,8 @@ const Mode = enum {
     slow_reply,
     reject_init,
     close_after_init,
+    ledger_reject,
+    ledger_silent,
     ledger_definition,
 };
 
@@ -38,6 +40,9 @@ pub fn main(init: std.process.Init) !u8 {
         std.meta.stringToEnum(Mode, args[1]) orelse return 2
     else
         .serve;
+    if (mode == .ledger_reject) {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "launches", .data = "launch\n" });
+    }
     var in_buffer: [64 * 1024]u8 = undefined;
     var in_file = std.Io.File.stdin().reader(io, &in_buffer);
     const in = &in_file.interface;
@@ -73,7 +78,13 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         }
         if (std.mem.eql(u8, method, "initialize")) {
-            if (mode == .reject_init) {
+            if (mode == .reject_init or mode == .ledger_reject) {
+                if (mode == .ledger_reject) {
+                    try std.Io.Dir.cwd().writeFile(io, .{
+                        .sub_path = "requests",
+                        .data = text,
+                    });
+                }
                 try send(arena, out, try arena.print(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":-32002,\"message\":\"fixture failure\"}}}}",
                     .{std.json.fmt(id.?, .{})},
@@ -115,6 +126,7 @@ pub fn main(init: std.process.Init) !u8 {
                     std.mem.find(u8, text, "Foo new") != null) definition_moved = true;
                 continue;
             }
+            if (mode == .ledger_silent) continue;
             if (mode == .end_on_open) return 0;
             if (mode == .pull or std.mem.endsWith(u8, uri, "/quiet.fk") or
                 std.mem.endsWith(u8, uri, "/quiet.fkf")) continue;
@@ -156,6 +168,8 @@ pub fn main(init: std.process.Init) !u8 {
             .slow_reply,
             .reject_init,
             .close_after_init,
+            .ledger_reject,
+            .ledger_silent,
             .ledger_definition,
             => {},
         }

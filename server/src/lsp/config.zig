@@ -8,6 +8,8 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const languages = @import("../settings/languages.zig");
+const json5 = @import("../settings/json5.zig");
+const star_match = @import("../policy/rules.zig").star_match;
 
 /// The most PATH folders a program is looked for in.
 const PATH_DIRS_MAX: u32 = 256;
@@ -113,16 +115,123 @@ pub const Candidate = struct {
     suffix: []const u8,
 };
 
+/// The admitted user and project checks files, in that order.
+pub const ChecksFiles = [2][]const u8;
+pub const NO_CHECKS: ChecksFiles = .{ "", "" };
+const SERVERS_MAX = 256;
+
+const CheckServer = struct {
+    id: []const u8,
+    enabled: bool = true,
+    include: []const []const u8 = &.{},
+    command: []const []const u8 = &.{},
+    markers: []const []const u8 = &.{},
+    skip: []const []const u8 = &.{},
+    init: std.json.Value = .null,
+    push_grace_ms: u32 = 0,
+    pull_grace_ms: u32 = 0,
+
+    fn available(server: CheckServer) bool {
+        return server.enabled and server.command.len > 0 and server.command[0].len > 0;
+    }
+
+    fn matches(server: CheckServer, path: []const u8) bool {
+        const base = std.fs.path.basename(path);
+        for (server.include) |pattern| if (star_match(pattern, base)) return true;
+        return false;
+    }
+
+    fn config(
+        server: CheckServer,
+        arena: Allocator,
+        table: *const languages.Table,
+        path: []const u8,
+    ) Allocator.Error!Config {
+        const defaults = if (table.entries.len == 0) try languages.merge(arena, &.{}) else table.*;
+        const fallback: languages.Entry = .{ .id = server.id, .fields = &.{} };
+        const entry = try entry_of_path(arena, &defaults, path) orelse &fallback;
+        return make_config(arena, server.id, .{
+            .markers = server.markers,
+            .skip = server.skip,
+            .init = server.init,
+            .push_grace_ms = server.push_grace_ms,
+            .pull_grace_ms = server.pull_grace_ms,
+        }, entry, server.command);
+    }
+};
+
+fn check_servers(arena: Allocator, io: Io, files: ChecksFiles) Allocator.Error![]const CheckServer {
+    var servers: std.StringArrayHashMapUnmanaged(CheckServer) = .empty;
+    for (files) |file| {
+        if (file.len == 0) continue;
+        const data = Io.Dir.cwd().readFileAlloc(
+            io,
+            file,
+            arena,
+            .limited(json5.BYTES_MAX_DEFAULT),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        const document = json5.parse(arena, data, .{}, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (document != .object) continue;
+        const entries = document.object.get("servers") orelse continue;
+        if (entries != .array or entries.array.items.len > SERVERS_MAX) continue;
+        for (entries.array.items) |value| {
+            const server = std.json.parseFromValueLeaky(CheckServer, arena, value, .{
+                .ignore_unknown_fields = true,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (server.id.len == 0) continue;
+            try servers.put(arena, server.id, server);
+        }
+    }
+    return servers.values();
+}
+
 /// All distinct servers that can read the path, in language table order.
 pub fn candidates(
     arena: Allocator,
     table: *const languages.Table,
     path: []const u8,
 ) Allocator.Error![]const Candidate {
+    return candidates_from(arena, table, path, &.{});
+}
+
+pub fn candidates_with_checks(
+    arena: Allocator,
+    io: Io,
+    files: ChecksFiles,
+    table: *const languages.Table,
+    path: []const u8,
+) Allocator.Error![]const Candidate {
+    return candidates_from(arena, table, path, try check_servers(arena, io, files));
+}
+
+fn candidates_from(
+    arena: Allocator,
+    table: *const languages.Table,
+    path: []const u8,
+    servers: []const CheckServer,
+) Allocator.Error![]const Candidate {
     const base = std.fs.path.basename(path);
-    const extension = if (std.mem.findScalarLast(u8, base, '.')) |dot| base[dot..] else "";
+    const extension = std.fs.path.extension(base);
     var list: std.ArrayList(Candidate) = .empty;
     var seen: std.array_hash_map.String(void) = .empty;
+    for (servers, 0..) |server, priority| {
+        try seen.put(arena, server.id, {});
+        if (!server.available() or !server.matches(path)) continue;
+        try list.append(arena, .{
+            .config = try server.config(arena, table, path),
+            .priority = priority,
+            .suffix = extension,
+        });
+    }
     for (table.entries, 0..) |*entry, priority| {
         if (entry.get("lsp") == null) continue;
         const suffix = try matching_suffix(arena, entry, base, extension) orelse continue;
@@ -133,7 +242,7 @@ pub fn candidates(
         const item = try seen.getOrPut(arena, config.server);
         if (!item.found_existing) try list.append(arena, .{
             .config = config,
-            .priority = priority,
+            .priority = priority + servers.len,
             .suffix = suffix,
         });
     }
@@ -233,6 +342,23 @@ pub const Explicit = union(enum) {
     /// Enabled server IDs in settings order, including programs not installed.
     unknown: []const u8,
 };
+
+/// Resolve an explicit server from the checks files or the language table.
+pub fn of_server_with_checks(
+    arena: Allocator,
+    io: Io,
+    files: ChecksFiles,
+    table: *const languages.Table,
+    path: []const u8,
+    want: []const u8,
+) Allocator.Error!Explicit {
+    for (try check_servers(arena, io, files)) |server| {
+        if (!std.mem.eql(u8, server.id, want)) continue;
+        if (!server.available()) return .disabled;
+        return .{ .config = try server.config(arena, table, path) };
+    }
+    return of_server(arena, table, path, want);
+}
 
 /// Resolve a server ID independently of the file's default server.
 pub fn of_server(
