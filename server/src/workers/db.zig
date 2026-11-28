@@ -520,6 +520,14 @@ pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u
     return take_mail(db, gpa, recipient, limit, .all);
 }
 
+/// Whether this run has a child row, regardless of its state or whether it is in memory.
+pub fn run_has_child(db: Db, parent: []const u8) Error!bool {
+    var statement = try db.prepare("SELECT 1 FROM run WHERE parent = ?1 LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, parent);
+    return statement.step();
+}
+
 /// The parent of run `id`; null: no such run.
 pub fn run_parent(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?[]const u8 {
     var statement = try db.prepare("SELECT parent FROM run WHERE id = ?1");

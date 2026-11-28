@@ -1594,6 +1594,7 @@ fn worker_turn(
     var events: [EVENTS_MAX]Loop.Event = undefined;
     var sent: u32 = 0;
     var tool_snapshot: ToolSnapshot = .{};
+    var activity: WorkerActivity = .{};
     // Each pass waits on the agent or moves the turn one step; the turn bounds the passes.
     while (runner.busy()) {
         const timeout: u64 = if (runner.wants_step()) 0 else AGENT_POLL_NS;
@@ -1605,6 +1606,7 @@ fn worker_turn(
         };
         try runner.reload_poll();
         try send_calls(runner, &sent, out);
+        try activity.send(runner, out);
         if (drift) |lines| try lines.send(runner.io, out);
         if (runner.busy()) try tool_snapshot.send(runner, out);
         runner.approval_watch() catch |err| switch (err) {
@@ -1643,6 +1645,21 @@ fn worker_turn(
     try out.flush();
     return 0;
 }
+
+/// Sends one pulse when a tool or model request starts, even if it has not finished.
+const WorkerActivity = struct {
+    models: u32 = 0,
+    tools: u32 = 0,
+
+    fn send(activity: *WorkerActivity, runner: *const Runner, out: *std.Io.Writer) !void {
+        const models = runner.agent.stats().model_requests;
+        const tools = runner.tool_calls_started;
+        if (activity.models == models and activity.tools == tools) return;
+        try worker_wire.write_activity(out);
+        try out.flush();
+        activity.* = .{ .models = models, .tools = tools };
+    }
+};
 
 /// The last complete snapshot sent to the host. A new snapshot replaces it, even when
 /// there is no longer an open tool. An interrupted turn leaves its last snapshot in place.
