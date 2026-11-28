@@ -2947,7 +2947,8 @@ test "reference code outline answer" {
     try testing.expectEqualStrings(
         "[{\"kind\":\"definition\",\"symbol\":\"helper\",\"symbol_kind\":\"function\"," ++
             "\"first\":4,\"last\":6}," ++
-            "{\"kind\":\"call\",\"symbol\":\"use\",\"symbol_kind\":\"function\",\"first\":8,\"last\":11}," ++
+            "{\"kind\":\"call\",\"symbol\":\"use\",\"symbol_kind\":\"function\"," ++
+            "\"first\":8,\"last\":11}," ++
             "{\"kind\":\"comment\",\"symbol\":\"use\",\"symbol_kind\":\"function\"," ++
             "\"first\":8,\"last\":11},{\"kind\":\"comment\"},{},{}]",
         result.text,
