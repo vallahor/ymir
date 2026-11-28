@@ -4570,3 +4570,65 @@ test "ledger scout: semantic root seed and page" {
         try testing.expect(found);
     }
 }
+
+// reference: src/harness/scout_scopes_test.odin:9
+test "ledger scout: inventory and cursor" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var host = testing.tmpDir(.{});
+    defer host.cleanup();
+    var external = testing.tmpDir(.{});
+    defer external.cleanup();
+    try host.dir.createDirPath(io, "src");
+    try host.dir.writeFile(io, .{ .sub_path = "src/a.py", .data = "def alpha():\n    pass\n" });
+    try host.dir.writeFile(io, .{ .sub_path = "src/b.py", .data = "def beta():\n    pass\n" });
+    const files: []const File = &.{
+        .{ .path = "credentials.json", .data = "NEVER_EMIT_SECRET" },
+        .{ .path = "session.db", .data = "NEVER_EMIT_DATABASE" },
+        .{ .path = ".env", .data = "NEVER_EMIT_ENV" },
+        .{ .path = ".ignore", .data = "ignored.txt\n" },
+        .{ .path = "ignored.txt", .data = "NEVER_EMIT_IGNORED" },
+    };
+    for (files) |file| {
+        try external.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    }
+    try external.dir.symLink(io, "credentials.json", "link", .{});
+    const outside = try external.dir.realPathFileAlloc(io, ".", arena);
+    const pins: []const tree_module.Pin = &.{.{ .prefix = outside, .dir = external.dir }};
+    var disk: tree_module.DiskTree = .{ .io = io, .root = host.dir, .pins = pins };
+    var fixture: Fixture = undefined;
+    fixture.init(&.{});
+    defer fixture.deinit();
+    fixture.scout.tree = disk.tree();
+    var grant: Denied = .{ .path = "/not-this-source" };
+    fixture.scout.read_scope = .{ .context = &grant, .check = deny };
+    var args = try arena.print(
+        "{{\"paths\":[\"src\",{f}],\"limit\":1,\"json\":true}}",
+        .{std.json.fmt(outside, .{})},
+    );
+    for ([_][]const u8{ "a.py", "b.py" }, 0..) |name, turn| {
+        const reply = try fixture.scout.call(arena, args, false);
+        errdefer std.debug.print("Inventory reply: {s}\n", .{reply.text});
+        try testing.expect(!reply.failed);
+        try expect_contains(reply.text, "credentials.json");
+        try expect_contains(reply.text, "session.db");
+        for ([_][]const u8{ "NEVER_EMIT", "ignored.txt", "\"path\":\"link\"" }) |absent| {
+            try testing.expect(!has_text(reply.text, absent));
+        }
+        const page = try object(arena, reply.text);
+        const items = (try reference_field(page, "items", .array)).array.items;
+        try testing.expect(items.len > 0);
+        try testing.expectEqualStrings(name, (try packet_field(items[0], "path")).string);
+        if (turn == 0) {
+            const next = try std.json.Stringify.valueAlloc(arena, page.get("next"), .{});
+            args = try arena.print("{s},\"json\":true}}", .{next[0 .. next.len - 1]});
+        }
+    }
+    const single = try fixture.scout.call(arena, try arena.print(
+        "{{\"path\":\"{s}/credentials.json\"}}",
+        .{outside},
+    ), false);
+    try testing.expect(!single.failed and !has_text(single.text, "NEVER_EMIT"));
+}
