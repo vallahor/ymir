@@ -661,10 +661,8 @@ fn answer(
             "},{\"path\":\"a.odin\",\"line\":20,\"col\":1,\"text\":\"three\"}],\"truncated\":tru" ++
             "e}" else "",
     };
-    if (eql(u8, name, "grep") and structured and has(args, "\"pattern\":\"\\\\b")) return refs_grep(
-        arena,
-        args,
-    );
+    if (std.meta.stringToEnum(enum { code_outline }, name) != null and has(args, "\"refs\""))
+        return outline_refs(arena, args, number);
     if (eql(u8, name, "grep") and has(args, "hit")) return .{
         .text = "a.odin:12:x\n7: y\n:3:z\nb:c:9:w\n99999999999999999999:q",
         .details_json = if (!structured) "" else if (has(args, "\"expand\":\"definition\""))
@@ -717,40 +715,18 @@ fn answer(
     return .{ .text = try arena.print("{s} result {d}: {s}\nline two", .{ name, number, args }) };
 }
 
-/// A word grep of refs: the definition of the name, a call and a use, in two files.
-fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
-    const Args = struct { pattern: []const u8 };
-    const parsed = std.json.parseFromSliceLeaky(
-        Args,
-        arena,
-        args,
-        .{ .ignore_unknown_fields = true },
-    ) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => Args{ .pattern = "\\bx\\b" },
-    };
-    const word = parsed.pattern[2 .. parsed.pattern.len - 2];
-    if (std.mem.eql(u8, word, "foo")) return .{
-        .text = "",
-        .details_json = "{\"items\":[],\"truncated\":false}",
-    };
-    return .{
-        .text = try arena.print(
-            "a.odin:3:{0s} :: proc() {{  [in {0s} 3-8]\nb.odin:5:  {0s}(1)\na.odin:9:x := {0s}  " ++
-                "[in other 9-12]",
-            .{word},
-        ),
-        .details_json = try arena.print(
-            "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"col\":1,\"kind\":\"definition\"," ++
-                "\"text\":\"{0s} :: proc() {{\"}}," ++
-                "{{\"path\":\"b.odin\",\"line\":5,\"col\":3,\"kind\":\"call\"," ++
-                "\"text\":\"{0s}(1)\"}}," ++
-                "{{\"path\":\"a.odin\",\"line\":9,\"col\":6,\"kind\":\"use\"," ++
-                "\"text\":\"x := {0s}\",\"symbol\":\"other\"}}]," ++
-                "\"reference_files\":2,\"candidate_files\":2,\"truncated\":false}}",
-            .{word},
-        ),
-    };
+/// Reference: native_eval_test.odin:50–53. The fake receives the name and candidate paths.
+fn outline_refs(arena: Allocator, args: []const u8, number: usize) Allocator.Error!Result {
+    const mixed = if (has(args, "mixed"))
+        ",{\"path\":\"c.py\",\"line\":1,\"kind\":\"use\"}"
+    else
+        "";
+    return .{ .text = try arena.print(
+        "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"kind\":\"definition\"}}," ++
+            "{{\"path\":\"b.odin\",\"line\":5,\"kind\":\"call\"}}," ++
+            "{{\"path\":\"a.odin\",\"line\":9,\"kind\":\"use\"}}{s}],\"text\":\"outline {d}\"}}",
+        .{ mixed, number },
+    ) };
 }
 
 /// The exact bytes a raw read (`raw=true`) gives, by path.
@@ -1024,6 +1000,7 @@ fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
 // Rows 9–10: src/native_eval/native_eval_test.odin:836.
 // Rows 23, 28, 36: src/native_eval/native_eval_test.odin:342.
 // Row 27: src/native_eval/native_eval_test.odin:314.
+// Row 31: src/native_eval/native_eval_test.odin:629.
 // Row 37: src/native_eval/native_eval_test.odin:795.
 // Row 42: src/native_eval/native_eval_test.odin:880.
 // Row 49: src/native_eval/native_eval_test.odin:362.
