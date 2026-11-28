@@ -953,6 +953,88 @@ test "agent payload: recorded sums match the serialized request" {
     }
 }
 
+// reference: src/agent_core/payload_test.odin:97
+test "agent payload: the kept pin supplies the system and tool rows" {
+    const gpa = testing.allocator;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const directory = try fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+    const replies: [2]fake.Reply = @splat(.{ .script = .{} });
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.parts.cwd = directory;
+    var tools: TestTools = .{};
+    h.native.tools = tools.tools();
+    const agent = h.native.agent();
+    var events: std.Io.Writer.Allocating = .init(arena);
+    try agent.prompt(.{ .text = "Synthetic task." });
+    try pull(&h.native, &events, null);
+    const fresh = try PayloadView.read(arena, &h.native);
+    try testing.expect(!fresh.pinned);
+    try testing.expectEqual(.new, fresh.why);
+    const pin = if (h.native.pin) |*value| value else return error.MissingPin;
+    const pinned_arena = pin.arena.allocator();
+    pin.head = try std.mem.concat(pinned_arena, u8, &.{ "OLD BUILD ", pin.head });
+    const description: [4000]u8 = @splat('x');
+    for (pin.tools) |*tool| tool.description = try pinned_arena.dupe(u8, &description);
+    try agent.prompt(.{ .text = "Synthetic task." });
+    try pull(&h.native, &events, null);
+    const kept = try PayloadView.read(arena, &h.native);
+    try testing.expectEqual(null, h.native.pin_why);
+    try testing.expect(kept.pinned);
+    try testing.expectEqual(.keep, kept.why);
+    {
+        var wire: std.Io.Writer.Allocating = .init(arena);
+        var runner = try Runner.open(gpa, testing.io, &wire.writer, .{
+            .root = directory,
+            .session = "s_test",
+            .launch_folder = directory,
+            .settings_files = .{},
+            .agent = agent,
+            .clock = h.clock.clock(),
+            .lock_wait_ms = 0,
+        });
+        defer runner.close();
+        wire.clearRetainingCapacity();
+        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"x-ymir/payload\",\"id\":\"p1\"," ++
+            "\"params\":{\"session\":\"s_test\"}}");
+        const Reply = struct { id: []const u8, result: struct { value: PayloadView } };
+        const reply = try std.json.parseFromSliceLeaky(Reply, arena, wire.written(), .{
+            .ignore_unknown_fields = true,
+        });
+        try testing.expectEqualStrings("p1", reply.id);
+        try testing.expectEqualDeep(kept, reply.result.value);
+    }
+    try h.finish();
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    const first = try system_text_of(arena, h.server.bodies.items[0]);
+    const json = h.server.bodies.items[1];
+    const body = try PayloadBody.read(arena, json);
+    try testing.expectEqual(.system, body.messages[0].role);
+    const system = body.messages[0].content;
+    try testing.expect(std.mem.startsWith(u8, system, "OLD BUILD "));
+    try testing.expectEqualStrings(first, system["OLD BUILD ".len..]);
+    for (body.tools) |tool| try testing.expectEqualStrings(&description, tool.function.description);
+    var tool_sum: i64 = 0;
+    var system_sum: i64 = 0;
+    for (kept.segments) |row| switch (payload_group(row.kind)) {
+        .tools => {
+            try testing.expect(row.tokens >= 1000);
+            tool_sum += row.tokens;
+        },
+        .system => system_sum += row.tokens,
+        .messages => {},
+    };
+    try testing.expectEqual(try payload_tool_sum(arena, json, body), tool_sum);
+    const system_tokens: i64 = @intCast(system.len / 4);
+    try testing.expect(system_tokens >= system_sum);
+    try testing.expect(system_tokens - system_sum <= kept.segments.len);
+}
+
 test "agent core: a worker's wait ends the turn after its batch; a user message takes it back" {
     const Hook = struct {
         native: *Native,
