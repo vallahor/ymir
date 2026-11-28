@@ -240,6 +240,7 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
     ) catch |err| {
         std.log.warn("workers: the host bell row was not written: {t}", .{err});
     };
+    reap_standalone_claims(project);
     // Keep all recorded roots until startup has tried each one.
     if (mode != .recover) record_open_roots(h);
     if (project.scheduler.recover()) |_| {} else |err| std.log.warn(
@@ -471,6 +472,7 @@ pub fn on_bell(h: *Host) void {
 pub fn on_slice(h: *Host) void {
     for (h.workers) |*project| {
         if (!project.open) continue;
+        reap_standalone_claims(project);
         login_watch(h, &project.scheduler);
         project.scheduler.send(.tick) catch |err| std.log.warn(
             "workers: the tick failed: {t}",
@@ -481,6 +483,21 @@ pub fn on_slice(h: *Host) void {
     }
     start_pending(h);
     arm_slice(h);
+}
+
+fn reap_standalone_claims(project: *Project) void {
+    var memory: std.heap.ArenaAllocator = .init(project.h.gpa);
+    defer memory.deinit();
+    const notes = db_module.claim_standalone_reap(
+        project.db,
+        memory.allocator(),
+        project.h.io,
+        project.scheduler.clock.wall_ms(),
+    ) catch |err| {
+        std.log.warn("workers: the dead runner's claims were not released: {t}", .{err});
+        return;
+    };
+    for (notes) |note| ring(project, note.to);
 }
 
 /// A file login can change while a worker waits to retry. A keychain login has no file.

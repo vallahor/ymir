@@ -646,7 +646,10 @@ fn release_claims(
     const requested: []const []const u8 = if (given.len == 0) &.{""} else given;
     var out: std.Io.Writer.Allocating = .init(arena);
     for (requested, 0..) |path, i| {
-        const pattern = if (path.len == 0) "" else try pattern_of(arena, caller.cwd, path);
+        const pattern = if (path.len == 0) "" else pattern: {
+            break :pattern try db_module.claim_pattern(arena, caller.cwd, path);
+        };
+
         const released = db_module.claim_release(
             coordination.db,
             arena,
@@ -696,7 +699,7 @@ fn claim(
     var text: std.Io.Writer.Allocating = .init(arena);
     for (args.paths, 0..) |path, index| {
         if (index > 0) text.writer.writeByte('\n') catch return error.OutOfMemory;
-        const pattern = try pattern_of(arena, caller.cwd, path);
+        const pattern = try db_module.claim_pattern(arena, caller.cwd, path);
         const result = db_module.claim_take(
             coordination.db,
             arena,
@@ -5520,15 +5523,6 @@ fn failed(
 ) Allocator.Error!catalog_module.Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return .{ .text = try arena.print("{s} failed: {t}", .{ name, err }), .failed = true };
-}
-
-/// The claim pattern of `path`: an absolute path as it is, else under `cwd`. A folder
-/// keeps its trailing `/`.
-fn pattern_of(arena: Allocator, cwd: []const u8, path: []const u8) Allocator.Error![]const u8 {
-    if (std.fs.path.isAbsolute(path) or cwd.len == 0) return path;
-    var rest = path;
-    while (std.mem.startsWith(u8, rest, "./")) rest = rest[2..];
-    return arena.print("{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), rest });
 }
 
 /// The errors of `db_module.claim_take`.

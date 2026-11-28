@@ -101,6 +101,7 @@ reload: agent_module.ReloadSink,
 backend_sink: agent_module.BackendSink,
 writer: session.Writer,
 project_db: store.Db,
+standalone_claimant: ?worker_db.StandaloneClaimant = null,
 session_id: []u8,
 root: []u8,
 /// Pins the project that file previews can read, even if an ancestor moves.
@@ -1120,6 +1121,7 @@ pub fn close(runner: *Runner) void {
     runner.drop_seed_file();
     runner.gpa.free(runner.oracle_source);
     runner.gpa.free(runner.oracle_import);
+    runner.release_standalone_claims();
     runner.writer.close();
     runner.project_db.close();
     if (runner.file_root) |dir| dir.close(runner.io);
@@ -1140,6 +1142,35 @@ pub fn close(runner: *Runner) void {
     runner.gpa.free(runner.home);
     runner.gpa.free(runner.project_id);
     runner.* = undefined;
+}
+
+/// Release claims before the session lock goes. The next waiter takes them in the same
+/// transaction, just as it does when the scheduler ends a worker.
+fn release_standalone_claims(runner: *const Runner) void {
+    const claimant = runner.standalone_claimant orelse return;
+    var memory: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer memory.deinit();
+    const notes = worker_db.claim_standalone_release(
+        runner.project_db,
+        memory.allocator(),
+        claimant,
+        runner.clock.wall_ms(),
+    ) catch |err| {
+        std.log.warn("runner: standalone claims were not released: {t}", .{err});
+        return;
+    };
+    if (notes.len == 0) return;
+    const Bell = @import("../workers/bell.zig");
+    var bell = Bell.open(runner.io) catch |err| {
+        std.log.warn("runner: could not ring claim recipients: {t}", .{err});
+        return;
+    };
+    defer bell.close(runner.io);
+    for (notes) |note| {
+        var buffer: [16]u16 = undefined;
+        const ports = worker_db.bell_ports(runner.project_db, note.to, &buffer) catch continue;
+        for (ports) |port| bell.ring(runner.io, port);
+    }
 }
 
 pub fn last_seq(runner: *const Runner) i64 {
