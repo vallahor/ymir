@@ -22,6 +22,7 @@ const cleanup_module = @import("cleanup.zig");
 const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
+const git_facts = @import("git_facts.zig");
 const progress = @import("progress.zig");
 const store = @import("../store/store.zig");
 const red_green = @import("red_green.zig");
@@ -162,8 +163,40 @@ pub const NO_VERDICT_TEXT = "No verdict recorded: this review run ended without 
     "A verdict you record yourself must come from your own review of the diff; it shows as " ++
     "recorded by you.";
 
-/// The end notice the parent reads (04 §2.4). Readers match the prefix `[ymir_worker ` and
-/// "(runId `": keep the text byte for byte. `answer` is the run's full last answer.
+fn child_end_event(arena: std.mem.Allocator, run: *const Run) db_module.ChildEnd {
+    const status: db_module.EndStatus = switch (run.state) {
+        .done => switch (run.report) {
+            .pass => .pass,
+            .none, .issues => .issues,
+            .blocked => .blocked,
+        },
+        .cancelled => .cancelled,
+        .queued, .running, .sleeping, .failed, .died => .failed,
+    };
+    var head: []const u8 = "";
+    if (run.report_git.len > 0) {
+        const facts = std.json.parseFromSliceLeaky(
+            git_facts.GitFacts,
+            arena,
+            run.report_git,
+            .{ .ignore_unknown_fields = true },
+        ) catch null;
+        if (facts) |value| head = value.head;
+    }
+    return .{
+        .run = run.id,
+        .status = status,
+        .exit = switch (run.state) {
+            .done => 0,
+            .died => run.death_code orelse 1,
+            else => 1,
+        },
+        .tip = if (head.len != 0) head else if (run.wt_tip.len != 0) run.wt_tip else null,
+    };
+}
+
+/// The end notice the parent reads (04 §2.4). Keep the display text byte for byte.
+/// `answer` is the run's full last answer.
 /// `subtree`: the totals of the run and every run under it; the token count and the
 /// subtree cost come from them, the own cost from the run. `unjudged`: a review run ended
 /// without its verdict.
@@ -175,23 +208,54 @@ pub fn end_text(
     unjudged: bool,
     config: actor_module.Config,
 ) error{OutOfMemory}![]u8 {
-    var review_arena: std.heap.ArenaAllocator = .init(gpa);
-    defer review_arena.deinit();
-    const review = try risk_review.notice_of(review_arena.allocator(), run);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const event = child_end_event(arena.allocator(), run);
+    const review = try risk_review.notice_of(arena.allocator(), run);
+    return end_text_event(gpa, run, event, subtree, answer, review.text, unjudged, config);
+}
+
+fn end_text_event(
+    gpa: std.mem.Allocator,
+    run: *const Run,
+    event: db_module.ChildEnd,
+    subtree: run_module.Usage,
+    answer: []const u8,
+    review: []const u8,
+    unjudged: bool,
+    config: actor_module.Config,
+) error{OutOfMemory}![]u8 {
+    var evidence_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer evidence_arena.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const evidence = if (run.report_red_green.len > 0)
-        std.json.parseFromSliceLeaky(red_green.Report, review_arena.allocator(), run.report_red_green, .{ .ignore_unknown_fields = true }) catch null
+        std.json.parseFromSliceLeaky(
+            red_green.Report,
+            evidence_arena.allocator(),
+            run.report_red_green,
+            .{ .ignore_unknown_fields = true },
+        ) catch null
     else
         null;
-    end_text_write(&out.writer, run, subtree, answer, review, evidence, unjudged, config) catch
-        return error.OutOfMemory;
+    end_text_write(
+        &out.writer,
+        run,
+        event,
+        subtree,
+        answer,
+        review,
+        evidence,
+        unjudged,
+        config,
+    ) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
 fn end_text_write(
     w: *std.Io.Writer,
     run: *const Run,
+    event: db_module.ChildEnd,
     subtree: run_module.Usage,
     answer: []const u8,
     review: []const u8,
@@ -199,15 +263,16 @@ fn end_text_write(
     unjudged: bool,
     config: actor_module.Config,
 ) std.Io.Writer.Error!void {
-    const head = switch (run.state) {
-        .done => "completed",
+    const head = switch (event.status) {
+        .pass, .issues, .blocked => "completed",
         .cancelled => "cancelled",
-        .queued, .running, .sleeping, .failed, .died => "FAILED",
+        .failed => "FAILED",
     };
-    const code: u8 = if (run.state == .done) 0 else 1;
+    // The notice has always shown 0/1. The event keeps the actual process code if known.
+    const code: i64 = if (event.status == .failed) 1 else event.exit;
     try w.print(
         "[ymir_worker {s}] **{t}** (runId `{s}`, exit {d})",
-        .{ head, run.agent, run.id, code },
+        .{ head, run.agent, event.run, code },
     );
     if (run.name.len != 0) try w.print(" {s}", .{run.name});
     if (run.state != .done and
@@ -703,6 +768,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
             }
         },
         .nudge_notice => |index| try scheduler.tell_nudge(index),
+        .idle_notice => |idle| try scheduler.tell_idle(idle.run, idle.minutes),
         .usage => |u| try scheduler.usage(u.run, u.point),
         .drift_notice => |d| try scheduler.tell_drift(d.run, d.text),
     }
@@ -824,6 +890,7 @@ fn limit_record(
         .{ run_id, kind, reasons },
     );
     _ = try db_module.mail_send(scheduler.db, .{
+        .event_kind = .notice,
         .sender = db_module.SENDER_YMIR,
         .recipient = parent,
         .text = text,
@@ -937,7 +1004,11 @@ fn end_event(scheduler: *Scheduler, index: u32) void {
 
 /// What planner.db adds to an end notice: the plan progress (empty: none) and whether a
 /// review run ended without its verdict.
-const PlanFacts = struct { progress: []const u8 = "", unjudged: bool = false };
+const PlanFacts = struct {
+    progress: []const u8 = "",
+    unjudged: bool = false,
+    verdict: ?db_module.ReviewVerdict = null,
+};
 
 /// The plan facts of `run`'s end notice, in `arena`; none when planner.db does not read
 /// (the notice goes without them, and makes no claim about a verdict).
@@ -960,12 +1031,19 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
         std.log.warn("workers: the plan progress of {s} was not read: {t}", .{ run.id, err });
         break :text "";
     };
-    if (run.of.len > 0) {
+    if (run.agent == .reviewer or run.of.len > 0) {
         const verdict = planner.review_verdict(db, run.id) catch |err| verdict: {
             std.log.warn("workers: the verdict of {s} was not read: {t}", .{ run.id, err });
             break :verdict null;
         };
-        if (verdict) |given| facts.unjudged = given == .none;
+        if (verdict) |given| {
+            facts.unjudged = given == .none and run.of.len > 0;
+            facts.verdict = switch (given) {
+                .approve => .approve,
+                .changes => .changes,
+                .none => null,
+            };
+        }
     }
     return facts;
 }
@@ -989,15 +1067,20 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     const facts = scheduler.plan_facts(progress_arena.allocator(), run);
     const snapshot = facts.progress;
     const prose = if (answer.len != 0) answer else run.result;
-    const text = try end_text(
+    const review = try risk_review.notice_of(progress_arena.allocator(), run);
+    var event = child_end_event(progress_arena.allocator(), run);
+    event.verdict = review.verdict orelse facts.verdict;
+    const text = try end_text_event(
         gpa,
         run,
+        event,
         scheduler.actor.subtree_usage(index),
         if (snapshot.len == 0) prose else try std.mem.concat(
             progress_arena.allocator(),
             u8,
             &.{ snapshot, "\n\n", prose },
         ),
+        review.text,
         facts.unjudged,
         scheduler.actor.config,
     );
@@ -1027,6 +1110,9 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     {
         errdefer scheduler.db.rollback();
         const notice: db_module.Mail = .{
+            .event_kind = .child_end,
+            .priority = .first,
+            .child_end = event,
             .sender = db_module.SENDER_YMIR,
             .recipient = recipient,
             .text = text,
@@ -1036,6 +1122,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
         _ = try db_module.mail_send(scheduler.db, notice, now);
         for (watchers) |watcher| {
             _ = try db_module.mail_send(scheduler.db, .{
+                .event_kind = .notice,
                 .sender = db_module.SENDER_YMIR,
                 .recipient = watcher,
                 .text = down,
@@ -1074,6 +1161,8 @@ fn tell_drift(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
         "force edits or cancel solely on this heuristic.", .{ run.id, run.drift, text, run.id });
     defer gpa.free(notice);
     _ = try db_module.mail_send(scheduler.db, .{
+        .event_kind = .urgent,
+        .priority = .interrupt,
         .sender = db_module.SENDER_YMIR,
         .recipient = run.parent,
         .text = notice,
@@ -1093,11 +1182,41 @@ fn tell_nudge(scheduler: *Scheduler, index: u32) Error!void {
     const text = try nudge_text(gpa, run, if (trimmed.len != 0) trimmed else "(no answer text)");
     defer gpa.free(text);
     _ = try db_module.mail_send(scheduler.db, .{
+        .event_kind = .notice,
+        .notice_run = run.id,
         .sender = db_module.SENDER_YMIR,
         .recipient = run.parent,
         .text = text,
     }, scheduler.clock.wall_ms());
     if (scheduler.options.ring) |r| r.ring(run.parent);
+}
+
+/// Writes the notice before latching the period, so a failed write is retried on a tick.
+fn tell_idle(scheduler: *Scheduler, index: u32, minutes: i64) Error!void {
+    const entry = &scheduler.actor.entries.items[index];
+    const run = &entry.run;
+    if (run.state != .running or entry.idle_notice_sent) return;
+    if (entry.child_history == .unknown) {
+        // On recovery only live rows are loaded. A finished child still counts as history.
+        const has_child = try db_module.run_has_child(scheduler.db, run.id);
+        entry.child_history = if (has_child) .some else .none;
+    }
+    if (entry.child_history != .some) return;
+    const name = if (run.name.len > 0) run.name else "worker";
+    const text = try scheduler.gpa.print(
+        "{s} ({s}): idle {d} min, 0 running children",
+        .{ name, run.id, minutes },
+    );
+    defer scheduler.gpa.free(text);
+    _ = try db_module.mail_send(scheduler.db, .{
+        .event_kind = .notice,
+        .priority = .first,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = run.parent,
+        .text = text,
+    }, scheduler.clock.wall_ms());
+    entry.idle_notice_sent = true;
+    if (scheduler.options.ring) |ring| ring.ring(run.parent);
 }
 
 /// Sends a notice the hook held. False when it is not held. A notice that did not go
@@ -1465,6 +1584,139 @@ fn new_run(id: []const u8, parent: []const u8, worktree: bool) !Run {
     return run;
 }
 
+fn expect_idle_mail(db: Db, expected: ?[]const u8) !void {
+    const mails = try db_module.mail_take(db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    if (expected) |text| {
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expectEqual(.notice, mails[0].kind());
+        try testing.expectEqual(.first, mails[0].priority);
+        try testing.expect(!mails[0].urgent);
+        try testing.expectEqualStrings(text, mails[0].text);
+    } else {
+        try testing.expectEqual(@as(usize, 0), mails.len);
+    }
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "workers scheduler idle alarm: waits for the threshold and no running children" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const twenty_minutes = 20 * 60 * 1000;
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null); // No child yet.
+
+    const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try testing.expectEqual(.running, s.actor.get(child).state);
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null); // The child is still running.
+    try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 40 min, 0 running children");
+
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null); // The same idle period.
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "workers scheduler idle alarm: fires at 20 minutes" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
+    rig.fake_clock.wall += 20 * 60 * 1000 - 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null);
+    rig.fake_clock.wall += 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "workers scheduler idle alarm: activity starts a new period" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const parent = try s.start(try new_run("yw_p", "sup:s1", false));
+    const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
+    const twenty_minutes = 20 * 60 * 1000;
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.{ .activity = parent });
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null); // The old timer must not fire.
+    rig.fake_clock.wall += twenty_minutes - 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null); // Almost, but not yet.
+    rig.fake_clock.wall += 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "workers scheduler idle alarm: a timer wake starts a new period" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const parent = try s.start(try new_run("yw_p", "sup:s1", false));
+    const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
+    const twenty_minutes = 20 * 60 * 1000;
+    try s.send(.{ .activity = parent });
+    try s.send(.{ .turn_ended = .{
+        .run = parent,
+        .end = .{ .wait = .{ .kind = .timer, .until_ms = rig.fake_clock.wall + twenty_minutes } },
+    } });
+    try testing.expectEqual(.sleeping, s.actor.get(parent).state);
+    rig.fake_clock.wall += twenty_minutes;
+    try s.send(.tick);
+    try testing.expectEqual(.running, s.actor.get(parent).state);
+    try testing.expectEqual(3, rig.runners.spawned.items.len);
+    try testing.expectEqualStrings("yw_p", rig.runners.spawned.items[2]);
+    try expect_idle_mail(rig.t.db, null);
+
+    rig.fake_clock.wall += twenty_minutes - 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null);
+    rig.fake_clock.wall += 1;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+}
+
+// no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
+test "workers scheduler idle alarm: zero disables it" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    s.actor.config.idle_alarm_min = 0;
+    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
+    rig.fake_clock.wall += 20 * 60 * 1000;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, null);
+
+    s.actor.config.idle_alarm_min = 20;
+    try s.send(.tick);
+    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+}
+
 test "workers scheduler: runs a request; the end notice is mail to the parent" {
     var rig = try Rig.init();
     defer rig.deinit();
@@ -1490,10 +1742,68 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expectEqualStrings("ymir", mails[0].sender);
-    try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
+    try testing.expectEqual(db_module.MailKind.child_end, mails[0].kind());
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
         "Usage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
         "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+}
+
+// no reference test: git grep -n 'MailKind\|child_end' a0301b53d -- src/worker_host
+test "supervisor stall A1: scheduler stores child end with its notice" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var scheduler = rig.scheduler(NoticeHook.none);
+    defer scheduler.deinit();
+    const child = try scheduler.start(try new_run("yw_c", "sup:s1", false));
+    try scheduler.send(.{ .report = .{
+        .run = child,
+        .status = .issues,
+        .git = "{\"head\":\"0123456789012345678901234567890123456789\"}",
+    } });
+    try scheduler.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "child result" } } });
+    const mail = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 2);
+    defer db_module.Mail.free_all(testing.allocator, mail);
+    try testing.expectEqual(1, mail.len);
+    try testing.expectEqual(db_module.MailKind.child_end, mail[0].kind());
+    try testing.expectEqual(.first, mail[0].priority);
+    const event = mail[0].child_end orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("yw_c", event.run);
+    try testing.expectEqual(.issues, event.status);
+    try testing.expectEqual(0, event.exit);
+    const tip = event.tip orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("0123456789012345678901234567890123456789", tip);
+}
+
+// no reference test: git grep -n 'child_end' a0301b53d -- src/worker_host
+// The planner stores the verdict independently of the review's prose.
+test "supervisor stall A1: reviewer end keeps the verdict from the plan" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [256]u8 = undefined;
+    const root = try std.mem.print(&root_buffer, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buffer, "{s}/planner.db", .{root}, 0);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.planner, path, .read_write, &refusal);
+    defer db.close();
+    const steps: []const planner.StepIn = &.{.{ .title = "Review the change" }};
+    const plan = (try planner.create(db, "/p", "s1", "Parser", "", steps, 10)).ok;
+    const entry = try planner.add_entry(db, plan, 1, .review, .changes, "Details", "yw_r", 11);
+    try testing.expect(entry == .ok);
+    var scheduler = rig.scheduler(NoticeHook.none);
+    defer scheduler.deinit();
+    scheduler.options.state_root = root;
+    var run = try new_run("yw_r", "sup:s1", false);
+    run.agent = .reviewer;
+    const reviewer = try scheduler.start(run);
+    try scheduler.send(.{ .turn_ended = .{ .run = reviewer, .end = .{ .done = "Approved" } } });
+    const mail = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 2);
+    defer db_module.Mail.free_all(testing.allocator, mail);
+    try testing.expectEqual(1, mail.len);
+    const event = mail[0].child_end orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(.changes, event.verdict orelse return error.TestUnexpectedResult);
 }
 
 test "workers scheduler: the end notice counts a turn per assistant message, not per turn end" {
@@ -1920,6 +2230,8 @@ test "workers scheduler: the row keeps the host's status: a planned retry, a cal
     _ = try s.start(try new_run("yw_p", "sup:s1", false));
     const c = try s.start(try new_run("yw_c", "yw_p", false));
     const call = try db_module.mail_send(rig.t.db, .{
+        .event_kind = .call,
+        .priority = .interrupt,
         .sender = "yw_c",
         .recipient = "yw_p",
         .text = "which file?",
@@ -2444,7 +2756,7 @@ test "workers scheduler: a mail row wakes a sleeping run; worktrees are prepared
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(a).state);
     _ = try db_module.mail_send(
         rig.t.db,
-        .{ .sender = "main", .recipient = "yw_a", .text = "go" },
+        .{ .event_kind = .message, .sender = "main", .recipient = "yw_a", .text = "go" },
         5,
     );
     try s.check_mail();

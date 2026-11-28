@@ -13,6 +13,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const assert = std.debug.assert;
+const db_module = @import("db.zig");
 const run_module = @import("run.zig");
 const scheduler_module = @import("scheduler.zig");
 const prep_module = @import("prep.zig");
@@ -667,22 +668,45 @@ pub fn merge_text(arena: Allocator, run: *const Run) error{OutOfMemory}![]const 
     );
 }
 
-/// The review part of the end notice of `run`: its line, then, when the branch moved after
-/// the reviewed head, the line that says to review again; empty when it has no finished
-/// review.
-pub fn notice_of(arena: Allocator, run: *const Run) error{OutOfMemory}![]const u8 {
+const Notice = struct {
+    text: []const u8 = "",
+    verdict: ?db_module.ReviewVerdict = null,
+};
+
+/// The review part of the end notice and its verdict. The branch-moved line follows the
+/// review text, but does not change the verdict on the reviewed head.
+pub fn notice_of(arena: Allocator, run: *const Run) error{OutOfMemory}!Notice {
     switch (run.risk_review_state) {
-        .none, .pending, .running => return "",
+        .none, .pending, .running => return .{},
         .done, .failed => {},
     }
     const review = Review.decode(arena, run.risk_review) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.BadReview => return "Risk review: its record did not read",
+        error.BadReview => return .{ .text = "Risk review: its record did not read" },
     };
-    const text = try notice_text(arena, run.risk_review_state, &review);
-    if (!moved_after(&review)) return text;
-    return arena.print("{s}\nRisk review covers {s}; the branch moved to {s} after it: " ++
-        "review again before merging", .{ text, head_short(review.head), head_short(review.moved) });
+    var notice: Notice = .{
+        .text = try notice_text(arena, run.risk_review_state, &review),
+        .verdict = if (run.risk_review_state == .done) review_verdict(review.verdict) else null,
+    };
+    if (moved_after(&review)) {
+        notice.text = try arena.print(
+            "{s}\nRisk review covers {s}; the branch moved to {s} after it: " ++
+                "review again before merging",
+            .{ notice.text, head_short(review.head), head_short(review.moved) },
+        );
+    }
+    return notice;
+}
+
+fn review_verdict(answer: []const u8) ?db_module.ReviewVerdict {
+    // The reviewer gives its verdict on the last line of the attached review, not in the
+    // worker's answer or in any of the notice's other prose.
+    const text = std.mem.trimEnd(u8, answer, " \t\r\n");
+    const start = if (std.mem.findScalarLast(u8, text, '\n')) |end| end + 1 else 0;
+    const line = std.mem.trimStart(u8, text[start..], " \t");
+    const prefix = "Verdict: ";
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    return std.meta.stringToEnum(db_module.ReviewVerdict, line[prefix.len..]);
 }
 
 /// The reviewer's answer as a verdict: trimmed, cut at `VERDICT_MAX` bytes with "..." at a
@@ -937,7 +961,6 @@ fn save(
 }
 
 const testing = std.testing;
-const db_module = @import("db.zig");
 const requests = @import("requests.zig");
 const clock_module = @import("../clock.zig");
 const Pool = @import("../loop/pool.zig");
@@ -1350,7 +1373,26 @@ test "risk review: a slow head read holds only its review; the step does not wai
     try testing.expect(!reads.busy());
 }
 
+// reference: f7d4d049:server/src/workers/risk_review.zig:1353
 test "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it" {
+    try expect_end_verdict(
+        "  no findings\nVerdict: approve\n",
+        "no findings\nVerdict: approve",
+        .approve,
+    );
+}
+
+// reference: src/worker_host/risk_review_test.odin:82
+test "risk review: the host holds the end notice and stores a changes verdict" {
+    const reply = "src/locks.odin:12 · high · the lock is never released\nVerdict: changes";
+    try expect_end_verdict(reply, reply, .changes);
+}
+
+fn expect_end_verdict(
+    answer: []const u8,
+    expected_review: []const u8,
+    expected_verdict: db_module.ReviewVerdict,
+) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1390,7 +1432,7 @@ test "risk review: the host holds the end notice, runs a read-only reviewer and 
     const unread_before = try db_module.mail_unread(t.db, "yw_c");
     try s.send(.{ .turn_ended = .{
         .run = r,
-        .end = .{ .done = "  no findings\nVerdict: approve\n" },
+        .end = .{ .done = answer },
     } });
     // The reviewer's own end mail is its parent's verdict, not news.
     // (The one unread row is the host's reply to the report request.)
@@ -1401,12 +1443,14 @@ test "risk review: the host holds the end notice, runs a read-only reviewer and 
     const mails = try db_module.mail_take(t.db, testing.allocator, "yw_p", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(1, mails.len);
-    try testing.expect(std.mem.find(
-        u8,
-        mails[0].text,
-        "Risk review (security: src/policy.zig) by other-model:\nno findings\nVerdict: approve",
-    ) != null);
-    try testing.expect(std.mem.find(u8, mails[0].text, "worker answer") != null);
+    const tail = try arena.print(
+        "\n\nRisk review (security: src/policy.zig) by other-model:\n{s}\n\nworker answer",
+        .{expected_review},
+    );
+    const text = mails[0].text;
+    try testing.expectEqualStrings(tail, text[text.len - @min(text.len, tail.len) ..]);
+    const end = mails[0].child_end orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?db_module.ReviewVerdict, expected_verdict), end.verdict);
 }
 
 test "risk review: a reviewer that dies or times out gives review failed, and the end still goes" {

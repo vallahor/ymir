@@ -870,9 +870,26 @@ const NoticeTool = struct {
         const self: *NoticeTool = @ptrCast(@alignCast(context));
         const worker_db = @import("../workers/db.zig");
         for ([_]worker_db.Mail{
-            .{ .sender = "ymir", .recipient = self.me, .text = "[ymir_worker completed] wa" },
-            .{ .sender = "yw_a", .recipient = self.me, .text = "which db?", .call = true },
-            .{ .sender = self.parent, .recipient = self.me, .text = "also read b" },
+            .{
+                .event_kind = .notice,
+                .sender = "ymir",
+                .recipient = self.me,
+                .text = "[ymir_worker completed] wa",
+            },
+            .{
+                .event_kind = .call,
+                .priority = .interrupt,
+                .sender = "yw_a",
+                .recipient = self.me,
+                .text = "which db?",
+                .call = true,
+            },
+            .{
+                .event_kind = .message,
+                .sender = self.parent,
+                .recipient = self.me,
+                .text = "also read b",
+            },
         }) |mail| {
             if (mail.sender.len == 0) continue;
             _ = worker_db.mail_send(self.db, mail, 10_000) catch
@@ -1000,7 +1017,7 @@ const EndNoticeTool = struct {
         for ([_][]const u8{ NO_REPORT_NOTICE, COMPLETED_NOTICE }) |text| {
             _ = worker_db.mail_send(
                 self.db,
-                .{ .sender = "ymir", .recipient = "sup:s_1", .text = text },
+                .{ .event_kind = .notice, .sender = "ymir", .recipient = "sup:s_1", .text = text },
                 10_000,
             ) catch return .{ .text = "could not mail", .is_error = true };
         }
@@ -8205,6 +8222,7 @@ test "runner restart delivers a saved worker completion once to the parent provi
         var runner = try Runner.open(gpa, io, &out.writer, options);
         defer runner.close();
         _ = try worker_db.mail_send(runner.project_db, .{
+            .event_kind = .notice,
             .sender = worker_db.SENDER_YMIR,
             .recipient = parent,
             .text = notice,

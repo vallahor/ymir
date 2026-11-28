@@ -43,7 +43,7 @@ pub const Schema = struct {
 
 pub fn of(kind: Kind) Schema {
     return switch (kind) {
-        .project => .{ .objects = &project, .version = 6, .versioned = true },
+        .project => .{ .objects = &project, .version = 7, .versioned = true },
         .session => .{ .objects = &session, .version = 4, .versioned = true },
         .run_session => .{ .objects = &run_session, .version = 0, .versioned = false },
         .planner => .{ .objects = &planner, .version = 3, .versioned = true },
@@ -181,9 +181,14 @@ const project = [_]Object{
     \\CREATE INDEX run_supervisor ON run (supervisor)
     },
     .{ .name = "mail", .sql =
-    \\CREATE TABLE mail (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL,
-    \\ text TEXT NOT NULL, urgent INTEGER NOT NULL DEFAULT 0, call INTEGER NOT NULL DEFAULT 0, reply_to INTEGER NOT NULL DEFAULT 0,
-    \\ read INTEGER NOT NULL DEFAULT 0, hops INTEGER NOT NULL DEFAULT 0, chain TEXT NOT NULL DEFAULT '', delivered INTEGER NOT NULL DEFAULT 0, failed TEXT NOT NULL DEFAULT '')
+    \\CREATE TABLE mail (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+    \\ sender TEXT NOT NULL, recipient TEXT NOT NULL, text TEXT NOT NULL,
+    \\ urgent INTEGER NOT NULL DEFAULT 0, call INTEGER NOT NULL DEFAULT 0,
+    \\ reply_to INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0,
+    \\ hops INTEGER NOT NULL DEFAULT 0, chain TEXT NOT NULL DEFAULT '',
+    \\ delivered INTEGER NOT NULL DEFAULT 0, failed TEXT NOT NULL DEFAULT '',
+    \\ kind TEXT NOT NULL, priority TEXT NOT NULL,
+    \\ run TEXT, status TEXT, exit INTEGER, tip TEXT, verdict TEXT)
     },
     .{ .name = "mail_to", .sql =
     \\CREATE INDEX mail_to ON mail (recipient, read)

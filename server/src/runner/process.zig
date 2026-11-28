@@ -1594,6 +1594,7 @@ fn worker_turn(
     var events: [EVENTS_MAX]Loop.Event = undefined;
     var sent: u32 = 0;
     var tool_snapshot: ToolSnapshot = .{};
+    var activity: WorkerActivity = .{};
     // Each pass waits on the agent or moves the turn one step; the turn bounds the passes.
     while (runner.busy()) {
         const timeout: u64 = if (runner.wants_step()) 0 else AGENT_POLL_NS;
@@ -1605,6 +1606,7 @@ fn worker_turn(
         };
         try runner.reload_poll();
         try send_calls(runner, &sent, out);
+        try activity.send(runner, out);
         if (drift) |lines| try lines.send(runner.io, out);
         if (runner.busy()) try tool_snapshot.send(runner, out);
         runner.approval_watch() catch |err| switch (err) {
@@ -1643,6 +1645,21 @@ fn worker_turn(
     try out.flush();
     return 0;
 }
+
+/// Sends one pulse when a tool or model request starts, even if it has not finished.
+const WorkerActivity = struct {
+    models: u32 = 0,
+    tools: u32 = 0,
+
+    fn send(activity: *WorkerActivity, runner: *const Runner, out: *std.Io.Writer) !void {
+        const models = runner.agent.stats().model_requests;
+        const tools = runner.tool_calls_started;
+        if (activity.models == models and activity.tools == tools) return;
+        try worker_wire.write_activity(out);
+        try out.flush();
+        activity.* = .{ .models = models, .tools = tools };
+    }
+};
 
 /// The last complete snapshot sent to the host. A new snapshot replaces it, even when
 /// there is no longer an open tool. An interrupted turn leaves its last snapshot in place.
@@ -8985,7 +9002,14 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     );
     const asked = try worker_db.mail_send(
         db,
-        .{ .sender = "yw_2", .recipient = "yw_1", .text = "which db?", .call = true },
+        .{
+            .event_kind = .call,
+            .priority = .interrupt,
+            .sender = "yw_2",
+            .recipient = "yw_1",
+            .text = "which db?",
+            .call = true,
+        },
         1,
     );
 
@@ -9173,9 +9197,24 @@ test "runner process: native msg reads only the caller's unread mail" {
     try rig.init(.{ .id = "yw_1", .agent = .worker });
     defer rig.deinit();
     const db = rig.coordination.db;
-    _ = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_1", .text = "first" }, 1);
-    _ = try worker_db.mail_send(db, .{ .sender = "yw_3", .recipient = "yw_1", .text = "second" }, 2);
-    _ = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_3", .text = "other" }, 3);
+    _ = try worker_db.mail_send(db, .{
+        .event_kind = .message,
+        .sender = "yw_2",
+        .recipient = "yw_1",
+        .text = "first",
+    }, 1);
+    _ = try worker_db.mail_send(db, .{
+        .event_kind = .message,
+        .sender = "yw_3",
+        .recipient = "yw_1",
+        .text = "second",
+    }, 2);
+    _ = try worker_db.mail_send(db, .{
+        .event_kind = .message,
+        .sender = "yw_2",
+        .recipient = "yw_3",
+        .text = "other",
+    }, 3);
     const output = try rig.run(
         \\assert(tools.msg{action='read'} == '#1 from yw_2:\nfirst\n\n#2 from yw_3:\nsecond')
         \\assert(tools.msg{action='read'} == 'No unread messages.')
@@ -9194,7 +9233,14 @@ test "runner process: msg refuses unresolved recipients and foreign replies in c
     const db = rig.coordination.db;
     const asked = try worker_db.mail_send(
         db,
-        .{ .sender = "yw_2", .recipient = "yw_3", .text = "which db?", .call = true },
+        .{
+            .event_kind = .call,
+            .priority = .interrupt,
+            .sender = "yw_2",
+            .recipient = "yw_3",
+            .text = "which db?",
+            .call = true,
+        },
         1,
     );
     try testing.expectEqual(1, asked);
@@ -9369,7 +9415,7 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     );
     _ = try worker_db.mail_send(
         db,
-        .{ .sender = "sup:s_1", .recipient = "yw_1", .text = "stop" },
+        .{ .event_kind = .message, .sender = "sup:s_1", .recipient = "yw_1", .text = "stop" },
         1,
     );
 

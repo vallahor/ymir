@@ -222,6 +222,7 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
     };
     open_plugins(h, project, root);
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
+        .config = .{ .idle_alarm_min = @import("project_settings.zig").idle_alarm_min(h, root) },
         .runners = .{ .context = project, .vtable = &RUNNERS },
         .preparer = project.prep.preparer(),
         .ring = .{ .context = project, .ring_fn = ring },
@@ -1206,6 +1207,11 @@ fn take_usage(h: *Host, proc: *Proc) void {
                     "workers: a usage line of run {d} was not taken: {t}",
                     .{ sink.run, err },
                 );
+            };
+        }
+        pub fn activity(sink: @This()) void {
+            sink.project.scheduler.send(.{ .activity = sink.run }) catch |err| {
+                std.log.warn("workers: activity of run {d} was not taken: {t}", .{ sink.run, err });
             };
         }
         pub fn drift(sink: @This(), line: wire.Drift) void {

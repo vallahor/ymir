@@ -236,6 +236,7 @@ last_call: protocol.UsageCount = .{
     .calls = 0,
 },
 call_reports: u32 = 0,
+tool_calls_started: u32 = 0,
 /// The model calls that ended in an error: each retried attempt and each failed turn. The
 /// usage events leave them out; a worker's end notice counts them as turns.
 failed_calls: u32 = 0,
@@ -1814,6 +1815,7 @@ fn publish_tool_item(
 
 fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
     if (!start.pending) {
+        runner.tool_calls_started +%= 1;
         for (runner.open_tools.items) |*open_tool| {
             if (!open_tool.pending or !std.mem.eql(u8, open_tool.call_id, start.call_id)) continue;
             // The call the model asked for runs now: its item starts.
@@ -5687,7 +5689,7 @@ fn api_type(kind: table.Kind) protocol.SettingType {
         .choice, .model, .file => .string,
         .object, .tools_models, .policy, .test_parsers, .any => .object,
         .paths, .grants, .languages, .hosts => .array,
-        .positive_integer => .integer,
+        .positive_integer, .unsigned_integer => .integer,
         .boolean => .boolean,
     };
 }

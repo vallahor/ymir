@@ -75,7 +75,7 @@ test "workers metrics: mail send and take round trip" {
         const start = now();
         _ = try db_module.mail_send(
             t.db,
-            .{ .sender = "yw_a", .recipient = "yw_b", .text = "a finding" },
+            .{ .event_kind = .message, .sender = "yw_a", .recipient = "yw_b", .text = "a finding" },
             1,
         );
         const mails = try db_module.mail_take(t.db, testing.allocator, "yw_b", 8);
@@ -97,14 +97,21 @@ test "workers metrics: an oracle's take of calls only, with plain mail beside th
     // Plain mail for main stays unread: the filter skips it on every take.
     for (0..100) |_| _ = try db_module.mail_send(
         t.db,
-        .{ .sender = "yw_a", .recipient = main, .text = "a note" },
+        .{ .event_kind = .message, .sender = "yw_a", .recipient = main, .text = "a note" },
         1,
     );
     var samples: Samples = .{};
     for (0..Samples.ROUNDS) |_| {
         _ = try db_module.mail_send(
             t.db,
-            .{ .sender = "yw_a", .recipient = main, .text = "which db?", .call = true },
+            .{
+                .event_kind = .call,
+                .priority = .interrupt,
+                .sender = "yw_a",
+                .recipient = main,
+                .text = "which db?",
+                .call = true,
+            },
             1,
         );
         const start = now();

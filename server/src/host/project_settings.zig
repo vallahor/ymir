@@ -39,6 +39,28 @@ pub fn project_index(h: *host.Host, members: []const host.Member, known: ?u32) ?
     return index;
 }
 
+/// Worker schedulers use the project-wide setting, not any session's overrides.
+pub fn idle_alarm_min(h: *host.Host, root: []const u8) u32 {
+    return read_idle_alarm(h, root) catch |err| {
+        std.log.warn("workers: cannot read idle_alarm_min: {t}", .{err});
+        return table.IDLE_ALARM_DEFAULT_MIN;
+    };
+}
+
+fn read_idle_alarm(h: *host.Host, root: []const u8) !u32 {
+    var memory: std.heap.ArenaAllocator = .init(h.gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const loaded = try files.load(
+        arena,
+        h.io,
+        .cwd(),
+        try settings_files(h, root),
+        try project_tree(h, root),
+    );
+    return layers.idle_alarm_min(arena, &loaded.stack);
+}
+
 fn settings_files(h: *host.Host, root: []const u8) !files.Files {
     const arena = h.arena.allocator();
     return .{

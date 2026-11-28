@@ -59,6 +59,8 @@ pub const Kind = enum {
     hosts,
     /// An integer of 1 or more.
     positive_integer,
+    /// An integer that fits in u32.
+    unsigned_integer,
     /// true or false.
     boolean,
 };
@@ -97,6 +99,7 @@ pub const Setting = struct {
             .test_parsers => "an object of format name to Lua source, a .lua file or null",
             .hosts => "an array of \"host\" or \"host:port\" strings",
             .positive_integer => "an integer of 1 or more",
+            .unsigned_integer => "an integer from 0 to 4294967295",
             .boolean => "true or false",
         };
     }
@@ -221,6 +224,7 @@ pub const Key = enum(u8) {
     review_risky,
     review_model,
     review_timeout,
+    idle_alarm_min,
     languages,
     test_parsers,
     test_reuse,
@@ -230,6 +234,8 @@ pub const Key = enum(u8) {
     theme,
     claude_attribution,
 };
+
+pub const IDLE_ALARM_DEFAULT_MIN: u32 = 20;
 
 /// Every setting by its key: its check, its default and the layers that may set it.
 pub const KEYS: std.EnumArray(Key, Setting) = keys: {
@@ -425,6 +431,12 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .default = "15",
             .layers = ALL,
             .effect = "Minutes before a review counts as failed.",
+        },
+        .idle_alarm_min = .{
+            .kind = .unsigned_integer,
+            .default = std.fmt.comptimePrint("{d}", .{IDLE_ALARM_DEFAULT_MIN}),
+            .layers = NO_SESSION,
+            .effect = "Minutes before a worker sends its parent an idle notice; 0 turns it off.",
         },
         .languages = .{ .kind = .languages, .layers = ALL, .effect = "What the server knows per " ++
             "language, merged over the built-in list: an entry with a known id replaces the " ++

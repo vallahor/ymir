@@ -184,6 +184,33 @@ test "store: a newer and an older file are refused with their text and stay unch
     }
 }
 
+// no reference test: git grep -n 'schema version' a0301b53d -- src/worker_host
+// Project version 6 is the old Zig schema, not a reference schema.
+test "supervisor stall A1: project version 6 is refused without changes" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    const path = dir.path("project.db");
+    {
+        var db = try Db.open(path, .read_write_create);
+        defer db.close();
+        try db.exec("CREATE TABLE mail (id INTEGER PRIMARY KEY); PRAGMA user_version = 6");
+    }
+    const before = try file_digest(path);
+    var refusal: Refusal = .{};
+    if (open(.project, path, .read_write, &refusal)) |result| {
+        var opened = result;
+        opened.close();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try testing.expectEqual(error.VersionOlder, err);
+    }
+    var buffer: [512]u8 = undefined;
+    const text = refusal.message(&buffer, error.VersionOlder, path);
+    try testing.expectEqualStrings(": schema version 6 is older than this ymir knows (7); " ++
+        "the file was not changed.", text[path.len..]);
+    try testing.expectEqualSlices(u8, &before, &(try file_digest(path)));
+}
+
 test "store: a newer project file is refused for writing, read read-only, and keeps every byte" {
     var dir: TestDir = .init();
     defer dir.deinit();

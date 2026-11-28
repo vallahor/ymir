@@ -2544,7 +2544,7 @@ const BriefLater = struct {
 
 fn brief_mail(db: sqlite.Db, arena: Allocator, id: []const u8) ![]const BriefLater {
     var statement = try db.prepare(
-        \\SELECT id, at, sender, text, call, strftime('%Y-%m-%d %H:%M UTC', at / 1000, 'unixepoch')
+        \\SELECT id, at, sender, text, kind, strftime('%Y-%m-%d %H:%M UTC', at / 1000, 'unixepoch')
         \\FROM mail WHERE recipient = ?1 AND sender <> 'ymir' AND NOT
     ++ " " ++ db_module.WAKE_SQL ++ " ORDER BY at, id LIMIT ?2");
     defer statement.finalize();
@@ -2553,14 +2553,15 @@ fn brief_mail(db: sqlite.Db, arena: Allocator, id: []const u8) ![]const BriefLat
     var later: std.ArrayList(BriefLater) = .empty;
     while (try statement.step()) {
         const body = statement.column_text(3);
+        const kind = try db_module.read_mail_kind(statement.column_text(4));
         var item: BriefLater = .{
             .at = statement.column_int(1),
             .from = try arena.dupe(u8, statement.column_text(2)),
-            .kind = if (statement.column_int(4) != 0) .call else .mail,
+            .kind = if (kind == .call) .call else .mail,
             .text = try arena.print("#{d} {s}", .{ statement.column_int(0), body }),
             .stamp = try arena.dupe(u8, statement.column_text(5)),
         };
-        // A steer is mail with the steer head: its sender is the head's name, its text the rest.
+        // A steer head changes the brief display, not the stored kind or wake behavior.
         if (std.mem.startsWith(u8, body, db_module.STEER_PREFIX)) {
             const end = std.mem.findScalar(u8, body, ']') orelse body.len;
             if (end > db_module.STEER_PREFIX.len and end < body.len) {
@@ -3337,6 +3338,8 @@ fn send_steer(
     statement.reset();
     const result = try arena.print("Done: steer {s}.", .{target});
     _ = try db_module.mail_send(db, .{
+        .event_kind = .steer,
+        .priority = .interrupt,
         .sender = caller.id,
         .recipient = target,
         .text = try arena.print(db_module.STEER_PREFIX ++ "{s}]\n{s}", .{ caller.id, body }),
@@ -4441,6 +4444,51 @@ test "runner coordination: effort alone does not select a model change" {
     , "worker: effort is only valid on start and model");
 }
 
+// reference: f7d4d049:server/src/runner/coordination.zig:2515
+test "runner coordination: a plain send with a steer head keeps its brief display" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s1", .session = "s1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_w1",
+        .parent = "sup:s1",
+        .task = "Do X.",
+        .state = .running,
+    }, "s1", null);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sent = try coordination.coordinator.call(
+        arena,
+        .msg,
+        "{\"action\":\"send\",\"to\":\"yw_w1\",\"text\":" ++
+            "\"[ymir steer from sup:s1]\\nAlso Y.\"}",
+    );
+    try testing.expect(!sent.failed);
+    const mail = (try db_module.mail_get(coordination.db, arena, 1)) orelse
+        return error.TestNoMail;
+    try testing.expectEqual(.message, mail.kind());
+    try testing.expect(!mail.urgent);
+    var stop: std.atomic.Value(bool) = .init(false);
+    const brief = try Coordination.helper_call(
+        &coordination,
+        arena,
+        .brief_of,
+        "{\"id\":\"yw_w1\"}",
+        &stop,
+    );
+    try testing.expect(!brief.failed);
+    try testing.expectEqualStrings("Task of yw_w1 (running):\nDo X.\n\nSent later (1):\n" ++
+        "- 1970-01-01 00:00 UTC steer from sup:s1:\nAlso Y.\n\nLast report:\n(none yet)\n\n" ++
+        "Result: none (no report{} in this attempt)\n\nNo branch of its own.", brief.text);
+}
+
 test "runner coordination: tools.worker_look and proc_stack give the reference text" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
@@ -5178,7 +5226,7 @@ const MAIL_EVENT_ROWS_MAX = 64;
 
 /// The mail for the caller worth ending a wait on run `awaited`, as the wait names it;
 /// empty: none. Calls, replies, urgent mail, findings, mail from main and the host's notices
-/// count, but not the awaited run's own end; plain sends stay unread for the next request.
+/// count, except for notices about the awaited run. Plain sends stay unread for the next request.
 /// Then a call to the caller that nobody answered and no handler took.
 fn mail_event(
     coordination: *Coordination,
@@ -5186,24 +5234,26 @@ fn mail_event(
     awaited: []const u8,
 ) (db_module.Error || Allocator.Error)![]const u8 {
     const me = coordination.coordinator.caller.id;
-    var unread = try coordination.db.prepare("SELECT sender, text, urgent, call, reply_to, " ++
+    var unread = try coordination.db.prepare("SELECT sender, text, kind, run, priority, " ++
         "EXISTS (SELECT 1 FROM mail r WHERE r.reply_to = mail.id) OR EXISTS (SELECT 1 FROM kv " ++
         "WHERE kv.key = 'route:' || mail.id) FROM mail WHERE recipient = ?1 AND read = 0 " ++
         "ORDER BY id LIMIT ?2");
     defer unread.finalize();
     try unread.bind_text(1, me);
     try unread.bind_int(2, MAIL_EVENT_ROWS_MAX);
-    const end = try arena.print("(runId `{s}`", .{awaited});
     const lost = try arena.print(" to {s} ", .{awaited});
     while (try unread.step()) {
         const sender = unread.column_text(0);
         const text = unread.column_text(1);
-        const call = unread.column_int(3) != 0;
         const who = mail_who(sender);
-        switch (db_module.mail_kind(sender, call, unread.column_int(4), text)) {
+        switch (try db_module.read_mail_kind(unread.column_text(2))) {
             .approval, .copy => {},
+            .child_end => {
+                if (std.mem.eql(u8, unread.column_text(3), awaited)) continue;
+                return "A notice";
+            },
             .notice => {
-                if (std.mem.find(u8, text, end) != null) continue;
+                if (std.mem.eql(u8, unread.column_text(3), awaited)) continue;
                 // The awaited run's end makes its unread mail undeliverable: its end tells it.
                 if (std.mem.startsWith(u8, text, "[ymir undeliverable]") and
                     std.mem.find(u8, text, lost) != null) continue;
@@ -5214,8 +5264,16 @@ fn mail_event(
             },
             .decision => return arena.print("A user decision from {s}", .{who}),
             .reply, .finding => return arena.print("A message from {s}", .{who}),
-            .message => if (unread.column_int(2) != 0 or std.mem.startsWith(u8, sender, "sup:")) {
+            .urgent, .steer => {
+                if (std.mem.eql(u8, sender, db_module.SENDER_YMIR)) return "A notice";
                 return arena.print("A message from {s}", .{who});
+            },
+            .message => switch (try db_module.read_mail_priority(unread.column_text(4))) {
+                .interrupt => return arena.print("A message from {s}", .{who}),
+                .normal => if (std.mem.startsWith(u8, sender, "sup:")) {
+                    return arena.print("A message from {s}", .{who});
+                },
+                .first => {},
             },
         }
     }
@@ -5946,12 +6004,15 @@ test "codemode helpers: worker look reads the stored task, mail, branch and chil
         .state = .sleeping,
     }, "s_1", null);
     _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .call,
+        .priority = .interrupt,
         .sender = "sup:s_1",
         .recipient = "yw_source",
         .text = "check the proof",
         .call = true,
     }, 60_000);
     _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .notice,
         .sender = "ymir",
         .recipient = "yw_source",
         .text = "automatic notice",
@@ -6041,11 +6102,14 @@ test "worker look: the activity line and the brief give the reference text" {
     }, "s_1", null);
     const steer = db_module.STEER_PREFIX ++ "sup:x]\nAlso Y.";
     _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .steer,
+        .priority = .interrupt,
         .sender = "sup:x",
         .recipient = "yw_w1",
         .text = steer,
     }, now - 10 * 60_000);
     _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
         .sender = "sup:s_1",
         .recipient = "yw_w1",
         .text = "Main moved.",
@@ -7653,6 +7717,61 @@ test "steer during wait leaves the message for the worker input" {
     }
 }
 
+// reference: f7d4d049:server/src/runner/coordination.zig:4953
+test "runner coordination: an awaited child's report nudge does not end the wait" {
+    const gpa = testing.allocator;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s1", .session = "s1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, coordination.db, time.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = TestHost.begin },
+    });
+    defer scheduler.deinit();
+    const run: run_module.Run = setup: {
+        var child: run_module.Run = .{};
+        errdefer child.deinit(gpa);
+        try child.set(gpa, "id", "yw_child");
+        try child.set(gpa, "parent", "sup:s1");
+        try child.set(gpa, "task", "work, then report{}");
+        break :setup child;
+    };
+    const child = try scheduler.start(run);
+    try scheduler.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "no report" } } });
+    try testing.expectEqual(.running, scheduler.actor.get(child).state);
+    try testing.expectEqual(1, try db_module.mail_unread(coordination.db, "sup:s1"));
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"ids\":[\"yw_child\"],\"seconds\":0}";
+    const quiet = try coordination.wait_helper(arena.allocator(), args, &stop);
+    try testing.expect(!quiet.failed);
+    const fields = try parse_args(std.json.Value, arena.allocator(), quiet.details_json);
+    const waited = fields.object.get("yw_child") orelse return error.TestNoChild;
+    try testing.expectEqualStrings("timeout", json_string(waited.object.get("state")));
+    try testing.expectEqual(null, fields.object.get("notice"));
+
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .notice,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = "sup:s1",
+        .text = "An unrelated host notice",
+    }, 1);
+    const interrupted = try coordination.wait_helper(arena.allocator(), args, &stop);
+    const notice = "\"notice\":\"A notice\"";
+    try testing.expect(std.mem.find(u8, interrupted.details_json, notice) != null);
+}
+
 test "runner coordination: mail that ends a wait names itself; plain sends do not end it" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -7675,11 +7794,15 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
     const args = "{\"ids\":[\"yw_child\"],\"seconds\":0}";
     // A plain send from a sibling and the awaited run's own end do not end the wait.
     _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
         .sender = "yw_other",
         .recipient = "yw_wait",
         .text = "hello",
     }, 1);
     _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .child_end,
+        .priority = .first,
+        .child_end = .{ .run = "yw_child", .status = .pass, .exit = 0 },
         .sender = db_module.SENDER_YMIR,
         .recipient = "yw_wait",
         .text = "[ymir_worker completed] **worker** (runId `yw_child`, exit 0)",
@@ -7690,6 +7813,8 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
     try testing.expect(std.mem.find(u8, quiet.details_json, "No end after 0 s") != null);
     // A call ends it: the wait names the call and says what comes next.
     _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .call,
+        .priority = .interrupt,
         .sender = "yw_other",
         .recipient = "yw_wait",
         .text = "which file?",
@@ -7975,11 +8100,13 @@ test "runner coordination: wait{mail=true} takes all the unread mail; a host not
     var stop: std.atomic.Value(bool) = .init(false);
     const notice_text = "[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nall done";
     _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .notice,
         .sender = db_module.SENDER_YMIR,
         .recipient = "yw_w",
         .text = notice_text,
     }, 1000);
     const second = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
         .sender = "sup:s_1",
         .recipient = "yw_w",
         .text = "and the docs",
@@ -8586,8 +8713,9 @@ const QueryFixture = struct {
         }, "s_one", "");
         try project.exec(
             \\INSERT INTO event (at,run,kind,text) VALUES (1,'yw_a','done','ok');
-            \\INSERT INTO mail (at,sender,recipient,text) VALUES
-            \\ (1,'yw_b','yw_a','hi'), (3,'yw_a','sup:s_one','done');
+            \\INSERT INTO mail (at,sender,recipient,text,kind,priority) VALUES
+            \\ (1,'yw_b','yw_a','hi','message','normal'),
+            \\ (3,'yw_a','sup:s_one','done','message','normal');
             \\INSERT INTO setting (key,value,at) VALUES ('k','1',1);
             \\INSERT INTO kv (key,value) VALUES ('bus','x');
             \\INSERT INTO lesson (topic,slug,title,md_path) VALUES ('odin','a','A lesson','a.md');
@@ -8614,8 +8742,8 @@ const QueryFixture = struct {
         }, "s_two", "secret answer");
         try project.exec(
             \\INSERT INTO event (at,run,kind,text) VALUES (2,'yw_x','start','secret event');
-            \\INSERT INTO mail (at,sender,recipient,text) VALUES
-            \\ (2,'yw_x','sup:s_two','secret mail');
+            \\INSERT INTO mail (at,sender,recipient,text,kind,priority) VALUES
+            \\ (2,'yw_x','sup:s_two','secret mail','message','normal');
             \\INSERT OR REPLACE INTO run_result (run,at,data) VALUES
             \\ ('yw_x',9,'{"status":"pass","summary":"secret"}');
         );

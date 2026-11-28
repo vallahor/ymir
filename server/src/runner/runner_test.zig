@@ -6055,12 +6055,12 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
     // Mail for a worker or another session is not main's.
     _ = try worker_db.mail_send(
         main.project_db,
-        .{ .sender = "ymir", .recipient = "yw_a", .text = "not main's" },
+        .{ .event_kind = .notice, .sender = "ymir", .recipient = "yw_a", .text = "not main's" },
         T0,
     );
     _ = try worker_db.mail_send(
         main.project_db,
-        .{ .sender = "ymir", .recipient = "sup:s_2", .text = "not main's" },
+        .{ .event_kind = .notice, .sender = "ymir", .recipient = "sup:s_2", .text = "not main's" },
         T0,
     );
     fixture.clock.advance_ns(std.time.ns_per_s);
@@ -6072,12 +6072,24 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
         "session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
     const notice = try worker_db.mail_send(
         main.project_db,
-        .{ .sender = "ymir", .recipient = "sup:s_1", .text = "[ymir_worker completed] wa" },
+        .{
+            .event_kind = .notice,
+            .sender = "ymir",
+            .recipient = "sup:s_1",
+            .text = "[ymir_worker completed] wa",
+        },
         T0,
     );
     const call = try worker_db.mail_send(
         main.project_db,
-        .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true },
+        .{
+            .event_kind = .call,
+            .priority = .interrupt,
+            .sender = "yw_a",
+            .recipient = "sup:s_1",
+            .text = "which db?",
+            .call = true,
+        },
         T0,
     );
     fixture.clock.advance_ns(std.time.ns_per_s);
@@ -6181,7 +6193,14 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expect(main.busy());
     const call = try worker_db.mail_send(
         main.project_db,
-        .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true },
+        .{
+            .event_kind = .call,
+            .priority = .interrupt,
+            .sender = "yw_a",
+            .recipient = "sup:s_1",
+            .text = "which db?",
+            .call = true,
+        },
         T0,
     );
     fixture.out.clearRetainingCapacity();
@@ -6358,7 +6377,14 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     // The oracle's reply answers the call: nothing is left for it, the cycle ends.
     _ = try worker_db.mail_send(
         main.project_db,
-        .{ .sender = "sup:s_1", .recipient = "yw_a", .text = "project.db", .reply_to = call },
+        .{
+            .event_kind = .reply,
+            .priority = .interrupt,
+            .sender = "sup:s_1",
+            .recipient = "yw_a",
+            .text = "project.db",
+            .reply_to = call,
+        },
         T0,
     );
     fixture.clock.advance_ns(std.time.ns_per_s);
@@ -6380,7 +6406,14 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     // unanswered call back to main.
     const second = try worker_db.mail_send(
         main.project_db,
-        .{ .sender = "yw_b", .recipient = "sup:s_1", .text = "which port?", .call = true },
+        .{
+            .event_kind = .call,
+            .priority = .interrupt,
+            .sender = "yw_b",
+            .recipient = "sup:s_1",
+            .text = "which port?",
+            .call = true,
+        },
         fixture.clock.wall,
     );
     fixture.clock.advance_ns(30 * std.time.ns_per_s);
@@ -6461,7 +6494,14 @@ test "runner oracle: a new ask removes the seed of the ask before it; the close 
             ":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
         _ = try worker_db.mail_send(
             main.project_db,
-            .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true },
+            .{
+                .event_kind = .call,
+                .priority = .interrupt,
+                .sender = "yw_a",
+                .recipient = "sup:s_1",
+                .text = "which db?",
+                .call = true,
+            },
             T0,
         );
         fixture.clock.advance_ns(30 * std.time.ns_per_s);
