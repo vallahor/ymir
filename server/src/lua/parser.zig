@@ -354,7 +354,13 @@ fn top_statement(p: *Parser) Fail!void {
     const start = p.t.start;
     const mark = p.stack.items.len;
     assert(p.ast.top_spans.items.len == mark);
-    try p.statement();
+    if (p.options.top_empty and p.t.kind == ch(';')) {
+        const id = try p.new_node(.empty_stmt, p.t.line);
+        try p.statement();
+        try p.push(id);
+    } else {
+        try p.statement();
+    }
     for (mark..p.stack.items.len) |_| {
         try p.ast.top_spans.append(p.arena, .{ .start = start, .end = p.last_end });
         try p.ast.top_nodes_end.append(p.arena, @intCast(p.ast.nodes.len));
@@ -387,6 +393,7 @@ pub fn stream_begin(p: *Parser, source: Lexer.Source, options: Options) Allocato
     _ = p.arena_state.reset(.retain_capacity);
     p.arena = p.arena_state.allocator();
     try p.begin("", options);
+    p.options.top_empty = true;
     p.lx.source = source;
     p.batch_start = 0;
     p.after_return = false;

@@ -94,6 +94,7 @@ pub const NodeKind = enum(u8) {
     local_function,
     goto_stmt,
     label,
+    empty_stmt,
 };
 
 pub const NodeFlags = packed struct(u8) {
@@ -164,7 +165,7 @@ const Loc = union(enum) {
 /// Where field f of a node of this kind is. `a` is always in lhs.
 fn loc(kind: NodeKind, comptime f: Field) Loc {
     return switch (kind) {
-        .none, .nil, .true, .false, .vararg, .break_stmt => .none,
+        .none, .nil, .true, .false, .vararg, .break_stmt, .empty_stmt => .none,
         .int, .float => if (f == .v) .wide else .none,
         .string, .function => if (f == .v) .lhs else .none,
         .local, .upvalue => switch (f) {
@@ -364,6 +365,7 @@ pub const Error = struct {
 pub const Options = struct {
     chunk: []const u8 = "codemode", // the chunk name as luaL_loadbuffer gets it
     loop_const: bool = true, // reject assignments of for-loop control variables (Lua 5.5)
+    top_empty: bool = false, // keep top-level empty statements in the stream record
 };
 
 /// The parse of one chunk. Every list is allocated in the parse's arena.

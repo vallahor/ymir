@@ -731,6 +731,7 @@ const Lower = struct {
     }
 
     fn stmt(l: *Lower, id: NodeId) Fail!void {
+        if (l.kind(id) == .empty_stmt) return;
         const d = l.data(id);
         const mark = l.top;
         defer l.top = mark;

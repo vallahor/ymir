@@ -221,6 +221,8 @@ pub const Eval = struct {
     lua_call: bool = false,
     tail_call: bool = false,
     builtin_lua: bool = false,
+    /// The current Lua call instruction requests no results.
+    call_discard: bool = false,
     call_site: NodeId = 0,
     /// The program that runs this evaluator: output, the stop poll (host.zig).
     host: host.Host,
@@ -1668,6 +1670,7 @@ fn ir_call(ev: *Eval, a: u32, b: u32, want: u32, src: NodeId, line: i32) Error!v
     try tick(ev, line);
     ev.lua_call = true;
     ev.call_site = src;
+    ev.call_discard = want == 0;
     ev.tail_call = b & ir.CALL_TAIL != 0;
     const out = try call_function(ev, f, args);
     if (want == ir.OPEN) {
