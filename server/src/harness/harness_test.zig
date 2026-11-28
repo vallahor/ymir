@@ -3385,6 +3385,44 @@ test "search receiver: cancel does not start rg or leave its started process ali
     try testing.expect(started.durationTo(ended).raw.toMilliseconds() < 15_000);
 }
 
+// reference: src/harness/search_regression_test.odin:86
+test "search receiver: the fff capability gate preserves the fallback arguments" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try search_receiver_setup(&fixture);
+    try put_file(fixture.root, "Case/Keep.txt", "lower\nnext\n");
+    try put_file(fixture.root, "Case Space/Keep.txt", "lower\n");
+    const supported = search_receiver_call(
+        &fixture,
+        .grep,
+        "{\"pattern\":\"lower\",\"path\":\"Case\",\"expand\":\"none\"}",
+    );
+    try testing.expect(!supported.failed);
+    try testing.expectEqualStrings("Case/Keep.txt:1:lower\n", supported.text);
+    try testing.expectEqualStrings("{\"search\":\"fff\"}", supported.details_json);
+    for ([_][]const u8{
+        "{\"pattern\":\"lower\",\"path\":\"Case Space\",\"expand\":\"none\"}",
+        "{\"pattern\":\"lower\",\"path\":\"Case\",\"glob\":\"*codemode*\",\"expand\":\"none\"}",
+        "{\"pattern\":\"lower\",\"path\":\"Case\",\"ignoreCase\":true,\"expand\":\"none\"}",
+        "{\"pattern\":\"lower\",\"path\":\"Case\",\"context\":1,\"expand\":\"none\"}",
+    }, 0..) |args, index| {
+        fixture.harness.search.set_order(.rg);
+        const baseline = search_receiver_call(&fixture, .grep, args);
+        fixture.harness.search.set_order(.fff);
+        const got = search_receiver_call(&fixture, .grep, args);
+        try testing.expect(!baseline.failed);
+        try testing.expect(!got.failed);
+        try testing.expectEqualStrings(baseline.text, got.text);
+        try testing.expectEqualStrings("{\"search\":\"rg\"}", baseline.details_json);
+        errdefer std.debug.print("capability fallback {s}: {q}\n", .{ args, got.details_json });
+        try testing.expectEqualStrings(
+            if (index == 0) "{\"search\":\"rg\",\"wanted\":\"fff\"}" else "{\"search\":\"rg\"}",
+            got.details_json,
+        );
+    }
+}
+
 test "harness: a grep past the cap names its spill file; a read stops at the read cap" {
     var fixture: Fixture = undefined;
     try fixture.init();
