@@ -8985,7 +8985,14 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     );
     const asked = try worker_db.mail_send(
         db,
-        .{ .sender = "yw_2", .recipient = "yw_1", .text = "which db?", .call = true },
+        .{
+            .event_kind = .call,
+            .priority = .interrupt,
+            .sender = "yw_2",
+            .recipient = "yw_1",
+            .text = "which db?",
+            .call = true,
+        },
         1,
     );
 
@@ -9173,9 +9180,24 @@ test "runner process: native msg reads only the caller's unread mail" {
     try rig.init(.{ .id = "yw_1", .agent = .worker });
     defer rig.deinit();
     const db = rig.coordination.db;
-    _ = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_1", .text = "first" }, 1);
-    _ = try worker_db.mail_send(db, .{ .sender = "yw_3", .recipient = "yw_1", .text = "second" }, 2);
-    _ = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_3", .text = "other" }, 3);
+    _ = try worker_db.mail_send(db, .{
+        .event_kind = .message,
+        .sender = "yw_2",
+        .recipient = "yw_1",
+        .text = "first",
+    }, 1);
+    _ = try worker_db.mail_send(db, .{
+        .event_kind = .message,
+        .sender = "yw_3",
+        .recipient = "yw_1",
+        .text = "second",
+    }, 2);
+    _ = try worker_db.mail_send(db, .{
+        .event_kind = .message,
+        .sender = "yw_2",
+        .recipient = "yw_3",
+        .text = "other",
+    }, 3);
     const output = try rig.run(
         \\assert(tools.msg{action='read'} == '#1 from yw_2:\nfirst\n\n#2 from yw_3:\nsecond')
         \\assert(tools.msg{action='read'} == 'No unread messages.')
@@ -9194,7 +9216,14 @@ test "runner process: msg refuses unresolved recipients and foreign replies in c
     const db = rig.coordination.db;
     const asked = try worker_db.mail_send(
         db,
-        .{ .sender = "yw_2", .recipient = "yw_3", .text = "which db?", .call = true },
+        .{
+            .event_kind = .call,
+            .priority = .interrupt,
+            .sender = "yw_2",
+            .recipient = "yw_3",
+            .text = "which db?",
+            .call = true,
+        },
         1,
     );
     try testing.expectEqual(1, asked);
@@ -9369,7 +9398,7 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     );
     _ = try worker_db.mail_send(
         db,
-        .{ .sender = "sup:s_1", .recipient = "yw_1", .text = "stop" },
+        .{ .event_kind = .message, .sender = "sup:s_1", .recipient = "yw_1", .text = "stop" },
         1,
     );
 

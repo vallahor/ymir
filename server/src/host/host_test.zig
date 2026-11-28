@@ -2911,6 +2911,7 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
 
     // A message wakes it: a new process runs the next turn, which completes the run.
     _ = try db_module.mail_send(db, .{
+        .event_kind = .message,
         .sender = "sup:s_1",
         .recipient = "yw_wait1",
         .text = "go on",

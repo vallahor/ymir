@@ -862,7 +862,7 @@ fn query_failure(
     if (failing.target == .session or failing.target == .external)
         names.set_authorizer(null, null) catch return failure;
     const notes = failing.notes.of(io, arena, failing.name, failing.target) catch return failure;
-    const hint = miss_hint(names, arena, failing.sql, kind, name, notes) catch return failure;
+    const hint = miss_hint(names, arena, failing, kind, name, notes) catch return failure;
     if (hint.len > 0) return .{
         .text = arena.print("{s}; {s}", .{ failure.text, hint }) catch return failure,
         .failed = true,
@@ -960,7 +960,7 @@ const Miss = enum {
 fn miss_hint(
     names: sqlite.Db,
     arena: Allocator,
-    sql: []const u8,
+    failing: Failing,
     kind: Miss,
     raw_name: []const u8,
     notes: []const project_notes.DbNote,
@@ -970,7 +970,7 @@ fn miss_hint(
     var missing = std.mem.trim(u8, raw_name, " \t\r\n");
     if (std.mem.findAny(u8, missing, " ;\n")) |end| missing = missing[0..end];
     if (std.mem.findScalarLast(u8, missing, '.')) |dot| missing = missing[dot + 1 ..];
-    const sql_lower = try std.ascii.allocLowerString(arena, sql);
+    const sql_lower = try std.ascii.allocLowerString(arena, failing.sql);
     var named: std.ArrayList([]const u8) = .empty;
     for (tables) |table| {
         if (has_word(sql_lower, try std.ascii.allocLowerString(arena, table))) {
@@ -988,7 +988,17 @@ fn miss_hint(
         const shown = if (few) tables else named.items;
         var all: std.ArrayList([]const u8) = .empty;
         for (shown) |table| {
-            const columns = try names_of(names, arena, table);
+            var columns = try names_of(names, arena, table);
+            if (failing.target == .project and std.mem.eql(u8, table, "mail")) {
+                // The model's miss hint lists the public mail columns only. Stored event
+                // metadata starts at kind; SQL can still name those columns explicitly.
+                for (columns, 0..) |column, index| {
+                    if (std.mem.eql(u8, column, "kind")) {
+                        columns = columns[0..index];
+                        break;
+                    }
+                }
+            }
             if (columns.len == 0) continue;
             try all.appendSlice(arena, columns);
             if (text.buffered().len > 0) try text.writeAll("; ");

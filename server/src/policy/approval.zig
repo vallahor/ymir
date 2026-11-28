@@ -190,7 +190,7 @@ fn wake(db: Db, now_ms: i64, sender: []const u8, holder: []const u8, id: i64) Er
         "#{d} (ymir answers it; no reply)", .{id}) catch unreachable;
     _ = try db_module.mail_send(
         db,
-        .{ .sender = sender, .recipient = holder, .text = text },
+        .{ .event_kind = .approval, .sender = sender, .recipient = holder, .text = text },
         now_ms,
     );
 }
@@ -307,7 +307,12 @@ fn hand_to_model(
     });
     _ = try db_module.mail_send(
         db,
-        .{ .sender = db_module.SENDER_YMIR, .recipient = holder, .text = text },
+        .{
+            .event_kind = .notice,
+            .sender = db_module.SENDER_YMIR,
+            .recipient = holder,
+            .text = text,
+        },
         now_ms,
     );
 }
@@ -1034,10 +1039,9 @@ test "approval: post, take once, the wake mail names the row and is no model mai
     // The wake waits unread, but no model mail read gets it.
     try testing.expectEqual(1, try db_module.mail_unread(tree.t.db, "mid"));
     try testing.expectEqual(0, (try db_module.mail_take(tree.t.db, tree.arena(), "mid", 8)).len);
-    try testing.expectEqual(
-        db_module.MailKind.approval,
-        db_module.mail_kind("builder", false, 0, APPROVAL_PREFIX ++ "#1"),
-    );
+    const sent = try db_module.mail_sent(tree.t.db, tree.arena(), "builder", 2);
+    try testing.expectEqual(1, sent.len);
+    try testing.expectEqual(db_module.MailKind.approval, sent[0].kind());
     // one taker only; the take reads the wake
     try testing.expectEqual(1, (try take(tree.t.db, tree.arena(), "mid")).len);
     try testing.expectEqual(0, try db_module.mail_unread(tree.t.db, "mid"));
@@ -1112,6 +1116,7 @@ test "approval: the parent's code answers by its policy; an ask goes up the chai
     // A sibling's wake mail that names the forwarded row with an allowed action answers
     // nothing: the holder reads the row, not the mail.
     _ = try db_module.mail_send(db, .{
+        .event_kind = .message,
         .sender = "sib",
         .recipient = "mid",
         .text = try tree.arena().print(

@@ -632,7 +632,7 @@ fn deliver_end(scheduler: *Scheduler, index: u32, output: []const u8, end: wire.
     const mail = try worker_db.mail_take(scheduler.db, gpa, Case.PARENT, 2);
     defer worker_db.Mail.free_all(gpa, mail);
     try testing.expectEqual(1, mail.len);
-    try testing.expectEqual(.notice, mail[0].kind());
+    try testing.expectEqual(.child_end, mail[0].kind());
     try testing.expectEqualStrings("ymir", mail[0].sender);
     try testing.expect(std.mem.startsWith(u8, mail[0].text, "[ymir_worker completed]"));
     try expect_contains(mail[0].text, "(runId `" ++ Case.ID ++ "`, exit 0)");

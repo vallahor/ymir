@@ -218,6 +218,7 @@ test "workers requests: start leaves the first two mail numbers for the worker a
     try testing.expect(!started.failed);
     const run = rig.scheduler.actor.get(0);
     const first = try db_module.mail_send(rig.db, .{
+        .event_kind = .message,
         .sender = run.id,
         .recipient = run.parent,
         .text = "ready",
@@ -652,7 +653,14 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     rig.coordinator.caller.session = "o_1";
     const call = try db_module.mail_send(
         rig.db,
-        .{ .sender = "yw_w", .recipient = "sup:s1", .text = "which db?", .call = true },
+        .{
+            .event_kind = .call,
+            .priority = .interrupt,
+            .sender = "yw_w",
+            .recipient = "sup:s1",
+            .text = "which db?",
+            .call = true,
+        },
         1,
     );
     const script = try rig.arena.allocator().print(
@@ -1209,6 +1217,8 @@ test "workers tools: msg to everyone, to an ended run, and the sent list give th
         "ended (done).") != null);
     _ = try rig.go("return tools.msg{action=\"call\", to=\"yw_a\", text=\"why?\"}");
     _ = try db_module.mail_send(rig.db, .{
+        .event_kind = .reply,
+        .priority = .interrupt,
         .sender = "yw_a",
         .recipient = "sup:s1",
         .text = "x",
@@ -1274,12 +1284,15 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     try testing.expectEqual(@as(f64, 2.5), handed.seconds);
     const request = try requests.send(rig.db, testing.allocator, "yw_x", .{ .kind = .cancel }, 1);
     _ = try db_module.mail_send(rig.db, .{
+        .event_kind = .reply,
+        .priority = .interrupt,
         .sender = requests.HOST,
         .recipient = "yw_x",
         .text = "scheduler reply",
         .reply_to = request,
     }, 2);
     _ = try db_module.mail_send(rig.db, .{
+        .event_kind = .notice,
         .sender = db_module.SENDER_YMIR,
         .recipient = "yw_x",
         .text = "worker completed",
@@ -1386,6 +1399,29 @@ test "workers tools: wait gives the reference refusals and hands each kind to th
     try testing.expectEqual(@as(f64, 0.5), rig.direct.turn_wait.?.seconds);
 }
 
+// no reference test: git grep -n 'finding' a0301b53d -- src/worker_host/*test.odin
+// Kind is typed in storage; the model still sends the same body.
+test "typed waits: model finding prefix sets the stored kind" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try db_module.run_put(rig.db, testing.allocator, &.{
+        .id = "yw_x",
+        .parent = "sup:s1",
+        .state = .queued,
+    }, "s1", null);
+    const sent = try rig.coordinator.call(
+        rig.arena.allocator(),
+        .msg,
+        "{\"action\":\"send\",\"to\":\"yw_x\",\"text\":\"[ymir finding] Needs a fix\"}",
+    );
+    if (sent.failed) return error.TestSendFailed;
+    const mail = try db_module.mail_take(rig.db, testing.allocator, "yw_x", 1);
+    defer db_module.Mail.free_all(testing.allocator, mail);
+    if (mail.len != 1) return error.TestNoMail;
+    try testing.expectEqual(db_module.MailKind.finding, mail[0].kind());
+}
+
 test "workers tools: approval: msg refuses the wake prefix and a reply to a wake mail" {
     var rig: Rig = undefined;
     try rig.init();
@@ -1417,6 +1453,7 @@ test "workers tools: approval: msg refuses the wake prefix and a reply to a wake
         ", expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, item.text, Coordinator.MSG_APPROVAL_REFUSED) != null);
     const wake = try db_module.mail_send(rig.db, .{
+        .event_kind = .approval,
         .sender = "yw_x",
         .recipient = "sup:s1",
         .text = db_module.APPROVAL_PREFIX ++ "#1",
@@ -1535,6 +1572,8 @@ test "workers tools: the msg tool reads its arguments as the reference does" {
     }
     // Forwarded: main's answer goes straight to the writer; the forwarder keeps a copy.
     const asked = try db_module.mail_send(rig.db, .{
+        .event_kind = .call,
+        .priority = .interrupt,
         .sender = "yw_r",
         .recipient = "yw_s",
         .text = "Keep the old API or break it?",
@@ -1591,6 +1630,7 @@ test "workers tools: the msg tool reads its arguments as the reference does" {
     try testing.expect(std.mem.find(u8, again.text, "msg reply: already answered") != null);
     // Main has no supervisor to forward to.
     const main_asked = try db_module.mail_send(rig.db, .{
+        .event_kind = .message,
         .sender = "yw_s",
         .recipient = "sup:s1",
         .text = "anything",
@@ -1717,8 +1757,10 @@ fn two_trees(rig: *Rig) !void {
         \\ ('yw_x','sup:s_two','x-secret','running',7,'{}','s_two','9',1,'secret answer');
         \\INSERT INTO event(at,run,kind,text) VALUES (1,'yw_a','done','ok'),
         \\ (2,'yw_x','start','secret event');
-        \\INSERT INTO mail(at,sender,recipient,text) VALUES (1,'yw_b','yw_a','hi'),
-        \\ (3,'yw_a','sup:s_one','done'),(2,'yw_x','sup:s_two','secret mail');
+        \\INSERT INTO mail(at,sender,recipient,text,kind,priority) VALUES
+        \\ (1,'yw_b','yw_a','hi','message','normal'),
+        \\ (3,'yw_a','sup:s_one','done','message','normal'),
+        \\ (2,'yw_x','sup:s_two','secret mail','message','normal');
         \\INSERT INTO kv(key,value) VALUES ('bus','x');
         \\INSERT INTO run_result(run,at,data) VALUES ('yw_a',9,'{"status":"pass"}'),
         \\ ('yw_x',9,'{"status":"pass","summary":"secret"}')
@@ -1962,8 +2004,8 @@ test "workers tools: start defaults to a managed tree only in a checkout with a 
     try testing.expect(!rig.scheduler.actor.get(2).worktree);
 }
 
-/// The reference text of the coordination tools: one line per tool, name, description and
-/// schema split by tabs.
+/// Expected coordination tool text: name, description and schema split by tabs.
+/// The msg schema includes the approved `priority` field; its description keeps the reference.
 const REFERENCE_TOOLS = @embedFile("testdata/coordination_tools.tsv");
 
 fn tool_named(name: []const u8) ?catalog_module.Tool {
@@ -1971,7 +2013,7 @@ fn tool_named(name: []const u8) ?catalog_module.Tool {
     return null;
 }
 
-test "coordination tools: each description and schema equals the reference text" {
+test "coordination tools: each description and schema has the expected bytes" {
     var lines = std.mem.splitScalar(u8, REFERENCE_TOOLS, '\n');
     var seen: u32 = 0;
     while (lines.next()) |line| {
