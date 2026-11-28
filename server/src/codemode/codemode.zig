@@ -4620,7 +4620,9 @@ fn call_args(
     form: *CallForm,
     dropped: []const []const u8,
 ) LuaFailure![]const u8 {
-    if (fields.kind == .nil) return "{}";
+    // reference: src/native_eval/host.odin:817
+    const scout_json = form.structured and catalog_module.CallName.decode(tool.name) == .scout;
+    if (fields.kind == .nil) return if (scout_json) "{\"json\":true}" else "{}";
     const t = fields.u.t;
     const name = tool.name;
     try read_expect(ev, name, t, form);
@@ -4644,7 +4646,8 @@ fn call_args(
         try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, 0));
         count += 1;
     }
-    if (count == 0) return "{}";
+    if (scout_json) try value.raw_set_str(&ev.o, ev.arena, copy, "json", value.bool_value(true));
+    if (count == 0 and !scout_json) return "{}";
     if (tool.plan_lists) plan_arrays(ev, t, copy);
     const text = try json.encode(ev, &.{value.table_value(copy)});
     assert(text.len > 0 and text[0] == '{');
@@ -4917,7 +4920,7 @@ fn give_result(
         .other, .mcp, .scout => null,
     };
     const v = if (form.structured)
-        try structured_value(ev, kept, result, text, form)
+        try structured_value(ev, kept, target == .scout, result, text, form)
     else
         try value.str_copy(&ev.o, ev.arena, text);
     const exit_field = form.structured and kept == .bash and
@@ -5062,6 +5065,7 @@ fn completed_bash(
 fn structured_value(
     ev: *Eval,
     kept: ?recent_text.Tool,
+    scout: bool,
     result: Result,
     text: []const u8,
     form: CallForm,
@@ -5095,14 +5099,13 @@ fn structured_value(
         try add_path_list(ev, t, result.text);
         ev.o.tables.items(.meta)[@backingInt(t)] = .text;
     }
-    if (!items_read and value.raw_get_str(&ev.o, t, "text").kind == .nil) {
-        try value.raw_set_str(
-            &ev.o,
-            ev.arena,
-            t,
-            "text",
-            try value.str_copy(&ev.o, ev.arena, result.text),
-        );
+    // reference: src/native_eval/host.odin:584
+    const scout_packet = scout and decoded.kind == .table;
+    if (!scout_packet and !items_read) {
+        if (value.raw_get_str(&ev.o, t, "text").kind == .nil) {
+            const body = try value.str_copy(&ev.o, ev.arena, result.text);
+            try value.raw_set_str(&ev.o, ev.arena, t, "text", body);
+        }
     }
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(
