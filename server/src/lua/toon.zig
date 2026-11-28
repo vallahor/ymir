@@ -1,7 +1,4 @@
-//! The TOON display of an array of like objects (TOON spec 4.4), the part `show` uses: a root array
-//! whose items are objects of one shape (host.zig tabular) as `[N]{a,b{c}}:` and one row per item,
-//! keys sorted, comma delimiter, indent 2. The values are read from the tables (a Lua integer is a
-//! JSON integer, a float a JSON float).
+//! TOON 4.4 documents from values accepted by the JSON codec.
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
@@ -17,86 +14,342 @@ const Allocator = std.mem.Allocator;
 
 const Out = std.ArrayList(u8);
 
-/// The TOON text of tabular array t, or null when a string is not valid UTF-8 (the display
-/// keeps the JSON).
-pub fn show_table(ev: *Eval, t: TableId) Error!?[]const u8 {
-    const o = &ev.o;
-    const n: usize = @intCast(value.raw_len(o, t));
-    assert(n > 0);
-    const template = value.raw_get(o, t, value.int_value(1));
-    assert(template.kind == .table);
-    var out: Out = .empty;
-    try out.print(ev.arena, "[{d}]", .{n});
-    if (!try field_list(ev, &out, template.u.t, 0)) return null;
-    try out.append(ev.arena, ':');
-    for (1..n + 1) |i| {
-        try out.appendSlice(ev.arena, "\n  ");
-        const item = value.raw_get(o, t, value.int_value(@intCast(i)));
-        var first = true;
-        if (!try cells(ev, &out, template.u.t, item.u.t, &first, 0)) return null;
+pub const Delimiter = enum {
+    comma,
+    tab,
+    pipe,
+
+    fn byte(delimiter: Delimiter) u8 {
+        return switch (delimiter) {
+            .comma => ',',
+            .tab => '\t',
+            .pipe => '|',
+        };
     }
-    return out.items;
+};
+
+pub const Options = struct {
+    indent: u8 = 2,
+    delimiter: Delimiter = .comma,
+    order: enum { encounter, sorted } = .sorted,
+};
+
+const Place = enum { field, root, item };
+const Kind = enum { primitive, array, object };
+
+fn kind(ev: *const Eval, item: Value) Kind {
+    if (item.kind != .table or item.u.t == ev.json_null) return .primitive;
+    return if (json.is_object(&ev.o, item.u.t)) .object else .array;
 }
 
-/// The keys of object t, sorted by bytes (keys_sort).
-fn sorted_keys(ev: *Eval, t: TableId) Error![]Value {
-    var keys: std.ArrayList(Value) = .empty;
-    var it: json.Entries = .{};
-    while (it.next(&ev.o, t)) |e| try keys.append(ev.arena, e.k);
-    const Ctx = struct {
-        o: *const value.Objects,
-        fn less(c: @This(), a: Value, b: Value) bool {
-            return std.mem.lessThan(u8, value.as_str(c.o, a), value.as_str(c.o, b));
-        }
+fn count(ev: *const Eval, table: TableId) u32 {
+    var entries: json.Entries = .{};
+    var length: u32 = 0;
+    while (entries.next(&ev.o, table)) |_| length += 1;
+    return length;
+}
+
+/// The input is a value accepted by the JSON codec. Its cardinality and byte limits bound
+/// the traversal; the TOON depth limit bounds recursive field and item calls.
+pub fn encode(ev: *Eval, input: Value, options: Options) Error!?[]const u8 {
+    var output: Out = .empty;
+    const ok = switch (kind(ev, input)) {
+        .array => try write_array(ev, &output, input.u.t, options, .root, 1),
+        .object => try write_object(ev, &output, input.u.t, options, .root, 0),
+        .primitive => try write_value(ev, &output, input, options, true),
     };
-    std.mem.sort(Value, keys.items, Ctx{ .o = &ev.o }, Ctx.less);
-    return keys.items;
+    if (!ok) return null;
+    return output.items;
 }
 
-fn is_object(ev: *Eval, v: Value) bool {
-    return v.kind == .table and v.u.t != ev.json_null and json.is_object(&ev.o, v.u.t);
+/// The display uses TOON only for an array with a tabular header.
+pub fn show_table(ev: *Eval, table: TableId) Error!?[]const u8 {
+    if (kind(ev, value.table_value(table)) != .array) return null;
+    const template = uniform_template(ev, table) orelse return null;
+    var output: Out = .empty;
+    if (!try write_tabular(ev, &output, table, template, .{}, false, 1)) return null;
+    return output.items;
 }
 
-/// write_field_list: {a,b{c,d}} (§9.3). The depth is bounded by the JSON depth limit.
-/// Past host.TOON_DEPTH_MAX: false (the shape check stops there first).
-fn field_list(ev: *Eval, out: *Out, t: TableId, depth: u32) Error!bool {
+const Fields = struct {
+    entries: json.Entries = .{},
+    keys: std.ArrayList(Value) = .empty,
+    index: usize = 0,
+
+    fn init(ev: *Eval, table: TableId, options: Options) Error!Fields {
+        if (options.order == .encounter) return .{};
+        var fields: Fields = .{};
+        errdefer fields.deinit(ev.arena);
+        var entries: json.Entries = .{};
+        while (entries.next(&ev.o, table)) |entry| try fields.keys.append(ev.arena, entry.k);
+        std.mem.sort(Value, fields.keys.items, &ev.o, less);
+        return fields;
+    }
+
+    fn deinit(fields: *Fields, arena: Allocator) void {
+        fields.keys.deinit(arena);
+    }
+
+    fn less(objects: *const value.Objects, a: Value, b: Value) bool {
+        return std.mem.lessThan(u8, value.as_str(objects, a), value.as_str(objects, b));
+    }
+
+    fn next(fields: *Fields, ev: *const Eval, table: TableId, opts: Options) ?value.Next {
+        if (opts.order == .encounter) return fields.entries.next(&ev.o, table);
+        if (fields.index == fields.keys.items.len) return null;
+        const key = fields.keys.items[fields.index];
+        fields.index += 1;
+        return .{ .k = key, .v = value.raw_get(&ev.o, table, key) };
+    }
+};
+
+fn start_line(ev: *Eval, out: *Out, options: Options, level: u32) Error!void {
+    assert(level <= host.TOON_DEPTH_MAX + 2);
+    if (out.items.len != 0) try out.append(ev.arena, '\n');
+    const indent = if (options.indent == 0) 2 else options.indent;
+    try out.appendNTimes(ev.arena, ' ', level * indent);
+}
+
+fn bracket(ev: *Eval, out: *Out, length: u32, options: Options, keyed: bool) Error!void {
+    try out.print(ev.arena, "[{d}", .{length});
+    if (keyed) try out.append(ev.arena, ':');
+    if (options.delimiter != .comma) try out.append(ev.arena, options.delimiter.byte());
+    try out.append(ev.arena, ']');
+}
+
+fn write_object(
+    ev: *Eval,
+    out: *Out,
+    table: TableId,
+    options: Options,
+    place: Place,
+    level: u32,
+) Error!bool {
+    if (level > host.TOON_DEPTH_MAX) return false;
+    if (count(ev, table) >= 2) {
+        if (uniform_template(ev, table)) |template| {
+            const row = if (place == .root) level + 1 else level;
+            return write_tabular(ev, out, table, template, options, true, row);
+        }
+    }
+    if (place == .field) try out.append(ev.arena, ':');
+    var fields = try Fields.init(ev, table, options);
+    defer fields.deinit(ev.arena);
+    while (fields.next(ev, table, options)) |entry| {
+        try start_line(ev, out, options, level);
+        if (!try write_field(ev, out, entry, options, level + 1)) return false;
+    }
+    return true;
+}
+
+fn write_field(
+    ev: *Eval,
+    out: *Out,
+    entry: value.Next,
+    options: Options,
+    level: u32,
+) Error!bool {
+    if (level > host.TOON_DEPTH_MAX) return false;
+    if (!try write_key(ev, out, value.as_str(&ev.o, entry.k))) return false;
+    switch (kind(ev, entry.v)) {
+        .array => return write_array(ev, out, entry.v.u.t, options, .field, level),
+        .object => return write_object(ev, out, entry.v.u.t, options, .field, level),
+        .primitive => {
+            try out.appendSlice(ev.arena, ": ");
+            return write_value(ev, out, entry.v, options, false);
+        },
+    }
+}
+
+fn write_array(
+    ev: *Eval,
+    out: *Out,
+    table: TableId,
+    options: Options,
+    place: Place,
+    level: u32,
+) Error!bool {
+    if (level > host.TOON_DEPTH_MAX) return false;
+    const length: u32 = @intCast(value.raw_len(&ev.o, table));
+    if (length == 0) {
+        switch (place) {
+            .field => try out.appendSlice(ev.arena, ": []"),
+            .root => try out.appendSlice(ev.arena, "[]"),
+            .item => {
+                try bracket(ev, out, 0, options, false);
+                try out.append(ev.arena, ':');
+            },
+        }
+        return true;
+    }
+    var scan: json.Entries = .{};
+    const primitive = while (scan.next(&ev.o, table)) |entry| {
+        if (kind(ev, entry.v) != .primitive) break false;
+    } else true;
+    if (primitive) {
+        try bracket(ev, out, length, options, false);
+        try out.appendSlice(ev.arena, ": ");
+        var rows: json.Entries = .{};
+        var first = true;
+        while (rows.next(&ev.o, table)) |entry| {
+            if (!first) try out.append(ev.arena, options.delimiter.byte());
+            first = false;
+            if (!try write_value(ev, out, entry.v, options, false)) return false;
+        }
+        return true;
+    }
+    if (place != .item) {
+        if (uniform_template(ev, table)) |template| {
+            return write_tabular(ev, out, table, template, options, false, level);
+        }
+    }
+    try bracket(ev, out, length, options, false);
+    try out.append(ev.arena, ':');
+    var rows: json.Entries = .{};
+    while (rows.next(&ev.o, table)) |entry| {
+        try start_line(ev, out, options, level);
+        if (!try write_item(ev, out, entry.v, options, level)) return false;
+    }
+    return true;
+}
+
+fn write_item(ev: *Eval, out: *Out, item: Value, options: Options, level: u32) Error!bool {
+    if (level >= host.TOON_DEPTH_MAX) return false;
+    try out.append(ev.arena, '-');
+    switch (kind(ev, item)) {
+        .array => {
+            try out.append(ev.arena, ' ');
+            return write_array(ev, out, item.u.t, options, .item, level + 1);
+        },
+        .object => {
+            var fields = try Fields.init(ev, item.u.t, options);
+            defer fields.deinit(ev.arena);
+            var first = true;
+            while (fields.next(ev, item.u.t, options)) |entry| {
+                if (first) {
+                    try out.append(ev.arena, ' ');
+                } else {
+                    try start_line(ev, out, options, level + 1);
+                }
+                first = false;
+                if (!try write_field(ev, out, entry, options, level + 2)) return false;
+            }
+            return true;
+        },
+        .primitive => {
+            try out.append(ev.arena, ' ');
+            return write_value(ev, out, item, options, false);
+        },
+    }
+}
+
+fn uniform_template(ev: *const Eval, table: TableId) ?TableId {
+    var entries: json.Entries = .{};
+    const first = entries.next(&ev.o, table) orelse return null;
+    var entry = first;
+    while (true) {
+        if (!same_shape(ev, first.v, entry.v, 0)) return null;
+        entry = entries.next(&ev.o, table) orelse break;
+    }
+    return first.v.u.t;
+}
+
+fn same_shape(ev: *const Eval, template: Value, row: Value, depth: u32) bool {
+    if (depth > host.TOON_DEPTH_MAX) return false;
+    if (kind(ev, template) != .object or kind(ev, row) != .object) return false;
+    const length = count(ev, template.u.t);
+    if (length == 0 or count(ev, row.u.t) != length) return false;
+    var fields: json.Entries = .{};
+    while (fields.next(&ev.o, template.u.t)) |field| {
+        const cell = value.raw_get(&ev.o, row.u.t, field.k);
+        if (cell.kind == .nil) return false;
+        switch (kind(ev, field.v)) {
+            .array => return false,
+            .object => if (!same_shape(ev, field.v, cell, depth + 1)) return false,
+            .primitive => if (kind(ev, cell) != .primitive) return false,
+        }
+    }
+    return true;
+}
+
+fn write_tabular(
+    ev: *Eval,
+    out: *Out,
+    table: TableId,
+    template: TableId,
+    options: Options,
+    keyed: bool,
+    level: u32,
+) Error!bool {
+    const length: u32 = if (keyed) count(ev, table) else @intCast(value.raw_len(&ev.o, table));
+    try bracket(ev, out, length, options, keyed);
+    if (!try field_list(ev, out, template, options, 0)) return false;
+    try out.append(ev.arena, ':');
+    const row_order: Options = if (keyed) options else .{ .order = .encounter };
+    var rows = try Fields.init(ev, table, row_order);
+    defer rows.deinit(ev.arena);
+    while (rows.next(ev, table, row_order)) |entry| {
+        try start_line(ev, out, options, level);
+        if (keyed) {
+            if (!try write_key(ev, out, value.as_str(&ev.o, entry.k))) return false;
+            try out.appendSlice(ev.arena, ": ");
+        }
+        var first = true;
+        if (!try cells(ev, out, template, entry.v.u.t, options, &first, 0)) return false;
+    }
+    return true;
+}
+
+fn field_list(ev: *Eval, out: *Out, table: TableId, options: Options, depth: u32) Error!bool {
     if (depth > host.TOON_DEPTH_MAX) return false;
     try out.append(ev.arena, '{');
-    for (try sorted_keys(ev, t), 0..) |k, i| {
-        if (i > 0) try out.append(ev.arena, ',');
-        if (!try write_key(ev, out, value.as_str(&ev.o, k))) return false;
-        const f = value.raw_get(&ev.o, t, k);
-        if (is_object(ev, f) and !try field_list(ev, out, f.u.t, depth + 1)) return false;
+    var fields = try Fields.init(ev, table, options);
+    defer fields.deinit(ev.arena);
+    var first = true;
+    while (fields.next(ev, table, options)) |entry| {
+        if (!first) try out.append(ev.arena, options.delimiter.byte());
+        first = false;
+        if (!try write_key(ev, out, value.as_str(&ev.o, entry.k))) return false;
+        if (kind(ev, entry.v) == .object) {
+            if (!try field_list(ev, out, entry.v.u.t, options, depth + 1)) return false;
+        }
     }
     try out.append(ev.arena, '}');
     return true;
 }
 
-/// write_cells: the leaf cells of object c in the depth-first order of template t.
-/// Past host.TOON_DEPTH_MAX: false (the shape check stops there first).
-fn cells(ev: *Eval, out: *Out, t: TableId, c: TableId, first: *bool, depth: u32) Error!bool {
+fn cells(
+    ev: *Eval,
+    out: *Out,
+    template: TableId,
+    row: TableId,
+    options: Options,
+    first: *bool,
+    depth: u32,
+) Error!bool {
     if (depth > host.TOON_DEPTH_MAX) return false;
-    for (try sorted_keys(ev, t)) |k| {
-        const tf = value.raw_get(&ev.o, t, k);
-        const cf = value.raw_get(&ev.o, c, k);
-        if (is_object(ev, tf)) {
-            if (!try cells(ev, out, tf.u.t, cf.u.t, first, depth + 1)) return false;
+    var fields = try Fields.init(ev, template, options);
+    defer fields.deinit(ev.arena);
+    while (fields.next(ev, template, options)) |field| {
+        const cell = value.raw_get(&ev.o, row, field.k);
+        if (kind(ev, field.v) == .object) {
+            if (!try cells(ev, out, field.v.u.t, cell.u.t, options, first, depth + 1)) return false;
             continue;
         }
-        if (!first.*) try out.append(ev.arena, ',');
+        if (!first.*) try out.append(ev.arena, options.delimiter.byte());
         first.* = false;
-        if (!try write_value(ev, out, cf)) return false;
+        if (!try write_value(ev, out, cell, options, false)) return false;
     }
     return true;
 }
 
-fn write_value(ev: *Eval, out: *Out, v: Value) Error!bool {
+fn write_value(ev: *Eval, out: *Out, v: Value, opts: Options, root: bool) Error!bool {
     switch (v.kind) {
         .bool => try out.appendSlice(ev.arena, if (v.u.b) "true" else "false"),
         .int => try out.print(ev.arena, "{d}", .{v.u.i}),
         .float => try write_float(ev.arena, out, v.u.f),
-        .string => return write_string(ev, out, value.as_str(&ev.o, v)),
-        else => try out.appendSlice(ev.arena, "null"),
+        .string => return write_string(ev, out, value.as_str(&ev.o, v), opts.delimiter, root),
+        .nil, .function, .table, .thread, .pending => try out.appendSlice(ev.arena, "null"),
     }
     return true;
 }
@@ -142,21 +395,27 @@ fn write_float(arena: Allocator, out: *Out, f: f64) Error!void {
 }
 
 /// Bytes that force quotes with the comma delimiter (§7.2), and non-ASCII.
-fn quote_byte(c: u8) bool {
+fn quote_byte(c: u8, delimiter: Delimiter) bool {
     return c < 0x20 or c == ':' or c == '"' or c == '\\' or c == '[' or c == ']' or c == '{' or
-        c == '}' or c == ',';
+        c == '}' or c == delimiter.byte();
 }
 
 /// write_string: a string value, quoted when §7.2 requires it; false when not valid UTF-8.
-fn write_string(ev: *Eval, out: *Out, s: []const u8) Error!bool {
+fn write_string(
+    ev: *Eval,
+    out: *Out,
+    s: []const u8,
+    delimiter: Delimiter,
+    root: bool,
+) Error!bool {
     var quote = false;
     var high = false;
     for (s) |c| {
-        if (quote_byte(c)) quote = true;
+        if (quote_byte(c, delimiter)) quote = true;
         if (c >= 0x80) high = true;
     }
     if (high and !std.unicode.utf8ValidateSlice(s)) return false;
-    if (quote or quote_needed(s)) {
+    if (quote or quote_needed(s, root)) {
         try write_quoted(ev.arena, out, s);
     } else {
         try out.appendSlice(ev.arena, s);
@@ -164,8 +423,9 @@ fn write_string(ev: *Eval, out: *Out, s: []const u8) Error!bool {
     return true;
 }
 
-/// quote_needed: the §7.2 conditions beyond the byte classes (not at the root).
-fn quote_needed(s: []const u8) bool {
+/// quote_needed: the §7.2 conditions beyond the byte classes.
+fn quote_needed(s: []const u8, root: bool) bool {
+    if (root and std.mem.startsWith(u8, s, "\u{FEFF}")) return true;
     if (s.len == 0) return true;
     switch (s[0]) {
         ' ', '\t', '-', '#' => return true,
@@ -277,6 +537,7 @@ fn test_eval(arena: Allocator, ev: *Eval, sink: *std.Io.Writer) !void {
     try ev.init(arena, w.host());
 }
 
+// no reference test: git grep -nE 'DEPTH_MAX|Too_Deep' -- src/toon/*_test.odin
 test "the field list stops at the TOON depth limit" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -285,10 +546,11 @@ test "the field list stops at the TOON depth limit" {
     try test_eval(arena_state.allocator(), &ev, &sink.writer);
     const t = try value.new_table(&ev.o, ev.arena, 0, .object);
     var out: Out = .empty;
-    try std.testing.expect(try field_list(&ev, &out, t, host.TOON_DEPTH_MAX));
-    try std.testing.expect(!try field_list(&ev, &out, t, host.TOON_DEPTH_MAX + 1));
+    try std.testing.expect(try field_list(&ev, &out, t, .{}, host.TOON_DEPTH_MAX));
+    try std.testing.expect(!try field_list(&ev, &out, t, .{}, host.TOON_DEPTH_MAX + 1));
 }
 
+// no reference test: git grep -nE 'DEPTH_MAX|Too_Deep' -- src/toon/*_test.odin
 test "the cells stop at the TOON depth limit" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -298,8 +560,8 @@ test "the cells stop at the TOON depth limit" {
     const t = try value.new_table(&ev.o, ev.arena, 0, .object);
     var out: Out = .empty;
     var first = true;
-    try std.testing.expect(try cells(&ev, &out, t, t, &first, host.TOON_DEPTH_MAX));
-    try std.testing.expect(!try cells(&ev, &out, t, t, &first, host.TOON_DEPTH_MAX + 1));
+    try std.testing.expect(try cells(&ev, &out, t, t, .{}, &first, host.TOON_DEPTH_MAX));
+    try std.testing.expect(!try cells(&ev, &out, t, t, .{}, &first, host.TOON_DEPTH_MAX + 1));
 }
 
 // reference: src/toon/encode_test.odin:127
@@ -311,7 +573,7 @@ test "reference contract: TOON rejects an encoded surrogate" {
     try test_eval(memory.allocator(), &ev, &sink.writer);
     var output: Out = .empty;
     const string = try value.str_copy(&ev.o, ev.arena, "a\xed\xa0\x80b");
-    try std.testing.expectEqual(false, try write_value(&ev, &output, string));
+    try std.testing.expectEqual(false, try write_value(&ev, &output, string, .{}, true));
 }
 
 // reference: src/toon/encode_test.odin:134
@@ -337,3 +599,374 @@ test "reference contract: TOON numbers" {
         try std.testing.expectEqualStrings(case.expected, output.items);
     }
 }
+
+// reference: src/toon/encode_test.odin:16
+test "reference contract: TOON conformance" {
+    const fixtures = [_][]const u8{
+        @embedFile("testdata/toon/encode/arrays-nested.json"),
+        @embedFile("testdata/toon/encode/arrays-objects.json"),
+        @embedFile("testdata/toon/encode/arrays-primitive.json"),
+        @embedFile("testdata/toon/encode/arrays-tabular.json"),
+        @embedFile("testdata/toon/encode/delimiters.json"),
+        @embedFile("testdata/toon/encode/objects-keyed.json"),
+        @embedFile("testdata/toon/encode/objects.json"),
+        @embedFile("testdata/toon/encode/primitives.json"),
+        @embedFile("testdata/toon/encode/whitespace.json"),
+    };
+    const case_count_max = 160;
+    var total: u32 = 0;
+    for (fixtures) |fixture| {
+        var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer memory.deinit();
+        var sink: std.Io.Writer.Discarding = .init(&.{});
+        var ev: Eval = undefined;
+        try test_eval(memory.allocator(), &ev, &sink.writer);
+        ev.json_null = try value.new_table(&ev.o, ev.arena, 0, .none);
+        const document = try test_decode(&ev, fixture);
+        const list = value.raw_get_str(&ev.o, document.u.t, "tests");
+        try std.testing.expectEqual(.table, list.kind);
+        const case_count: usize = @intCast(value.raw_len(&ev.o, list.u.t));
+        try std.testing.expect(case_count <= case_count_max - total);
+        total += @intCast(case_count);
+        for (1..case_count + 1) |index| {
+            const case = value.raw_get(&ev.o, list.u.t, value.int_value(@intCast(index)));
+            try test_fixture(&ev, case.u.t);
+        }
+    }
+    try std.testing.expectEqual(case_count_max, total);
+}
+
+fn test_fixture(ev: *Eval, case: TableId) !void {
+    var options: Options = .{ .order = .encounter };
+    const settings = value.raw_get_str(&ev.o, case, "options");
+    if (settings.kind == .table) {
+        const delimiter = value.raw_get_str(&ev.o, settings.u.t, "delimiter");
+        if (delimiter.kind == .string) {
+            const names = std.StaticStringMap(Delimiter).initComptime(.{
+                .{ "\t", .tab }, .{ "|", .pipe },
+            });
+            options.delimiter = names.get(value.as_str(&ev.o, delimiter)) orelse .comma;
+        }
+        const indent = value.raw_get_str(&ev.o, settings.u.t, "indentSize");
+        if (indent.kind == .int) options.indent = @intCast(indent.u.i);
+        if (indent.kind == .float) options.indent = @intFromFloat(indent.u.f);
+    }
+    const input = value.raw_get_str(&ev.o, case, "input");
+    const expected = value.raw_get_str(&ev.o, case, "expected");
+    try std.testing.expectEqual(.string, expected.kind);
+    const actual = (try encode(ev, input, options)) orelse return error.FixtureEncodeFailed;
+    try std.testing.expectEqualStrings(value.as_str(&ev.o, expected), actual);
+}
+
+// reference: src/toon/encode_test.odin:116
+test "reference contract: TOON sorts object keys" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    var ev: Eval = undefined;
+    try test_eval(memory.allocator(), &ev, &sink.writer);
+    const input = try test_decode(&ev,
+        \\{"b": [{"y": 1, "x": "a,b"}, {"x": "c", "y": 2.5}], "a": {}}
+    );
+    const actual = (try encode(&ev, input, .{})) orelse return error.FixtureEncodeFailed;
+    try std.testing.expectEqualStrings("a:\nb[2]{x,y}:\n  \"a,b\",1\n  c,2.5", actual);
+}
+
+fn test_decode(ev: *Eval, source: []const u8) !Value {
+    const input = try value.str_copy(&ev.o, ev.arena, source);
+    return switch (try json.decode_text(ev, input, input.n)) {
+        .ok => |decoded| decoded,
+        .err => |failure| {
+            std.debug.print("{s}\n", .{failure});
+            return error.FixtureDecodeFailed;
+        },
+    };
+}
+
+// reference: src/toon/property_test.odin:117
+test "reference contract: TOON random values" {
+    const rounds_max = 3000;
+    var random: PropertyRandom = .init(1);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    for (0..rounds_max) |round| {
+        _ = memory.reset(.retain_capacity);
+        var ev: Eval = undefined;
+        try test_eval(memory.allocator(), &ev, &sink.writer);
+        ev.json_null = try value.new_table(&ev.o, ev.arena, 0, .none);
+        const input = try property_value(&ev, &random, 0);
+        var options: Options = .{
+            .indent = @intCast(2 + 2 * (round % 2)),
+            .delimiter = switch (round % 3) {
+                0 => .comma,
+                1 => .tab,
+                2 => .pipe,
+                else => unreachable,
+            },
+        };
+        const sorted = (try encode(&ev, input, options)) orelse return error.FixtureEncodeFailed;
+        const tree = try property_sorted_tree(&ev, input, 0);
+        options.order = .encounter;
+        const ordered = (try encode(&ev, tree, options)) orelse return error.FixtureEncodeFailed;
+        try std.testing.expectEqualStrings(sorted, ordered);
+        try property_lines(sorted, options.indent);
+    }
+}
+
+const PROPERTY_DEPTH_MAX = 4;
+const PROPERTY_FIELDS_MAX = 3;
+const PROPERTY_STRINGS = [_][]const u8{
+    "", " ", "a", "b c", "-", "-x", "#x", "x:y", "a,b", "a|b", "t\tab", "n\nl", "c\x01",
+} ++ [_][]const u8{
+    "q\"", "s\\", "true",      "null", "05", "1e3", "-2.5",
+    "é",
+    "[x]", "{}",  "\u{00a0}x",
+} ++ [_][]const u8{ "\u{FEFF}bom", " lead", "trail ", "x.y_z", "日本" };
+const PROPERTY_KEYS = [_][]const u8{
+    "id",  "name", "a.b", "_x", "9", "my-key", "", "k:v",
+    "é",
+    "x y",
+};
+
+fn property_value(ev: *Eval, random: *PropertyRandom, depth: u32) PropertyError!Value {
+    if (depth >= PROPERTY_DEPTH_MAX) return property_primitive(ev, random);
+    switch (try random.below(10, .wide)) {
+        5, 6, 7 => |choice| {
+            const table = try value.new_table(&ev.o, ev.arena, 0, .array);
+            const uniform = choice == 7;
+            const fields = if (uniform) 1 + try random.below(3, .wide) else 0;
+            const length = @intFromBool(uniform) + try random.below(4, .wide);
+            for (0..length) |index| {
+                const item = if (uniform)
+                    try property_object(ev, random, depth + 1, fields, true)
+                else
+                    try property_value(ev, random, depth + 1);
+                const key = value.int_value(@intCast(index + 1));
+                try value.raw_set(&ev.o, ev.arena, table, key, item);
+            }
+            return value.table_value(table);
+        },
+        8, 9 => {
+            const fields = try random.below(4, .wide);
+            const uniform = try random.below(2, .wide) == 0;
+            return property_object(ev, random, depth, fields, uniform);
+        },
+        else => return property_primitive(ev, random),
+    }
+}
+
+fn property_object(
+    ev: *Eval,
+    random: *PropertyRandom,
+    depth: u32,
+    fields: u32,
+    uniform: bool,
+) PropertyError!Value {
+    assert(fields <= PROPERTY_FIELDS_MAX);
+    var keys = PROPERTY_KEYS;
+    if (uniform) {
+        for (0..fields) |offset| {
+            const index = fields - 1 - offset;
+            if (index == 0) break;
+            const other = try random.below(@intCast(index + 1), .narrow);
+            std.mem.swap([]const u8, &keys[index], &keys[other]);
+        }
+    }
+    const table = try value.new_table(&ev.o, ev.arena, 0, .object);
+    for (0..fields) |index| {
+        const key = keys[if (uniform) index else try random.below(keys.len, .wide)];
+        const item = if (uniform and depth > 2)
+            try property_primitive(ev, random)
+        else
+            try property_value(ev, random, depth + 1);
+        try value.raw_set_str(&ev.o, ev.arena, table, key, item);
+    }
+    return value.table_value(table);
+}
+
+fn property_primitive(ev: *Eval, random: *PropertyRandom) PropertyError!Value {
+    return switch (try random.below(5, .wide)) {
+        0 => value.table_value(ev.json_null),
+        1 => if (try random.below(2, .wide) == 0) value.TRUE else value.FALSE,
+        2 => blk: {
+            const bits: i64 = @bitCast(random.next());
+            break :blk value.int_value(bits >> @as(u6, @intCast(try random.below(64, .wide))));
+        },
+        3 => value.float_value(if (try random.below(2, .wide) == 0)
+            random.range(1e6)
+        else
+            @bitCast(random.next())),
+        else => text: {
+            const index = try random.below(PROPERTY_STRINGS.len, .wide);
+            break :text value.str_copy(&ev.o, ev.arena, PROPERTY_STRINGS[index]);
+        },
+    };
+}
+
+// A separate value tree stores object fields in byte order, as the tree encoder expects.
+fn property_sorted_tree(ev: *Eval, input: Value, depth: u32) PropertyError!Value {
+    const shape = kind(ev, input);
+    if (shape == .primitive) return input;
+    if (depth > PROPERTY_DEPTH_MAX) return error.FixtureDepth;
+    const child_count_max = 4;
+    var children: [child_count_max]value.Next = undefined;
+    var entries: json.Entries = .{};
+    var length: usize = 0;
+    while (entries.next(&ev.o, input.u.t)) |entry| {
+        if (length == children.len) return error.FixtureCardinality;
+        children[length] = entry;
+        length += 1;
+    }
+    if (shape == .object) std.mem.sort(value.Next, children[0..length], &ev.o, property_key_less);
+    const meta: value.Meta = if (shape == .object) .object else .array;
+    const table = try value.new_table(&ev.o, ev.arena, 0, meta);
+    for (children[0..length]) |child| {
+        const result = try property_sorted_tree(ev, child.v, depth + 1);
+        try value.raw_set(&ev.o, ev.arena, table, child.k, result);
+    }
+    return value.table_value(table);
+}
+
+fn property_key_less(objects: *const value.Objects, a: value.Next, b: value.Next) bool {
+    return std.mem.order(u8, value.as_str(objects, a.k), value.as_str(objects, b.k)) == .lt;
+}
+
+fn property_lines(text: []const u8, indent: u8) error{TestUnexpectedResult}!void {
+    if (text.len == 0) return;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    try std.testing.expect(std.mem.findScalar(u8, text, '\r') == null);
+    try std.testing.expect(text[text.len - 1] != '\n');
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var previous: usize = 0;
+    while (lines.next()) |line| {
+        try std.testing.expect(line.len != 0);
+        try std.testing.expect(line[line.len - 1] != ' ');
+        try std.testing.expect(line[line.len - 1] != '\t');
+        const spaces = line.len - std.mem.trimStart(u8, line, " ").len;
+        try std.testing.expect(spaces % indent == 0);
+        try std.testing.expect(spaces < line.len);
+        try std.testing.expect(line[spaces] != '\t');
+        try std.testing.expect(line[spaces] != '#');
+        const level = @divExact(spaces, indent);
+        try std.testing.expect(level <= previous + 2);
+        previous = level;
+    }
+}
+
+// reference: src/toon/property_test.odin:147
+test "reference contract: TOON random numbers" {
+    const rounds_max = 200000;
+    var random: PropertyRandom = .init(2);
+    const gpa = std.testing.allocator;
+    var output: Out = .empty;
+    defer output.deinit(gpa);
+    for (0..rounds_max) |round| {
+        const number: f64 = if (round % 2 == 0) @bitCast(random.next()) else scaled: {
+            const base = random.range(1e7);
+            const exponent: i32 = @intCast(try random.below(40, .wide));
+            break :scaled base * std.math.pow(f64, 10, @floatFromInt(exponent - 20));
+        };
+        if (!std.math.isFinite(number)) continue;
+        output.clearRetainingCapacity();
+        try write_float(gpa, &output, number);
+        const text = output.items;
+        try std.testing.expectEqual(number, try std.fmt.parseFloat(f64, text));
+        try std.testing.expect(property_number(text));
+        const plain = number == 0 or (@abs(number) >= 1e-6 and @abs(number) < 1e21);
+        try std.testing.expectEqual(plain, std.mem.findScalar(u8, text, 'e') == null);
+    }
+}
+
+fn property_number(text: []const u8) bool {
+    var index: usize = 0;
+    if (index < text.len and text[index] == '-') index += 1;
+    const start = index;
+    if (!skip_digits(text, &index)) return false;
+    if (text[start] == '0' and index - start > 1) return false;
+    if (index < text.len and text[index] == '.') {
+        index += 1;
+        if (!skip_digits(text, &index) or text[index - 1] == '0') return false;
+    }
+    if (index < text.len and text[index] == 'e') {
+        index += 1;
+        if (index < text.len and (text[index] == '+' or text[index] == '-')) index += 1;
+        if (!skip_digits(text, &index)) return false;
+    }
+    return index == text.len;
+}
+
+const PropertyError = Error || error{ FixtureDepth, FixtureCardinality, FixtureRandomExhausted };
+
+// ChaCha8Rand supplies the same seeded bit stream on all test platforms. It interleaves
+// words from four blocks, omits the standard constants and counter from feed-forward,
+// and reserves the last 32 bytes of each block group for the next key.
+const PropertyRandom = struct {
+    const Cipher = std.crypto.stream.chacha.ChaCha8IETF;
+    const GROUPS = 4;
+    const LANES = 4;
+    const WORDS = 16;
+    const BUFFER_SIZE = GROUPS * LANES * WORDS * @sizeOf(u32);
+    const OUTPUT_SIZE = BUFFER_SIZE - Cipher.key_length;
+    const SIGMA = [_]u32{ 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 };
+
+    buffer: [BUFFER_SIZE]u8 = @splat(0),
+    offset: u16 = OUTPUT_SIZE,
+
+    fn init(seed: u64) PropertyRandom {
+        var random: PropertyRandom = .{};
+        std.mem.writeInt(u64, random.buffer[OUTPUT_SIZE..][0..8], seed, .little);
+        return random;
+    }
+
+    fn refill(random: *PropertyRandom) void {
+        var blocks: [BUFFER_SIZE]u8 = undefined;
+        Cipher.stream(&blocks, 0, random.buffer[OUTPUT_SIZE..].*, @splat(0));
+        for (0..GROUPS) |group| {
+            for (0..LANES) |lane| {
+                const block = group * LANES + lane;
+                for (0..WORDS) |word| {
+                    const source = (block * WORDS + word) * @sizeOf(u32);
+                    const target = ((group * WORDS + word) * LANES + lane) * @sizeOf(u32);
+                    const correction: u32 = switch (word) {
+                        0...3 => SIGMA[word],
+                        12 => @intCast(block),
+                        else => 0,
+                    };
+                    const bits = std.mem.readInt(u32, blocks[source..][0..4], .little);
+                    const target_word = random.buffer[target..][0..4];
+                    std.mem.writeInt(u32, target_word, bits -% correction, .little);
+                }
+            }
+        }
+        random.offset = 0;
+    }
+
+    fn next(random: *PropertyRandom) u64 {
+        if (random.offset == OUTPUT_SIZE) random.refill();
+        const bits = std.mem.readInt(u64, random.buffer[random.offset..][0..8], .little);
+        random.offset += 8;
+        return bits;
+    }
+
+    fn below(random: *PropertyRandom, limit: u32, width: enum { narrow, wide }) PropertyError!u32 {
+        const bits: u6 = switch (width) {
+            .narrow => 31,
+            .wide => 63,
+        };
+        const size = @as(u64, 1) << bits;
+        const upper = size - size % limit;
+        const retries_max = 16;
+        for (0..retries_max) |_| {
+            const draw = random.next() & (size - 1);
+            if (draw < upper) return @intCast(draw % limit);
+        }
+        return error.FixtureRandomExhausted;
+    }
+
+    fn range(random: *PropertyRandom, high: f64) f64 {
+        const numerator: f64 = @floatFromInt(random.next() & ((1 << 53) - 1));
+        const result = (2 * high) * (numerator / (1 << 53)) - high;
+        return if (result >= high) std.math.nextAfter(f64, high, -high) else result;
+    }
+};

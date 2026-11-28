@@ -215,9 +215,7 @@ pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const 
         if (first.kind == .table and first.u.t != ev.json_null and
             ev.o.tables.items(.meta)[@backingInt(first.u.t)] != .text)
         {
-            if (tabular(&ev.o, ev.json_null, v.u.t)) {
-                if (try @import("toon.zig").show_table(ev, v.u.t)) |t| return t;
-            }
+            if (try @import("toon.zig").show_table(ev, v.u.t)) |t| return t;
         }
     }
     return s;
@@ -225,56 +223,6 @@ pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const 
 
 /// The deepest nesting the TOON shape check follows.
 pub const TOON_DEPTH_MAX = 256;
-
-const JsonKind = enum { primitive, array, object };
-
-fn json_kind(o: *const value.Objects, null_table: TableId, v: Value) JsonKind {
-    if (v.kind != .table or v.u.t == null_table) return .primitive;
-    return if (json.is_object(o, v.u.t)) .object else .array;
-}
-
-fn entry_count(o: *const value.Objects, t: TableId) u32 {
-    var it: json.Entries = .{};
-    var n: u32 = 0;
-    while (it.next(o, t)) |_| n += 1;
-    return n;
-}
-
-/// Whether array t (one json.encode accepts) is a TOON tabular array: every item an object of
-/// the first one's shape.
-fn tabular(o: *const value.Objects, null_table: TableId, t: TableId) bool {
-    const template = value.raw_get(o, t, value.int_value(1));
-    var it: json.Entries = .{};
-    while (it.next(o, t)) |e| {
-        if (!same_shape(o, null_table, template, e.v, 0)) return false;
-    }
-    return true;
-}
-
-/// c has the keys of the non-empty object t, each column
-/// primitive in both or a nested object of the same shape. Recursion is bounded by
-/// TOON_DEPTH_MAX (and by json.DEPTH_MAX, as json.encode accepted the value).
-fn same_shape(o: *const value.Objects, null_table: TableId, t: Value, c: Value, depth: u32) bool {
-    if (depth > TOON_DEPTH_MAX) return false;
-    if (json_kind(o, null_table, t) != .object or json_kind(
-        o,
-        null_table,
-        c,
-    ) != .object) return false;
-    const n = entry_count(o, t.u.t);
-    if (n == 0 or entry_count(o, c.u.t) != n) return false;
-    var it: json.Entries = .{};
-    while (it.next(o, t.u.t)) |e| {
-        const cf = value.raw_get(o, c.u.t, e.k);
-        if (cf.kind == .nil) return false;
-        switch (json_kind(o, null_table, e.v)) {
-            .array => return false,
-            .object => if (!same_shape(o, null_table, e.v, cf, depth + 1)) return false,
-            .primitive => if (json_kind(o, null_table, cf) != .primitive) return false,
-        }
-    }
-    return true;
-}
 
 /// What the display copy keeps.
 const Cut = struct {

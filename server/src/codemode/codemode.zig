@@ -3190,6 +3190,9 @@ fn record_nested(
             runner.options.outcome_changed.?.store(true, .release);
         }
     }
+    if (target == .builtin and target.builtin == .bash) {
+        try outcome_bash(runner, arena, &result);
+    }
     if (std.mem.eql(u8, name, "check")) try outcome_check(runner, arena, &result);
     if (std.mem.eql(u8, name, "test_run")) {
         try outcome_test_run(runner, arena, call.args_json, &result);
@@ -3395,6 +3398,24 @@ fn outcome_ctx(
     const block = try checks_context.of_text(arena, io, runner.options.root, gate, places);
     if (block.len == 0) return "";
     return std.mem.concat(arena, u8, &.{ "\n\n", block });
+}
+
+/// A structured shell result can carry a nonzero exit without being a tool error.
+fn outcome_bash(runner: *const Runner, arena: Allocator, result: *Result) Allocator.Error!void {
+    if (!runner.options.outcome.contains(.ctx)) return;
+    if (!result.failed) {
+        const Exit = struct { exit: ?i64 = null };
+        const details = std.json.parseFromSliceLeaky(Exit, arena, result.details_json, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        if ((details.exit orelse 0) <= 0) return;
+    }
+    const note = try outcome_ctx(runner, arena, result.text);
+    if (note.len == 0) return;
+    result.text = try std.mem.concat(arena, u8, &.{ result.text, note });
 }
 
 /// A nested check's result with the outcome pieces: a clean check after a change of the
@@ -4780,7 +4801,9 @@ fn call_args(
     form: *CallForm,
     dropped: []const []const u8,
 ) LuaFailure![]const u8 {
-    if (fields.kind == .nil) return "{}";
+    // reference: src/native_eval/host.odin:817
+    const scout_json = form.structured and catalog_module.CallName.decode(tool.name) == .scout;
+    if (fields.kind == .nil) return if (scout_json) "{\"json\":true}" else "{}";
     const t = fields.u.t;
     const name = tool.name;
     try read_expect(ev, name, t, form);
@@ -4824,7 +4847,8 @@ fn call_args(
             .bash, .find, .ls, .write, .edit => {},
         }
     }
-    if (count == 0 and !(direct and target == .builtin and
+    if (scout_json) try value.raw_set_str(&ev.o, ev.arena, copy, "json", value.bool_value(true));
+    if (count == 0 and !scout_json and !(direct and target == .builtin and
         (target.builtin == .read or target.builtin == .grep))) return "{}";
     if (tool.plan_lists) plan_arrays(ev, t, copy);
     const text = try json.encode(ev, &.{value.table_value(copy)});
@@ -5143,7 +5167,7 @@ fn give_result(
         .other, .mcp, .scout => null,
     };
     const v = if (form.structured)
-        try structured_value(ev, kept, result, text, form)
+        try structured_value(ev, kept, target == .scout, result, text, form)
     else
         try value.str_copy(&ev.o, ev.arena, text);
     const exit_field = form.structured and kept == .bash and
@@ -5288,6 +5312,7 @@ fn completed_bash(
 fn structured_value(
     ev: *Eval,
     kept: ?recent_text.Tool,
+    scout: bool,
     result: Result,
     text: []const u8,
     form: CallForm,
@@ -5327,9 +5352,13 @@ fn structured_value(
         try add_path_list(ev, t, result.text);
         ev.o.tables.items(.meta)[@backingInt(t)] = .text;
     }
+    // reference: src/native_eval/host.odin:584
+    const scout_packet = scout and decoded.kind == .table;
     if (form.raw_read_path != null and !result.failed) {
         t = try raw_read_result(ev, form.raw_read_path.?, result.text, outcome);
-    } else if (!items_read and value.raw_get_str(&ev.o, t, "text").kind == .nil) {
+    } else if (!scout_packet and !items_read and
+        value.raw_get_str(&ev.o, t, "text").kind == .nil)
+    {
         try value.raw_set_str(
             &ev.o,
             ev.arena,

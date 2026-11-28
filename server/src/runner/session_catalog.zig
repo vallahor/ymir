@@ -9,6 +9,7 @@
 //! harness: the policy checks each command and the sandbox runs it. The compiler writes into
 //! the temporary folder (a sandbox write root), and the library is then copied into the store.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -4230,18 +4231,23 @@ const ReferenceProject = struct {
     };
 
     fn start(project: *ReferenceProject) !void {
-        return project.start_with(.{}, null);
+        return project.start_with(.{}, null, null);
     }
 
     fn start_with_session(project: *ReferenceProject, session: []const u8) !void {
-        return project.start_with(.{ .session = session }, null);
+        return project.start_with(.{ .session = session }, null, null);
     }
 
     fn start_with_outcome(project: *ReferenceProject, outcome: outcome_pieces.Pieces) !void {
-        return project.start_with(.{ .outcome = outcome }, null);
+        return project.start_with(.{ .outcome = outcome }, null, null);
     }
 
-    fn start_with(project: *ReferenceProject, setup: Setup, skills: ?*SkillSession) !void {
+    fn start_with(
+        project: *ReferenceProject,
+        setup: Setup,
+        skills: ?*SkillSession,
+        coordination: ?*Coordination,
+    ) !void {
         const arena = project.memory.allocator();
         const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
         const home = try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena);
@@ -4269,6 +4275,7 @@ const ReferenceProject = struct {
             .path_env = setup.path,
             .guard = .{ .kind = .passthrough, .available = false },
             .session = setup.session,
+            .coordination = coordination,
             .policy = &project.gate,
             .checks = config,
             .outcome = setup.outcome,
@@ -4317,6 +4324,264 @@ const ReferenceProject = struct {
         }, &project.stop);
     }
 };
+
+// reference: src/agent_core/nav_hint_test.odin:14
+test "reference: navigation hints arrive after script output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/a.odin", "package a\n\nhelper :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n");
+    try project.write("b.py", "class Box:\n    def get(self):\n        return 1\n");
+    try project.write("notes.txt", "a\nb\nc\n");
+    try project.start();
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const range = "{\"path\":\"src/a.odin\",\"offset\":4,\"limit\":1}";
+    const python = "{\"path\":\"b.py\",\"offset\":3,\"limit\":1}";
+    const cases = [_][2][]const u8{
+        .{ range, "[in helper 3-5]" },
+        .{ "{\"path\":\"src/a.odin\",\"offset\":1,\"limit\":1}", "" },
+        .{ range, "[in helper 3-5]" },
+        .{ range, "[in helper 3-5]" },
+        .{ python, "[in Box.get 2-3]" },
+        .{ "{\"path\":\"src/a.odin\"}", "" },
+        .{ "{\"path\":\"src/a.odin\",\"symbol\":\"helper\"}", "" },
+        .{ "{\"path\":\"notes.txt\",\"offset\":2,\"limit\":1}", "" },
+    };
+    for (cases) |case| {
+        const result = project.harness.run(arena, .read, case[0], false, &project.stop, .direct);
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings(case[1], result.nav);
+    }
+    var stopped: std.atomic.Value(bool) = .init(true);
+    const refused = project.harness.run(arena, .read, range, false, &stopped, .direct);
+    try testing.expect(refused.failed);
+    try testing.expectEqualStrings("", refused.nav);
+    const sed = project.harness.run(
+        arena,
+        .bash,
+        "{\"command\":\"sed -n 3,5p src/a.odin\"}",
+        true,
+        &project.stop,
+        .direct,
+    );
+    try testing.expect(!sed.failed);
+    const sed_hint = "hint: read{path=\"src/a.odin\", offset=3, limit=3}";
+    try testing.expect(std.mem.startsWith(u8, sed.nav, sed_hint));
+    const cat = project.harness.run(
+        arena,
+        .bash,
+        "{\"command\":\"cat notes.txt\"}",
+        true,
+        &project.stop,
+        .direct,
+    );
+    try testing.expect(!cat.failed);
+    try testing.expectEqualStrings("", cat.nav);
+    const nested = try project.run("nav",
+        \\local s=tools.read{path="b.py", offset=2, limit=2};
+        \\assert(not s:find("[in Box", 1, true), s); text(s)
+        \\local b=tools.bash{command="cat src/a.odin"};
+        \\assert(not b:find("hint: ", 1, true), b); text(b)
+        \\text(#tools.read({path="src/a.odin", offset=4, limit=1}, {structured=true}).lines)
+    , false);
+    errdefer std.debug.print("navigation run: {s}\n", .{nested.text});
+    try testing.expect(!nested.is_error);
+    try testing.expectEqual(1, std.mem.count(u8, nested.text, "[in Box.get 2-3]"));
+    try testing.expectEqual(1, std.mem.count(u8, nested.text, "hint: read{path=\"src/a.odin\"}"));
+    const count = std.mem.find(u8, nested.text, "\n1\n") orelse return error.MissingLineCount;
+    const hint = std.mem.find(u8, nested.text, "[in Box.get 2-3") orelse return error.MissingHint;
+    try testing.expect(count < hint);
+    const direct = project.session.tools().run(arena, .{
+        .id = "e",
+        .name = "read",
+        .args_json = python,
+    }, &project.stop);
+    try testing.expect(!direct.is_error);
+    try testing.expect(std.mem.endsWith(u8, direct.text, "[in Box.get 2-3]"));
+}
+
+// reference: src/agent_core/outcome_test.odin:131
+test "reference: outcome pass follows actual workspace changes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const pass = outcome_pieces.Pieces.initOne(.pass);
+    const check = "local ok, rep = check{paths={\"a.txt\"}}; assert(ok, rep); text(rep)";
+    const check_line = "\n" ++ outcome_pieces.CHECK_PASS_LINE;
+    const pass_line = "\n" ++ outcome_pieces.PASS_LINE;
+    for ([_]bool{ true, false }) |in_git| {
+        var project: ReferenceProject = undefined;
+        try project.init(.auto);
+        defer project.deinit();
+        try project.write("a.txt", "one\n");
+        try project.write("src/pk/p_test.odin", "package pk\n\nimport \"core:testing\"\n\n" ++
+            "@(test)\ntest_one :: proc(t: ^testing.T) {\n\tx := 1\n" ++
+            "\ttesting.expect_value(t, x, 2)\n}\n");
+        if (in_git) {
+            const arena = project.memory.allocator();
+            const commands = [_][]const u8{
+                "git init -q",
+                "git add -A",
+                "git -c user.name=test -c user.email=test@example.com commit -qm base",
+            };
+            for (commands) |command| {
+                const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
+                const result = project.harness.run(
+                    arena,
+                    .bash,
+                    args,
+                    false,
+                    &project.stop,
+                    .script,
+                );
+                errdefer std.debug.print("{s}: {s}\n", .{ command, result.text });
+                try testing.expect(!result.failed);
+            }
+        }
+        const arena = project.memory.allocator();
+        var git_env: std.process.Environ.Map = .init(arena);
+        defer git_env.deinit();
+        const fixture_dir = try project.fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+        const home = try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena);
+        try git_env.put("HOME", home);
+        try git_env.put("PATH", "/opt/homebrew/bin:/usr/bin:/bin");
+        // Ignore the synthetic parent marker and any enclosing checkout.
+        try git_env.put("GIT_CEILING_DIRECTORIES", fixture_dir);
+        try project.write(".ymir/checks.json",
+            \\{"checks":[{"id":"txt","include":["*.txt"],"run":["/bin/sh","-c",
+            \\"exit 0","check","{files}"],"per":"file"}],"runners":[{"id":"tests",
+            \\"run":["/bin/sh","-c","printf 'ok   pk (1s) \\n'; exit 0","tests","{args}"],
+            \\"format":"odin","dirs":["src/{arg}"]}]}
+        );
+        {
+            const session = if (in_git) "pass-git" else "pass";
+            try project.start_with(.{ .outcome = pass, .session = session }, null, null);
+            defer project.session.deinit();
+            project.session.codemode.outcome = pass;
+            if (project.session.codemode.workspace) |*workspace| workspace.git_env = &git_env;
+            const first = try outcome_pass_text(&project, check);
+            try testing.expect(std.mem.find(u8, first, "Passed after") == null);
+            const noop = "tools.bash{command=\"echo same\"}; " ++ check;
+            const same = try outcome_pass_text(&project, noop);
+            try testing.expect(std.mem.find(u8, same, "Passed after") == null);
+            _ = try outcome_pass_text(&project, "tools.bash{command=\"echo two >> a.txt\"}");
+            const changed = try outcome_pass_text(&project, check);
+            errdefer std.debug.print("after bash, git={}: {s}\n", .{ in_git, changed });
+            try testing.expect(std.mem.endsWith(u8, changed, check_line));
+            try testing.expect(std.mem.find(u8, changed, outcome_pieces.PASS_LINE) == null);
+            const tested = try outcome_pass_text(&project, "local r = tests{packages={'pk'}}; " ++
+                "assert(r.ok and r.outcome_note == nil, r.text); text(r.text)");
+            try testing.expect(std.mem.endsWith(u8, tested, pass_line));
+        }
+        {
+            try project.start_with(.{ .outcome = pass, .session = "pass-edit" }, null, null);
+            defer project.session.deinit();
+            project.session.codemode.outcome = pass;
+            const first = try outcome_pass_text(&project, check);
+            try testing.expect(std.mem.find(u8, first, outcome_pieces.PASS_LINE) == null);
+            const edit = "tools.edit{path=\"a.txt\",oldText=\"one\",newText=\"ONE\"}; " ++ check;
+            const edited = try outcome_pass_text(&project, edit);
+            try testing.expect(std.mem.endsWith(u8, edited, check_line));
+        }
+        {
+            try project.start_with(.{ .outcome = .empty, .session = "pass-off" }, null, null);
+            defer project.session.deinit();
+            project.session.codemode.outcome = .empty;
+            const edit = "tools.edit{path=\"a.txt\",oldText=\"ONE\",newText=\"one\"}; ";
+            const bash = "tools.bash{command=\"echo three >> a.txt\"}; " ++ check;
+            const quiet = try outcome_pass_text(&project, edit ++ bash);
+            try testing.expect(std.mem.find(u8, quiet, "Passed after") == null);
+        }
+    }
+}
+
+const OutcomePassTestError = error{ OutOfMemory, CodemodeFailed };
+
+fn outcome_pass_text(
+    project: *ReferenceProject,
+    script: []const u8,
+) OutcomePassTestError![]const u8 {
+    const result = try project.run("outcome-pass", script, true);
+    if (result.is_error) {
+        std.debug.print("{s}: {s}\n", .{ script, result.text });
+        return error.CodemodeFailed;
+    }
+    return result.text;
+}
+
+// reference: src/agent_core/outcome_test.odin:64
+test "reference: failures get source context only with the context piece" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    var numbered: std.ArrayList(u8) = .empty;
+    const line_count = 20;
+    for (1..line_count + 1) |line| try numbered.print(arena, "a {d}\n", .{line});
+    try project.write("src/a.txt", numbered.items);
+    try project.write("src/pk/p_test.odin",
+        \\package pk
+        \\
+        \\import "core:testing"
+        \\
+        \\@(test)
+        \\test_one :: proc(t: ^testing.T) {
+    ++ "\n\tx := 1\n\ttesting.expect_value(t, x, 2)\n}\n");
+    try project.write(".ymir/checks.json",
+        \\{"checks":[{"id":"txt","include":["*.txt"],"run":["/bin/sh","-c",
+        \\"printf 'src/a.txt:12:3: error: bad thing\n'; exit 1","check","{files}"],"per":"file"}],
+        \\"runners":[{"id":"tests","run":["/bin/sh","-c","printf '%b' \"$1\"; exit 1","tests",
+        \\"FAIL pk (1s)\n[ERROR] --- [d] [p_test.odin:8:test_one()] want 2, got 1\n\n
+    ++ "Finished 2 tests in 1ms. 1 test failed.\\n - pk.test_one\\twant 2, got 1\\n\"," ++
+        "\"{args}\"],\"format\":\"odin\",\"dirs\":[\"src/{arg}\"]}]} ");
+    const context_header = "Source at the failures";
+    const bash_failure =
+        \\local r = tools.bash({command="echo 'src/a.txt:3: boom'; exit 2"},{structured=true});
+    ++ " assert(r.exit == 2); text(r.text)";
+    {
+        const pieces: outcome_pieces.Pieces = .initOne(.ctx);
+        try project.start_with(.{ .outcome = pieces }, null, null);
+        defer project.session.deinit();
+        project.session.codemode.outcome = pieces;
+        const checked = try project.run("check", "local ok, rep = check{paths={\"src/a.txt\"}}; " ++
+            "assert(not ok); text(rep)", true);
+        if (checked.is_error) std.debug.print("{s}\n", .{checked.text});
+        try testing.expect(!checked.is_error);
+        try testing.expect(std.mem.find(u8, checked.text, "bad thing") != null);
+        try testing.expect(std.mem.find(u8, checked.text, "\n\nSource at the failures:\nsrc/a.txt:7-17\n") != null);
+        try testing.expect(std.mem.find(u8, checked.text, "    12\ta 12\n") != null);
+        const tested = try project.run("tests", "local r = tests{packages={'pk'}}; " ++
+            "assert(not r.ok and r.outcome_note == nil); text(r.text)", true);
+        errdefer std.debug.print("tests: {s}\n", .{tested.text});
+        try testing.expect(!tested.is_error);
+        try testing.expect(std.mem.find(u8, tested.text, "Source at the failures:\nsrc/pk/p_test.odin:3-9\n") != null);
+        try testing.expect(std.mem.find(u8, tested.text, "     8\t\ttesting.expect_value(t, x, 2)") != null);
+        const failed = try project.run("bash", bash_failure, true);
+        errdefer std.debug.print("bash: {s}\n", .{failed.text});
+        try testing.expect(!failed.is_error);
+        try testing.expect(std.mem.find(u8, failed.text, "boom") != null);
+        try testing.expect(std.mem.find(u8, failed.text, "Source at the failures:\nsrc/a.txt:1-8\n") != null);
+        const no_source = try project.run("no-source", "text(tools.bash({command=\"echo 'src/a.txt:3: fine'\"},{structured=true}).text); " ++
+            "text(tools.bash({command=\"echo 'src/none.txt:3: boom'; exit 2\"}," ++
+            "{structured=true}).text)", true);
+        try testing.expect(!no_source.is_error);
+        try testing.expect(std.mem.find(u8, no_source.text, "none.txt") != null);
+        try testing.expect(std.mem.find(u8, no_source.text, context_header) == null);
+    }
+    try project.start_with(.{ .outcome = .empty }, null, null);
+    defer project.session.deinit();
+    project.session.codemode.outcome = .empty;
+    const off = try project.run("off", "local ok, rep = check{paths={\"src/a.txt\"}}; text(rep); " ++
+        "text(tests{packages={'pk'}}.text); " ++
+        "text(tools.bash({command=\"echo 'src/a.txt:3: boom'; exit 2\"},{structured=true}).text)", true);
+    errdefer std.debug.print("context off: {s}\n", .{off.text});
+    try testing.expect(!off.is_error);
+    try testing.expect(std.mem.find(u8, off.text, "bad thing") != null);
+    try testing.expect(std.mem.find(u8, off.text, "boom") != null);
+    try testing.expect(std.mem.find(u8, off.text, context_header) == null);
+}
 
 // reference: src/agent_core/spill_test.odin:14
 test "reference: read and grep admit an external session spill" {
@@ -4393,7 +4658,7 @@ fn reference_tool_payload(options: description.Options) !usize {
     var project: ReferenceProject = undefined;
     try project.init(.auto);
     defer project.deinit();
-    try project.start_with_outcome(options.outcome);
+    try project.start_with(.{ .outcome = options.outcome }, null, null);
     defer project.session.deinit();
     try project.session.agent_tools.describe(options);
     const schemas = native_agent.schemas_for(project.session.tools().schemas(), .all);
@@ -5065,7 +5330,7 @@ test "codemode reference: unknown helper fields" {
     try project.write("a.txt", "alpha\n");
     var skills: SkillSession = .init(testing.allocator, testing.io, &.{});
     defer skills.deinit();
-    try project.start_with(.{}, &skills);
+    try project.start_with(.{}, &skills, null);
     defer project.session.deinit();
     const code = "\n" ++
         "\t\tlocal function bad(f, args, want)\n" ++
@@ -5094,7 +5359,7 @@ test "codemode reference: native tool fields" {
     try project.init(.auto);
     defer project.deinit();
     try project.write("a.txt", "alpha\n");
-    try project.start_with(.{ .outcome = .empty }, null);
+    try project.start_with(.{ .outcome = .empty }, null, null);
     defer project.session.deinit();
     const code = "\n" ++
         "\t\tlocal f = 'bogus'\n" ++
@@ -5201,7 +5466,7 @@ test "codemode reference: real OLS definition after edit" {
     }, .{});
     try project.write(".ymir/checks.json", config);
     const table = try languages.merge(arena, &.{languages.DEFAULT_JSON});
-    try project.start_with(.{ .path = path }, null);
+    try project.start_with(.{ .path = path }, null, null);
     defer project.session.deinit();
     project.session.set_table(&table);
     const code = "\n" ++
@@ -5253,6 +5518,21 @@ test "scout reference: normal codemode acceptance" {
     var project: ReferenceProject = undefined;
     try project.init(.auto);
     defer project.deinit();
+    try write_scout_fixture(&project);
+    try project.start_with_session("scout-query-acceptance");
+    defer project.session.deinit();
+    const result = try project.run(
+        "scout-query-acceptance",
+        @embedFile("testdata/scout_query/acceptance.lua"),
+        false,
+    );
+    try project.write("acceptance-receipt.jsonl", result.text);
+    try reference_success(result, "scout-query-normal-acceptance");
+}
+
+const ReferenceFixtureError = Allocator.Error || Io.Dir.WriteFileError || Io.Dir.CreateDirPathError;
+
+fn write_scout_fixture(project: *ReferenceProject) ReferenceFixtureError!void {
     const fixture_files = [_]struct { []const u8, []const u8 }{
         .{ "README.md", @embedFile("testdata/scout_query/README.md") },
         .{ "AGENTS.md", @embedFile("testdata/scout_query/AGENTS.md") },
@@ -5283,13 +5563,223 @@ test "scout reference: normal codemode acceptance" {
         .{ "tests/pricing_test.odin", @embedFile("testdata/scout_query/tests/pricing_test.odin") },
     };
     for (fixture_files) |file| try project.write(file[0], file[1]);
-    try project.start_with_session("scout-query-acceptance");
+}
+
+// reference: src/agent_core/contract_test.odin:14
+const CONTRACT_ASSERTIONS =
+    "local function fits(c, t, where)\n" ++
+    "  assert(type(t)=='table', where..': not a table: '..type(t))\n" ++
+    "  local ok = {}\n" ++
+    "  for _,k in ipairs(c.required or {}) do ok[k]=true; assert(t[k]~=nil, w" ++
+    "here..': no '..k) end\n" ++
+    "  for _,k in ipairs(c.optional or {}) do ok[k]=true end\n" ++
+    "  for k in pairs(t) do assert(ok[k], where..': '..tostring(k)..' is not " ++
+    "in the contract') end\n" ++
+    "  for i,it in ipairs(c.item and t.items or {}) do fits(c.item, it, where" ++
+    "..'.items['..i..']') end\n" ++
+    "end\n" ++
+    "local function conforms(name, mode, ...)\n" ++
+    "  local m\n" ++
+    "  for _,x in ipairs(contract(name).returns) do if x.mode==mode then m=x " ++
+    "end end\n" ++
+    "  assert(m, name..': no mode '..mode)\n" ++
+    "  local v = ...\n" ++
+    "  if m.shape=='string' then assert(type(v)=='string', name..'.'..mode..'" ++
+    ": not a string')\n" ++
+    "  elseif m.shape=='table' then fits(m, v, name..'.'..mode)\n" ++
+    "  elseif m.shape=='map' then for id,e in pairs(v) do fits(m, e, name..'[" ++
+    "'..id..']') end\n" ++
+    "  elseif m.shape=='values' then\n" ++
+    "    local vs = table.pack(...)\n" ++
+    "    assert(vs.n==#m.values, name..': '..vs.n..' values, the contract has" ++
+    " '..#m.values)\n" ++
+    "    for i,c in ipairs(m.values) do\n" ++
+    "      local want = c.type:gsub('%[%]$','')\n" ++
+    "      if want=='integer' then assert(math.type(vs[i])=='integer', name.." ++
+    "'.'..c.name..': not an integer')\n" ++
+    "      else assert(type(vs[i])==want, name..'.'..c.name..': '..type(vs[i]" ++
+    ")..', not '..want) end\n" ++
+    "      if c.required then fits(c, vs[i], name..'.'..c.name) end\n" ++
+    "      if c.item then for j,it in ipairs(vs[i]) do fits(c.item, it, name." ++
+    ".'.'..c.name..'['..j..']') end end\n" ++
+    "    end\n" ++
+    "  end\n" ++
+    "  return true\n" ++
+    "end\n";
+
+const SCOUT_CONTRACT_SCRIPT =
+    "\n" ++
+    "local s={structured=true}\n" ++
+    "local aliases={path='src/codemode',queries={{id='c',op='search',text='ym" ++
+    "ir_lua_run'},{id='pref',op='symbols',symbol='prefetch_start'},{id='pbody" ++
+    "',op='body',from='pref'}},view='full'}\n" ++
+    "local canonical={path='src/codemode',queries={{id='c',op='occurrences',p" ++
+    "attern='ymir_lua_run'},{id='pref',op='symbols',symbol='prefetch_start'}," ++
+    "{id='pbody',op='body',from='pref'}},view='full'}\n" ++
+    "-- Compare evidence, not session-specific handles.\n" ++
+    "for _,request in ipairs({aliases,canonical}) do\n" ++
+    " local plain=tools.scout(request)\n" ++
+    " assert(plain:find('c (occurrences)',1,true) and plain:find('PREFETCH_BO" ++
+    "DY',1,true),plain)\n" ++
+    "end\n" ++
+    "local expected=tools.scout(canonical,s).queries\n" ++
+    "for _,result in ipairs({tools.scout(aliases,s),tools.scout(aliases,s),to" ++
+    "ols.scout(canonical,s)}) do\n" ++
+    " conforms('scout','queries',result)\n" ++
+    " for i,q in ipairs(result.queries) do\n" ++
+    "  assert(q.id==expected[i].id and q.op==expected[i].op and q.status=='ok" ++
+    "' and not q.partial)\n" ++
+    "  assert(json.encode(q.groups)==json.encode(expected[i].groups),'alias e" ++
+    "vidence differs')\n" ++
+    " end\n" ++
+    " assert(result.queries[1].groups[1].ranges[1].text:find('ymir_lua_run',1" ++
+    ",true))\n" ++
+    " assert(result.queries[3].groups[1].ranges[1].text:find('PREFETCH_BODY'," ++
+    "1,true))\n" ++
+    "end\n" ++
+    "local discovered=contract('scout')\n" ++
+    "for _,key in ipairs({'json','mode','depth','offset','limit','queries','e" ++
+    "xpand','run','watch','investigation_id'}) do\n" ++
+    " assert(discovered.args.types[key], 'missing scout mode field '..key)\n" ++
+    "end\n" ++
+    "assert(discovered.returns[2].fields.queries.item.required[1]=='id')\n" ++
+    "local native_json=tools.scout{path='.',json=true}\n" ++
+    "assert(json.decode(native_json).queries,'native JSON mode')\n" ++
+    "local plain_args={path='src/pricing',queries={{id='price_body',op='body'" ++
+    ",path='src/pricing/pricing.odin',symbol='price_total'}},view='full'}\n" ++
+    "for _,plain in ipairs({tools.scout(plain_args),tools.scout(plain_args)})" ++
+    " do\n" ++
+    " assert(type(plain)=='string' and plain:find('price_body',1,true) and pl" ++
+    "ain:find('negative input',1,true),plain)\n" ++
+    " assert(plain:find('src/pricing/pricing.odin',1,true) and not plain:find" ++
+    "('Query index:',1,true),plain)\n" ++
+    " for _,noise in ipairs({'Usage:','Retention:','Coverage:','partial=false" ++
+    "','Expand with expand='}) do assert(not plain:find(noise,1,true),plain) " ++
+    "end\n" ++
+    " local _,bodies=plain:gsub('negative input','')\n" ++
+    " assert(bodies==1,'body must appear once: '..plain)\n" ++
+    "end\n" ++
+    "local args={path='.'}\n" ++
+    "conforms('scout','queries',tools.scout(args,s))\n" ++
+    "assert(args.json==nil,'structured transport must not mutate caller argum" ++
+    "ents')\n" ++
+    "conforms('scout','queries',tools.scout(nil,s))\n" ++
+    "local r=tools.scout({path='.',queries={{id='files',op='files'}},run={'fi" ++
+    "les'}},s)\n" ++
+    "conforms('scout','queries',r)\n" ++
+    "assert(r.investigation.status=='available')\n" ++
+    "local id=r.investigation.id\n" ++
+    "conforms('scout','listing',tools.scout({path='.',investigation_id=id,run" ++
+    "=json.array{}},s))\n" ++
+    "conforms('scout','queries',tools.scout({path='.',investigation_id=id,que" ++
+    "ries={{id='files',op='files',limit=1}},run={'files'},view='full'},s))\n" ++
+    "conforms('scout','legacy',tools.scout({path='src',mode='tree'},s))\n" ++
+    "conforms('scout','legacy',tools.scout({path='src',mode='tree'},s))\n" ++
+    "conforms('scout','stopped',tools.scout({path='src',watch=false},s))\n" ++
+    "assert(contract('scout').args.types.queries:find('op:',1,true))\n" ++
+    "assert(contract('scout').args.types.expand:find('result_id:',1,true))\n" ++
+    "local help=signature('async.scout')\n" ++
+    "assert(help:find('No universal text field',1,true) and help:find('Query " ++
+    "fields:',1,true),help)\n" ++
+    "assert(help:find('search aliases occurrences',1,true) and help:find('tex" ++
+    "t aliases pattern',1,true),help)\n" ++
+    "local first=assert(help:find(\"text(tools.scout{path='.'})\",1,true))\n" ++
+    "local last=assert(help:find('Query fields:',first,true))\n" ++
+    "text(help:sub(first,last-1))\n";
+
+const SCOUT_EVIDENCE_SCRIPT =
+    "\n" ++
+    "local args={path='src/pricing',queries={{id='body',op='body',path='src/p" ++
+    "ricing/pricing.odin',symbol='price_total'}},run={'body'},view='full'}\n" ++
+    "text(tools.scout(args))\n" ++
+    "local sync=tools.scout(args,{structured=true})\n" ++
+    "local async_result=tools.scout(args,{structured=true})\n" ++
+    "for _,r in ipairs({sync,async_result}) do\n" ++
+    " assert(r.queries[1].groups[1].ranges[1].text:find('negative input',1,tr" ++
+    "ue))\n" ++
+    " text({id=r.investigation.id,names=r.investigation.names,queries=r.queri" ++
+    "es,partial=r.partial})\n" ++
+    "end\n";
+
+const PLANNER_CONTRACT_SCRIPT =
+    "\n" ++
+    "conforms('plan_create', 'values', plan_create{title='Chain', steps={'One" ++
+    "','Two'}})\n" ++
+    "conforms('step_done', 'values', step_done{step=1})\n" ++
+    "local rep = tests{packages={'pk'}}\n" ++
+    "assert(rep.ok==false and #rep.failures==1, rep.text)\n" ++
+    "conforms('tests', 'report', rep)\n" ++
+    "text('conforms')";
+
+// reference: src/agent_core/contract_test.odin:46
+test "reference contracts: Scout modes and recipes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try write_scout_fixture(&project);
+    try project.write("src/codemode/fixture.odin", "package fixture\nymir_lua_run :: proc() {}\n" ++
+        "prefetch_start :: proc() { /* PREFETCH_BODY */ }\n");
+    try project.start_with_session("scout-contract");
     defer project.session.deinit();
-    const result = try project.run(
-        "scout-query-acceptance",
-        @embedFile("testdata/scout_query/acceptance.lua"),
-        false,
-    );
-    try project.write("acceptance-receipt.jsonl", result.text);
-    try reference_success(result, "scout-query-normal-acceptance");
+    const alias_reply = try project.run("alias", "text(tools.scout{path='src/codemode'," ++
+        "queries={{id='c',op='search',text='ymir_lua_run'},{id='pref',op='symbols'," ++
+        "symbol='prefetch_start'},{id='pbody',op='body',from='pref'}},view='full'})", false);
+    try reference_success(alias_reply, "PREFETCH_BODY");
+    const result = try project.run("contract", CONTRACT_ASSERTIONS ++ SCOUT_CONTRACT_SCRIPT, false);
+    errdefer std.debug.print("Scout contract: {s}\n", .{result.text});
+    try testing.expect(!result.is_error);
+    const arena = project.memory.allocator();
+    var published: std.ArrayList(u8) = .empty;
+    const recipe_lines_max = 120;
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, result.text, " \r\n\t"), '\n');
+    for (0..recipe_lines_max) |index| {
+        const line = lines.next() orelse break;
+        if (index + 1 == recipe_lines_max) return error.TooManyRecipes;
+        if (std.mem.find(u8, line, "async.") != null) continue;
+        if (published.items.len != 0) try published.append(arena, '\n');
+        try published.appendSlice(arena, line);
+    }
+    const recipes = try project.run("recipes", published.items, false);
+    errdefer std.debug.print("Scout recipes: {s}\n", .{recipes.text});
+    try testing.expect(!recipes.is_error);
+    const evidence = try project.run("evidence", SCOUT_EVIDENCE_SCRIPT, false);
+    errdefer std.debug.print("Scout evidence: {s}\n", .{evidence.text});
+    try testing.expect(!evidence.is_error);
+}
+
+// reference: src/agent_core/contract_test.odin:228
+test "reference contracts: live planner and test reports" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/pk/p_test.odin", "package pk\n\nimport \"core:testing\"\n\n" ++
+        "@(test)\ntest_one :: proc(t: ^testing.T) {\n\tx := 1\n" ++
+        "\ttesting.expect_value(t, x, 2)\n}\n");
+    const failed = "FAIL pk (1s)\n[ERROR] --- [d] [p_test.odin:8:test_one()] want 2, got 1\n\n" ++
+        "Finished 2 tests in 1ms. 1 test failed.\n - pk.test_one\twant 2, got 1\n";
+    const arena = project.memory.allocator();
+    const config = try std.json.Stringify.valueAlloc(arena, .{
+        .runners = .{.{
+            .id = "tests",
+            .run = .{ "/bin/sh", "-c", "printf '%s' \"$1\"; exit 1", "tests", failed, "{args}" },
+            .format = "odin",
+            .dirs = .{"src/{arg}"},
+        }},
+    }, .{});
+    try project.write(".ymir/checks.json", config);
+    const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
+    var coordination: Coordination = undefined;
+    try coordination.open(testing.allocator, testing.io, project.clock.clock(), .{
+        .project_db = try arena.printSentinel("{s}/.ymir/project.db", .{root}, 0),
+        .planner_db = try arena.printSentinel("{s}/planner.db", .{root}, 0),
+        .caller = .{ .id = "sup:s_contract", .session = "s_contract", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+    try project.start_with(.{ .session = "s_contract" }, null, &coordination);
+    defer project.session.deinit();
+    const code = CONTRACT_ASSERTIONS ++ PLANNER_CONTRACT_SCRIPT;
+    const result = try project.run("contract", code, false);
+    try reference_success(result, "conforms");
 }

@@ -420,6 +420,55 @@ test "codemode description: without the order and expect pieces the parallel cla
     try testing.expectEqual(full.len - ORDER.len - 1 - EXPECT.len + ORDER_FROM.len, none.len);
 }
 
+// reference: src/agent_core/outcome_text_test.odin:7
+test "codemode description: outcome pieces keep the exact clauses and order" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try build(arena, .{ .form = .main, .outcome = .empty });
+    const tpl = "One call: verify, and in the same script read the failing lines if it fails: " ++
+        "local r=tests{...}; if not r.ok then <read the failure ranges with offset/limit> end";
+    const expect = "Outcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or " ++
+        "\"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run " ++
+        "before the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a " ++
+        "raising call's error as its value. A call with always=true runs even after a stop (a " ++
+        "restore).";
+    const revert = "Undo: local e=tools.edit({...},{structured=true}) ... e:revert(); or local " ++
+        "m=mark{paths?={...}} ... revert(m) (every change since the mark, in reverse order). " ++
+        "Hash-checked: a file changed by someone else is a conflict; created files are removed; " ++
+        "no git needed. A restore after a failure: revert{m, always=true}.";
+    const cases = [_]struct { pieces: outcome_pieces.Pieces, suffix: []const u8 }{
+        .{ .pieces = .empty, .suffix = "" },
+        .{ .pieces = .init(.{ .ctx = true, .pass = true, .dedupe = true }), .suffix = "" },
+        .{ .pieces = .initOne(.tpl), .suffix = "\n" ++ tpl },
+        .{ .pieces = .initOne(.expect), .suffix = "\n" ++ expect },
+        .{
+            .pieces = .init(.{ .expect = true, .tpl = true }),
+            .suffix = "\n" ++ expect ++ "\n" ++ tpl,
+        },
+        .{ .pieces = .init(.{ .tpl = true, .guide = true }), .suffix = "" },
+        .{
+            .pieces = .init(.{ .expect = true, .tpl = true, .guide = true }),
+            .suffix = "\n" ++ expect,
+        },
+        .{ .pieces = .initOne(.revert), .suffix = "\n" ++ revert },
+        .{ .pieces = .init(.{ .@"resume" = true, .composite = true }), .suffix = "" },
+        .{ .pieces = .init(.{ .revert = true, .@"resume" = true }), .suffix = "\n" ++ revert },
+    };
+    for (cases) |case| {
+        const expected = try std.mem.concat(arena, u8, &.{ base, case.suffix });
+        const actual = try build(arena, .{ .form = .main, .outcome = case.pieces });
+        try testing.expectEqualStrings(expected, actual);
+    }
+    const old_order = "; independent calls already run in parallel, and a value is awaited " ++
+        "only when the code uses it.";
+    const ordered = try build(arena, .{ .form = .main, .outcome = .initOne(.order) });
+    const new_order = "Call tools and helpers directly. Calls run in script order. Only reads";
+    try testing.expect(std.mem.find(u8, ordered, new_order) != null);
+    try testing.expect(std.mem.find(u8, ordered, old_order) == null);
+    try testing.expect(std.mem.find(u8, base, old_order) != null);
+}
+
 test "codemode description: the project lines are the codemode strings of .ymir/notes.json" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

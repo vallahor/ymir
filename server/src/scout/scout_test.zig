@@ -1519,9 +1519,13 @@ test "scout tool: codemode calls scout through the scout catalog, text and struc
     defer scout_catalog.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
     const result = try codemode.run(testing.allocator, arena, scout_catalog.catalog(),
-        \\local r = tools.scout({path="src",queries={{id="s",op="symbols",symbol="twice"}}},{structured=true})
-        \\text(r.queries[1].status .. " " .. r.queries[1].groups[1].symbols[1].name .. " " .. r.recall)
-        \\text(tools.scout{recall=r.recall})
+        \\local args = {path="src",queries={{id="s",op="symbols",symbol="twice"}}}
+        \\local plain = tools.scout(args)
+        \\local id = assert(plain:match("Evidence (s[%w-]+)"), plain)
+        \\local r = tools.scout(args,{structured=true})
+        \\assert(r.recall == nil)
+        \\text(r.queries[1].status .. " " .. r.queries[1].groups[1].symbols[1].name .. " " .. id)
+        \\text(tools.scout{recall=id})
     , .{ .stop = &stop });
     try testing.expect(!result.failed);
     try testing.expect(std.mem.find(u8, result.text, "ok twice s1-cd\n") != null);
