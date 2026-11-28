@@ -4756,6 +4756,144 @@ fn reference_responses_frame(
     for (stream.events.items) |event| try collect.take(event);
 }
 
+const ResponsesMarker = struct {
+    const COMMAND = "printf x >> marker";
+
+    file: std.Io.File,
+    calls: u32 = 0,
+
+    fn catalog(marker: *ResponsesMarker) Catalog.Catalog {
+        return .{ .context = marker, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(_: *anyopaque) []const Catalog.Tool {
+        return &.{.{
+            .name = "bash",
+            .description = "",
+            .schema_json = "{}",
+            .effect = .process,
+        }};
+    }
+
+    fn start(
+        context: *anyopaque,
+        _: []const u8,
+        args_json: []const u8,
+        _: Catalog.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) Catalog.StartError!Catalog.CallId {
+        if (!std.mem.eql(u8, args_json, "{\"command\":\"" ++ COMMAND ++ "\"}"))
+            return error.UnknownTool;
+        const marker: *ResponsesMarker = @ptrCast(@alignCast(context));
+        if (marker.calls == CALLS_MAX) return error.UnknownTool;
+        const call: Catalog.CallId = @fromBackingInt(marker.calls);
+        marker.calls += 1;
+        return call;
+    }
+
+    fn wait(
+        context: *anyopaque,
+        call: Catalog.CallId,
+        _: Allocator,
+    ) Allocator.Error!Catalog.Result {
+        const marker: *ResponsesMarker = @ptrCast(@alignCast(context));
+        // Only the shell effect is replaced. Run the exact marker append in the fixture file.
+        marker.file.writePositionalAll(std.testing.io, "x", @backingInt(call)) catch |err|
+            return .{ .text = @errorName(err), .failed = true };
+        return .{ .text = "" };
+    }
+};
+
+// reference: src/agent_core/cm_stream_test.odin:52
+test "agent core: Responses keeps one native stream after the repeated tool start" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var marker: ResponsesMarker = .{ .file = try fixture.dir.createFile(io, "marker", .{}) };
+    defer marker.file.close(io);
+    var tool: tools_module.codemode = .{
+        .gpa = gpa,
+        .io = io,
+        .catalog = marker.catalog(),
+        .mode = .on,
+        .outcome = .{},
+    };
+    defer tool.deinit();
+    var clock: FakeClock = .{};
+    const root = try fixture.dir.realPathFileAlloc(io, ".", arena);
+    var native: Native = .init(gpa, io, clock.clock(), .{
+        .descriptor = &.{ .id = "fake", .base_url = "", .wire = .responses, .auth = .none },
+        .model = "m",
+        .session = "s1",
+        .parts = .{ .cwd = root, .date = "" },
+    });
+    defer native.deinit();
+    native.tools = tool.tools();
+    const sent: types.Request = .{ .model = "m", .tools = native.tools.schemas() };
+    var request_call: telemetry.Call = .{ .build_ns = 0 };
+    var lines: CallLines = .{ .call = &request_call, .sent = &sent };
+    var collect: Collect = .{ .native = &native, .arena = arena, .stream = true, .lines = &lines };
+    var stream: ProviderStream = .init(gpa);
+    defer stream.deinit();
+
+    const args = "{\"code\":\"tools.bash{command='" ++ ResponsesMarker.COMMAND ++ "'}\"}";
+    try reference_responses_frame(
+        &stream,
+        &collect,
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{" ++
+            "\"type\":\"function_call\",\"call_id\":\"call_r\",\"name\":\"codemode\"," ++
+            "\"arguments\":\"\"}}",
+    );
+    try testing.expect(collect.early);
+    try testing.expectEqual(1, tool.serial);
+    const CHUNK_BYTES = 7;
+    var index: usize = 0;
+    while (index < args.len) : (index += CHUNK_BYTES) {
+        const delta = try std.json.Stringify.valueAlloc(
+            arena,
+            args[index..@min(index + CHUNK_BYTES, args.len)],
+            .{},
+        );
+        try reference_responses_frame(&stream, &collect, try arena.print(
+            "{{\"type\":\"response.function_call_arguments.delta\"," ++
+                "\"output_index\":0,\"delta\":{s}}}",
+            .{delta},
+        ));
+    }
+    const quoted_args = try std.json.Stringify.valueAlloc(arena, args, .{});
+    try reference_responses_frame(&stream, &collect, try arena.print(
+        "{{\"type\":\"response.function_call_arguments.done\"," ++
+            "\"output_index\":0,\"arguments\":{s}}}",
+        .{quoted_args},
+    ));
+    try reference_responses_frame(&stream, &collect, try arena.print(
+        "{{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{" ++
+            "\"type\":\"function_call\",\"call_id\":\"call_r\",\"name\":\"codemode\"," ++
+            "\"arguments\":{s}}}}}",
+        .{quoted_args},
+    ));
+    try testing.expectEqual(1, tool.serial);
+    try testing.expectEqual(1, collect.call_count);
+    try testing.expect(try collect.complete_batch());
+    try testing.expectEqualStrings(args, collect.calls[0].streamed_args);
+    const call = collect.stream_call(collect.calls[0].streamed_args);
+    try testing.expectEqualStrings("call_r", call.id);
+    try testing.expectEqual(null, native.tools.settle_stream(arena, call, &native.stop, true));
+    const slot = &tool.streams[0];
+    const run = slot.stream orelse return error.MissingStream;
+    try testing.expectEqualStrings("call_r", slot.id[0..slot.id_len]);
+    try testing.expectEqual(1, run.recorded_calls().len);
+    const result = native.tools.run(arena, call, &native.stop);
+    try testing.expect(!result.is_error);
+    const bytes = try fixture.dir.readFileAlloc(io, "marker", arena, .limited(CALLS_MAX));
+    try testing.expectEqualStrings("x", bytes);
+}
+
 // reference: src/agent_core/stream_args_test.odin:8
 test "reference: Responses rules see each call's own argument view" {
     const testing = std.testing;
