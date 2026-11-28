@@ -102,9 +102,6 @@ pub const Result = struct {
     failed: bool = false,
     /// The call took actual mail, not an empty inbox or a timeout. Not sent on the wire.
     mail_taken: bool = false,
-    /// A wait returned a typed event, not a timeout.
-    wait_woke: bool = false,
-    wait_interrupted: bool = false,
     /// The grep result includes a read-only outline of its hits.
     outline_read: bool = false,
     /// A script's result: the calls it made, in run order.

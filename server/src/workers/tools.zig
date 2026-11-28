@@ -2578,9 +2578,9 @@ const BODY_KINDS = std.StaticStringMap(BodyKind).initComptime(.{
 
 fn outgoing_kind(args: MsgArgs) db_module.MailKind {
     if (args.call) return .call;
-    const close = std.mem.findScalar(u8, args.text, ']') orelse return .message;
-    if (close + 2 > args.text.len) return .message;
-    return switch (BODY_KINDS.get(args.text[0 .. close + 2]) orelse return .message) {
+    const prefix_end = std.mem.findScalar(u8, args.text, ']') orelse return .message;
+    if (prefix_end + 2 > args.text.len) return .message;
+    return switch (BODY_KINDS.get(args.text[0 .. prefix_end + 2]) orelse return .message) {
         .finding => .finding,
         .decision => .decision,
     };
@@ -3287,8 +3287,6 @@ pub const CoordCatalog = struct {
             .details_json = try arena.dupe(u8, slot.result.details_json),
             .failed = slot.result.failed,
             .mail_taken = slot.result.mail_taken,
-            .wait_woke = slot.result.wait_woke,
-            .wait_interrupted = slot.result.wait_interrupted,
             .created_plan = slot.result.created_plan,
         };
     }

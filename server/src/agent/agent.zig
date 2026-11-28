@@ -344,9 +344,6 @@ pub const TurnWait = struct {
     /// sleeps false: a user message came meanwhile, so the wait is taken back and the turn
     /// goes on.
     settle_fn: *const fn (*anyopaque, sleeps: bool) void,
-    resume_fn: ?*const fn (*anyopaque, *const std.atomic.Value(bool)) Allocator.Error!bool = null,
-    mail_fn: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
-    clear_fn: ?*const fn (*anyopaque) void = null,
 };
 
 /// The parts of the system text that each request reads again: the instruction files as they
@@ -1453,21 +1450,12 @@ fn turn(native: *Native) TurnError!TurnResult {
     var step: u32 = 0;
     var empty_continuations: u8 = 0;
     var reminder: ?Continuation = null;
-    defer if (native.config.turn_wait) |hook| {
-        if (hook.clear_fn) |clear| clear(hook.context);
-    };
     try native.rules.load(native.gpa, native.io, native.config.rules_dirs);
     native.rules.run_start();
     while (step < STEPS_MAX) : (step += 1) {
         if (native.stopped()) return .ended;
         try native.take_steers();
         _ = try native.take_supervisor_steers();
-        if (native.config.turn_wait) |hook| if (hook.mail_fn) |fetch| {
-            var scratch: std.heap.ArenaAllocator = .init(native.gpa);
-            defer scratch.deinit();
-            const mail = try fetch(hook.context, scratch.allocator());
-            if (mail.len > 0) try native.append_user_text(mail);
-        };
         try native.take_mail();
         if (native.config.model_control) |control| try control.read(control.context, native);
         try native.fold_if_due();
@@ -1514,17 +1502,9 @@ fn turn(native: *Native) TurnError!TurnResult {
                     else
                         false;
                     const more = supervisor_steered or native.steers.items.len > 0 or skills_pending;
+                    if (!more) native.accepting_steers = false;
                     native.unlock();
                     if (more) continue;
-                    if (native.config.turn_wait) |hook| if (hook.resume_fn) |wait_again| {
-                        if (try wait_again(hook.context, &native.stop)) continue;
-                    };
-                    if (native.stopped()) return .ended;
-                    native.lock();
-                    const steered = native.steers.items.len > 0;
-                    if (!steered) native.accepting_steers = false;
-                    native.unlock();
-                    if (steered) continue;
                     return .completed;
                 }
                 const edited = try native.run_batch();

@@ -4301,9 +4301,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         runner.clock.add_untimed(took_ms);
     }
     if (waits) runner.waited_ms += took_ms;
-    if (waits and !result.failed and (result.wait_interrupted or
-        (!result.wait_woke and try has_notice(ev.arena, result.details_json))))
-    {
+    if (waits and !result.failed and try has_notice(ev.arena, result.details_json)) {
         runner.wait_interrupted = true;
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
@@ -4375,13 +4373,6 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         }
         if (payload.kind == .table) return lib.ret1(ev, helpers.text_result(ev, payload.u.t));
         return lib.ret1(ev, payload);
-    }
-    if (waits and result.wait_woke and !wait_for_runs(ev, fields)) {
-        const typed = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json));
-        const text = try value.str_copy(&ev.o, ev.arena, result.text);
-        if (typed.kind != .table) return lib.ret1(ev, text);
-        try value.raw_set_str(&ev.o, ev.arena, typed.u.t, "text", text);
-        return lib.ret1(ev, helpers.text_result(ev, typed.u.t));
     }
     if (native_wait and helper == .wait and !wait_for_runs(ev, fields)) {
         const details = try detail_object(ev.arena, result.details_json);
@@ -4601,8 +4592,6 @@ fn call_wait_tools(
     };
     var rows: std.json.ObjectMap = .empty;
     var notice: ?std.json.Value = null;
-    var woke = false;
-    var interrupted = false;
     const Action = enum { wait, status };
     for (ids) |item| {
         if (item != .string) return eval.throw(ev, form);
@@ -4630,20 +4619,11 @@ fn call_wait_tools(
             const row = if (got.object.get(id)) |row| row else try worker_wait_row(ev, runner, id, got.object, result.text);
             try rows.put(arena, id, row);
             if (notice == null) notice = got.object.get("notice");
-            if (result.wait_woke and !woke) {
-                woke = true;
-                interrupted = result.wait_interrupted;
-                for ([_][]const u8{ "woke", "matched", "status", "events", "remaining_ms" }) |key| {
-                    if (got.object.get(key)) |field| try rows.put(arena, key, field);
-                }
-            }
         }
     }
     if (notice) |note| try rows.put(arena, "notice", note);
     return .{
         .text = "",
-        .wait_woke = woke,
-        .wait_interrupted = interrupted,
         .details_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = rows }, .{}),
     };
 }
