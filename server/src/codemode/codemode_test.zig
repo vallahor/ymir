@@ -639,6 +639,23 @@ test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool
     }
 }
 
+test "codemode: addition of text suggests concatenation" {
+    // no reference test: git grep -n -F 'attempt to add a ' a0301b53d -- '*test*'
+    // lua-causes.md:482 (census-zig.tsv:61):  --summary all > '+''
+    const source = "return ' --summary all > '+''";
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(source, r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(
+        "[script error]\n[string \"codemode\"]:1: attempt to add a 'string' with a 'string'; " ++
+            "use .. to join text\n>    1 | " ++ source,
+        r.result.text,
+    );
+    try r.go("return (2 + 3) .. ('x' .. 'y')", r.opts());
+    try testing.expectEqualStrings("5xy", r.result.text);
+}
+
 test "codemode: a script error and a syntax error quote their line" {
     var r: Run = .init();
     defer r.deinit();
