@@ -5689,7 +5689,7 @@ fn api_type(kind: table.Kind) protocol.SettingType {
         .choice, .model, .file => .string,
         .object, .tools_models, .policy, .test_parsers, .any => .object,
         .paths, .grants, .languages, .hosts => .array,
-        .positive_integer => .integer,
+        .positive_integer, .unsigned_integer => .integer,
         .boolean => .boolean,
     };
 }
