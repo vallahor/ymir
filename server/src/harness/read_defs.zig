@@ -2912,6 +2912,46 @@ test "read defs: symbol= shows the definition's numbered lines" {
         "{\n     9\t        return run(1);\n    10\t    }\n", result.text);
 }
 
+// reference: src/agent_core/code_outline_test.odin:47
+// Classify each point and keep the empty entries in their original positions.
+test "reference code outline answer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.odin",
+        .data = "package a\n\n// helper doubles n.\nhelper :: proc(n: int) -> int {\n" ++
+            "\treturn n * 2\n}\n\nuse :: proc() {\n\tx := helper(3) // helper here\n\t_ = x\n}\n",
+    });
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(testing.io, &root_buffer);
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+    const context: files.Context = .{
+        .io = testing.io,
+        .root = root_buffer[0..length],
+        .finder = trees.finder(),
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const items = "[{\"path\":\"a.odin\",\"line\":4,\"col\":1}," ++
+        "{\"path\":\"a.odin\",\"line\":9,\"col\":7},{\"path\":\"a.odin\",\"line\":9,\"col\":20}," ++
+        "{\"path\":\"a.odin\",\"line\":3,\"col\":4},{\"path\":\"missing.odin\",\"line\":1,\"col\":1}," ++
+        "{\"path\":\"a.odin\",\"line\":99,\"col\":1}]";
+    const result = try @import("code_outline.zig").run(
+        arena_state.allocator(),
+        &context,
+        "{\"items\":" ++ items ++ "}",
+    );
+    try testing.expect(!result.failed);
+    try testing.expectEqualStrings(
+        "[{\"kind\":\"definition\",\"symbol\":\"helper\",\"symbol_kind\":\"function\"," ++
+            "\"first\":4,\"last\":6},{\"kind\":\"call\",\"symbol\":\"use\",\"symbol_kind\":\"function\"," ++
+            "\"first\":8,\"last\":11},{\"kind\":\"comment\",\"symbol\":\"use\",\"symbol_kind\":\"function\"," ++
+            "\"first\":8,\"last\":11},{\"kind\":\"comment\"},{},{}]",
+        result.text,
+    );
+}
+
 test "read defs: a range read names the definition it starts in, a whole read names none" {
     var fixture: Fixture = undefined;
     try fixture.init();
