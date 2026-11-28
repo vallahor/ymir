@@ -5019,7 +5019,8 @@ test "runner coordination: db deadline and steer" {
     };
     const warm = try codemode.run(gpa, arena, tools_catalog, "text(\"warm\")", options);
     try testing.expect(!warm.failed);
-    options.timeout_ms = 1500;
+    // Lesson 106: use a shorter deadline so it stops the query before the per-call work limit.
+    options.timeout_ms = 100;
     const slow = "local n = 0\nwhile true do\n  text(\"call \" .. n)\n" ++
         "  pcall(db, {sql=\"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c " ++
         "WHERE x < 100000000) SELECT count(*) AS n FROM c\"})\n  n = n + 1\nend";
