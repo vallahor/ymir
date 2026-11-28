@@ -4018,6 +4018,155 @@ fn reuse_project(project: *SpecProject) !void {
     try dir.writeFile(io, .{ .sub_path = "run.sh", .data = runner });
 }
 
+const ReuseFixture = struct {
+    tool: []const u8,
+    command: []const u8,
+    format: []const u8 = "lines",
+    pass_output: []const u8,
+    fail_output: []const u8,
+    passed: u32,
+    files: []const [2][]const u8,
+};
+
+fn verify_fixture_reuse(fixture: ReuseFixture) !void {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    const arena = project.arena_state.allocator();
+    const dir = project.tmp.dir;
+    const io = testing.io;
+    project.tool.test_harness = &project.harness;
+    project.harness.test_reuse.configure(io, .on);
+    const path = try testing.environ.getAlloc(arena, "PATH");
+    const checks = try std.json.Stringify.valueAlloc(arena, .{
+        .runners = .{.{ .id = "tests", .run = .{ "sh", "run.sh" }, .format = fixture.format }},
+    }, .{});
+    try dir.writeFile(io, .{ .sub_path = ".ymir/checks.json", .data = checks });
+    try dir.writeFile(io, .{
+        .sub_path = ".gitignore",
+        .data = "runs.log\n.ymir/\nspill/\n.fixture-cache/\n.zig-cache/\n",
+    });
+    for (fixture.files) |file| {
+        try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    const shell_path = try checks_config.shell_quote(arena, path);
+    const pass_output = try checks_config.shell_quote(arena, fixture.pass_output);
+    const fail_output = try checks_config.shell_quote(arena, fixture.fail_output);
+    const runner = try arena.print(
+        "export PATH={s}\necho run >> runs.log\n" ++
+            "if {s} --version >/dev/null 2>&1 || {s} version >/dev/null 2>&1; then\n" ++
+            "  exec {s}\nfi\n" ++
+            "if [ \"$(head -1 a.txt)\" = good ]; then printf '%b\\n' {s}; exit 0; fi\n" ++
+            "printf '%b\\n' {s}; exit 1\n",
+        .{ shell_path, fixture.tool, fixture.tool, fixture.command, pass_output, fail_output },
+    );
+    try dir.writeFile(io, .{ .sub_path = "run.sh", .data = runner });
+
+    const first = try project.run("local r = tests{}; assert(r.ok and r.cached == 0, r.text); " ++
+        "return tostring(r.passed)");
+    _ = try project.run(REUSE_FIXTURE_HIT);
+    try testing.expectEqual(1, try project.runs());
+    try testing.expectEqualStrings(
+        try arena.print("{d}", .{fixture.passed}),
+        SpecProject.value(first),
+    );
+
+    try dir.writeFile(io, .{ .sub_path = "a.txt", .data = "good\nx 3\n" });
+    _ = try project.run("local r = tests{}; assert(r.ok and r.cached == 0, r.text)");
+    try testing.expectEqual(2, try project.runs());
+    try dir.writeFile(io, .{ .sub_path = "a.txt", .data = "bad\nx 1\n" });
+    _ = try project.run("for i = 1, 2 do local r = tests{}; " ++
+        "assert(not r.ok and r.cached == 0 and r.exit_code ~= 0, r.text) end");
+    try testing.expectEqual(4, try project.runs());
+
+    _ = try project.run("tools.edit{path='a.txt', oldText='bad', newText='good'}");
+    project.tool.spec.join(io);
+    try testing.expect(project.tool.spec.running());
+    try testing.expect(try project.wait_runs(5));
+    _ = try project.run("local r = tests{}; assert(r.ok and r.cached == 0, r.text)");
+    try testing.expect(!project.tool.spec.running());
+    try testing.expectEqual(5, try project.runs());
+    _ = try project.run(REUSE_FIXTURE_HIT);
+    try testing.expectEqual(5, try project.runs());
+}
+
+const REUSE_FIXTURE_HIT = "local r = tests{}; assert(r.ok and r.cached == 1, r.text); " ++
+    "assert(string.find(r.text, 'no file changed since.', 1, true), r.text)";
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: Go project" {
+    try verify_fixture_reuse(.{
+        .tool = "go",
+        .command = "env GOENV=off GOTOOLCHAIN=local GOWORK=off GOPROXY=off " ++
+            "GOCACHE=\"$PWD/.fixture-cache/go\" go test -count=1 -v ./...",
+        .format = "gotest",
+        .pass_output = "--- PASS: TestFixture (0s)\nok\tfixture\t0s",
+        .fail_output = "--- FAIL: TestFixture (0s)\nFAIL\tfixture\t0s",
+        .passed = 1,
+        .files = &.{
+            .{ "go.mod", "module fixture\n\ngo 1.20\n" },
+            .{
+                "fixture_test.go",
+                \\package fixture
+                \\import ("os"; "testing")
+                \\func TestFixture(t *testing.T) {
+                \\    data, err := os.ReadFile("a.txt")
+                \\    if err != nil || data[0] != 'g' { t.Fatal("fixture failed") }
+                \\}
+            },
+        },
+    });
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: Zig project" {
+    try verify_fixture_reuse(.{
+        .tool = "zig",
+        .command = "env ZIG_GLOBAL_CACHE_DIR=\"$PWD/.fixture-cache/zig\" " ++
+            "zig build test -j1 --cache-dir .zig-cache --summary all",
+        .pass_output = "Build Summary: 3/3 steps succeeded; 1/1 tests passed",
+        .fail_output = "Build Summary: 1/3 steps succeeded (1 failed); 0/1 tests passed (1 failed)",
+        .passed = 1,
+        .files = &.{
+            .{
+                "build.zig",
+                \\const std = @import("std");
+                \\pub fn build(b: *std.Build) void {
+                \\    const suite = b.addTest(.{ .root_module = b.createModule(.{
+                \\        .root_source_file = b.path("fixture.zig"), .target = b.graph.host,
+                \\    }), .use_llvm = true });
+                \\    b.step("test", "Run tests").dependOn(&b.addRunArtifact(suite).step);
+                \\}
+            },
+            .{
+                "fixture.zig",
+                \\test "fixture" {
+                \\    try @import("std").testing.expectEqual('g', @embedFile("a.txt")[0]);
+                \\}
+            },
+        },
+    });
+}
+
+// no reference test: approved difference, lesson 100
+test "test result reuse: Python project" {
+    try verify_fixture_reuse(.{
+        .tool = "python3",
+        .command = "python3 -B -m unittest -v",
+        .pass_output = "test_fixture ... ok\nRan 1 test in 0.000s\n\nOK",
+        .fail_output = "test_fixture ... FAIL\nRan 1 test in 0.000s\n\nFAILED (failures=1)",
+        .passed = 0,
+        .files = &.{.{
+            "test_fixture.py",
+            \\import unittest
+            \\from pathlib import Path
+            \\class Fixture(unittest.TestCase):
+            \\    def test_fixture(self):
+            \\        self.assertTrue(Path("a.txt").read_text().startswith("good"))
+        }},
+    });
+}
+
 const REUSE_PASS = "local r = tests{packages={'a'}}; assert(r.ok); " ++
     "return table.concat({r.passed, r.ran, r.failed, #r.failures, #r.leaks}, ',')";
 const REUSE_WIDE = "assert(tests{packages={'a','b'}}.ok)";

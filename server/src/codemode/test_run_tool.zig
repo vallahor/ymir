@@ -11,6 +11,7 @@ const catalog_module = @import("catalog.zig");
 const checks_config = @import("checks_config.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const test_report = @import("test_report.zig");
+const test_parsers = @import("test_parsers.zig");
 const test_context = @import("test_context.zig");
 const helpers = @import("helpers.zig");
 const red_green = @import("../workers/red_green.zig");
@@ -177,30 +178,17 @@ fn command(
         try checks_config.shell_quote(arena, log),
         try checks_config.shell_quote(arena, try arena.print("{s}.rc", .{log})),
     });
-    var claimed_run = false;
     if (kind == .tests) {
+        var claim: ?SpecTests.Claim = null;
         if (context.spec) |link| {
-            if (try SpecTests.claim_log(link, arena, key, log, shell)) |claimed| {
-                shell = claimed;
-                claimed_run = true;
-            }
+            claim = try SpecTests.claim_log(link, arena, key, log, shell);
+            if (claim) |claimed| shell = claimed.shell;
             if (link.on) try link.state.set_last(link.gpa, link.io, key, timeout);
         }
-    }
-    if (kind == .tests and !claimed_run) if (context.reuse) |harness| {
-        if (try harness.test_stamp(arena)) |stamp| {
-            const query = try reuse_query(arena, &args);
-            const cache = &harness.test_reuse;
-            const hit = try cache.lookup(arena, context.io, .helper, stamp, query);
-            try cache.expect_log(harness.gpa, context.io, .{
-                .log = TestReuse.key(log),
-                .shell = TestReuse.key(shell),
-                .key = query.key,
-                .stamp = stamp,
-                .hit = hit,
-            });
+        if (context.reuse) |harness| {
+            try expect_log(arena, harness, &args, log, shell, claim);
         }
-    };
+    }
     assert(timeout > 0);
     const answer = "{{\"command\":{s},\"log\":{s},\"timeout\":{d},\"key\":{s}}}";
     return .{ .text = try arena.print(answer, .{
@@ -209,6 +197,31 @@ fn command(
         timeout,
         try quoted(arena, key),
     }) };
+}
+
+fn expect_log(
+    arena: Allocator,
+    harness: *Harness,
+    args: *const ParseArgs,
+    log: []const u8,
+    shell: []const u8,
+    claim: ?SpecTests.Claim,
+) Allocator.Error!void {
+    const reuse = if (claim) |claimed| claimed.reuse else null;
+    if (claim != null and reuse == null) return;
+    const stamp = if (reuse) |proof| proof.stamp else (try harness.test_stamp(arena)) orelse return;
+    const io = harness.context.io;
+    const query = try reuse_query(arena, args);
+    const cache = &harness.test_reuse;
+    try cache.expect_log(harness.gpa, io, .{
+        .log = TestReuse.key(log),
+        .shell = TestReuse.key(shell),
+        .key = query.key,
+        .stamp = stamp,
+        .spec_job = if (reuse) |proof| proof.job else null,
+        // A claim must collect its job's result, not answer from an earlier pass.
+        .hit = if (claim == null) try cache.lookup(arena, io, .helper, stamp, query) else null,
+    });
 }
 
 /// The bytes of a log that parse reads.
@@ -302,9 +315,13 @@ fn parse(
             else => {}, // no report file: the log is the input
         }
     }
-    var report = try lua_parsers.parse(arena, args.parsers, args.format, input, .{
-        .io = context.io,
-    });
+    const format = std.meta.stringToEnum(test_report.Format, args.format);
+    const zig_build = args.kind == .tests and format == .lines and
+        test_parsers.has_zig_build_counts(input);
+    var report = if (zig_build)
+        try test_report.parse(arena, .zig, input)
+    else
+        try lua_parsers.parse(arena, args.parsers, args.format, input, .{ .io = context.io });
     if (timed_out) report.timed_out = true;
     const root = context.root;
     if (args.kind == .headless) try test_context.headless_enrich(arena, context.io, root, &report);
@@ -412,6 +429,7 @@ fn save_pass(
     const harness = context.reuse.?;
     const query = try reuse_query(arena, args);
     if (!std.mem.eql(u8, &query.key, &pending.key)) return;
+    if (pending.spec_job) |job| harness.settle_test_job(job, context.stop orelse SpecTests.never());
     const after = (try harness.test_stamp(arena)) orelse return;
     if (!std.meta.eql(pending.stamp, after)) return;
     var display = report;

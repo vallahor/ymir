@@ -21,6 +21,8 @@ const Allocator = std.mem.Allocator;
 const catalog_module = @import("catalog.zig");
 const checks_config = @import("checks_config.zig");
 const tree_print = @import("../agent/tree_print.zig");
+const TestReuse = @import("../harness/TestReuse.zig");
+const bash = @import("../harness/bash.zig");
 
 /// The edited paths a script keeps for the prediction.
 pub const EDITS_MAX = 64;
@@ -48,6 +50,7 @@ key: []u8 = &.{},
 log: []u8 = &.{},
 /// The tree's print at the start.
 print: tree_print.Print = .{},
+reuse_stamp: ?TestReuse.Stamp = null,
 /// The runner command of the session's last tests{} and its time limit (owned; "" none).
 last: []u8 = &.{},
 last_timeout_s: i64 = 0,
@@ -89,6 +92,7 @@ pub const Started = struct {
     key: []const u8,
     log: []const u8,
     print: tree_print.Print,
+    reuse_stamp: ?TestReuse.Stamp = null,
 };
 
 /// Whether the environment turns the speculation off.
@@ -165,7 +169,7 @@ pub fn note_call(
     switch (kind) {
         .bash => switch (purpose) {
             .tool, .test_runner => try discard(link, arena),
-            .git_query, .refs_scan => {},
+            .spec_test, .git_query, .refs_scan => {},
         },
         .edit, .write => {
             if (!link.on) return;
@@ -234,6 +238,7 @@ pub fn started(spec: *SpecTests, gpa: Allocator, run: Started) Allocator.Error!v
     spec.key = key;
     spec.log = log;
     spec.print = run.print;
+    spec.reuse_stamp = run.reuse_stamp;
 }
 
 /// Whether a run is kept: with the lock, or after every thread of the session ended.
@@ -273,10 +278,10 @@ pub fn claim_log(
     key: []const u8,
     log: []const u8,
     direct: []const u8,
-) Allocator.Error!?[]const u8 {
+) Allocator.Error!?Claim {
     const taken = (try take(link, arena, key)) orelse return null;
     const rc = try checks_config.shell_quote(arena, try arena.print("{s}.rc", .{taken.log}));
-    return try arena.print(
+    const shell = try arena.print(
         "while [ ! -f {s} ] && kill -0 {d} 2>/dev/null; do sleep 0.05; done; " ++
             "if [ -f {s} ]; then cp {s} {s} && cp {s} {s}; else {s}; fi",
         .{
@@ -290,10 +295,18 @@ pub fn claim_log(
             direct,
         },
     );
+    return .{ .shell = shell, .reuse = taken.reuse };
 }
 
+pub const Claim = struct {
+    shell: []const u8,
+    reuse: ?ReuseProof,
+};
+
+const ReuseProof = struct { stamp: TestReuse.Stamp, job: u32 };
+
 /// A claimed speculative run: its shell's pid and its log (in the claim's arena).
-const Taken = struct { pid: i32, log: []const u8 };
+const Taken = struct { pid: i32, log: []const u8, reuse: ?ReuseProof };
 
 /// The speculative run of `command` on this tree, which the state then forgets (its job ends by
 /// itself). Null: none, or it ended with no exit file; any other run ends.
@@ -330,7 +343,15 @@ fn take(link: Link, arena: Allocator, command: []const u8) Allocator.Error!?Take
         try drop_locked(link, arena);
         return null;
     }
-    const taken: Taken = .{ .pid = spec.pid, .log = try arena.dupe(u8, spec.log) };
+    const number = bash.job_number_of(spec.job[0..spec.job_len]);
+    const taken: Taken = .{
+        .pid = spec.pid,
+        .log = try arena.dupe(u8, spec.log),
+        .reuse = if (spec.reuse_stamp) |stamp| if (number) |job| .{
+            .stamp = stamp,
+            .job = job,
+        } else null else null,
+    };
     spec.forget(link.gpa); // claimed: its job ends by itself
     return taken;
 }
@@ -399,6 +420,7 @@ fn forget(spec: *SpecTests, gpa: Allocator) void {
     spec.job_len = 0;
     spec.pid = 0;
     spec.print = .{};
+    spec.reuse_stamp = null;
 }
 
 /// Frees the state; the caller joined the thread and ended the job.
