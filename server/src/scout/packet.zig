@@ -344,34 +344,40 @@ pub fn display_packet(
     if (aliases.roots.len == 0 and !aliases.absolute) return packet.*;
     var shown = packet.*;
     shown.queries = try packet.queries.clone(arena);
-    for (shown.queries.items) |*query| {
-        query.groups = try query.groups.clone(arena);
-        for (query.groups.items) |*group| {
-            group.path = try aliases.path(arena, group.path);
-            group.symbols = try group.symbols.clone(arena);
-            for (group.symbols.items) |*symbol| symbol.path = try aliases.path(arena, symbol.path);
-            group.ranges = try group.ranges.clone(arena);
-            for (group.ranges.items) |*range| range.path = try aliases.path(arena, range.path);
-        }
-        query.focus = try aliases.path(arena, query.focus);
-        query.rest = try query.rest.clone(arena);
-        query.tests = try query.tests.clone(arena);
-        for ([_][]Rest{ query.rest.items, query.tests.items }) |rows| {
-            for (rows) |*row| {
-                if (!std.mem.eql(u8, row.path, "…")) row.path = try aliases.path(arena, row.path);
-            }
-        }
-        query.unsearched = try query.unsearched.clone(arena);
-        for (query.unsearched.items) |*row| {
-            if (!std.mem.eql(u8, row.path, "…")) row.path = try aliases.path(arena, row.path);
-        }
-    }
+    for (shown.queries.items) |*query| try display_query(arena, query, aliases);
     if (shown.retention == .available) {
         const retained = try arena.dupe(RetainedTarget, shown.retention.available.targets);
         for (retained) |*target| target.path = try aliases.path(arena, target.path);
         shown.retention.available.targets = retained;
     }
     return shown;
+}
+
+fn display_query(
+    arena: Allocator,
+    query: *QueryResult,
+    aliases: PathAliases,
+) Allocator.Error!void {
+    query.groups = try query.groups.clone(arena);
+    for (query.groups.items) |*group| {
+        group.path = try aliases.path(arena, group.path);
+        group.symbols = try group.symbols.clone(arena);
+        for (group.symbols.items) |*symbol| symbol.path = try aliases.path(arena, symbol.path);
+        group.ranges = try group.ranges.clone(arena);
+        for (group.ranges.items) |*range| range.path = try aliases.path(arena, range.path);
+    }
+    query.focus = try aliases.path(arena, query.focus);
+    query.rest = try query.rest.clone(arena);
+    query.tests = try query.tests.clone(arena);
+    for ([_][]Rest{ query.rest.items, query.tests.items }) |rows| {
+        for (rows) |*row| {
+            if (!std.mem.eql(u8, row.path, "…")) row.path = try aliases.path(arena, row.path);
+        }
+    }
+    query.unsearched = try query.unsearched.clone(arena);
+    for (query.unsearched.items) |*row| {
+        if (!std.mem.eql(u8, row.path, "…")) row.path = try aliases.path(arena, row.path);
+    }
 }
 
 const SymbolOut = struct {
@@ -446,62 +452,72 @@ pub fn details(
     recall: ?[]const u8,
 ) Allocator.Error![]const u8 {
     const queries = try arena.alloc(QueryOut, packet.queries.items.len);
-    for (packet.queries.items, queries) |q, *out| {
-        // Only orient and files name a group's kind and language.
-        const typed = q.op == .orient or q.op == .files;
-        const groups = try arena.alloc(GroupOut, q.groups.items.len);
-        for (q.groups.items, groups) |g, *group_out| {
-            const language = if (g.language) |l| @tagName(l) else "";
-            group_out.* = .{
-                .path = g.path,
-                .kind = if (typed) @tagName(g.kind) else "",
-                .language = if (typed) language else "",
-                .symbols = try symbols_out(arena, g.symbols.items),
-                .ranges = try ranges_out(arena, g.ranges.items, .with_text),
-            };
-        }
-        out.* = .{
-            .id = q.id,
-            .op = @tagName(q.op),
-            .status = @tagName(q.status),
-            .coverage = try q.coverage_text(arena),
-            .groups = groups,
-            .more = q.more,
-            .next = q.next,
-            .partial = q.partial,
-            .stop = non_empty(try q.stop.text(arena)),
-            .searched = q.searched,
-            .note = non_empty(q.note.message()),
-            .hits = q.hits,
-            .hit_files = q.hit_files,
-            .rest = rows_or_null(Rest, q.rest.items),
-            .tests = rows_or_null(Rest, q.tests.items),
-            .focus = non_empty(q.focus),
-            .unsearched = rows_or_null(Unsearched, q.unsearched.items),
-        };
-    }
+    for (packet.queries.items, queries) |q, *out| out.* = try query_out(arena, q);
     const collection = try collect(arena, packet);
     var out: std.Io.Writer.Allocating = .init(arena);
     var json: std.json.Stringify = .{
         .writer = &out.writer,
-        .options = .{ .emit_null_optional_fields = false },
+        .options = JSON_OPTIONS,
     };
     write_details(&json, packet, queries, collection, recall) catch return error.OutOfMemory;
     return out.written();
+}
+
+fn query_out(arena: Allocator, q: QueryResult) Allocator.Error!QueryOut {
+    const groups = try arena.alloc(GroupOut, q.groups.items.len);
+    for (q.groups.items, groups) |g, *out| {
+        out.* = group_shell(g, q.op);
+        out.symbols = try symbols_out(arena, g.symbols.items);
+        out.ranges = try ranges_out(arena, g.ranges.items, .with_text);
+    }
+    return .{
+        .id = q.id,
+        .op = @tagName(q.op),
+        .status = @tagName(q.status),
+        .coverage = try q.coverage_text(arena),
+        .groups = groups,
+        .more = q.more,
+        .next = q.next,
+        .partial = q.partial,
+        .stop = non_empty(try q.stop.text(arena)),
+        .searched = q.searched,
+        .note = non_empty(q.note.message()),
+        .hits = q.hits,
+        .hit_files = q.hit_files,
+        .rest = rows_or_null(Rest, q.rest.items),
+        .tests = rows_or_null(Rest, q.tests.items),
+        .focus = non_empty(q.focus),
+        .unsearched = rows_or_null(Unsearched, q.unsearched.items),
+    };
+}
+
+fn group_shell(g: Group, op: Op) GroupOut {
+    const typed = op == .orient or op == .files;
+    return .{
+        .path = g.path,
+        .kind = if (typed) @tagName(g.kind) else "",
+        .language = if (g.language) |lang| if (typed) @tagName(lang) else "" else "",
+        .symbols = &.{},
+        .ranges = &.{},
+    };
 }
 
 const RangeText = enum { with_text, identity };
 
 fn symbols_out(arena: Allocator, symbols: []const Symbol) Allocator.Error![]const SymbolOut {
     const out = try arena.alloc(SymbolOut, symbols.len);
-    for (symbols, out) |s, *o| o.* = .{
+    for (symbols, out) |s, *o| o.* = symbol_out(s);
+    return out;
+}
+
+fn symbol_out(s: Symbol) SymbolOut {
+    return .{
         .path = s.path,
         .name = s.name,
         .kind = @tagName(s.kind),
         .first = s.first,
         .last = s.last,
     };
-    return out;
 }
 
 fn ranges_out(
@@ -510,21 +526,83 @@ fn ranges_out(
     form: RangeText,
 ) Allocator.Error![]const RangeOut {
     const out = try arena.alloc(RangeOut, ranges.len);
-    for (ranges, out) |r, *o| o.* = .{
+    for (ranges, out) |r, *o| o.* = range_out(r, form);
+    return out;
+}
+
+fn range_out(r: Range, form: RangeText) RangeOut {
+    return .{
         .path = r.path,
         .name = r.name,
         .first = r.first,
         .last = r.last,
-        .text = switch (form) {
-            .with_text => non_empty(r.text),
-            .identity => null,
-        },
-        .def = switch (form) {
-            .with_text => non_empty(r.def),
-            .identity => null,
-        },
+        .text = if (form == .with_text) non_empty(r.text) else null,
+        .def = if (form == .with_text) non_empty(r.def) else null,
     };
-    return out;
+}
+
+const JSON_OPTIONS: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+
+/// Count the wire bytes before collection and retention fill the other half of the packet.
+pub fn empty_packet_bytes() usize {
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    var json: std.json.Stringify = .{ .writer = &sink.writer, .options = JSON_OPTIONS };
+    const packet: Packet = .{ .retention = .{ .unavailable = "unavailable" } };
+    write_details(&json, &packet, &.{}, .{
+        .paths = &.{},
+        .symbols = &.{},
+        .ranges = &.{},
+    }, null) catch unreachable;
+    return @intCast(sink.fullCount());
+}
+
+pub const FitItem = union(enum) {
+    query: QueryResult,
+    group: struct { group: Group, op: Op },
+    symbol: Symbol,
+    range: Range,
+    rest: Rest,
+    unsearched: Unsearched,
+};
+
+/// The same JSON shape as the reply, including path escapes and the separator for one row.
+pub fn fit_item_bytes(
+    scratch: Allocator,
+    checkout: []const u8,
+    item: FitItem,
+) Allocator.Error!usize {
+    const aliases: PathAliases = .{ .checkout = checkout, .roots = &.{}, .absolute = true };
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    const writer = &sink.writer;
+    switch (item) {
+        .query => |value| {
+            var row = value;
+            try display_query(scratch, &row, aliases);
+            const out = try query_out(scratch, row);
+            std.json.Stringify.value(out, JSON_OPTIONS, writer) catch unreachable;
+        },
+        .group => |value| {
+            var out = group_shell(value.group, value.op);
+            out.path = try aliases.path(scratch, out.path);
+            std.json.Stringify.value(out, JSON_OPTIONS, writer) catch unreachable;
+        },
+        .symbol => |value| {
+            var out = symbol_out(value);
+            out.path = try aliases.path(scratch, out.path);
+            std.json.Stringify.value(out, JSON_OPTIONS, writer) catch unreachable;
+        },
+        .range => |value| {
+            var out = range_out(value, .with_text);
+            out.path = try aliases.path(scratch, out.path);
+            std.json.Stringify.value(out, JSON_OPTIONS, writer) catch unreachable;
+        },
+        inline .rest, .unsearched => |value| {
+            var out = value;
+            if (!std.mem.eql(u8, out.path, "…")) out.path = try aliases.path(scratch, out.path);
+            std.json.Stringify.value(out, JSON_OPTIONS, writer) catch unreachable;
+        },
+    }
+    return @as(usize, @intCast(sink.fullCount())) + 1;
 }
 
 fn range_less(_: void, a: Range, b: Range) bool {

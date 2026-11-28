@@ -485,46 +485,70 @@ test "reference scout: load source first and name unread roots" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
+    const io = testing.io;
+    var checkout = testing.tmpDir(.{});
+    defer checkout.cleanup();
     const code = "package a\nmarker :: 1\n";
     const files = [_]File{
         .{ .path = "docs/a.md", .data = "# marker\n" },
         .{ .path = "src/a.odin", .data = code },
         .{ .path = "tools/t.txt", .data = "marker\n" },
     };
-    const shown = try run(
-        arena,
-        &files,
-        "{\"path\":\".\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\",\"pattern" ++
-            "\":\"marker\"}]}",
-        .{ .source_bytes_max = code.len + 1 },
-    );
-    try testing.expectEqual(1, shown.result.packet.queries.items.len);
-    const hits = shown.result.packet.queries.items[0];
-    try testing.expectEqual(1, hits.groups.items.len);
-    try expect_text("src/a.odin", hits.groups.items[0].path);
-    try testing.expect(hits.partial);
-    try expect_contains(try hits.stop.text(arena), "source size bound");
-    try expect_text("src", hits.focus);
-    try testing.expectEqual(2, hits.unsearched.items.len);
-    try expect_text("docs", hits.unsearched.items[0].path);
-    try testing.expectEqual(1, hits.unsearched.items[0].files);
-    try expect_text("tools", hits.unsearched.items[1].path);
-    try testing.expectEqual(1, hits.unsearched.items[1].files);
-    try expect_contains(shown.text, "unlisted matches may exist. Not searched: " ++
+    for (&files) |file| {
+        const dir = std.fs.path.dirname(file.path) orelse return error.TestUnexpectedResult;
+        try checkout.dir.createDirPath(io, dir);
+        try checkout.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    }
+    const root = try checkout.dir.realPathFileAlloc(io, ".", arena);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = checkout.dir };
+    var tree = disk.tree();
+    tree.checkout = root;
+    var finder: TreeFinder = .{ .io = io };
+    defer finder.deinit();
+    var scout: tool.Scout = .{
+        .io = io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+        .bounds = .{ .source_bytes_max = code.len + 1 },
+    };
+    const occurrence = "\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\"," ++
+        "\"pattern\":\"marker\"}]}";
+    const shown = try reference_scout(&scout, arena, "{\"path\":\".\"," ++ occurrence);
+    try expect_contains(shown, "unlisted matches may exist. Not searched: " ++
         "docs/ (1 file), tools/ (1). Next: " ++
         "tools.scout{path=\"docs\",queries={{id=\"h\",op=\"occurrences\",pattern=\"marker\"}}}\n");
-    try expect_absent(shown.text, "grep");
-    try expect_absent(shown.text, "Partial:");
-    var fixture: Fixture = undefined;
-    fixture.init(&files);
-    defer fixture.deinit();
-    fixture.scout.store = null;
-    const ran = try reference_scout(
-        &fixture.scout,
-        arena,
-        "{\"path\":\"src\",\"queries\":[" ++
-            "{\"id\":\"h\",\"op\":\"occurrences\",\"pattern\":\"marker\"}]}",
-    );
+    try expect_absent(shown, "grep");
+    try expect_absent(shown, "Partial:");
+
+    const Packet = struct {
+        queries: []const struct {
+            groups: []const struct { path: []const u8 },
+            partial: bool,
+            stop: []const u8,
+            focus: []const u8,
+            unsearched: []const struct { path: []const u8, files: u32 },
+        },
+    };
+    const json_request = "{\"json\":true,\"path\":\".\"," ++ occurrence;
+    const encoded = try reference_scout(&scout, arena, json_request);
+    const receipt = try std.json.parseFromSliceLeaky(Packet, arena, encoded, .{
+        .ignore_unknown_fields = true,
+    });
+    try testing.expectEqual(1, receipt.queries.len);
+    const hits = receipt.queries[0];
+    try testing.expectEqual(1, hits.groups.len);
+    try testing.expect(std.mem.endsWith(u8, hits.groups[0].path, "src/a.odin"));
+    try testing.expect(hits.partial);
+    try expect_contains(hits.stop, "source size bound");
+    try expect_text(try std.fs.path.join(arena, &.{ root, "src" }), hits.focus);
+    try testing.expectEqual(2, hits.unsearched.len);
+    for ([_][]const u8{ "docs", "tools" }, hits.unsearched) |name, unsearched| {
+        try expect_text(try std.fs.path.join(arena, &.{ root, name }), unsearched.path);
+        try testing.expectEqual(1, unsearched.files);
+    }
+    const ran = try reference_scout(&scout, arena, "{\"path\":\"src\"," ++ occurrence);
     try expect_contains(ran, "2,marker,marker :: 1");
 }
 
@@ -3732,4 +3756,189 @@ test "scout reference: orientation, targeted read and watch stop" {
         try testing.expect(missing.failed);
         try expect_contains(missing.text, "non-symlink");
     }
+}
+
+// reference: src/harness/scout_query_test.odin:9
+test "scout reference: composed query" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = &.{File{
+        .path = "src/fixture.odin",
+        .data = "package fixture\nalpha :: proc() {\n marker := 11\n _ = marker\n}\n" ++
+            @as([80]u8, @splat('\n')) ++ "omega :: proc() {\n marker := 29\n _ = marker\n}\n",
+    }};
+    var fixture: Fixture = undefined;
+    fixture.init(files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const request = "{\"json\":true,\"path\":\"src\",\"queries\":[" ++
+        "{\"id\":\"map\",\"op\":\"orient\"}," ++
+        "{\"id\":\"a\",\"op\":\"symbols\",\"symbol\":\"alpha\"}," ++
+        "{\"id\":\"body\",\"op\":\"body\",\"from\":\"a\"}," ++
+        "{\"id\":\"z\",\"op\":\"body\",\"symbol\":\"omega\"}," ++
+        "{\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"marker\"}],\"view\":\"full\"}";
+    const reply = try fixture.scout.call(arena, request, false);
+    try testing.expect(!reply.failed);
+    const packet = try decode_packet(arena, reply.text);
+    const queries = try elements(try packet_field(packet, "queries"));
+    try testing.expectEqual(5, queries.len);
+    const expected = [_][]const u8{
+        "marker := 11", "marker := 29", "\"coverage\":\"text", "\"retention\"",
+    };
+    for (expected) |s|
+        try expect_contains(reply.text, s);
+    try testing.expectEqual(2, (try elements(try packet_field(
+        try packet_field(packet, "collection"),
+        "ranges",
+    ))).len);
+    const indices = [_]usize{ 2, 3 };
+    const markers = [_][]const u8{ "marker := 11", "marker := 29" };
+    for (indices, [_]i64{ 2, 86 }, [_]i64{ 5, 89 }, markers) |index, first, last, marker| {
+        const groups = try elements(try packet_field(try item_at(queries, index), "groups"));
+        const ranges = try elements(try packet_field(try item_at(groups, 0), "ranges"));
+        const span = try item_at(ranges, 0);
+        try testing.expectEqual(Value{ .integer = first }, try packet_field(span, "first"));
+        try testing.expectEqual(Value{ .integer = last }, try packet_field(span, "last"));
+        const source = try packet_field(span, "text");
+        try testing.expect(source == .string);
+        try expect_contains(source.string, marker);
+    }
+}
+
+// reference: src/harness/scout_query_fit_test.odin:25
+test "scout reference: listings page to fit" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const long = &@as([60]u8, @splat('n'));
+    const paths_max = 200;
+    const library_max = 20;
+    var files: [paths_max + library_max]File = undefined;
+    const paths = files[0..paths_max];
+    for (paths, 0..) |*file, i| file.* = .{
+        .path = try arena.print("src/{s}_{d:0>3}.odin", .{ long, i }),
+        .data = "package fixture\n",
+    };
+    for (files[paths_max..], 0..) |*file, i| {
+        var source: std.Io.Writer.Allocating = .init(arena);
+        try source.writer.writeAll("package fixture\n");
+        for (0..10) |k| {
+            try source.writer.print("{s}_{d:0>2}_{d} :: proc() {{}}\n", .{ long, i, k });
+        }
+        file.* = .{ .path = try arena.print("lib/f_{d:0>2}.odin", .{i}), .data = source.written() };
+    }
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const first_request = "{\"json\":true,\"path\":\"src\"," ++
+        "\"queries\":[{\"id\":\"f\",\"op\":\"files\"}]}";
+    for ([_][]const u8{
+        first_request,
+        "{\"json\":true,\"path\":\"src\",\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}]}",
+        "{\"json\":true,\"path\":\"lib\",\"queries\":[{\"id\":\"s\",\"op\":\"symbols\"}]}",
+    }) |request| {
+        const reply = try fixture.scout.call(arena, request, false);
+        if (reply.failed) std.debug.print("Scout request: {s}\n{s}\n", .{ request, reply.text });
+        try testing.expect(!reply.failed);
+        try testing.expect(reply.text.len <= query.PACKET_BYTES_MAX);
+        try expect_fit_page(try fit_page(arena, reply.text, 0));
+    }
+    const first = try fixture.scout.call(arena, first_request, false);
+    const rows = (try fit_page(arena, first.text, 0)).rows;
+    try testing.expect(rows > 0 and rows < paths.len);
+    const second = try fixture.scout.call(arena, try arena.print(
+        "{{\"json\":true,\"path\":\"src\"," ++
+            "\"queries\":[{{\"id\":\"f\",\"op\":\"files\",\"offset\":{d}}}]}}",
+        .{rows},
+    ), false);
+    try expect_contains(second.text, paths[rows].path[4..]);
+    try testing.expect(!has_text(second.text, paths[rows - 1].path[4..]));
+}
+// reference: src/harness/scout_render_test.odin:78
+test "scout reference: render the symbol screenshot" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const checkout = "/Users/vallahor/projects/odin/ymir/.ymir/local/worktrees/yw_5d305c09e8fdf3c8";
+    const native_path = checkout ++ "/src/codemode/lua_precheck.odin";
+    const result_id = "scout:d1966f4c-0297-43ae-83d2-10d096dac06e:1";
+    const target_id = result_id ++ ":t1";
+    const screenshot = "{\"queries\":[{\"id\":\"run\",\"op\":\"symbols\"," ++
+        "\"status\":\"no_match\",\"partial\":false,\"groups\":[]}," ++
+        "{\"id\":\"precheck\",\"op\":\"symbols\",\"status\":\"ok\",\"partial\":false," ++
+        "\"groups\":[{\"path\":\"" ++ native_path ++ "\",\"symbols\":[{\"path\":\"" ++
+        native_path ++ "\",\"kind\":\"function\",\"name\":\"lua_precheck\"," ++
+        "\"first\":463,\"last\":584}]}]}]," ++
+        "\"retention\":{\"status\":\"available\",\"result_id\":\"" ++ result_id ++
+        "\",\"targets\":[{\"id\":\"" ++ target_id ++ "\",\"path\":\"" ++ native_path ++
+        "\",\"name\":\"lua_precheck\",\"first\":463,\"last\":584,\"body\":\"omitted\"}]}," ++
+        "\"usage\":{\"harness_io_bytes\":79816,\"semantic_io_reserved_bytes\":1441802," ++
+        "\"metadata_entries\":0,\"semantic_calls\":0}}";
+    const FixturePacket = struct {
+        queries: [2]struct {
+            id: []const u8,
+            op: packet_module.Op,
+            status: packet_module.Status,
+            partial: bool,
+            groups: []const struct { path: []const u8, symbols: [1]packet_module.Symbol },
+        },
+        retention: struct {
+            status: enum { available },
+            result_id: []const u8,
+            targets: [1]struct {
+                id: []const u8,
+                path: []const u8,
+                name: []const u8,
+                first: u32,
+                last: u32,
+                body: enum { omitted },
+            },
+        },
+        usage: packet_module.Usage,
+    };
+    const input = try std.json.parseFromSliceLeaky(FixturePacket, arena, screenshot, .{
+        .ignore_unknown_fields = true,
+    });
+    var packet: packet_module.Packet = .{ .usage = input.usage };
+    // Scout's typed renderer receives paths in the scan namespace, not absolute wire paths.
+    for (input.queries) |row| {
+        var result: packet_module.QueryResult = .{
+            .id = row.id,
+            .op = row.op,
+            .status = row.status,
+            .partial = row.partial,
+        };
+        for (row.groups) |entry| {
+            const path = tree_module.relative(checkout, entry.path) orelse entry.path;
+            const group = try result.group(arena, path);
+            var symbol = entry.symbols[0];
+            symbol.path = tree_module.relative(checkout, symbol.path) orelse symbol.path;
+            try group.symbols.append(arena, symbol);
+        }
+        try packet.queries.append(arena, result);
+    }
+    const target = input.retention.targets[0];
+    packet.retention = .{ .available = .{
+        .result_id = input.retention.result_id,
+        .targets = &.{.{
+            .id = target.id,
+            .path = tree_module.relative(checkout, target.path) orelse target.path,
+            .name = target.name,
+            .first = target.first,
+            .last = target.last,
+            .version = 0,
+            .body = switch (target.body) {
+                .omitted => .@"omitted; expand body",
+            },
+        }},
+    } };
+    const actual = try render.render(arena, &packet, .null);
+    const expected = "run (symbols): no_match\nprecheck (symbols): ok\n" ++
+        "  \"src/codemode/lua_precheck.odin\"[1]{lines,kind,name,target}:\n" ++
+        "    463-584,function,lua_precheck,t1\n" ++
+        "  body: tools.scout{path=\".\",expand={result_id=\"" ++ result_id ++
+        "\",targets={\"" ++ target_id ++ "\"},op=\"body\"},view=\"full\"}\n";
+    try testing.expectEqualStrings(expected, actual);
 }

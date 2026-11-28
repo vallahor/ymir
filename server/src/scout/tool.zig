@@ -419,6 +419,7 @@ pub const Scout = struct {
             .packet => |made| made,
             .failure => |reason| return .{ .failure = reason },
         };
+        result.packet.retention = .{ .unavailable = "unavailable" };
         if (scout.store) |store| {
             try retention.retain(
                 store,
