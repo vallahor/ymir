@@ -3664,6 +3664,66 @@ test "scout tool: recall keeps its text after the retained target expires" {
     try testing.expect(std.mem.find(u8, clone.written(), "Expired: handle " ++ handle) != null);
 }
 
+// reference: src/harness/scout_evidence_test.odin:131-155
+test "reference scout: expired handles survive in recall and clone" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{.{
+        .path = "src/a.odin",
+        .data = "package a\nalpha :: proc() -> int {return 7}\n",
+    }};
+    var sender: Fixture = undefined;
+    sender.init(&files);
+    defer sender.deinit();
+    sender.scout.session = "evidence";
+    const first = try sender.scout.call(arena,
+        \\{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"alpha"}]}
+    , false);
+    try testing.expect(!first.failed);
+    try testing.expectStringStartsWith(first.text, "Evidence ");
+    const end = std.mem.find(u8, first.text, " (") orelse return error.MissingRecallId;
+    const id = first.text["Evidence ".len..end];
+    try testing.expect(id.len != 0);
+    try expect_contains(first.text, "expand={result_id=\"scout:");
+    try expect_absent(first.text, "result_id: ");
+    const args = try arena.print("{{\"recall\":{f}}}", .{std.json.fmt(id, .{})});
+    const live = try sender.scout.call(arena, args, false);
+    try testing.expect(!live.failed);
+    try expect_absent(live.text, "Expired");
+
+    var aged = false;
+    for (&sender.store.slots) |*slot| {
+        if (!slot.used) continue;
+        if (!std.mem.eql(u8, slot.record.short, id)) continue;
+        slot.record.at_ms -= 16 * 60 * 1000;
+        aged = true;
+        break;
+    }
+    try testing.expect(aged);
+    const rerun = "rerun for live ones: " ++
+        "tools.scout{path=\"src\",queries={{id=\"s\",op=\"symbols\",symbol=\"alpha\"}}}";
+    const old = try sender.scout.call(arena, args, false);
+    try testing.expect(!old.failed);
+    try expect_contains(old.text, "Expired: ");
+    try expect_contains(old.text, rerun);
+
+    const handoff = @import("../workers/start_scout.zig");
+    const selection = try arena.print("[{{\"clone\":{f}}}]", .{std.json.fmt(id, .{})});
+    const seeds = try decode_packet(arena, selection);
+    const seed = try handoff.prepare(arena, .{ .scout = &sender.scout, .gate = .none }, seeds, null);
+    try testing.expect(!seed.failed);
+    var worker: Fixture = undefined;
+    worker.init(&files);
+    defer worker.deinit();
+    worker.store.tag = "cd".*;
+    worker.scout.session = "worker";
+    const result = try handoff.receive(arena, .{ .scout = &worker.scout, .gate = .none }, seed.text);
+    try expect_contains(result, "clone of parent");
+    try expect_contains(result, "Expired: ");
+    try expect_contains(result, rerun);
+}
+
 test "scout tool: recall checks access beyond the hash limit" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
