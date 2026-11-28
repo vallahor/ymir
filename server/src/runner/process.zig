@@ -13842,6 +13842,10 @@ test "runner process: a launch folder away for one request loads its tree again 
     try testing.expectEqual(0, TestSpawns.count);
 }
 
+test {
+    _ = @import("handoff_composition_test.zig");
+}
+
 const HandoffProcess = struct {
     pub const init_models = Models.init;
     pub const deinit_models = Models.deinit;
