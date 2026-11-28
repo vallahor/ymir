@@ -529,7 +529,7 @@ pub const Options = struct {
     hook_request: ?*HookRequest = null,
     mode: Mode = .normal,
     connect_timeout_ms: u32 = CONNECT_TIMEOUT_MS,
-    /// The first-byte and total limits of each attempt.
+    /// The first-byte, idle and total limits of each attempt.
     timeouts: Timeouts = .{},
     /// The clocks of the retry series and of a usage limit's reset; null: the system's.
     clock: ?Clock = null,
@@ -1150,6 +1150,7 @@ fn attempt(
             else => transport_failure(arena, .receive, err, .{}),
         };
     };
+    watch.progress(io);
     watch.answered.set(io);
     if (outcome.head_ns == 0) outcome.head_ns = elapsed(io, start);
     const status: u16 = @backingInt(response.head.status);
@@ -1179,6 +1180,7 @@ fn attempt(
                     break;
                 },
             };
+            watch.progress(io);
             scanned += chunk.len;
             if (scanned > recover.ERROR_SCAN_BYTES_MAX) {
                 fits = false;
@@ -1227,6 +1229,7 @@ fn attempt(
                 return transport_failure(arena, .read, cause, .{});
             },
         };
+        watch.progress(io);
         if (outcome.first_frame_ns == 0) outcome.first_frame_ns = @max(1, elapsed(io, start));
         received += chunk.len;
         try parser.push(chunk);
@@ -1263,6 +1266,8 @@ pub const Timeouts = struct {
     first_byte_ms: u32 = FIRST_BYTE_MS,
     /// From the attempt's start to the end of the answer.
     total_ms: u32 = TOTAL_MS,
+    /// From the head or the last body chunk to the next body chunk.
+    idle_ms: u32 = 120_000,
 };
 
 /// The time limits of one attempt, kept by a watch task. The attempt sets `sent` when the
@@ -1277,11 +1282,17 @@ const Watch = struct {
     sent: std.Io.Event = .unset,
     answered: std.Io.Event = .unset,
     ended: std.Io.Event = .unset,
+    /// Nanoseconds from `start` to the head or the last body chunk.
+    last_progress_ns: std.atomic.Value(u64) = .init(0),
     limit: std.atomic.Value(Limit) = .init(.none),
     /// Milliseconds from the attempt's start to the cut.
     fired_ms: u64 = 0,
 
-    const Limit = enum(u8) { none, first_byte, total };
+    const Limit = enum(u8) { none, first_byte, idle, total };
+
+    fn progress(watch: *Watch, io: std.Io) void {
+        watch.last_progress_ns.store(elapsed(io, watch.start), .monotonic);
+    }
 
     fn fired(watch: *const Watch) Limit {
         return watch.limit.load(.acquire);
@@ -1297,8 +1308,19 @@ const Watch = struct {
         const head_at = if (first_first) first_at else total_at;
         if (!watch.wait_until(io, &watch.answered, head_at))
             return watch.fire(io, if (first_first) .first_byte else .total);
-        if (watch.ended.isSet()) return;
-        if (!watch.wait_until(io, &watch.ended, total_at)) return watch.fire(io, .total);
+        // The total deadline bounds every wait. A chunk only stores a timestamp; the
+        // watch checks it again when the old idle deadline passes.
+        const idle_duration: std.Io.Duration = .fromMilliseconds(watch.timeouts.idle_ms);
+        while (!watch.ended.isSet()) {
+            const last = watch.last_progress_ns.load(.monotonic);
+            const last_at = watch.start.addDuration(.fromNanoseconds(last));
+            const idle_at = last_at.addDuration(idle_duration);
+            const idle_first = idle_at.nanoseconds < total_at.nanoseconds;
+            const body_at = if (idle_first) idle_at else total_at;
+            if (watch.wait_until(io, &watch.ended, body_at)) return;
+            if (!idle_first) return watch.fire(io, .total);
+            if (last == watch.last_progress_ns.load(.monotonic)) return watch.fire(io, .idle);
+        }
     }
 
     /// False: `at` passed before the event. A canceled task counts as set: it cuts nothing.
@@ -1326,7 +1348,7 @@ const Watch = struct {
     }
 
     /// libcurl's words for the limit that passed: the reference's own text for the first
-    /// byte, CURLE_OPERATION_TIMEDOUT's for the total.
+    /// byte, CURLE_OPERATION_TIMEDOUT's for the idle and total limits.
     fn failure(
         watch: *const Watch,
         arena: std.mem.Allocator,
@@ -1339,6 +1361,11 @@ const Watch = struct {
             .first_byte => try arena.print(
                 "curl: (28) no answer in {d} ms",
                 .{watch.timeouts.first_byte_ms},
+            ),
+            .idle => try arena.print(
+                "curl: (28) Operation too slow. Less than 1 bytes/sec transferred " ++
+                    "the last {d} seconds",
+                .{@divTrunc(watch.timeouts.idle_ms, std.time.ms_per_s)},
             ),
             .total => try arena.print(
                 "curl: (28) Operation timed out after {d} milliseconds with {d} bytes received",

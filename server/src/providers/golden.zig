@@ -1532,6 +1532,57 @@ test "providers transport: an attempt past the total time ends as libcurl's time
     );
 }
 
+// no reference test: git grep -ni 'low_speed\|idle.timeout' a0301b53d -- src/llm
+test "providers transport: idle timeout cuts a stalled stream and retries" {
+    const io = testing.io;
+    const idle_ms = 1000;
+    const margin_ms = 600;
+    var collector: Collector = .{ .out = .init(testing.allocator) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
+    const replies: []const fake.Reply = &.{
+        .{ .stall = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stalled\"}}]}\n\n" },
+        .{ .recorded = STREAMS[3].bytes },
+    };
+    const options = pace.options(.{ .timeouts = .{ .idle_ms = idle_ms, .total_ms = 2500 } });
+    const start: std.Io.Timestamp = .now(io, .awake);
+    const result = try call_fake(replies, descriptor.find("openai").?, &collector, options, 0);
+    const took_ms = start.untilNow(io, .awake).toMilliseconds();
+    try testing.expectEqual(2, result.requests);
+    try testing.expect(result.bodies_equal);
+    try testing.expectEqualSlices(u32, &.{2000}, pace.waited());
+    try testing.expect(!result.outcome.failed);
+    try testing.expectEqualStrings(
+        "text_delta \"stalled\"\n" ++
+            "retry_start 1/4 2000ms transient \"curl: (28) Operation too slow. " ++
+            "Less than 1 bytes/sec transferred the last 1 seconds\"\n" ++
+            STREAMS[3].events ++ "retry_end ok 1 transient\n",
+        collector.out.written(),
+    );
+    try testing.expect(took_ms >= idle_ms);
+    try testing.expect(took_ms <= idle_ms + margin_ms);
+}
+
+// no reference test: git grep -ni 'low_speed\|idle.timeout' a0301b53d -- src/llm
+test "providers transport: idle timeout resets with each chunk" {
+    const idle_ms = 240;
+    var collector: Collector = .{ .out = .init(testing.allocator) };
+    defer collector.out.deinit();
+    const replies: []const fake.Reply = &.{.{ .recorded = STREAMS[3].bytes }};
+    const options: transport.Options = .{ .timeouts = .{ .idle_ms = idle_ms } };
+    const result = try call_fake(
+        replies,
+        descriptor.find("openai").?,
+        &collector,
+        options,
+        idle_ms / 2,
+    );
+    try testing.expectEqual(1, result.requests);
+    try testing.expectEqual(1, result.outcome.attempts);
+    try testing.expect(!result.outcome.failed);
+    try testing.expectEqualStrings(STREAMS[3].events, collector.out.written());
+}
+
 test "providers transport: a short 429 waits its retry-after; retry-after-ms wins" {
     const gpa = testing.allocator;
     const slow = "{\"error\":{\"message\":\"slow down\"}}";

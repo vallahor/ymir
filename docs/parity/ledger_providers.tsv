@@ -1,0 +1,2 @@
+area	id	input	assertions	zig_test	status	evidence
+providers	stream_idle_timeout	SSE stall	Idle/retry/reset	golden.zig: idle timeout	differs	lesson 102

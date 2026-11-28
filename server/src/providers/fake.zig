@@ -101,6 +101,8 @@ pub const Reply = union(enum) {
     recorded: []const u8,
     /// The frames before the connection closes without the final HTTP chunk.
     disconnect: []const u8,
+    /// The frames before the server waits for the client to close the connection.
+    stall: []const u8,
     /// A failure: the status, its body and its headers (`retry-after`, a usage window).
     status: struct {
         code: u16,
@@ -373,7 +375,7 @@ pub const Server = struct {
             defer server.responded(io);
             const reply = server.replies[index];
             try server.respond(io, gpa, &request, reply, has_result);
-            if (reply == .disconnect) return;
+            if (reply == .disconnect or reply == .stall) return;
         }
     }
 
@@ -454,16 +456,13 @@ pub const Server = struct {
             },
             .hang => {
                 server.hanging.set(io);
-                // The end of the stream or a read failure: the client closed or shut down.
-                _ = request.server.reader.in.discardRemaining() catch |err| switch (err) {
-                    error.ReadFailed => {},
-                };
+                wait_for_close(request);
             },
-            .script, .recorded, .disconnect => {
+            .script, .recorded, .disconnect, .stall => {
                 var stream_bytes: std.Io.Writer.Allocating = .init(gpa);
                 defer stream_bytes.deinit();
                 const bytes = switch (reply) {
-                    .recorded, .disconnect => |recorded| recorded,
+                    .recorded, .disconnect, .stall => |recorded| recorded,
                     .script => |script| blk: {
                         try write_script(&stream_bytes.writer, script, has_result);
                         break :blk stream_bytes.written();
@@ -488,15 +487,23 @@ pub const Server = struct {
                         try io.sleep(.fromMilliseconds(server.frame_delay_ms), .awake);
                     }
                 }
-                if (reply == .disconnect) {
+                if (reply == .disconnect or reply == .stall) {
                     // Flush the head even when the reply had no frames.
                     try out.flush();
+                    if (reply == .stall) wait_for_close(request);
                     return;
                 }
                 try out.end();
                 try request.server.out.flush();
             },
         }
+    }
+
+    fn wait_for_close(request: *std.http.Server.Request) void {
+        // The end of the stream or a read failure: the client closed or shut down.
+        _ = request.server.reader.in.discardRemaining() catch |err| switch (err) {
+            error.ReadFailed => {},
+        };
     }
 };
 
