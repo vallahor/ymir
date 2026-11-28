@@ -6165,7 +6165,8 @@ test "reference contracts: live native tool results" {
     try project.start();
     defer project.session.deinit();
     project.session.codemode.env = git_env;
-    const result = try project.run("contract", CONTRACT_ASSERTIONS ++ NATIVE_CONTRACT_SCRIPT, false);
+    const code = CONTRACT_ASSERTIONS ++ NATIVE_CONTRACT_SCRIPT;
+    const result = try project.run("contract", code, false);
     try reference_success(result, "read returns lines (structured=true without");
 }
 
