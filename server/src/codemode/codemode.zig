@@ -2645,10 +2645,16 @@ const CallForm = struct {
     structured: bool = false,
     status_only: bool = false,
     raw_read_path: ?Value = null,
+    definition_read_path: ?Value = null,
     grep_fields: ?TableId = null,
     grep_body: bool = false,
     /// What the field check of a strict tool took or ignored ("": none); after the text.
     note: []const u8 = "",
+
+    fn structured_transport(form: CallForm) bool {
+        // Definition reads use the native json=true reply, not the harness details.
+        return form.structured and form.definition_read_path == null;
+    }
 };
 
 /// tools.NAME(args, options): starts the call, waits for it and gives its result.
@@ -2767,7 +2773,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
         runner,
         target,
         args_json,
-        form.structured,
+        form.structured_transport(),
         tool.effect,
         form.expect,
     );
@@ -3162,7 +3168,7 @@ fn begin_handle(
         runner,
         .decode(tool.name),
         owned_args,
-        form.structured,
+        form.structured_transport(),
         tool.effect,
         form.expect,
     );
@@ -4962,6 +4968,7 @@ fn structured_read_fields(ev: *Eval, table: TableId, form: *CallForm) LuaFailure
     const definition_keys = .{ "symbol", "symbols", "kinds", "body", "outline", "region" };
     inline for (definition_keys) |key| {
         if (value.truthy(value.raw_get_str(&ev.o, table, key))) {
+            form.definition_read_path = value.raw_get_str(&ev.o, table, "path");
             try value.raw_set_str(&ev.o, ev.arena, table, "json", value.TRUE);
             return table;
         }
@@ -5453,10 +5460,16 @@ fn structured_value(
     if (kept == .bash and !runner_of(ev).helper_call) {
         return bash_run(ev, result.details_json, text, !result.failed, form.status_only);
     }
-    const parsed = if (!result.failed and !form.grep_body and form.grep_fields != null)
-        try structured_grep_result(ev, form.grep_fields.?, result.text)
-    else
-        NIL;
+    const parsed = parsed: {
+        if (result.failed) break :parsed NIL;
+        if (form.definition_read_path) |path| {
+            break :parsed try definition_read_result(ev, path, result.text);
+        }
+        if (!form.grep_body and form.grep_fields != null) {
+            break :parsed try structured_grep_result(ev, form.grep_fields.?, result.text);
+        }
+        break :parsed NIL;
+    };
     var t: TableId = undefined;
     const decoded = if (parsed.kind == .table)
         parsed
@@ -5479,7 +5492,14 @@ fn structured_value(
     try value.raw_set_str(&ev.o, ev.arena, outcome, "ok", value.bool_value(!result.failed));
     const items = value.raw_get_str(&ev.o, t, "items").kind != .nil;
     const items_read = kept == .read and items;
+    const direct_grep = form.grep_fields != null and !result.failed;
     if (kept == .find or kept == .ls) {
+        // The public list has items, not the native details' paths or entries.
+        // reference: src/native_eval/host.odin:607,625
+        if (!runner_of(ev).helper_call) {
+            const field = if (kept == .find) "paths" else "entries";
+            try value.raw_set_str(&ev.o, ev.arena, t, field, NIL);
+        }
         try add_path_list(ev, t, result.text);
         ev.o.tables.items(.meta)[@backingInt(t)] = .text;
     }
@@ -5487,7 +5507,7 @@ fn structured_value(
     const scout_packet = scout and decoded.kind == .table;
     if (form.raw_read_path != null and !result.failed) {
         t = try raw_read_result(ev, form.raw_read_path.?, result.text, outcome);
-    } else if (!scout_packet and !items_read and
+    } else if (!scout_packet and !items_read and !direct_grep and
         value.raw_get_str(&ev.o, t, "text").kind == .nil)
     {
         try value.raw_set_str(
@@ -5520,6 +5540,29 @@ fn add_path_list(ev: *Eval, t: TableId, text: []const u8) LuaFailure!void {
         const v = (try recent_text.list_field(ev, s, field)) orelse continue;
         try value.raw_set_str(&ev.o, ev.arena, t, @tagName(field), v);
     }
+}
+
+// reference: src/native_eval/structured.odin:19
+fn definition_read_result(ev: *Eval, path: Value, raw: []const u8) LuaFailure!Value {
+    const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, raw));
+    const result = if (decoded.kind == .table and
+        value.raw_get_str(&ev.o, decoded.u.t, "items").kind != .nil)
+        decoded.u.t
+    else wrap: {
+        const wrapper = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try value.raw_set_str(&ev.o, ev.arena, wrapper, "items", decoded);
+        break :wrap wrapper;
+    };
+    const place = runner_of(ev).options;
+    const shown = shown: {
+        if (path.kind != .string) break :shown path;
+        const io = place.io orelse break :shown path;
+        const given = try ev.arena.dupe(u8, value.as_str(&ev.o, path));
+        const display = try coordination_module.path_display(ev.arena, io, place.root, given);
+        break :shown try value.str_copy(&ev.o, ev.arena, display);
+    };
+    try value.raw_set_str(&ev.o, ev.arena, result, "path", shown);
+    return value.table_value(result);
 }
 
 // reference: src/native_eval/structured.odin:61–103

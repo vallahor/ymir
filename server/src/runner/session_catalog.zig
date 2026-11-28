@@ -6073,6 +6073,103 @@ test "reference contracts: Scout modes and recipes" {
     try testing.expect(!evidence.is_error);
 }
 
+const NATIVE_CONTRACT_SCRIPT =
+    "\nlocal s = {structured=true}\nconforms('read', 'text', tools.read{path=" ++
+    "'src/a.odin'})\nconforms('read', 'lines', tools.read({path='src/a.odin'" ++
+    ", offset=2, limit=2}, s))\nconforms('read', 'definitions', tools.read({" ++
+    "path='src/a.odin', symbol='parse_args'}, s))\nconforms('read', 'definit" ++
+    "ions', tools.read({path='src/a.odin', outline=true}, s))\nconforms('rea" ++
+    "d', 'bodies', tools.read({path='src', symbols={'parse_args','nope'}}, " ++
+    "s))\nconforms('grep', 'lines', tools.grep({pattern='parse_args', path='" ++
+    "src', context=1}, s))\nconforms('grep', 'bodies', tools.grep({pattern='" ++
+    "parse_args', path='src', body=true}, s))\nconforms('find', 'paths', too" ++
+    "ls.find({pattern='*.odin', path='src'}, s))\nconforms('ls', 'paths', to" ++
+    "ols.ls({path='.'}, s))\nconforms('bash', 'run', tools.bash({command='ec" ++
+    "ho hi; exit 3'}, s))\nconforms('check', 'values', check{paths={'src/a.o" ++
+    "din'}})\nconforms('git', 'text', git{})\nconforms('git_data', 'data', gi" ++
+    "t_data{})\nconforms('git_data', 'data', git_data{blame={path='src/a.odi" ++
+    "n', from=1}})\n-- the small operations: a bounded projection, selected " ++
+    "numbered lines, a reference summary\nlocal g = tools.grep({pattern='par" ++
+    "se_args', path='src'}, s)\nlocal p = pick(g, {'text'}, 1)\nconforms('pic" ++
+    "k', 'data', p)\nassert(p.shown==1 and p.items[1].path=='src/a.odin' and" ++
+    " p.items[1].line==3 and p.truncated==true and #g.items==2, p.text)\nloc" ++
+    "al okp, why = pcall(pick, g, {'txt'})\nassert(not okp and why:find('pic" ++
+    "k: unknown field txt; fields: ', 1, true), why)\nlocal rl = read_lines{" ++
+    "path='src/a.odin', lines={3, '1-2', 9}}\nconforms('read_lines', 'data'," ++
+    " rl)\nassert(#rl.items==3 and rl.items[1].line==1 and rl.items[3].text=" ++
+    "='parse_args :: proc() { x := 1 }' and rl.missing[1]==9, rl.text)\nloca" ++
+    "l absent = read_lines{path='src/a.odin', lines={'100-130'}}\nassert(#ab" ++
+    "sent.missing==31 and absent.missing[31]==130, absent.text)\nlocal many " ++
+    "= {}; for i=1,401 do many[i]=100+i end\nlocal bounded, why_bound = pcal" ++
+    "l(read_lines, {path='src/a.odin', lines=many})\nassert(not bounded and " ++
+    "why_bound:find('more than 400 lines',1,true), tostring(why_bound))\nloc" ++
+    "al empty = pick({items={}, truncated=true}, {'path','line'})\nassert(em" ++
+    "pty.total==nil and empty.shown==0 and empty.truncated)\nassert(pick({it" ++
+    "ems={}, more=true}, {'path'}).truncated)\nassert(pick({items={}, partia" ++
+    "l=true}, {'path'}).total==nil)\nlocal optional = pick({items={{path='a'" ++
+    ",line=1,text='x'}}}, {'symbol'})\nassert(optional.shown==1 and optional" ++
+    ".items[1].symbol==nil and optional.items[1].path=='a')\nlocal rf = refs" ++
+    "{name='parse_args', path='src'}\nconforms('refs', 'data', rf)\nassert(rf" ++
+    ".summary:find('2 references of parse_args in 1 files', 1, true) and rf" ++
+    ".summary:find('src/a.odin 2 (1 def, ', 1, true) and rf.by_file[1].tota" ++
+    "l==2, rf.summary)\n-- arguments: the native schema for tools, the helpe" ++
+    "r's own check for helpers\nlocal r = contract('tools.read')\nassert(r.ki" ++
+    "nd=='tool' and r.args.source=='native schema' and r.args.variants[1].r" ++
+    "equired[1]=='path', r.text)\nassert(contract('check').kind=='helper' an" ++
+    "d contract('check').args.source=='tools.check schema')\nlocal tf = tabl" ++
+    "e.concat(contract('tests').args.variants[1].fields, ', ')\nlocal ok, wh" ++
+    "y = pcall(tests, {verbose=true})\nassert(not ok and string.find(why, 'f" ++
+    "ields: '..tf, 1, true), why)\nassert(#contract('decision').args.variant" ++
+    "s==2)\nlocal db = contract('db').args.variants[1]\nassert(db.required==n" ++
+    "il or db.required==json.null, 'db: its required list is an expression:" ++
+    " unknown')\nassert(contract('scout').returns[2].required[1]=='queries' " ++
+    "and not contract('scout').returns[2].unknown and contract('lessons').a" ++
+    "rgs.lenient)\nassert(contract('wait_mail').returns[1].unknown)\nassert(n" ++
+    "ot pcall(contract, 'no_such_tool'))\nassert(signature('tools.read'):fin" ++
+    "d('contract(\"tools.read\")', 1, true) and signature('tests'):find('cont" ++
+    "ract(\"tests\")', 1, true))\n-- the library root form: in the path tools'" ++
+    " signatures only\nfor _, n in ipairs({'read', 'tools.grep', 'find', 'ls" ++
+    "', 'scout'}) do assert(signature(n):find('NAME:REL', 1, true), n) end\n" ++
+    "assert(not signature('edit'):find('NAME:REL', 1, true))\n-- the native " ++
+    "namespace names the tool, never the helper of the same name\nlocal nc =" ++
+    " contract('tools.check')\nassert(nc.kind=='tool' and nc.args.source=='n" ++
+    "ative schema' and nc.returns[1].shape=='string' and nc.returns[2].requ" ++
+    "ired[1]=='text', nc.text)\nassert(contract('check').returns[1].shape=='" ++
+    "values')\ntext(tostring(contract('read')))";
+
+// reference: src/agent_core/contract_test.odin:147
+test "reference contracts: live native tool results" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/a.odin", "package a\n\nparse_args :: proc() {}\n\n" ++
+        "main :: proc() { parse_args() }\n");
+    const initialized = project.harness.run(
+        project.memory.allocator(),
+        .bash,
+        "{\"command\":\"git init -q && git add -A && " ++
+            "git -c user.name=test -c user.email=test@example.com commit -qm base\"}",
+        false,
+        &project.stop,
+        .script,
+    );
+    try testing.expect(!initialized.failed);
+    try project.write("src/a.odin", "package a\n\nparse_args :: proc() { x := 1 }\n\n" ++
+        "main :: proc() { parse_args() }\n");
+    const arena = project.memory.allocator();
+    var git_env: std.process.Environ.Map = .init(arena);
+    defer git_env.deinit();
+    try git_env.put("HOME", try project.fixture.dir.realPathFileAlloc(testing.io, "home", arena));
+    try git_env.put("PATH", "/opt/homebrew/bin:/usr/bin:/bin");
+    try project.start();
+    defer project.session.deinit();
+    project.session.codemode.env = git_env;
+    const code = CONTRACT_ASSERTIONS ++ NATIVE_CONTRACT_SCRIPT;
+    const result = try project.run("contract", code, false);
+    try reference_success(result, "read returns lines (structured=true without");
+}
+
 // reference: src/agent_core/contract_test.odin:228
 test "reference contracts: live planner and test reports" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
