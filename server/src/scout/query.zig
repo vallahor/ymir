@@ -2302,3 +2302,83 @@ fn reference_inventory(
         },
     }
 }
+
+// reference: src/harness/scout_followup_test.odin:82
+test "ledger scout: fit omits bodies and reserves the enclosing name" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const body = try arena.alloc(u8, 200 * "\tx := 1\n".len);
+    for (0..200) |i| @memcpy(body[i * 8 ..][0..8], "\tx := 1\n");
+    var result: QueryResult = .{ .id = "b", .op = .body };
+    const group = try result.group(arena, "a.odin");
+    for (0..3) |i| {
+        const first: u32 = @intCast(1 + i * 300);
+        const name = try arena.print("f{d}", .{i});
+        try group.symbols.append(arena, .{
+            .path = group.path,
+            .name = name,
+            .kind = .function,
+            .first = first,
+            .last = first + 200,
+        });
+        try group.ranges.append(arena, .{
+            .path = group.path,
+            .name = name,
+            .first = first,
+            .last = first + 200,
+            .text = body,
+        });
+    }
+    const one = try range_cost(arena, "", group.ranges.items[0]);
+    const room: Cost = .{ .json = std.math.maxInt(usize) / 4, .text = one.text + one.text / 2 };
+    _ = try fit(arena, arena, &result, 0, room, room, "");
+    try testing.expectEqual(1, result.groups.items.len);
+    try testing.expectEqual(1, result.groups.items[0].ranges.items.len);
+    try testing.expectEqual(1, result.groups.items[0].symbols.items.len);
+    try testing.expect(result.partial);
+    try testing.expectEqual(packet_module.Note.bodies_omitted, result.note);
+    const row: Range = .{ .path = "a.odin", .first = 3, .last = 3, .text = "x" };
+    var named = row;
+    const name: [DEF_BYTES_MAX]u8 = @splat('n');
+    named.def = &name;
+    try testing.expect((try range_cost(arena, "", row)).json >=
+        try packet_module.fit_item_bytes(arena, "", .{ .range = named }));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/a.odin",
+        .data = "package a\nmarker :: 1\n",
+    });
+    const checkout = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var disk: tree_module.DiskTree = .{ .io = testing.io, .root = tmp.dir };
+    var tree = disk.tree();
+    tree.checkout = checkout;
+    var finder: @import("../syntax/tree_finder.zig") = .{ .io = testing.io };
+    defer finder.deinit();
+    const input = try std.json.parseFromSliceLeaky(JsonValue, arena,
+        \\{"path":"src/a.odin","queries":[{"id":"h","op":"occurrences","pattern":"marker"}]}
+    , .{});
+    const request = try parse(arena, input);
+    try testing.expect(request == .request);
+    const outcome = try run(arena, tree, finder.finder(), request.request, .{
+        .source_bytes_max = 1,
+    }, null);
+    try testing.expect(outcome == .packet);
+    const packet = try packet_module.display_packet(arena, &outcome.packet.packet, .{
+        .checkout = checkout,
+        .roots = &.{},
+        .absolute = true,
+    });
+    const hits = packet.queries.items[0];
+    try testing.expectEqual(1, hits.unsearched.items.len);
+    try testing.expectEqualStrings(
+        try std.fs.path.join(arena, &.{ checkout, "src/a.odin" }),
+        hits.unsearched.items[0].path,
+    );
+    try testing.expectEqual(0, tier(.{ .path = "README.md", .kind = .file }));
+    try testing.expectEqual(1, tier(.{ .path = "notes.md", .kind = .file }));
+}
