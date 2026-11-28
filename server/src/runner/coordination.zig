@@ -9361,15 +9361,16 @@ test "query reference: database classification by file" {
             if (std.mem.find(u8, result.text, marker) != null) pass = false;
         }
     }
+    // reference: src/agent_core/query_test.odin:322
+    // approved difference: lesson 95 (Zig refuses the unregistered copy; the reference reads it)
     const copied = try fixture.db(
         \\{"name":"copy.db","sql":"SELECT id FROM run ORDER BY id"}
     );
-    if (copied.failed or std.mem.find(u8, copied.text, "yw_a") == null or
-        std.mem.find(u8, copied.text, "yw_b") == null)
-    {
-        std.debug.print("{s}\n", .{copied.text});
-        pass = false;
-    }
+    try testing.expect(copied.failed);
+    try testing.expectEqualStrings(
+        "db: not a readable SQLite file of this project or checkout",
+        copied.text,
+    );
     for ([_][]const u8{ "two.db", "two_link.db" }) |name| {
         const result = try fixture.db(try arena.print(
             "{{\"name\":\"{s}\",\"sql\":\"SELECT * FROM setting\"}}",
