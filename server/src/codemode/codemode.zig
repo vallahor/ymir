@@ -1834,12 +1834,20 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.stop,
     );
     try entry_helpers(ev, table);
-    // tools.wait and tools.read_mail route a call by its fields (lua_wait_any).
+    // Mail and run waits share the router. Only tools.wait can end a worker's turn.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
-    const wait_vals = try ev.arena.alloc(Value, 1);
-    wait_vals[0] = mail_wait;
-    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_vals;
-    try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait_any);
+    const wait_values = try ev.arena.dupe(Value, &.{ mail_wait, NIL });
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_values;
+    var wait = wait_any;
+    if (runner.options.coordination) |coordination| {
+        if (coordination.worker_wait) {
+            const turn_wait = value.raw_get_str(&ev.o, helper_tools, "wait");
+            wait = try lib.builtin(ev, "wait", lua_wait_any);
+            const worker_values = try ev.arena.dupe(Value, &.{ mail_wait, turn_wait });
+            ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait.u.func))] = worker_values;
+        }
+    }
+    try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait);
     try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
@@ -2242,7 +2250,9 @@ fn lua_wait_mail(ev: *Eval, args: []const Value, function: FuncId) LuaFailure![]
 /// global wait_workers{}; else the next mail through the wait helper without a trace row,
 /// because a mail wait changes no file. A number is the seconds; nil gives no fields.
 fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const mail_wait = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
+    const captures = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
+    const mail_wait = captures[0];
+    const turn_wait = captures[1];
     var given = lib.arg(args, 0);
     switch (given.kind) {
         .int, .float => {
@@ -2265,6 +2275,11 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     var ids = Field.get(ev, fields, "ids");
     if (!value.truthy(ids)) ids = Field.get(ev, fields, "id");
     if (!value.truthy(ids)) ids = Field.get(ev, fields, "run");
+    if (ids.kind == .nil and turn_wait.kind == .function) {
+        if (Field.get(ev, fields, "for").kind == .string) {
+            return eval.call_function(ev, turn_wait.u.func, &.{given});
+        }
+    }
     var seconds = Field.get(ev, fields, "seconds");
     if (!value.truthy(seconds)) seconds = Field.get(ev, fields, "timeout");
     const q = try value.new_table(&ev.o, ev.arena, 0, .none);
