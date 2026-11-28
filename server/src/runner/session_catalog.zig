@@ -4540,7 +4540,11 @@ const ReferenceProject = struct {
             .profiles = &.{null},
             .root = root,
             .home = home,
-            .env = &.{"PATH=/opt/homebrew/bin:/usr/bin:/bin"},
+            .env = try arena.dupe([]const u8, &.{
+                "PATH=/opt/homebrew/bin:/usr/bin:/bin",
+                try arena.print("HOME={s}", .{home}),
+                "GIT_CONFIG_NOSYSTEM=1",
+            }),
             .spill_dir = spill,
             .bash = "/bin/bash",
         });
@@ -4649,6 +4653,57 @@ const ReferenceProject = struct {
         }, &project.stop);
     }
 };
+
+fn expect_receiver_text(result: tools_module.Result, failed: bool, expected: []const u8) !void {
+    errdefer std.debug.print("Wanted: {s}\nResult: {s}\n", .{ expected, result.text });
+    try testing.expectEqual(failed, result.is_error);
+    try testing.expect(std.mem.find(u8, result.text, expected) != null);
+}
+
+// reference: src/agent_core/git_state_test.odin:81-98
+test "reference receivers: stacks on an owned shell child" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    var coordination: Coordination = undefined;
+    try coordination.open(testing.allocator, io, project.clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{
+            .id = "yw_stacks",
+            .session = "s_reference",
+            .cwd = project.harness.context.root,
+            .role = .worker,
+        },
+    });
+    defer coordination.deinit();
+    coordination.shells = project.harness.shells();
+    try project.start_with(.{}, null, &coordination);
+    defer project.session.deinit();
+    // The harness owns the foreground command's process group through teardown.
+    const result = try project.run(
+        "cm-stacks",
+        "local out = tools.bash{command=\"sleep 30 >/dev/null 2>&1 & echo $!\"}; " ++
+            "local pid = tonumber(out:match('%d+')); text(stacks{pid=pid}); " ++
+            "local ok, e = pcall(stacks, {pid=1}); text(e)",
+        true,
+    );
+    if (builtin.os.tag == .macos) {
+        try expect_receiver_text(result, false, "stack of sleep (pid ");
+        try expect_receiver_text(result, false, "nanosleep");
+    }
+    try expect_receiver_text(result, false, "pid 1 is not a running process this agent started");
+    const parent = std.c.getppid();
+    const code = try arena.print("text(tools.proc_stack{{pid={d}}})", .{parent});
+    const refusal = try arena.print(
+        "pid {d} is not a running process this agent started",
+        .{parent},
+    );
+    try expect_receiver_text(try project.run("cm-stacks", code, true), true, refusal);
+}
 
 // reference: src/agent_core/nav_hint_test.odin:14
 test "reference: navigation hints arrive after script output" {
