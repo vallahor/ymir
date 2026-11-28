@@ -2935,7 +2935,8 @@ test "reference code outline answer" {
     defer arena_state.deinit();
     const items = "[{\"path\":\"a.odin\",\"line\":4,\"col\":1}," ++
         "{\"path\":\"a.odin\",\"line\":9,\"col\":7},{\"path\":\"a.odin\",\"line\":9,\"col\":20}," ++
-        "{\"path\":\"a.odin\",\"line\":3,\"col\":4},{\"path\":\"missing.odin\",\"line\":1,\"col\":1}," ++
+        "{\"path\":\"a.odin\",\"line\":3,\"col\":4}," ++
+        "{\"path\":\"missing.odin\",\"line\":1,\"col\":1}," ++
         "{\"path\":\"a.odin\",\"line\":99,\"col\":1}]";
     const result = try @import("code_outline.zig").run(
         arena_state.allocator(),
@@ -2945,8 +2946,9 @@ test "reference code outline answer" {
     try testing.expect(!result.failed);
     try testing.expectEqualStrings(
         "[{\"kind\":\"definition\",\"symbol\":\"helper\",\"symbol_kind\":\"function\"," ++
-            "\"first\":4,\"last\":6},{\"kind\":\"call\",\"symbol\":\"use\",\"symbol_kind\":\"function\"," ++
-            "\"first\":8,\"last\":11},{\"kind\":\"comment\",\"symbol\":\"use\",\"symbol_kind\":\"function\"," ++
+            "\"first\":4,\"last\":6}," ++
+            "{\"kind\":\"call\",\"symbol\":\"use\",\"symbol_kind\":\"function\",\"first\":8,\"last\":11}," ++
+            "{\"kind\":\"comment\",\"symbol\":\"use\",\"symbol_kind\":\"function\"," ++
             "\"first\":8,\"last\":11},{\"kind\":\"comment\"},{},{}]",
         result.text,
     );
