@@ -26,6 +26,10 @@ tool: *Check,
 admission: *Admission,
 tools: []const Tool,
 slots: [PENDING_MAX]Slot,
+/// Serializes checks and known LSP writes, but never file reads.
+check_mutex: std.Io.Mutex = .init,
+/// Notes and watched calls have a separate lock: a checker may run for minutes.
+notes_mutex: std.Io.Mutex = .init,
 /// Absolute path -> the format-on-edit note of its last check (`checks/format_note.zig`).
 /// Keys and values are owned by gpa.
 notes: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
@@ -112,6 +116,9 @@ fn start(
         try check_catalog.watch(id, name, args_json);
         return id;
     }
+    const io = check_catalog.tool.io;
+    check_catalog.check_mutex.lockUncancelable(io);
+    defer check_catalog.check_mutex.unlock(io);
     var notes: []const Check.Note = &.{};
     for (&check_catalog.slots, 0..) |*slot, index| {
         if (slot.used) continue;
@@ -142,6 +149,9 @@ fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Re
         try check_catalog.noted(id, arena, &out);
         return out;
     }
+    const io = check_catalog.tool.io;
+    check_catalog.check_mutex.lockUncancelable(io);
+    defer check_catalog.check_mutex.unlock(io);
     const index = raw & ~CHECK_BIT;
     assert(index < PENDING_MAX);
     const slot = &check_catalog.slots[index];
@@ -155,6 +165,10 @@ fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Re
 }
 /// Stores the notes of a check: a file's note replaces its older one.
 fn keep_notes(check_catalog: *CheckCatalog, notes: []const Check.Note) Allocator.Error!void {
+    if (notes.len == 0) return;
+    const io = check_catalog.tool.io;
+    check_catalog.notes_mutex.lockUncancelable(io);
+    defer check_catalog.notes_mutex.unlock(io);
     const gpa = check_catalog.gpa;
     for (notes) |note| {
         if (check_catalog.notes.getEntry(note.file)) |entry| {
@@ -179,24 +193,51 @@ fn watch(
     name: []const u8,
     args_json: []const u8,
 ) Allocator.Error!void {
-    if (check_catalog.notes.count() == 0) return;
     const tool = std.meta.stringToEnum(WatchedTool, name) orelse return;
+    const io = check_catalog.tool.io;
+    check_catalog.notes_mutex.lockUncancelable(io);
+    defer check_catalog.notes_mutex.unlock(io);
+    if (check_catalog.notes.count() == 0) return;
     const slot = for (&check_catalog.watched) |*slot| {
         if (!slot.used) break slot;
     } else return;
     var memory: std.heap.ArenaAllocator = .init(check_catalog.gpa);
     defer memory.deinit();
     const arena = memory.allocator();
+    const file = try check_catalog.note_path(arena, args_json) orelse return;
+    const owned = try check_catalog.gpa.dupe(u8, file);
+    slot.* = .{ .used = true, .id = id, .tool = tool, .file = owned };
+}
+
+fn note_path(
+    check_catalog: *const CheckCatalog,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!?[]const u8 {
     const Args = struct { path: []const u8 = "" };
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return,
+        else => return null,
     };
-    const file = try std.fs.path.resolve(arena, &.{ check_catalog.tool.root, args.path });
-    const owned = try check_catalog.gpa.dupe(u8, file);
-    slot.* = .{ .used = true, .id = id, .tool = tool, .file = owned };
+    return try std.fs.path.resolve(arena, &.{ check_catalog.tool.root, args.path });
+}
+
+/// A successful direct read did not pass through watch/wait. It clears the same note.
+pub fn read_completed(
+    check_catalog: *CheckCatalog,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!void {
+    const io = check_catalog.tool.io;
+    check_catalog.notes_mutex.lockUncancelable(io);
+    defer check_catalog.notes_mutex.unlock(io);
+    if (check_catalog.notes.count() == 0) return;
+    const path = try check_catalog.note_path(arena, args_json) orelse return;
+    const file = try format_note.real(arena, io, path);
+    const index = check_catalog.notes.getIndex(file) orelse return;
+    check_catalog.forget(index);
 }
 
 /// The note of a failed edit's file goes after its "oldText not found" text; a call that
@@ -207,6 +248,9 @@ fn noted(
     arena: Allocator,
     out: *Result,
 ) Allocator.Error!void {
+    const io = check_catalog.tool.io;
+    check_catalog.notes_mutex.lockUncancelable(io);
+    defer check_catalog.notes_mutex.unlock(io);
     const slot = for (&check_catalog.watched) |*slot| {
         if (slot.used and slot.id == id) break slot;
     } else return;
@@ -216,7 +260,6 @@ fn noted(
     }
     const file = try format_note.real(arena, check_catalog.tool.io, slot.file);
     const index = check_catalog.notes.getIndex(file) orelse return;
-    const key = check_catalog.notes.keys()[index];
     const note = check_catalog.notes.values()[index];
     const miss = std.mem.find(u8, out.text, "oldText not found") != null and
         std.mem.find(u8, out.text, "applied already") == null;
@@ -224,9 +267,13 @@ fn noted(
         out.text = try arena.print("{s}\nnote: {s}", .{ out.text, note });
     }
     if (out.failed) return;
+    check_catalog.forget(index);
+}
+
+fn forget(check_catalog: *CheckCatalog, index: usize) void {
+    check_catalog.gpa.free(check_catalog.notes.keys()[index]);
+    check_catalog.gpa.free(check_catalog.notes.values()[index]);
     check_catalog.notes.swapRemoveAt(index);
-    check_catalog.gpa.free(key);
-    check_catalog.gpa.free(note);
 }
 const testing = std.testing;
 

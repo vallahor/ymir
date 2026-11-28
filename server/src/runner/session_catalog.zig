@@ -913,16 +913,22 @@ const AgentTools = struct {
             }
         }
         const result = agent_tools.inner.run(arena, call, stop);
-        if (harness_catalog.kind_of(call.name) == .bash) {
-            const session: *SessionCatalog = @fieldParentPtr("agent_tools", agent_tools);
-            invalidate_bash_changes(&session.client, arena, result.details) catch |err|
-                std.log.warn("lsp: could not invalidate bash changes: {t}", .{err});
+        const kind = harness_catalog.kind_of(call.name) orelse return result;
+        const session: *SessionCatalog = @fieldParentPtr("agent_tools", agent_tools);
+        switch (kind) {
+            .bash => invalidate_bash_changes(session, arena, result.details) catch |err|
+                std.log.warn("lsp: could not invalidate bash changes: {t}", .{err}),
+            .read => if (!result.is_error and call.mention_source_left == null) {
+                session.check_catalog.read_completed(arena, call.args_json) catch |err|
+                    std.log.warn("check: could not clear the format note: {t}", .{err});
+            },
+            .edit, .write, .grep, .find, .ls => {},
         }
         return result;
     }
 
     fn invalidate_bash_changes(
-        client: *lsp_client.Client,
+        session: *SessionCatalog,
         arena: Allocator,
         details: []const u8,
     ) Allocator.Error!void {
@@ -937,10 +943,13 @@ const AgentTools = struct {
             else => return,
         };
         if (facts.files.len == 0) return;
-        const workspace = client.options.workspace;
+        const io = session.io;
+        const workspace = session.client.options.workspace;
         const changed_files = @import("../harness/changed_files.zig");
-        const root = try changed_files.git_root(arena, client.options.io, workspace);
-        try client.invalidate_opened(arena, root orelse workspace, facts.files);
+        const root = try changed_files.git_root(arena, io, workspace);
+        session.check_catalog.check_mutex.lockUncancelable(io);
+        defer session.check_catalog.check_mutex.unlock(io);
+        try session.client.invalidate_opened(arena, root orelse workspace, facts.files);
     }
 
     /// The tools that `run` sends on itself; another name goes to the plugins or the harness.
@@ -5893,6 +5902,125 @@ test "reference: bash changes from below the repository root close the open docu
     const after = project.session.client.sessions.items;
     try testing.expect(after.len > 0);
     for (after[0].docs.items) |doc| try testing.expect(!std.mem.eql(u8, uri, doc.uri));
+}
+
+// reference: src/agent_core/code_test.odin:44
+test "reference: a read clears its format note during a running check" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const io = testing.io;
+    const arena = project.memory.allocator();
+    try project.write("a.go", "package a\nvar b=1\n");
+    try project.write("busy.txt", "busy\n");
+    try project.write("gofmt", "#!/bin/sh\nprintf 'package a\\nvar b = 1\\n'\n");
+    try project.write("busy.sh",
+        \\: > ready
+        \\for ignored in 1 2 3 4 5 6 7 8 9 10; do
+        \\  for tick in 1 2 3 4 5 6 7 8 9 10; do
+        \\    [ ! -f release ] || exit 0
+        \\    /bin/sleep 0.1
+        \\  done
+        \\done
+        \\exit 1
+    );
+    const chmod = "{\"command\":\"chmod 700 gofmt\"}";
+    const setup = project.harness.run(arena, .bash, chmod, false, &project.stop, .direct);
+    try testing.expect(!setup.failed);
+    const path = try project.fixture.dir.realPathFileAlloc(io, "repo/gofmt", arena);
+    const config = try std.json.Stringify.valueAlloc(arena, .{ .checks = .{
+        .{
+            .id = "go",
+            .include = .{"*.go"},
+            .run = .{"/usr/bin/true"},
+            .format = .{path},
+            .format_on = true,
+            .per = "file",
+        },
+        .{
+            .id = "busy",
+            .include = .{"busy.txt"},
+            .run = .{ "/bin/sh", "busy.sh" },
+            .per = "file",
+        },
+    } }, .{});
+    try project.write(".ymir/checks.json", config);
+    try project.start();
+    defer project.session.deinit();
+    const tools = project.session.tools();
+    const formatted = tools.run(arena, .{
+        .id = "c0",
+        .name = "check",
+        .args_json = "{\"paths\":[\"a.go\"]}",
+    }, &project.stop);
+    errdefer std.debug.print("Formatter check: {s}\n", .{formatted.text});
+    try testing.expect(!formatted.is_error);
+    try testing.expectEqualStrings("package a\nvar b = 1\n", try project.read("a.go"));
+    try testing.expectEqual(1, project.session.check_catalog.notes.count());
+
+    var busy_memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer busy_memory.deinit();
+    var busy_done: Io.Event = .unset;
+    var busy = try io.concurrent(reference_tool_until, .{
+        tools,         busy_memory.allocator(),
+        tools_module.Call{
+            .id = "c1",
+            .name = "check",
+            .args_json = "{\"paths\":[\"busy.txt\"]}",
+        },
+        &project.stop, &busy_done,
+    });
+    defer _ = busy.await(io);
+    defer project.stop.store(true, .release);
+    const ready_ticks_max = 100;
+    for (0..ready_ticks_max) |_| {
+        if (project.fixture.dir.access(io, "repo/ready", .{})) |_| break else |err| switch (err) {
+            error.FileNotFound => try io.sleep(.fromMilliseconds(50), .awake),
+            else => return err,
+        }
+    } else return error.CheckDidNotStart;
+
+    var read_memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer read_memory.deinit();
+    var read_done: Io.Event = .unset;
+    var read_call = try io.concurrent(reference_tool_until, .{
+        tools,         read_memory.allocator(),
+        tools_module.Call{
+            .id = "c2",
+            .name = "read",
+            .args_json = "{\"path\":\"a.go\"}",
+        },
+        &project.stop, &read_done,
+    });
+    defer _ = read_call.await(io);
+    const READ_TIMEOUT_S = 2;
+    const finished = read_done.waitTimeout(io, .{ .duration = .{
+        .raw = .fromSeconds(READ_TIMEOUT_S),
+        .clock = .awake,
+    } });
+    const ran_while_busy = !busy_done.isSet();
+    try project.write("release", "");
+    const read = read_call.await(io);
+    const checked = busy.await(io);
+    try finished;
+    try testing.expect(ran_while_busy);
+    try testing.expect(!checked.is_error);
+    try testing.expect(!read.is_error);
+    errdefer std.debug.print("Read: {s}\n", .{read.text});
+    try testing.expect(std.mem.find(u8, read.text, "1\tpackage a\n") != null);
+    try testing.expectEqual(0, project.session.check_catalog.notes.count());
+}
+
+fn reference_tool_until(
+    tools: Tools,
+    arena: Allocator,
+    call: tools_module.Call,
+    stop: *const std.atomic.Value(bool),
+    event: *Io.Event,
+) tools_module.Result {
+    defer event.set(testing.io);
+    return tools.run(arena, call, stop);
 }
 
 // reference: src/agent_core/codemode_test.odin:93
