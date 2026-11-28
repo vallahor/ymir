@@ -24,6 +24,7 @@ const Mode = enum {
     slow_reply,
     reject_init,
     close_after_init,
+    ledger_definition,
 };
 
 const MESSAGES_MAX: u32 = 100_000;
@@ -109,6 +110,11 @@ pub fn main(init: std.process.Init) !u8 {
             const version = document.object.get("version").?.integer;
             if (std.mem.endsWith(u8, uri, "/repaired.zig")) definition_moved = version > 1;
             if (std.mem.endsWith(u8, uri, "/broken_outline.zig")) outline_broken = version > 1;
+            if (mode == .ledger_definition) {
+                if (std.mem.eql(u8, method, "textDocument/didChange") and
+                    std.mem.find(u8, text, "Foo new") != null) definition_moved = true;
+                continue;
+            }
             if (mode == .end_on_open) return 0;
             if (mode == .pull or std.mem.endsWith(u8, uri, "/quiet.fk") or
                 std.mem.endsWith(u8, uri, "/quiet.fkf")) continue;
@@ -124,10 +130,34 @@ pub fn main(init: std.process.Init) !u8 {
             continue;
         }
         const request_id = id orelse continue;
+        if (mode == .ledger_definition and std.mem.eql(u8, method, "textDocument/definition")) {
+            const uri = params.object.get("textDocument").?.object.get("uri").?.string;
+            const line: u32 = if (definition_moved) 1 else 0;
+            const result = try std.json.Stringify.valueAlloc(arena, .{.{
+                .uri = uri,
+                .range = .{
+                    .start = .{ .line = line, .character = 0 },
+                    .end = .{ .line = line, .character = 3 },
+                },
+            }}, .{});
+            try reply(arena, out, request_id, result);
+            continue;
+        }
         switch (mode) {
             .crash => return 3,
             .hang => continue,
-            .serve, .settle, .pull, .pull_fail, .drop_open, .end_on_open, .block_write, .slow_reply, .reject_init, .close_after_init => {},
+            .serve,
+            .settle,
+            .pull,
+            .pull_fail,
+            .drop_open,
+            .end_on_open,
+            .block_write,
+            .slow_reply,
+            .reject_init,
+            .close_after_init,
+            .ledger_definition,
+            => {},
         }
         if (mode == .slow_reply and std.mem.eql(u8, method, "workspace/symbol")) {
             try io.sleep(.fromMilliseconds(800), .awake);
