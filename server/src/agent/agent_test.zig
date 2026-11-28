@@ -46,6 +46,7 @@ const paths = @import("../platform/paths.zig");
 const Runner = @import("../runner/runner.zig");
 const ChatgptLogin = @import("../runner/chatgpt_login.zig");
 const session = @import("../session/session.zig");
+const payload_module = @import("payload.zig");
 
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
 
@@ -821,6 +822,135 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try testing.expectEqual(@as(i64, 2), stats.unknown);
     try h.finish();
     try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+}
+
+const PayloadView = struct {
+    known: bool,
+    why: enum { cold, new, keep, tools, user, model, rewrite },
+    pinned: bool,
+    ratio: f64,
+    estimate: i64,
+    usage: struct { known: bool, input: u64, output: u64, cacheRead: u64, cacheWrite: u64 },
+    segments: []const Row,
+
+    const Row = struct {
+        kind: payload_module.Kind,
+        name: []const u8,
+        tokens: i64,
+        dynamic: bool,
+        pending: bool,
+    };
+
+    fn read(arena: std.mem.Allocator, native: *Native) !PayloadView {
+        const json = try native.agent().payload(arena);
+        return std.json.parseFromSliceLeaky(PayloadView, arena, json, .{});
+    }
+};
+
+const PayloadBody = struct {
+    tools: []const struct {
+        function: struct { name: []const u8, description: []const u8, parameters: std.json.Value },
+    },
+    messages: []const struct { role: enum { system, user, assistant, tool }, content: []const u8 },
+
+    fn read(arena: std.mem.Allocator, json: []const u8) !PayloadBody {
+        return std.json.parseFromSliceLeaky(PayloadBody, arena, json, .{
+            .ignore_unknown_fields = true,
+        });
+    }
+};
+
+fn payload_group(kind: payload_module.Kind) enum { tools, system, messages } {
+    return switch (kind) {
+        .tool => .tools,
+        .base, .workdir, .instructions => .system,
+        .conversation, .tool_result => .messages,
+    };
+}
+
+fn payload_row(view: PayloadView, kind: payload_module.Kind, name: []const u8) !usize {
+    for (view.segments, 0..) |row, index| {
+        if (row.kind == kind and std.mem.eql(u8, row.name, name)) return index;
+    }
+    return error.MissingPayloadRow;
+}
+
+// The estimates count content bytes, not JSON quotes, escape bytes, or envelope fields.
+fn payload_tool_sum(arena: std.mem.Allocator, json: []const u8, body: PayloadBody) !i64 {
+    var sum: i64 = 0;
+    for (body.tools) |tool| {
+        const function = tool.function;
+        const schema = try std.json.Stringify.valueAlloc(arena, function.parameters, .{});
+        const wire_schema = try arena.print("\"parameters\":{s}}}", .{schema});
+        try testing.expect(std.mem.find(u8, json, wire_schema) != null);
+        sum += @intCast((function.name.len + function.description.len + schema.len) / 4);
+    }
+    return sum;
+}
+
+// reference: src/agent_core/payload_test.odin:50
+test "agent payload: recorded sums match the serialized request" {
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const directory = try fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+    const replies = [_]fake.Reply{.{ .script = .{} }};
+    var total: i64 = 0;
+    for ([_]f64{ 1, 2 }) |ratio| {
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.config.parts.cwd = directory;
+        h.native.context_ratio = ratio;
+        var tools: TestTools = .{};
+        h.native.tools = tools.tools();
+        try testing.expect(!(try PayloadView.read(arena, &h.native)).known);
+        var events: std.Io.Writer.Allocating = .init(arena);
+        try h.native.agent().prompt(.{ .text = "Synthetic task." });
+        try pull(&h.native, &events, null);
+        const view = try PayloadView.read(arena, &h.native);
+        try h.finish();
+        try testing.expectEqual(1, h.server.bodies.items.len);
+        const json = h.server.bodies.items[0];
+        const body = try PayloadBody.read(arena, json);
+        try testing.expect(view.known);
+        try testing.expectEqual(2, body.messages.len);
+        try testing.expectEqual(.system, body.messages[0].role);
+        try testing.expectEqual(.user, body.messages[1].role);
+        try testing.expectEqualStrings("Synthetic task.", body.messages[1].content);
+        if (ratio == 1) {
+            var sums: [3]i64 = @splat(0);
+            var counts: [3]i64 = @splat(0);
+            for (view.segments, 0..) |row, index| {
+                const group = @backingInt(payload_group(row.kind));
+                sums[group] += row.tokens;
+                counts[group] += 1;
+                if (index > 0) {
+                    const previous = view.segments[index - 1];
+                    const prior_group = @backingInt(payload_group(previous.kind));
+                    try testing.expect(prior_group <= group);
+                    if (prior_group == group) try testing.expect(previous.tokens >= row.tokens);
+                }
+            }
+            try testing.expect(counts[0] > 0);
+            try testing.expectEqual(body.tools.len, @as(usize, @intCast(counts[0])));
+            try testing.expectEqual(try payload_tool_sum(arena, json, body), sums[0]);
+            const system: i64 = @intCast(body.messages[0].content.len / 4);
+            try testing.expect(system >= sums[1]);
+            try testing.expect(system - sums[1] <= counts[1]);
+            _ = try payload_row(view, .base, "");
+            _ = try payload_row(view, .workdir, "");
+            const messages: i64 = @intCast(body.messages[1].content.len / 4 + 4);
+            try testing.expectEqual(messages, sums[2]);
+            total = sums[0] + sums[1] + sums[2];
+            try testing.expectEqual(total, view.estimate);
+        } else {
+            try testing.expect(@abs(view.estimate - 2 * total) <= view.segments.len);
+            try testing.expectEqual(2.0, view.ratio);
+        }
+    }
 }
 
 test "agent core: a worker's wait ends the turn after its batch; a user message takes it back" {
