@@ -298,6 +298,8 @@ pub const Mail = struct {
     event_kind: MailKind,
     priority: MailPriority = .normal,
     child_end: ?ChildEnd = null,
+    /// The subject of a host notice, if it is about one run.
+    notice_run: ?[]const u8 = null,
     id: i64 = 0,
     at: i64 = 0,
     sender: []const u8 = "",
@@ -362,6 +364,7 @@ pub const Mail = struct {
             mail.chain,
             mail.failed,
         }) |text| gpa.free(text);
+        if (mail.notice_run) |run| gpa.free(run);
         if (mail.child_end) |end| {
             gpa.free(end.run);
             if (end.tip) |tip| gpa.free(tip);
@@ -380,6 +383,7 @@ pub const Mail = struct {
 pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
     if (mail.hops > HOPS_MAX) return error.Constraint;
     if ((mail.kind() == .child_end) != (mail.child_end != null)) return error.BadRow;
+    if (mail.notice_run != null and mail.kind() != .notice) return error.BadRow;
     db.lock();
     defer db.unlock();
     var statement = try db.prepare(
@@ -400,6 +404,7 @@ pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
     try statement.bind_int(10, @intFromBool(mail.read));
     try statement.bind_text(11, mail.failed);
     try statement.bind_text(12, @tagName(mail.kind()));
+    if (mail.notice_run) |run| try statement.bind_text(13, run);
     if (mail.child_end) |end| {
         try statement.bind_text(13, end.run);
         try statement.bind_text(14, @tagName(end.status));
@@ -415,8 +420,8 @@ pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
 const MAIL_COLUMNS = "id, at, sender, recipient, text, urgent, call, reply_to, read, " ++
     "hops, chain, delivered, failed, kind, run, status, exit, tip, priority, verdict";
 
-const MAIL_ORDER_SQL = " ORDER BY CASE priority " ++
-    "WHEN 'interrupt' THEN 0 WHEN 'first' THEN 1 ELSE 2 END, id";
+// Priority is wake metadata, not the delivery order.
+const MAIL_ORDER_SQL = " ORDER BY urgent DESC, id";
 
 /// Marks a row delivered at the wall time of the database, once: its sender sees how long
 /// the delivery took. The takes have no clock of their own.
@@ -487,7 +492,13 @@ fn mail_row(statement: *sqlite.Statement, gpa: std.mem.Allocator) Error!Mail {
         u8,
         statement.column_text(entry[1]),
     );
-    if (mail.kind() == .child_end) mail.child_end = try read_child_end(statement, gpa);
+    switch (mail.kind()) {
+        .child_end => mail.child_end = try read_child_end(statement, gpa),
+        .notice => if (statement.column_type(14) != .null) {
+            mail.notice_run = try gpa.dupe(u8, statement.column_text(14));
+        },
+        else => {},
+    }
     return mail;
 }
 
@@ -513,7 +524,7 @@ fn read_child_end(statement: *sqlite.Statement, gpa: std.mem.Allocator) Error!Ch
     };
 }
 
-/// Takes the unread rows of `recipient` in priority order, then by oldest id, at
+/// Takes the unread rows of `recipient` by oldest id (urgent first), at
 /// most `limit`, and marks them read and delivered in the same transaction. Replies to the
 /// recipient's own open calls stay unread: `reply_wait` takes them.
 pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u32) Error![]Mail {
@@ -1643,6 +1654,7 @@ test "workers db: a run row longer than the stack buffer is written whole" {
     try testing.expectEqualStrings(long, all[0].@"error");
 }
 
+// reference: f7d4d049:server/src/workers/db.zig:1564
 test "workers db: mail is taken once, urgent first; a delivered call is not answered" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
@@ -1681,9 +1693,9 @@ test "workers db: mail is taken once, urgent first; a delivered call is not answ
     defer Mail.free_all(gpa, taken);
     try testing.expectEqual(@as(usize, 3), taken.len);
     try testing.expectEqualStrings("two", taken[0].text);
-    try testing.expectEqual(MailKind.call, taken[1].kind());
-    try testing.expect(taken[1].delivered);
-    try testing.expectEqualStrings("one", taken[2].text);
+    try testing.expectEqualStrings("one", taken[1].text);
+    try testing.expectEqual(MailKind.call, taken[2].kind());
+    try testing.expect(taken[2].delivered);
     const again = try mail_take(t.db, gpa, "yw_b", 10);
     defer Mail.free_all(gpa, again);
     try testing.expectEqual(@as(usize, 0), again.len);
@@ -1779,6 +1791,7 @@ test "workers db: claims live in kv bus; a busy claim waits and its holder gets 
     try testing.expectEqualStrings(SENDER_YMIR, mails_b[0].sender);
 }
 
+// reference: f7d4d049:server/src/workers/db.zig:1065
 test "workers db: an oracle takes only waiting calls; the end routes them back to main; the rows survive a restart" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
@@ -1811,6 +1824,7 @@ test "workers db: an oracle takes only waiting calls; the end routes them back t
             .recipient = main,
             .text = "which port?",
             .call = true,
+            .urgent = true,
         },
         20,
     );
@@ -1827,6 +1841,8 @@ test "workers db: an oracle takes only waiting calls; the end routes them back t
     defer Mail.free_all(gpa, taken);
     try testing.expectEqual(@as(usize, 2), taken.len);
     for (taken) |mail| try testing.expect(mail.call);
+    try testing.expectEqual(b, taken[0].id);
+    try testing.expectEqual(a, taken[1].id);
     var buffer: [64]u8 = undefined;
     try testing.expectEqualStrings("o_1", (try route_get(t.db, &buffer, a)).?.oracle);
     try testing.expectEqual(@as(usize, 0), (try calls_waiting(t.db, main, &ids)).ids.len);

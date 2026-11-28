@@ -1249,6 +1249,33 @@ test "workers tools: msg to everyone, to an ended run, and the sent list give th
     try testing.expect(std.mem.find(u8, none.text, "You sent no messages.") != null);
 }
 
+// reference: f7d4d049:server/src/workers/db.zig:1564
+// The same three messages, read through the model tool.
+test "workers tools: inbox puts urgent mail first, then orders by id" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try db_module.run_put(rig.db, testing.allocator, &.{
+        .id = "yw_b",
+        .parent = "sup:s1",
+        .state = .running,
+    }, "s1", null);
+    rig.coordinator.caller.id = "yw_a";
+    const arena = rig.arena.allocator();
+    for ([_][]const u8{
+        "{\"action\":\"send\",\"to\":\"yw_b\",\"text\":\"one\"}",
+        "{\"action\":\"send\",\"to\":\"yw_b\",\"text\":\"two\",\"urgent\":true}",
+        "{\"action\":\"call\",\"to\":\"yw_b\",\"text\":\"why?\"}",
+    }) |args| {
+        const sent = try rig.coordinator.call(arena, .msg, args);
+        try testing.expect(!sent.failed);
+    }
+    rig.coordinator.caller.id = "yw_b";
+    const read = try rig.coordinator.call(arena, .msg, "{\"action\":\"read\"}");
+    try testing.expectEqualStrings("#2 from yw_a:\ntwo\n\n#1 from yw_a:\none\n\n" ++
+        "#3 from yw_a (a call: answer with msg reply id 3):\nwhy?", read.text);
+}
+
 test "workers tools: msg call and reply; wait ends the turn with its kind; query reads rows" {
     var rig: Rig = undefined;
     try rig.init();
@@ -1399,9 +1426,9 @@ test "workers tools: wait gives the reference refusals and hands each kind to th
     try testing.expectEqual(@as(f64, 0.5), rig.direct.turn_wait.?.seconds);
 }
 
-// no reference test: git grep -n 'finding' a0301b53d -- src/worker_host/*test.odin
+// reference: f7d4d049:server/src/workers/db.zig:1463
 // Kind is typed in storage; the model still sends the same body.
-test "typed waits: model finding prefix sets the stored kind" {
+test "typed waits: model prefixes and call precedence set the stored kind" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -1410,16 +1437,26 @@ test "typed waits: model finding prefix sets the stored kind" {
         .parent = "sup:s1",
         .state = .queued,
     }, "s1", null);
-    const sent = try rig.coordinator.call(
-        rig.arena.allocator(),
-        .msg,
-        "{\"action\":\"send\",\"to\":\"yw_x\",\"text\":\"[ymir finding] Needs a fix\"}",
-    );
-    if (sent.failed) return error.TestSendFailed;
-    const mail = try db_module.mail_take(rig.db, testing.allocator, "yw_x", 1);
-    defer db_module.Mail.free_all(testing.allocator, mail);
-    if (mail.len != 1) return error.TestNoMail;
-    try testing.expectEqual(db_module.MailKind.finding, mail[0].kind());
+    const arena = rig.arena.allocator();
+    for ([_]struct { action: []const u8, body: []const u8, kind: db_module.MailKind }{
+        .{ .action = "send", .body = "[ymir finding] a bug", .kind = .finding },
+        .{ .action = "send", .body = "[ymir decision] keep", .kind = .decision },
+        .{ .action = "call", .body = "[ymir finding] x", .kind = .call },
+    }) |case| {
+        rig.coordinator.caller.id = if (case.kind == .decision) "sup:s1" else "yw_a";
+        const args = try std.json.Stringify.valueAlloc(arena, .{
+            .action = case.action,
+            .to = "yw_x",
+            .text = case.body,
+        }, .{});
+        const sent = try rig.coordinator.call(arena, .msg, args);
+        if (sent.failed) return error.TestSendFailed;
+        const mail = try db_module.mail_take(rig.db, testing.allocator, "yw_x", 1);
+        defer db_module.Mail.free_all(testing.allocator, mail);
+        if (mail.len != 1) return error.TestNoMail;
+        try testing.expectEqual(case.kind, mail[0].kind());
+        try testing.expectEqualStrings(case.body, mail[0].text);
+    }
 }
 
 test "workers tools: approval: msg refuses the wake prefix and a reply to a wake mail" {

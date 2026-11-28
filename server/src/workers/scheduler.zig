@@ -211,7 +211,8 @@ pub fn end_text(
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const event = child_end_event(arena.allocator(), run);
-    return end_text_event(gpa, run, event, subtree, answer, unjudged, config);
+    const review = try risk_review.notice_of(arena.allocator(), run);
+    return end_text_event(gpa, run, event, subtree, answer, review.text, unjudged, config);
 }
 
 fn end_text_event(
@@ -220,16 +221,21 @@ fn end_text_event(
     event: db_module.ChildEnd,
     subtree: run_module.Usage,
     answer: []const u8,
+    review: []const u8,
     unjudged: bool,
     config: actor_module.Config,
 ) error{OutOfMemory}![]u8 {
-    var review_arena: std.heap.ArenaAllocator = .init(gpa);
-    defer review_arena.deinit();
-    const review = try risk_review.notice_of(review_arena.allocator(), run);
+    var evidence_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer evidence_arena.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const evidence = if (run.report_red_green.len > 0)
-        std.json.parseFromSliceLeaky(red_green.Report, review_arena.allocator(), run.report_red_green, .{ .ignore_unknown_fields = true }) catch null
+        std.json.parseFromSliceLeaky(
+            red_green.Report,
+            evidence_arena.allocator(),
+            run.report_red_green,
+            .{ .ignore_unknown_fields = true },
+        ) catch null
     else
         null;
     end_text_write(
@@ -1061,8 +1067,9 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     const facts = scheduler.plan_facts(progress_arena.allocator(), run);
     const snapshot = facts.progress;
     const prose = if (answer.len != 0) answer else run.result;
+    const review = try risk_review.notice_of(progress_arena.allocator(), run);
     var event = child_end_event(progress_arena.allocator(), run);
-    event.verdict = facts.verdict;
+    event.verdict = review.verdict orelse facts.verdict;
     const text = try end_text_event(
         gpa,
         run,
@@ -1073,6 +1080,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
             u8,
             &.{ snapshot, "\n\n", prose },
         ),
+        review.text,
         facts.unjudged,
         scheduler.actor.config,
     );
@@ -1175,6 +1183,7 @@ fn tell_nudge(scheduler: *Scheduler, index: u32) Error!void {
     defer gpa.free(text);
     _ = try db_module.mail_send(scheduler.db, .{
         .event_kind = .notice,
+        .notice_run = run.id,
         .sender = db_module.SENDER_YMIR,
         .recipient = run.parent,
         .text = text,

@@ -2557,16 +2557,12 @@ fn brief_mail(db: sqlite.Db, arena: Allocator, id: []const u8) ![]const BriefLat
         var item: BriefLater = .{
             .at = statement.column_int(1),
             .from = try arena.dupe(u8, statement.column_text(2)),
-            .kind = switch (kind) {
-                .call => .call,
-                .steer => .steer,
-                else => .mail,
-            },
+            .kind = if (kind == .call) .call else .mail,
             .text = try arena.print("#{d} {s}", .{ statement.column_int(0), body }),
             .stamp = try arena.dupe(u8, statement.column_text(5)),
         };
-        // The compact brief omits the display head of a steer.
-        if (kind == .steer) {
+        // A steer head changes the brief display, not the stored kind or wake behavior.
+        if (std.mem.startsWith(u8, body, db_module.STEER_PREFIX)) {
             const end = std.mem.findScalar(u8, body, ']') orelse body.len;
             if (end > db_module.STEER_PREFIX.len and end < body.len) {
                 item.kind = .steer;
@@ -4448,6 +4444,47 @@ test "runner coordination: effort alone does not select a model change" {
     , "worker: effort is only valid on start and model");
 }
 
+// reference: f7d4d049:server/src/runner/coordination.zig:2515
+test "runner coordination: a plain send with a steer head keeps its brief display" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s1", .session = "s1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_w1",
+        .parent = "sup:s1",
+        .task = "Do X.",
+        .state = .running,
+    }, "s1", null);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sent = try coordination.coordinator.call(arena, .msg, "{\"action\":\"send\",\"to\":\"yw_w1\",\"text\":" ++
+        "\"[ymir steer from sup:s1]\\nAlso Y.\"}");
+    try testing.expect(!sent.failed);
+    const mail = (try db_module.mail_get(coordination.db, arena, 1)) orelse
+        return error.TestNoMail;
+    try testing.expectEqual(.message, mail.kind());
+    try testing.expect(!mail.urgent);
+    var stop: std.atomic.Value(bool) = .init(false);
+    const brief = try Coordination.helper_call(
+        &coordination,
+        arena,
+        .brief_of,
+        "{\"id\":\"yw_w1\"}",
+        &stop,
+    );
+    try testing.expect(!brief.failed);
+    try testing.expectEqualStrings("Task of yw_w1 (running):\nDo X.\n\nSent later (1):\n" ++
+        "- 1970-01-01 00:00 UTC steer from sup:s1:\nAlso Y.\n\nLast report:\n(none yet)\n\n" ++
+        "Result: none (no report{} in this attempt)\n\nNo branch of its own.", brief.text);
+}
+
 test "runner coordination: tools.worker_look and proc_stack give the reference text" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
@@ -5185,7 +5222,7 @@ const MAIL_EVENT_ROWS_MAX = 64;
 
 /// The mail for the caller worth ending a wait on run `awaited`, as the wait names it;
 /// empty: none. Calls, replies, urgent mail, findings, mail from main and the host's notices
-/// count, but not the awaited run's own end; plain sends stay unread for the next request.
+/// count, except for notices about the awaited run. Plain sends stay unread for the next request.
 /// Then a call to the caller that nobody answered and no handler took.
 fn mail_event(
     coordination: *Coordination,
@@ -5212,6 +5249,7 @@ fn mail_event(
                 return "A notice";
             },
             .notice => {
+                if (std.mem.eql(u8, unread.column_text(3), awaited)) continue;
                 // The awaited run's end makes its unread mail undeliverable: its end tells it.
                 if (std.mem.startsWith(u8, text, "[ymir undeliverable]") and
                     std.mem.find(u8, text, lost) != null) continue;
@@ -7673,6 +7711,60 @@ test "steer during wait leaves the message for the worker input" {
         try testing.expectEqual(1, input.len);
         try testing.expectEqualStrings("[ymir steer from sup:s_1]\nChange the task", input[0].text);
     }
+}
+
+// reference: f7d4d049:server/src/runner/coordination.zig:4953
+test "runner coordination: an awaited child's report nudge does not end the wait" {
+    const gpa = testing.allocator;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s1", .session = "s1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, coordination.db, time.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = TestHost.begin },
+    });
+    defer scheduler.deinit();
+    const run: run_module.Run = setup: {
+        var child: run_module.Run = .{};
+        errdefer child.deinit(gpa);
+        try child.set(gpa, "id", "yw_child");
+        try child.set(gpa, "parent", "sup:s1");
+        try child.set(gpa, "task", "work, then report{}");
+        break :setup child;
+    };
+    const child = try scheduler.start(run);
+    try scheduler.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "no report" } } });
+    try testing.expectEqual(.running, scheduler.actor.get(child).state);
+    try testing.expectEqual(1, try db_module.mail_unread(coordination.db, "sup:s1"));
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"ids\":[\"yw_child\"],\"seconds\":0}";
+    const quiet = try coordination.wait_helper(arena.allocator(), args, &stop);
+    try testing.expect(!quiet.failed);
+    const fields = try parse_args(std.json.Value, arena.allocator(), quiet.details_json);
+    const waited = fields.object.get("yw_child") orelse return error.TestNoChild;
+    try testing.expectEqualStrings("timeout", json_string(waited.object.get("state")));
+    try testing.expectEqual(null, fields.object.get("notice"));
+
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .notice,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = "sup:s1",
+        .text = "An unrelated host notice",
+    }, 1);
+    const interrupted = try coordination.wait_helper(arena.allocator(), args, &stop);
+    try testing.expect(std.mem.find(u8, interrupted.details_json, "\"notice\":\"A notice\"") != null);
 }
 
 test "runner coordination: mail that ends a wait names itself; plain sends do not end it" {
