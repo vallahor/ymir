@@ -497,6 +497,8 @@ pub const Index = struct {
             }
             if (hits.items.len >= limit) break;
         }
+        // A stop during the last page must not publish its matches.
+        try stop.check();
         return .{
             .hits = hits.items,
             .total = @max(total, hits.items.len),
@@ -601,6 +603,25 @@ fn hit_of(arena: Allocator, match: GrepMatch) error{OutOfMemory}!Hit {
 // Tests ----------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+// reference: src/harness/fff_search.odin:151-153
+test "search receiver: a cancel during the final fff page discards that page" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var flag: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .pages = 1, .per_page = 1, .stop_flag = &flag };
+    const index: Index = .{ .handle = &fake };
+    try testing.expectError(error.Canceled, index.grep(
+        &Fake.API,
+        memory.allocator(),
+        "word",
+        .plain,
+        10,
+        0,
+        .{ .io = testing.io, .flag = &flag },
+    ));
+    try testing.expectEqual(1, fake.calls);
+}
 
 test "fff: a missing file, a file that is not a library and a library without fff's functions do not load" {
     var tmp = testing.tmpDir(.{});

@@ -1627,7 +1627,7 @@ fn list_matching(
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => |cause| return .{
-                .failure = try stopped(arena, "find", cause),
+                .failure = try stopped(arena, .find, cause),
             },
         };
 }
@@ -1743,7 +1743,7 @@ fn listing_stopped(
 ) error{OutOfMemory}!Result {
     if (backend == .rg and cause == error.Canceled)
         return .{ .failed = true, .text = "search cancelled" };
-    return stopped(arena, "find", cause);
+    return stopped(arena, .find, cause);
 }
 
 pub fn guess_admits(
@@ -2217,14 +2217,23 @@ fn walk_order(_: void, a: []const u8, b: []const u8) bool {
     return false;
 }
 
+pub const GREP_CANCELED: Result = .{ .text = "search cancelled", .failed = true };
+
 /// The result of a grep or find that a stop ended.
-fn stopped(arena: std.mem.Allocator, tool: []const u8, err: Stop.Error) error{OutOfMemory}!Result {
+fn stopped(
+    arena: std.mem.Allocator,
+    tool: enum { grep, find },
+    err: Stop.Error,
+) error{OutOfMemory}!Result {
     return switch (err) {
-        error.Canceled => .{ .text = catalog.INTERRUPTED, .failed = true },
+        error.Canceled => switch (tool) {
+            .grep => GREP_CANCELED,
+            .find => .{ .text = catalog.INTERRUPTED, .failed = true },
+        },
         error.Timeout => fail(
             arena,
             "{s} stopped at its {d} s limit: narrow the path or the pattern",
-            .{ tool, SEARCH_MS_MAX / 1000 },
+            .{ @tagName(tool), SEARCH_MS_MAX / 1000 },
         ),
     };
 }
@@ -3374,7 +3383,7 @@ pub fn grep(
         .context = @intCast(context_given),
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
+        error.Canceled, error.Timeout => |stop| return stopped(arena, .grep, stop),
     };
     const used: Searcher.Backend = switch (route) {
         .rg => .rg,
@@ -3458,7 +3467,7 @@ pub fn grep(
             override,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
+            error.Canceled, error.Timeout => |stop| return stopped(arena, .grep, stop),
         };
         if (walked.unlisted) |unlisted| return unlisted_failure(arena, unlisted);
         // Rows, the limit cut and the spill file follow the file order.
@@ -3488,7 +3497,7 @@ pub fn grep(
             (form == .model or form == .plain) and grep_alternatives(pattern) >= GREP_MAP_ALTS,
     };
     for (files) |file| {
-        search.stop.check() catch |err| return stopped(arena, "grep", err);
+        search.stop.check() catch |err| return stopped(arena, .grep, err);
         if (route != .rg and kind == .directory) if (glob) |g| {
             if (!glob_keeps(g, file)) continue;
         };
@@ -7826,7 +7835,7 @@ test "harness files: a cancel and the deadline stop grep and find" {
         canceled,
     );
     try testing.expect(grep_canceled.failed);
-    try testing.expectEqualStrings(catalog.INTERRUPTED, grep_canceled.text);
+    try testing.expectEqualStrings("search cancelled", grep_canceled.text);
     const find_canceled = try find(
         arena,
         &fixture.context,

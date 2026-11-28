@@ -3269,6 +3269,298 @@ test "harness: the scratch folder and ymir's state stay out of find and grep" {
     try testing.expectEqual(0, failed);
 }
 
+const Searcher = @import("../search/backends.zig");
+
+fn search_receiver_setup(fixture: *Fixture) !void {
+    const arena = fixture.arena_state.allocator();
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    try fixture.harness.search.configure(.{
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+        .fff = .{ .override = library },
+    });
+    try testing.expect(fixture.harness.search.rg != null);
+}
+
+fn search_receiver_call(fixture: *Fixture, tool: catalog.Kind, args: []const u8) catalog.Result {
+    return fixture.harness.run(
+        fixture.arena_state.allocator(),
+        tool,
+        args,
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+}
+
+fn expect_no_scratch(text: []const u8) !void {
+    for ([_][]const u8{ "copy/a.odin", "scratch_needle", "tmp/w1", "project.json" }) |name| {
+        try testing.expect(std.mem.find(u8, text, name) == null);
+    }
+}
+
+// reference: src/harness/miss_hint_test.odin:72
+test "search receiver: scratch stays out of find, grep and scout" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try search_receiver_setup(&fixture);
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    try put_file(root, ".ymir/local/.gitignore", "*\n");
+    try put_file(root, ".ymir/local/tmp/w1/copy/a.odin", "package a // scratch_needle\n");
+    try put_file(root, "src/a.odin", "package a\n");
+    try put_file(root, ".ymir/local/project.json", "{}");
+
+    try testing.expectEqual(.fff, fixture.harness.search.order.load(.acquire));
+    for ([_]Searcher.Order{ .fff, .rg, .builtin }) |order| {
+        fixture.harness.search.set_order(order);
+        const listing = if (order == .builtin) "{\"search\":\"odin\"}" else "{\"search\":\"rg\"}";
+        // The reference runs these on the default order. fff declines a find glob.
+        // An explicit walk is a glob override on both hosts (the H336 ledger note).
+        if (order != .builtin) {
+            for ([_][]const u8{ "{\"pattern\":\"*.odin\"}", "{\"pattern\":\"*\"}" }) |args| {
+                const got = search_receiver_call(&fixture, .find, args);
+                errdefer std.debug.print("find {t} {s}: {q}\n", .{ order, args, got.text });
+                try testing.expect(!got.failed);
+                try expect_no_scratch(got.text);
+                try testing.expectEqualStrings(
+                    "summary: 1 file in 1 folder\n\"src/\"[1]: a.odin\n",
+                    got.text,
+                );
+                try testing.expectEqualStrings(listing, got.details_json);
+            }
+        }
+        const got = search_receiver_call(&fixture, .grep, "{\"pattern\":\"scratch_needle\"}");
+        errdefer std.debug.print("grep {t}: {q}\n", .{ order, got.text });
+        try testing.expect(!got.failed);
+        try expect_no_scratch(got.text);
+        const details = if (order == .fff) "{\"search\":\"fff\"}" else listing;
+        try testing.expectEqualStrings(details, got.details_json);
+    }
+
+    const dir = try Io.Dir.cwd().openDir(testing.io, root, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var disk: @import("../scout/tree.zig").DiskTree = .{ .io = testing.io, .root = dir };
+    var tree = disk.tree();
+    tree.checkout = root;
+    var finder: TreeFinder = .{ .io = testing.io };
+    defer finder.deinit();
+    var scout: @import("../scout/tool.zig").Scout = .{
+        .io = testing.io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+    };
+    const got = try scout.call(arena, "{\"mode\":\"tree\",\"depth\":6,\"json\":true}", false);
+    errdefer std.debug.print("scout: {q}\n", .{got.text});
+    try testing.expect(!got.failed);
+    try expect_no_scratch(got.text);
+    try testing.expect(std.mem.find(u8, got.text, "a.odin") != null);
+}
+
+// reference: src/harness/search_regression_test.odin:312
+// a0301b53d:src/harness/fff_search.odin:138-172
+test "search receiver: fff, rg and walk give all permitted match lines" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try search_receiver_setup(&fixture);
+    try put_file(fixture.root, "case.txt", "lower\nLOWER\nSpace WORD\n\n" ++
+        "literal.dot\nliteralXdot\n_AZaz09\n");
+    try put_file(fixture.root, "second.txt", "other\n");
+    // H408: a positive glob cannot admit a secret, even if it matches the pattern.
+    try put_file(fixture.root, "src/.env", "literal\n");
+    for ([_]Searcher.Order{ .fff, .rg, .builtin }) |order| {
+        fixture.harness.search.set_order(order);
+        const cut = search_receiver_call(
+            &fixture,
+            .grep,
+            "{\"pattern\":\"literal\",\"limit\":1,\"expand\":\"none\"}",
+        );
+        try testing.expect(!cut.failed);
+        try testing.expectEqualStrings(
+            "[cut: 1 of 2 lines shown; the last line says more]\ncase.txt:5:literal.dot\n" ++
+                "[1 more lines: 1 of 2 lines shown (2 matching lines in 1 files); " ++
+                "narrow the pattern or the path, or raise limit]\n",
+            cut.text,
+        );
+        const details = switch (order) {
+            .fff => "{\"search\":\"fff\"}",
+            .rg => "{\"search\":\"rg\"}",
+            .builtin => "{\"search\":\"odin\"}",
+        };
+        try testing.expectEqualStrings(details, cut.details_json);
+        const all = search_receiver_call(
+            &fixture,
+            .grep,
+            "{\"pattern\":\"literal\",\"expand\":\"none\"}",
+        );
+        try testing.expect(!all.failed);
+        try testing.expectEqualStrings(
+            "case.txt:5:literal.dot\ncase.txt:6:literalXdot\n",
+            all.text,
+        );
+        try testing.expectEqualStrings(details, all.details_json);
+        const glob = search_receiver_call(
+            &fixture,
+            .grep,
+            "{\"pattern\":\"literal\",\"glob\":\"*\",\"expand\":\"none\"}",
+        );
+        try testing.expect(!glob.failed);
+        try testing.expectEqualStrings(all.text, glob.text);
+        try testing.expectEqualStrings(
+            if (order == .fff) "{\"search\":\"rg\"}" else details,
+            glob.details_json,
+        );
+    }
+
+    fixture.harness.search.set_order(.fff);
+    const written = search_receiver_call(
+        &fixture,
+        .write,
+        "{\"path\":\"new.txt\",\"content\":\"literal\\n\"}",
+    );
+    try testing.expect(!written.failed);
+    const rescanned = search_receiver_call(
+        &fixture,
+        .grep,
+        "{\"pattern\":\"literal\",\"expand\":\"none\"}",
+    );
+    try testing.expect(!rescanned.failed);
+    try testing.expectEqualStrings(
+        "case.txt:5:literal.dot\ncase.txt:6:literalXdot\nnew.txt:1:literal\n",
+        rescanned.text,
+    );
+    try testing.expectEqualStrings("{\"search\":\"fff\"}", rescanned.details_json);
+}
+
+const CANCEL_START_POLLS_MAX = 1000;
+const CancelStart = (Io.Cancelable || error{RgDidNotStart})!Io.Clock.Timestamp;
+
+fn cancel_after_rg_starts(
+    dir: Io.Dir,
+    stop: *std.atomic.Value(bool),
+    outcome_slot: *CancelStart,
+) void {
+    defer stop.store(true, .release);
+    outcome_slot.* = wait_for_rg(dir);
+}
+
+fn wait_for_rg(dir: Io.Dir) CancelStart {
+    for (0..CANCEL_START_POLLS_MAX) |_| {
+        if (dir.access(testing.io, "root/rg.pid", .{})) {
+            try testing.io.sleep(.fromMilliseconds(50), .awake);
+            return Io.Clock.Timestamp.now(testing.io, .awake);
+        } else |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.FileNotFound => {},
+            else => return error.RgDidNotStart,
+        }
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.RgDidNotStart;
+}
+
+// reference: src/harness/search_cancel_test.odin:24
+test "search receiver: cancel does not start rg or leave its started process alive" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    try put_file(fixture.root, "a.txt", "needle\n");
+    // exec keeps the sleeping process at the PID the fixture records.
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = "rg",
+        .data = "#!/bin/sh\nprintf '%s\\n' \"$$\" > rg.pid\nexec /bin/sleep 30\n",
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+    const rg = try fixture.tmp.dir.realPathFileAlloc(io, "rg", arena);
+    try fixture.harness.search.configure(.{ .order = .rg, .rg = rg });
+    try testing.expect(fixture.harness.search.rg != null);
+    const args = "{\"pattern\":\"needle\"}";
+    fixture.no_stop.store(true, .release);
+    var started = Io.Clock.Timestamp.now(io, .awake);
+    const before = search_receiver_call(&fixture, .grep, args);
+    try testing.expect(before.failed);
+    try testing.expect(started.untilNow(io).raw.toMilliseconds() < 1000);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "root/rg.pid", .{}));
+
+    fixture.no_stop.store(false, .release);
+    var cancel_start: CancelStart = error.RgDidNotStart;
+    const watcher = try std.Thread.spawn(.{}, cancel_after_rg_starts, .{
+        fixture.tmp.dir, &fixture.no_stop, &cancel_start,
+    });
+    started = Io.Clock.Timestamp.now(io, .awake);
+    const result = search_receiver_call(&fixture, .grep, args);
+    const ended = Io.Clock.Timestamp.now(io, .awake);
+    watcher.join();
+    const canceled = try cancel_start;
+    const raw = try fixture.tmp.dir.readFileAlloc(io, "root/rg.pid", arena, .limited(32));
+    const pid = try std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, raw, "\r\n"), 10);
+    try testing.expect(pid > 0);
+    try testing.expectEqual(.SRCH, std.c.errno(std.c.kill(pid, @fromBackingInt(0))));
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings("search cancelled", result.text);
+    try testing.expectEqualStrings("search cancelled", before.text);
+    const after_ms = canceled.durationTo(ended).raw.toMilliseconds();
+    try testing.expect(after_ms >= 0 and after_ms < 1000);
+    try testing.expect(started.durationTo(ended).raw.toMilliseconds() < 15_000);
+
+    const read = search_receiver_call(&fixture, .read, "{\"path\":\"a.txt\"}");
+    try testing.expect(read.failed);
+    try testing.expectEqualStrings("interrupted", read.text);
+    const find = search_receiver_call(&fixture, .find, "{\"pattern\":\"*\"}");
+    try testing.expect(find.failed);
+    try testing.expectEqualStrings("interrupted", find.text);
+    const script = fixture.harness.run(arena, .grep, args, false, &fixture.no_stop, .script);
+    try testing.expect(script.failed);
+    try testing.expectEqualStrings("interrupted", script.text);
+}
+
+// reference: src/harness/search_regression_test.odin:86
+test "search receiver: the fff capability gate preserves the fallback arguments" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try search_receiver_setup(&fixture);
+    try put_file(fixture.root, "Case/Keep.txt", "lower\nnext\n");
+    try put_file(fixture.root, "Case Space/Keep.txt", "lower\n");
+    const supported = search_receiver_call(
+        &fixture,
+        .grep,
+        "{\"pattern\":\"lower\",\"path\":\"Case\",\"expand\":\"none\"}",
+    );
+    try testing.expect(!supported.failed);
+    try testing.expectEqualStrings("Case/Keep.txt:1:lower\n", supported.text);
+    try testing.expectEqualStrings("{\"search\":\"fff\"}", supported.details_json);
+    for ([_][]const u8{
+        "{\"pattern\":\"lower\",\"path\":\"Case Space\",\"expand\":\"none\"}",
+        "{\"pattern\":\"lower\",\"path\":\"Case\",\"glob\":\"*codemode*\",\"expand\":\"none\"}",
+        "{\"pattern\":\"lower\",\"path\":\"Case\",\"ignoreCase\":true,\"expand\":\"none\"}",
+        "{\"pattern\":\"lower\",\"path\":\"Case\",\"context\":1,\"expand\":\"none\"}",
+    }, 0..) |args, index| {
+        fixture.harness.search.set_order(.rg);
+        const baseline = search_receiver_call(&fixture, .grep, args);
+        fixture.harness.search.set_order(.fff);
+        const got = search_receiver_call(&fixture, .grep, args);
+        try testing.expect(!baseline.failed);
+        try testing.expect(!got.failed);
+        try testing.expectEqualStrings(baseline.text, got.text);
+        try testing.expectEqualStrings("{\"search\":\"rg\"}", baseline.details_json);
+        errdefer std.debug.print("capability fallback {s}: {q}\n", .{ args, got.details_json });
+        try testing.expectEqualStrings(
+            if (index == 0) "{\"search\":\"rg\",\"wanted\":\"fff\"}" else "{\"search\":\"rg\"}",
+            got.details_json,
+        );
+    }
+}
+
 test "harness: a grep past the cap names its spill file; a read stops at the read cap" {
     var fixture: Fixture = undefined;
     try fixture.init();

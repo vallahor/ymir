@@ -1049,6 +1049,60 @@ test "search backends: the order, the scope and what fff takes" {
     try testing.expect(!fff_scope("src/a-b"));
 }
 
+// reference: src/harness/search_regression_test.odin:86
+test "search receiver: fff admits only safe scope and pattern bytes" {
+    try testing.expectEqualStrings("Case", scope_of("/repo", "/repo/Case") orelse
+        return error.ExpectedScope);
+    try testing.expect(scope_of("/repo", "/repo-other/Case") == null);
+    for ([_][]const u8{ "Case", "", "src/_AZaz09" }) |scope| {
+        try testing.expect(fff_scope(scope));
+    }
+    for ([_][]const u8{
+        "Case Space",      "wild*card", "question?", "bracket[", "close]", "quote\"", "single'",
+        "name:value",      "-dash",     "dot.name",  "plus+",
+        "café",
+        "Case\x00missing",
+    }) |scope| {
+        try testing.expect(!fff_scope(scope));
+    }
+    const Word = struct { text: []const u8, literal: bool = false, supported: bool = false };
+    const cases: []const Word = &.{
+        .{ .text = "lower", .supported = true },
+        .{ .text = "LOWER", .supported = true },
+        .{ .text = "_AZaz09", .supported = true },
+        .{ .text = "_AZaz09", .literal = true, .supported = true },
+        .{ .text = "" },
+        .{ .text = "", .literal = true },
+        .{ .text = "literal.dot", .literal = true, .supported = true },
+        .{ .text = "\\D+" },
+        .{ .text = "\\S+" },
+        .{ .text = "\\W+" },
+        .{ .text = "." },
+        .{ .text = "lower\n", .literal = true },
+        .{ .text = "lower\x00missing" },
+        .{ .text = "lower\x00missing", .literal = true },
+        .{ .text = "*.txt", .literal = true },
+        .{ .text = "Space WORD", .literal = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("pattern={q} literal={}\n", .{ case.text, case.literal });
+        try testing.expectEqual(case.supported, fff_word(case.text, case.literal));
+    }
+    for ([_][]const u8{
+        "name:value",
+        "-lower",
+        "lower+",
+        "lower\\missing",
+        "café",
+        "検索",
+    }) |pattern| {
+        for ([_]bool{ false, true }) |literal| {
+            errdefer std.debug.print("pattern={q} literal={}\n", .{ pattern, literal });
+            try testing.expect(!fff_word(pattern, literal));
+        }
+    }
+}
+
 test "search backends: a coverage verdict holds per folder until a rescan or its time ends" {
     var searcher: Searcher = .init(testing.allocator, testing.io, "/r");
     defer searcher.deinit();
@@ -1228,6 +1282,14 @@ test "search backends: a cancel and the deadline end an fff search (YMIR_FFF_LIB
     try testing.expectEqual(Backend.fff, found.backend);
     try testing.expectEqual(1, found.paths.len);
     try testing.expectEqualStrings("a.txt", found.paths[0]);
+    // reference: src/harness/search_cancel_test.odin:84
+    // The real index is warm; call fff directly, not the dispatcher's stop gate.
+    const canceled_at = Io.Clock.Timestamp.now(testing.io, .awake);
+    try testing.expectError(error.Canceled, searcher.by_fff(arena, root, query, 200, .{
+        .io = testing.io,
+        .flag = &flag,
+    }));
+    try testing.expect(canceled_at.untilNow(testing.io).raw.toMilliseconds() < 1_000);
     // A file written after the scan: a noted change rescans before the next search.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "word\n" });
     searcher.note_change();

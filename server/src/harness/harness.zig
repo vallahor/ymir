@@ -178,9 +178,15 @@ pub fn run_with(
     stop: *const std.atomic.Value(bool),
     presentation: bash.Presentation,
 ) Result {
-    if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
+    if (stop.load(.acquire)) return interrupted(kind, presentation);
     return harness.run_prepared(arena, kind, args_json, options, stop, presentation) catch
         .{ .text = OUT_OF_MEMORY, .failed = true };
+}
+
+fn interrupted(kind: catalog.Kind, presentation: bash.Presentation) Result {
+    // Direct grep keeps its search error. Script calls use the runner's interrupt result.
+    if (kind == .grep and presentation == .direct) return files.GREP_CANCELED;
+    return .{ .text = catalog.INTERRUPTED, .failed = true };
 }
 
 /// The path tool that reads under a library root: write, edit and bash never do.
@@ -315,7 +321,7 @@ fn run_prepared(
         .bash => harness.run_bash(arena, args, options, stop, presentation),
     };
     // The call was open at the interrupt (01 section 6.9).
-    if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
+    if (stop.load(.acquire)) return interrupted(kind, presentation);
     if (kind == .bash) {
         // Every bash run teaches the roots, as the reference shell does; only a model's
         // own command gets the hint lines.
