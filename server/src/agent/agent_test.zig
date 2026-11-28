@@ -215,6 +215,321 @@ const NO_CHANGE_GUIDE = "[ymir guide] No change yet. Next: the remaining reads i
     "Edit when you can name the place, the existing code it reuses and the done check; for a " ++
     "question, answer from what you read.";
 
+const guide_phase = @import("guide_phase.zig");
+const GUIDE_PREFIX = @import("guide.zig").PREFIX;
+const GUIDE_PIECES = outcome_pieces.Pieces.initOne(.guide);
+
+const GuideProject = struct {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const PATH = "/usr/bin:/bin";
+    const Policy = @import("../policy/layers.zig").Policy;
+    const Gate = @import("../policy/gate.zig");
+    const SessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
+
+    fixture: testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    clock: @import("../clock.zig").SystemClock,
+    git_env: std.process.Environ.Map,
+    harness: @import("../harness/harness.zig"),
+    gate: Gate,
+    set: @import("../mcp/tools.zig").Set,
+    catalog: SessionCatalog,
+
+    fn init(project: *GuideProject, in_git: bool) !void {
+        project.fixture = testing.tmpDir(.{});
+        errdefer project.fixture.cleanup();
+        project.memory = .init(gpa);
+        errdefer project.memory.deinit();
+        project.clock = .init(io);
+        const arena = project.memory.allocator();
+        const dir = project.fixture.dir;
+        try dir.createDirPath(io, "repo");
+        try dir.createDirPath(io, "home/template");
+        try dir.writeFile(io, .{ .sub_path = "repo/a.txt", .data = "one\n" });
+        const parent = try dir.realPathFileAlloc(io, ".", arena);
+        const root = try dir.realPathFileAlloc(io, "repo", arena);
+        const home = try dir.realPathFileAlloc(io, "home", arena);
+        const template = try dir.realPathFileAlloc(io, "home/template", arena);
+        project.git_env = .init(arena);
+        try project.git_env.put("PATH", PATH);
+        try project.git_env.put("HOME", home);
+        try project.git_env.put("GIT_CONFIG_NOSYSTEM", "1");
+        try project.git_env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+        try project.git_env.put("GIT_TEMPLATE_DIR", template);
+        // Do not let the non-git fixture discover the repo that contains the test cache.
+        try project.git_env.put("GIT_CEILING_DIRECTORIES", parent);
+        if (in_git) {
+            try project.git(root, &.{ "git", "init", "-q" });
+            try project.git(root, &.{ "git", "add", "a.txt" });
+            try project.git(root, &.{
+                "git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "a",
+            });
+        }
+        const tree: @import("tree_print.zig").Tree = .{
+            .io = io,
+            .cwd = root,
+            .git_env = &project.git_env,
+        };
+        try testing.expectEqual(in_git, (try tree.take(gpa, .{})).git);
+
+        var policy = try Policy.load(gpa, &.{}, .{
+            .workspace = root,
+            .project = root,
+            .home = home,
+        });
+        policy.mode = .full;
+        project.gate = .init(gpa, io, policy, .main, project.clock.clock());
+        errdefer project.gate.deinit();
+        const guard: @import("../sandbox/guard.zig").Guard = .{
+            .kind = .passthrough,
+            .available = false,
+        };
+        const keys = project.git_env.keys();
+        const values = project.git_env.values();
+        const env = try arena.alloc([]const u8, keys.len);
+        for (env, keys, values) |*entry, key, value| {
+            entry.* = try arena.print("{s}={s}", .{ key, value });
+        }
+        try project.harness.init(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = project.clock.clock(),
+            .guard = guard,
+            .profiles = &.{null},
+            .root = root,
+            .home = home,
+            .env = env,
+            .spill_dir = home,
+            .bash = "/bin/bash",
+            .warm = false,
+        });
+        errdefer project.harness.deinit();
+        const tools = @import("../harness/agent_tools.zig").of(&project.harness);
+        project.set = try .build(arena, tools, &.{});
+        try project.catalog.start(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = project.clock.clock(),
+            .harness = &project.harness,
+            .mcp_set = &project.set,
+            .gate = project.gate.agent_gate(),
+            .root = root,
+            .grammar_root = try std.fs.path.join(arena, &.{ home, "grammars" }),
+            .env = env,
+            .path_env = PATH,
+            .guard = guard,
+            .session = "s_test",
+            .policy = &project.gate,
+            .outcome = GUIDE_PIECES,
+        });
+    }
+
+    fn git(project: *const GuideProject, root: []const u8, argv: []const []const u8) !void {
+        const result = try std.process.run(gpa, io, .{
+            .argv = argv,
+            .cwd = .{ .path = root },
+            .environ_map = &project.git_env,
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        errdefer std.debug.print("git setup: {s}\n", .{result.stderr});
+        try testing.expect(result.term.success());
+    }
+
+    fn deinit(project: *GuideProject) void {
+        project.catalog.deinit();
+        project.harness.deinit();
+        project.gate.deinit();
+        project.fixture.cleanup();
+        project.memory.deinit();
+    }
+
+    fn run(project: *GuideProject, receiver: *Harness, replies: []const fake.Reply) !void {
+        try receiver.start(replies, false);
+        errdefer receiver.close();
+        const arena = project.memory.allocator();
+        const native = &receiver.native;
+        native.config.parts.cwd = try project.fixture.dir.realPathFileAlloc(io, "repo", arena);
+        native.guide.git_env = &project.git_env;
+        native.guide.pieces = GUIDE_PIECES;
+        native.tools = project.catalog.tools();
+        native.gate = project.gate.agent_gate();
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try native.agent().prompt(.{ .text = "go" });
+        try pull(native, &output, null);
+        errdefer std.debug.print("guide turn:\n{s}\n", .{output.written()});
+        try testing.expect(std.mem.endsWith(u8, output.written(), "done\n"));
+    }
+};
+
+fn guide_answer(
+    arena: std.mem.Allocator,
+    answer: []const u8,
+    calls: []const types.ToolCall,
+) !fake.Reply {
+    const codec = @import("../wire/codec.zig");
+    var buffer: std.Io.Writer.Allocating = .init(arena);
+    const writer = &buffer.writer;
+    try writer.writeAll("data: {\"choices\":[{\"index\":0,\"delta\":" ++
+        "{\"role\":\"assistant\",\"content\":");
+    try codec.write_string(writer, answer);
+    try writer.writeAll(",\"tool_calls\":[");
+    for (calls, 0..) |call, index| {
+        if (index > 0) try writer.writeByte(',');
+        try writer.print("{{\"index\":{d},\"id\":", .{index});
+        try codec.write_string(writer, call.id);
+        try writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
+        try codec.write_string(writer, call.name);
+        try writer.writeAll(",\"arguments\":");
+        try codec.write_string(writer, call.args_json);
+        try writer.writeAll("}}");
+    }
+    try writer.writeAll("]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n");
+    return .{ .recorded = buffer.written() };
+}
+
+fn guide_result(native: *const Native, id: []const u8) !types.ToolResult {
+    for (native.history.items()) |message| {
+        for (message.blocks) |block| {
+            if (block == .tool_result and std.mem.eql(u8, block.tool_result.call_id, id)) {
+                return block.tool_result;
+            }
+        }
+    }
+    return error.MissingGuideResult;
+}
+
+fn expect_guide_head(native: *const Native, id: []const u8, phase: guide_phase.Phase) !void {
+    const result = try guide_result(native, id);
+    const output = result.parts[0].text;
+    errdefer std.debug.print("{s} guide result:\n{s}\n", .{ id, output });
+    const line = if (std.mem.find(u8, output, GUIDE_PREFIX)) |start|
+        output[start + GUIDE_PREFIX.len ..]
+    else
+        "";
+    const head = for (guide_phase.TEXT.values) |candidate| {
+        if (candidate.len > 0 and std.mem.startsWith(u8, line, candidate)) break candidate;
+    } else line;
+    try testing.expectEqualStrings(guide_phase.TEXT.get(phase), head);
+}
+
+// reference: src/agent_core/guide_test.odin:183
+// A shell write outside Git counts before the same batch's verification.
+test "guide phase reference: bash outside git" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: GuideProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const replies = [_]fake.Reply{
+        try guide_answer(arena, "", &.{
+            .{ .id = "b1", .name = "bash", .args_json = "{\"command\":\"cat a.txt\"}" },
+            .{ .id = "r1", .name = "read", .args_json = "{\"path\":\"a.txt\"}" },
+        }),
+        try guide_answer(arena, "", &.{.{
+            .id = "b2",
+            .name = "bash",
+            .args_json = "{\"command\":\"sleep 0.01; printf two > b.txt\"}",
+        }}),
+        try guide_answer(arena, "", &.{
+            .{ .id = "b3", .name = "bash", .args_json = "{\"command\":\"exit 3\"}" },
+        }),
+        .{ .script = .{ .text = "done" } },
+    };
+    var receiver: Harness = undefined;
+    try project.run(&receiver, &replies);
+    defer receiver.close();
+    const native = &receiver.native;
+    try expect_guide_head(native, "b1", .none);
+    try expect_guide_head(native, "r1", .explore);
+    const read = (try guide_result(native, "r1")).parts[0].text;
+    try testing.expectEqual(1, std.mem.count(u8, read, GUIDE_PREFIX));
+    try testing.expect(native.guide.mutated);
+    try expect_guide_head(native, "b2", .checked);
+    try expect_guide_head(native, "b3", .failed);
+    // These are all the completed batches. Count Explore on their last results.
+    var explores: u32 = 0;
+    for ([_][]const u8{ "r1", "b2", "b3" }) |id| {
+        const result = try guide_result(native, id);
+        explores += @intCast(std.mem.count(u8, result.parts[0].text, NO_CHANGE_GUIDE));
+    }
+    try testing.expectEqual(1, explores);
+    try receiver.finish();
+}
+
+// reference: src/agent_core/guide_test.odin:206
+// In Git, the shell change follows the command; a commit preserves Done without another line.
+test "guide phase reference: git phases" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: GuideProject = undefined;
+    try project.init(true);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const check = "{\"command\":\"grep -q three a.txt || exit 2\"}";
+    const done = "Done when: `grep -q three a.txt || exit 2` passes.";
+    const replies = [_]fake.Reply{
+        try guide_answer(arena, "", &.{
+            .{ .id = "b1", .name = "bash", .args_json = "{\"command\":\"cat a.txt\"}" },
+        }),
+        try guide_answer(arena, "", &.{.{
+            .id = "c1",
+            .name = "codemode",
+            .args_json = "{\"code\":\"tools.edit{path='a.txt',oldText='one',newText='uno'}\"}",
+        }}),
+        try guide_answer(arena, "", &.{.{
+            .id = "b2",
+            .name = "bash",
+            .args_json = "{\"command\":\"printf two > a.txt\"}",
+        }}),
+        try guide_answer(arena, "", &.{.{ .id = "b3", .name = "bash", .args_json = check }}),
+        try guide_answer(arena, "", &.{
+            .{
+                .id = "e1",
+                .name = "edit",
+                .args_json = "{\"path\":\"a.txt\",\"oldText\":\"two\",\"newText\":\"four\"}",
+            },
+            .{ .id = "b4", .name = "bash", .args_json = check },
+        }),
+        try guide_answer(arena, done, &.{
+            .{
+                .id = "e2",
+                .name = "edit",
+                .args_json = "{\"path\":\"a.txt\",\"oldText\":\"four\",\"newText\":\"three\"}",
+            },
+            .{ .id = "b5", .name = "bash", .args_json = check },
+        }),
+        try guide_answer(arena, "", &.{.{
+            .id = "b6",
+            .name = "bash",
+            .args_json = "{\"command\":\"git add -A && git -c user.email=t@t -c user.name=t " ++
+                "commit -qm b && git log -1 && git status\"}",
+        }}),
+        .{ .script = .{ .text = "done" } },
+    };
+    var receiver: Harness = undefined;
+    try project.run(&receiver, &replies);
+    defer receiver.close();
+    const native = &receiver.native;
+    try expect_guide_head(native, "b1", .explore);
+    try expect_guide_head(native, "c1", .changed);
+    try expect_guide_head(native, "b2", .changed);
+    try expect_guide_head(native, "b3", .failed);
+    try expect_guide_head(native, "b4", .hard);
+    try testing.expectEqualStrings("grep-qthreea.txt||exit2", native.guide.phase.done_key);
+    try expect_guide_head(native, "b5", .done);
+    try testing.expectEqual(.done, native.guide.phase.phase);
+    try expect_guide_head(native, "b6", .none);
+    const commit = try guide_result(native, "b6");
+    errdefer std.debug.print("git commit result:\n{s}\n", .{commit.parts[0].text});
+    try testing.expect(!commit.is_error);
+    try receiver.finish();
+}
+
 /// A tool set with one tool per lane; `bash` blocks until the stop flag when `block` is set.
 const TestTools = struct {
     block: bool = false,
