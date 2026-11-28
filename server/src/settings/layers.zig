@@ -760,26 +760,49 @@ comptime {
         assert(std.meta.stringToEnum(OnOff, text) != null);
 }
 
-/// The `context` setting's `at`: the fold trigger in tokens; 0: not set. The layers' objects
-/// merge field by field: the most specific layer with a positive integer `at` gives it. A
-/// layer that may not set the key, or whose value is not an object, gives nothing.
-pub fn context_at(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!u64 {
-    return context_size(gpa, stack, .at);
+/// A fold trigger and keep budget in tokens. Zero leaves the less specific value in force.
+pub const ContextScope = struct {
+    at: u64 = 0,
+    keep: u64 = 0,
+
+    fn apply(scope: *ContextScope, next: ContextScope) void {
+        if (next.at > 0) scope.at = next.at;
+        if (next.keep > 0) scope.keep = next.keep;
+    }
+};
+
+pub const ContextRole = enum { main, workers };
+
+/// The app state in ymir.db supplies role settings, not the global settings file.
+pub fn context_role_scope(
+    gpa: std.mem.Allocator,
+    state: []const u8,
+    role: ContextRole,
+) std.mem.Allocator.Error!ContextScope {
+    var document = Document.parse(gpa, state) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{},
+    };
+    defer document.deinit(gpa);
+    if (document.tag(.root) != .object) return .{};
+    const settings = document.find(.root, "settings") orelse return .{};
+    if (document.tag(settings) != .object) return .{};
+    const context = document.find(settings, "ctx") orelse return .{};
+    if (document.tag(context) != .object) return .{};
+    const scope = document.find(context, @tagName(role)) orelse return .{};
+    return context_object(&document, scope, .role);
 }
 
-/// The `context` setting's keep budget in tokens; 0: not set.
-pub fn context_keep(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!u64 {
-    return context_size(gpa, stack, .keep);
-}
-
-fn context_size(
+/// Merge each field independently. The role overrides the project, then the session wins.
+pub fn context_scope(
     gpa: std.mem.Allocator,
     stack: *const Stack,
-    key: enum { at, keep },
-) std.mem.Allocator.Error!u64 {
+    role_scope: ContextScope,
+) std.mem.Allocator.Error!ContextScope {
     const allowed = table.layers_of("context");
-    var size: u64 = 0;
+    var scope: ContextScope = .{};
     for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
+        if (layer == .session) scope.apply(role_scope);
         if (!allowed.contains(layer)) continue;
         const text = stack.get(layer).get("context") orelse continue;
         var document = Document.parse(gpa, text) catch |err| switch (err) {
@@ -787,13 +810,53 @@ fn context_size(
             else => continue,
         };
         defer document.deinit(gpa);
-        if (document.tag(.root) != .object) continue;
-        const field = document.find(.root, @tagName(key)) orelse continue;
-        if (document.tag(field) != .integer) continue;
-        const value = document.integer(field);
-        if (value > 0) size = @intCast(value);
+        scope.apply(context_object(&document, .root, .file));
     }
-    return size;
+    return scope;
+}
+
+/// The fold trigger from the settings files alone.
+pub fn context_at(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!u64 {
+    return (try context_scope(gpa, stack, .{})).at;
+}
+
+/// The keep budget from the settings files alone.
+pub fn context_keep(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!u64 {
+    return (try context_scope(gpa, stack, .{})).keep;
+}
+
+const ContextSource = enum { file, role };
+
+fn context_object(
+    document: *const Document,
+    object: Document.Index,
+    source: ContextSource,
+) ContextScope {
+    if (document.tag(object) != .object) return .{};
+    return .{
+        .at = context_tokens(document, document.find(object, "at"), source),
+        .keep = context_tokens(document, document.find(object, "keep"), source),
+    };
+}
+
+fn context_tokens(
+    document: *const Document,
+    field: ?Document.Index,
+    source: ContextSource,
+) u64 {
+    const index = field orelse return 0;
+    switch (document.tag(index)) {
+        .integer => return @intCast(@max(0, document.integer(index))),
+        .float => {
+            // The app state accepts numeric scopes. The settings files keep integer budgets.
+            if (source == .role) {
+                const value = document.number(index);
+                if (value >= 1 and value < 0x1p63) return @intFromFloat(value);
+            }
+            return 0;
+        },
+        else => return 0,
+    }
 }
 
 /// The `codemode_preferred` setting: true unless the layer in force sets false.

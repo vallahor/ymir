@@ -1176,17 +1176,19 @@ pub fn run(
     });
     defer models.deinit();
     models.put_tools_settings(try models.tools_settings_of(&loaded.stack));
+    models.context_db = global_db;
+    models.worker = worker_run != null;
     // The bench's context size folds a main session early; a worker keeps its settings.
-    if (worker_run == null) models.fold_at_env = env_fold_at(init.environ_map);
-    models.set_fold_at(try settings_layers.context_at(arena, &loaded.stack));
-    models.set_fold_keep(try settings_layers.context_keep(arena, &loaded.stack));
+    if (!models.worker) models.fold_at_env = env_fold_at(init.environ_map);
+    const context = try models.context_settings(arena, &loaded.stack);
+    models.set_fold_at(context.at);
+    models.set_fold_keep(context.keep);
     models.hooks = undo.hooks();
     models.registry = &plugin_host.registry;
     models.fold_plugins = plugins;
     models.keys = &keys;
     models.chatgpt = &chatgpt;
     models.claude_login = &claude_login;
-    models.worker = worker_run != null;
     models.worker_model = worker_model;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
@@ -2554,8 +2556,7 @@ const PolicyFeed = struct {
             stack,
             feed.run_thinking,
         );
-        const fold_at = try settings_layers.context_at(scratch.allocator(), stack);
-        const fold_keep = try settings_layers.context_keep(scratch.allocator(), stack);
+        const context_settings = try feed.models.context_settings(scratch.allocator(), stack);
         const attribution = try settings_layers.claude_attribution(scratch.allocator(), stack);
         const reuse = try settings_layers.test_reuse(scratch.allocator(), stack);
         var tools_settings = try feed.models.tools_settings_of(stack);
@@ -2576,8 +2577,8 @@ const PolicyFeed = struct {
         feed.models.set_policy_block(block);
         feed.models.set_effort_escalate(effort);
         feed.models.set_thinking(thinking);
-        feed.models.set_fold_at(fold_at);
-        feed.models.set_fold_keep(fold_keep);
+        feed.models.set_fold_at(context_settings.at);
+        feed.models.set_fold_keep(context_settings.keep);
         feed.models.put_tools_settings(tools_settings);
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.catalog) |catalog| {
@@ -2664,6 +2665,8 @@ const Models = struct {
     tools_arena: std.heap.ArenaAllocator,
     /// The fold trigger of `CTX_AT` (a main session only); 0: the `context` setting decides.
     fold_at_env: u64 = 0,
+    /// The global state handle, owned by the runner.
+    context_db: ?store.Db = null,
 
     /// The settings keys of the tools mode, and the environment variable over them.
     const TOOLS_KEYS = [_][]const u8{ "tools_mode", "tools_mode_models" };
@@ -2730,6 +2733,36 @@ const Models = struct {
         model: []const u8,
     ) error{OutOfMemory}!tools_module.Mode {
         return settings_layers.tools_mode_of(models.gpa, stack, model, models.env.get(TOOLS_ENV));
+    }
+
+    fn context_settings(
+        models: *const Models,
+        arena: std.mem.Allocator,
+        stack: *const settings_layers.Stack,
+    ) std.mem.Allocator.Error!settings_layers.ContextScope {
+        const role: settings_layers.ContextRole = if (models.worker) .workers else .main;
+        const role_scope: settings_layers.ContextScope = if (models.context_db) |db|
+            read_context_role(arena, db, role) catch |err| scope: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                std.log.warn("runner: the context role did not read: {t}", .{err});
+                break :scope .{};
+            }
+        else
+            .{};
+        return settings_layers.context_scope(arena, stack, role_scope);
+    }
+
+    fn read_context_role(
+        arena: std.mem.Allocator,
+        db: store.Db,
+        role: settings_layers.ContextRole,
+    ) (sqlite.Error || std.mem.Allocator.Error)!settings_layers.ContextScope {
+        var statement = try db.prepare("SELECT value FROM kv " ++
+            "WHERE key = 'state' AND length(CAST(value AS BLOB)) <= ?");
+        defer statement.finalize();
+        try statement.bind_int(1, files.FILE_BYTES_MAX);
+        if (!try statement.step()) return .{};
+        return settings_layers.context_role_scope(arena, statement.column_blob(0), role);
     }
 
     /// The fold trigger in force from the next fold check: `CTX_AT` when it is set, else the
@@ -5410,6 +5443,92 @@ test "runner process: the tools mode: YMIR_TOOLS first, then the model's row, th
         Native.thinking_module.Level.high,
         models.native.thinking_level.load(.acquire),
     );
+}
+
+// reference: src/state/ctx_settings_test.odin:7
+// reference: src/agent_core/ctx_settings_test.odin:54
+// Keep the worker scope separate from the global and main scopes in independent sessions.
+test "runner process: worker role context across sessions" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const state_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(state_root);
+    const layout: paths.StateLayout = .{ .root = state_root, .settings_file = &.{} };
+    const os = paths.Os.native;
+    var refusal: store.Refusal = .{};
+    {
+        var writer = try ymir_db.open(io, gpa, os, &layout, &refusal);
+        defer writer.close();
+        const state = "{\"version\":1,\"settings\":{\"ctx\":{\"main\":{\"keep\":65000}," ++
+            "\"workers\":{\"at\":190000,\"keep\":120000}}}}";
+        try ymir_db.kv_put(writer, "state", state, 1);
+    }
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", "http://127.0.0.1:9/v1");
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    const stack = settings_layers.empty_stack();
+    const worker_scope: settings_layers.ContextScope = .{ .at = 190_000, .keep = 120_000 };
+    for ([_]struct { session: []const u8, worker: bool }{
+        .{ .session = "w_ctx_one", .worker = true },
+        .{ .session = "w_ctx_two", .worker = true },
+        .{ .session = "s_main", .worker = false },
+    }) |fixture| {
+        var reader = try ymir_db.open(io, gpa, os, &layout, &refusal);
+        defer reader.close();
+        var models: Models = .init(gpa, io, clock.clock(), &env, false, .{
+            .descriptor = undefined,
+            .model = "",
+            .session = fixture.session,
+            .parts = .{ .cwd = state_root, .date = "2026-01-01" },
+            .keepwarm = false,
+        });
+        defer models.deinit();
+        models.context_db = reader;
+        models.worker = fixture.worker;
+        const context = try models.context_settings(gpa, &stack);
+        models.set_fold_at(context.at);
+        models.set_fold_keep(context.keep);
+        try models.agent().select_model("fake/m1");
+        try testing.expect(models.native_ready);
+        const main_scope: settings_layers.ContextScope = .{ .keep = 65_000 };
+        const expected = if (fixture.worker) worker_scope else main_scope;
+        try testing.expectEqual(expected.at, models.native.fold_at.load(.acquire));
+        try testing.expectEqual(expected.keep, models.native.fold_keep.load(.acquire));
+
+        // Installing settings applies project < role < session to each field.
+        var gate: PolicyGate = .init(
+            gpa,
+            io,
+            try policy_layers.Policy.load(gpa, &.{}, .{}),
+            .main,
+            clock.clock(),
+        );
+        defer gate.deinit();
+        var feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = false };
+        var reloaded = stack;
+        reloaded.set(.project, .{ .members = &.{.{
+            .key = "context",
+            .value = "{\"at\":150000,\"keep\":90000}",
+        }} });
+        try feed.sink().swap(&reloaded, false);
+        try testing.expectEqual(
+            if (fixture.worker) expected.at else 150_000,
+            models.native.fold_at.load(.acquire),
+        );
+        try testing.expectEqual(expected.keep, models.native.fold_keep.load(.acquire));
+        reloaded.set(.session, .{ .members = &.{.{
+            .key = "context",
+            .value = "{\"at\":170000}",
+        }} });
+        try feed.sink().swap(&reloaded, false);
+        try testing.expectEqual(170_000, models.native.fold_at.load(.acquire));
+        try testing.expectEqual(expected.keep, models.native.fold_keep.load(.acquire));
+    }
 }
 
 test "runner process: the fold trigger: CTX_AT over the context setting; each settings change" {
