@@ -564,12 +564,8 @@ const LiveStack = struct {
         io: Io,
         target: proc_stacks.Identity,
     ) Allocator.Error!?[]const u8 {
-        const name = try proc_stacks.name_of(arena, io, target.pid);
-        const before = proc_stacks.identify(io, target.pid) orelse return null;
-        if (!std.meta.eql(target, before)) return null;
-        const stack = try proc_stacks.stack_text(arena, io, target.pid, name);
-        const after = proc_stacks.identify(io, target.pid) orelse return null;
-        return if (std.meta.eql(target, after)) stack else null;
+        var effects: proc_stacks.StackEffects = .{};
+        return proc_stacks.stack_owned(arena, io, target, proc_stacks.StackEffects, &effects);
     }
 };
 
@@ -4627,6 +4623,100 @@ test "runner coordination: wait{} keeps the wait for the turn's end; a running j
     try testing.expectEqual(run_module.WaitKind.worker, last.kind);
     try testing.expectEqualStrings("yw_c", last.arg);
     try testing.expectEqual(@as(i64, 0), last.until_ms);
+}
+
+const StackEffectFixture = struct {
+    change: Change,
+    samples: u32 = 0,
+    identity: proc_stacks.Identity = .{ .pid = 4242, .group = 42, .session = 20, .start = 10 },
+
+    const Change = enum { none, with_output, without_output };
+    const refusal = "stacks: pid 4242 is not a running process this agent started";
+
+    pub fn read_identity(fixture: *StackEffectFixture, _: Io, pid: i32) ?proc_stacks.Identity {
+        return if (fixture.identity.pid == pid) fixture.identity else null;
+    }
+
+    const identify = read_identity;
+
+    fn descends(fixture: *StackEffectFixture, _: Allocator, _: Io, pid: i32) Allocator.Error!bool {
+        return fixture.identity.pid == pid;
+    }
+
+    pub fn read_name(
+        _: *StackEffectFixture,
+        _: Allocator,
+        _: Io,
+        _: i32,
+    ) Allocator.Error![]const u8 {
+        return "python3";
+    }
+
+    pub fn run(
+        fixture: *StackEffectFixture,
+        _: Allocator,
+        _: Io,
+        _: []const []const u8,
+    ) Allocator.Error![]const u8 {
+        fixture.samples += 1;
+        if (fixture.change != .none) fixture.identity.start = 11;
+        if (fixture.change == .without_output) return "";
+        return "Thread 1 (idle):\n    fixture_frame (fixture.py:1)\n";
+    }
+
+    fn sample(
+        fixture: *StackEffectFixture,
+        arena: Allocator,
+        io: Io,
+        identity: proc_stacks.Identity,
+    ) Allocator.Error!?[]const u8 {
+        return proc_stacks.stack_owned(arena, io, identity, StackEffectFixture, fixture);
+    }
+
+    fn expect_stack(change: Change, refusal_expected: bool, text: []const u8) !void {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        var clock: clock_module.FakeClock = .{};
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{ .id = "yw_stack", .session = "s_1", .cwd = "/p", .role = .worker },
+        });
+        defer coordination.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var fixture: StackEffectFixture = .{ .change = change };
+        var input: std.json.ObjectMap = .empty;
+        try input.put(arena, "pid", .{ .integer = fixture.identity.pid });
+        const result = try coordination.proc_stack_with(
+            arena,
+            .{ .object = input },
+            StackEffectFixture,
+            &fixture,
+        );
+        try testing.expectEqual(refusal_expected, result.failed);
+        try testing.expectEqualStrings(text, result.text);
+        try testing.expectEqual(1, fixture.samples);
+    }
+};
+
+// no reference test: git_state_test.odin and stacks_test.odin do not check PID replacement.
+test "runner coordination: H275 stack refuses replacement after sampling" {
+    try StackEffectFixture.expect_stack(
+        .none,
+        false,
+        "stack of python3 (pid 4242, via py-spy):\nThread 1 (idle):\n" ++
+            "  fixture_frame (fixture.py:1)\n",
+    );
+    try StackEffectFixture.expect_stack(.with_output, true, StackEffectFixture.refusal);
+}
+
+// no reference test: git_state_test.odin and stacks_test.odin do not check PID replacement.
+test "runner coordination: H275 stack refuses replacement before fallback" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    try StackEffectFixture.expect_stack(.without_output, true, StackEffectFixture.refusal);
 }
 
 const StackFixture = struct {

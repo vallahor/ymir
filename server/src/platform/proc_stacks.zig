@@ -62,7 +62,15 @@ pub fn hang_stack(arena: std.mem.Allocator, io: Io, root: i32) error{OutOfMemory
     const buffer = try arena.alloc(Entry, ENTRIES_MAX);
     const entries = buffer[0..list(io, buffer)];
     const found = try deepest(arena, entries, root) orelse return "";
-    return stack_text(arena, io, found.pid, found.name);
+    var effects: StackEffects = .{};
+    return (try stack_text(
+        arena,
+        io,
+        .{ .diagnostic = found.pid },
+        found.name,
+        StackEffects,
+        &effects,
+    )) orelse "";
 }
 
 /// The deepest live descendant of `root` in `entries` (root when it has none; null when root
@@ -303,41 +311,96 @@ fn stat_entry(pid: i32, text: []const u8) ?Entry {
     return .init(pid, ppid, text[open + 1 .. close]);
 }
 
-/// The stack of `pid` as text: "stack of NAME (pid N, via TOOL):", then each thread with its
-/// top STACK_FRAMES frames, cut near STACK_MAX bytes. "" when no tool can read it.
-pub fn stack_text(
+/// Sample an admitted process. Null means the process changed or stopped.
+pub fn stack_owned(
     arena: std.mem.Allocator,
     io: Io,
-    pid: i32,
+    target: Identity,
+    comptime Effects: type,
+    effects: *Effects,
+) error{OutOfMemory}!?[]const u8 {
+    const name = try effects.read_name(arena, io, target.pid);
+    const admitted: StackTarget = .{ .admitted = target };
+    const stack = (try stack_text(arena, io, admitted, name, Effects, effects)) orelse return null;
+    // The tools use a PID, not a checked handle. Discard the output if identity changed.
+    const after = effects.read_identity(io, target.pid) orelse return null;
+    return if (std.meta.eql(target, after)) stack else null;
+}
+
+pub const StackEffects = struct {
+    fn read_identity(_: *StackEffects, io: Io, pid: i32) ?Identity {
+        return identify(io, pid);
+    }
+
+    fn read_name(
+        _: *StackEffects,
+        arena: std.mem.Allocator,
+        io: Io,
+        pid: i32,
+    ) error{OutOfMemory}![]const u8 {
+        return name_of(arena, io, pid);
+    }
+
+    fn run(
+        _: *StackEffects,
+        arena: std.mem.Allocator,
+        io: Io,
+        argv: []const []const u8,
+    ) error{OutOfMemory}![]const u8 {
+        return run_tool(arena, io, argv);
+    }
+};
+
+const StackTarget = union(enum) {
+    admitted: Identity,
+    diagnostic: i32,
+};
+
+/// The stack of `target` as text: "stack of NAME (pid N, via TOOL):", then each thread with its
+/// top STACK_FRAMES frames, cut near STACK_MAX bytes. "" when no tool can read it.
+fn stack_text(
+    arena: std.mem.Allocator,
+    io: Io,
+    target: StackTarget,
     name: []const u8,
-) error{OutOfMemory}![]const u8 {
+    comptime Effects: type,
+    effects: *Effects,
+) error{OutOfMemory}!?[]const u8 {
+    const pid = switch (target) {
+        .admitted => |identity| identity.pid,
+        .diagnostic => |pid| pid,
+    };
     if (pid <= 1) return "";
     var pid_buffer: [16]u8 = undefined;
     const pid_text = std.mem.print(&pid_buffer, "{d}", .{pid}) catch unreachable;
     var body: []const u8 = "";
     var tool: Tool = .sample;
     if (std.ascii.findIgnoreCase(name, "python") != null) {
-        body = try thread_frames(arena, try run_tool(arena, io, &.{
+        const output = (try read_tool(arena, io, target, Effects, effects, &.{
             "py-spy", "dump", "--pid", pid_text,
-        }));
+        })) orelse return null;
+        body = try thread_frames(arena, output);
         tool = .@"py-spy";
     }
     if (body.len == 0) switch (builtin.os.tag) {
         .macos => {
-            body = try sample_frames(arena, try run_tool(arena, io, &.{
+            const output = (try read_tool(arena, io, target, Effects, effects, &.{
                 "/usr/bin/sample", pid_text, "1", "-file", "/dev/stdout",
-            }));
+            })) orelse return null;
+            body = try sample_frames(arena, output);
             tool = .sample;
         },
         .linux => {
-            body = try thread_frames(arena, try run_tool(arena, io, &.{
+            const output = (try read_tool(arena, io, target, Effects, effects, &.{
                 "eu-stack", "-p", pid_text,
-            }));
+            })) orelse return null;
+            body = try thread_frames(arena, output);
             tool = .@"eu-stack";
             if (body.len == 0) {
-                body = try thread_frames(arena, try run_tool(arena, io, &.{
+                const fallback = (try read_tool(arena, io, target, Effects, effects, &.{
                     "gdb", "-p", pid_text, "-batch", "-nx", "-ex", "thread apply all bt",
-                }));
+                })) orelse return null;
+                body = try thread_frames(arena, fallback);
                 tool = .gdb;
             }
         },
@@ -352,7 +415,24 @@ pub fn stack_text(
     });
     if (text.len <= STACK_MAX) return text;
     const cut = std.mem.findScalarLast(u8, text[0 .. STACK_MAX - 16], '\n') orelse 0;
-    return arena.print("{s}\n… (cut at {d} B)\n", .{ text[0..cut], STACK_MAX });
+    return try arena.print("{s}\n… (cut at {d} B)\n", .{ text[0..cut], STACK_MAX });
+}
+
+fn read_tool(
+    arena: std.mem.Allocator,
+    io: Io,
+    target: StackTarget,
+    comptime Effects: type,
+    effects: *Effects,
+    argv: []const []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    // Check before every attempt, not just before the first tool in the fallback chain.
+    if (target == .admitted) {
+        const expected = target.admitted;
+        const current = effects.read_identity(io, expected.pid) orelse return null;
+        if (!std.meta.eql(expected, current)) return null;
+    }
+    return try effects.run(arena, io, argv);
 }
 
 /// The stdout of `argv`; "" when it does not start or does not end in time.
