@@ -6,14 +6,14 @@
 
 const std = @import("std");
 const types = @import("../providers/types.zig");
+const fold = @import("fold.zig");
 const codec = @import("../wire/codec.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-/// The segment kinds, in the wire's tokens. Skills, skill lists and folds have no segment of
-/// their own here: their text counts in the conversation.
-pub const Kind = enum { tool, base, workdir, instructions, conversation, tool_result };
+/// The segment kinds, in the wire's tokens.
+pub const Kind = enum { tool, base, workdir, instructions, skill, conversation, tool_result };
 
 const Group = enum { tools, system, messages };
 
@@ -21,7 +21,7 @@ fn group_of(kind: Kind) Group {
     return switch (kind) {
         .tool => .tools,
         .base, .workdir, .instructions => .system,
-        .conversation, .tool_result => .messages,
+        .skill, .conversation, .tool_result => .messages,
     };
 }
 
@@ -40,6 +40,7 @@ pub const Last = struct {
     /// `keep` when the pin was sent as it was; else why a fresh prefix went out.
     why: []const u8 = "cold",
     pinned: bool = false,
+    ratio: f64 = 1,
     estimate: i64 = 0,
     usage: ?types.Usage = null,
     segments: []const Segment = &.{},
@@ -54,37 +55,35 @@ const INSTRUCTIONS_CLOSE = "\n</project_instructions>\n";
 
 /// The segments of `request` in `arena`: groups in request order (tools, system, messages),
 /// each sorted by size, then by name.
-pub fn segments(arena: Allocator, request: *const types.Request) error{OutOfMemory}![]Segment {
+pub fn segments(
+    arena: Allocator,
+    request: *const types.Request,
+    ratio: f64,
+) error{OutOfMemory}![]Segment {
     var list: std.ArrayList(Segment) = .empty;
     for (request.tools) |tool| try add(
         arena,
         &list,
         .tool,
         tool.name,
-        tool.name.len + tool.description.len + tool.schema.len,
+        bytes_to_tokens(tool.name.len + tool.description.len + tool.schema.len),
         false,
     );
     try system_segments(arena, &list, request.system);
-    for (request.messages) |message| {
-        var bytes: usize = 0;
-        var result = false;
-        for (message.blocks) |block| switch (block) {
-            .text => |text| bytes += text.len,
-            .skill_text => |skill| bytes += skill.text.len,
-            .thinking => |thinking| bytes += thinking.text.len,
-            .redacted_thinking => |data| bytes += data.len,
-            .tool_call => |call| bytes += call.name.len + call.args_json.len,
-            .tool_result => |tool_result| {
-                result = true;
-                for (tool_result.parts) |part| switch (part) {
-                    .text => |text| bytes += text.len,
-                    .image => |image| bytes += image.data.len,
-                };
-            },
-            .image => |image| bytes += image.data.len,
-        };
-        try add(arena, &list, if (result) .tool_result else .conversation, "", bytes, true);
+    for (request.messages) |*message| {
+        if (message.blocks.len == 1 and message.blocks[0] == .skill_text) {
+            const skill = message.blocks[0].skill_text;
+            const name = if (skill.provenance.name.len > 0) skill.provenance.name else "?";
+            const label = try arena.print("skill: {s}", .{name});
+            try add(arena, &list, .skill, label, fold.tokens(message[0..1]), true);
+            continue;
+        }
+        const kind: Kind = for (message.blocks) |block| {
+            if (block == .tool_result) break .tool_result;
+        } else .conversation;
+        try add(arena, &list, kind, "", fold.tokens(message[0..1]), true);
     }
+    for (list.items) |*segment| segment.tokens = fold.scale_tokens(segment.tokens, ratio);
     std.mem.sort(Segment, list.items, {}, before);
     return list.items;
 }
@@ -103,7 +102,7 @@ fn system_segments(
             line_end + 1
         else
             rest.len;
-        try add(arena, list, .workdir, "", end, false);
+        try add(arena, list, .workdir, "", bytes_to_tokens(end), false);
         rest = rest[end..];
     }
     while (std.mem.find(u8, rest, INSTRUCTIONS_OPEN)) |open| {
@@ -117,24 +116,33 @@ fn system_segments(
         const length = @min(close + INSTRUCTIONS_CLOSE.len, block.len);
         const path_start = INSTRUCTIONS_OPEN.len;
         const path_end = std.mem.findScalarPos(u8, block, path_start, '"') orelse path_start;
-        try add(arena, list, .instructions, block[path_start..path_end], length, false);
+        try add(
+            arena,
+            list,
+            .instructions,
+            block[path_start..path_end],
+            bytes_to_tokens(length),
+            false,
+        );
         rest = block[length..];
     }
     base += rest.len;
-    try add(arena, list, .base, "", base, false);
+    try add(arena, list, .base, "", bytes_to_tokens(base), false);
 }
 
-/// Adds `bytes / 4` tokens to the segment of `kind` and `name`, or a new segment. A tool
-/// always has its row; the others only when they have text.
+fn bytes_to_tokens(bytes: usize) i64 {
+    return @intCast(bytes / 4);
+}
+
+/// Adds tokens to the row of `kind` and `name`, or a new row. A tool always has its row.
 fn add(
     arena: Allocator,
     list: *std.ArrayList(Segment),
     kind: Kind,
     name: []const u8,
-    bytes: usize,
+    tokens: i64,
     dynamic: bool,
 ) error{OutOfMemory}!void {
-    const tokens: i64 = @intCast(bytes / 4);
     if (tokens == 0 and kind != .tool) return;
     for (list.items) |*segment| {
         if (segment.kind == kind and std.mem.eql(u8, segment.name, name)) {
@@ -176,8 +184,7 @@ const Row = struct {
     pending: bool = false,
 };
 
-/// Writes `last` as the `x-ymir/payload` value. The ratio of real to estimated tokens is 1:
-/// the estimate is not scaled.
+/// Writes `last` as the `x-ymir/payload` value.
 pub fn write(w: *Writer, last: Last) codec.EncodeError!void {
     const usage: Usage = if (last.usage) |got| .{
         .known = true,
@@ -189,8 +196,8 @@ pub fn write(w: *Writer, last: Last) codec.EncodeError!void {
     try w.print("{{\"known\":{},\"why\":", .{last.known});
     try codec.encode(w, last.why);
     try w.print(
-        ",\"pinned\":{},\"ratio\":1,\"estimate\":{d},\"usage\":",
-        .{ last.pinned, last.estimate },
+        ",\"pinned\":{},\"ratio\":{d},\"estimate\":{d},\"usage\":",
+        .{ last.pinned, last.ratio, last.estimate },
     );
     try codec.encode(w, usage);
     try w.writeAll(",\"segments\":[");
@@ -243,7 +250,7 @@ test "agent payload: the request's segments by group and size; instructions by p
         .messages = &messages,
         .tools = &tools,
     };
-    const list = try segments(arena, &request);
+    const list = try segments(arena, &request, 1);
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     for (list) |segment| try out.writer.print(
@@ -257,11 +264,11 @@ test "agent payload: the request's segments by group and size; instructions by p
             "instructions /p/AGENTS.md 19\n" ++
             "base  13\n" ++
             "workdir  9\n" ++
-            "conversation  10 dynamic\n" ++
-            "tool_result  8 dynamic\n",
+            "conversation  23 dynamic\n" ++
+            "tool_result  12 dynamic\n",
         out.written(),
     );
-    try std.testing.expectEqual(@as(i64, 103), estimate(list));
+    try std.testing.expectEqual(@as(i64, 120), estimate(list));
 }
 
 test "agent payload: the value names the usage and each segment; none before a request" {
