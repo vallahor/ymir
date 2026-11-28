@@ -8,6 +8,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Lexer = @import("../lua/lexer.zig");
+const syntax_hint = @import("hint.zig");
 const Parser = @import("../lua/parser.zig");
 const Token = Lexer.Token;
 const Tk = Lexer.Tk;
@@ -53,10 +54,16 @@ pub fn hint(arena: Allocator, src: []const u8) Allocator.Error![]const u8 {
     if (try parser.parse(src, .{})) return "";
     const failure = parser.err();
     if (failure.kind != .syntax) return "";
-    const at = parser.error_token() orelse return "";
+    const at = parser.error_token() orelse {
+        if (std.mem.find(u8, failure.message, ": unfinished long string") != null) {
+            return syntax_hint.long_hint(arena, src);
+        }
+        return "";
+    };
     if (at.end > src.len) return "";
     const message = try arena.dupe(u8, failure.message);
-    if (std.mem.find(u8, message, ": unfinished string") != null) {
+    const unfinished_quote = std.mem.find(u8, message, ": unfinished string") != null;
+    if (unfinished_quote and at.end < src.len) {
         if (at.kind == .string and at.end < src.len and
             (src[at.end] == '\n' or src[at.end] == '\r'))
         {
@@ -77,6 +84,7 @@ pub fn hint(arena: Allocator, src: []const u8) Allocator.Error![]const u8 {
     };
     if (!try scan_to(&slip)) return "";
     if (try long_slip(&slip)) |text| return text;
+    if (unfinished_quote) return "";
     if (try quote_slip(&slip)) |text| return text;
     if (try operator_slip(&slip)) |text| return text;
     if (try comma_slip(&slip)) |text| return text;
@@ -125,7 +133,10 @@ fn fixed(
     if (try slip.parser.parse(whole, .{})) return text;
     const end = from + with.len;
     const eol = std.mem.findScalar(u8, whole[end..], '\n') orelse return null;
-    if (slip.parser.err().kind != .syntax) return null;
+    const failure = slip.parser.err();
+    if (failure.kind != .syntax) return null;
+    // The lexer now records the opening quote for the hint, but EOF is not partial proof.
+    if (std.mem.endsWith(u8, failure.message, ": unfinished string near <eof>")) return null;
     const e = slip.parser.error_token() orelse return null;
     if (e.start <= end + eol or e.start >= whole.len or e.kind == .eos) return null;
     return text;

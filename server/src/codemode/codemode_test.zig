@@ -2834,6 +2834,74 @@ test "codemode stream on: a local function before a syntax error ran no code" {
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
+test "codemode: long literal hint gives the closer after a streamed effect" {
+    // The reference has whole-run cases at src/native_eval/cm_lua_test.odin:352-365.
+    // no reference test: git grep -n -F 'the streamed run stopped' a0301b53d -- '*test*'
+    // lua-causes.md:116 (census-zig.tsv:93): newText=[=[test
+    // lua-causes.md:127 (census-zig.tsv:1324): df -m "$HOME"] =]
+    const cases = [_]struct { suffix: []const u8, hint: []const u8 }{
+        .{
+            .suffix = "tools.edit{newText=[=[test",
+            .hint = "line 2 opens a [=[ long string that no ]=] closes, so the code ends " ++
+                "inside it: end its text with ]=] (if the text holds ]=], use one more = " ++
+                "on both sides).",
+        },
+        .{
+            .suffix = "tools.bash{command=[=[df -m \"$HOME\"] =]",
+            .hint = "line 2: =] does not close the [=[ string of line 2: close it with ]=] " ++
+                "(the same number of = on both sides).",
+        },
+    };
+    for (cases) |case| {
+        var r: Run = .init();
+        defer r.deinit();
+        var tool: AgentTool = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .catalog = r.fake.catalog(),
+        };
+        defer tool.deinit();
+        const tools = tool.tools();
+        const code = try std.mem.concat(r.arena.allocator(), u8, &.{
+            "tools.write{path='b.txt', content='x'}\n", case.suffix,
+        });
+        const args = try std.json.Stringify.valueAlloc(r.arena.allocator(), .{ .code = code }, .{});
+        stream_in_pieces(tools, "long", args);
+        const result = tools.run(
+            r.arena.allocator(),
+            .{ .id = "long", .name = "codemode", .args_json = args },
+            &r.stop,
+        );
+        errdefer std.debug.print("{s}\n", .{result.text});
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.find(u8, result.text, "unfinished long string (starting at " ++
+            "line 2) near <eof>") != null);
+        const hint = try r.arena.allocator().print("\nhint: {s}\n", .{case.hint});
+        try testing.expect(std.mem.find(u8, result.text, hint) != null);
+        try testing.expectEqual(1, r.fake.calls.items.len);
+        try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
+    }
+}
+
+test "codemode: long literal hint names the early close that exposes an unfinished quote" {
+    // no reference test: git grep -n -F 'command=[[cd' a0301b53d -- '*test*'
+    // lua-causes.md:181 and :185 (census-zig.tsv:1910): command=[[cd
+    // [string "codemode"]:2: unfinished string near <eof>
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("text(tools.bash({command=[[cd\n]]'path]]}))", r.opts());
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "unfinished string near <eof>") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        r.result.text,
+        "\nhint: line 2: the [[ string of line 1 ends at the ]] on line 2, which its own " ++
+            "text holds: open and close it one level up, [=[ ... ]=]\n",
+    ) != null);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
 test "codemode stream on: a syntax error after a statement ran names what ran and stops" {
     var r: Run = .init();
     defer r.deinit();
