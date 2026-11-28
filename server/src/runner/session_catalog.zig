@@ -3263,6 +3263,7 @@ test "codemode helpers: blame with an empty dir reads in the working directory" 
 }
 
 const WireDetails = struct {
+    executed: []const u8,
     job_result_retained_peak: usize,
     native_scratch_capacity: usize,
 };
@@ -3297,7 +3298,8 @@ fn wire_details(arena: std.mem.Allocator, code: []const u8) !WireDetails {
     var tool: AgentTool = .{ .gpa = gpa, .io = io, .catalog = view.catalog() };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = try std.json.Stringify.valueAlloc(arena, .{ .code = code, .language = "lua" }, .{});
+    const input = .{ .code = code, .language = "lua" };
+    const args = try std.json.Stringify.valueAlloc(arena, input, .{});
     _ = tools.stream(.{ .id = "c1", .name = "codemode", .args_json = args });
     const result = tools.run(
         arena,
@@ -3308,6 +3310,23 @@ fn wire_details(arena: std.mem.Allocator, code: []const u8) !WireDetails {
     return std.json.parseFromSliceLeaky(WireDetails, arena, result.details, .{
         .ignore_unknown_fields = true,
     });
+}
+
+// reference: src/native_eval/executed.odin:284–322
+// expected from: the reference binary, WIRECASE / c1 (completed result).
+test "harness codemode wire: executed text" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const details = try wire_details(memory.allocator(), WIRE_CODE);
+    try testing.expectEqualStrings(
+        "-- executed structure (native engine): the statements as they ran, " ++
+            "a blank line between groups\n" ++
+            "-- a group: the statements whose calls started between two waits for a result " ++
+            "(approximate start times)\n" ++
+            "tools.edit{path=\"a\",oldText=\"a\",newText=\"b\"}\n;\nerror(\"later failure\")\n",
+        details.executed,
+    );
 }
 
 // no reference test: git grep -n 'result_peak\|patch_details(' a0301b53d -- '*_test.odin'

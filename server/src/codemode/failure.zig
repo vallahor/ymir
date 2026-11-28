@@ -121,6 +121,8 @@ pub const Call = struct {
     stmt: u32 = 0,
     /// The run of its top-level statement, counted from 0 (a goto runs a statement again).
     run: u32 = 0,
+    /// A streamed write whose successful result was not taken by the script.
+    discarded_write: bool = false,
     /// Its `path` argument; "": none.
     path: []const u8 = "",
 };

@@ -238,10 +238,12 @@ fn executed_of(r: *Run) ![]const u8 {
     return details.executed;
 }
 
+// reference: src/native_eval/executed.odin:284–285
 const EXECUTED_HEAD =
-    "-- executed structure: the statements as they ran, a blank line between groups\n" ++
-    "-- a group: the statements whose calls started between two waits for a result (approximate " ++
-    "start times)\n";
+    "-- executed structure (native engine): the statements as they ran, " ++
+    "a blank line between groups\n" ++
+    "-- a group: the statements whose calls started between two waits for a result " ++
+    "(approximate start times)\n";
 
 test "codemode executed: the details keep the statements as they ran, each call ends its group" {
     var r: Run = .init();

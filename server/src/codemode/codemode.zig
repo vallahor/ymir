@@ -1420,7 +1420,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     var parser: Parser = undefined;
     parser.init(arena);
     defer parser.deinit();
-    const parsed = try parser.parse(source, .{});
+    const parsed = try parser.parse(source, .{ .top_empty = true });
     runner.top_spans = parser.ast.top_spans.items;
     // The statements of the last batch served the outcome gate; the report takes the whole parse.
     runner.statements = &.{};
@@ -1472,7 +1472,8 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
             // The kept tree lives in the kept memory, as a whole run's parse does.
             var kept_parser: Parser = undefined;
             kept_parser.init(k.memory.allocator());
-            if (try kept_parser.parse(try keep_text(k, source), .{})) {
+            if (try kept_parser.parse(try keep_text(k, source), .{ .top_empty = true })) {
+                k.top_empty = true;
                 const slot = runner.options.kept.?;
                 keep = try keep_plan(runner, k, slot, s.end.end, &kept_parser.ast);
             }
@@ -2681,6 +2682,8 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     }
     if (mode == .handle) return begin_handle(ev, runner, tool, args_json, form);
     const target: catalog_module.CallName = .decode(tool.name);
+    const discarded_write = runner.streamed and target.is_patch() and ev.protected == 0 and
+        ev.builtin_lua and ev.call_discard and ev.depth == 1;
     const result = try nested_call(
         ev,
         runner,
@@ -2692,6 +2695,10 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     );
     const change = runner.last_change;
     const out = try give_result(ev, runner, target, result, form);
+    if (discarded_write and !result.failed) {
+        const call = runner.calls.items[runner.calls.items.len - 1 ..];
+        call[0].discarded_write = true;
+    }
     if (form.structured and outcome_pieces.revert_on(runner.options.outcome)) {
         if (change) |change_index| try attach_revert(ev, out[0], change_index);
     }

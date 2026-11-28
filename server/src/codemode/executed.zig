@@ -19,9 +19,10 @@ pub const PARALLEL_SHOWN: usize = 8;
 const MARK: usize = 96;
 
 const HEAD =
-    "-- executed structure: the statements as they ran, a blank line between groups\n" ++
-    "-- a group: the statements whose calls started between two waits for a result (approximate " ++
-    "start times)\n";
+    "-- executed structure (native engine): the statements as they ran, " ++
+    "a blank line between groups\n" ++
+    "-- a group: the statements whose calls started between two waits for a result " ++
+    "(approximate start times)\n";
 
 /// A top-level statement that ran: its source bytes and its group.
 pub const Stmt = struct { span: TopSpan, group: u32 };
@@ -42,11 +43,10 @@ pub const Record = struct {
     root: []const u8 = "",
 };
 
-/// The record of a run whose calls run one at a time: each call waits for its result at once,
-/// so a statement's group is the count of the calls that ended before it started, and each
-/// call is alone in its group. `spans`: each top-level statement's bytes, by index; `ran`: the
-/// index of each statement run in order, `started` of them in all; `calls[i].run` is the run
-/// that made call i.
+/// Each synchronous call ends its group. A streamed write whose result Lua discards keeps the
+/// group open through intervening Lua statements: the next call starts after that write.
+/// `spans` indexes the source by statement; `ran` lists the statements in the order they ran.
+/// `calls[i].run` indexes the run of a statement, not its position in the source.
 pub fn sequential(
     arena: Allocator,
     spans: []const TopSpan,
@@ -68,7 +68,12 @@ pub fn sequential(
         const span = spans[index];
         // The statement nodes of one label share its span: shown once.
         if (count > 0 and stmts[count - 1].span.start == span.start) continue;
-        stmts[count] = .{ .span = span, .group = @intCast(call_at) };
+        // A call-free statement does not take a discarded result. The write is a barrier
+        // for the next call, not for a Lua statement that does not start one.
+        const starts_call = call_at < calls.len and calls[call_at].run == run;
+        const open_write = call_at > 0 and calls[call_at - 1].discarded_write;
+        const group = if (open_write and !starts_call) call_at - 1 else call_at;
+        stmts[count] = .{ .span = span, .group = @intCast(group) };
         count += 1;
     }
     const groups = try arena.alloc(Call, calls.len);

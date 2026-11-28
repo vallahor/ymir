@@ -82,6 +82,8 @@ pub const Kept = struct {
     ev: Eval,
     /// The script as it ran last, in `memory`, and its parse.
     tree: Ast = .{},
+    /// The streamed parse keeps empty statements in its statement indices.
+    top_empty: bool = false,
     /// The main chunk's slots at the stop.
     slots: []const Value = &.{},
     id: u32 = 0,
@@ -408,7 +410,7 @@ pub fn prepare(
             .{k.id},
         ),
     };
-    if (!try parser.parse(source, .{})) {
+    if (!try parser.parse(source, .{ .top_empty = k.top_empty })) {
         const message = parser.err().message;
         return .{
             .refused = try arena.print(
