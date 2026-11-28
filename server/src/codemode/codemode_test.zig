@@ -1369,6 +1369,21 @@ test "codemode: a refused nested test runner never reaches its handler" {
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
+test "codemode: a string literal can receive a method call" {
+    // no reference test: git grep -n -F "]=]:gsub" a0301b53d -- '*test*'
+    // lua-causes.md:154 (census-zig.tsv:1183): ]=]:gsub('\\n','\n')
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local v, count = [=[X\nY]=]:gsub('\\n','\n')
+        \\return v .. ' ' .. "%s=%d":format('count', count)
+    , r.opts());
+    try testing.expectEqualStrings("X\nY count=1", r.result.text);
+
+    try r.go("local t = {}; [[x]]:gsub('x', function(s) t[1]=s end); return t[1]", r.opts());
+    try testing.expectEqualStrings("x", r.result.text);
+}
+
 test "codemode: a generic for variable is a local of each iteration" {
     // no reference test: git grep -n -F 'l = l:gsub' a0301b53d -- '*test*'
     // lua-causes.md:89 (census-odin-bench.tsv:10):
