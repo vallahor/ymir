@@ -945,13 +945,18 @@ test "GUI status format: End and typing keep the field on one line" {
 }
 
 test "fff settings: the release buttons send only the command and render the host reply" {
+    // no reference test: a0301b53d src/ and testdata/ lack this Settings session-note case.
     var s: Screen = undefined;
     try s.workspace();
     defer s.deinit();
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1400 }, 1);
     const fff = &s.app.settings_window.fff;
-    // A live GUI starts without a current session. The Settings gear needs an open main one.
+    // The gear opens Settings without writable rows until a main session is open.
     try s.click("side_settings");
+    try testing.expect(s.has("settings_window"));
+    try testing.expect(s.has("settings_session_note"));
+    try testing.expect(!s.has("settings_row"));
+    try s.click("settings_close");
     try testing.expect(!s.has("settings_window"));
     try testing.expectEqual(null, fff.take_command());
     try s.app.set_sessions(&.{.{ .id = "s_settings", .title = "Draft", .status = .idle }});
