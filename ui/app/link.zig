@@ -1504,7 +1504,8 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
                 changed = true;
                 if (message == .event) {
                     if (message.event.type == .@"turn.completed") {
-                        try refresh_untitled_session(app, client, arena, project, message.event.session);
+                        const id = message.event.session;
+                        try refresh_untitled_session(app, client, arena, project, id);
                     }
                 }
             },
