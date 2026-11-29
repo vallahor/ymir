@@ -50,7 +50,7 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 | F03 | Pane toggles | `gui/app_tabs` [559], `gui/app_state` [452] | Top right: toggle the left sidebar (⌘B) and the right pane (⌘D); expand or restore the right pane; cycle the chat width (⌘\\). | none | partial: Ctrl+B in `ui/app/app.zig` | S |
 | F04 | Breadcrumb | `gui/app_header:144` draw_header_menu [948] | Centred `project ▾ › session ▾ › Main ⋯`; each part opens a menu of the level under it (projects, sessions, workers). | `project/sessions` ✓, `workers/list` ✓ | missing (only the window title) | M |
 | F05 | Header `⋯` menu | `gui/app_header`, `gui/app_rebuild` [194] | Session actions: rename, fork, export, end; Rebuild & reload (⌘⇧R). | `session/update` ✓, `session/fork` ✓, `session/close` ✓ | missing | S |
-| F06 | Stale host strip | `gui/app_host_restart:33` [153] | A strip when the host is of another build; a refusal when it is of another wire. | `initialize` ✓ | missing | S |
+| F06 | Stale host strip | `gui/app_host_restart:33` [153] | A strip when the host is of another build; a refusal when it is of another wire. | `initialize` ✓ | Stale strip and confirmed restart verified on macOS; incompatible-wire refusal not probed. | S |
 | F07 | Live resize, display sync | `gui/app_live_resize` [36], `gui/app_display` [22] | The window redraws while the user drags its edge; frames wait for the display refresh. | none | partial: `ui/gui/window.zig` | S |
 
 ### Tabs and split (user decision 3)
