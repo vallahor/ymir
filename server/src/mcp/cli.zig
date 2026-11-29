@@ -4,6 +4,7 @@
 //! controls; configure revokes trust and disables. Each action but a refused one prints the
 //! servers of the tree (`config.inspect`).
 const std = @import("std");
+const builtin = @import("builtin");
 const Writer = std.Io.Writer;
 const paths = @import("../platform/paths.zig");
 const trust = @import("../settings/trust.zig");
@@ -301,6 +302,10 @@ fn execute(
         },
         .request => |request| request,
     };
+    if (comptime builtin.os.tag == .windows) {
+        try err.writeAll("mcp: MCP is not supported on Windows\n");
+        return 1;
+    }
     const action: ?config.Change = switch (request.action) {
         .inspect, .reload => null,
         .install => .install,
@@ -413,6 +418,7 @@ test "mcp cli: the arguments parse as the documented forms" {
 }
 
 test "mcp cli: each action writes its row and the session loader reads it" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

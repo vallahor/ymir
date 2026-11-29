@@ -128,7 +128,10 @@ pub fn identify(io: Io, pid: i32) ?Identity {
     if (pid <= 1) return null;
     const before = lifeline.identify(io, pid) orelse return null;
     const group = group_of(pid);
-    const session = getsid(pid);
+    const session = switch (builtin.os.tag) {
+        .macos, .linux => getsid(pid),
+        else => return null,
+    };
     const after = lifeline.identify(io, pid) orelse return null;
     if (before.start != after.start or after.start == 0) return null;
     if (group <= 1 or session <= 1) return null;

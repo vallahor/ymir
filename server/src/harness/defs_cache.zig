@@ -19,7 +19,7 @@ pub const Key = struct {
     size: u64,
     mtime: i96,
     ctime: i96,
-    inode: u64,
+    inode: Io.File.INode,
     grammar: u64,
     digest: Digest,
 };
@@ -28,7 +28,7 @@ pub const Key = struct {
 pub const Stamp = struct {
     size: u64,
     mtime: i96,
-    inode: u64,
+    inode: Io.File.INode,
     ctime: i96,
 
     pub fn from_stat(stat: Io.File.Stat) Stamp {

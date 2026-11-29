@@ -4574,23 +4574,28 @@ const Input = struct {
             stdin_is_fifo()
         else
             false;
-        if (input.threaded) {
-            try input.pending.ensureTotalCapacity(gpa, PENDING_BYTES_MAX);
-            // The thread ends at the end of stdin; `deinit` joins it.
-            input.thread = try std.Thread.spawn(.{}, read_thread, .{input});
-        } else if (std.c.lseek(0, 0, std.c.SEEK.CUR) >= 0) {
-            input.seekable = true;
-            try input.loop.post(STDIN_TOKEN);
-        } else {
-            try input.loop.watch_fd(0, .{ .read = true }, STDIN_TOKEN);
+        if (comptime !IS_WINDOWS) {
+            if (!input.threaded) {
+                if (std.c.lseek(0, 0, std.c.SEEK.CUR) >= 0) {
+                    input.seekable = true;
+                    return input.loop.post(STDIN_TOKEN);
+                }
+                return input.loop.watch_fd(0, .{ .read = true }, STDIN_TOKEN);
+            }
         }
+        try input.pending.ensureTotalCapacity(gpa, PENDING_BYTES_MAX);
+        // The thread ends at the end of stdin; `deinit` joins it.
+        input.thread = try std.Thread.spawn(.{}, read_thread, .{input});
     }
 
     fn deinit(input: *Input, gpa: std.mem.Allocator) void {
-        if (!input.threaded and !input.seekable) input.loop.unwatch_fd(0) catch |err| std.log.warn(
-            "runner: stdin was not unwatched: {t}",
-            .{err},
-        );
+        if (comptime !IS_WINDOWS) {
+            if (!input.threaded and !input.seekable) {
+                input.loop.unwatch_fd(0) catch |err| {
+                    std.log.warn("runner: stdin was not unwatched: {t}", .{err});
+                };
+            }
+        }
         if (input.thread) |thread| {
             input.mutex.lockUncancelable(input.io);
             const ended = input.eof;
@@ -4606,13 +4611,15 @@ const Input = struct {
 
     /// Moves the bytes that came in to `reader`. Returns true at the end of stdin.
     fn read(input: *Input, reader: *frame.LineReader) !bool {
-        if (!input.threaded) {
-            const free = try reader.writable(input.gpa);
-            const count = std.c.read(0, free.ptr, @min(free.len, READ_BYTES));
-            if (count <= 0) return true;
-            reader.commit(@intCast(count));
-            if (input.seekable) try input.loop.post(STDIN_TOKEN);
-            return false;
+        if (comptime !IS_WINDOWS) {
+            if (!input.threaded) {
+                const free = try reader.writable(input.gpa);
+                const count = std.c.read(0, free.ptr, @min(free.len, READ_BYTES));
+                if (count <= 0) return true;
+                reader.commit(@intCast(count));
+                if (input.seekable) try input.loop.post(STDIN_TOKEN);
+                return false;
+            }
         }
         input.mutex.lockUncancelable(input.io);
         defer input.mutex.unlock(input.io);

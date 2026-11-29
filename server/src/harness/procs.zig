@@ -1693,9 +1693,11 @@ pub fn quiet_epoch(procs: *Procs) ?u64 {
         .start_pending, .command_pending, .running => return null,
         .free, .warming, .warm, .ended, .releasing => {},
     };
-    for (procs.groups) |entry| if (entry) |group| {
-        if (!group.handle.empty()) return null;
-    };
+    if (!IS_WINDOWS) {
+        for (procs.groups) |entry| if (entry) |group| {
+            if (!group.handle.empty()) return null;
+        };
+    }
     return procs.external_epoch;
 }
 
@@ -2762,6 +2764,8 @@ fn release(procs: *Procs, index: usize) void {
 /// The pooled shell's command ended with its markers: its job's group goes to the run, and the
 /// shell stays for the next command unless the command left processes behind.
 fn pool_end(procs: *Procs, index: usize) void {
+    // Windows does not lend pooled shells or track POSIX process groups.
+    if (IS_WINDOWS) unreachable;
     const slot = &procs.slots[index];
     procs.cancel_timer(index);
     procs.mutex.lockUncancelable(procs.io);
@@ -2806,6 +2810,7 @@ fn pool_end(procs: *Procs, index: usize) void {
 /// Kills the pooled shell's descendants by their parent links (each child with its group),
 /// then gives the shell SHELL_GRACE_NS to write its markers.
 fn pool_kill(procs: *Procs, index: usize) void {
+    if (IS_WINDOWS) unreachable;
     const slot = &procs.slots[index];
     slot.pool_killed = true;
     _ = proc_tree.kill_descendants(procs.io, slot.child.os.pid);
