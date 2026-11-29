@@ -357,6 +357,32 @@ test "reconnect receiver: a late prompt reply leaves the draft and does not send
     try s.expect_draft(draft_bytes);
 }
 
+// no reference test: git grep -Ei 'test.*(host.loss|cold.connect)' a0301b53d -- src/gui
+test "reconnect receiver: an absent host leaves the draft drawable" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(ROOTS_ONLY, &.{ ROSTER, "{}" });
+    const draft_bytes = try s.draft();
+    defer gpa.free(draft_bytes);
+    try send_event(s.peer.?,
+        \\{"type":"request.opened","session":"root","seq":8,"data":{"request":"approval",
+        \\"session":"root","kind":"tool","reason":"Run tool?","available_decisions":["deny"]}}
+    );
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    s.reset();
+    _ = try s.view.settle(s.ctx, &s.app);
+    try testing.expectEqualStrings("approval", s.app.card.request());
+    try s.host.dir.dir.deleteFile(io, "host");
+    s.disconnect();
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try s.frames(&.{ "Root work", "Other work" });
+    try s.expect_draft(draft_bytes);
+    try testing.expectEqualStrings("root", s.app.current() orelse "");
+    try testing.expectEqualStrings("approval", s.app.card.request());
+    try testing.expect(!s.app.card.answered);
+}
+
 test "reconnect receiver: the rebuilt session tree keeps exact titles and unique run ids" {
     var s: Screen = undefined;
     try s.init();
