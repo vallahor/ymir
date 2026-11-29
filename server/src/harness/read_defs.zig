@@ -4545,34 +4545,86 @@ test "read defs: a member variable's outline row carries its type in a type colu
         "  4-4,function,inner,\n  7-7,struct,Thing,\n", folder.text);
 }
 
-test "read defs: a symbol matches its name in any case, a name with two definitions lists both" {
+// reference: src/harness/read_tags_test.odin:21
+test "reference test_read_symbol" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    try fixture.tmp.dir.deleteTree(testing.io, "src");
     try fixture.put("a.odin", "package p\n\n// Doc of helper.\nhelper :: proc(n: int) -> int {\n" ++
         "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
     try fixture.put("sub/b.odin", "package p\n\nhelper_two :: proc() {\n\tinner :: proc() {}\n" ++
         "}\n\nThing :: struct {}\n");
+    const helper_args = "{\"path\":\"a.odin\",\"symbol\":\"helper\"}";
+    const helper = try fixture.call(files.read, helper_args, false);
+    try testing.expect(!helper.failed);
+    try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
+        "     3\t// Doc of helper.\n     4\thelper :: proc(n: int) -> int {\n" ++
+        "     5\t\treturn n * 2\n     6\t}\n", helper.text);
     const upper =
         try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"HELPER\"}", false);
     try testing.expect(!upper.failed);
-    try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
-        "     3\t// Doc of helper.\n     4\thelper :: proc(n: int) -> int {\n" ++
-        "     5\t\treturn n * 2\n     6\t}\n", upper.text);
+    try testing.expectEqualStrings(helper.text, upper.text);
     const lower = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"thing\"}", false);
     try testing.expect(!lower.failed);
     try testing.expectEqualStrings("2 definitions of \"thing\"; name one with Parent.Name or " ++
         "path=\nThing (struct) a.odin:8-10\nThing (struct) sub/b.odin:7-7\n", lower.text);
     const exact = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"Thing\"}", false);
+    try testing.expect(!exact.failed);
     try testing.expectEqualStrings("2 definitions of \"Thing\"; name one with Parent.Name or " ++
         "path=\nThing (struct) a.odin:8-10\nThing (struct) sub/b.odin:7-7\n", exact.text);
     const part = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"elp\"}", false);
+    try testing.expect(!part.failed);
     try testing.expect(std.mem.startsWith(u8, part.text, "helper · a.odin:4-6 · 3 lines + " ++
         "1 doc line  [no exact \"elp\"]\n     3\t"));
     const held = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"help\"}", false);
+    try testing.expect(!held.failed);
     try testing.expect(std.mem.startsWith(u8, held.text, "no definition named \"help\"; 2 names " ++
         "hold it (symbol= one of them):\nhelper (function) a.odin:4-6\n" ++
         "helper_two (function) sub/b.odin:3-5\n"));
+    const nested = try fixture.call(files.read, "{\"path\":\"sub\",\"symbol\":\"helper_two.inner\"}", false);
+    try testing.expect(!nested.failed);
+    try testing.expect(std.mem.startsWith(u8, nested.text, "helper_two.inner · sub/b.odin:4-4 · 1 line\n     4\t"));
+    const near = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"helpr\"}", false);
+    try testing.expect(near.failed);
+    try testing.expect(std.mem.find(u8, near.text, "no definition \"helpr\" in a.odin") != null);
+    try testing.expect(std.mem.find(u8, near.text, "nearest:\nhelper (function) a.odin:4-6\n" ++
+        "hint: codemode where{text=\"helpr\"}") != null);
+    const nowhere = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"nowhere\"}", false);
+    try testing.expect(nowhere.failed);
+    try testing.expect(std.mem.find(u8, nowhere.text, "no file holds") != null);
+    const outline = try fixture.call(files.read, "{\"path\":\"a.odin\",\"outline\":true}", false);
+    try testing.expectEqualStrings("summary: 3 definitions in a.odin (10 lines, odin)\n" ++
+        "shown: all\nsymbols[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n" ++
+        "  8-10,struct,Thing,\n  9-9,variable,x,int\n", outline.text);
+    const region = try fixture.call(files.read, "{\"path\":\"a.odin\",\"region\":5}", false);
+    try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
+        "  helper :: proc(n: int) -> int", region.text);
+    const outside = try fixture.call(files.read, "{\"path\":\"a.odin\",\"region\":7}", false);
+    try testing.expect(std.mem.find(u8, outside.text, "outside every definition") != null);
+    const structured = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"helper\",\"json\":true}", false);
+    try testing.expectEqualStrings("[{\"path\":\"a.odin\",\"name\":\"helper\",\"kind\":\"function\"," ++
+        "\"first\":3,\"last\":6,\"line\":4,\"signature\":\"helper :: proc(n: int) -> int\"," ++
+        "\"label\":\"helper proc\",\"depth\":0}]", structured.text);
+    const folder = try fixture.call(files.read, "{\"path\":\".\",\"outline\":true}", false);
+    try testing.expect(!folder.failed);
+    try testing.expect(std.mem.startsWith(u8, folder.text, "summary: 6 definitions in 2 files under .\nshown: all\n" ++
+        "\"a.odin\"[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n"));
+    try testing.expect(std.mem.find(u8, folder.text, "\n\"sub/b.odin\"[3]:\n" ++
+        "  3-5,function,helper_two,\n  4-4,function,inner,\n") != null);
+    const folder_region = try fixture.call(files.read, "{\"path\":\"sub\",\"region\":3}", false);
+    try testing.expect(folder_region.failed);
+    try testing.expect(std.mem.find(u8, folder_region.text, "is a folder") != null);
+    const body = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"Thing\",\"body\":true}", false);
+    try testing.expect(!body.failed);
+    try testing.expect(std.mem.startsWith(u8, body.text, "Thing · a.odin:8-10 · 3 lines\n"));
+    const union_result = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"Thing\",\"symbols\":[\"helper\"]}", false);
+    try testing.expect(!union_result.failed);
+    try testing.expect(std.mem.startsWith(u8, union_result.text, "Thing · a.odin:8-10"));
+    try testing.expect(std.mem.find(u8, union_result.text, "\nhelper · a.odin:4-6") != null);
+    const skeleton = try fixture.call(files.read, "{\"path\":\"a.odin\",\"skeleton\":true}", false);
+    try testing.expect(!skeleton.failed);
+    try testing.expect(std.mem.startsWith(u8, skeleton.text, "summary: 3 definitions in a.odin"));
 }
 
 test "read defs: skeleton=true without a symbol reads the outline" {
