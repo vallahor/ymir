@@ -5261,6 +5261,106 @@ test "reference: payload dynamic rows and usage" {
     try testing.expect(std.mem.find(u8, later, "\"name\":\"skill: web\",\"tokens\":") != null);
 }
 
+// reference: src/agent_core/tooling_test.odin:91
+// The real route: the session catalog lists the git files and checks the language servers of
+// the trusted tree's .ymir/checks.json; the test binary stands in for the installed server.
+test "reference: tooling mid session" {
+    const testing = std.testing;
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const native = &project.native;
+    const io = testing.io;
+    const dir = project.fixture.dir;
+    const root = try dir.realPathFileAlloc(io, ".", arena);
+    try dir.writeFile(io, .{ .sub_path = "a.hs", .data = "main = 1\n" });
+    try dir.writeFile(io, .{ .sub_path = "b.hs", .data = "x = 2\n" });
+    for ([_][]const []const u8{
+        &.{ "git", "-C", root, "init", "-q" },
+        &.{ "git", "-C", root, "add", "a.hs", "b.hs" },
+    }) |argv| {
+        const run = try std.process.run(arena, io, .{ .argv = argv });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+    }
+    const checks = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
+    project.session.probe.checks_files = .{ checks, "" };
+    try native.set_tooling_block(try project.session.tooling_block(arena, root));
+    try project.session.describe(.{ .form = .main });
+    native.set_tooling_source(project.session.tooling_source());
+    try native.history.append_text(.user, "Synthetic task.");
+    const prepare = struct {
+        const Prepared = struct { system: []const u8, codemode: []const u8 };
+        fn run(subject: *Native, scratch: Allocator) !Prepared {
+            try subject.tooling_recheck(scratch);
+            const pin = try subject.prefix(scratch);
+            try subject.tooling_notice(scratch, pin);
+            const sent = try subject.request_of(scratch, pin, null);
+            var codemode: []const u8 = "";
+            for (sent.tools) |tool| {
+                if (std.mem.eql(u8, tool.name, CODEMODE_NAME)) codemode = tool.description;
+            }
+            return .{
+                .system = try std.mem.concat(scratch, u8, &.{ sent.system.head, sent.system.tail }),
+                .codemode = try scratch.dupe(u8, codemode),
+            };
+        }
+    }.run;
+    const notices = struct {
+        fn count(subject: *Native) usize {
+            var total: usize = 0;
+            for (subject.history.items()) |message| for (message.blocks) |block| {
+                if (block == .text and std.mem.startsWith(u8, block.text, "[ymir tooling]"))
+                    total += 1;
+            };
+            return total;
+        }
+    }.count;
+    const first = try prepare(native, arena);
+    try testing.expect(std.mem.find(u8, first.system, "<code_tooling>") == null);
+    try testing.expect(std.mem.find(u8, first.codemode, @import("../codemode/description.zig").LSP_LINE) == null);
+    try testing.expectEqual(0, notices(native));
+
+    try dir.createDirPath(io, ".ymir");
+    const program = try std.process.executablePathAlloc(io, arena);
+    try dir.writeFile(io, .{ .sub_path = ".ymir/checks.json", .data = try arena.print(
+        "{{\"servers\":[{{\"id\":\"fakels\",\"include\":[\"*.hs\"],\"command\":[{f}]}}]}}",
+        .{std.json.fmt(program, .{})},
+    ) });
+    project.clock.advance_ns(tooling_module.RECHECK_NS);
+    const second = try prepare(native, arena);
+    try testing.expectEqual(null, native.pin_why);
+    try testing.expectEqualStrings(first.system, second.system);
+    try testing.expectEqualStrings(first.codemode, second.codemode);
+    try testing.expectEqual(1, notices(native));
+    const last = native.history.items()[native.history.items().len - 1];
+    const text = for (last.blocks) |block| {
+        if (block == .text and std.mem.startsWith(u8, block.text, "[ymir tooling]"))
+            break block.text;
+    } else "";
+    try testing.expect(std.mem.find(u8, text, "LSP covers .hs:") != null);
+    try testing.expect(std.mem.find(u8, text, "tools.lsp{action=") != null);
+    try testing.expect(std.mem.find(u8, text, "Structure:") == null);
+    _ = try prepare(native, arena);
+    try testing.expectEqual(1, notices(native));
+
+    native.rewrite = .fold;
+    const folded = try prepare(native, arena);
+    try testing.expectEqual(.rewrite, native.pin_why);
+    try testing.expect(std.mem.find(u8, folded.system, "LSP covers .hs:") != null);
+    try testing.expect(std.mem.find(u8, folded.codemode, @import("../codemode/description.zig").LSP_LINE) != null);
+    _ = try prepare(native, arena);
+    try testing.expectEqual(1, notices(native));
+
+    // the server goes away: one notice that the list no longer holds
+    try dir.deleteFile(io, ".ymir/checks.json");
+    project.clock.advance_ns(tooling_module.RECHECK_NS);
+    _ = try prepare(native, arena);
+    try testing.expectEqual(2, notices(native));
+    _ = try prepare(native, arena);
+    try testing.expectEqual(2, notices(native));
+}
+
 fn test_payload_row(
     last: payload_module.Last,
     kind: payload_module.Kind,
