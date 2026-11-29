@@ -4300,7 +4300,8 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
     }
 }
 
-test "read defs: a folder symbol search over the file limit, a guess or a cancel is incomplete" {
+// reference: src/harness/read_tags_support_test.odin:37
+test "reference test_read_folder_incomplete_is_not_miss" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
