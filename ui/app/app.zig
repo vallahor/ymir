@@ -184,6 +184,7 @@ pub const App = struct {
     project_bytes: [PROJECT_NAME_BYTES_MAX]u8 = undefined,
     project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
     project_root_len: u16 = 0,
+    folder_picker_requested: bool = false,
     project_len: u8 = 0,
     focus: Pane = .sidebar,
     /// The local receiver sets a path only for a session with a file.
@@ -501,6 +502,12 @@ pub const App = struct {
 
     pub fn project_root(app: *const App) []const u8 {
         return app.project_root_bytes[0..app.project_root_len];
+    }
+
+    pub fn take_folder_picker(app: *App) bool {
+        const requested = app.folder_picker_requested;
+        app.folder_picker_requested = false;
+        return requested;
     }
 
     pub fn project_name(app: *const App) []const u8 {
@@ -2539,6 +2546,13 @@ pub const App = struct {
                 .key => |key| key,
                 else => continue,
             };
+            if (ctx.metrics.unit == .pixel and key.action == .press and key.code == .codepoint and
+                key.codepoint == 'o' and key.mods.is_command())
+            {
+                ctx.handle(event, @src());
+                app.folder_picker_requested = true;
+                return;
+            }
             if (SettingsWindow.shortcut(key)) {
                 ctx.handle(event, @src());
                 app.open_settings_window(ctx);

@@ -427,6 +427,7 @@ pub const CommandKind = enum(u8) {
     advance,
     @"fake-model",
     drop,
+    folder,
     @"expect-notdef",
     @"host-build",
     window,
@@ -527,6 +528,8 @@ pub const Command = union(enum) {
     fake_model: struct { provider: Span, model: Span },
     /// `drop PATH...`: the files dropped on the window, a range of `spans`.
     drop: Range,
+    /// `folder [PATH]`: answer a pending folder chooser; no path cancels.
+    folder: ?Span,
     /// `expect-notdef [N]`: at most N missing-glyph boxes since the start or the last one.
     expect_notdef: u32,
     /// `host-build [ID]`: the app's build against the host's, as a link compares them;
@@ -1264,6 +1267,11 @@ fn decode(
                 .model = try script.add_text(gpa, args[1].text),
             } };
         },
+        .folder => .{ .folder = switch (args.len) {
+            0 => null,
+            1 => try script.add_text(gpa, args[0].text),
+            else => return error.BadArgument,
+        } },
         .drop => drop: {
             if (args.len == 0) return error.BadArgument;
             const start: u32 = @intCast(script.spans.items.len);
