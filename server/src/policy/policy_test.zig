@@ -556,6 +556,69 @@ test "policy floor: sandbox level off lowers no floor path to the OS sandbox" {
     try testing.expectEqual(@as(usize, 0), out.items.len);
 }
 
+// no reference test: `git grep -n -i "sandbox_level\|floor_locks" a0301b53d` finds nothing; the
+// case is review yw_04ba3225998471c6 B3: a custom state folder (`YMIR_STATE_DIR`, `--state`)
+// holds the global settings and trust.db, so a shell that writes it lowers the level.
+test "policy floor: a custom state folder is ymir state at open and the floor steps" {
+    const Profile = @import("../sandbox/profile.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "state");
+    try tmp.dir.writeFile(io, .{ .sub_path = "state/settings.json", .data = "{}" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try std.fs.path.join(arena, &.{ base, "state" });
+    var policy = try Policy.load(testing.allocator, &.{}, .{
+        .home = "/h",
+        .state = state,
+        .project = "/p",
+        .workspace = "/p",
+        .tmp = "/t",
+    });
+    defer policy.deinit();
+    policy.mode = .full;
+    const settings = try std.fs.path.join(arena, &.{ state, "settings.json" });
+    const trust = try std.fs.path.join(arena, &.{ state, "trust.db" });
+    for ([_]Level{ .floor_state, .floor_secrets, .floor_startup, .open, .standard }) |level| {
+        policy.floor_locks = level.floor();
+        errdefer std.debug.print("level {t}\n", .{level});
+        try testing.expectEqual(
+            policy_module.Decision.deny,
+            decide(&policy, .file_write, settings).decision,
+        );
+        try testing.expectEqual(
+            policy_module.Decision.deny,
+            decide(&policy, .file_write, trust).decision,
+        );
+        // The OS profile of a shell with open writes: the folder is lowered to a denial.
+        var denied: std.ArrayList(policy_module.DenyPath) = .empty;
+        try policy.deny_paths(arena, .file_write, &denied);
+        var patterns: std.ArrayList(Profile.DenyPattern) = .empty;
+        for (denied.items) |item| {
+            try patterns.append(arena, .{ .pattern = item.glob, .read = false, .why = "" });
+        }
+        const profile = try Profile.build(arena, io, .{
+            .write = &.{},
+            .writes_open = true,
+            .deny = patterns.items,
+        });
+        const real_settings = try std.fs.path.join(
+            arena,
+            &.{ try Profile.resolve_following_path(arena, io, state), "settings.json" },
+        );
+        try testing.expect(!profile.writable(real_settings));
+    }
+    // Off keeps no lock.
+    policy.floor_locks = Level.off.floor();
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .file_write, settings).decision,
+    );
+}
+
 test "policy load has no leak when memory runs out" {
     const run = struct {
         fn run(gpa: std.mem.Allocator) !void {

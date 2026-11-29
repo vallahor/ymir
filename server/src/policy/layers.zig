@@ -676,8 +676,8 @@ const STARTUP_FILES = [_][]const u8{
     "/.config/autostart/**",
 };
 
-/// The globs of `@ymir_state`, `@secrets` and `@startup` under `roots`, in `arena`. A set
-/// whose root is empty gives no glob.
+/// The globs of `@ymir_state`, `@secrets` and `@startup` under `roots` (the state folder
+/// too), in `arena`. A set whose root is empty gives no glob.
 pub fn floor_paths(
     arena: std.mem.Allocator,
     roots: Roots,
@@ -699,6 +699,15 @@ pub fn floor_paths(
                 .glob = try std.mem.concat(arena, u8, &.{ project, suffix }),
             });
         }
+    }
+    // The runner's state folder (a `--state` or `YMIR_STATE_DIR` folder too): its settings and
+    // trust store decide the level, so only ymir writes them.
+    const state = trim_separator(roots.state);
+    if (state.len > 0) {
+        try out.append(arena, .{
+            .set = .ymir_state,
+            .glob = try std.mem.concat(arena, u8, &.{ state, "/**" }),
+        });
     }
     for ([_][]const u8{ roots.home, roots.account_home }, 0..) |root, i| {
         const home = trim_separator(root);
