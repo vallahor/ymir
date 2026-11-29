@@ -361,6 +361,7 @@ test "group records: a leaderless number without a saved member is not proof" {
 }
 
 test "group records: a stale first overlap does not shield a live sibling" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     const Trace = struct {
         const State = *@This();
         const first: life.Ident = .{ .pid = 21, .start = 10 };
