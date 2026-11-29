@@ -2929,6 +2929,8 @@ const Slot = struct {
     allowed: bool = false,
     /// The gate refused the call: for the guide it ran nothing.
     refused: bool = false,
+    /// The policy check refused the call (a deny, or an ask the user did not allow).
+    policy_refused: bool = false,
     /// A worker's ask that the gate posted; the batch waits for its answer after every
     /// call met the gate. Null: none.
     pending: ?*anyopaque = null,
@@ -2973,6 +2975,7 @@ const BatchResults = struct {
                 .details = result.details,
                 .completed_ms = if (result.streamed) native.stream_answer_ms else null,
                 .script_calls = @intCast(result.nested.len),
+                .refused = slot.policy_refused,
             } };
             states[index] = slot.arena.state;
             slot.arena.state = .init;
@@ -3266,6 +3269,7 @@ fn prepare_finished_batch(
             .completed_ms = if (slot.result.streamed) native.stream_answer_ms else null,
             .script_calls = @intCast(slot.result.nested.len),
             .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
+            .refused = slot.policy_refused,
         } };
     }
     var copied: u32 = 0;
@@ -3336,6 +3340,7 @@ fn keep_stream_result(native: *Native, slot: *Slot, arena: Allocator) TurnError!
             .completed_ms = if (result.streamed) native.stream_answer_ms else null,
             .script_calls = @intCast(result.nested.len),
             .file_calls = try script_file_calls(arena, result.nested, native.config.secrets),
+            .refused = slot.policy_refused,
         } else .{ .call_id = id, .parts = &not_started, .is_error = true } };
     }
     if (open.len > 0) try native.history.append(.{ .role = .user, .blocks = blocks[0..open.len] });
@@ -3726,6 +3731,7 @@ fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError
         .deny => |why| {
             slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
             slot.refused = true;
+            slot.policy_refused = true;
             return false;
         },
         .ask => |approval| {
@@ -3736,6 +3742,7 @@ fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError
             const text = try native.refusal_with_note(arena, refused);
             slot.result = .{ .text = text, .is_error = true };
             slot.refused = true;
+            slot.policy_refused = true;
             return false;
         },
     }

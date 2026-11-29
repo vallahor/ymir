@@ -317,6 +317,7 @@ fn clone_block(arena: std.mem.Allocator, block: Block) error{OutOfMemory}!Block 
                 .completed_ms = result.completed_ms,
                 .script_calls = result.script_calls,
                 .file_calls = file_calls,
+                .refused = result.refused,
             } };
         },
         .image => |image| .{ .image = try clone_image(arena, image) },

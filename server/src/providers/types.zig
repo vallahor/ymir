@@ -44,6 +44,8 @@ pub const ToolResult = struct {
     script_calls: u32 = 0,
     /// The script's file calls that ran, as tool-call blocks. Not sent to the provider.
     file_calls: []const Block = &.{},
+    /// The policy refused the call: it ran nothing. Not sent to the provider.
+    refused: bool = false,
 };
 
 pub const Thinking = struct {

@@ -427,12 +427,13 @@ const REGION_SOURCE = "package a\n\nPoint :: struct {\n\tx, y: int,\n}\n\nscale 
     "k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n\nkeep :: proc() {}\n";
 
 /// A call of the span: a codemode call (its Lua code) with the file call it ran, or a
-/// direct tool call. `failed` marks the result as an error.
+/// direct tool call. `failed` marks the result as an error; `refused`, as a policy refusal.
 const RegionCall = struct {
     code: []const u8 = "",
     name: []const u8,
     args: []const u8,
     failed: bool = false,
+    refused: bool = false,
 };
 
 /// Each call and its result, as the history holds them: the result of a codemode call keeps
@@ -454,6 +455,7 @@ fn region_span(arena: Allocator, calls: []const RegionCall) ![]const Message {
             .call_id = id,
             .parts = &.{},
             .is_error = call.failed,
+            .refused = call.refused,
             .file_calls = if (call.code.len > 0) nested else &.{},
         } };
         out[index * 2] = .{ .role = .assistant, .blocks = blocks };
@@ -464,9 +466,7 @@ fn region_span(arena: Allocator, calls: []const RegionCall) ![]const Message {
 
 // reference: src/agent_core/fold_regions_test.odin:28
 // The span holds each call's result, as the history does: a codemode call reports its file
-// calls there. The failed edit runs in codemode: Zig leaves out a failed direct edit, so that
-// an edit the policy refused shows no file text ("a refused edit does not put file content in
-// the fold note", agent_test.zig).
+// calls there, and the failed direct edit has an error result.
 test "reference: fold regions" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -516,10 +516,8 @@ test "reference: fold regions" {
         "k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n== src/a.odin lines 3-5:\n" ++
         "Point :: struct {\n\tx, y: int,\n}\n" ++ END, got);
 
-    // a failed edit: its first line is found, indentation ignored
+    // a failed edit (native tool): its first line is found, indentation ignored
     const failed = try region_span(arena, &.{.{
-        .code = "tools.edit{path=\"src/a.odin\", edits={{oldText=\"keep :: proc() {}\\n" ++
-            "not there\", newText=\"not applied\"}}}",
         .name = "edit",
         .args = "{\"path\":\"src/a.odin\",\"edits\":[{\"oldText\":\"keep :: proc() {}\\n" ++
             "not there\",\"newText\":\"not applied\"}]}",
@@ -530,6 +528,14 @@ test "reference: fold regions" {
         try regions(io, arena, cwd, failed, access),
     );
     try testing.expectEqualStrings("", try regions(io, arena, cwd, &.{}, access));
+    // An edit that the policy refused ran nothing: no region, unlike the reference.
+    const refused = try region_span(arena, &.{.{
+        .name = "edit",
+        .args = "{\"path\":\"src/a.odin\",\"oldText\":\"keep :: proc() {}\",\"newText\":\"x\"}",
+        .failed = true,
+        .refused = true,
+    }});
+    try testing.expectEqualStrings("", try regions(io, arena, cwd, refused, access));
 
     const note = try std.mem.concat(arena, u8, &.{ "summary\n\n", got, "\n\nskill x was loaded" });
     try testing.expectEqualStrings("summary\n\nskill x was loaded", try regions_cut(arena, note));
