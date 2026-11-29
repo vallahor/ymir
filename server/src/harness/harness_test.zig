@@ -3637,6 +3637,44 @@ test "search receiver: fff, rg and walk give all permitted match lines" {
     try testing.expectEqualStrings("{\"search\":\"fff\"}", rescanned.details_json);
 }
 
+// no reference test: git grep -n fff_match_lines a0301b53d -- src
+// The pinned receiver returned these lines in fff-probe/harness_fff_coverage@fff.ref.txt.
+test "search receiver: fff_match_lines" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try search_receiver_setup(&fixture);
+    fixture.harness.search.set_order(.fff);
+
+    try put_file(fixture.root, "normal/a.txt", "needle first\nother\nneedle third\n");
+    try put_file(fixture.root, "normal/.gitignore", "ignored.txt\n");
+    try put_file(fixture.root, "normal/ignored.txt", "needle ignored\n");
+    try put_file(fixture.root, "normal/binary.txt", "\x00needle binary\n");
+    const padding: [12000][6]u8 = @splat("other\n".*);
+    const late_bytes = "needle before\n" ++ @as([72000]u8, @bitCast(padding)) ++
+        "\x00needle after\n";
+    try put_file(fixture.root, "late/a.txt", late_bytes);
+
+    const normal = search_receiver_call(
+        &fixture,
+        .grep,
+        "{\"path\":\"normal\",\"pattern\":\"needle\",\"expand\":\"none\"}",
+    );
+    try testing.expect(!normal.failed);
+    try testing.expectEqualStrings("normal/a.txt:1:needle first\n" ++
+        "normal/a.txt:3:needle third\n", normal.text);
+    try testing.expectEqualStrings("{\"search\":\"fff\"}", normal.details_json);
+
+    const late = search_receiver_call(
+        &fixture,
+        .grep,
+        "{\"path\":\"late\",\"pattern\":\"needle\",\"expand\":\"none\"}",
+    );
+    try testing.expect(!late.failed);
+    try testing.expectEqualStrings("late/a.txt:1:needle before\n", late.text);
+    try testing.expectEqualStrings("{\"search\":\"rg\",\"wanted\":\"fff\"}", late.details_json);
+}
+
 const CANCEL_START_POLLS_MAX = 1000;
 const CancelStart = (Io.Cancelable || error{RgDidNotStart})!Io.Clock.Timestamp;
 
