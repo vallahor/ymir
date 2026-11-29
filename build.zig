@@ -165,6 +165,7 @@ pub fn build(b: *std.Build) void {
     link_sqlite(b, &.{sqlite}, target);
     for (modules) |module| module.addImport("sqlite", sqlite);
     link_tree_sitter(b, &modules, target);
+    link_stb_png(b, &modules, target, optimize);
     // The native plugin examples the plugin tests load: the custom wire in Zig and a tool in C.
     const custom_wire_native = b.addLibrary(.{
         .name = "custom_wire_native",
@@ -1150,6 +1151,34 @@ fn link_tree_sitter(
                 .root_source_file = highlights,
             });
         }
+    }
+}
+
+/// The PNG codec of read_image (server/src/agent/image_shrink.zig): stb_image v2.32,
+/// stb_image_resize2 v2.50 and stb_image_write v1.18 (server/vendor/stb/ORIGIN.md), in one
+/// static library with the PNG decoder only. The server reads the header's own translation.
+fn link_stb_png(
+    b: *std.Build,
+    modules: []const *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const header = b.addTranslateC(.{
+        .root_source_file = b.path("server/src/agent/stb_png.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    header.addIncludePath(b.path("server/vendor/stb"));
+    const stb_png = header.createModule();
+    const library = c_library(b, target, "stb_png");
+    library.root_module.addIncludePath(b.path("server/vendor/stb"));
+    library.root_module.addCSourceFile(.{
+        .file = b.path("server/src/agent/stb_png.c"),
+        .flags = &.{"-std=c11"},
+    });
+    for (modules) |module| {
+        module.addImport("stb_png", stb_png);
+        module.linkLibrary(library);
     }
 }
 

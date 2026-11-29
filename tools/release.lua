@@ -96,6 +96,8 @@ local LICENSES = {
     repo = "server/src/syntax/queries/gitignore/LICENSE-git-firefly", into = { SERVER } },
   -- The published crate holds no licence file; the copy is the grammar repository's LICENSE.
   { name = "tree-sitter-zig", package = "grammar_zig", repo = "licenses/tree-sitter-zig-LICENSE", into = { SERVER } },
+  -- The PNG codec of read_image: three stb headers, one licence (server/vendor/stb/ORIGIN.md).
+  { name = "stb_image", repo = "server/vendor/stb/LICENSE", into = { SERVER } },
   -- macOS links the system library instead; the amalgamation goes into the other targets.
   { name = "SQLite", package = "sqlite", public_domain = true, into = { SERVER } },
   -- Both clients link clay: a --gui release ships its licence also on Windows, where no ymir-tui ships.
