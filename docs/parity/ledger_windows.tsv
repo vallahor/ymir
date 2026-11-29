@@ -1,0 +1,3 @@
+area	id	input	assertions	zig_test	status	evidence
+windows	host/pipe	native ARM64	session, tool, turn, reconnect, exit 0	-	verified	ARM64 smoke
+windows	host/pipe	emulated x64	session, tool, turn, reconnect, exit 0	-	verified	x64 smoke
