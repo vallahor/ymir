@@ -574,6 +574,7 @@ pub const Coordination = struct {
     context: *anyopaque,
     /// The native wait tools belong to the same caller as this helper set.
     native_wait: bool = false,
+    wait_clock: ?@import("../clock.zig").Clock = null,
     /// The caller is a worker run: its tools.wait is the catalog wait tool, which ends the
     /// turn. The global wait{} stays the helper.
     worker_wait: bool = false,

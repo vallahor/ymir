@@ -60,7 +60,7 @@ stop: ?*const std.atomic.Value(bool) = null,
 /// msg send takes an array `to`.
 in_script: bool = false,
 /// Borrowed only for the admitted catalog call.
-wait_targets: ?[]const []const u8 = null,
+wait_scope: ?catalog_module.WaitScope = null,
 /// The caller's policy in force, which a worker's chain takes its denies and asks from.
 /// Null: the caller has no policy gate here, and only its own chain (`caller.policy`) counts.
 policy: ?policy_layers.ChainSource = null,
@@ -2218,7 +2218,7 @@ fn msg_action(coordinator: *Coordinator, arena: Allocator, input: std.json.Value
                     "msg read: #{d} is not a call of yours",
                     .{args.id},
                 );
-            } else if (args.timeout <= 0) {
+            } else if (args.timeout <= 0 and coordinator.wait_scope == null) {
                 return coordinator.read_inbox(arena);
             }
             return coordinator.msg_native(arena, input);
@@ -2494,7 +2494,7 @@ fn send_each(
 }
 
 /// Take only the caller's unread mail. An oracle can take only the questions it handles.
-fn read_inbox(coordinator: *Coordinator, arena: Allocator) CallError!Result {
+pub fn read_inbox(coordinator: *Coordinator, arena: Allocator) CallError!Result {
     const caller = coordinator.caller;
     const mails = if (caller.role == .oracle)
         try db_module.oracle_take(coordinator.db, arena, caller.id, caller.session, db_module.ROWS_MAX)
@@ -3266,9 +3266,10 @@ pub const CoordCatalog = struct {
             if (slot.used) continue;
             _ = slot.memory.reset(.retain_capacity);
             coord.coordinator.stop = stop;
+            defer coord.coordinator.stop = null;
             coord.coordinator.in_script = options.script;
-            coord.coordinator.wait_targets = options.wait_targets;
-            defer coord.coordinator.wait_targets = null;
+            coord.coordinator.wait_scope = options.wait_scope;
+            defer coord.coordinator.wait_scope = null;
             slot.result = if (stop.load(.acquire))
                 .{ .text = "interrupted", .failed = true }
             else

@@ -1284,6 +1284,7 @@ fn check_typed_wait(scheduler: *Scheduler, index: u32, now: i64) !void {
         .recipient = run.id,
         .targets_json = run.wait_arg,
         .expired = remaining == 0,
+        .saved = true,
     }, &entry.wait_mail_fingerprint);
     if (wake == null and remaining > 0) return;
     const events: []const typed_wait.Event = if (wake) |event|
@@ -1291,22 +1292,21 @@ fn check_typed_wait(scheduler: *Scheduler, index: u32, now: i64) !void {
     else
         &.{};
     const matched = if (wake) |event| event.matched else false;
-    const next_arg = if (wake != null and !matched and remaining > 0) next: {
-        var targets = try std.json.parseFromSliceLeaky(
-            typed_wait.Targets,
-            arena,
-            run.wait_arg,
-            .{},
-        );
-        targets.handled_id = wake.?.row.id;
-        break :next try std.json.Stringify.valueAlloc(arena, targets, .{});
-    } else null;
+    const keep_wait = wake != null and !matched and remaining > 0;
+    var targets = try std.json.parseFromSliceLeaky(typed_wait.Targets, arena, run.wait_arg, .{});
+    targets.delivery_call_id = 0;
+    if (wake) |ready| {
+        targets.handled_id = ready.row.id;
+        if (ready.row.kind() == .call) targets.delivery_call_id = ready.row.id;
+    }
+    const arg = try std.json.Stringify.valueAlloc(arena, targets, .{});
     const result = typed_wait.Result.init(events, matched, remaining);
     var effects: Effects = .{};
     try scheduler.actor.receive(.{ .typed_wake = .{
         .run = index,
         .text = try result.wake_text(arena),
-        .next_arg = next_arg,
+        .arg = arg,
+        .keep_wait = keep_wait,
     } }, now, &effects);
     try scheduler.run_effects(&effects, null);
 }

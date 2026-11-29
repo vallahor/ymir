@@ -435,6 +435,15 @@ pub const Db = struct {
         c.sqlite3_mutex_leave(c.sqlite3_db_mutex(db.handle));
     }
 
+    /// Pins one read snapshot across statements on a shared connection. End with rollback.
+    pub fn begin_read(db: Db) Error!void {
+        db.lock();
+        db.exec("BEGIN") catch |err| {
+            db.unlock();
+            return err;
+        };
+    }
+
     /// Locks the connection and starts a write transaction. End it with `commit` or
     /// `rollback`. On an error from `commit`, the caller must still roll back.
     pub fn begin_immediate(db: Db) Error!void {

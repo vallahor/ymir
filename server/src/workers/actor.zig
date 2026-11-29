@@ -166,7 +166,7 @@ pub const Msg = union(enum) {
     /// The bell rang for a new mail row to `run`.
     mail: struct { run: u32, sender: []const u8, reply_to: i64 = 0 },
     /// The scheduler found the interrupt, match, or deadline of a saved inline wait.
-    typed_wake: struct { run: u32, text: []const u8, next_arg: ?[]const u8 },
+    typed_wake: struct { run: u32, text: []const u8, arg: []const u8, keep_wait: bool },
     /// The end notice of `run` reached its parent (after the scheduler's hold point).
     told: struct { run: u32 },
     /// The time passed: timers and wait timeouts end.
@@ -913,12 +913,12 @@ fn wake_typed(actor: *Actor, ready: @FieldType(Msg, "typed_wake"), out: *Effects
     const deadline = run.wait_until;
     try run.set(actor.gpa, "resume_text", ready.text);
     try run.set(actor.gpa, "note", "");
-    if (ready.next_arg) |arg| try run.set(actor.gpa, "wait_arg", arg);
+    try run.set(actor.gpa, "wait_arg", ready.arg);
     run.resume_task = false;
     actor.requeue(ready.run);
     // The new process needs the delivery order, even if this wake used up the wait.
     run.wait_kind = .typed;
-    if (ready.next_arg != null) run.wait_until = deadline;
+    if (ready.keep_wait) run.wait_until = deadline;
     try out.add(.{ .persist = ready.run });
 }
 

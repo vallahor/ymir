@@ -90,6 +90,7 @@ script_wait_mutex: std.Io.Mutex = .init,
 script_wait_done: std.Io.Condition = .init,
 script_wait_mode: enum { local, session, worker, closed } = .local,
 script_wait: ?ScriptWait = null,
+script_wait_memory: std.heap.ArenaAllocator,
 saved_wait: ?SavedWait = null,
 mail_order_active: bool = false,
 
@@ -148,6 +149,7 @@ pub fn open(
         .gpa = gpa,
         .io = io,
         .clock = clock,
+        .script_wait_memory = .init(gpa),
         .db = db,
         .planner_db = planner_db,
         .ymir_db = ymir_db,
@@ -192,6 +194,7 @@ pub fn deinit(coordination: *Coordination) void {
     if (coordination.ymir_db) |*ymir_db| ymir_db.close();
     if (coordination.pending_wait) |pending| coordination.gpa.free(pending.arg);
     coordination.drop_saved_wait();
+    coordination.script_wait_memory.deinit();
     coordination.planner_db.close();
     coordination.db.close();
     coordination.* = undefined;
@@ -288,6 +291,7 @@ pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
     return .{
         .context = coordination,
         .native_wait = coordination.coord_ready,
+        .wait_clock = coordination.clock,
         .worker_wait = coordination.coordinator.worker_caller(),
         .call = owner_helper_call,
         .test_record = record_test,
@@ -821,14 +825,22 @@ fn native_msg(
     };
     switch (args.action) {
         .read => {
+            const explicit = coordination.coordinator.wait_scope != null;
             const seconds = @max(0, @min(args.timeout orelse 30, 120));
+            if (explicit and args.id == 0 and seconds == 0) {
+                coordination.clear_saved_wait() catch |err| return failed(arena, "msg", err);
+                return coordination.coordinator.read_inbox(arena) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return .{ .text = try arena.print("msg failed: {t}", .{err}), .failed = true };
+                };
+            }
             const stopped: std.atomic.Value(bool) = .init(false);
             return coordination.wait_mail(
                 arena,
                 args.id,
                 @intFromFloat(seconds * 1000),
                 coordination.coordinator.stop orelse &stopped,
-                coordination.coordinator.wait_targets != null,
+                explicit,
             ) catch |err| failed(arena, "msg", err);
         },
         .send, .call, .reply => {
@@ -2271,12 +2283,17 @@ fn wait_helper(
         stop,
         true,
     ) catch |err| failed(arena, "wait", err);
+    if (ids.len == 0) {
+        coordination.clear_saved_wait() catch |err| return failed(arena, "wait", err);
+        return .{ .text = "", .details_json = "{}" };
+    }
     var out: std.Io.Writer.Allocating = .init(arena);
     var text: std.Io.Writer.Allocating = .init(arena);
     var notice: []const u8 = "";
     var outcome: WaitOutcome = .{};
     var fingerprint: ?MailFingerprint = null;
-    const targets = coordination.coordinator.wait_targets orelse for_ids: {
+    const scope = coordination.coordinator.wait_scope;
+    const targets = if (scope) |native| native.targets else for_ids: {
         const names = try arena.alloc([]const u8, ids.len);
         for (ids, names) |id, *name| {
             if (id != .string) return .{
@@ -2292,6 +2309,9 @@ fn wait_helper(
     const targets_json = try std.json.Stringify.valueAlloc(arena, typed_wait.Targets{
         .targets = resolved,
     }, .{});
+    const admitted_ms = coordination.clock.wall_ms();
+    const deadline = if (scope) |native| native.deadline_ms else null;
+    const active_until = if (scope) |native| native.active_until_ms else null;
     out.writer.writeByte('{') catch return error.OutOfMemory;
     for (ids, 0..) |item, index| {
         const id = switch (item) {
@@ -2309,7 +2329,8 @@ fn wait_helper(
             coordination.wait_run(arena, .{
                 .name = id,
                 .targets_json = targets_json,
-                .deadline_ms = coordination.clock.wall_ms() +| wait_ms,
+                .deadline_ms = deadline orelse admitted_ms +| wait_ms,
+                .active_until_ms = active_until orelse admitted_ms +| wait_ms,
             }, &fingerprint, &outcome, stop) catch |err| return failed(arena, "wait", err);
         if (view == .wait) notice = outcome.notice;
         if (ended.steered) return .{ .text = STEER_NOTE, .failed = true };
@@ -3120,6 +3141,12 @@ fn native_worker(
             return .{ .text = try arena.print("Done: resume {s}.", .{found.id}) };
         },
         .wait => {
+            if (coordination.coordinator.wait_scope) |scope| {
+                if (scope.targets.len == 0) {
+                    coordination.clear_saved_wait() catch |err| return failed(arena, "worker", err);
+                    return .{ .text = "", .details_json = "{}" };
+                }
+            }
             const payload = try std.json.Stringify.valueAlloc(arena, .{
                 .ids = &.{args.id},
                 .seconds = args.timeout,
@@ -5335,6 +5362,7 @@ const RunWait = struct {
     name: []const u8,
     targets_json: []const u8,
     deadline_ms: i64,
+    active_until_ms: ?i64 = null,
 };
 
 const MailWait = struct {
@@ -5345,17 +5373,52 @@ const MailWait = struct {
 };
 
 const ScriptWait = struct {
+    // Strings in the request and reply live in the coordinator's ticket arena.
     args: Args,
-    /// The submitting script does not use this arena again until the result is ready.
-    arena: Allocator,
-    stop: *const std.atomic.Value(bool),
     fingerprint: ?MailFingerprint = null,
     reply: ?FailError!Reply = null,
 
-    const Args = union(enum) { run: RunWait, mail: MailWait };
+    const Args = union(enum) {
+        run: RunWait,
+        mail: MailWait,
+
+        fn copy(args: Args, arena: Allocator) Allocator.Error!Args {
+            return switch (args) {
+                .run => |run| .{ .run = .{
+                    .name = try arena.dupe(u8, run.name),
+                    .targets_json = try arena.dupe(u8, run.targets_json),
+                    .deadline_ms = run.deadline_ms,
+                    .active_until_ms = run.active_until_ms,
+                } },
+                .mail => args,
+            };
+        }
+    };
+
     const Reply = union(enum) {
         run: struct { found: RunState, outcome: WaitOutcome },
         mail: catalog_module.Result,
+
+        fn copy(reply: Reply, arena: Allocator) Allocator.Error!Reply {
+            var owned = reply;
+            switch (owned) {
+                .run => |*run| {
+                    run.found.id = try arena.dupe(u8, run.found.id);
+                    run.found.answer = try arena.dupe(u8, run.found.answer);
+                    if (run.found.run) |*row| row.* = try row.clone(arena);
+                    run.outcome.notice = try arena.dupe(u8, run.outcome.notice);
+                    if (run.outcome.event) |*event| {
+                        event.run = try arena.dupe(u8, event.run);
+                        if (event.tip) |tip| event.tip = try arena.dupe(u8, tip);
+                    }
+                },
+                .mail => |*mail| {
+                    mail.text = try arena.dupe(u8, mail.text);
+                    mail.details_json = try arena.dupe(u8, mail.details_json);
+                },
+            }
+            return owned;
+        }
     };
 };
 
@@ -5423,10 +5486,11 @@ fn await_script_wait(
     const mutex = &coordination.script_wait_mutex;
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    switch (coordination.script_wait_mode) {
-        .local => return null,
-        .closed => return error.WaitStopped,
-        .session, .worker => {},
+    if (coordination.script_wait_mode == .closed) return error.WaitStopped;
+    if (stop.load(.acquire)) {
+        // Local waits render the stopped run state or mail result themselves.
+        if (coordination.script_wait_mode == .local) return null;
+        return error.WaitStopped;
     }
     if (coordination.script_wait != null) return error.WaitInFlight;
     // Reading mail during the handling turn does not replace a saved wait.
@@ -5435,16 +5499,27 @@ fn await_script_wait(
         .mail => |mail| mail.explicit,
     };
     if (replaces) {
-        coordination.drop_saved_wait();
         try coordination.set_mail_order(.{});
+        coordination.drop_saved_wait();
     }
-    coordination.script_wait = .{ .args = args, .arena = arena, .stop = stop };
-    defer coordination.script_wait = null;
-    // There is no sleep or inbox scan in the tool. The condition hands back its one result.
-    const ticket = &coordination.script_wait.?;
-    while (coordination.script_wait_mode != .closed) {
-        if (ticket.reply) |reply| return try reply;
-        coordination.script_wait_done.waitUncancelable(io, mutex);
+    if (coordination.script_wait_mode == .local) return null;
+    defer {
+        coordination.script_wait = null;
+        _ = coordination.script_wait_memory.reset(.free_all);
+    }
+    const ticket_arena = coordination.script_wait_memory.allocator();
+    coordination.script_wait = .{ .args = try args.copy(ticket_arena) };
+    // The submitter observes its own stop flag. Withdrawing the slot under the mutex cancels
+    // the request even if the runner is joining the submitter instead of polling.
+    const stop_check_ms = 50;
+    while (coordination.script_wait_mode != .closed and !stop.load(.acquire)) {
+        if (coordination.script_wait.?.reply) |result| return try (try result).copy(arena);
+        coordination.script_wait_done.waitTimeout(io, mutex, .{
+            .duration = .{ .raw = .fromMilliseconds(stop_check_ms), .clock = .awake },
+        }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return error.WaitStopped,
+        };
     }
     return error.WaitStopped;
 }
@@ -5465,8 +5540,7 @@ pub fn poll_script_wait(coordination: *Coordination) void {
 }
 
 fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?ScriptWait.Reply {
-    const arena = waiting.arena;
-    const stopped = waiting.stop.load(.acquire);
+    const arena = coordination.script_wait_memory.allocator();
     switch (waiting.args) {
         .run => |args| {
             var outcome: WaitOutcome = .{};
@@ -5475,7 +5549,7 @@ fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?Scrip
                 args,
                 &waiting.fingerprint,
                 &outcome,
-                stopped,
+                false,
             )) |found| {
                 const role = coordination.coordinator.caller.role;
                 if (outcome.event != null and (role == .worker or role == .main)) {
@@ -5487,6 +5561,7 @@ fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?Scrip
                     try coordination.set_mail_order(.{
                         .targets_json = args.targets_json,
                         .hold_matches = outcome.saved,
+                        .call_id = if (outcome.event.?.kind == .call) outcome.event_id else 0,
                     });
                 }
                 return .{ .run = .{ .found = found, .outcome = outcome } };
@@ -5496,7 +5571,7 @@ fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?Scrip
             arena,
             args,
             &waiting.fingerprint,
-            stopped,
+            false,
         )) |mail| return .{ .mail = mail },
     }
     return null;
@@ -5508,19 +5583,25 @@ fn save_interrupted_wait(
     saved: SavedWait,
     id: i64,
 ) FailError!void {
-    var targets = std.json.parseFromSliceLeaky(
-        typed_wait.Targets,
-        arena,
-        saved.targets_json,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.BadRow,
-    };
+    var targets = try wait_decode_targets(arena, saved.targets_json);
     targets.handled_id = id;
+    if (targets.end_marker == null) targets.end_marker = try db_module.saved_end_marker(
+        coordination.db,
+        arena,
+        coordination.coordinator.caller.id,
+        saved.targets_json,
+    );
     const owned = try std.json.Stringify.valueAlloc(coordination.gpa, targets, .{});
     coordination.drop_saved_wait();
     coordination.saved_wait = .{ .targets_json = owned, .deadline_ms = saved.deadline_ms };
+}
+
+fn wait_decode_targets(arena: Allocator, encoded: []const u8) FailError!typed_wait.Targets {
+    return std.json.parseFromSliceLeaky(typed_wait.Targets, arena, encoded, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.BadRow,
+        };
 }
 
 fn drop_saved_wait(coordination: *Coordination) void {
@@ -5531,9 +5612,13 @@ fn drop_saved_wait(coordination: *Coordination) void {
 /// Rebuild the wait after a scheduler wake. A matched or expired wait only orders delivery.
 pub fn restore_saved_wait(coordination: *Coordination, run: *const run_module.Run) FailError!void {
     if (run.wait_kind != .typed) return;
+    var memory: std.heap.ArenaAllocator = .init(coordination.gpa);
+    defer memory.deinit();
+    const targets = try wait_decode_targets(memory.allocator(), run.wait_arg);
     try coordination.set_mail_order(.{
         .targets_json = run.wait_arg,
         .hold_matches = run.wait_until > 0,
+        .call_id = targets.delivery_call_id,
     });
     if (run.wait_until > 0) {
         coordination.saved_wait = .{
@@ -5581,6 +5666,7 @@ pub fn resume_script_wait(coordination: *Coordination, arena: Allocator) FailErr
         .recipient = coordination.coordinator.caller.id,
         .targets_json = saved.targets_json,
         .expired = left == 0,
+        .saved = true,
     }, &saved.fingerprint);
     if (wake == null and left > 0) return .pending;
     const matched = if (wake) |ready| ready.matched else false;
@@ -5592,6 +5678,10 @@ pub fn resume_script_wait(coordination: *Coordination, arena: Allocator) FailErr
     try coordination.set_mail_order(.{
         .targets_json = saved.targets_json,
         .hold_matches = keep,
+        .call_id = if (wake) |ready|
+            (if (ready.row.kind() == .call) ready.row.id else 0)
+        else
+            0,
     });
     if (keep) {
         try coordination.save_interrupted_wait(arena, saved.*, wake.?.row.id);
@@ -5620,7 +5710,9 @@ fn wait_run(
             outcome,
             stop.load(.acquire),
         )) |found| return found;
-        _ = coordination.bell.wait(coordination.io, @min(outcome.remaining_ms, WAIT_SLICE_MS));
+        const until = waiting.active_until_ms orelse waiting.deadline_ms;
+        const left = until -| coordination.clock.wall_ms();
+        _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
     }
 }
 
@@ -5635,7 +5727,9 @@ fn poll_run_wait(
     var scratch: std.heap.ArenaAllocator = .init(coordination.gpa);
     defer scratch.deinit();
     const found = try coordination.run_state(scratch.allocator(), waiting.name);
-    outcome.remaining_ms = @max(0, waiting.deadline_ms -| coordination.clock.wall_ms());
+    const now = coordination.clock.wall_ms();
+    const expired = (waiting.active_until_ms orelse waiting.deadline_ms) <= now;
+    outcome.remaining_ms = @max(0, waiting.deadline_ms -| now);
     const steered = try coordination.steer_pending();
     if (stopped or steered) {
         var result = try coordination.run_state(arena, waiting.name);
@@ -5650,14 +5744,15 @@ fn poll_run_wait(
         .recipient = coordination.coordinator.caller.id,
         .targets_json = waiting.targets_json,
         .terminal_id = if (terminal) found.id else "",
-        .expired = outcome.remaining_ms == 0,
+        .expired = expired,
     }, fingerprint)) |wake| {
         outcome.event_id = wake.row.id;
         outcome.event = WaitEvent.from_row(&wake.row);
         outcome.matched = wake.matched;
         if (!wake.matched) outcome.notice = try wait_notice(arena, &wake.row);
     }
-    if (outcome.event != null or outcome.remaining_ms == 0 or terminal) {
+    if (outcome.event == null and expired) outcome.remaining_ms = 0;
+    if (outcome.event != null or expired or terminal) {
         return try coordination.run_state(arena, waiting.name);
     }
     return null;
@@ -6081,15 +6176,20 @@ fn wait_mail(
     stop: *const std.atomic.Value(bool),
     explicit: bool,
 ) !catalog_module.Result {
+    const scope = coordination.coordinator.wait_scope;
+    const active_until = if (scope) |native| native.active_until_ms else null;
     const args: MailWait = .{
         .call = call,
         .explicit = explicit,
         .duration_ms = wait_ms,
-        .deadline_ms = coordination.clock.wall_ms() +| wait_ms,
+        .deadline_ms = active_until orelse coordination.clock.wall_ms() +| wait_ms,
     };
-    if (try coordination.await_script_wait(.{ .mail = args }, arena, stop)) |reply| {
-        return reply.mail;
-    }
+    const ready = coordination.await_script_wait(.{ .mail = args }, arena, stop) catch |err|
+        switch (err) {
+            error.WaitStopped => return .{ .text = "wait: stopped", .failed = true },
+            else => return err,
+        };
+    if (ready) |reply| return reply.mail;
     var fingerprint: ?MailFingerprint = null;
     while (true) {
         if (try coordination.poll_mail_wait(
@@ -6113,49 +6213,29 @@ fn poll_mail_wait(
     const expired = args.deadline_ms <= coordination.clock.wall_ms();
     if (try coordination.steer_pending()) return .{ .text = STEER_NOTE, .failed = true };
     if (stopped) return .{ .text = "wait: stopped", .failed = true };
-    const fingerprint = if (expired) null else try db_module.pending_fingerprint(
-        coordination.db,
-        coordination.coordinator.caller.id,
-    );
-    const unchanged = fingerprint != null and std.meta.eql(previous.*, fingerprint);
-    if (!unchanged) {
-        if (try coordination.take_wait_mail(arena, args.call)) |result| return result;
-        previous.* = fingerprint;
-    }
+    const delivery = try db_module.poll_wait_mail(coordination.db, arena, .{
+        .recipient = coordination.coordinator.caller.id,
+        .call_id = args.call,
+        .limit = NoteSources.MAIL_MAX,
+        .expired = expired,
+    }, previous);
+    if (delivery) |ready| return .{
+        .text = switch (ready) {
+            .inbox => |mails| try NoteSources.mail_delivery(arena, coordination.io, mails),
+            .reply => |reply| text: {
+                var text: std.Io.Writer.Allocating = .init(arena);
+                reply.write_prompt(&text.writer) catch return error.OutOfMemory;
+                break :text text.written();
+            },
+        },
+        .mail_taken = true,
+    };
     if (!expired) return null;
     if (args.call == 0 and args.duration_ms == 0) return .{ .text = "No unread messages." };
     return .{
         .text = try arena.print("No mail after {d} s.", .{@divTrunc(args.duration_ms, 1000)}),
         .details_json = "{\"outcome\":\"timeout\"}",
     };
-}
-
-fn take_wait_mail(
-    coordination: *Coordination,
-    arena: Allocator,
-    call: i64,
-) db_module.Error!?catalog_module.Result {
-    if (call == 0) {
-        const order = try db_module.mail_order_get(coordination.db, arena);
-        const mails = try db_module.mail_take_ordered(
-            coordination.db,
-            arena,
-            coordination.coordinator.caller.id,
-            NoteSources.MAIL_MAX,
-            order,
-        );
-        if (mails.len == 0) return null;
-        return .{
-            .text = try NoteSources.mail_delivery(arena, coordination.io, mails),
-            .mail_taken = true,
-        };
-    }
-    const gpa = coordination.gpa;
-    var reply = (try db_module.mail_reply_take(coordination.db, gpa, call)) orelse return null;
-    defer reply.deinit(gpa);
-    var text: std.Io.Writer.Allocating = .init(arena);
-    reply.write_prompt(&text.writer) catch return error.OutOfMemory;
-    return .{ .text = text.written(), .mail_taken = true };
 }
 
 const NO_OPEN_PLAN: catalog_module.Result = .{
@@ -8292,7 +8372,6 @@ test "typed supervisor wait: the next tick returns named mail and keeps the abso
         .state = .running,
     }, "s_1", null);
     const deadline = clock.wall + 3_600_000;
-    const stop: std.atomic.Value(bool) = .init(false);
     coordination.serve_script_waits(false);
     // Install the same admitted ticket that the tool thread hands to the loop.
     coordination.script_wait = .{
@@ -8301,8 +8380,6 @@ test "typed supervisor wait: the next tick returns named mail and keeps the abso
             .targets_json = "{\"targets\":[\"yw_review\"]}",
             .deadline_ms = deadline,
         } },
-        .stop = &stop,
-        .arena = arena,
     };
     coordination.poll_script_wait();
     try testing.expect(coordination.script_wait.?.reply == null);
@@ -8322,6 +8399,20 @@ test "typed supervisor wait: the next tick returns named mail and keeps the abso
     try testing.expectEqualStrings("yw_review", event.run);
     try testing.expectEqual(3_599_900, reply.run.outcome.remaining_ms);
     try testing.expect(reply.run.outcome.saved);
+    // Lesson 110 keeps the advice that applies to the saved wait.
+    const shown = try coordination.worker_text(
+        arena,
+        &reply.run.found,
+        .wait,
+        3600,
+        reply.run.outcome.notice,
+        true,
+    );
+    const suffix = "It joins your conversation when this script ends; a later wait " ++
+        "in this script raises. The worker wait resumes after you handle the message. " ++
+        "Earlier calls ran; do not replay them.";
+    const suffix_at = std.mem.find(u8, shown.text, "It joins") orelse return error.NoWaitAdvice;
+    try testing.expectEqualStrings(suffix, shown.text[suffix_at..]);
     coordination.script_wait = null;
     const saved = coordination.saved_wait orelse return error.NoSavedWait;
     try testing.expectEqual(deadline, saved.deadline_ms);
@@ -8333,6 +8424,224 @@ test "typed supervisor wait: the next tick returns named mail and keeps the abso
         "{\"woke\":false,\"matched\":false,\"status\":null,\"events\":[],\"remaining_ms\":0}";
     try testing.expectEqualStrings(timeout, expired.wake);
     try testing.expect(!coordination.has_saved_wait());
+}
+
+const WaitReview = struct {
+    const recipient = "sup:s_1";
+    const child = "yw_child";
+    const targets = "{\"targets\":[\"yw_child\"]}";
+
+    fn open(coordination: *Coordination, clock: clock_module.Clock) OpenError!void {
+        try coordination.open(testing.allocator, testing.io, clock, .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{ .id = recipient, .session = "s_1", .cwd = "/p", .role = .main },
+        });
+    }
+
+    fn save(coordination: *Coordination, arena: Allocator) FailError!void {
+        try coordination.save_interrupted_wait(arena, .{
+            .targets_json = targets,
+            .deadline_ms = coordination.clock.wall_ms() + 60_000,
+        }, 0);
+        try coordination.set_mail_order(.{ .targets_json = targets, .hold_matches = true });
+    }
+
+    fn catalog(coordination: *Coordination, none: *u8) Allocator.Error!catalog_module.Catalog {
+        return coordination.catalog(.{
+            .context = none,
+            .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+        });
+    }
+};
+
+// no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'
+test "wait review: a handling script reads a named end before re-parking" {
+    var clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const db = coordination.db;
+    const end: db_module.Mail = .{
+        .event_kind = .child_end,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = WaitReview.recipient,
+        .text = "The child finished.",
+        .child_end = .{ .run = WaitReview.child, .status = .blocked, .exit = 7 },
+    };
+    const old = try db_module.mail_send(db, end, clock.wall);
+    try db_module.mail_mark(db, old);
+    try WaitReview.save(&coordination, arena);
+    try testing.expect((try coordination.resume_script_wait(arena)) == .pending);
+    const id = try db_module.mail_send(db, end, clock.wall);
+    const read = try coordination.coordinator.call(
+        arena,
+        .msg,
+        "{\"action\":\"read\",\"timeout\":0}",
+    );
+    try testing.expect(!read.failed);
+    try testing.expect(std.mem.find(u8, read.text, end.text) != null);
+    const row = (try db_module.mail_get(db, arena, id)) orelse return error.NoEnd;
+    try testing.expect(row.read);
+    try testing.expect(coordination.has_saved_wait());
+    const result = try coordination.resume_script_wait(arena);
+    try testing.expect(result == .wake);
+    try testing.expectEqualStrings("[ymir wake] yw_child ended\n" ++
+        "{\"woke\":true,\"matched\":true,\"status\":\"blocked\",\"events\":[" ++
+        "{\"kind\":\"child_end\",\"run\":\"yw_child\",\"status\":\"blocked\",\"exit\":7," ++
+        "\"tip\":null,\"verdict\":null}],\"remaining_ms\":60000}", result.wake);
+    try testing.expect(!coordination.has_saved_wait());
+}
+
+// no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'
+test "wait review: explicit empty and zero waits replace a saved wait" {
+    var clock: clock_module.SystemClock = .init(testing.io);
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .coordination = coordination.helpers(),
+    };
+    const Case = struct { source: []const u8, text: []const u8, tool: []const u8 };
+    for ([_]Case{
+        .{
+            .source = "return wait{mail=true, seconds=0}",
+            .text = "No unread messages.",
+            .tool = "msg",
+        },
+        .{ .source = "return json.encode(wait{ids={}})", .text = "{}", .tool = "worker" },
+    }) |case| {
+        try WaitReview.save(&coordination, arena);
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            tools_catalog,
+            case.source,
+            options,
+        );
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqual(1, result.nested.len);
+        try testing.expectEqualStrings(case.tool, result.nested[0].name);
+        try testing.expect(!coordination.has_saved_wait());
+    }
+}
+
+// reference: src/agent_core/codemode.odin:782
+test "wait review: native mail waits use the script cap" {
+    var clock: clock_module.SystemClock = .init(testing.io);
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, tools_catalog,
+        \\local _, timeout = wait{mail=true, seconds=2}
+        \\local ok, err = pcall(wait, {mail=true, seconds=1})
+        \\return timeout..'\n'..tostring(ok)..'\n'..((err or ''):match('this script.*') or '')
+    , .{
+        .io = testing.io,
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+        .script_wait_cap_ms = 1_000,
+    });
+    try testing.expectEqualStrings("No mail after 1 s.\nfalse\n" ++
+        "this script waited 1s in all: end it; wait waits longer and wakes on mail", result.text);
+}
+
+// no reference test: git grep -niE 'absolute deadline|typed.*wait' a0301b53d -- '*_test.odin'
+test "wait review: nested native waits share one deadline" {
+    const io = testing.io;
+    var clock: clock_module.SystemClock = .init(io);
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    try db_module.run_put(coordination.db, testing.allocator, &.{
+        .id = WaitReview.child,
+        .state = .running,
+        .parent = WaitReview.recipient,
+    }, "s_1", null);
+    const from = std.Io.Timestamp.now(io, .awake);
+    const result = try codemode.run(testing.allocator, arena, tools_catalog,
+        \\local ids = {}
+        \\for i = 1, 10 do ids[i] = 'yw_child' end
+        \\local w = wait{ids=ids, seconds=0.15}
+        \\return w.yw_child.state
+    , .{ .io = io, .stop = &stop, .coordination = coordination.helpers() });
+    try testing.expectEqualStrings("timeout", result.text);
+    try testing.expectEqual(10, result.nested.len);
+    for (result.nested) |call| try testing.expectEqualStrings("worker", call.name);
+    try testing.expect(from.untilNow(io, .awake).toMilliseconds() < 1_100);
+}
+
+const WaitCancelReview = struct {
+    done: std.Io.Event = .unset,
+    stop: std.atomic.Value(bool) = .init(false),
+    cancelled: bool = false,
+
+    fn submit(fixture: *WaitCancelReview, coordination: *Coordination) void {
+        defer fixture.done.set(testing.io);
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        _ = coordination.await_script_wait(.{ .mail = .{
+            .call = 0,
+            .explicit = true,
+            .duration_ms = 60_000,
+            .deadline_ms = 61_000,
+        } }, memory.allocator(), &fixture.stop) catch |err| {
+            fixture.cancelled = err == error.WaitStopped;
+            return;
+        };
+    }
+};
+
+// no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'
+test "wait review: stop withdraws a ticket while the runner is not polling" {
+    const io = testing.io;
+    var clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    coordination.serve_script_waits(false);
+    var fixture: WaitCancelReview = .{};
+    const thread = try std.Thread.spawn(.{}, WaitCancelReview.submit, .{ &fixture, &coordination });
+    defer thread.join();
+    defer coordination.close_script_waits();
+    const admitted = for (0..200) |_| {
+        coordination.script_wait_mutex.lockUncancelable(io);
+        const active = coordination.script_wait != null;
+        coordination.script_wait_mutex.unlock(io);
+        if (active) break true;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else false;
+    try testing.expect(admitted);
+    fixture.stop.store(true, .release);
+    try fixture.done.waitTimeout(io, .{
+        .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
+    });
+    try testing.expect(fixture.cancelled);
+    try testing.expect(coordination.script_wait == null);
 }
 
 test "runner coordination: a review run that ended without a verdict says so in its wait" {

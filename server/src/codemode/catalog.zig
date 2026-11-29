@@ -174,6 +174,7 @@ pub const StartError = error{ OutOfMemory, UnknownTool };
 
 pub const BashPurpose = harness_catalog.BashPurpose;
 pub const StartOptions = harness_catalog.StartOptions;
+pub const WaitScope = harness_catalog.WaitScope;
 /// A live view for one effect. Do not keep it between calls or across a grant request.
 pub const Access = struct {
     profile: @import("capability.zig").Profile,

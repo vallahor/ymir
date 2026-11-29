@@ -3033,10 +3033,10 @@ fn nested_call(
     effect: catalog_module.Effect,
     expect: Expect,
 ) LuaFailure!Result {
-    return nested_with_targets(ev, runner, target, args_json, structured, effect, expect, null);
+    return nested_with_wait(ev, runner, target, args_json, structured, effect, expect, null);
 }
 
-fn nested_with_targets(
+fn nested_with_wait(
     ev: *Eval,
     runner: *Runner,
     target: catalog_module.CallName,
@@ -3044,7 +3044,7 @@ fn nested_with_targets(
     structured: bool,
     effect: catalog_module.Effect,
     expect: Expect,
-    wait_targets: ?[]const []const u8,
+    wait_scope: ?catalog_module.WaitScope,
 ) LuaFailure!Result {
     if (effect != .read) try drain_handles(runner, runner.handles.len);
     const call = try begin_nested(
@@ -3055,7 +3055,7 @@ fn nested_with_targets(
         structured,
         effect,
         expect,
-        wait_targets,
+        wait_scope,
     );
     runner.job_arg_peak = @max(
         runner.job_arg_peak,
@@ -3088,7 +3088,7 @@ fn begin_nested(
     structured: bool,
     effect: catalog_module.Effect,
     expect: Expect,
-    wait_targets: ?[]const []const u8,
+    wait_scope: ?catalog_module.WaitScope,
 ) LuaFailure!NestedCall {
     const name = target.spelling();
     if (effect != .read) {
@@ -3145,7 +3145,7 @@ fn begin_nested(
         structured or target.is_patch(),
         number,
         at_of(ev).line,
-        wait_targets,
+        wait_scope,
     );
     // A stop that ended the gate's approval wait: the call stays unfinished, the run stops.
     if (runner.gate_refused and runner.options.stop.load(.acquire)) try eval.check_stop(ev, 0);
@@ -4314,6 +4314,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     // Without a Coordination interface, the catalog's coordination tool of the same name
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
     var call_json = args_json;
+    var wait_left_ms: i64 = 0;
     const waits = helper == .wait or helper == .wait_workers;
     const link = runner.options.coordination;
     const native_wait = waits and if (link) |coordination| coordination.native_wait else false;
@@ -4321,17 +4322,16 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (runner.wait_interrupted and !mail_poll(ev, helper, fields)) {
             return eval.throw(ev, WAIT_INTERRUPTED);
         }
-        if (!native_wait) {
-            const cap_ms = runner.options.script_wait_cap_ms;
-            if (runner.waited_ms >= cap_ms) {
-                const cap_text = try duration_text(ev.arena, cap_ms);
-                return eval.throw(ev, try ev.arena.print(
-                    "this script waited {s} in all: end it; wait waits longer and wakes on mail",
-                    .{cap_text},
-                ));
-            }
-            call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
+        const cap_ms = runner.options.script_wait_cap_ms;
+        if (runner.waited_ms >= cap_ms) {
+            const cap_text = try duration_text(ev.arena, cap_ms);
+            return eval.throw(ev, try ev.arena.print(
+                "this script waited {s} in all: end it; wait waits longer and wakes on mail",
+                .{cap_text},
+            ));
         }
+        wait_left_ms = cap_ms - runner.waited_ms;
+        if (!native_wait) call_json = try wait_within(ev.arena, args_json, wait_left_ms);
     }
     // The pre-run check reads only literal arguments: a computed one meets the gate here.
     if (runner.options.coordination != null) {
@@ -4343,7 +4343,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     try drain_handles(runner, runner.handles.len);
     try check_call_stop(ev, runner);
     const result = if (native_wait)
-        try call_wait_tools(ev, runner, call_json)
+        try call_wait_tools(ev, runner, call_json, wait_left_ms)
     else if (link) |coord|
         try coord.call(
             coord.context,
@@ -4620,6 +4620,7 @@ fn call_wait_tools(
     ev: *Eval,
     runner: *Runner,
     args_json: []const u8,
+    wait_left_ms: i64,
 ) LuaFailure!Result {
     const arena = ev.arena;
     const Args = struct {
@@ -4633,13 +4634,25 @@ fn call_wait_tools(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return eval.throw(ev, form);
     };
-    if (args.mail or args.ids == null) {
+    const mails = args.mail or args.ids == null;
+    const maximum_s: f64 = if (mails) 120 else 24 * 3600;
+    const duration_ms: i64 = @intFromFloat(@max(0, @min(args.seconds, maximum_s)) * 1000);
+    const active_ms = @min(duration_ms, wait_left_ms);
+    const seconds = @min(args.seconds, @as(f64, @floatFromInt(wait_left_ms)) / 1000);
+    const clock = runner.options.coordination.?.wait_clock;
+    const admitted_ms = if (clock) |source| source.wall_ms() else null;
+    var scope: catalog_module.WaitScope = .{
+        .targets = &.{},
+        .deadline_ms = if (admitted_ms) |at| at +| duration_ms else null,
+        .active_until_ms = if (admitted_ms) |at| at +| active_ms else null,
+    };
+    if (mails) {
         const payload = try std.json.Stringify.valueAlloc(arena, .{
             .action = "read",
             .id = args.call,
-            .timeout = args.seconds,
+            .timeout = seconds,
         }, .{ .emit_null_optional_fields = false });
-        const result = try nested_with_targets(
+        const result = try nested_with_wait(
             ev,
             runner,
             .{ .other = "msg" },
@@ -4647,7 +4660,7 @@ fn call_wait_tools(
             false,
             .agents,
             .ok,
-            &.{},
+            scope,
         );
         if (result.failed) return tool_error(ev, "msg", result.text);
         return result;
@@ -4664,6 +4677,20 @@ fn call_wait_tools(
         if (item != .string) return eval.throw(ev, form);
         target.* = item.string;
     }
+    scope.targets = targets;
+    if (targets.len == 0 and runner.catalog.find("worker") != null) {
+        const empty = try nested_with_wait(
+            ev,
+            runner,
+            .{ .other = "worker" },
+            "{\"action\":\"wait\"}",
+            false,
+            .agents,
+            .ok,
+            scope,
+        );
+        if (empty.failed) return tool_error(ev, "worker", empty.text);
+    }
     var rows: std.json.ObjectMap = .empty;
     var notice: ?std.json.Value = null;
     var typed: ?std.json.ObjectMap = null;
@@ -4674,9 +4701,9 @@ fn call_wait_tools(
         const payload = try std.json.Stringify.valueAlloc(arena, .{
             .action = if (waiting) Action.wait else Action.status,
             .id = id,
-            .timeout = if (waiting) args.seconds else 0,
+            .timeout = if (waiting) seconds else 0,
         }, .{});
-        const result = try nested_with_targets(
+        const result = try nested_with_wait(
             ev,
             runner,
             .{ .other = "worker" },
@@ -4684,7 +4711,7 @@ fn call_wait_tools(
             false,
             .agents,
             .ok,
-            targets,
+            scope,
         );
         if (result.failed) return tool_error(ev, "worker", result.text);
         const got = std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{}) catch |err| {
@@ -5209,7 +5236,7 @@ fn start_catalog(
     structured: bool,
     number: u32,
     line: u32,
-    wait_targets: ?[]const []const u8,
+    wait_scope: ?catalog_module.WaitScope,
 ) Allocator.Error!CatalogJob {
     // tools.ymir_plan and the other old names: refused with the new name, before the gate.
     if (harness_catalog.new_name(name)) |now| return .{ .ready = .{
@@ -5259,7 +5286,7 @@ fn start_catalog(
             .structured = structured,
             .bash_purpose = runner.bash_purpose,
             .script = true,
-            .wait_targets = wait_targets,
+            .wait_scope = wait_scope,
             .helper = runner.helper_call,
             .call_id = if (runner.options.prerun) |check| try arena.print(
                 "{s}/{d}",

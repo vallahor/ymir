@@ -8,6 +8,8 @@ const Allocator = std.mem.Allocator;
 pub const Targets = struct {
     targets: []const []const u8,
     handled_id: i64 = 0,
+    end_marker: ?db.SavedEndMarker = null,
+    delivery_call_id: i64 = 0,
 };
 
 pub const Event = struct {

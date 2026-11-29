@@ -9258,7 +9258,7 @@ test "typed worker wait: a named end has typed data and keeps two nested calls" 
 }
 
 // no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
-test "typed worker wait: the runner handles mail and sleeps until a named end" {
+test "wait review: the handling request delivers the named call before re-parking" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
     if (exe.len == 0) return error.SkipZigTest;
@@ -9361,8 +9361,9 @@ test "typed worker wait: the runner handles mail and sleeps until a named end" {
     defer gpa.free(opened);
     const now = rig.system_clock.clock().wall_ms();
     const text = "The reviewer asks for a clarification.";
-    _ = try worker_db.mail_send(db, .{
-        .event_kind = .message,
+    const call = try worker_db.mail_send(db, .{
+        .event_kind = .call,
+        .call = true,
         .sender = "yw_review",
         .recipient = rig.session_id,
         .text = text,
@@ -9432,9 +9433,13 @@ test "typed worker wait: the runner handles mail and sleeps until a named end" {
     const handled = try codec.decode(Request, arena, provider.bodies.items[1], null);
     var saw_mail = false;
     var saw_result = false;
+    const call_head = try arena.print("#{d} from yw_review", .{call});
     for (handled.messages) |message| {
         const content = message.content orelse continue;
-        if (std.mem.find(u8, content, text) != null) saw_mail = true;
+        if (std.mem.find(u8, content, text) != null) {
+            try testing.expect(std.mem.find(u8, content, call_head) != null);
+            saw_mail = true;
+        }
         if (std.mem.find(u8, content, "named mail left the park") != null) saw_result = true;
     }
     try testing.expect(saw_mail);

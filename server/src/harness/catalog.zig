@@ -82,6 +82,12 @@ pub const StartError = error{ OutOfMemory, UnknownTool, TooManyCalls };
 
 pub const BashPurpose = enum(u8) { tool, test_runner, spec_test, git_query, refs_scan };
 
+pub const WaitScope = struct {
+    targets: []const []const u8,
+    deadline_ms: ?i64,
+    active_until_ms: ?i64,
+};
+
 pub const StartOptions = struct {
     status: ?@import("status.zig").Observer = null,
     file_lease: @import("file_cache.zig").Lease = .none,
@@ -89,8 +95,8 @@ pub const StartOptions = struct {
     bash_purpose: BashPurpose = .tool,
     /// The call comes from a codemode script, not straight from the model.
     script: bool = false,
-    /// Null for ordinary calls; empty for a mail wait; all target names for a run wait.
-    wait_targets: ?[]const []const u8 = null,
+    /// Present only for a nested call of the public wait helper.
+    wait_scope: ?WaitScope = null,
     /// A codemode helper's own call (git, tail, procs, tests, ...): a bash call's details also
     /// keep `output`, the command's output with no trailer, which the helper reads.
     helper: bool = false,
