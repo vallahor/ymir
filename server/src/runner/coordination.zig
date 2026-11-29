@@ -8269,7 +8269,7 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
         "conversation when this script ends;") != null);
 }
 
-// No reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
+// no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
 test "typed supervisor wait: the next tick returns named mail and keeps the absolute deadline" {
     const gpa = testing.allocator;
     const io = testing.io;

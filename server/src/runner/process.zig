@@ -9257,7 +9257,7 @@ test "typed worker wait: a named end has typed data and keeps two nested calls" 
     try testing.expectEqualStrings(expected, output.text);
 }
 
-// No reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
+// no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
 test "typed worker wait: the runner handles mail and sleeps until a named end" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;

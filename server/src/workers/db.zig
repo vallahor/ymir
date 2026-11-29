@@ -1896,7 +1896,7 @@ test "typed worker wait: delivery promotes an unrelated end to first class" {
     try std.testing.expectEqual(.normal, inbox[0].priority);
 }
 
-// No reference test: git grep -ni 'fingerprint' a0301b53d -- '*_test.odin'.
+// no reference test: git grep -ni 'fingerprint' a0301b53d -- '*_test.odin'.
 test "typed worker wait: unchanged pending IDs skip the second mail pass" {
     var fixture = try TestDb.init();
     defer fixture.deinit();
