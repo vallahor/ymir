@@ -5243,7 +5243,8 @@ test "reference: payload dynamic rows and usage" {
     const json = try native.agent().payload(arena);
     try testing.expect(std.mem.find(u8, json, "\"usage\":{\"known\":true,\"input\":1000," ++
         "\"output\":50,\"cacheRead\":8000,\"cacheWrite\":200}") != null);
-    try testing.expect(std.mem.find(u8, json, "\"kind\":\"skill\",\"name\":\"skill: pdf\"") != null);
+    const pdf_row = "\"kind\":\"skill\",\"name\":\"skill: pdf\"";
+    try testing.expect(std.mem.find(u8, json, pdf_row) != null);
     try testing.expect(!pdf.pending and std.mem.find(u8, json, "\"pending\":false") != null);
     // Remove: the off note joins the skill's row, which is pending until the next cache rewrite
     try testing.expect(!(try session.call(arena, "{\"drop\":\"web\"}")).failed);
@@ -5318,7 +5319,8 @@ test "reference: tooling mid session" {
     }.count;
     const first = try prepare(native, arena);
     try testing.expect(std.mem.find(u8, first.system, "<code_tooling>") == null);
-    try testing.expect(std.mem.find(u8, first.codemode, @import("../codemode/description.zig").LSP_LINE) == null);
+    const lsp_line = @import("../codemode/description.zig").LSP_LINE;
+    try testing.expect(std.mem.find(u8, first.codemode, lsp_line) == null);
     try testing.expectEqual(0, notices(native));
 
     try dir.createDirPath(io, ".ymir");
@@ -5348,7 +5350,7 @@ test "reference: tooling mid session" {
     const folded = try prepare(native, arena);
     try testing.expectEqual(.rewrite, native.pin_why);
     try testing.expect(std.mem.find(u8, folded.system, "LSP covers .hs:") != null);
-    try testing.expect(std.mem.find(u8, folded.codemode, @import("../codemode/description.zig").LSP_LINE) != null);
+    try testing.expect(std.mem.find(u8, folded.codemode, lsp_line) != null);
     _ = try prepare(native, arena);
     try testing.expectEqual(1, notices(native));
 

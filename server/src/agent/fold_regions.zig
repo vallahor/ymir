@@ -423,8 +423,9 @@ test "fold regions: merge padded spans and find an unapplied edit by its first l
     );
 }
 
-const REGION_SOURCE = "package a\n\nPoint :: struct {\n\tx, y: int,\n}\n\nscale :: proc(p: Point, " ++
-    "k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n\nkeep :: proc() {}\n";
+const REGION_SOURCE = "package a\n\nPoint :: struct {\n\tx, y: int,\n}\n\n" ++
+    "scale :: proc(p: Point, k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n\n" ++
+    "keep :: proc() {}\n";
 
 /// A call of the span: a codemode call (its Lua code) with the file call it ran, or a
 /// direct tool call. `failed` marks the result as an error; `refused`, as a policy refusal.
@@ -512,9 +513,9 @@ test "reference: fold regions" {
         },
     });
     const got = try regions(io, arena, cwd, span, access);
-    try testing.expectEqualStrings(HEAD ++ "\n== src/a.odin lines 7-10:\nscale :: proc(p: Point, " ++
-        "k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n== src/a.odin lines 3-5:\n" ++
-        "Point :: struct {\n\tx, y: int,\n}\n" ++ END, got);
+    try testing.expectEqualStrings(HEAD ++ "\n== src/a.odin lines 7-10:\n" ++
+        "scale :: proc(p: Point, k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n" ++
+        "== src/a.odin lines 3-5:\nPoint :: struct {\n\tx, y: int,\n}\n" ++ END, got);
 
     // a failed edit (native tool): its first line is found, indentation ignored
     const failed = try region_span(arena, &.{.{
