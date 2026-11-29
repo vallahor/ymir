@@ -490,6 +490,88 @@ test "ledger guide: refused calls keep the changed phase" {
     try receiver.finish();
 }
 
+// reference: src/agent_core/codemode_test.odin:44
+test "ledger native refusals: direct and computed Lua calls agree" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const policy_check = @import("../policy/check.zig");
+    const codec = @import("../wire/codec.zig");
+    const cases = [_]struct {
+        command: []const u8,
+        mode: @import("../policy/layers.zig").Mode,
+        layer: @import("../policy/action.zig").Layer,
+    }{
+        .{ .command = "sudo false; printf ran > marker", .mode = .full, .layer = .floor },
+        .{
+            .command = "python3 -c 'open(\"marker\",\"w\")'",
+            .mode = .full,
+            .layer = .inline_code,
+        },
+        .{ .command = "printf ran > marker", .mode = .read_only, .layer = .mode },
+    };
+    for (cases) |case| {
+        var project: GuideProject = undefined;
+        try project.init(false);
+        defer project.deinit();
+        const arena = project.memory.allocator();
+        const dir = project.fixture.dir;
+        const root = try dir.realPathFileAlloc(testing.io, "repo", arena);
+        var policy = try GuideProject.Policy.load(testing.allocator, &.{}, .{
+            .workspace = root,
+            .project = root,
+        });
+        policy.mode = case.mode;
+        project.gate.put(policy, true);
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .command = case.command }, .{});
+        const verdict = try policy_check.check_call(
+            arena,
+            testing.io,
+            &project.gate.policy,
+            .{ .tool = "bash", .args = args },
+            .main,
+            .{ .io = testing.io },
+            .{},
+        );
+        try testing.expectEqual(.deny, verdict.decision);
+        try testing.expectEqual(case.layer, verdict.verdict.layer);
+        if (case.layer == .floor) try testing.expectEqualStrings("sudo", verdict.verdict.lock);
+        try testing.expect(verdict.text.len > 0);
+
+        var code: std.Io.Writer.Allocating = .init(arena);
+        try code.writer.writeAll("tools.bash(json.decode(");
+        try codec.write_string(&code.writer, args);
+        try code.writer.writeAll("))");
+        const script = try std.json.Stringify.valueAlloc(arena, .{ .code = code.written() }, .{});
+        const replies = [_]fake.Reply{
+            try guide_answer(arena, "", &.{.{ .id = "direct", .name = "bash", .args_json = args }}),
+            .{ .script = .{ .text = "done" } },
+            try guide_answer(arena, "", &.{.{
+                .id = "lua-denied",
+                .name = "codemode",
+                .args_json = script,
+            }}),
+            .{ .script = .{ .text = "done" } },
+        };
+        var receiver: Harness = undefined;
+        try receiver.start(&replies, false);
+        defer receiver.close();
+        const native = &receiver.native;
+        native.config.parts.cwd = root;
+        native.tools = project.catalog.tools();
+        native.gate = project.gate.agent_gate();
+        var output: std.Io.Writer.Allocating = .init(arena);
+        for ([_][]const u8{ "direct", "lua-denied" }) |id| {
+            try native.agent().prompt(.{ .text = "go" });
+            try pull(native, &output, null);
+            const result = try guide_result(native, id);
+            errdefer std.debug.print("{s}, {s}:\n{s}\n", .{ case.command, id, result.parts[0].text });
+            try testing.expect(result.is_error);
+            try testing.expect(std.mem.find(u8, result.parts[0].text, verdict.text) != null);
+            try testing.expectError(error.FileNotFound, dir.access(testing.io, "repo/marker", .{}));
+        }
+        try receiver.finish();
+    }
+}
+
 // reference: src/agent_core/guide_test.odin:183
 // A shell write outside Git counts before the same batch's verification.
 test "guide phase reference: bash outside git" {
