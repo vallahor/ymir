@@ -154,7 +154,7 @@ pub fn pump(connection: *HostConnection, app: *App, arena: Allocator, now: u64) 
         return true;
     }
     if (!online(app)) return false;
-    const changed = link.read_connected(app, client, arena) catch |err|
+    const changed = link.read_connected(app, client, arena, connection.project) catch |err|
         return connection.read_error(app, now, err);
     const clock = ymir_app.ProviderUsage.Clock.read(client.io);
     const usage = link.update_usage(app, client, clock) catch |err|

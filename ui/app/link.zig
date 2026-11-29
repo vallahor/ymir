@@ -1466,7 +1466,7 @@ pub fn update_usage(app: *App, client: *Client, clock: ProviderUsage.Clock) Erro
 
 /// For callers without a connection controller: at most one attempt, with no retry sleep.
 pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project) !bool {
-    return read_connected(app, client, arena) catch |err| switch (err) {
+    return read_connected(app, client, arena, project) catch |err| switch (err) {
         error.Closed, error.NotConnected => {
             mark_disconnected(app, client);
             relink(app, client, arena, project) catch |failure| switch (failure) {
@@ -1480,7 +1480,7 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
 }
 
 /// Read at most MESSAGES_PER_PASS_MAX messages without waiting for another event.
-pub fn read_connected(app: *App, client: *Client, arena: Allocator) Error!bool {
+pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Project) Error!bool {
     var changed = false;
     for (0..MESSAGES_PER_PASS_MAX) |_| {
         const polled = try client.poll_message(arena);
@@ -1504,7 +1504,7 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator) Error!bool {
                 changed = true;
                 if (message == .event) {
                     if (message.event.type == .@"turn.completed") {
-                        try refresh_untitled_session(app, client, arena, message.event.session);
+                        try refresh_untitled_session(app, client, arena, project, message.event.session);
                     }
                 }
             },
@@ -1519,11 +1519,12 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator) Error!bool {
     return true;
 }
 
-// Some first turns set the title in the runner without a separate title event.
+// The project index can derive a title from the first prompt even if the runner has none.
 fn refresh_untitled_session(
     app: *App,
     client: *Client,
     arena: Allocator,
+    project: Project,
     id: []const u8,
 ) Error!void {
     if (!client.serves(.@"session/read")) return;
@@ -1532,7 +1533,18 @@ fn refresh_untitled_session(
     const read = client.call(arena, .@"session/read", .{ .session = id }) catch |err|
         return report(app, client, "session/read", err);
     if (!std.mem.eql(u8, read.session.id, id)) return error.BadMessage;
-    app.set_session_title(id, read.session.title);
+    if (read.session.title.len != 0) {
+        app.set_session_title(id, read.session.title);
+        return;
+    }
+    if (!client.serves(.@"project/sessions")) return;
+    const page = project_sessions(client, arena, project, SESSIONS_PAGE, null) catch |err|
+        return report(app, client, "project/sessions", err);
+    for (page.sessions) |row| {
+        if (!std.mem.eql(u8, row.id, id)) continue;
+        app.set_session_title(id, row.title);
+        return;
+    }
 }
 
 /// Freeze uncertain deliveries; an offline frame cannot send or acknowledge them.
