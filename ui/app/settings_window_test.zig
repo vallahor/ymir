@@ -446,6 +446,7 @@ test "settings window: a sparse schema keeps every page; a page with no rows say
     try testing.expectEqual(.none, s.app.take_intent());
 }
 
+// no reference test: git grep -niE 'settings.*(gear|draft|writable)' a0301b53d -- src/gui
 test "settings window: gear needs a main session before it offers writable fields" {
     var s: Screen = undefined;
     try s.workspace();
