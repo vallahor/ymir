@@ -1,3 +1,3 @@
 area	id	input	assertions	zig_test	status	evidence
 providers	stream_idle_timeout	SSE stall	Idle/retry/reset	server/src/providers/golden.zig:providers transport: idle timeout cuts a stalled stream and retries ; server/src/providers/golden.zig:providers transport: idle timeout resets with each chunk	differs	lesson 102
-providers	live_matrix_v3/C2	Chat stop after one tool	Two reminders; three empty items; completed turn	server/src/agent/agent_test.zig:agent recovery: repeated empty answers after a tool complete the turn	verified	Live matrix v3 C2; src/agent_core/recover_test.odin:189; c2-red.log exit 1; c2-green.log exit 0.
+providers	live_matrix_v3/C2	Chat stop after one tool	Two reminders; three empty items; completed turn	server/src/agent/agent_test.zig:agent recovery: repeated empty answers after a tool complete the turn	verified	0477e873: Live matrix v3 C2; src/agent_core/recover_test.odin:189; c2-red.log exit 1; c2-green.log exit 0.
