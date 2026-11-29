@@ -451,7 +451,8 @@ test "settings window: gear needs a main session before it offers writable field
     try s.workspace();
     defer s.deinit();
     try s.click("side_settings");
-    try testing.expect(!s.has("settings_window") and !s.has("palette_body"));
+    try testing.expect(s.has("settings_window") and !s.has("palette_body"));
+    try testing.expect(s.has("settings_session_note") and !s.has("settings_row"));
     try testing.expectEqual(.none, s.app.intent);
     try s.app.set_current("s_main");
     try s.app.workers.update(.{ .session = "s_worker", .state = "running" });
