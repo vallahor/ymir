@@ -875,7 +875,9 @@ pub fn check(
     grants: Grants,
 ) Error!Outcome {
     const found = try actions_of(arena, policy, call, resolver);
-    if (found.refusal) |refusal| {
+    // Sandbox level off keeps no floor lock: the hard lock refusals of the command text too.
+    const refused = if (policy.floor_locks.count() > 0) found.refusal else null;
+    if (refused) |refusal| {
         const verdict: Verdict = .{
             .decision = .deny,
             .rule = refusal.rule,
