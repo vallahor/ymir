@@ -3539,7 +3539,7 @@ const DoneArgs = struct { status: []const u8 = "", summary: []const u8 = "", tex
     "",
     checks: ?std.json.Value = null, issues: ?std.json.Value =
         null,
-    not_checked: ?std.json.Value = null, red_green: ?std.json.Value = null };
+    not_checked: ?std.json.Value = null, red_green: ?std.json.Value = null, red_green_verify: bool = false };
 const ResultCheck = struct { cmd: []const u8, exit: i64 };
 
 /// done{status, summary, checks?, issues?, not_checked?}: a worker run's result. The
@@ -3630,7 +3630,7 @@ fn done(
                 check.exit,
             });
     }
-    const evidence = try coordination.report_evidence(arena, named, stop);
+    const evidence = try coordination.report_evidence(arena, named, args.red_green_verify, stop);
     const line = try result_line(arena, status, summary, checks.items, lists[0].len, git, evidence);
     const risk = if (no_changes) "" else try coordination.risk_classify(arena, line, summary);
     const reply = request(coordination, arena, .{
@@ -3722,6 +3722,7 @@ fn report_evidence(
     coordination: *Coordination,
     arena: Allocator,
     named: []const red_green.Named,
+    verify: bool,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error![]const red_green.Evidence {
     if (named.len == 0) return &.{};
@@ -3735,31 +3736,41 @@ fn report_evidence(
     const started = std.Io.Timestamp.now(io, .awake);
     const evidence = try arena.alloc(red_green.Evidence, named.len);
     var runs: u32 = 0;
-    for (named, evidence) |test_name, *item| switch (try red_green.history(arena, records, test_name, now)) {
-        .verified => |detail| item.* = .{ .@"test" = test_name.@"test", .verdict = .verified, .how = .history, .detail = detail },
-        .missing => |history| {
-            const result: red_green_run.Result = if (runs >= red_green.RUN_MAX) .{
-                .detail = "at most 3 tests are run per report{}",
-            } else run: {
-                runs += 1;
-                break :run try red_green_run.verify(arena, io, coordination.red_green_runtime, .{
-                    .cwd = checkout.path,
-                    .base = checkout.base,
-                    .test_name = test_name,
-                    .records = records,
-                    .now = now,
-                    .started = started,
-                    .stop = stop,
-                });
-            };
-            item.* = .{
-                .@"test" = test_name.@"test",
-                .verdict = result.verdict,
-                .how = .base_run,
-                .detail = try std.mem.concat(arena, u8, &.{ history, "; ", result.detail }),
-            };
-        },
-    };
+    for (named, evidence) |test_name, *item| {
+        const history = switch (try red_green.history(arena, records, test_name, now)) {
+            .verified => |detail| verified: {
+                if (verify) break :verified detail;
+                item.* = .{
+                    .@"test" = test_name.@"test",
+                    .verdict = .verified,
+                    .how = .history,
+                    .detail = detail,
+                };
+                continue;
+            },
+            .missing => |detail| detail,
+        };
+        const result: red_green_run.Result = if (runs >= red_green.RUN_MAX) .{
+            .detail = "at most 3 tests are run per report{}",
+        } else run: {
+            runs += 1;
+            break :run try red_green_run.verify(arena, io, coordination.red_green_runtime, .{
+                .cwd = checkout.path,
+                .base = checkout.base,
+                .test_name = test_name,
+                .records = records,
+                .now = now,
+                .started = started,
+                .stop = stop,
+            });
+        };
+        item.* = .{
+            .@"test" = test_name.@"test",
+            .verdict = result.verdict,
+            .how = .base_run,
+            .detail = try std.mem.concat(arena, u8, &.{ history, "; ", result.detail }),
+        };
+    }
     return evidence;
 }
 
@@ -8456,6 +8467,226 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
         std.debug.print("missing notice:\n{s}\nresult:\n{s}\n", .{ want_notice, mail.text });
         return error.MissingResultLine;
     }
+}
+
+// reference: src/agent_core/red_green_test.odin:43
+test "reference: worker report checks red and green evidence" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try evidence_repo(arena, &tmp);
+    const trees = try evidence_git(arena, tree, &.{ "worktree", "list" });
+    const project_db = try arena.dupeSentinel(u8, try arena.print("{s}/../project.db", .{tree}), 0);
+    var clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+    const draft: run_module.Run = draft: {
+        var run: run_module.Run = .{ .worktree = true };
+        errdefer run.deinit(gpa);
+        try run.set(gpa, "id", "w1");
+        try run.set(gpa, "parent", "sup:s_c");
+        try run.set(gpa, "task", "Fix value.");
+        try run.set(gpa, "wt_path", tree);
+        try run.set(gpa, "wt_branch", "ymir/w1");
+        try run.set(gpa, "wt_base", "main");
+        break :draft run;
+    };
+    _ = try host.scheduler.start(draft);
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "w1", .session = "s_c", .cwd = tree, .role = .worker },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coordination.deinit();
+    var shell: ReportHarness = undefined;
+    var catalog_under_test: ReportCatalog = undefined;
+    try test_report_catalog(&coordination, arena, &tmp, tree, &shell, &catalog_under_test);
+    defer shell.deinit();
+    defer catalog_under_test.deinit();
+    const checks_path = try arena.print("{s}/.ymir/checks.json", .{tree});
+    shell.checks = .{ .io = io, .files = &.{checks_path} };
+    const tool = &catalog_under_test.codemode;
+    tool.checks = shell.checks;
+    tool.outcome = .empty;
+    const stop: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        thread.join();
+    }
+    const run_test = "local r = tests{packages={'pk'}, names={'pk.red'}} text(tostring(r.ok))";
+    const src = "repo/src/value.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = src, .data = "bug\n" });
+    try testing.expectEqualStrings("false", try evidence_script(tool, arena, &stop, run_test));
+    try tmp.dir.writeFile(io, .{ .sub_path = src, .data = "fixed\n" });
+    try testing.expectEqualStrings("true", try evidence_script(tool, arena, &stop, run_test));
+    try testing.expectEqual(2, (try red_green.read(coordination.db, arena, "w1")).len);
+    const history = try evidence_script(tool, arena, &stop,
+        \\local x = report{status="pass", summary="fixed", checks={"tests pk exit 0"},
+        \\  red_green={"pk.red"}}
+        \\local e = x.red_green[1]
+        \\text(e.test .. "|" .. e.verdict .. "|" .. e.how .. "|" .. e.detail .. "|" .. tostring(x))
+    );
+    errdefer std.debug.print("History: {s}\n", .{history});
+    try testing.expect(std.mem.startsWith(u8, history, "pk.red|verified|history|red at "));
+    try testing.expect(std.mem.find(u8, history, "(uncommitted edits), green at ") != null);
+    try testing.expect(std.mem.endsWith(u8, history, "· 1 check ok · red_green: verified"));
+    try evidence_gone(arena, tree, shell.spill.dir, trees);
+    try evidence_replay(tool, arena, &stop);
+    try evidence_gone(arena, tree, shell.spill.dir, trees);
+    const broken = try evidence_script(tool, arena, &stop,
+        \\local x = report{status="issues", summary="s", red_green="pk.broken"}
+        \\text(x.red_green[1].verdict .. "|" .. x.red_green[1].detail)
+    );
+    try testing.expect(std.mem.startsWith(u8, broken, "not_green_at_head|no red run recorded; fails at base "));
+    try testing.expect(std.mem.find(u8, broken, "; fails at head too (pk.broken)") != null);
+    try evidence_gone(arena, tree, shell.spill.dir, trees);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "w1",
+        .parent = "sup:s_c",
+        .state = .running,
+        .task = "Fix value.",
+    }, "s_c", null);
+    const without_base = try evidence_script(tool, arena, &stop,
+        \\local x = report{status="issues", summary="s", red_green={"pk.always"}}
+        \\text(x.red_green[1].verdict .. "|" .. x.red_green[1].detail)
+    );
+    try testing.expect(std.mem.startsWith(u8, without_base, "could_not_run|no red run recorded; no base commit known (not a worktree run)\n" ++
+        "report filed: issues · "));
+    const invalid = try call_codemode(tool, arena, &stop, "report{status='issues', summary='s', red_green={1}}");
+    try testing.expect(invalid.is_error);
+    try testing.expect(std.mem.find(u8, invalid.text, "red_green holds test names") != null);
+}
+
+fn evidence_repo(arena: Allocator, tmp: *testing.TmpDir) ![]const u8 {
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "repo/src");
+    try tmp.dir.createDirPath(io, "repo/tests/pk");
+    const tree = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/checks.json", .data =
+        \\{"runners":[{"id":"tests","run":["sh","run_tests.sh","{args}"],
+        \\  "env":{"NAMES":"{names}"},"format":"tap"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/run_tests.sh", .data =
+        \\status=0; n=0
+        \\for f in tests/$1/*.t; do
+        \\  name="$1.$(basename "$f" .t)"
+        \\  if [ -n "$NAMES" ]; then case ",$NAMES," in *",$name,"*) ;; *) continue ;; esac; fi
+        \\  need=$(sed -n 's/^needs //p' "$f")
+        \\  if [ -n "$need" ] && [ ! -f "$need" ]; then
+        \\    echo "$f:1: error: $need is missing"; exit 2
+        \\  fi
+        \\  file=$(sed -n 's/^check //p' "$f" | cut -d' ' -f1)
+        \\  want=$(sed -n 's/^check //p' "$f" | cut -d' ' -f2)
+        \\  n=$((n+1))
+        \\  if [ "$(cat "$file" 2>/dev/null)" = "$want" ]; then echo "ok $n - $name"
+        \\  else echo "not ok $n - $name"; status=1; fi
+        \\done
+        \\exit $status
+    });
+    const src = "repo/src/value.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = src, .data = "bug\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/other.txt", .data = "same\n" });
+    _ = try evidence_git(arena, tree, &.{ "init", "-q", "-b", "main" });
+    try evidence_commit(arena, tree, "base");
+    _ = try evidence_git(arena, tree, &.{ "checkout", "-q", "-b", "ymir/w1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = src, .data = "fixed\n" });
+    for ([_][2][]const u8{
+        .{ "repo/src/api.txt", "v2\n" },
+        .{ "repo/tests/pk/red.t", "check src/value.txt fixed\n" },
+        .{ "repo/tests/pk/always.t", "check src/other.txt same\n" },
+        .{ "repo/tests/pk/newapi.t", "needs src/api.txt\ncheck src/api.txt v2\n" },
+        .{ "repo/tests/pk/broken.t", "check src/value.txt never\n" },
+    }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    try evidence_commit(arena, tree, "fix value, api v2, tests");
+    return tree;
+}
+
+fn evidence_replay(tool: *ReportTool, arena: Allocator, stop: *const std.atomic.Value(bool)) !void {
+    const output = try evidence_script(tool, arena, stop,
+        \\local x = report{status="issues", summary="s", red_green_verify=true,
+        \\  red_green={"pk.always", "pk.newapi", "pk.red"}}
+        \\for _, e in ipairs(x.red_green) do
+        \\  text(e.test .. "|" .. e.verdict .. "|" .. e.how .. "|" .. e.detail)
+        \\end
+        \\text(tostring(x))
+    );
+    errdefer std.debug.print("Replay: {s}\n", .{output});
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    const always = lines.next() orelse return error.MissingEvidence;
+    const new_api = lines.next() orelse return error.MissingEvidence;
+    const fixed = lines.next() orelse return error.MissingEvidence;
+    const summary = lines.next() orelse return error.MissingEvidence;
+    try testing.expect(lines.next() == null);
+    try testing.expect(std.mem.startsWith(u8, always, "pk.always|not_red_at_base|base_run|no red run recorded; passes at base "));
+    try testing.expect(std.mem.find(u8, always, "with the head's 4 test file(s): it proves nothing") != null);
+    try testing.expect(std.mem.startsWith(u8, new_api, "pk.newapi|could_not_run|base_run|no red run recorded; at base "));
+    try testing.expect(std.mem.find(u8, new_api, "the test gave no result (tests: exit 2, no test result: " ++
+        "tests/pk/newapi.t:1: error: src/api.txt is missing)") != null);
+    try testing.expect(std.mem.startsWith(u8, fixed, "pk.red|verified|base_run|red at "));
+    try testing.expect(std.mem.find(u8, fixed, "; fails at base ") != null);
+    try testing.expect(std.mem.find(u8, fixed, "; passes at head (recorded run)") != null);
+    try testing.expect(std.mem.endsWith(u8, summary, "red_green: 1 verified, 1 not_red_at_base, 1 could_not_run"));
+}
+
+fn evidence_git(arena: Allocator, tree: []const u8, words: []const []const u8) ![]const u8 {
+    return (try risk_review.git(arena, testing.io, tree, words)) orelse error.GitFailed;
+}
+
+fn evidence_commit(arena: Allocator, tree: []const u8, subject: []const u8) !void {
+    _ = try evidence_git(arena, tree, &.{ "add", "." });
+    _ = try evidence_git(arena, tree, &.{
+        "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--no-gpg-sign", "-qm", subject,
+    });
+}
+
+fn evidence_script(
+    tool: *ReportTool,
+    arena: Allocator,
+    stop: *const std.atomic.Value(bool),
+    code: []const u8,
+) ![]const u8 {
+    const result = try call_codemode(tool, arena, stop, code);
+    errdefer std.debug.print("Evidence script:\n{s}\n{s}\n", .{ code, result.text });
+    try testing.expect(!result.is_error);
+    return result.text;
+}
+
+fn evidence_gone(arena: Allocator, tree: []const u8, spill: []const u8, trees: []const u8) !void {
+    try testing.expectEqualStrings(trees, try evidence_git(arena, tree, &.{ "worktree", "list" }));
+    const io = testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, spill, .{ .iterate = true });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    const entry_count_max = 128;
+    for (0..entry_count_max) |_| {
+        const entry = try entries.next(io) orelse return;
+        try testing.expect(!std.mem.startsWith(u8, entry.name, "red-green-"));
+    }
+    return error.TooManySpillEntries;
 }
 
 const ReportHarness = @import("../harness/harness.zig");
