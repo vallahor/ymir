@@ -293,8 +293,8 @@ pub const MAIL_KIND_SQL = "coalesce(kind, CASE " ++
     "WHEN sender = 'ymir' THEN 'notice' " ++
     "WHEN instr(text, '[ymir finding] ') = 1 THEN 'finding' " ++
     "WHEN instr(text, '[ymir decision] ') = 1 THEN 'decision' ELSE 'message' END)";
-const MAIL_PRIORITY_SQL = "coalesce(priority, CASE WHEN urgent != 0 THEN 'interrupt' " ++
-    "ELSE 'normal' END)";
+const MAIL_PRIORITY_SQL = "coalesce(priority, CASE WHEN urgent != 0 OR " ++ MAIL_KIND_SQL ++
+    " = 'decision' THEN 'interrupt' ELSE 'normal' END)";
 
 /// SQL for the approval wake row, which the model does not read.
 pub const WAKE_SQL = "(" ++ MAIL_KIND_SQL ++ " = 'approval')";
@@ -2068,6 +2068,26 @@ test "typed worker wait: delivery promotes an unrelated end to first class" {
 }
 
 // no reference test: git grep -ni 'fingerprint' a0301b53d -- '*_test.odin'.
+// reference: src/worker_host/mail_state_test.odin:169-179 (non-urgent decision wakes the wait)
+test "legacy project mail: a non-urgent app decision interrupts a wait" {
+    var fixture = try TestDb.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const body = "[ymir decision] The user chose plan B";
+    try fixture.db.exec("INSERT INTO mail (at, sender, recipient, text, urgent) " ++
+        "VALUES (1, 'peer', 'sup1', '" ++ body ++ "', 0)");
+    var previous: ?MailFingerprint = null;
+    const ready = (try wait_interrupt(fixture.db, memory.allocator(), .{
+        .recipient = "sup1",
+        .targets_json = "{\"targets\":[]}",
+    }, &previous)) orelse return error.NoInterrupt;
+    try testing.expectEqual(MailKind.decision, ready.row.kind());
+    try testing.expectEqual(MailPriority.interrupt, ready.row.priority);
+    try testing.expect(!ready.row.urgent);
+    try testing.expectEqualStrings(body, ready.row.text);
+}
+
 test "typed worker wait: unchanged pending IDs skip the second mail pass" {
     var fixture = try TestDb.init();
     defer fixture.deinit();
