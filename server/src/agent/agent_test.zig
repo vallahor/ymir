@@ -3373,7 +3373,10 @@ test "agent recovery: an empty answer goes on" {
     const bodies = try h.finish_recovery();
     try testing.expectEqual(2, bodies.len);
     try testing.expect(std.mem.find(u8, bodies[1], "had no text and no tool call") != null);
-    try testing.expectEqualStrings("start\nend \nstart\ndelta done now\nend done now\ndone\n", out.written());
+    try testing.expectEqualStrings(
+        "start\nend \nstart\ndelta done now\nend done now\ndone\n",
+        out.written(),
+    );
 }
 
 // No reference cap test for stop: src/agent_core/recover_test.odin (stop_again, empty_answer).
@@ -3391,7 +3394,8 @@ test "agent recovery: repeated empty answers after a tool complete the turn" {
 
     try h.native.agent().prompt(.{ .text = "ROW8" });
     try pull(&h.native, &out, null);
-    try testing.expect(std.mem.endsWith(u8, out.written(), "start\nend \nstart\nend \nstart\nend \ndone\n"));
+    const empty_messages = "start\nend \nstart\nend \nstart\nend \ndone\n";
+    try testing.expect(std.mem.endsWith(u8, out.written(), empty_messages));
     const bodies = try h.finish_recovery();
     try testing.expectEqual(4, bodies.len);
     const reminder = "<system-reminder>Your last answer had no text and no tool call: " ++
@@ -7719,7 +7723,8 @@ test "runner: the tool-only assistant message encloses the nested call" {
         const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
         const params = value.object.get("params") orelse continue;
         const tag = params.object.get("type") orelse continue;
-        const phase = std.meta.stringToEnum(enum { @"item.started", @"item.completed" }, tag.string) orelse continue;
+        const Phase = enum { @"item.started", @"item.completed" };
+        const phase = std.meta.stringToEnum(Phase, tag.string) orelse continue;
         const item = (params.object.get("data") orelse return error.MissingItem).object;
         const kind = (item.get("kind") orelse return error.MissingKind).string;
         const data = (item.get("data") orelse return error.MissingData).object;

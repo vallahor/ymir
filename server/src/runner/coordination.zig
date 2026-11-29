@@ -4493,8 +4493,9 @@ test "runner coordination: a refused start is a failed nested coord call" {
     };
     const stop: std.atomic.Value(bool) = .init(false);
     var capture: CoordCapture = .{};
-    const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, "start{task=\"Q7CHILDTASK: answer with done\", " ++
-        "scout_skip=\"probe: no source investigation needed\"}", .{
+    const source = "start{task=\"Q7CHILDTASK: answer with done\", " ++
+        "scout_skip=\"probe: no source investigation needed\"}";
+    const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, source, .{
         .stop = &stop,
         .coordination = coordination.helpers(),
         .observer = capture.observer(),
