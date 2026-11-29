@@ -1562,7 +1562,9 @@ fn read_ahead(
         try w.appendSlice(arena, call.name);
         if (what.len > 0) try w.print(arena, " {s}", .{what});
     }
-    return .{ .text = w.items, .details_json = result.details_json, .failed = result.failed };
+    var out = result;
+    out.text = w.items;
+    return out;
 }
 
 // ---- the host
