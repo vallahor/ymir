@@ -54,10 +54,16 @@ const Screen = struct {
 
     /// The app with one open session and the keys in the composer.
     fn init(screen: *Screen, frame_metrics: Metrics) !void {
-        screen.app = .init(gpa);
-        errdefer screen.app.deinit();
+        try screen.init_draft(frame_metrics);
+        errdefer screen.deinit();
         try screen.app.set_sessions(&sessions);
         try screen.app.set_current("s_alpha");
+        try screen.settle();
+    }
+
+    fn init_draft(screen: *Screen, frame_metrics: Metrics) !void {
+        screen.app = .init(gpa);
+        errdefer screen.app.deinit();
         screen.app.focus = .composer;
         screen.ctx = try Context.create(gpa, .{});
         errdefer screen.ctx.destroy(gpa);
@@ -96,6 +102,33 @@ const Screen = struct {
         return card_file.decision_json(screen.arena.allocator(), &screen.app.card, view, answer);
     }
 };
+
+// no reference test: git grep -niE 'test.*(folder|settings)' a0301b53d -- src/gui
+test "settings shortcut: a draft has workspace pages and local session notes" {
+    var screen: Screen = .{};
+    const wide: Metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    try screen.init_draft(wide);
+    defer screen.deinit();
+    const mac = @import("builtin").os.tag == .macos;
+    const command: ymui.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
+    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = ',', .mods = command } });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("settings_window") != null);
+    try testing.expect(screen.ctx.find_tag("composer") == null);
+    try testing.expect(screen.ctx.find_tag("settings_session_note") != null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+
+    screen.app.settings_window.open_page(.appearance);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("settings_session_note") == null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Display") != null);
+
+    screen.app.settings_window.open_page(.models);
+    try screen.settle();
+    const note = "The lists are the models of the session on screen: open a session to fill them.";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), note) != null);
+    try testing.expect(screen.app.current() == null);
+}
 
 test "settings shortcut: Command comma toggles the page unless a card owns the keys" {
     var screen: Screen = .{};

@@ -1015,6 +1015,7 @@ pub const App = struct {
                     &app.storage_page,
                     &app.install_skills,
                     &app.pulls,
+                    app.current() != null and !worker_view,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;
@@ -2167,7 +2168,7 @@ pub const App = struct {
     ) void {
         const workspace_page = page == .github or page == .appearance or
             (page == .skills and app.install_skills.available);
-        if (!workspace_page and (app.current() == null or app.active_worker_tab() != null)) {
+        if (!workspace_page and app.active_worker_tab() != null) {
             app.composer.set_notice(.info, "Open a main session to change its settings", .{});
         } else {
             app.palette.close();
