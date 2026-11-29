@@ -3,6 +3,8 @@
 --   ymir-server script tools/smoke.lua BIN [TUI [GUI]]
 -- Optionally set YMIR_SMOKE_ROOT to an empty, private /tmp/yh.XXXXXXXX directory.
 -- On Windows, set YMIR_SMOKE_ROOT to a fresh absolute folder. The wire smoke keeps its logs.
+-- On Linux, set YMIR_SMOKE_WIRE=1 and YMIR_SMOKE_ROOT to a fresh /tmp/yh.XXXXXXXX path
+-- to run the wire smoke without a TUI. Use a throwaway container for its private state.
 --
 -- BIN is the ymir-server binary under test; TUI is the ymir-tui binary and GUI the ymir binary (default: next to
 -- BIN; `zig build gui -Dgui` installs ymir, the default install does not: with no ymir the GUI checks skip). The
@@ -58,12 +60,25 @@ local function summary()
   print(("smoke: %d passed, %d failed, %d skipped"):format(passed, failed, skipped))
 end
 
-if path.sep == "\\" then
-  -- Windows has no TUI. Use the same fake provider through the host's wire instead.
+local windows = path.sep == "\\"
+local linux_wire = false
+if not windows and env.get("YMIR_SMOKE_WIRE") == "1" then
+  local uname = proc.run({ "/bin/uname", "-s" }, { timeout = 10 })
+  linux_wire = uname.ok and uname.stdout == "Linux\n"
+end
+if windows or linux_wire then
+  -- Windows has no TUI. Linux containers can opt in to the same wire checks.
   -- no reference test: a0301b53d src/platform/local_ipc/socket_windows.odin is a stub.
   local root = assert(env.get("YMIR_SMOKE_ROOT"), "set YMIR_SMOKE_ROOT to a fresh folder")
-  assert(root:match("^%a:[/\\]"), "YMIR_SMOKE_ROOT must be absolute")
-  assert(not fs.exists(root), "YMIR_SMOKE_ROOT must not exist")
+  if windows then
+    assert(root:match("^%a:[/\\]"), "YMIR_SMOKE_ROOT must be absolute")
+    assert(not fs.exists(root), "YMIR_SMOKE_ROOT must not exist")
+  else
+    assert(root:match("^/tmp/yh%.%w%w%w%w%w%w%w%w$"), "refuse YMIR_SMOKE_ROOT: " .. root)
+    assert(safe_root.check(root, nil))
+    local made = proc.run({ "/bin/mkdir", "-m", "700", root }, { timeout = 10 })
+    assert(made.ok, "refuse existing or unavailable wire smoke root: " .. root)
+  end
   local home = path.join(root, "home")
   local temp = path.join(root, "tmp")
   local state = path.join(root, "state")
@@ -74,13 +89,19 @@ if path.sep == "\\" then
     TEMP = temp, TMP = temp, TMPDIR = temp, YMIR_STATE_DIR = state,
     YMIR_PROC_OWNER = "", YMIR_PROC_HARNESS = "",
   }
-  local opts = { env = env_vars, cwd = project }
+  local function spawn_wire(argv)
+    if windows then return proc.spawn(argv, { env = env_vars, cwd = project }) end
+    local clean_argv = { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin" }
+    for name, value in pairs(env_vars) do clean_argv[#clean_argv + 1] = name .. "=" .. value end
+    for _, value in ipairs(argv) do clean_argv[#clean_argv + 1] = value end
+    return proc.spawn(clean_argv, { cwd = project })
+  end
   local answer = "WINDOWS-SMOKE-ANSWER"
   local code = [==[text("WIN-SMOKE-" .. (6 * 7))]==]
-  local fake = assert(proc.spawn({
+  local fake = assert(spawn_wire({
     bin, "fake-provider", "--tool", code, "--tool-name", "codemode",
     "--tool-arg", "code", "--text", answer,
-  }, opts))
+  }))
   local host, connection
   local ok, why = pcall(function()
     local ready_line = fake:read_line(READY_MS) or ""
@@ -89,12 +110,17 @@ if path.sep == "\\" then
     env_vars.YMIR_PROVIDER_FAKE_URL, env_vars.YMIR_PROVIDER_FAKE_MODELS = url, "m"
     env_vars.YMIR_MODEL, env_vars.YMIR_TOOLS = "fake/m", "codemode"
     env_vars.YMIR_PROC_HARNESS = tostring(fake.pid)
-    host = assert(proc.spawn({bin, "--host", "--state", state, "--project", project}, opts))
+    host = assert(spawn_wire({bin, "--host", "--state", state, "--project", project}))
     local ready = host:read_line(READY_MS)
-    local pipe = ready and ready:match("^ready pipe:(.+)$")
-    assert(pipe, "host readiness: " .. tostring(ready) .. " " .. host:stderr())
+    local scheme = windows and "pipe" or "unix"
+    local endpoint = ready and ready:match("^ready " .. scheme .. ":(.+)$")
+    assert(endpoint, "host readiness: " .. tostring(ready) .. " " .. host:stderr())
+    if linux_wire then
+      local expected = path.join(state, "run", "host", "server.sock")
+      assert(endpoint == expected, "refuse host socket: " .. endpoint)
+    end
     print(ready)
-    connection = assert(sock.connect(pipe))
+    connection = assert(sock.connect(endpoint))
     local id, tool, answered, completed = 0, false, false, false
     local function send(message)
       message.jsonrpc = "2.0"
@@ -155,7 +181,7 @@ if path.sep == "\\" then
     assert(answered, "no assistant answer " .. answer)
     print("ok   codemode WIN-SMOKE-42; answer " .. answer)
     connection:close()
-    connection = assert(sock.connect(pipe))
+    connection = assert(sock.connect(endpoint))
     initialize()
     print("ok   wire reconnect")
     fake:kill()
@@ -166,7 +192,9 @@ if path.sep == "\\" then
   if connection then connection:close() end
   if host then host:kill() end
   fake:kill()
-  if not ok then print("FAIL Windows wire smoke: " .. tostring(why)) end
+  if not ok then
+    print("FAIL " .. (windows and "Windows" or "Linux") .. " wire smoke: " .. tostring(why))
+  end
   os.exit(ok and 0 or 1)
 end
 local root, home, state, project
