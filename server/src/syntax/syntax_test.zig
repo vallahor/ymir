@@ -778,6 +778,62 @@ test "syntax read: C, Python and JSON symbols come from built-in grammars; nothi
     try testing.expectEqual(@as(u32, 0), compiler.runs);
 }
 
+// reference: src/harness/read_tags_support_test.odin:29-33
+test "syntax read: test_read_outline_support_and_misses keeps the product outline" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "grammars/odin/local/queries");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "grammars/odin/local/queries/outline.scm",
+        .data = "(not_an_odin_node) @item",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.odin",
+        .data = "package a\nknown :: proc() {}\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var network: RefusedNetwork = .{};
+    var compiler: FakeCompiler = .{ .mode = .none };
+    var store: Store = undefined;
+    try store.init(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .root = try std.fs.path.join(arena, &.{ root, "grammars" }),
+        .network = network.network(),
+        .compiler = compiler.compiler(),
+    });
+    defer store.deinit();
+    var trees: TreeFinder = .{ .io = testing.io, .store = &store };
+    defer trees.deinit();
+    const context: harness_files.Context = .{
+        .io = testing.io,
+        .root = root,
+        .finder = trees.finder(),
+    };
+    const args = harness_files.Args.parse(
+        arena,
+        "{\"path\":\"a.odin\",\"outline\":true,\"json\":true,\"kinds\":[\"class\"]}",
+    );
+    const empty = try harness_files.read(arena, &context, args, false);
+    try testing.expectEqualStrings("[]", empty.text);
+    try testing.expect(!empty.failed);
+    try testing.expect(std.mem.find(u8, empty.details_json, "\"fallback\":true") != null);
+    const outline_json = "{\"path\":\"a.odin\",\"outline\":true,\"json\":true}";
+    const full = harness_files.Args.parse(arena, outline_json);
+    const outline = try harness_files.read(arena, &context, full, false);
+    try testing.expect(!outline.failed);
+    try testing.expect(std.mem.find(u8, outline.text, "\"name\":\"known\"") != null);
+    try testing.expectEqualStrings(
+        "{\"outline\":{\"state\":\"invalid_custom_query\",\"fallback\":true," ++
+            "\"hint\":\"invalid custom outline query; using the product/internal outline; " ++
+            "fix the local SCM\"}}",
+        outline.details_json,
+    );
+}
+
 /// `zig` on the PATH, for the tests that compile a real grammar.
 fn have_zig(arena: Allocator) bool {
     const result = std.process.run(

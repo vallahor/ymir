@@ -693,6 +693,7 @@ pub const Grammar = struct {
     outline: []const u8,
     highlights: []const u8 = "",
     precedence: Precedence = .first,
+    invalid_custom_outline: bool = false,
 };
 
 pub fn builtin_grammar(builtin: Builtin) Grammar {

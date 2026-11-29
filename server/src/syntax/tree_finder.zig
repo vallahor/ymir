@@ -115,6 +115,7 @@ pub fn finder(tree_finder: *TreeFinder) Finder {
 /// The outline query of a grammar, compiled on its first use; null: it does not compile,
 /// or the cache is full.
 fn outline_query(tree_finder: *TreeFinder, grammar: Grammar) ?*const Compiled {
+    if (grammar.outline.len == 0) return null;
     tree_finder.mutex.lockUncancelable(tree_finder.io);
     defer tree_finder.mutex.unlock(tree_finder.io);
     for (tree_finder.compiled[0..tree_finder.compiled_count]) |*compiled| {
@@ -480,9 +481,34 @@ fn refs_many_entry(
     return tree_finder.line.finder().refs_many(arena, path, data, names);
 }
 
+pub const OutlineFallback = enum { guesses, product, internal, product_or_internal };
+
+/// The custom query failed. Report whether the same product query used for definitions compiled.
+pub fn invalid_outline_fallback(source: Finder, path: []const u8) ?OutlineFallback {
+    if (source.vtable != &VTABLE) return null;
+    const owner: *TreeFinder = @ptrCast(@alignCast(source.context));
+    const grammar = owner.grammar_of(path) orelse return null;
+    if (!grammar.invalid_custom_outline) return null;
+    if (owner.outline_query(grammar) == null) return .guesses;
+    const known = grammars.known_of_id(grammar.name) orelse return .product;
+    return switch (known) {
+        .download => .product,
+        .builtin => |builtin| switch (builtin) {
+            .odin, .c, .python, .javascript, .typescript, .markdown, .json, .bash => {
+                return .product_or_internal;
+            },
+            else => if (grammar.language == grammars.builtin_grammar(builtin).language)
+                .internal
+            else
+                .product,
+        },
+    };
+}
+
 fn language_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
     const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
     const grammar = tree_finder.grammar_of(path) orelse return null;
+    if (grammar.invalid_custom_outline and tree_finder.outline_query(grammar) == null) return null;
     return grammar.name;
 }
 

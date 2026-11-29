@@ -18,6 +18,7 @@ const missing_path = @import("missing.zig");
 const model_text = @import("model_text.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const Def = finder_module.Def;
 const DefKind = finder_module.DefKind;
@@ -512,7 +513,7 @@ fn read_form(
     return with_support(arena, result, found, structured, bare);
 }
 
-/// `support`: set when the answer comes from a file's line-based guesses.
+/// `support`: set when the file has no usable outline or its custom query is invalid.
 fn read_answer(
     arena: Allocator,
     context: *const files.Context,
@@ -594,7 +595,25 @@ fn read_answer(
     const metadata = source_left != null or structured or outline_answer or region != null or
         shape.skeleton;
     const source = try source_of(arena, finder, full, shown, data, 0, metadata);
-    if (source.language == null) support.* = try outline_support(arena, full);
+    if (TreeFinder.invalid_outline_fallback(finder, full)) |fallback| {
+        support.* = .{
+            .state = .invalid_custom_query,
+            .fallback = fallback != .guesses,
+            .hint = switch (fallback) {
+                .guesses => "invalid custom outline query; only line-based guesses remain; " ++
+                    "fix the local SCM; symbol absence is not established",
+                .product => "invalid custom outline query; using the product outline; " ++
+                    "fix the local SCM",
+                .internal => try arena.print(
+                    "invalid custom {s} outline query; using the internal outline; " ++
+                        "fix the local SCM",
+                    .{source.language orelse ""},
+                ),
+                .product_or_internal => "invalid custom outline query; " ++
+                    "using the product/internal outline; fix the local SCM",
+            },
+        };
+    } else if (source.language == null) support.* = try outline_support(arena, full);
     if (names.len > 0 or body) {
         const sources = try arena.dupe(Source, &.{source});
         const all_bodies = body and bodies.count == 0 and names.len == 0 and source_left == null;
@@ -1334,9 +1353,13 @@ fn hint_language(path: []const u8) ?HintLanguage {
 
 /// Why no grammar gives the definitions of a file: a pinned grammar with an outline that is not
 /// installed, a built-in or pinned grammar with no outline, or no grammar.
-const OutlineState = enum { missing_install, no_upstream_outline, unavailable };
-
-const OutlineSupport = struct { state: OutlineState, hint: []const u8 };
+const OutlineState = enum {
+    missing_install,
+    no_upstream_outline,
+    invalid_custom_query,
+    unavailable,
+};
+const OutlineSupport = struct { state: OutlineState, hint: []const u8, fallback: bool = false };
 
 fn outline_support(arena: Allocator, path: []const u8) Allocator.Error!OutlineSupport {
     const language = hint_language(path) orelse return .{
@@ -1377,7 +1400,7 @@ fn with_support(
     };
     out.details_json = try to_json(arena, Details{ .outline = .{
         .state = support.state,
-        .fallback = false,
+        .fallback = support.fallback,
         .hint = support.hint,
     } });
     return out;
@@ -2718,7 +2741,6 @@ pub fn nav_line(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?[]
 }
 
 const testing = std.testing;
-const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,

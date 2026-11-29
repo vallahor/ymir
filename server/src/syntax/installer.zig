@@ -290,6 +290,7 @@ const Slot = struct {
     library: ?Library = null,
     language: ?*const ts.Language = null,
     outline: []const u8 = "",
+    invalid_custom_outline: bool = false,
     /// The highlight query; "": none, so the grammar's text gets no span.
     highlights: []const u8 = "",
     precedence: grammars.Precedence = .first,
@@ -602,6 +603,7 @@ fn grammar_of_slot(slot: *const Slot) Grammar {
         .outline = slot.outline,
         .highlights = slot.highlights,
         .precedence = slot.precedence,
+        .invalid_custom_outline = slot.invalid_custom_outline,
     };
 }
 
@@ -751,7 +753,8 @@ fn read_meta(store: *Store, arena: Allocator, local: []const u8, slot: *Slot) Al
 }
 
 /// A user grammar: `local/grammar.<so|dylib|dll>`, else `local/src/parser.c` compiled there
-/// (no hash). Its outline query: `local/queries/outline.scm`, else ymir's for the id.
+/// (no hash). A local outline alone can use the built-in parser. If the query is invalid,
+/// keep the product outline instead.
 fn load_user(
     store: *Store,
     scratch: Allocator,
@@ -760,19 +763,39 @@ fn load_user(
 ) LoadError!void {
     const local = try std.fs.path.join(scratch, &.{ store.root, slot.id, "local" });
     const library_path = try std.fs.path.join(scratch, &.{ local, library_name(store.os) });
+    const query_path = try std.fs.path.join(scratch, &.{ local, "queries", "outline.scm" });
+    const known = grammars.known_of_id(slot.id);
+    const custom = Io.Dir.cwd().readFileAlloc(
+        store.io,
+        query_path,
+        store.arena.allocator(),
+        .limited(SMALL_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => null,
+        else => invalid: {
+            slot.invalid_custom_outline = true;
+            break :invalid null;
+        },
+    };
     if (!store.exists(library_path)) {
         const source = try std.fs.path.join(scratch, &.{ local, "src" });
-        if (!store.exists(try std.fs.path.join(scratch, &.{ source, "parser.c" }))) {
+        if (store.exists(try std.fs.path.join(scratch, &.{ source, "parser.c" }))) {
+            try store.compile(scratch, source, library_path, local, diagnostics);
+        } else if (known != null and known.? == .builtin and
+            (custom != null or slot.invalid_custom_outline))
+        {
+            slot.language = grammars.builtin_grammar(known.?.builtin).language;
+        } else {
             return failure(diagnostics, library_name(store.os), "", error.NoSource);
         }
-        try store.compile(scratch, source, library_path, local, diagnostics);
     }
-    if (grammars.known_of_id(slot.id)) |known| slot.precedence = grammars.precedence_of(known);
+    if (known) |entry| slot.precedence = grammars.precedence_of(entry);
     const local_highlights =
         try std.fs.path.join(scratch, &.{ local, grammars.HIGHLIGHTS_PATH });
     slot.highlights = try store.read_highlights(local_highlights);
     if (slot.highlights.len == 0) {
-        if (grammars.known_of_id(slot.id)) |known| switch (known) {
+        if (known) |entry| switch (entry) {
             .builtin => |known_builtin| {
                 slot.highlights = grammars.BUILTINS.get(known_builtin).highlights;
             },
@@ -785,20 +808,19 @@ fn load_user(
             },
         };
     }
-    const query_path = try std.fs.path.join(scratch, &.{ local, "queries", "outline.scm" });
-    const arena = store.arena.allocator();
-    slot.outline = Io.Dir.cwd().readFileAlloc(
-        store.io,
-        query_path,
-        arena,
-        .limited(SMALL_BYTES_MAX),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => if (grammars.known_of_id(
-            slot.id,
-        )) |known| grammars.outline_of(known) else return error.NoOutlineQuery,
-    };
-    return store.open(scratch, slot, library_path, diagnostics);
+    if (custom == null and !slot.invalid_custom_outline and known == null)
+        return error.NoOutlineQuery;
+    if (slot.language == null) try store.open(scratch, slot, library_path, diagnostics);
+    slot.outline = if (known) |entry| grammars.outline_of(entry) else "";
+    if (custom) |query| {
+        check_query(slot.language.?, query, null) catch |err| switch (err) {
+            error.QueryFailed => {
+                slot.invalid_custom_outline = true;
+                return;
+            },
+        };
+        slot.outline = query;
+    }
 }
 
 /// A pinned grammar: `<root>/<id>/<rev>/` holds its files, its queries (`queries/*.scm`) and
