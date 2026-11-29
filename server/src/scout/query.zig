@@ -2492,3 +2492,60 @@ test "ledger scout: fit omits bodies and reserves the enclosing name" {
     try testing.expectEqual(0, tier(.{ .path = "README.md", .kind = .file }));
     try testing.expectEqual(1, tier(.{ .path = "notes.md", .kind = .file }));
 }
+fn ignore_scope(context: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
+    const denied: *const bool = @ptrCast(context);
+    return if (denied.*) "denied" else "";
+}
+
+// reference: src/harness/scout_scan_io_test.odin:48
+test "reference scout inventory: ignore inputs charge only admitted reads" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const bounds: Bounds = .{};
+    const huge = try arena.alloc(u8, bounds.file_bytes_max + 1);
+    @memset(huge, 'x');
+    for ([_][2][]const u8{
+        .{ "rules", "hidden.py\n" },             .{ "huge", huge }, .{ ".ignore", huge },
+        .{ "git-control", "gitdir: nowhere\n" },
+    }) |entry| try tmp.dir.writeFile(io, .{ .sub_path = entry[0], .data = entry[1] });
+    try tmp.dir.symLink(io, "rules", ".gitignore", .{});
+    try tmp.dir.symLink(io, ".", "link", .{ .is_directory = true });
+    var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
+    var denied = false;
+    var source = disk.tree();
+    source.read_scope = .{ .context = &denied, .check = ignore_scope };
+    var scan: Scan = .{
+        .arena = arena,
+        .tree = source,
+        .finder = undefined,
+        .bounds = bounds,
+        .entries_left = bounds.entries_max,
+        .source_left = bounds.source_bytes_max,
+    };
+    var rules: Rules = .{};
+    for ([_][]const u8{ "huge", ".ignore", ".gitignore", "link/rules" }) |name| {
+        scan.partial = false;
+        try testing.expectEqual(null, try rules.read_input(&scan, name));
+        try testing.expectEqual(bounds.source_bytes_max, scan.source_left);
+        try testing.expect(scan.partial);
+    }
+    scan.source_left = 1;
+    scan.partial = false;
+    try testing.expectEqual(null, try rules.read_input(&scan, "rules"));
+    try testing.expect(scan.partial);
+    try testing.expectEqual(1, scan.source_left);
+    scan.source_left = bounds.source_bytes_max;
+    const data = try rules.read_input(&scan, "rules") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("hidden.py\n", data);
+    try testing.expectEqual("hidden.py\n".len, bounds.source_bytes_max - scan.source_left);
+    denied = true;
+    const before = scan.source_left;
+    try testing.expectEqual(null, try rules.read_input(&scan, "git-control"));
+    try testing.expect(scan.blocked);
+    try testing.expectEqual(before, scan.source_left);
+}

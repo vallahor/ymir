@@ -361,6 +361,124 @@ fn external_source_scope(
     return "";
 }
 
+fn private_metadata(_: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    return if (std.mem.endsWith(u8, path, "/private")) "denied" else "";
+}
+
+fn all_metadata(_: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
+    return "denied";
+}
+
+fn no_metadata(context: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
+    const calls: *u8 = @ptrCast(context);
+    calls.* +|= 1;
+    return "cancelled metadata policy invoked";
+}
+
+fn cancelled_io_check(_: ?*anyopaque) std.Io.Cancelable!void {
+    return error.Canceled;
+}
+
+fn cancelled_io_rearm(_: ?*anyopaque) void {}
+
+// reference: src/harness/scout_scopes_test.odin:54
+test "reference scout inventory: metadata guard and pre-cancellation" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.files(&.{ .{ "public", "visible" }, .{ "private", "SECRET_CONTENT" } });
+    const arena = fixture.arena();
+    var receiver = try fixture.scout();
+    const root = receiver.tree.checkout;
+    // The reference calls its inventory route directly; select that route here too.
+    const encoded_root = std.json.fmt(root, .{});
+    const path = try arena.print("{{\"path\":{f},\"mode\":\"tree\"}}", .{encoded_root});
+    const json_path = try arena.print(
+        "{{\"path\":{f},\"mode\":\"tree\",\"json\":true}}",
+        .{encoded_root},
+    );
+    var token: u8 = 0;
+    // The server has one scope for metadata and reads; test that fallback on both formats.
+    receiver.read_scope = .{ .context = &token, .check = private_metadata };
+    const json = try receiver.call(arena, json_path, false);
+    errdefer std.debug.print("Inventory: {s}\n", .{json.text});
+    try expect(!json.failed);
+    try expect(contains(json.text, "\"path\":\"public\""));
+    try expect(!contains(json.text, "\"path\":\"private\""));
+    try expect(!contains(json.text, "SECRET_CONTENT"));
+    const Shape = struct { scan_partial: bool = false };
+    const page = try std.json.parseFromSliceLeaky(Shape, arena, json.text, .{
+        .ignore_unknown_fields = true,
+    });
+    try expect(page.scan_partial);
+    const readable = try receiver.call(arena, path, false);
+    try expect(!readable.failed);
+    try expect(contains(readable.text, "public"));
+    try expect(!contains(readable.text, "\nprivate ("));
+    try expect(!contains(readable.text, "SECRET_CONTENT"));
+    receiver.read_scope = .{ .context = &token, .check = all_metadata };
+    try expect((try receiver.call(arena, path, false)).failed);
+
+    var vtable = testing.io.vtable.*;
+    vtable.checkCancel = cancelled_io_check;
+    vtable.recancel = cancelled_io_rearm;
+    receiver.io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    receiver.read_scope = .{ .context = &token, .check = no_metadata };
+    try expect_cancelled_inventory(&receiver, arena, path);
+    const stopped = try receiver.call(arena, path, false);
+    try equal(0, token);
+    try expect(stopped.failed);
+    try expect(contains(stopped.text, "cancelled"));
+}
+
+fn expect_cancelled_inventory(receiver: *scout_tool.Scout, arena: Allocator, args: []const u8) !void {
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{});
+    var source = receiver.tree;
+    source.read_scope = receiver.read_scope;
+    const context: @import("followup.zig").Context = .{
+        .io = receiver.io,
+        .tree = source,
+        .finder = receiver.finder,
+        .bounds = receiver.bounds,
+        .semantic = null,
+        .store = null,
+        .session = "",
+        .library_roots = &.{},
+    };
+    const stopped = try scan_packet.make(arena, &context, value, &.{"."}, .{}, null, null);
+    try expect(stopped == .failure);
+    try expect(contains(stopped.failure, "cancelled"));
+}
+
+// reference: src/harness/scout_scan_io_test.odin:48
+test "reference scout inventory: ignore limit and linked roots" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const huge = try arena.alloc(u8, FILE_BYTES_MAX + 1);
+    @memset(huge, 'x');
+    try fixture.files(&.{
+        .{ "rules", "hidden.py\n" },             .{ "huge", huge }, .{ ".ignore", huge },
+        .{ "git-control", "gitdir: nowhere\n" },
+    });
+    try fixture.tmp.dir.symLink(testing.io, "rules", ".gitignore", .{});
+    try fixture.tmp.dir.symLink(testing.io, ".", "link", .{ .is_directory = true });
+    var receiver = try fixture.scout();
+    const page = try scan_page(arena, &receiver, "{\"json\":true}");
+    try expect(page.scan_partial);
+    try expect(contains(page.text, "ignore limit"));
+    try expect_link_refused(&receiver, arena, "{\"path\":\"link\"}");
+    try fixture.put("nested/code.py", "def target(): pass\n");
+    try expect_link_refused(&receiver, arena, "{\"path\":\"link/nested\"}");
+}
+
+fn expect_link_refused(receiver: *scout_tool.Scout, arena: Allocator, args: []const u8) !void {
+    const denied = try receiver.call(arena, args, false);
+    try expect(denied.failed);
+    try expect(contains(denied.text, "non-symlink"));
+}
+
 // reference: src/harness/scout_render.odin:399
 // no reference test: grep scout_render_narrow; the prefix test stops before the read hint.
 // Approved format-slip difference: live case PROBE162docs, without the session ID.

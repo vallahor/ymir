@@ -122,6 +122,12 @@ pub const Scout = struct {
         ticket: ?*?Watches.Registration,
         receiver: enum { agent, worker },
     ) Allocator.Error!Result {
+        scout.io.checkCancel() catch |err| switch (err) {
+            error.Canceled => {
+                scout.io.recancel();
+                return failure("scout cancelled");
+            },
+        };
         var request = std.json.parseFromSliceLeaky(
             JsonValue,
             arena,

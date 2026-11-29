@@ -137,6 +137,14 @@ pub fn put(
     const root = if (record.root.len == 0) store.root else record.root;
     if (root.len > LABEL_BYTES_MAX) return null;
     if (record.session.len > LABEL_BYTES_MAX or record.scope.len > LABEL_BYTES_MAX) return null;
+    if (record.targets.len != 0) {
+        var bytes = 2 * record.session.len + root.len + ID_OVERHEAD_BYTES;
+        for (record.targets) |target| {
+            bytes +|= target.path.len +| target.recipe_json.len +| record.session.len +|
+                ID_OVERHEAD_BYTES;
+            if (bytes > METADATA_BYTES_MAX) return null;
+        }
+    }
     store.expire(now_ms);
     const slot = store.victim();
     _ = slot.memory.reset(.retain_capacity);
@@ -684,4 +692,40 @@ test "scout store: a full store evicts the oldest retained result and refuses to
     for (&many) |*target| target.* = test_target("t", "a");
     const record: Record = .{ .session = "s", .result_id = "scout:m:1", .targets = &many };
     try std.testing.expectEqual(@as(?[]const u8, null), try store.put(arena, record, 0));
+}
+// reference: src/harness/scout_store_test.odin:44
+test "reference scout store: target bounds, eviction and unavailable retention" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var store: Store = .init(std.testing.allocator, "ab".*);
+    defer store.deinit();
+    store.root = "/tree";
+    const session = "session";
+    const io = std.testing.io;
+    const first = try store.new_handle(arena, io);
+    const first_target = try arena.print("{s}:t1", .{first});
+    const input = test_target(first_target, "a");
+    const initial: Record = .{ .session = session, .result_id = first, .targets = &.{input} };
+    try std.testing.expect((try store.put(arena, initial, 0)) != null);
+    for (1..RESULTS_MAX + 1) |second| {
+        const id = try store.new_handle(arena, io);
+        var next = initial;
+        next.result_id = id;
+        try std.testing.expect((try store.put(arena, next, @as(i64, @intCast(second)) * 1000)) !=
+            null);
+        try std.testing.expect(!std.mem.eql(u8, first, id));
+    }
+    const old = try store.select_targets(arena, session, first, &.{first_target}, 60_000);
+    try std.testing.expect(old == .expired);
+    try std.testing.expect(old.refusal_text().len != 0);
+
+    const huge = try arena.alloc(u8, METADATA_BYTES_MAX);
+    @memset(huge, 'x');
+    var oversized = initial;
+    oversized.targets = &.{.{ .path = "a", .recipe_json = huge, .version = 0, .id = "" }};
+    try std.testing.expectEqual(null, try store.put(arena, oversized, 0));
+    const absent = try select_targets(null, arena, session, first, &.{first_target}, 0);
+    try std.testing.expect(absent == .unavailable);
+    try std.testing.expectEqualStrings("retention unavailable", absent.refusal_text());
 }
