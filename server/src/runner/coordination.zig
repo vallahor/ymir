@@ -1355,7 +1355,6 @@ const StartArgs = struct {
     effort: std.json.Value = .{ .number_string = "" },
     policy: ?std.json.Value = null,
     worktree: ?bool = null,
-    lessons: []const u8 = "",
 };
 
 /// Use the model in force when the caller did not select one for the worker.
@@ -1467,6 +1466,8 @@ fn start(
         return .{ .text = "start: name is required without step=. Think of a short name (2-5 " ++
             "words) that describes the task: " ++
             "start{task=\"...\", name=\"fix login timeout\", scout_skip=\"...\"}", .failed = true };
+    const lessons = start_lessons(fields.object.get("lessons")) catch |err|
+        return lessons_refusal(arena, err);
     const args = std.json.parseFromValueLeaky(StartArgs, arena, fields, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
@@ -1488,12 +1489,54 @@ fn start(
             args.effort,
         .policy = args.policy,
         .worktree = args.worktree,
-        .lessons = args.lessons,
+        .lessons = lessons,
     } });
     if (result.failed) return result;
     const started = try read_details(Started, arena, result.details_json) orelse return result;
     return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
 }
+
+const LESSONS_ABOUT_BYTES_MAX = @import("../lessons/store.zig").ABOUT_MAX;
+const LessonsError = error{ EmptyLessonQuery, LessonQueryTooLong };
+
+fn start_lessons(value: ?std.json.Value) LessonsError![]const u8 {
+    const field = value orelse return "";
+    if (field != .string) return error.EmptyLessonQuery;
+    const view = std.unicode.Utf8View.init(field.string) catch return error.EmptyLessonQuery;
+    var iterator = view.iterator();
+    var first: ?usize = null;
+    var last: usize = 0;
+    while (iterator.i < field.string.len) {
+        const at = iterator.i;
+        const rune = iterator.nextCodepoint() orelse break;
+        switch (rune) {
+            0x09...0x0d, 0x20, 0x85, 0xa0, 0x1680, 0x2000...0x200a => {},
+            0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => {},
+            else => {
+                if (first == null) first = at;
+                last = iterator.i;
+            },
+        }
+    }
+    const about = field.string[first orelse return error.EmptyLessonQuery .. last];
+    if (about.len > LESSONS_ABOUT_BYTES_MAX) return error.LessonQueryTooLong;
+    return about;
+}
+
+fn lessons_refusal(arena: Allocator, err: LessonsError) Allocator.Error!catalog_module.Result {
+    return .{ .failed = true, .text = switch (err) {
+        error.EmptyLessonQuery => "worker: lessons must be a nonempty about-query string",
+        error.LessonQueryTooLong => try arena.print(
+            "worker: lessons is at most {d} bytes",
+            .{LESSONS_ABOUT_BYTES_MAX},
+        ),
+    } };
+}
+
+const LESSONS_ONLY_ON_START: catalog_module.Result = .{
+    .text = "worker: lessons is only valid on start",
+    .failed = true,
+};
 
 /// Validate the worker tool's input before scheduling it through the shared start path.
 fn worker_start(
@@ -1510,6 +1553,8 @@ fn worker_start(
             return .{ .text = Coordinator.EFFORT_ERROR, .failed = true };
         }
     }
+    const lessons = start_lessons(object.get("lessons")) catch |err|
+        return lessons_refusal(arena, err);
     if (object.get("metadata")) |metadata| {
         if (metadata != .object) {
             return .{ .text = "worker: bad worker metadata or JSON", .failed = true };
@@ -1557,12 +1602,12 @@ fn worker_start(
     }
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{
-        "task",     "name",  "step",  "of",         "model",   "effort",
-        "worktree", "group", "scout", "scout_skip", "lessons", "metadata",
-        "policy",
+        "task",     "name",  "step",  "of",         "model",    "effort",
+        "worktree", "group", "scout", "scout_skip", "metadata", "policy",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
+    if (lessons.len != 0) try forwarded.put(arena, "lessons", .{ .string = lessons });
     if (!forwarded.contains("task")) try forwarded.put(arena, "task", .{ .string = "" });
     const payload = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = forwarded }, .{});
     return coordination.coordinator.worker_start(arena, payload, options);
@@ -3113,9 +3158,14 @@ fn native_worker(
         text: []const u8 = "",
         timeout: ?f64 = null,
     };
-    const args = parse_args(NativeArgs, arena, args_json) catch |err|
+    const input = parse_args(std.json.Value, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
-    const action = std.meta.stringToEnum(Action, args.action) orelse {
+    const args = std.json.parseFromValueLeaky(NativeArgs, arena, input, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| return bad_args(arena, .worker, err);
+    const selected = std.meta.stringToEnum(Action, args.action);
+    if (selected != .start and input.object.contains("lessons")) return LESSONS_ONLY_ON_START;
+    const action = selected orelse {
         const facts = std.meta.stringToEnum(housekeeping.Action, args.action) orelse
             return .{
                 .text = try Coordinator.unknown_action(arena, "worker", args.action),
@@ -3162,8 +3212,6 @@ fn native_worker(
         },
         .status, .cancel, .model, .brief => {
             var legacy: WorkerArgs = .{};
-            const input = parse_args(std.json.Value, arena, args_json) catch |err|
-                return bad_args(arena, .worker, err);
             legacy.id = .{ .string = args.id };
             legacy.cancel = action == .cancel;
             legacy.brief = action == .brief;
@@ -3250,8 +3298,12 @@ fn worker(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    const args = parse_args(WorkerArgs, arena, args_json) catch |err|
+    const input = parse_args(std.json.Value, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
+    const args = std.json.parseFromValueLeaky(WorkerArgs, arena, input, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| return bad_args(arena, .worker, err);
+    if (input.object.contains("lessons")) return LESSONS_ONLY_ON_START;
     const id = if (args.id == .string) args.id.string else "";
     if (id.len == 0) return .{
         .text = if (args.id == .null)
@@ -4635,6 +4687,24 @@ test "runner coordination: effort alone does not select a model change" {
     try expect_coordination_refusal(.consultant,
         \\return select(2, pcall(worker, {id='absent', effort='low'}))
     , "worker: effort is only valid on start and model");
+}
+
+// reference: src/agent_core/workers.odin:503
+// no reference test: git grep -n 'lessons is only valid' a0301b53d -- '*_test.odin'
+test "runner coordination: worker lessons argument refusals" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(start, {task='x', name='x', scout_skip='known', lessons='  '}))
+    , "worker: lessons must be a nonempty about-query string");
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(start, {task='x', name='x', scout_skip='known', lessons=1}))
+    , "worker: lessons must be a nonempty about-query string");
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(start, {task='x', name='x', scout_skip='known',
+        \\  lessons=string.rep('x', 513)}))
+    , "worker: lessons is at most 512 bytes");
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(tools.worker, {action='status', id='absent', lessons='x'}))
+    , "worker: lessons is only valid on start");
 }
 
 // no reference test: git grep -inE 'steer head|brief display' a0301b53d -- '*_test.odin'
