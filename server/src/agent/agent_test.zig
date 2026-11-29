@@ -7675,6 +7675,76 @@ test "agent core: metrics: fake prompt to first event and to completion" {
     try h.finish();
 }
 
+// No reference test: git grep -n 'assistant_start' a0301b53d -- 'src/runner/*test.odin'.
+// Live matrix v3 C3: the tool-bearing message encloses the nested call, not the result.
+test "runner: the tool-only assistant message encloses the nested call" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var tools: TestTools = .{ .with_codemode = true, .script_call = true };
+    defer tools.runs.deinit(gpa);
+    var h: Harness = undefined;
+    try h.start(&.{
+        .{ .script = .{ .tool = "text(git{})", .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{ .text = "TURN-DONE" } },
+    }, false);
+    defer h.close();
+    h.native.tools = tools.tools();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, testing.io, &out.writer, .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = h.native.agent(),
+        .clock = h.clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":1,\"params\":{" ++
+        "\"session\":\"s_test\",\"input\":{\"text\":\"ROW8\"}}}");
+    for (0..10_000) |_| {
+        if (!runner.busy()) break;
+        try step_mention_turn(&runner);
+    } else return error.Timeout;
+    var sequence: std.Io.Writer.Allocating = .init(arena);
+    var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    var message_id: ?[]const u8 = null;
+    while (lines.next()) |line| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        const params = value.object.get("params") orelse continue;
+        const tag = params.object.get("type") orelse continue;
+        const phase = std.meta.stringToEnum(enum { @"item.started", @"item.completed" }, tag.string) orelse continue;
+        const item = (params.object.get("data") orelse return error.MissingItem).object;
+        const kind = (item.get("kind") orelse return error.MissingKind).string;
+        const data = (item.get("data") orelse return error.MissingData).object;
+        if (data.get("tool")) |tool| {
+            // A whole batch can publish a pending tool item before it starts to run.
+            if (data.get("x-ymir/pending")) |pending| if (pending.bool) continue;
+            try sequence.writer.print("{t} {s}\n", .{ phase, tool.string });
+        } else if (std.mem.eql(u8, kind, "agent_message")) {
+            const body = (data.get("text") orelse return error.MissingText).string;
+            if (body.len != 0) break;
+            const id = (item.get("id") orelse return error.MissingId).string;
+            if (phase == .@"item.started") message_id = id else {
+                try testing.expectEqualStrings(message_id orelse return error.NoStart, id);
+            }
+            try sequence.writer.print("{t} agent_message\n", .{phase});
+        }
+    }
+    try testing.expectEqualStrings(
+        "item.started agent_message\n" ++
+            "item.started codemode\nitem.started read\nitem.completed read\n" ++
+            "item.completed agent_message\nitem.completed codemode\nitem.started agent_message\n",
+        sequence.written(),
+    );
+}
+
 test "runner: nested ends fit the encoded frame or close interrupted" {
     const gpa = testing.allocator;
     var memory: std.heap.ArenaAllocator = .init(gpa);
