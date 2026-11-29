@@ -1110,6 +1110,9 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
         ctx.measure_generation = input.measure.generation;
     }
     clay.Clay_SetPointerState(.{ .x = ctx.pointer.x, .y = ctx.pointer.y }, ctx.pointer_down);
+    // Retire unused clip containers before Clay reuses the previous layout's storage.
+    // The app owns scrolling; give Clay neither drag nor wheel input.
+    clay.Clay_UpdateScrollContainers(false, .{ .x = 0, .y = 0 }, 0);
     clay.Clay_BeginLayout();
 }
 
