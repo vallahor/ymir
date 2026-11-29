@@ -932,6 +932,111 @@ fn parse_source(scan: *Scan, source: *Source) Allocator.Error!void {
     scan.parses += 1;
     source.defs = try scan.finder.defs(scan.arena, source.path, source.data);
 }
+const ParsePriority = enum { named_declaration, declaration, named_file, header, mention };
+const SourceIndex = enum(u32) { _ };
+const ParsePick = struct { index: SourceIndex, priority: ParsePriority = .mention };
+
+fn parse_priority_less(_: void, left: ParsePick, right: ParsePick) bool {
+    return @backingInt(left.priority) < @backingInt(right.priority);
+}
+
+fn name_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80;
+}
+
+// These checks rank text, not syntax. The finder still decides if the file defines the name.
+fn declaration_hint(data: []const u8, name: []const u8, language: line_finder.Language) bool {
+    const keywords: []const []const u8 = switch (language) {
+        .zig => &.{ "fn", "const", "var" },
+        .go => &.{ "func", "type", "var", "const" },
+        .python => &.{ "def", "class" },
+        .rust => &.{ "fn", "struct", "enum", "trait", "type", "const", "static", "mod" },
+        .javascript, .typescript => &.{
+            "function", "class", "const", "let", "var", "interface", "type", "enum",
+        },
+        .lua, .shell => &.{"function"},
+        .ruby => &.{ "def", "class", "module" },
+        .c, .cpp => &.{
+            "void",   "char", "short", "int",    "long",  "float", "double", "unsigned",
+            "signed", "bool", "_Bool", "struct", "union", "enum",
+        },
+        .odin => &.{}, // A declaration starts with the name and then `::`.
+        .markdown, .json, .yaml, .toml => return false,
+    };
+    const separators = if (language == .c or language == .cpp) " \t\r\n*&" else " \t\r\n";
+    var next: usize = 0;
+    while (std.mem.findPos(u8, data, next, name)) |start| {
+        const end = start + name.len;
+        next = end;
+        if (start > 0 and name_byte(data[start - 1])) continue;
+        if (end < data.len and name_byte(data[end])) continue;
+        if (language == .odin) {
+            const suffix = std.mem.trimStart(u8, data[end..], separators);
+            if (std.mem.startsWith(u8, suffix, "::")) return true;
+            continue;
+        }
+        const prefix = std.mem.trimEnd(u8, data[0..start], separators);
+        var first = prefix.len;
+        while (first > 0 and name_byte(prefix[first - 1])) first -= 1;
+        for (keywords) |word| {
+            if (std.mem.eql(u8, prefix[first..], word)) return true;
+        }
+    }
+    return false;
+}
+
+fn parse_priority(source: *const Source, name: []const u8) ParsePriority {
+    const filename = base_name(source.path);
+    const extension = std.fs.path.extension(filename);
+    const named = std.mem.eql(u8, filename[0 .. filename.len - extension.len], name);
+    if (source.language) |language| {
+        if (declaration_hint(source.data, name, language)) {
+            return if (named) .named_declaration else .declaration;
+        }
+    }
+    if (named) return .named_file;
+    if (std.ascii.eqlIgnoreCase(extension, ".h") or std.ascii.eqlIgnoreCase(extension, ".hpp")) {
+        return .header;
+    }
+    return .mention;
+}
+
+// Fill the remaining budget by likelihood only when the literal candidates cannot all fit.
+// The query still walks the original order for rows, coverage and retained targets.
+fn parse_definition_first(
+    scan: *Scan,
+    q: Query,
+    sources: []Source,
+    scratch: Allocator,
+) Allocator.Error!void {
+    if (q.op != .definition or q.from.len > 0 or q.symbol.len == 0) return;
+    const remaining = scan.bounds.parses_max - scan.parses;
+    if (remaining == 0 or sources.len <= remaining) return;
+    const name = name_key(q.symbol);
+    if (name.len != q.symbol.len) return;
+
+    if (sources.len > std.math.maxInt(u32)) return;
+    var picks: std.ArrayList(ParsePick) = .empty;
+    defer picks.deinit(scratch);
+    for (sources, 0..) |*source, index| {
+        if (source.kind != .file or !source.measured or source.parsed) continue;
+        if (q.path.len > 0 and !under(source.path, q.path)) continue;
+        if (std.mem.find(u8, source.data, name) == null) continue;
+        try picks.append(scratch, .{ .index = @fromBackingInt(@as(u32, @intCast(index))) });
+    }
+    if (picks.items.len <= remaining) return;
+
+    var ranked = false;
+    for (picks.items) |*pick| {
+        pick.priority = parse_priority(&sources[@backingInt(pick.index)], name);
+        ranked = ranked or pick.priority != .mention;
+    }
+    if (!ranked) return;
+    std.mem.sort(ParsePick, picks.items, {}, parse_priority_less);
+    for (picks.items[0..remaining]) |pick| {
+        try parse_source(scan, &sources[@backingInt(pick.index)]);
+    }
+}
 
 /// The part of folder `base` that holds `path`: base/<first part>, or base for a file in it.
 fn part_of(arena: Allocator, base: []const u8, path: []const u8) Allocator.Error![]const u8 {
@@ -1076,6 +1181,7 @@ fn run_query(
     sources: []Source,
     previous: []const QueryResult,
     full: bool,
+    scratch: Allocator,
 ) Allocator.Error!QueryResult {
     const arena = scan.arena;
     var r: QueryResult = .{ .id = q.id, .op = q.op, .partial = scan.partial };
@@ -1160,6 +1266,7 @@ fn run_query(
         .{ .id = q.id, .op = q.op, .path = q.path, .pattern = pattern },
         sources,
     );
+    try parse_definition_first(scan, q, sources, scratch);
     for (sources) |*source| {
         if (q.path.len > 0 and !under(source.path, q.path)) continue;
         const base = if (source.alone or std.mem.eql(
@@ -1952,7 +2059,7 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
     defer temporary.deinit();
     const scratch = temporary.allocator();
     for (request.queries, 0..) |q, index| {
-        var result = try run_query(scan, q, sources, packet.queries.items, full);
+        var result = try run_query(scan, q, sources, packet.queries.items, full, scratch);
         // Leave the other half for the collection and retained targets. Unused share flows on.
         const room: Cost = .{
             .json = json_half -| json_used,
@@ -2030,7 +2137,7 @@ fn parse_count_run(arena: Allocator, tree: Tree, finder: Finder, args: []const u
     const sources = try collect(&scan, &.{"src"}, request.queries);
     var results: std.ArrayList(QueryResult) = .empty;
     for (request.queries) |q| {
-        const result = try run_query(&scan, q, sources, results.items, true);
+        const result = try run_query(&scan, q, sources, results.items, true, arena);
         try results.append(arena, result);
     }
     return .{ .queries = results.items, .parses = scan.parses, .scan_partial = scan.partial };

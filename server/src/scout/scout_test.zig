@@ -3004,6 +3004,67 @@ test "scout reference: named queries on real source" {
     try testing.expect(!has_text(reply.text, fixture.store.root));
 }
 
+// no reference test: git grep -n value000 a0301b53d -- 'src/harness/scout*'
+test "scout exact definition: find the declaration within the shared parse budget" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files_max = 256;
+    var files: [files_max]File = undefined;
+    for (&files, 0..) |*file, index| file.* = .{
+        .path = try arena.print("src/F{d:0>3}.c", .{index}),
+        .data = if (index == files_max - 1)
+            "int value000(void) { return 0; }\n"
+        else
+            try arena.print("int other{d}(void) {{ return value000(); }}\n", .{index}),
+    };
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const result = try fixture.scout.call(arena, "{\"path\":\"src\",\"view\":\"full\"," ++
+        "\"queries\":[{\"id\":\"def\",\"op\":\"definition\",\"symbol\":\"value000\"}," ++
+        "{\"id\":\"body\",\"op\":\"body\",\"from\":\"def\"}]}", false);
+    try testing.expect(!result.failed);
+    try expect_contains(result.text, "def (definition): ok; partial");
+    try expect_contains(result.text, "Stopped: parse budget; 64 files searched;");
+    try expect_contains(result.text, "src/F255.c");
+    try expect_contains(result.text, "function value000:1");
+    try expect_contains(result.text, "body (body): ok; partial");
+    try expect_contains(result.text, "int value000(void) { return 0; }");
+}
+
+// no reference test: git grep -n declaration.first a0301b53d -- 'src/harness/scout*'
+test "scout exact definition: keep complete result bytes in source order" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "src/a.c", .data = "int value000(void) { return 1; }\n" },
+        .{ .path = "src/value000.c", .data = "int value000(void) { return 2; }\n" },
+    });
+    defer fixture.deinit();
+    fixture.scout.store = null;
+    const result = try fixture.scout.call(arena, "{\"path\":\"src\",\"view\":\"full\"," ++
+        "\"queries\":[{\"id\":\"def\",\"op\":\"definition\",\"symbol\":\"value000\"}," ++
+        "{\"id\":\"body\",\"op\":\"body\",\"from\":\"def\"," ++
+        "\"target\":{\"path\":\"src/value000.c\"}}]}", false);
+    try testing.expect(!result.failed);
+    try expect_text(
+        "Retention: unavailable\n" ++
+            "def (definition): ambiguous\n" ++
+            "  Ambiguous: select an exact path, name and first line; bodies omitted.\n" ++
+            "  \"src/a.c\"[1]{lines,kind,name}:\n" ++
+            "    1-1,function,value000\n" ++
+            "  src/value000.c\n" ++
+            "    function value000:1\n" ++
+            "```\n1: int value000(void) { return 2; }\n```\n" ++
+            "body (body): ok; shown above\n",
+        result.text,
+    );
+}
+
 // reference: src/harness/scout_query_budget_test.odin:9
 test "scout reference: query parse budget and unavailable grammar" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
