@@ -4756,3 +4756,77 @@ test "read defs: a folder symbol found in a file without a grammar ends with the
         try testing.expectEqualStrings(expected, result.text);
     }
 }
+
+// reference: src/harness/prompt_read_test.odin:8
+test "reference test_prompt_read_source_bounds" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.tmp.dir.deleteTree(testing.io, "src");
+    const arena = fx.arena_state.allocator();
+    const src = "package a\nhelper :: proc() { /* BOUNDED_BODY */ }\n";
+    try fx.put("a.odin", src);
+    const full = try std.fs.path.join(arena, &.{ fx.context.root, "a.odin" });
+    var budget: u32 = src.len - 1;
+    const short = try read_source(arena, &fx.context, full, &budget);
+    try testing.expect(short == .failure);
+    try testing.expect(short.failure.text.len > 0);
+    try testing.expectEqual(0, budget);
+    const large = try arena.alloc(u8, src.len + EAGER_FILE_BYTES_MAX);
+    @memcpy(large[0..src.len], src);
+    @memset(large[src.len..], ' ');
+    try fx.put("large.odin", large);
+    budget = 4 * EAGER_FILE_BYTES_MAX;
+    const folder_args = "{\"path\":\".\",\"symbols\":[\"helper\"],\"json\":true}";
+    const folder = try read_mention(arena, &fx.context, Args.parse(arena, folder_args), &budget);
+    try testing.expect(folder.failed);
+    try testing.expect(std.mem.find(u8, folder.text, "incomplete symbol search") != null);
+    try testing.expect(std.mem.find(u8, folder.text, "large source") != null);
+
+    try fx.put("snapshot/a.odin", src);
+    var local = fx.context;
+    local.root = try std.fs.path.join(arena, &.{ fx.context.root, "snapshot" });
+    const args = Args.parse(arena, "{\"path\":\"a.odin\",\"symbols\":[\"helper\"],\"json\":true}");
+    var shape = shape_of(args, true, true);
+    shape.tree = true;
+    var sources: std.ArrayList(Source) = .empty;
+    var defs: std.ArrayList(Entry) = .empty;
+    const names: []const []const u8 = &.{"helper"};
+    const finder = fx.trees.finder();
+    budget = EAGER_FILE_BYTES_MAX;
+    const failure = try collect(
+        arena,
+        &local,
+        finder,
+        local.root,
+        names,
+        shape,
+        &budget,
+        &sources,
+        &defs,
+        null,
+    );
+    try testing.expectEqual(null, failure);
+    const replacement = try arena.alloc(u8, EAGER_FILE_BYTES_MAX + 2);
+    replacement[0] = 0;
+    @memset(replacement[1..], 'x');
+    try fx.put("snapshot/a.odin", replacement);
+    const snapshot = try answer(
+        arena,
+        &local,
+        finder,
+        names,
+        .{},
+        sources.items,
+        defs.items,
+        ".",
+        shape,
+        false,
+    );
+    try testing.expect(!snapshot.failed);
+    try testing.expect(std.mem.find(u8, snapshot.details_json, "BOUNDED_BODY") != null);
+    budget = EAGER_FILE_BYTES_MAX;
+    const explicit = try read_mention(arena, &local, args, &budget);
+    try testing.expect(explicit.failed);
+    try testing.expect(std.mem.find(u8, explicit.text, "large source") != null);
+}
