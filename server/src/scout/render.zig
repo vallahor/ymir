@@ -62,7 +62,20 @@ fn needs_quotes(text: []const u8) bool {
 /// A quoted key: "..." with \\ \" \n \r \t escaped, other control bytes as \u00XX.
 pub fn key(w: *Writer, text: []const u8) Writer.Error!void {
     try w.writeByte('"');
-    for (text) |c| {
+    var index: usize = 0;
+    while (index < text.len) : (index += 1) {
+        const suffix = text[index..];
+        if (std.mem.startsWith(u8, suffix, "\u{2028}")) {
+            try w.writeAll("\\u2028");
+            index += "\u{2028}".len - 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, suffix, "\u{2029}")) {
+            try w.writeAll("\\u2029");
+            index += "\u{2029}".len - 1;
+            continue;
+        }
+        const c = text[index];
         switch (c) {
             '\\' => try w.writeAll("\\\\"),
             '"' => try w.writeAll("\\\""),

@@ -33,6 +33,7 @@ pub const Status = enum {
 
 /// What a query's rows cover.
 pub const Coverage = enum {
+    none,
     syntax,
     body_compact,
     metadata,
@@ -53,7 +54,7 @@ pub const Coverage = enum {
                 "not executed; ancestor instructions outside roots are not read",
             .files => "bounded file metadata; pattern is a literal path substring, not a glob",
             .text => "text; literal line occurrences, not semantic references",
-            .lsp => "",
+            .none, .lsp => "",
             .semantic_unavailable => "semantic references unavailable; use explicit occurrences " ++
                 "for literal text coverage",
             .semantic_spent => "semantic fanout or deadline exhausted; narrow queries",
@@ -318,7 +319,8 @@ pub const PathAliases = struct {
         native_path: []const u8,
     ) Allocator.Error![]const u8 {
         if (native_path.len == 0) return native_path;
-        if (aliases.roots.len == 0 and !aliases.absolute) return native_path;
+        if (aliases.roots.len == 0 and !aliases.absolute and
+            !std.fs.path.isAbsolute(native_path)) return native_path;
         const absolute = if (std.fs.path.isAbsolute(native_path))
             native_path
         else
@@ -330,6 +332,12 @@ pub const PathAliases = struct {
             return arena.print("{s}:{s}", .{ root.name, tail });
         }
         if (aliases.absolute) return absolute;
+        if (aliases.checkout.len > 0 and std.fs.path.isAbsolute(native_path)) {
+            const checkout = try tree_module.slash_path(arena, aliases.checkout);
+            if (tree_module.relative(checkout, full)) |tail| {
+                return if (tail.len == 0) "." else tail;
+            }
+        }
         return native_path;
     }
 };
@@ -341,7 +349,9 @@ pub fn display_packet(
     packet: *const Packet,
     aliases: PathAliases,
 ) Allocator.Error!Packet {
-    if (aliases.roots.len == 0 and !aliases.absolute) return packet.*;
+    if (aliases.roots.len == 0 and aliases.checkout.len == 0 and !aliases.absolute) {
+        return packet.*;
+    }
     var shown = packet.*;
     shown.queries = try packet.queries.clone(arena);
     for (shown.queries.items) |*query| try display_query(arena, query, aliases);
