@@ -3535,11 +3535,18 @@ const STATUS_WORDS = std.StaticStringMap(run_module.Report).initComptime(.{
     .{ "partial", .issues }, .{ "blocked", .blocked },
 });
 
-const DoneArgs = struct { status: []const u8 = "", summary: []const u8 = "", text: []const u8 =
-    "",
-    checks: ?std.json.Value = null, issues: ?std.json.Value =
+const DoneArgs = struct {
+    status: []const u8 = "",
+    summary: []const u8 = "",
+    text: []const u8 =
+        "",
+    checks: ?std.json.Value = null,
+    issues: ?std.json.Value =
         null,
-    not_checked: ?std.json.Value = null, red_green: ?std.json.Value = null, red_green_verify: bool = false };
+    not_checked: ?std.json.Value = null,
+    red_green: ?std.json.Value = null,
+    red_green_verify: bool = false,
+};
 const ResultCheck = struct { cmd: []const u8, exit: i64 };
 
 /// done{status, summary, checks?, issues?, not_checked?}: a worker run's result. The
@@ -8560,7 +8567,8 @@ test "reference: worker report checks red and green evidence" {
         \\local x = report{status="issues", summary="s", red_green="pk.broken"}
         \\text(x.red_green[1].verdict .. "|" .. x.red_green[1].detail)
     );
-    try testing.expect(std.mem.startsWith(u8, broken, "not_green_at_head|no red run recorded; fails at base "));
+    try testing.expect(std.mem.startsWith(u8, broken, "not_green_at_head|no red r" ++
+        "un recorded; fails at base "));
     try testing.expect(std.mem.find(u8, broken, "; fails at head too (pk.broken)") != null);
     try evidence_gone(arena, tree, shell.spill.dir, trees);
     try db_module.run_put(coordination.db, gpa, &.{
@@ -8573,9 +8581,11 @@ test "reference: worker report checks red and green evidence" {
         \\local x = report{status="issues", summary="s", red_green={"pk.always"}}
         \\text(x.red_green[1].verdict .. "|" .. x.red_green[1].detail)
     );
-    try testing.expect(std.mem.startsWith(u8, without_base, "could_not_run|no red run recorded; no base commit known (not a worktree run)\n" ++
+    try testing.expect(std.mem.startsWith(u8, without_base, "could_not_run|no red run r" ++
+        "ecorded; no base commit known (not a worktree run)\n" ++
         "report filed: issues · "));
-    const invalid = try call_codemode(tool, arena, &stop, "report{status='issues', summary='s', red_green={1}}");
+    const invalid = try call_codemode(tool, arena, &stop, "report{status='issues', s" ++
+        "ummary='s', red_green={1}}");
     try testing.expect(invalid.is_error);
     try testing.expect(std.mem.find(u8, invalid.text, "red_green holds test names") != null);
 }
@@ -8641,15 +8651,20 @@ fn evidence_replay(tool: *ReportTool, arena: Allocator, stop: *const std.atomic.
     const fixed = lines.next() orelse return error.MissingEvidence;
     const summary = lines.next() orelse return error.MissingEvidence;
     try testing.expect(lines.next() == null);
-    try testing.expect(std.mem.startsWith(u8, always, "pk.always|not_red_at_base|base_run|no red run recorded; passes at base "));
-    try testing.expect(std.mem.find(u8, always, "with the head's 4 test file(s): it proves nothing") != null);
-    try testing.expect(std.mem.startsWith(u8, new_api, "pk.newapi|could_not_run|base_run|no red run recorded; at base "));
-    try testing.expect(std.mem.find(u8, new_api, "the test gave no result (tests: exit 2, no test result: " ++
+    try testing.expect(std.mem.startsWith(u8, always, "pk.always|not_red_at_base|base_r" ++
+        "un|no red run recorded; passes at base "));
+    try testing.expect(std.mem.find(u8, always, "with the head's 4 test f" ++
+        "ile(s): it proves nothing") != null);
+    try testing.expect(std.mem.startsWith(u8, new_api, "pk.newapi|could_not_run|base_r" ++
+        "un|no red run recorded; at base "));
+    try testing.expect(std.mem.find(u8, new_api, "the test gave no result (te" ++
+        "sts: exit 2, no test result: " ++
         "tests/pk/newapi.t:1: error: src/api.txt is missing)") != null);
     try testing.expect(std.mem.startsWith(u8, fixed, "pk.red|verified|base_run|red at "));
     try testing.expect(std.mem.find(u8, fixed, "; fails at base ") != null);
     try testing.expect(std.mem.find(u8, fixed, "; passes at head (recorded run)") != null);
-    try testing.expect(std.mem.endsWith(u8, summary, "red_green: 1 verified, 1 not_red_at_base, 1 could_not_run"));
+    try testing.expect(std.mem.endsWith(u8, summary, "red_green: 1 verified, 1 not" ++
+        "_red_at_base, 1 could_not_run"));
 }
 
 fn evidence_git(arena: Allocator, tree: []const u8, words: []const []const u8) ![]const u8 {

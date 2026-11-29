@@ -5584,7 +5584,8 @@ test "reference: settings file refreshes the prepared catalog for each role" {
         for ([_]bool{ true, false, true, false }) |enabled| {
             const name = "preferences.json";
             // The runner settings file has the settings as top-level keys.
-            const body = if (enabled) "{\"codemode_preferred\":true}" else "{\"codemode_preferred\":false}";
+            const body = if (enabled) "{\"codemode_preferred\":true}" else "{\"codemode" ++
+                "_preferred\":false}";
             try project.fixture.dir.writeFile(io, .{ .sub_path = name, .data = body });
             const loaded = try settings_files.load(
                 arena,
@@ -5601,9 +5602,17 @@ test "reference: settings file refreshes the prepared catalog for each role" {
             const schemas = native_agent.schemas_for(project.session.tools().schemas(), .all);
             try testing.expectEqual(expected_count, schemas.len);
             const cm = try ledger_schema(schemas, "codemode");
-            try testing.expectEqualStrings(if (enabled) full else full[first_newline + 1 ..], cm.description);
+            try testing.expectEqualStrings(
+                if (enabled) full else full[first_newline + 1 ..],
+                cm.description,
+            );
             try testing.expectEqualStrings(AgentTool.SCHEMA, cm.schema);
-            try testing.expectEqual(form != .worker, std.mem.find(u8, cm.description, "For isolated implementation, use start{}") != null);
+            const delegates = std.mem.find(
+                u8,
+                cm.description,
+                "For isolated implementation, use start{}",
+            ) != null;
+            try testing.expectEqual(form != .worker, delegates);
             for ([_][]const u8{ "/Users/", "/tmp/", "yw_" }) |machine| {
                 try testing.expect(std.mem.find(u8, cm.description, machine) == null);
             }
@@ -5616,12 +5625,20 @@ test "reference: settings file refreshes the prepared catalog for each role" {
             for (schemas) |schema| {
                 const is_cm = std.mem.eql(u8, schema.name, "codemode");
                 const is_bash = std.mem.eql(u8, schema.name, "bash");
-                try testing.expectEqual(@intFromBool(enabled and is_cm), std.mem.count(u8, schema.description, description.PREFERENCE_HEAD));
-                try testing.expectEqual(@intFromBool(enabled and is_bash), std.mem.count(u8, schema.description, description.BASH_PREFERENCE));
+                try testing.expectEqual(
+                    @intFromBool(enabled and is_cm),
+                    std.mem.count(u8, schema.description, description.PREFERENCE_HEAD),
+                );
+                try testing.expectEqual(
+                    @intFromBool(enabled and is_bash),
+                    std.mem.count(u8, schema.description, description.BASH_PREFERENCE),
+                );
             }
             const encoded = try std.json.Stringify.valueAlloc(arena, schemas, .{});
             const slot = &stable[@intFromBool(enabled)];
-            if (slot.*) |previous| try testing.expectEqualStrings(previous, encoded) else slot.* = encoded;
+            if (slot.*) |previous| {
+                try testing.expectEqualStrings(previous, encoded);
+            } else slot.* = encoded;
         }
     }
 }
@@ -5642,7 +5659,8 @@ test "reference: real bash output text keeps its UTF-8 bytes" {
     try testing.expect(!direct.is_error);
     try testing.expect(std.mem.startsWith(u8, direct.text, "native-é🎉\n"));
     try testing.expectEqual(1, std.mem.count(u8, direct.text, "native-é🎉"));
-    const nested = try project.run("t_nested_output", "local r=tools.bash({command=\"printf 'native-é🎉'\"},{structured=true}); " ++
+    const nested = try project.run("t_nested_output", "local r=tools.bash({command=\"pr" ++
+        "intf 'native-é🎉'\"},{structured=true}); " ++
         "assert(r.metadata.exit == 0); text(r.text)", false);
     try testing.expect(!nested.is_error);
     try testing.expectEqualStrings("native-é🎉", nested.text);
@@ -5677,7 +5695,10 @@ test "reference: project notes describe only their project and give hints once" 
         .outcome = .empty,
         .project_lines = try description.project_lines(arena, testing.io, root),
     });
-    try testing.expectEqualStrings(base, (try ledger_schema(plain.session.tools().schemas(), "codemode")).description);
+    try testing.expectEqualStrings(
+        base,
+        (try ledger_schema(plain.session.tools().schemas(), "codemode")).description,
+    );
     try testing.expectEqualStrings(try arena.print(
         "{s}\nShell to codemode in this project:\n  ./run_tests.sh -> tests{{}}",
         .{base},
@@ -5692,12 +5713,28 @@ test "reference: project notes describe only their project and give hints once" 
         failed: bool = false,
         want: []const u8 = "",
     }{
-        .{ .tool = "bash", .output = "E42 E7", .failed = true, .want = "hint: run make cache first\nhint: bash only" },
-        .{ .tool = "codemode", .output = "[script error] E7 E42", .failed = true, .want = "hint: run make cache first" },
+        .{ .tool = "bash", .output = "E42 E7", .failed = true, .want = "hint: run make " ++
+            "cache first\nhint: bash only" },
+        .{
+            .tool = "codemode",
+            .output = "[script error] E7 E42",
+            .failed = true,
+            .want = "hint: run make cache first",
+        },
         .{ .tool = "bash", .output = "E42" },
-        .{ .tool = "bash", .args = "{\"command\":\"./run_tests.sh a\"}", .output = "ok", .want = "hint: use tests{}" },
+        .{
+            .tool = "bash",
+            .args = "{\"command\":\"./run_tests.sh a\"}",
+            .output = "ok",
+            .want = "hint: use tests{}",
+        },
         .{ .tool = "bash", .args = "{\"command\":\"make\"}", .output = "ok" },
-        .{ .tool = "read", .args = "{\"command\":\"./run_tests.sh\"}", .output = "x", .failed = true },
+        .{
+            .tool = "read",
+            .args = "{\"command\":\"./run_tests.sh\"}",
+            .output = "x",
+            .failed = true,
+        },
     };
     for (cases) |case| {
         try testing.expectEqualStrings(case.want, try project_notes.hint(
@@ -5721,7 +5758,8 @@ test "reference: project notes describe only their project and give hints once" 
         true,
         .{},
     ));
-    const first = try with.run("t_notes_failure", "local ok = pcall(tools.bash, {command='echo E42; exit 3'}); " ++
+    const first = try with.run("t_notes_failure", "local ok = pcall(tools.bash, " ++
+        "{command='echo E42; exit 3'}); " ++
         "text(ok and 'ran' or 'failed')", false);
     try testing.expect(std.mem.find(u8, first.text, "failed") != null);
     try testing.expectEqual(1, std.mem.count(u8, first.text, "hint: run make cache first"));

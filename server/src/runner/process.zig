@@ -9826,7 +9826,13 @@ test "reference: typed worker wait respects inbox priority" {
     }{
         .{ .kind = .message, .priority = .interrupt, .text = "Urgent action.", .wakes = true },
         .{ .kind = .call, .priority = .interrupt, .text = "Decision.", .wakes = true },
-        .{ .kind = .call, .priority = .interrupt, .text = "Sleeping child needs help.", .sleeping = true, .wakes = true },
+        .{
+            .kind = .call,
+            .priority = .interrupt,
+            .text = "Sleeping child needs help.",
+            .sleeping = true,
+            .wakes = true,
+        },
     };
     for (cases) |case| {
         var rig: CoordinationRig = undefined;

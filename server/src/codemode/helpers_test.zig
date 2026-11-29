@@ -4171,7 +4171,9 @@ test "git item B: reference blame on a private repository" {
         plain_options,
     );
     errdefer std.debug.print("Blame outside Git: {s}\n", .{no_repo.text});
-    try testing.expect(std.mem.find(u8, no_repo.text, "exit 128): fatal: not a git repository") != null);
+    try testing.expect(
+        std.mem.find(u8, no_repo.text, "exit 128): fatal: not a git repository") != null,
+    );
 }
 
 // no reference test: git grep -n -F 'git log -L' at a0301b53d; approved item B.
@@ -4544,7 +4546,8 @@ test "reference: git state symbols across committed and worktree changes" {
     var explore: codemode.Explore = .{ .finder = trees.finder() };
     var options = try git_options(arena, root, &stop);
     options.explore = &explore;
-    const state = try codemode.run(testing.allocator, arena, fake.catalog(), "return git{range='HEAD~1..HEAD',symbols=true}", options);
+    const state = try codemode.run(testing.allocator, arena, fake.catalog(), "return git{" ++
+        "range='HEAD~1..HEAD',symbols=true}", options);
     const want =
         "symbols (+ added, - removed with its old lines, ~ modified): 4 files\n" ++
         "a.odin (odin)\n  ~ function a 3-5\n  + function c 7-7\n  - function b 7-7\n" ++
@@ -4553,19 +4556,28 @@ test "reference: git state symbols across committed and worktree changes" {
         "n.txt (no grammar) hunks: -2,1 +2,1";
     errdefer std.debug.print("Git symbols:\n{s}\n", .{state.text});
     try testing.expect(std.mem.find(u8, state.text, want) != null);
-    const data = try codemode.run(testing.allocator, arena, fake.catalog(), "local f=git_data{range='HEAD~1..HEAD',symbols=true}.symbols.files; " ++
+    const data = try codemode.run(testing.allocator, arena, fake.catalog(), "local f=git" ++
+        "_data{range='HEAD~1..HEAD',symbols=true}.symbols.files; " ++
         "local i=f[1].items[1]; return table.concat({#f,i.change,i.signature},'|')", options);
     try testing.expectEqualStrings("4|modified|a :: proc()", data.text);
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "a.odin",
         .data = "package p\n\na :: proc() {\n\tx := 3\n}\n\nc :: proc() {}\n",
     });
-    const dirty = try codemode.run(testing.allocator, arena, fake.catalog(), "return git{symbols=true}", options);
+    const dirty = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return git{symbols=true}",
+        options,
+    );
     errdefer std.debug.print("Git worktree symbols:\n{s}\n", .{dirty.text});
     try testing.expect(std.mem.find(u8, dirty.text, "a.odin (odin)\n  ~ function a 3-5") != null);
-    const show = try codemode.run(testing.allocator, arena, fake.catalog(), "return git{show='HEAD~1:a.odin',symbols=true}", options);
+    const show = try codemode.run(testing.allocator, arena, fake.catalog(), "return git{" ++
+        "show='HEAD~1:a.odin',symbols=true}", options);
     errdefer std.debug.print("Git show symbols:\n{s}\n", .{show.text});
-    try testing.expect(std.mem.find(u8, show.text, "HEAD~1:a.odin: 2 definitions (odin)\n3-5  a proc\n7-7  b proc") != null);
+    try testing.expect(std.mem.find(u8, show.text, "HEAD~1:a.odin: 2 definitions (" ++
+        "odin)\n3-5  a proc\n7-7  b proc") != null);
 }
 
 test "codemode helpers: git symbols reports changed definitions and committed outlines" {
