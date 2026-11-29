@@ -488,6 +488,8 @@ fn match_hints(
     return out.items;
 }
 
+pub const HintOptions = struct { spill_dir: []const u8 = "" };
+
 /// The project's hint lines for call `name` (`args_json`) and its result: none for a call that
 /// worked, unless it is a bash call (its command may match).
 pub fn hint(
@@ -498,11 +500,17 @@ pub fn hint(
     args_json: []const u8,
     text: []const u8,
     failed: bool,
+    options: HintOptions,
 ) Allocator.Error![]const u8 {
-    const bash_command: ?[]const u8 = if (catalog.kind_of(name) == .bash)
+    var bash_command: ?[]const u8 = if (catalog.kind_of(name) == .bash)
         try command_of(arena, args_json)
     else
         null;
+    if (bash_command) |command| {
+        if (options.spill_dir.len != 0) {
+            if (std.mem.find(u8, command, options.spill_dir) != null) bash_command = null;
+        }
+    }
     const command: []const u8 = bash_command orelse "";
     if (!failed and command.len == 0) return "";
     return match_hints(arena, try load(arena, io, root), name, text, failed, bash_command);
@@ -513,6 +521,7 @@ pub fn hint(
 pub const Source = struct {
     io: std.Io,
     root: []const u8,
+    options: HintOptions = .{},
 
     const VTABLE: notes.Sources.VTable = .{
         .nav = notes.Sources.none.vtable.nav,
@@ -537,6 +546,7 @@ pub const Source = struct {
             call.args_json,
             call.text,
             call.is_error,
+            source.options,
         );
     }
 };
@@ -737,15 +747,15 @@ test "project notes: hint reads the bash command; a call that worked gets no mat
     });
     try testing.expectEqualStrings(
         "hint: use tests{}",
-        try hint(arena, testing.io, root, "bash", "{\"command\":\"./test.sh\"}", "ok", false),
+        try hint(arena, testing.io, root, "bash", "{\"command\":\"./test.sh\"}", "ok", false, .{}),
     );
     try testing.expectEqualStrings(
         "",
-        try hint(arena, testing.io, root, "read", "{\"path\":\"a\"}", "boom", false),
+        try hint(arena, testing.io, root, "read", "{\"path\":\"a\"}", "boom", false, .{}),
     );
     try testing.expectEqualStrings(
         "hint: read the log",
-        try hint(arena, testing.io, root, "read", "{\"path\":\"a\"}", "boom", true),
+        try hint(arena, testing.io, root, "read", "{\"path\":\"a\"}", "boom", true, .{}),
     );
 }
 

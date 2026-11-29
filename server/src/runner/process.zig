@@ -1060,7 +1060,11 @@ pub fn run(
     // lesson a failure matches (the project's lessons, when its project.db is open) and, with
     // coordination, the status changes of the agent's workers; a worker's focus note.
     var note_sources: NoteSources = .{
-        .project_hints = .{ .io = io, .root = if (loads.notes) launch else "" },
+        .project_hints = .{
+            .io = io,
+            .root = if (loads.notes) launch else "",
+            .options = .{ .spill_dir = session_tools.harness.spill.dir },
+        },
         .lesson_hints = .init(gpa, io, system_clock.clock(), if (coordinated)
             coordination.db
         else
