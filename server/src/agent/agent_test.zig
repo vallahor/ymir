@@ -572,6 +572,80 @@ test "ledger native refusals: direct and computed Lua calls agree" {
     }
 }
 
+// reference: src/agent_core/codemode_output_test.odin:110
+const EXPECTED_MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefer " ++
+    "worker start (worker_start in codemode), which creates and tracks a managed worktree and " ++
+    "copies configured worktree-include paths. Manual worktrees add placement, status and " ++
+    "cleanup work, plus artifact copying. Use the assigned worker tree. Explicit " ++
+    "user-requested Git operations remain allowed; this is advisory only.";
+
+test "ledger worktree hint: only executed creation is noted once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const commands = [_][2]types.ToolCall{
+        .{
+            .{ .id = "list", .name = "bash", .args_json = "{\"command\":\"git -C absent worktree list; git -C absent status\"}" },
+            .{ .id = "list", .name = "codemode", .args_json = "{\"code\":\"text(tools.bash({command=[[git -C absent worktree list; " ++
+                "git -C absent status]]},{structured=true}).text)\"}" },
+        },
+        .{
+            .{ .id = "create", .name = "bash", .args_json = "{\"command\":\"git -C absent worktree add unused\"}" },
+            .{ .id = "create", .name = "codemode", .args_json = "{\"code\":\"local cmd = [[git -C absent worktree ]] .. 'add unused'; " ++
+                "local r=tools.bash({command=cmd},{structured=true}); text(r.text)\"}" },
+        },
+    };
+    const example: types.ToolCall = .{ .id = "example", .name = "codemode", .args_json = "{\"code\":\"local example = [[tools.bash{command='git worktree add example'}]]; " ++
+        "text(example)\"}" };
+    const again: types.ToolCall = .{ .id = "again", .name = "bash", .args_json = "{\"command\":\"git -C absent worktree add other\"}" };
+    for ([_]bool{ false, true }, 0..) |nested, index| {
+        var project: GuideProject = undefined;
+        try project.init(false);
+        defer project.deinit();
+        const arena = project.memory.allocator();
+        var calls: std.ArrayList(types.ToolCall) = .empty;
+        try calls.append(arena, commands[0][index]);
+        if (nested) try calls.append(arena, example);
+        try calls.appendSlice(arena, &.{ commands[1][index], again });
+        var replies: [8]fake.Reply = undefined;
+        for (calls.items, 0..) |*call, number| {
+            replies[2 * number] = try guide_answer(arena, "", call[0..1]);
+            replies[2 * number + 1] = .{ .script = .{ .text = "done" } };
+        }
+        var receiver: Harness = undefined;
+        try receiver.start(replies[0 .. calls.items.len * 2], false);
+        defer receiver.close();
+        const native = &receiver.native;
+        native.config.parts.cwd = try project.fixture.dir.realPathFileAlloc(
+            testing.io,
+            "repo",
+            arena,
+        );
+        native.tools = project.catalog.tools();
+        native.gate = project.gate.agent_gate();
+        var output: std.Io.Writer.Allocating = .init(arena);
+        for (calls.items, 0..) |call, number| {
+            try native.agent().prompt(.{ .text = "go" });
+            try pull(native, &output, null);
+            const result = try guide_result(native, call.id);
+            try testing.expectEqual(1, result.parts.len);
+            try testing.expect(result.parts[0] == .text);
+            const preview = result.parts[0].text;
+            if (number == calls.items.len - 2) {
+                errdefer std.debug.print("Worktree creation result:\n{s}\n", .{preview});
+                try testing.expect(std.mem.find(u8, preview, "cannot change to 'absent'") != null);
+                try testing.expect(std.mem.find(u8, preview, "Blocked") == null);
+                try testing.expectEqual(!nested, result.is_error);
+                try testing.expectEqual(1, std.mem.count(u8, preview, EXPECTED_MANUAL_WORKTREE_HINT));
+            } else {
+                try testing.expect(std.mem.find(u8, preview, "[ymir worktree]") == null);
+            }
+            try testing.expect(std.mem.find(u8, preview, "[ymir focus]") == null);
+        }
+        try receiver.finish();
+        const body = receiver.server.bodies.items[(calls.items.len - 2) * 2 + 1];
+        try testing.expect(std.mem.find(u8, body, "[ymir worktree]") != null);
+    }
+}
+
 // reference: src/agent_core/guide_test.odin:183
 // A shell write outside Git counts before the same batch's verification.
 test "guide phase reference: bash outside git" {

@@ -156,6 +156,8 @@ fold_bare: u32 = 0,
 fold_cache_row: ?i64 = null,
 keepwarm: Keepwarm = .{},
 guide: Guide,
+/// The advisory for a manual worktree is sent once per session.
+manual_worktree_noted: bool = false,
 effort: effort_escalate.State,
 fallback_used: bool = false,
 prewalk_used: bool = false,
@@ -3204,7 +3206,12 @@ fn prepare_finished_batch(
         .is_error = slot.result.is_error,
         .nested = slot.result.nested,
     };
-    const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guide_line);
+    const worktree = if (native.manual_worktree_noted) false else try manual_worktree_in(arena, native.config.parts.cwd, slots);
+    const guidance = try notes_module.join(arena, &.{
+        if (worktree) MANUAL_WORKTREE_HINT else "",
+        guide_line,
+    });
+    const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guidance);
     // A result holds text in the form of a ymir notice: the notice heads of the batch's
     // notes get a nonce, and the last result names it.
     var nonce_buffer: [notice_nonce.NONCE_LEN]u8 = undefined;
@@ -3257,7 +3264,42 @@ fn prepare_finished_batch(
         }
         break :changed false;
     };
+    if (worktree) native.manual_worktree_noted = true;
     return .{ .message = .{ .role = .user, .blocks = blocks }, .changed = changed };
+}
+
+const MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefer " ++
+    "worker start (worker_start in codemode), which creates and tracks a managed worktree and " ++
+    "copies configured worktree-include paths. Manual worktrees add placement, status and " ++
+    "cleanup work, plus artifact copying. Use the assigned worker tree. Explicit " ++
+    "user-requested Git operations remain allowed; this is advisory only.";
+
+// Check actual calls, including computed nested arguments, not examples in the script text.
+fn manual_worktree_in(arena: Allocator, cwd: []const u8, slots: []const Slot) Allocator.Error!bool {
+    for (slots) |slot| {
+        if (!slot.allowed or slot.refused or slot.result.refused) continue;
+        const name = slot.route_name orelse slot.call.name;
+        if (catalog.kind_of(name) == .bash) {
+            if (try adds_worktree(arena, cwd, slot.call.args_json)) return true;
+        }
+        for (slot.result.nested) |call| {
+            if (call.refused or catalog.kind_of(call.name) != .bash) continue;
+            if (try adds_worktree(arena, cwd, call.args_json)) return true;
+        }
+    }
+    return false;
+}
+
+fn adds_worktree(arena: Allocator, cwd: []const u8, args_json: []const u8) Allocator.Error!bool {
+    const Args = @import("../harness/files.zig").Args;
+    const command = Args.parse(arena, args_json).string("command") orelse return false;
+    const parsed = try @import("../policy/bash.zig").parse(arena, command, .{ .cwd = cwd });
+    for (parsed.actions) |action| {
+        if (action.kind != .git) continue;
+        const GitAction = enum { @"worktree.add" };
+        if (std.meta.stringToEnum(GitAction, action.target) == .@"worktree.add") return true;
+    }
+    return false;
 }
 
 /// A failed output publication must not discard a script that already changed state.
