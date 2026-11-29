@@ -5587,7 +5587,7 @@ const BatchFault = struct {
                 if (fixture.failing) |*gpa| gpa.fail_index = gpa.alloc_index;
                 return .{ .text = text };
             },
-            .bash => return .{ .text = "(no output)" },
+            .bash, .powershell => return .{ .text = "(no output)" },
             .read, .write, .grep, .find, .ls => return .{ .text = "" },
         }
     }

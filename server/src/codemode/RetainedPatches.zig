@@ -35,7 +35,7 @@ comptime {
 fn retains(tool: Tool) bool {
     return switch (tool) {
         .edit, .write => true,
-        .read, .bash, .grep, .find, .ls => false,
+        .read, .bash, .powershell, .grep, .find, .ls => false,
     };
 }
 

@@ -469,6 +469,7 @@ pub const SessionCatalog = struct {
     /// and tree-sitter lines of the file types `tooling_block` listed against the probe now.
     pub fn describe(session: *SessionCatalog, options: description.Options) Allocator.Error!void {
         var full = options;
+        full.powershell = session.harness.powershell_version() != null;
         full.lsp = session.covers(.lsp);
         full.tree_sitter = session.covers(.tree_sitter);
         return session.agent_tools.describe(full);
@@ -786,6 +787,7 @@ const AgentTools = struct {
             out.appendAssumeCapacity(switch (kind) {
                 // The edit tool's text and fields follow the pieces the edit reads.
                 .edit => model_tools.edit(outcome.contains(.near), outcome.contains(.staged)),
+                .powershell => schema,
                 else => model_tools.harness(kind),
             });
         }
@@ -835,7 +837,10 @@ const AgentTools = struct {
     ) bool {
         if (mcp.names.is_mcp(name)) return false;
         if (std.mem.startsWith(u8, name, Registry.TOOL_PREFIX)) return false;
-        if (harness_catalog.kind_of(name) != null) return false;
+        if (harness_catalog.kind_of(name)) |kind| {
+            // The active schema below reserves this fallback name only where it exists.
+            if (kind != .powershell) return false;
+        }
         if (@import("../agent/rewind.zig").name_of(name) != null) return false;
         if (std.meta.stringToEnum(OwnTool, name) != null) return false;
         if (std.meta.stringToEnum(model_tools.Extra, name) != null) return false;
@@ -894,8 +899,8 @@ const AgentTools = struct {
         };
         // A direct bash call ends the speculative tests{} run (SpecTests.zig).
         if (harness_catalog.kind_of(call.name)) |kind| switch (kind) {
-            .bash => agent_tools.codemode.spec_discard(arena) catch |err| switch (err) {
-                error.OutOfMemory => return .{ .text = "out of memory", .is_error = true },
+            .bash, .powershell => agent_tools.codemode.spec_discard(arena) catch {
+                return .{ .text = "out of memory", .is_error = true };
             },
             .read, .grep, .find, .ls, .edit, .write => {},
         };
@@ -927,8 +932,10 @@ const AgentTools = struct {
         const kind = harness_catalog.kind_of(call.name) orelse return result;
         const session: *SessionCatalog = @fieldParentPtr("agent_tools", agent_tools);
         switch (kind) {
-            .bash => invalidate_bash_changes(session, arena, result.details) catch |err|
-                std.log.warn("lsp: could not invalidate bash changes: {t}", .{err}),
+            .bash, .powershell => {
+                invalidate_bash_changes(session, arena, result.details) catch |err|
+                    std.log.warn("lsp: could not invalidate bash changes: {t}", .{err});
+            },
             .read => if (!result.is_error and call.mention_source_left == null) {
                 session.check_catalog.read_completed(arena, call.args_json) catch |err|
                     std.log.warn("check: could not clear the format note: {t}", .{err});
@@ -2958,6 +2965,35 @@ test "session catalog: model tool order puts extensions after built-in tools" {
         "read scout codemode check lsp greet plugin__demo__write fetch mcp__notes__list ",
         try schema_names(arena, agent_tools.tools().schemas()),
     );
+}
+
+// no reference test: git grep -in powershell a0301b53d -- src
+test "Windows review: an inactive PowerShell slot leaves the POSIX plugin alias" {
+    const entries: []const Registry.Entry = &.{.{
+        .plugin = "demo",
+        .descriptor = .{ .tool = .{ .id = "powershell", .description = "", .input_schema = "{}" } },
+    }};
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var echo: EchoCatalog = .{ .arena = .init(gpa) };
+    defer echo.arena.deinit();
+    var codemode: AgentTool = .{ .gpa = gpa, .io = testing.io, .catalog = echo.catalog() };
+    defer codemode.deinit();
+    var set: mcp.tools.Set = .{
+        .inner = Tools.none,
+        .schemas = &harness_catalog.SCHEMAS,
+        .entries = &.{},
+        .refused = &.{},
+    };
+    var agent_tools: AgentTools = try .init(gpa, &set, &codemode, null);
+    defer agent_tools.deinit(gpa);
+    try agent_tools.make_schemas(entries);
+    const schemas = agent_tools.tools().schemas();
+    const plugin = schemas[schemas.len - 1];
+    try testing.expectEqualStrings("powershell", plugin.name);
+    try testing.expectEqualStrings("plugin__demo__powershell", plugin.route_name);
+    const active = harness_catalog.schemas_for(.v7);
+    try testing.expect(!AgentTools.can_alias("powershell", entries, active));
 }
 
 /// A host with the demo plugin installed, trusted, enabled and published.

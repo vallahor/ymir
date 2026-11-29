@@ -14,8 +14,9 @@ pub fn of(harness: *Harness) Tools {
 
 const VTABLE: Tools.VTable = .{ .schemas = schemas, .lane = lane, .run = run };
 
-fn schemas(_: *anyopaque) []const types.ToolSchema {
-    return &catalog.SCHEMAS;
+fn schemas(context: *anyopaque) []const types.ToolSchema {
+    const harness: *Harness = @ptrCast(@alignCast(context));
+    return catalog.schemas_for(harness.powershell_version());
 }
 
 fn lane(_: *anyopaque, kind: catalog.Kind) tools_module.Lane {
@@ -43,9 +44,10 @@ fn run(
 ) tools_module.Result {
     const harness: *Harness = @ptrCast(@alignCast(context));
     const kind = catalog.kind_of(call.name) orelse return unknown_tool(arena, call.name);
+    if (!harness.has_tool(kind)) return unknown_tool(arena, call.name);
     // A native tool item shows the command facts or the file patch.
     const structured = switch (kind) {
-        .bash, .write, .edit => true,
+        .bash, .powershell, .write, .edit => true,
         .read, .grep, .find, .ls => false,
     };
     const result = if (call.mention_source_left) |source_left| result: {

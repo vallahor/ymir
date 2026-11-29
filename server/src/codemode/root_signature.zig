@@ -8,7 +8,7 @@ pub fn of(name: []const u8) []const u8 {
     return switch (catalog.CallName.decode(name)) {
         .builtin => |kind| switch (kind) {
             .read, .grep, .find, .ls => HINT,
-            .write, .edit, .bash => "",
+            .write, .edit, .bash, .powershell => "",
         },
         .scout => HINT,
         .mcp, .other => "",

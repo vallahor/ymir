@@ -32,7 +32,7 @@ pub const CallName = union(enum) {
         return switch (name) {
             .builtin => |kind| switch (kind) {
                 .edit, .write => true,
-                .read, .bash, .grep, .find, .ls => false,
+                .read, .bash, .powershell, .grep, .find, .ls => false,
             },
             .scout, .mcp, .other => false,
         };

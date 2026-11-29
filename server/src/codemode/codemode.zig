@@ -718,7 +718,7 @@ const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
     .{ "skill", 21 },        .{ "test_run", 22 },        .{ "git_state", 23 },
     .{ "code_outline", 24 }, .{ "search_index", 25 },    .{ "lesson_store", 26 },
     .{ "proc_stack", 27 },   .{ "worker_look", 28 },     .{ "db_query", 29 },
-    .{ "coord", 30 },        .{ "reload_settings", 31 },
+    .{ "coord", 30 },        .{ "reload_settings", 31 }, .{ "powershell", 3 },
 });
 
 /// The tools a script sees: the listed ones, in SCRIPT_ORDER; a tool with no place there
@@ -3143,7 +3143,7 @@ fn begin_nested(
     try eval.check_stop(ev, 0);
     switch (target) {
         .builtin => |kind| switch (kind) {
-            .bash => try runner.clock.cover(ev.arena, args_json),
+            .bash, .powershell => try runner.clock.cover(ev.arena, args_json),
             .read, .write, .edit, .grep, .find, .ls => {},
         },
         .scout, .mcp, .other => {},
@@ -3231,7 +3231,7 @@ fn outcome_print(
     if (!runner.options.outcome.contains(.pass)) return null;
     if (runner.options.outcome_changed == null) return null;
     const bash = switch (target) {
-        .builtin => |kind| kind == .bash,
+        .builtin => |kind| harness_catalog.lane_of(kind) == .bash,
         .scout, .mcp, .other => false,
     };
     if (!bash) return null;
@@ -5167,7 +5167,7 @@ fn call_args(
                 form.grep_fields = t;
                 form.grep_body = try structured_grep_fields(ev, copy);
             },
-            .bash, .find, .ls, .write, .edit => {},
+            .bash, .powershell, .find, .ls, .write, .edit => {},
         }
     }
     if (scout_json) try value.raw_set_str(&ev.o, ev.arena, copy, "json", value.bool_value(true));
@@ -5381,7 +5381,8 @@ fn start_catalog(
             .parent_call_id = runner.options.parent_call_id,
             .line = line,
             .status = status: {
-                if (harness_catalog.kind_of(name) != .bash) break :status null;
+                const kind = harness_catalog.kind_of(name) orelse break :status null;
+                if (harness_catalog.lane_of(kind) != .bash) break :status null;
                 const observer = runner.options.observer orelse break :status null;
                 const bind = observer.status orelse break :status null;
                 break :status bind(observer.context, runner.arena, runner.observed + 1);
@@ -5527,6 +5528,7 @@ fn give_result(
     const kept: ?recent_text.Tool = switch (target) {
         .builtin => |kind| switch (kind) {
             inline .read, .grep, .bash, .find, .ls => |tag| @field(recent_text.Tool, @tagName(tag)),
+            .powershell => .bash,
             .write, .edit => null,
         },
         .other, .mcp, .scout => null,
