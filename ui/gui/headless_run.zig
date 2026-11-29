@@ -1271,6 +1271,7 @@ const Runner = struct {
             .write_setting => |chosen| return runner.log_setting(chosen),
             .none,
             .worker_read,
+            .more_sessions,
             .create,
             .remove_skill,
             .inject_skill,
@@ -1399,7 +1400,7 @@ const Runner = struct {
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
             // The scripted host, as the server, does not serve `skills/set`.
-            .interrupt, .compact, .trust, .remove_skill, .inject_skill => {},
+            .interrupt, .compact, .trust, .remove_skill, .inject_skill, .more_sessions => {},
             .load_diff => if (runner.project_patch) |bytes| {
                 const limit = ymir_app.diff_view.FILES_MAX;
                 const files = try ymir_client.diff.files(arena, bytes, limit);

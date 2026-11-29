@@ -81,6 +81,8 @@ pub const Intent = union(enum) {
     none,
     /// Open the session at this index of the list.
     open: u32,
+    /// Fetch the next server page of the open project.
+    more_sessions,
     /// Read the selected worker's identity without switching the root subscription.
     worker_read,
     /// Make a session in the project, then open it.
@@ -554,22 +556,50 @@ pub const App = struct {
     /// Replaces the list with one page of `project/sessions`; the cursor stays on the open
     /// session when the page has it.
     pub fn set_sessions(app: *App, summaries: []const wire.SessionSummary) SessionsError!void {
+        try app.store_sessions(summaries, .replace);
+        app.side.next_len = 0;
+        const count = app.session_count();
+        app.selected = if (app.current()) |id| app.find_session(id) orelse 0 else 0;
+        if (app.selected >= count) app.selected = if (count == 0) 0 else count - 1;
+    }
+
+    /// Append older summaries without changing existing rows, selection, or open views.
+    pub fn append_sessions(app: *App, summaries: []const wire.SessionSummary) SessionsError!void {
+        try app.store_sessions(summaries, .append);
+    }
+
+    const SessionWrite = enum { replace, append };
+
+    fn store_sessions(
+        app: *App,
+        summaries: []const wire.SessionSummary,
+        mode: SessionWrite,
+    ) SessionsError!void {
         if (summaries.len > SESSIONS_MAX) return error.TooManySessions;
         var bytes: usize = 0;
+        var count: u32 = 0;
         for (summaries, 0..) |summary, index| {
             if (summary.id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
-            // Each owner can contribute its roster to the sidebar only once.
             for (summaries[0..index]) |before| {
                 if (std.mem.eql(u8, before.id, summary.id)) return error.DuplicateSessionId;
             }
+            // A row may have moved between pages while the list was open.
+            if (mode == .append and app.find_session(summary.id) != null) continue;
+            count += 1;
             bytes += summary.id.len + TITLE_BYTES_MAX;
         }
-        app.sessions.clearRetainingCapacity();
-        app.store.clearRetainingCapacity();
-        try app.sessions.ensureTotalCapacity(app.gpa, summaries.len);
-        try app.store.ensureTotalCapacity(app.gpa, bytes);
+        const existing = if (mode == .append) app.session_count() else 0;
+        const stored = if (mode == .append) app.store.items.len else 0;
+        if (existing + count > SESSIONS_MAX) return error.TooManySessions;
+        try app.sessions.ensureTotalCapacity(app.gpa, existing + count);
+        try app.store.ensureTotalCapacity(app.gpa, stored + bytes);
         errdefer comptime unreachable;
+        if (mode == .replace) {
+            app.sessions.clearRetainingCapacity();
+            app.store.clearRetainingCapacity();
+        }
         for (summaries) |summary| {
+            if (mode == .append and app.find_session(summary.id) != null) continue;
             const id = app.put(summary.id);
             const title = app.put_title(summary.title);
             app.sessions.appendAssumeCapacity(.{
@@ -579,9 +609,6 @@ pub const App = struct {
                 .active_s = sidebar.epoch_seconds(summary.last_active) orelse 0,
             });
         }
-        const count = app.session_count();
-        app.selected = if (app.current()) |id| app.find_session(id) orelse 0 else 0;
-        if (app.selected >= count) app.selected = if (count == 0) 0 else count - 1;
     }
 
     /// Puts a new session with no title first in the list, for a host that does not list its
