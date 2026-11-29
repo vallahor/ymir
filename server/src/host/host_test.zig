@@ -143,10 +143,9 @@ fn sleep_ms(ms: c_int) void {
     _ = c.poll(undefined, 0, ms);
 }
 
-test "host: the wire id is the app's wire id" {
-    // The schema file stays byte-equal to the app's until the extensions join it; the id
-    // changes once then, with this test.
-    try testing.expectEqualStrings("604a29dd20369bf7", &host.wire_id());
+// no reference test: session/export is a Zig wire method (00-phases.md:782)
+test "wire: the session/export schema id" {
+    try testing.expectEqualStrings("e5fcb166026c4685", &host.wire_id());
 }
 
 test "host: handshake, forwarding, an ask, raw fan-out and runner exit through the socket" {
@@ -539,6 +538,7 @@ fn handshake_and_exit(source: ExitSource) !void {
         "{\"seq\":1,\"type\":\"note\",\"session\":\"s_1\",\"data\":{}}}";
     try runner.send(event ++ "\n");
     try testing.expectEqualStrings(event, try client.expect("\"type\":\"note\""));
+    try forward_export(&client, &runner);
 
     // A view client: forbidden names the least level of the method in data.need.
     var viewer: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
@@ -665,6 +665,38 @@ fn forward_rewrite_and_retry(client: *LineIn, runner: *LineIn) !void {
         .{try forwarded_id(next)},
     ));
     _ = try client.expect("\"id\":9,");
+}
+
+// no reference test: session/export is a Zig wire method (00-phases.md:782)
+fn forward_export(client: *LineIn, runner: *LineIn) !void {
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":\"export\",\"method\":\"session/export\"," ++
+        "\"params\":{\"session\":\"s_1\",\"target\":\"stream\"}}\n");
+    const id = try forwarded_id(try runner.expect("\"method\":\"session/export\""));
+    var buffer: [256]u8 = undefined;
+    inline for (.{
+        "{\"text\":\"first\",\"more\":true}",
+        "{\"text\":\"last\",\"more\":false}",
+        "{\"text\":\"late\",\"more\":false}",
+    }, 0..) |result, i| {
+        try runner.send(try std.mem.print(
+            &buffer,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}\n",
+            .{ id, result },
+        ));
+        if (i < 2) try testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"export\",\"result\":" ++ result ++ "}",
+            try client.expect("\"id\":\"export\""),
+        );
+    }
+    // The next line from this runner must be the event, not a late export reply.
+    try runner.send(host.EVENT_PREFIX ++
+        "{\"seq\":2,\"type\":\"note\",\"session\":\"s_1\",\"data\":{}}}\n");
+    for (0..LINES_MAX) |_| {
+        const line = try client.next();
+        try testing.expect(std.mem.find(u8, line, "\"id\":\"export\"") == null);
+        if (std.mem.find(u8, line, "\"type\":\"note\"") != null) return;
+    }
+    return error.NotFound;
 }
 
 /// An open card goes to a drive client that subscribes after it was sent; that client's answer

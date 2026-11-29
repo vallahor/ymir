@@ -827,6 +827,21 @@ pub const SessionCreateParams = struct {
     pub const omit_empty = .{ "project", "root", "settings" };
 };
 
+pub const ExportTarget = enum { stream, file };
+
+pub const SessionExportParams = struct {
+    session: []const u8,
+    target: ExportTarget,
+    path: ?[]const u8 = null,
+};
+
+/// A stream reply has text and more; a file reply has only the written path.
+pub const SessionExportResult = struct {
+    text: ?[]const u8 = null,
+    more: ?bool = null,
+    path: ?[]const u8 = null,
+};
+
 pub const SessionCloseParams = struct {
     session: []const u8,
     /// A busy runner too: its turn is interrupted, its requests cancelled.
@@ -1760,6 +1775,7 @@ pub const method_types = [_]MethodTypes{
     types("project/sessions", ProjectSessionsParams, ProjectSessionsResult),
     types("session/create", SessionCreateParams, SessionIdResult),
     types("session/close", SessionCloseParams, SessionCloseResult),
+    types("session/export", SessionExportParams, SessionExportResult),
     types("turn/start", TurnStartParams, TurnStartResult),
     types("turn/interrupt", TurnInterruptParams, SeqResult),
     types("queue/list", SessionParams, QueueResult),

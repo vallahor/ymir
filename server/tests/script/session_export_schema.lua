@@ -1,0 +1,15 @@
+local schema = json.decode(assert(fs.read("../../../docs/api/schema-v1.json")))
+local method = assert(schema["x-methods"]["session/export"])
+assert(method.from == "client" and method.level == "view")
+local function definition(ref)
+  return assert(schema["$defs"][assert(ref["$ref"]:match("^#/%$defs/(.+)$"))])
+end
+local params = definition(method.params)
+assert(table.concat(params.required, ",") == "session,target")
+assert(table.concat(params.properties.target.enum, ",") == "stream,file")
+assert(params["if"].properties.target.const == "file" and params["then"].required[1] == "path")
+local result = definition(method.result).oneOf
+assert(result[1].properties.text.type == "string" and result[1].properties.more.type == "boolean")
+assert(table.concat(result[1].required, ",") == "text,more")
+assert(result[2].properties.path.type == "string" and result[2].required[1] == "path")
+print("session/export: stream replies or a file path")

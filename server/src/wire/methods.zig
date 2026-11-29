@@ -68,6 +68,7 @@ pub const table = [_]Method{
     entry("project/sessions", .view, .client, .{}, .host),
     entry("session/create", .admin, .client, mutating, .host),
     entry("session/close", .drive, .client, .{}, .host),
+    entry("session/export", .view, .client, .{}, .runner),
     entry("turn/start", .drive, .client, mutating, .runner),
     entry("turn/interrupt", .drive, .client, mutating, .runner),
     entry("queue/list", .view, .client, .{}, .runner),

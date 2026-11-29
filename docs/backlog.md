@@ -39,7 +39,7 @@ Last update: 2026-11-23.
 - **H22 rare gap** (S). A notice skips the hold, but a restart reloads its run as held. If its told mark
   fails, the notice goes only at the next restart.
 - **`run_summary` table** (S). Nothing fills it.
-- **`files/*` methods in schema-v1, and `session/export`**. These wait for a spec update.
+- **`files/*` methods in schema-v1**. These wait for a spec update.
 - **`worker_quota_confirm`** (L). The default is A: leave it as it is.
 - **Masking on the Claude child** (M). The default is A: do as the reference server does. Option B: hide the
   granted secret files from the Claude sandbox, and add `Read(//path)` deny entries.

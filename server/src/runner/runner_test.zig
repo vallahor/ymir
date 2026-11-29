@@ -86,6 +86,114 @@ const Fixture = struct {
     }
 };
 
+const EXPORT_REQUEST = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/export\",\"params\":";
+
+// no reference test: session/export is a Zig wire method (00-phases.md:782)
+test "session/export: wire chunks and file preserve the Markdown and result boundary" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const gpa = testing.allocator;
+    const schema = @import("../store/schema.zig");
+    const store = @import("../store/store.zig");
+    var refusal: store.Refusal = .{};
+    try store.ensure(runner.writer.db, schema.in_place.agent_message, &refusal);
+    var insert = try runner.writer.db.prepare("INSERT INTO agent_message (at, data) VALUES (1, ?)");
+    defer insert.finalize();
+    const fill: [3996]u8 = @splat('k');
+    const kept = fill ++ "edge";
+    const row = "{\"role\":\"toolResult\",\"toolCallId\":\"1\",\"toolName\":\"read\"," ++
+        "\"content\":[{\"type\":\"text\",\"text\":\"" ++ kept ++ "DROP\"}]}";
+    try insert.bind_text(1, row);
+    _ = try insert.step();
+    fixture.out.clearRetainingCapacity();
+    try runner.handle_line(EXPORT_REQUEST ++ "{\"session\":\"s_1\",\"target\":\"stream\"}}");
+    var restored: std.Io.Writer.Allocating = .init(gpa);
+    defer restored.deinit();
+    var lines = std.mem.tokenizeScalar(u8, fixture.out.written(), '\n');
+    var chunks: u32 = 0;
+    var more = true;
+    for (0..1024) |_| {
+        const line = lines.next() orelse break;
+        try testing.expect(more);
+        const Reply = struct { id: u32, result: struct { text: []const u8, more: bool } };
+        const parsed = try std.json.parseFromSlice(Reply, gpa, line, .{
+            .ignore_unknown_fields = true,
+        });
+        defer parsed.deinit();
+        try testing.expectEqual(9, parsed.value.id);
+        try restored.writer.writeAll(parsed.value.result.text);
+        more = parsed.value.result.more;
+        chunks += 1;
+    }
+    try testing.expect(chunks > 1);
+    try testing.expect(!more);
+    const boundary = kept ++ "\n… (4 bytes more)";
+    try testing.expect(std.mem.find(u8, restored.written(), boundary) != null);
+    try testing.expect(std.mem.find(u8, restored.written(), "DROP") == null);
+
+    fixture.out.clearRetainingCapacity();
+    try runner.handle_line(EXPORT_REQUEST ++
+        "{\"session\":\"s_1\",\"target\":\"file\",\"path\":\"export.md\"}}");
+    const FileReply = struct { id: u32, result: struct { path: []const u8 } };
+    const parsed = try std.json.parseFromSlice(FileReply, gpa, fixture.out.written(), .{
+        .ignore_unknown_fields = true,
+    });
+    defer parsed.deinit();
+    const expected = try std.fs.path.join(gpa, &.{ fixture.root, "export.md" });
+    defer gpa.free(expected);
+    try testing.expectEqualStrings(expected, parsed.value.result.path);
+    const bytes = try fixture.tmp.dir.readFileAlloc(testing.io, "export.md", gpa, .limited(8192));
+    defer gpa.free(bytes);
+    try testing.expectEqualStrings(restored.written(), bytes);
+}
+
+// no reference test: session/export is a Zig wire method (00-phases.md:782)
+test "session/export: wire refuses denied paths and reports bad parameters" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const gpa = testing.allocator;
+    const policy = try Policy.load(gpa, &.{"{\"rules\":[{\"deny\":\"file.write denied.md\"}]}"}, .{
+        .project = fixture.root,
+        .workspace = fixture.root,
+    });
+    var gate: PolicyGate = .init(gpa, testing.io, policy, .main, fixture.clock.clock());
+    defer gate.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    runner.gate = gate.user_gate();
+    const cases = .{
+        .{
+            "{\"session\":\"s_1\",\"target\":\"file\",\"path\":\"denied.md\"}}",
+            "forbidden",
+            "deny file.write denied.md",
+        },
+        .{
+            "{\"session\":\"s_2\",\"target\":\"stream\"}}",
+            "not_found",
+            "not this runner's session",
+        },
+        .{ "{\"session\":\"s_1\",\"target\":\"else\"}}", "invalid_params", "target" },
+        .{ "{\"session\":\"s_1\",\"target\":\"file\"}}", "invalid_params", "path" },
+    };
+    inline for (cases) |case| {
+        fixture.out.clearRetainingCapacity();
+        try runner.handle_line(EXPORT_REQUEST ++ case[0]);
+        const Reply = struct {
+            @"error": struct { message: []const u8, data: struct { kind: []const u8 } },
+        };
+        const parsed = try std.json.parseFromSlice(Reply, gpa, fixture.out.written(), .{
+            .ignore_unknown_fields = true,
+        });
+        defer parsed.deinit();
+        try testing.expectEqualStrings(case[1], parsed.value.@"error".data.kind);
+        try testing.expect(std.mem.find(u8, parsed.value.@"error".message, case[2]) != null);
+    }
+    const denied_file = fixture.tmp.dir.access(testing.io, "denied.md", .{});
+    try testing.expectError(error.FileNotFound, denied_file);
+}
+
 fn run_turn(runner: *Runner) !void {
     var steps: u32 = 0;
     while (runner.wants_step()) : (steps += 1) {
