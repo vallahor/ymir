@@ -9,5 +9,3 @@ usage: ymir-server --version
                                                               (a worker's runner, started by the host's scheduler)
        ymir-server --trust DIR [command...]                    (trusts for this process only)
        ymir-server --trust-save DIR [command...]               (saves trust in the trust store)
-       ymir-server --probe provider/model [--thinking LEVEL] [--pause SECS] [--repeat]
-                                                              (the prompt-cache probe, tools/cache_probe.sh)

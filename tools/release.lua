@@ -8,7 +8,9 @@
 -- the Linux target that --target names, with ReleaseFast
 -- (`zig build --prefix OUT/stage`), then makes OUT/ymir-VERSION-OS-ARCH with:
 --   ymir-server, ymir-tui          the binaries (no ymir-tui on Windows yet)
---   ymir                           with --gui: the GUI; licenses/ then also holds the licences of SDL,
+--   ymir                           the print client on POSIX;
+--                                  with --gui: the GUI and its print mode.
+--                                  With --gui, licenses/ also holds the licences of SDL,
 --                                  stb_truetype and the two fonts
 --   libfff_c.*, libfff_c-LICENSE   fff 0.11.0, the file search library the server loads beside its binary, and
 --                                  its MIT licence
@@ -25,13 +27,13 @@
 --              licence entry or a reason for each dependency); builds and writes nothing.
 --              `zig build release_dry` runs it.
 --   --debug    builds Debug instead of ReleaseFast: a check of this script, never a release.
---   --gui      also builds ymir, the GUI (-Dgui), and ships it with its licences in licenses/.
+--   --gui      builds the GUI variant of ymir (-Dgui) and ships its licences in licenses/.
 --   --zig      the zig binary (default: zig on PATH).
 --   --version  the version (default from git: the tag vX.Y.Z at HEAD, else 0.0.0-dev+COMMIT; +dirty or .dirty
 --              when the tree has changes).
 --   --out      the output folder (default zig-out/release). The script replaces OUT/ymir-VERSION-OS-ARCH.
 --   --fff      the fff library to ship (default: the YMIR_FFF_LIB variable). --no-fff ships none.
---   --repo     the GitHub repository whose releases `ymir-server update --check` reads (-Drelease_repo).
+--   --repo     repository for `ymir-server update --check` (default vallahor/ymir).
 --   --jobs N   passes -jN to zig build.
 --   --target   aarch64-linux or x86_64-linux: the Linux release, also from another system.
 --              A Linux release, also one for the host, links glibc 2.29 (LINUX_TARGETS), not the
@@ -352,7 +354,8 @@ if opts.gui then
   build[#build + 1] = "gui"
   build[#build + 1] = "-Dgui"
 end
-if opts.repo then build[#build + 1] = "-Drelease_repo=" .. opts.repo end
+local repo = opts.repo or "vallahor/ymir"
+build[#build + 1] = "-Drelease_repo=" .. repo
 if opts.jobs then build[#build + 1] = "-j" .. opts.jobs end
 if zig_target then build[#build + 1] = "-Dtarget=" .. zig_target end
 
@@ -361,7 +364,7 @@ local files = {}
 local function add(dest, src, kind) files[#files + 1] = { dest = dest, src = src, kind = kind } end
 add("ymir-server" .. exe, path.join(stage, "bin", "ymir-server" .. exe), "built")
 if not windows then add("ymir-tui", path.join(stage, "bin", "ymir-tui"), "built") end
-if opts.gui then
+if not windows or opts.gui then
   add("ymir" .. exe, path.join(stage, "bin", "ymir" .. exe), "built")
 end
 if not opts["no-fff"] then

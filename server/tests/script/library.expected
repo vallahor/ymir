@@ -1,17 +1,25 @@
 arg library.lua
 version true true 0 true true
+help 0 true true
+short help 0 true true
+main usage 2 true true
+main usage 2 true true
+main usage 2 true true
+main usage 2 true true
+main usage 2 true true
+synopsis 14 true
 usage true false 2 true
 exit false 3 before exit
 
 missing false false nil string
-argv false library.lua:14: bad argument #1 to 'run' (argv is empty)
+argv false library.lua:42: bad argument #1 to 'run' (argv is empty)
 stdin true one
 two
 
 env true set 7
 
-stdin max false library.lua:20: bad argument #2 to 'run' (stdin is over 16384 bytes)
-env name false library.lua:21: bad argument #2 to 'run' (env name "A=B" is empty or holds "=" or a zero byte)
+stdin max false library.lua:48: bad argument #2 to 'run' (stdin is over 16384 bytes)
+env name false library.lua:49: bad argument #2 to 'run' (env name "A=B" is empty or holds "=" or a zero byte)
 sqlite 1 i,f,t,n 1 2.5 a nil
 sqlite missing nil library_none.db: CantOpen
 sqlite bad :memory:: near "SELEC": syntax error (Sqlite)

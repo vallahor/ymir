@@ -6,10 +6,10 @@
 -- On Linux, set YMIR_SMOKE_WIRE=1 and YMIR_SMOKE_ROOT to a fresh /tmp/yh.XXXXXXXX path
 -- to run the wire smoke without a TUI. Use a throwaway container for its private state.
 --
--- BIN is the ymir-server binary under test; TUI is the ymir-tui binary and GUI the ymir binary (default: next to
--- BIN; `zig build gui -Dgui` installs ymir, the default install does not: with no ymir the GUI checks skip). The
--- script requires a fresh private directory and makes a separate Git project in it. The project
--- starts with Python files, no .ymir and no AGENTS.md. The script
+-- BIN is ymir-server; TUI is ymir-tui and GUI is ymir (both default to binaries next to BIN).
+-- With a print-only ymir, the window checks skip. The script makes private Git and non-Git
+-- projects with Python files, no .ymir and no AGENTS.md. The fake provider has no prices;
+-- the one-shot Zig tests cover exit 3 (cost cap). The script
 -- starts `BIN fake-provider` and a host with a private HOME and state folder, and drives one-shot runs of
 -- `TUI -p` against them. Nothing of the user's ~/.ymir is read or written: the host and the client start with a
 -- clean environment (`env -i`), so no YMIR_* variable of the caller reaches them.
@@ -394,11 +394,15 @@ local function tool_output(stdout)
   return #lines == 0 and "no tool item" or table.concat(lines, "\n")
 end
 
-local function tui_run(vars, args)
-  local argv = { tui }
+local function client_run(binary, vars, args, cwd)
+  local argv = { binary }
   for _, a in ipairs(args) do argv[#argv + 1] = a end
-  guard(project, vars, project)
-  return proc.run(clean(argv, vars), { cwd = project, timeout = RUN_SECONDS })
+  guard(project, vars, cwd)
+  return proc.run(clean(argv, vars), { cwd = cwd, timeout = RUN_SECONDS })
+end
+
+local function tui_run(vars, args)
+  return client_run(tui, vars, args, project)
 end
 
 local function exit_of(r)
@@ -501,6 +505,9 @@ local function gui_runs(vars)
   for name, value in pairs(vars) do gui_vars[name] = value end
   guard(project, gui_vars, project)
   local usage = proc.run(clean({ gui, "--frames", "0" }, gui_vars), { cwd = project, timeout = RUN_SECONDS })
+  if usage.exit == 2 and usage.stderr:match("^usage: ymir %-p PROMPT") then
+    return skip("gui", "ymir is the print-only client")
+  end
   check("gui: --frames 0 exits 2", usage.exit == 2, "exit " .. exit_of(usage))
   for _, run in ipairs({
     { name = "the gallery", args = { "--gallery", "--frames", "3" } },
@@ -543,6 +550,26 @@ local function body()
     if fs.exists(path.join(project, name)) then marks[#marks + 1] = name end
   end
   check("project: private Git repo, no .ymir, no AGENTS.md", #marks == 0, table.concat(marks, " "))
+
+  local plain = mkdir(path.join(root, "plain"))
+  guard(nil, vars, plain)
+  for name, content in pairs(FILES) do assert(fs.write(path.join(plain, name), content)) end
+  local plain_clean = true
+  for _, name in ipairs({ ".git", ".ymir", "AGENTS.md" }) do
+    plain_clean = plain_clean and not fs.exists(path.join(plain, name))
+  end
+  check("project: non-Git copy, no .git, no .ymir, no AGENTS.md", plain_clean,
+    "unexpected project marker")
+
+  local version = client_run(bin, vars, { "--version" }, plain)
+  check("server: version is one stdout line", version.exit == 0 and version.stderr == ""
+    and version.stdout:match("^ymir%-server %S+ build %S+\n$"), version.stdout .. version.stderr)
+  local help = client_run(bin, vars, { "--help" }, plain)
+  check("server: help exits 0 on stdout", help.exit == 0 and help.stderr == ""
+    and help.stdout:match("^usage: ymir%-server "), help.stdout .. help.stderr)
+  local bad = client_run(bin, vars, {}, plain)
+  check("server: no argv exits 2 on stderr", bad.exit == 2 and bad.stdout == ""
+    and bad.stderr == help.stdout, bad.stdout .. bad.stderr)
 
   local usage = tui_run(vars, { "-p" })
   check("usage: -p without a prompt exits 2", usage.exit == 2, "exit " .. exit_of(usage))
@@ -592,6 +619,72 @@ local function body()
   check("answer: the result object", why == nil, why)
   print(("run: prompt to result %.0f ms"):format(ms))
 
+  local print_vars = { SDL_VIDEODRIVER = "dummy" }
+  for name, value in pairs(vars) do print_vars[name] = value end
+  local function print_run(args, cwd)
+    return client_run(gui, print_vars, args, cwd)
+  end
+  if not fs.exists(gui) then
+    check("print client: installed beside ymir-server", false, "no ymir at " .. gui)
+  else
+    for _, case in ipairs({
+      { args = { "-p" }, why = "a flag without its value" },
+      { args = { "-p", "x", "--output-format", "yaml" },
+        why = "--output-format is text, json or stream-json" },
+    }) do
+      local refused = print_run(case.args, plain)
+      local prefix = "ymir -p: " .. case.why .. "\nusage: ymir -p PROMPT"
+      check("print usage: " .. case.why, refused.exit == 2 and refused.stdout == ""
+        and refused.stderr:sub(1, #prefix) == prefix, refused.stderr)
+    end
+    local print_help = print_run({ "-p", "x", "-h" }, plain)
+    local tui_help = tui_run(vars, { "-p", "x", "-h" })
+    check("print help: matches ymir-tui", print_help.exit == 0 and print_help.stderr == ""
+      and print_help.stdout:match("^usage: ymir %-p PROMPT")
+      and print_help.stdout == tui_help.stdout, print_help.stdout .. print_help.stderr)
+
+    for _, sample in ipairs({
+      { name = "non-Git ymir", binary = gui, cwd = plain },
+      { name = "Git ymir", binary = gui, cwd = project },
+      { name = "Git ymir-tui", binary = tui, cwd = project },
+    }) do
+      for _, format in ipairs({ "text", "json", "stream-json" }) do
+        -- The fake tool edits an exact line. Give each run the same input bytes.
+        guard(project, print_vars, sample.cwd)
+        local greeting = path.join(sample.cwd, "greet.py")
+        assert(fs.write(greeting, FILES["greet.py"]))
+        local run = client_run(sample.binary, print_vars,
+          { "-p", prompt, "--mode", "auto", "--output-format", format, sample.cwd }, sample.cwd)
+        local label = sample.name .. ": " .. format
+        check(label .. " exits 0", run.exit == 0, "exit " .. exit_of(run) .. " " .. run.stderr)
+        local changed = fs.read(greeting) or ""
+        check(label .. " edits greet.py", changed:find("GREETING = 'hello, smoke'", 1, true),
+          changed)
+        if format == "text" then
+          check(label .. " prints the answer", run.stdout:find("SMOKE-END", 1, true), run.stdout)
+        else
+          local valid = true
+          local last
+          local count = 0
+          for line in run.stdout:gmatch("[^\n]+") do
+            local decoded, value = pcall(json.decode, line)
+            valid = valid and decoded and type(value) == "table"
+            last = value
+            count = count + 1
+          end
+          local reply = result_of(run.stdout)
+          check(label .. " ends with a completed result", valid and reply
+            and last.type == "result" and reply.status == "completed" and reply.is_error == false
+            and reply.result == ANSWER and (format ~= "json" or count == 1), run.stdout:sub(-400))
+          if format == "stream-json" then
+            check(label .. " has tool output", run.stdout:find("READ-OK", 1, true)
+              and run.stdout:find("BASH-42", 1, true), tool_output(run.stdout))
+          end
+        end
+      end
+    end
+  end
+
   -- Keep the same host and provider address, but give the TUI a direct read call.
   fake:kill()
   local read_argv = { bin, "fake-provider", "--port", digits, "--tool", "greet.py",
@@ -618,13 +711,26 @@ local function body()
   check("failed turn: an error result", why == nil, why)
   if failure then print("failed turn: " .. tostring(failure.error):sub(1, 200)) end
 
-  local added = {}
-  for _, name in ipairs(assert(fs.list(project))) do
-    local known = false
-    for _, e in ipairs(entries) do known = known or e == name end
-    if not known then added[#added + 1] = name end
+  if fs.exists(gui) then
+    local stopped = print_run({ "-p", "say hi", "--output-format", "json", plain }, plain)
+    local reply = result_of(stopped.stdout)
+    check("non-Git ymir: provider gone exits 1 with an error result", stopped.exit == 1
+      and reply and reply.is_error == true and type(reply.error) == "string" and reply.error ~= "",
+      "exit " .. exit_of(stopped) .. " " .. stopped.stdout)
   end
-  print("note: the runs added to the project: " .. (#added == 0 and "nothing" or table.concat(added, " ")))
+
+  local function note_added(cwd, initial, label)
+    local added = {}
+    for _, name in ipairs(assert(fs.list(cwd))) do
+      if not initial[name] then added[#added + 1] = name end
+    end
+    print("note: the runs added to the " .. label .. " project: "
+      .. (#added == 0 and "nothing" or table.concat(added, " ")))
+  end
+  local git_entries = {}
+  for _, name in ipairs(entries) do git_entries[name] = true end
+  note_added(project, git_entries, "Git")
+  note_added(plain, FILES, "non-Git")
 end
 
 local ok, err = pcall(body)

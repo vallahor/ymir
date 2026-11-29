@@ -4,7 +4,35 @@ print("arg", arg[0])
 
 -- proc.run: a program that ran, a program that failed, a program that did not start
 local r = proc.run({ bin, "--version" })
-print("version", r.started, r.ok, r.exit, r.stdout:match("^ymir%-server ") ~= nil, r.stdout:match("\nsqlite_version %d+%.%d+%.%d+\n") ~= nil)
+print("version", r.started, r.ok, r.exit,
+    r.stdout:match("^ymir%-server %S+ build %S+\n$") ~= nil, r.stderr == "")
+-- no reference test: git grep -nE 'dispatch|USAGE|--version' a0301b53d -- src/server_main
+local help = proc.run({ bin, "--help" })
+local short = proc.run({ bin, "-h" })
+print("help", help.exit, help.stderr == "",
+    help.stdout:match("^usage: ymir%-server %-%-version\n") ~= nil)
+print("short help", short.exit, short.stderr == "", short.stdout == help.stdout)
+for _, argv in ipairs({ { bin, "--version", "extra" }, { bin, "--help", "x" },
+    { bin, "-h", "x" }, { bin }, { bin, "nosuch" } }) do
+    local bad = proc.run(argv)
+    print("main usage", bad.exit, bad.stdout == "", bad.stderr == help.stdout)
+end
+-- Exercise each advertised command with bounded argv that cannot start a service.
+local probes = {
+    script = { "--help" }, ["fake-provider"] = { "--help" },
+    ["provider-check"] = { "--help" }, ["plugin-check"] = { "--help" },
+    plugin = { "--help" }, mcp = { "--help" }, ["--run"] = { "--help" },
+    ["--host"] = { "--help" }, ["net-relay"] = { "--help" }, update = { "--help" },
+    ["--trust"] = {}, ["--trust-save"] = {}, ["--version"] = {}, ["-p"] = { "x", "-h" },
+}
+local listed = 0
+for word in help.stdout:gmatch("ymir%-server (%S+)") do
+    local suffix = assert(probes[word], "unexpected synopsis row: " .. word)
+    local call = proc.run({ bin, word, table.unpack(suffix) })
+    assert(call.started and call.stderr ~= help.stdout, "unreachable synopsis row: " .. word)
+    listed = listed + 1
+end
+print("synopsis", listed, help.stdout:find("--probe", 1, true) == nil)
 r = proc.run({ bin, "script" })
 print("usage", r.started, r.ok, r.exit, r.stderr:match("^usage:") ~= nil)
 r = proc.run({ bin, "script", "exit_code.lua" })

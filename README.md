@@ -15,7 +15,7 @@ events ([docs/wire.md](docs/wire.md)). The sessions, plans and settings stay on 
 - **Prompt cache.** The request layout keeps the provider's cached prefix, so a long session costs less.
 - **Plugins and MCP.** Native plugins use a C ABI; Lua plugins run on the same evaluator as codemode. MCP servers
   add tools.
-- **One-shot use.** `ymir-tui -p PROMPT` runs one prompt with no screen, for scripts and CI.
+- **One-shot use.** `ymir -p PROMPT` runs one prompt with no screen, for scripts and CI. `ymir-tui -p` runs the same client.
 
 ## Install
 
@@ -27,7 +27,7 @@ macOS and Linux, from a release folder:
 ```
 cd ymir-VERSION-OS-ARCH
 shasum -a 256 -c SHA256SUMS      # Linux: sha256sum -c SHA256SUMS
-cp ymir-server ymir-tui libfff_c.* ~/.local/bin/
+cp ymir-server ymir ymir-tui libfff_c.* ~/.local/bin/
 ```
 
 Windows: the host does not run on Windows yet, and the release has no `ymir-tui` for Windows. `ymir-server script`
@@ -47,7 +47,7 @@ Set the key of one provider, then run one prompt:
 
 ```
 export ANTHROPIC_API_KEY=...
-ymir-tui -p "List the files of this project" --model anthropic/MODEL
+ymir -p "List the files of this project" --model anthropic/MODEL
 ```
 
 Without `-p`, `ymir-tui` opens the screen with the sessions of the current folder's project. The client starts the
@@ -113,7 +113,7 @@ The plugin API and a complete example: [docs/plugins.md](docs/plugins.md).
 
 ## Scripts and CI
 
-`ymir-tui -p PROMPT [--output-format text|json|stream-json] [--mode MODE] [--model PROVIDER/ID] [--max-cost USD] [dir]`
+`ymir -p PROMPT [--output-format text|json|stream-json] [--mode MODE] [--model PROVIDER/ID] [--max-cost USD] [dir]`
 
 | Exit code | Meaning |
 |---|---|
