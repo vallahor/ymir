@@ -199,7 +199,11 @@ pub fn start(
         return;
     }
     if (options.stdio != null) {
-        if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
+        if (Os.start(self, options)) |failure| {
+            self.end = .{ .failed_start = failure };
+        } else if (!IS_WINDOWS) {
+            if (Os.watch_stdio(self)) |failure| self.end = .{ .failed_start = failure };
+        }
         return;
     }
     self.stdout.data.ensureTotalCapacityPrecise(gpa, options.capture_max) catch {
@@ -211,6 +215,49 @@ pub fn start(
         return;
     };
     if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
+}
+
+/// Starts a POSIX child with caller-owned streams, without touching the event loop.
+/// The caller owns the wait right on success and must give it to `adopt_stdio`.
+pub fn spawn_stdio(gpa: std.mem.Allocator, options: Options) ?std.c.pid_t {
+    if (IS_WINDOWS) return null;
+    assert(options.stdio != null);
+    assert(options.stdin.len == 0);
+    assert(!options.stdout_flow);
+    if (options.argv.len == 0 or options.argv.len > ARGV_MAX or options.env.len > ENV_MAX)
+        return null;
+    var child: Child = .{
+        .gpa = gpa,
+        .loop = undefined,
+        .token_base = undefined,
+        .stdout = .{ .max = 0 },
+        .stderr = .{ .max = 0 },
+    };
+    if (Os.start(&child, options) != null) return null;
+    return child.os.pid;
+}
+
+/// Takes the wait right from `spawn_stdio` on the loop thread. A failed watch kills and
+/// reaps the child and sets `end` just as `start` does.
+pub fn adopt_stdio(
+    self: *Child,
+    gpa: std.mem.Allocator,
+    loop: *Loop,
+    token_base: Token,
+    pid: std.c.pid_t,
+) void {
+    if (IS_WINDOWS) unreachable;
+    assert(pid > 0);
+    assert(token_base + TOKEN_SPAN - 1 <= Loop.TOKEN_MAX);
+    self.* = .{
+        .gpa = gpa,
+        .loop = loop,
+        .token_base = token_base,
+        .stdout = .{ .max = 0 },
+        .stderr = .{ .max = 0 },
+        .os = .{ .pid = pid, .reaped = false },
+    };
+    if (Os.watch_stdio(self)) |failure| self.end = .{ .failed_start = failure };
 }
 
 /// A POSIX shell with caller-owned streams can move its group to the run at exit.

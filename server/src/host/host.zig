@@ -116,6 +116,7 @@ pub const Kind = enum(u5) {
     /// A worker delete selection; the slot is the project.
     worker_delete,
     model_catalog,
+    runner_launch,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -150,7 +151,6 @@ pub const Exit = struct { code: i64, signal: i64 };
 
 pub const StartRequest = struct {
     gpa: std.mem.Allocator,
-    loop: *Loop,
     root: []const u8,
     session: []const u8,
     invocation_root: ?[]const u8 = null,
@@ -158,17 +158,13 @@ pub const StartRequest = struct {
     backend: ?Backend,
     /// A new session's working folder below the root; empty: the root.
     cwd: []const u8,
-    /// The runner slot's process. A starter that starts a process starts it here, with
-    /// `token_base`, so its exit reaches the host.
-    child: *process.Child,
-    token_base: Token,
 };
 
 pub const Started = struct {
     /// The host's end of the runner's standard input and output: non-blocking, close-on-exec.
     fd: Fd,
-    /// `child` holds a started process.
-    process: bool,
+    /// A wait right that the host takes when it attaches the child to its loop.
+    pid: ?std.c.pid_t = null,
 };
 
 /// Starts runners. Production starts `ymir-server --run`; tests pass a starter of their own.
@@ -177,6 +173,7 @@ pub const Starter = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
+        /// Runs on the launch task; the context must stay valid until host shutdown.
         /// Null: the runner did not start (nothing is left to clean).
         start: *const fn (context: *anyopaque, request: StartRequest) ?Started,
         /// How the runner of `session` ended, for a runner without a process; null: not known.
@@ -304,6 +301,8 @@ pub const Host = struct {
     listener: ?Fd = null,
     clients: []Client = &.{},
     runners: []runners.Runner = &.{},
+    launch_queue: std.Deque(u32) = .empty,
+    launch_active: bool = false,
     next_client_id: u64 = 0,
     id: [18]u8 = undefined,
     wire: [16]u8 = undefined,
@@ -517,6 +516,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         if (entry.state == .live) runners.gone(&h, @intCast(slot), "the host stopped", false);
     }
     work.cancel_all(&h);
+    runners.submit_launches(&h);
     const deadline = loop.now_ns() +| CLOSE_DEADLINE_NS;
     var rounds: u32 = 0;
     while (runners.any_process(&h) and rounds < 10_000) : (rounds += 1) {
@@ -525,12 +525,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         const ready_events = loop.wait(&events, deadline - now) catch break;
         for (ready_events) |ev| dispatch(&h, ev);
     }
-    runners.release_all(&h);
     work.wait_all(&h) catch |err| {
         // A pool task can still use the host's storage: no teardown may free it.
         std.log.err("host: the pool did not stop in time: {t}", .{err});
         std.process.exit(1);
     };
+    runners.release_all(&h);
     clean_stop = !h.failed;
     return if (h.failed) 1 else 0;
 }
@@ -680,6 +680,7 @@ fn recover_worker_roots(h: *Host) void {
 }
 
 fn host_free(h: *Host) void {
+    h.launch_queue.deinit(h.gpa);
     var calls = h.calls.valueIterator();
     while (calls.next()) |call| call_free(h, call.*);
     h.calls.deinit(h.gpa);
@@ -1067,6 +1068,7 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         reply_error(h, ref, id, .method_not_found, method);
         return;
     };
+    if (runners.launching(h, session)) |slot| return runners.backlog_add(h, slot, ref, line);
     if (index) |known_index| switch (known_index) {
         .@"model/list" => if (session.len == 0) {
             const project_index = project_settings.project_index(h, params, known) orelse
@@ -1109,6 +1111,7 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
     }
     if (!runner.ready) {
         runners.backlog_add(h, slot, ref, line);
+        runners.submit_launches(h);
         return;
     }
     runners.forward(h, ref, slot, id, method, params);
@@ -1476,7 +1479,7 @@ fn usage_project_matches(h: *Host, project_index: u32, params: []const Member, k
 fn runner_for_request(h: *Host, session: []const u8, params: []const Member, known: ?u32) ?u32 {
     if (runners.runner_of(h, session)) |slot| return slot;
     const index = session_project(h, session, params, known) orelse return null;
-    return runners.runner_for(h, index, session, null, "");
+    return runners.runner_for(h, index, session, null, "", .request);
 }
 
 /// params.cwd when it is a folder below root: the session's working folder; empty: the root.
@@ -1656,28 +1659,39 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
             );
             break :grant null;
         } else null;
-        const slot = runners.start_session(
-            h,
-            @intCast(index),
-            session,
-            backend,
-            cwd,
-            grant,
-        ) orelse {
-            reply_error(h, ref, id, .internal, "the session runner did not start");
-            return;
+        const create: runners.AfterLaunch.Create = .{
+            .client = ref,
+            .id = id,
+            .title = title,
+            .leased = explicit != null,
         };
-        if (explicit != null) h.runners[slot].lease = ref;
-        session_index.created(
-            h,
-            @intCast(index),
-            .{ .id = session, .backend = backend, .title = title, .at_ms = h.now_ms() },
-        );
-        if (title.len > 0) runners.send_title(h, slot, title);
-        reply_session(h, ref, id, session);
+        _ = runners.start_session(h, @intCast(index), session, backend, cwd, grant, .{
+            .create = create,
+        }) orelse return finish_create(h, create, backend, null);
+        runners.submit_launches(h);
         return;
     }
     reply_error(h, ref, id, .not_found, "no such project");
+}
+
+pub fn finish_create(
+    h: *Host,
+    create: runners.AfterLaunch.Create,
+    backend: ?Backend,
+    slot: ?u32,
+) void {
+    const runner_slot = slot orelse
+        return reply_error(h, create.client, create.id, .internal, runners.START_FAILED);
+    const runner = &h.runners[runner_slot];
+    if (create.leased) runner.lease = create.client;
+    session_index.created(h, runner.project, .{
+        .id = runner.session,
+        .backend = backend,
+        .title = create.title,
+        .at_ms = h.now_ms(),
+    });
+    if (create.title.len > 0) runners.send_title(h, runner_slot, create.title);
+    reply_session(h, create.client, create.id, runner.session);
 }
 
 /// workers/start {session, task, plan?, step?, model?}: a run of the session's project that the
@@ -1787,7 +1801,7 @@ const GuardStarter = struct {
         self.starts += 1;
         self.granted = request.invocation_root != null;
         self.peer = pair[1];
-        return .{ .fd = pair[0], .process = false };
+        return .{ .fd = pair[0] };
     }
 };
 
@@ -1873,6 +1887,8 @@ test "workspace trust: the create guard: forbidden for a client that may not gra
 
     // The same request from a client that may grant starts a runner with the grant.
     create_session(&h, h.client_ref(1), "2", params, null);
+    pool.stop();
+    work.on_pool(&h);
     try std.testing.expect(std.mem.find(u8, clients[1].outbox.pending(), "\"session\":") != null);
     try std.testing.expectEqual(1, starter.starts);
     try std.testing.expect(starter.granted);

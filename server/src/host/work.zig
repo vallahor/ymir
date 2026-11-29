@@ -372,7 +372,8 @@ pub fn on_pool(h: *Host) void {
             const d = host.decode(token);
             switch (d.kind) {
                 .snapshot_job => if (d.slot < SNAPSHOT_JOBS) snapshot_done(h, &h.jobs[d.slot]),
-                .fork_job => if (d.slot < FORK_JOBS) fork_done(h, &h.forks[d.slot]),
+                .fork_job => if (d.slot < FORK_JOBS) fork_done(h, d.slot),
+                .runner_launch => runners.launch_done(h, d.slot, d.gen),
                 .worker_prep => host.workers.prepared(h, d.slot, token),
                 .worker_clean => host.workers.cleaned(h, d.slot, token),
                 .worker_delete => host.workers.delete_ready(h, d.slot),
@@ -640,11 +641,13 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
     };
 }
 
-fn fork_done(h: *Host, job: *ForkJob) void {
-    defer {
-        h.gpa.free(job.buffer);
-        job.* = .{};
-    }
+fn free_fork(h: *Host, job: *ForkJob) void {
+    h.gpa.free(job.buffer);
+    job.* = .{};
+}
+
+fn fork_done(h: *Host, index: u32) void {
+    const job = &h.forks[index];
     const live = !h.stopping and h.client(job.client) != null;
     switch (job.outcome.?) {
         .written => {},
@@ -655,10 +658,35 @@ fn fork_done(h: *Host, job: *ForkJob) void {
             std.log.debug("host: the fork {s} was not written: {t}", .{ job.session, err });
             if (live)
                 host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
+            free_fork(h, job);
             return;
         },
     }
-    // An end or a newer ask while the oracle was written: its generation is stale.
+    if (fork_launch_allowed(h, index)) {
+        if (runners.runner_of(h, job.session)) |slot| return fork_launched(h, index, slot);
+        if (runners.launching(h, job.session)) |slot|
+            return runners.join_fork_launch(h, slot, index);
+        const after: runners.AfterLaunch = .{ .fork = index };
+        if (runners.runner_for(h, job.project, job.session, null, job.cwd, after)) |_| {
+            runners.submit_launches(h);
+            return;
+        }
+    }
+    fork_launched(h, index, null);
+}
+
+/// The requester and the oracle generation must still be current when the child starts.
+pub fn fork_launch_allowed(h: *Host, index: u32) bool {
+    const job = &h.forks[index];
+    if (h.stopping or h.client(job.client) == null) return false;
+    return job.side != .oracle or runners.oracle_wanted(h, job.parent, job.generation);
+}
+
+pub fn fork_launched(h: *Host, index: u32, started: ?u32) void {
+    const job = &h.forks[index];
+    defer free_fork(h, job);
+    const live = !h.stopping and h.client(job.client) != null;
+    // An end or newer ask during either job makes this oracle generation stale.
     if (job.side == .oracle and !runners.oracle_wanted(h, job.parent, job.generation)) {
         drop_dir(h.io, job.dir);
         if (live) host.reply_error(
@@ -670,14 +698,11 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         );
         return;
     }
-    const slot = (if (live)
-        runners.runner_for(h, job.project, job.session, null, job.cwd)
-    else
-        null) orelse {
+    const slot = started orelse {
         // No id went out: nobody can open it.
         drop_dir(h.io, job.dir);
         if (live)
-            host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
+            host.reply_error(h, job.client, job.id, .internal, runners.START_FAILED);
         return;
     };
     const title: ?[]const u8 = if (job.title.len > 0) job.title else null;
@@ -1542,7 +1567,7 @@ test "host work: a fork whose folder already exists fails and keeps the folder a
         };
         fork_run(job);
         try testing.expectEqual(ForkOutcome{ .failed = case.err }, job.outcome.?);
-        fork_done(&t.h, job);
+        fork_done(&t.h, 0);
         var buffer: [16]u8 = undefined;
         try testing.expectEqualStrings("theirs", try tmp.dir.readFile(io, case.file, &buffer));
     }
@@ -1629,7 +1654,7 @@ test "host work: a fork that the stop interrupted mid-statement leaves no sessio
     };
     job.outcome = .{ .failed = error.Interrupted };
     t.h.stopping = true;
-    fork_done(&t.h, job);
+    fork_done(&t.h, 0);
     try testing.expectEqual(State.free, job.state);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "f1", .{}));
 }

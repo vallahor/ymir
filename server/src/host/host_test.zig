@@ -100,19 +100,18 @@ const StubStarter = struct {
     fn start(context: *anyopaque, request: host.StartRequest) ?host.Started {
         const self: *StubStarter = @ptrCast(@alignCast(context));
         const pair = host.runners.socket_pair() orelse return null;
-        if (self.child_gate) |gate| {
-            request.child.start(request.gpa, request.loop, .{
+        const pid = if (self.child_gate) |gate|
+            host.process.Child.spawn_stdio(request.gpa, .{
                 .argv = &.{"/bin/cat"},
                 .env = &.{},
                 .cwd = request.root,
                 .stdio = .{ .in_out = gate },
-            }, request.token_base);
-            if (request.child.end != null) {
-                request.child.deinit();
+            }) orelse {
                 host.fd_module.close_pair(pair);
                 return null;
             }
-        }
+        else
+            null;
         const ready = "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":" ++
             "{\"session\":\"s_1\",\"last_seq\":0}}\n";
         _ = c.write(pair[1], ready, ready.len);
@@ -122,7 +121,7 @@ const StubStarter = struct {
         self.granted.store(request.invocation_root != null, .release);
         self.runner_fd.store(pair[1], .release);
         _ = self.starts.fetchAdd(1, .acq_rel);
-        return .{ .fd = pair[0], .process = self.child_gate != null };
+        return .{ .fd = pair[0], .pid = pid };
     }
 };
 
@@ -156,6 +155,118 @@ test "host: handshake, forwarding, an ask, raw fan-out and runner exit through t
 
 test "host: the child exit callback sends one byte-equal notice to the subscriber" {
     try handshake_and_exit(.child);
+}
+
+const LaunchGate = struct {
+    entered: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    stub: StubStarter = .{},
+    fail: bool,
+    session: [host.SESSION_ID_MAX]u8 = undefined,
+    session_len: usize = 0,
+
+    fn start(context: *anyopaque, request: host.StartRequest) ?host.Started {
+        const gate: *LaunchGate = @ptrCast(@alignCast(context));
+        if (request.session.len > gate.session.len) return null;
+        @memcpy(gate.session[0..request.session.len], request.session);
+        gate.session_len = request.session.len;
+        gate.entered.set(testing.io);
+        gate.release.waitTimeout(testing.io, seconds(15)) catch return null;
+        if (gate.fail) return null;
+        return StubStarter.start(&gate.stub, request);
+    }
+};
+
+fn seconds(count: i64) std.Io.Timeout {
+    return .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(count) } };
+}
+
+// no reference test: grep -Ei 'concurrent.*launch|blocked.*start|start.*another client' src/host
+// The reference starts the child inline too (src/host/runner.odin:95-100).
+test "host: runner launch serves a second client before the starter returns" {
+    try launch_with_gate(false);
+}
+
+// reference: src/host/host.odin:419 (no reference test for a starter that returns no child).
+test "host: runner launch failure keeps the create error" {
+    try launch_with_gate(true);
+}
+
+fn launch_with_gate(fail: bool) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const root = try @import("safe_root").create_host_root(gpa, io);
+    defer gpa.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("cannot remove host test folder: {t}", .{err});
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var gate: LaunchGate = .{ .fail = fail };
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = "p", .root = root }},
+        .starter = .{ .context = &gate, .vtable = &.{ .start = LaunchGate.start } },
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        gate.release.set(io);
+        host.request_stop();
+        thread.join();
+        host.fd_module.close(gate.stub.runner_fd.load(.acquire));
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const initialize = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"," ++
+        "\"params\":{\"protocol_version\":1}}\n";
+    var first: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(first.fd);
+    try first.send(initialize);
+    _ = try first.expect("\"result\":");
+    try first.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/create\"," ++
+        "\"params\":{\"project\":\"p\"}}\n");
+    try gate.entered.waitTimeout(io, seconds(5));
+    if (!fail) {
+        var second: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+        defer host.fd_module.close(second.fd);
+        try second.send(initialize);
+        _ = try second.expect("\"result\":");
+        try testing.expectEqual(0, gate.stub.starts.load(.acquire));
+        const session = gate.session[0..gate.session_len];
+        var request: [256]u8 = undefined;
+        const query = "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"participants/list\"," ++
+            "\"params\":{{\"session\":\"{s}\"}}}}\n";
+        try first.send(try std.mem.print(&request, query, .{session}));
+        // This reply fences the preceding request on the same connection.
+        try first.send(initialize);
+        try testing.expect(std.mem.find(u8, try first.next(), "already initialized") != null);
+    }
+    gate.release.set(io);
+    if (fail) {
+        try testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32603," ++
+                "\"message\":\"the session runner did not start\"," ++
+                "\"data\":{\"kind\":\"internal\"}}}",
+            try first.next(),
+        );
+    } else {
+        _ = try first.expect("\"id\":2,\"result\":{\"session\":");
+        _ = try first.expect("\"id\":3,\"result\":");
+    }
 }
 
 const ExitSource = enum { stub, child };

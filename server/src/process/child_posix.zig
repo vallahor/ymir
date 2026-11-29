@@ -239,7 +239,7 @@ fn read_report(report_fd: c.fd_t) ?c.E {
     return @fromBackingInt(@as(u16, @intCast(code)));
 }
 
-/// The start with the caller's fds as the standard streams: no pipes, only the exit watch.
+/// The start with caller-owned standard streams. The wait right stays unwatched.
 fn start_with_stdio(
     child: *Child,
     path: [*:0]const u8,
@@ -268,8 +268,15 @@ fn start_with_stdio(
         reap_blocking(child);
         return failure_from_errno(code);
     }
+    return null;
+}
+
+/// Attaches a child without captured streams to its owner's loop.
+pub fn watch_stdio(child: *Child) ?StartFailure {
+    std.debug.assert(!child.os.reaped);
+    std.debug.assert(child.os.watch == null);
     child.os.watch = child.loop.watch_process(
-        pid,
+        child.os.pid,
         child.token_base + child_module.PART_EXIT,
     ) catch {
         kill_group(child);

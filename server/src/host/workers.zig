@@ -174,10 +174,19 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
     const project = &h.workers[index];
     if (project.open) return true;
     const root = h.projects.items[index].root;
-    const db = (open_db(h, root, mode == .create) catch |err| {
-        std.log.warn("workers: project.db did not open: {t}", .{err});
-        return false;
-    }) orelse return false;
+    const db = open_project_db(h.gpa, h.io, root, mode == .create) orelse return false;
+    return attach(h, index, mode, db);
+}
+
+/// Takes the open DB, then wires the scheduler's callbacks on the loop thread.
+pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
+    const project = &h.workers[index];
+    if (project.open) {
+        var unused = db;
+        unused.close();
+        return true;
+    }
+    const root = h.projects.items[index].root;
     var prep = Prep.init(
         h.gpa,
         h.io,
@@ -271,20 +280,37 @@ fn record_open_roots(h: *Host) void {
 const OpenDbError = paths.Error || std.Io.Dir.StatFileError || std.Io.Dir.CreateDirPathError ||
     std.mem.Allocator.Error || store.OpenError;
 
-/// The project.db of `root`; null: it is missing and `create` is false.
-fn open_db(h: *Host, root: []const u8, create: bool) OpenDbError!?db_module.Db {
-    const path = try host.paths.project_file(h.gpa, .native, root, .project_db);
-    defer h.gpa.free(path);
+/// Opens the project's store without touching the host. The caller owns the handle.
+pub fn open_project_db(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    create: bool,
+) ?db_module.Db {
+    return open_db(gpa, io, root, create) catch |err| {
+        std.log.warn("workers: project.db did not open: {t}", .{err});
+        return null;
+    };
+}
+
+fn open_db(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    create: bool,
+) OpenDbError!?db_module.Db {
+    const path = try host.paths.project_file(gpa, .native, root, .project_db);
+    defer gpa.free(path);
     const cwd = std.Io.Dir.cwd();
     if (!create) {
-        _ = cwd.statFile(h.io, path, .{}) catch |err| switch (err) {
+        _ = cwd.statFile(io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => |other| return other,
         };
     }
-    if (std.fs.path.dirname(path)) |folder| try cwd.createDirPath(h.io, folder);
-    const path_z = try h.gpa.dupeSentinel(u8, path, 0);
-    defer h.gpa.free(path_z);
+    if (std.fs.path.dirname(path)) |folder| try cwd.createDirPath(io, folder);
+    const path_z = try gpa.dupeSentinel(u8, path, 0);
+    defer gpa.free(path_z);
     var refusal: store.Refusal = undefined;
     return try store.open(.project, path_z, .read_write, &refusal);
 }
