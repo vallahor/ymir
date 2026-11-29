@@ -6855,6 +6855,55 @@ const ScoutTestProvider = struct {
     }
 };
 
+// reference: src/agent_core/scout_lsp_test.odin:16
+test "reference scout: host LSP rows are bounded and busy does not wait" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Lsp = @import("../scout/inventory_page.zig").Lsp;
+    var project: ReferenceProject = undefined;
+    try project.init(.read_only);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    for ([_][]const u8{ "a.scout_unknown", "b.scout_unknown", "c.scout_unknown" }) |path| {
+        try project.write(path, "source\n");
+    }
+    try project.start();
+    defer project.session.deinit();
+    const receiver = &project.session.scout;
+    try testing.expect(receiver.inventory_client != null);
+    const first = try receiver.call(arena, "{\"mode\":\"definitions\",\"json\":true}", false);
+    try testing.expect(!first.failed);
+    const page = try std.json.parseFromSliceLeaky(struct { lsp: []const Lsp }, arena, first.text, .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(2, page.lsp.len);
+    for (page.lsp) |entry| {
+        try testing.expectEqualStrings("unavailable", @tagName(entry.status));
+        try testing.expect(entry.recovery.len > 0);
+    }
+    const args = "{\"path\":\"a.scout_unknown\",\"mode\":\"definitions\",\"json\":true}";
+    const busy = busy: {
+        const client = &project.session.client;
+        client.mutex.lockUncancelable(testing.io);
+        defer client.mutex.unlock(testing.io);
+        break :busy try receiver.call(arena, args, false);
+    };
+    try testing.expect(!busy.failed);
+    try reference_contains(busy.text, "\"status\":\"busy\"");
+    const executable = @import("test_options").fake_lsp;
+    try project.write(".ymir/checks.json", try std.json.Stringify.valueAlloc(arena, .{
+        .servers = .{.{ .id = "fixture", .enabled = true, .include = .{"*.scout_unknown"}, .command = .{ executable, "ledger_definition" } }},
+    }, .{}));
+    const config = try arena.print("{s}/.ymir/checks.json", .{project.harness.context.root});
+    project.session.client.options.checks_files = .{ config, "" };
+    const warm = try project.run("scout-lsp-warm",
+        \\text(tools.lsp{action="symbols",path="a.scout_unknown"})
+    , false);
+    try testing.expect(!warm.is_error);
+    const recovered = try receiver.call(arena, args, false);
+    try testing.expect(!recovered.failed);
+    try reference_contains(recovered.text, "\"status\":\"recovery\"");
+    try reference_contains(recovered.text, "unranked");
+    try reference_contains(recovered.text, "no recognized installed grammar");
+}
+
 // reference: src/agent_core/scout_lsp_test.odin:54
 test "ledger harness reference: installed OLS confirms a source reference through codemode" {
     const io = testing.io;

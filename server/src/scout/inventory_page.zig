@@ -104,6 +104,7 @@ pub const Relation = struct {
     basis: []const u8 = "LSP confirmed",
 };
 pub const Status = enum {
+    cancelled,
     unavailable,
     busy,
     timeout,

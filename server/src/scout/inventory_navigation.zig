@@ -20,6 +20,16 @@ pub fn append(
     page: *pages.Page,
 ) Allocator.Error!void {
     if (page.mode == .tree or page.items.len == 0) return;
+    if (client) |receiver| {
+        const io = receiver.options.io;
+        io.checkCancel() catch |err| switch (err) {
+            error.Canceled => {
+                io.recancel();
+                page.lsp = &.{.{ .status = .cancelled, .detail = "exploration cancelled" }};
+                return;
+            },
+        };
+    }
     const settings = table orelse {
         page.lsp = &.{.{
             .status = .unavailable,
@@ -67,7 +77,16 @@ pub fn append(
                 try entries.append(arena, entry);
                 continue;
             }
-            const configured = try config.candidates(arena, settings, path);
+            const configured = if (client) |receiver|
+                try config.candidates_with_checks(
+                    arena,
+                    receiver.options.io,
+                    receiver.options.checks_files,
+                    settings,
+                    path,
+                )
+            else
+                try config.candidates(arena, settings, path);
             if (configured.len == 0) {
                 entry.detail = "no configured language server for this file";
                 entry.relation_status = if (row.symbols == null) .skipped else .unavailable;
