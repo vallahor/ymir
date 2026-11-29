@@ -138,6 +138,8 @@ cache_seen: cache_watch.Seen = .{},
 stream_ready: bool = false,
 /// The first call of the current batch showed before its join (`show_streamed`).
 stream_shown: bool = false,
+/// The next top-level tool start opens an assistant item with no text.
+opens_tool_message: bool = false,
 stream_answer_ms: ?i64 = null,
 skill_fold_floor: ?i64 = null,
 skill_last_thinking: ?thinking_module.Level = null,
@@ -441,6 +443,7 @@ const Item = struct {
     d: []u8 = &.{},
     e: []u8 = &.{},
     flag: bool = false,
+    tool_message_boundary: bool = false,
     audit: i64 = 0,
     approval_nonce: seam.ApprovalNonce = .none,
     tokens_after: i64 = 0,
@@ -501,6 +504,7 @@ const Item = struct {
                 .args = item.c,
                 .parent = item.d,
                 .pending = item.flag,
+                .opens_message = item.tool_message_boundary,
             } },
             .tool_status => .{ .tool_status = .{ .call_id = item.a, .text = item.b } },
             .tool_end => .{ .tool_end = .{
@@ -509,6 +513,7 @@ const Item = struct {
                 .is_error = item.flag,
                 .details = item.c,
                 .nested = item.d,
+                .closes_message = item.tool_message_boundary,
             } },
             .approval => .{ .approval = .{
                 .call_id = item.a,
@@ -1447,6 +1452,7 @@ const EMPTY_CONTINUATIONS_MAX = 2;
 const TurnResult = enum { completed, ended };
 
 fn turn(native: *Native) TurnError!TurnResult {
+    defer native.opens_tool_message = false;
     var step: u32 = 0;
     var empty_continuations: u8 = 0;
     var reminder: ?Continuation = null;
@@ -1477,6 +1483,7 @@ fn turn(native: *Native) TurnError!TurnResult {
                     empty_continuations = 0;
                 } else {
                     if (empty_continuations == EMPTY_CONTINUATIONS_MAX) {
+                        if (next.reason == .empty) return .completed;
                         try native.push_text(.failure, "the provider returned no usable answer");
                         return .ended;
                     }
@@ -2380,6 +2387,10 @@ fn request_answer(
         .fallback, .rule_cut => unreachable,
         .continuation => |next| {
             if (next.progress) try native.history.append_text(.assistant, collect.text.items);
+            if (next.reason == .empty and !collect.started) {
+                try native.push(.{ .kind = .message_start });
+                collect.started = true;
+            }
         },
         .batch => {
             // The hook preserves call order and IDs. Only the mapped name and the final
@@ -2395,6 +2406,7 @@ fn request_answer(
             const blocks = mapped_blocks orelse try collect.blocks(arena);
             try native.history.append(.{ .role = .assistant, .blocks = blocks });
             appended_answer = true;
+            native.opens_tool_message = collect.call_count > 0 and !collect.started;
             if (collect.call_count == 0 and !collect.started) {
                 try native.push(.{ .kind = .message_start });
                 collect.started = true;
@@ -2965,6 +2977,7 @@ fn publish_raw_batch_ends(native: *Native, slots: []const Slot) void {
             .b = @constCast(result.text),
             .c = @constCast(result.details),
             .flag = result.is_error,
+            .tool_message_boundary = slot.first,
             .borrowed = true,
         });
     }
@@ -4022,7 +4035,9 @@ fn push_tool_start(native: *Native, slot: *const Slot, pending: bool) TurnError!
 fn push_call_start(native: *Native, call: tools_module.Call, pending: bool) TurnError!void {
     var item = try Item.copy(native.gpa, .tool_start, &.{ call.id, call.name, call.args_json });
     item.flag = pending;
+    item.tool_message_boundary = native.opens_tool_message;
     try native.push(item);
+    native.opens_tool_message = false;
     native.wake.call();
 }
 
@@ -4037,6 +4052,7 @@ fn copy_tool_end(native: *Native, slot: *const Slot, text: []const u8) Allocator
     const texts = [_][]const u8{ slot.call.id, text, slot.result.details };
     var item = try Item.copy(native.gpa, .tool_end, &texts);
     item.flag = slot.result.is_error;
+    item.tool_message_boundary = slot.first;
     return item;
 }
 

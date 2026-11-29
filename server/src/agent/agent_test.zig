@@ -3358,6 +3358,54 @@ fn empty_turn_plugins(
     return host;
 }
 
+// reference: src/agent_core/recover_test.odin:189
+test "agent recovery: an empty answer goes on" {
+    const empty: fake.Reply = .{ .script = .{ .text = "", .deltas = 0 } };
+    const replies = [_]fake.Reply{ empty, .{ .script = .{ .text = "done now" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "had no text and no tool call") != null);
+    try testing.expectEqualStrings(
+        "start\nend \nstart\ndelta done now\nend done now\ndone\n",
+        out.written(),
+    );
+}
+
+// No reference cap test for stop: src/agent_core/recover_test.odin (stop_again, empty_answer).
+// Live matrix v3 C2: three empty answers after a tool result, then normal completion.
+test "agent recovery: repeated empty answers after a tool complete the turn" {
+    const empty: fake.Reply = .{ .script = .{ .text = "", .deltas = 0 } };
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, empty, empty, empty };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "ROW8" });
+    try pull(&h.native, &out, null);
+    const empty_messages = "start\nend \nstart\nend \nstart\nend \ndone\n";
+    try testing.expect(std.mem.endsWith(u8, out.written(), empty_messages));
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(4, bodies.len);
+    const reminder = "<system-reminder>Your last answer had no text and no tool call: " ++
+        "the task is not done. Go on with the next tool call, or give the " ++
+        "final answer.</system-reminder>";
+    try testing.expect(std.mem.find(u8, bodies[1], reminder) == null);
+    try testing.expect(std.mem.find(u8, bodies[2], reminder) != null);
+    try testing.expect(std.mem.find(u8, bodies[3], reminder) != null);
+}
+
 test "agent recovery: length discards both calls and sends the retained text" {
     // The first edit is valid. The reference discards it with the cut second call.
     const cut_batch = RECOVERY_TEXT ++ RECOVERY_EDIT_FRAME ++ RECOVERY_CUT_CALL ++
@@ -3398,7 +3446,7 @@ test "agent recovery: empty and malformed batches share the two-continuation cap
     const broken: fake.Reply = .{ .recorded = RECOVERY_EDIT_FRAME ++ RECOVERY_NAMELESS_CALL ++
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: [DONE]\n\n" };
-    const replies = [_]fake.Reply{ empty, broken, empty, RECOVERY_SPARE };
+    const replies = [_]fake.Reply{ empty, broken, broken, RECOVERY_SPARE };
     var tools: TestTools = .{};
     defer tools.runs.deinit(testing.allocator);
     var h: Harness = undefined;
@@ -3410,7 +3458,7 @@ test "agent recovery: empty and malformed batches share the two-continuation cap
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "failure the provider returned no usable answer\n",
+        "start\nend \nfailure the provider returned no usable answer\n",
         out.written(),
     );
     // The empty answer asked again is a stop; the incomplete batch and the last answer are not.
@@ -7629,6 +7677,77 @@ test "agent core: metrics: fake prompt to first event and to completion" {
         RUNS,
     });
     try h.finish();
+}
+
+// No reference test: git grep -n 'assistant_start' a0301b53d -- 'src/runner/*test.odin'.
+// Live matrix v3 C3: the tool-bearing message encloses the nested call, not the result.
+test "runner: the tool-only assistant message encloses the nested call" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var tools: TestTools = .{ .with_codemode = true, .script_call = true };
+    defer tools.runs.deinit(gpa);
+    var h: Harness = undefined;
+    try h.start(&.{
+        .{ .script = .{ .tool = "text(git{})", .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{ .text = "TURN-DONE" } },
+    }, false);
+    defer h.close();
+    h.native.tools = tools.tools();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, testing.io, &out.writer, .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = h.native.agent(),
+        .clock = h.clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":1,\"params\":{" ++
+        "\"session\":\"s_test\",\"input\":{\"text\":\"ROW8\"}}}");
+    for (0..10_000) |_| {
+        if (!runner.busy()) break;
+        try step_mention_turn(&runner);
+    } else return error.Timeout;
+    var sequence: std.Io.Writer.Allocating = .init(arena);
+    var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    var message_id: ?[]const u8 = null;
+    while (lines.next()) |line| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        const params = value.object.get("params") orelse continue;
+        const tag = params.object.get("type") orelse continue;
+        const Phase = enum { @"item.started", @"item.completed" };
+        const phase = std.meta.stringToEnum(Phase, tag.string) orelse continue;
+        const item = (params.object.get("data") orelse return error.MissingItem).object;
+        const kind = (item.get("kind") orelse return error.MissingKind).string;
+        const data = (item.get("data") orelse return error.MissingData).object;
+        if (data.get("tool")) |tool| {
+            // A whole batch can publish a pending tool item before it starts to run.
+            if (data.get("x-ymir/pending")) |pending| if (pending.bool) continue;
+            try sequence.writer.print("{t} {s}\n", .{ phase, tool.string });
+        } else if (std.mem.eql(u8, kind, "agent_message")) {
+            const body = (data.get("text") orelse return error.MissingText).string;
+            if (body.len != 0) break;
+            const id = (item.get("id") orelse return error.MissingId).string;
+            if (phase == .@"item.started") message_id = id else {
+                try testing.expectEqualStrings(message_id orelse return error.NoStart, id);
+            }
+            try sequence.writer.print("{t} agent_message\n", .{phase});
+        }
+    }
+    try testing.expectEqualStrings(
+        "item.started agent_message\n" ++
+            "item.started codemode\nitem.started read\nitem.completed read\n" ++
+            "item.completed agent_message\nitem.completed codemode\nitem.started agent_message\n",
+        sequence.written(),
+    );
 }
 
 test "runner: nested ends fit the encoded frame or close interrupted" {

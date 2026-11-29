@@ -1691,11 +1691,10 @@ fn coordination_refusal(
     const runner = runner_of(ev);
     const gate = runner.options.gate orelse return null;
     const name: []const u8, const args: []const u8 = switch (helper) {
-        .plan, .start, .close, .review, .msg, .worker => .{ "coord", try fields_after(
-            ev.arena,
-            try ev.arena.print("\"verb\":\"{t}\"", .{helper}),
-            args_json,
-        ) },
+        .plan, .start, .close, .review, .msg, .worker => .{
+            "coord",
+            try coord_args(ev.arena, helper, args_json),
+        },
         .plan_create => .{ "plan", try fields_after(ev.arena, "\"action\":\"create\"", args_json) },
         .step_done => .{
             "plan",
@@ -1712,6 +1711,14 @@ fn coordination_refusal(
     if (refused.len == 0) return null;
     runner.gate_refused = true;
     return refused;
+}
+
+fn coord_args(
+    arena: Allocator,
+    helper: helpers.Helper,
+    args_json: []const u8,
+) Allocator.Error![]const u8 {
+    return fields_after(arena, try arena.print("\"verb\":\"{t}\"", .{helper}), args_json);
 }
 
 /// The object `args_json` with the members `head` first.
@@ -3001,6 +3008,11 @@ const CatalogJob = union(enum) {
     ready: Result,
 };
 
+const NestedSource = union(enum) {
+    catalog: ?catalog_module.WaitScope,
+    coordination: struct { helper: helpers.Helper, args: []const u8 },
+};
+
 const NestedCall = struct {
     job: CatalogJob,
     target: catalog_module.CallName,
@@ -3055,7 +3067,7 @@ fn nested_with_wait(
         structured,
         effect,
         expect,
-        wait_scope,
+        .{ .catalog = wait_scope },
     );
     runner.job_arg_peak = @max(
         runner.job_arg_peak,
@@ -3088,7 +3100,7 @@ fn begin_nested(
     structured: bool,
     effect: catalog_module.Effect,
     expect: Expect,
-    wait_scope: ?catalog_module.WaitScope,
+    source: NestedSource,
 ) LuaFailure!NestedCall {
     const name = target.spelling();
     if (effect != .read) {
@@ -3137,16 +3149,29 @@ fn begin_nested(
     );
     const print = try outcome_print(runner, target);
     // A write and an edit always make their details: the record keeps their patch.
-    const job = try start_catalog(
-        runner,
-        ev.arena,
-        name,
-        args_json,
-        structured or target.is_patch(),
-        number,
-        at_of(ev).line,
-        wait_scope,
-    );
+    const job = switch (source) {
+        .catalog => |wait_scope| try start_catalog(
+            runner,
+            ev.arena,
+            name,
+            args_json,
+            structured or target.is_patch(),
+            number,
+            at_of(ev).line,
+            wait_scope,
+        ),
+        .coordination => |call| ready: {
+            const link = runner.options.coordination.?;
+            break :ready CatalogJob{ .ready = try link.call(
+                link.context,
+                ev.arena,
+                call.helper,
+                call.args,
+                runner.options.stop,
+                if (runner.clock.io != null) runner.clock.deadline else null,
+            ) };
+        },
+    };
     // A stop that ended the gate's approval wait: the call stays unfinished, the run stops.
     if (runner.gate_refused and runner.options.stop.load(.acquire)) try eval.check_stop(ev, 0);
     runner.observed = number;
@@ -3227,7 +3252,7 @@ fn begin_handle(
         form.structured_transport(),
         tool.effect,
         form.expect,
-        null,
+        .{ .catalog = null },
     );
     runner.handle_arg_bytes += size;
     runner.job_arg_peak = @max(runner.job_arg_peak, runner.handle_arg_bytes);
@@ -4281,6 +4306,48 @@ fn store_key(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
 
 /// A coordination helper (plan, msg, ...): its argument table as JSON to the Coordination
 /// interface; its error raises, its details are a table, else its text.
+fn call_coordination(
+    ev: *Eval,
+    runner: *Runner,
+    link: helpers.Coordination,
+    helper: helpers.Helper,
+    args_json: []const u8,
+) LuaFailure!Result {
+    switch (helper) {
+        .start => {},
+        else => return link.call(
+            link.context,
+            ev.arena,
+            helper,
+            args_json,
+            runner.options.stop,
+            if (runner.clock.io != null) runner.clock.deadline else null,
+        ),
+    }
+    const args = try coord_args(ev.arena, helper, args_json);
+    const call = try begin_nested(
+        ev,
+        runner,
+        .{ .other = "coord" },
+        args,
+        false,
+        .agents,
+        .ok,
+        .{ .coordination = .{ .helper = helper, .args = args_json } },
+    );
+    const result = call.job.ready;
+    // `coord` returns JSON as text. The helper still gets its original structured result.
+    var wire = result;
+    wire.text = if (result.failed) result.text else if (result.details_json.len > 0)
+        result.details_json
+    else
+        try std.json.Stringify.valueAlloc(ev.arena, .{ .text = result.text }, .{});
+    wire.details_json = "";
+    wire.wire_details = "{}";
+    _ = try record_nested(runner, ev.arena, call, wire);
+    return result;
+}
+
 fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const helper: helpers.Helper = @fromBackingInt(
@@ -4345,14 +4412,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const result = if (native_wait)
         try call_wait_tools(ev, runner, call_json, wait_left_ms)
     else if (link) |coord|
-        try coord.call(
-            coord.context,
-            ev.arena,
-            helper,
-            call_json,
-            runner.options.stop,
-            if (runner.clock.io != null) runner.clock.deadline else null,
-        )
+        try call_coordination(ev, runner, coord, helper, call_json)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
     else if (helper == .wait_workers and runner.catalog.find("wait") != null)
@@ -4392,7 +4452,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     // Stop after accounting for the admitted call; Lua must not catch the timeout.
     try eval.check_stop(ev, 0);
-    if (result.failed and db_query) return tool_error(ev, "db_query", result.text);
+    if (result.failed) {
+        if (db_query) return tool_error(ev, "db_query", result.text);
+        if (helper == .start and link != null) return tool_error(ev, "coord", result.text);
+    }
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
     if (result.failed) {

@@ -1759,6 +1759,22 @@ fn publish_agent_item_error(
     );
 }
 
+fn open_agent_message(runner: *Runner) !void {
+    assert(runner.message_id.items.len == 0);
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
+    runner.message_text.clearRetainingCapacity();
+    runner.message_throttle = .{};
+    try runner.publish_agent_item(.@"item.started", .running);
+}
+
+fn close_agent_message(runner: *Runner, status: protocol.ItemStatus) !void {
+    assert(runner.message_id.items.len > 0);
+    try runner.publish_agent_item(.@"item.completed", status);
+    runner.message_id.clearRetainingCapacity();
+    runner.message_text.clearRetainingCapacity();
+}
+
 /// The spans of the streaming agent message's fenced blocks, at most once per
 /// `highlight.STREAM_INTERVAL_NS`; the text after the last highlight stays plain.
 fn publish_message_highlights(runner: *Runner) !void {
@@ -1826,6 +1842,7 @@ fn publish_tool_item(
 }
 
 fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
+    if (start.opens_message) try runner.open_agent_message();
     if (!start.pending) {
         for (runner.open_tools.items) |*open_tool| {
             if (!open_tool.pending or !std.mem.eql(u8, open_tool.call_id, start.call_id)) continue;
@@ -1861,6 +1878,9 @@ fn open_tool_item(runner: *const Runner, call_id: []const u8) ?[]const u8 {
 }
 
 fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
+    if (end.closes_message and runner.message_id.items.len > 0) {
+        try runner.close_agent_message(.completed);
+    }
     for (runner.open_tools.items, 0..) |*tool, index| {
         if (!std.mem.eql(u8, tool.call_id, end.call_id)) continue;
         var taken = runner.open_tools.orderedRemove(index);
@@ -1971,12 +1991,7 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     runner.agent_waiting = false;
     try runner.fail_open_tools();
     if (runner.message_id.items.len > 0) {
-        try runner.publish_agent_item(
-            .@"item.completed",
-            if (status == .completed) .completed else .failed,
-        );
-        runner.message_id.clearRetainingCapacity();
-        runner.message_text.clearRetainingCapacity();
+        try runner.close_agent_message(if (status == .completed) .completed else .failed);
     }
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn = id_buffer[0..runner.turn.items.len];
@@ -2048,13 +2063,7 @@ pub fn step(runner: *Runner) !void {
     const output = runner.agent.next() orelse return runner.end_turn(.completed, true);
     switch (output) {
         .user_item => |user| try runner.publish_user_item(user),
-        .message_start => {
-            var id_buffer: [ID_BYTES]u8 = undefined;
-            try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
-            runner.message_text.clearRetainingCapacity();
-            runner.message_throttle = .{};
-            try runner.publish_agent_item(.@"item.started", .running);
-        },
+        .message_start => try runner.open_agent_message(),
         .delta => |text| {
             const offset: i64 = @intCast(runner.message_text.items.len);
             try runner.message_text.appendSlice(runner.gpa, text);
@@ -2072,9 +2081,7 @@ pub fn step(runner: *Runner) !void {
             try runner.last_text.appendSlice(runner.gpa, text);
             runner.message_text.clearRetainingCapacity();
             try runner.message_text.appendSlice(runner.gpa, text);
-            try runner.publish_agent_item(.@"item.completed", .completed);
-            runner.message_id.clearRetainingCapacity();
-            runner.message_text.clearRetainingCapacity();
+            try runner.close_agent_message(.completed);
         },
         .done => {
             try runner.publish_run_ended();

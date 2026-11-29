@@ -112,6 +112,8 @@ pub const ToolStart = struct {
     /// The model asked for the call and it has not started: a start of the same call id
     /// without this flag follows when it runs.
     pending: bool = false,
+    /// The first call carries the start of an otherwise empty assistant item.
+    opens_message: bool = false,
 };
 
 pub const ToolEnd = struct {
@@ -123,6 +125,8 @@ pub const ToolEnd = struct {
     /// A script's writes and edits with their patches as JSON: the item's `x-ymir/nested`.
     /// Empty: none.
     nested: []const u8 = "",
+    /// The first result closes the assistant item before the tool item completes.
+    closes_message: bool = false,
 };
 
 /// What the runner reports of the agent in `session/read` and `session/stats`. The strings
