@@ -345,7 +345,9 @@ fn access(arena: Allocator, gate: Gate, path: []const u8) Allocator.Error!?[]con
 fn clone_path_refusal(record: Store.Record) ?[]const u8 {
     for (record.roots) |path| {
         if (std.mem.eql(u8, path, ".")) continue;
-        if (!local_scope(path) or path[0] == '~') return "scout clone roots must be relative scopes";
+        if (!local_scope(path) or path[0] == '~') {
+            return "scout clone roots must be relative scopes";
+        }
     }
     for (record.files) |file| {
         if (!local_scope(file.path) or file.path[0] == '~') {

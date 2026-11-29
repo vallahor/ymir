@@ -6647,7 +6647,10 @@ test "reference worker scout: receiver cannot see denied source" {
     var project: ReferenceProject = undefined;
     try project.init(.read_only);
     defer project.deinit();
-    try project.write(".ymir/session.db/never.py", "def Denied_Receiver_Fact(): return 'source sentinel'\n");
+    try project.write(
+        ".ymir/session.db/never.py",
+        "def Denied_Receiver_Fact(): return 'source sentinel'\n",
+    );
     try project.start_with_session("yw_denied");
     defer project.session.deinit();
     const arena = project.memory.allocator();
@@ -6821,7 +6824,11 @@ const ScoutTestProvider = struct {
     url: [64]u8,
     native: Native,
 
-    fn start(fixture: *ScoutTestProvider, project: *ReferenceProject, replies: []const @import("../providers/fake.zig").Reply) !void {
+    fn start(
+        fixture: *ScoutTestProvider,
+        project: *ReferenceProject,
+        replies: []const @import("../providers/fake.zig").Reply,
+    ) !void {
         const io = testing.io;
         const gpa = testing.allocator;
         fixture.server = try Fake.init(io, 0, replies);
@@ -6872,7 +6879,12 @@ test "reference scout: host LSP rows are bounded and busy does not wait" {
     try testing.expect(receiver.inventory_client != null);
     const first = try receiver.call(arena, "{\"mode\":\"definitions\",\"json\":true}", false);
     try testing.expect(!first.failed);
-    const page = try std.json.parseFromSliceLeaky(struct { lsp: []const Lsp }, arena, first.text, .{ .ignore_unknown_fields = true });
+    const page = try std.json.parseFromSliceLeaky(
+        struct { lsp: []const Lsp },
+        arena,
+        first.text,
+        .{ .ignore_unknown_fields = true },
+    );
     try testing.expectEqual(2, page.lsp.len);
     for (page.lsp) |entry| {
         try testing.expectEqualStrings("unavailable", @tagName(entry.status));
@@ -6889,7 +6901,12 @@ test "reference scout: host LSP rows are bounded and busy does not wait" {
     try reference_contains(busy.text, "\"status\":\"busy\"");
     const executable = @import("test_options").fake_lsp;
     try project.write(".ymir/checks.json", try std.json.Stringify.valueAlloc(arena, .{
-        .servers = .{.{ .id = "fixture", .enabled = true, .include = .{"*.scout_unknown"}, .command = .{ executable, "ledger_definition" } }},
+        .servers = .{.{
+            .id = "fixture",
+            .enabled = true,
+            .include = .{"*.scout_unknown"},
+            .command = .{ executable, "ledger_definition" },
+        }},
     }, .{}));
     const config = try arena.print("{s}/.ymir/checks.json", .{project.harness.context.root});
     project.session.client.options.checks_files = .{ config, "" };

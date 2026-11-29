@@ -334,7 +334,11 @@ test "reference scout: LSP target admission precedes metadata" {
             count.* += 1;
             return .file;
         }
-        fn scope(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        fn scope(
+            context: *anyopaque,
+            arena: Allocator,
+            path: []const u8,
+        ) Allocator.Error![]const u8 {
             const gate: *PolicyGate = @ptrCast(@alignCast(context));
             return gate.scout_read_refusal(arena, path);
         }
@@ -409,7 +413,8 @@ test "reference scout: LSP target admission precedes metadata" {
         .limit = 1,
         .items = &.{.{ .path = "visible.odin", .kind = .file, .measured_files = 1 }},
     };
-    try @import("inventory_navigation.zig").append(arena, tree, &sources, &table, &client, &selected);
+    const navigation = @import("inventory_navigation.zig");
+    try navigation.append(arena, tree, &sources, &table, &client, &selected);
     try testing.expectEqual(0, metadata);
     const entries = selected.lsp orelse return error.MissingLspEntries;
     try testing.expectEqual(1, entries.len);

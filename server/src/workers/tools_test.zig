@@ -336,7 +336,8 @@ test "reference worker scout: start selection is bounded and refuses each varied
     try testing.expect(std.mem.find(u8, misplaced.text, "paths={") != null);
     try testing.expectEqualStrings("worker: scout query \"bs\" path " ++
         "\"src/byte_scan/byte_scan.odin\" is outside its slice roots [src/harness]; use a " ++
-        "common parent path=\"src\" or paths={\"src/harness\",\"src/byte_scan/byte_scan.odin\"}", misplaced.text);
+        "common parent path=\"src\" or paths={\"src/harness\"," ++
+        "\"src/byte_scan/byte_scan.odin\"}", misplaced.text);
     const fixed = [_][]const u8{
         \\{"action":"start","explore":[{"path":"src"}]}
         ,
