@@ -148,7 +148,11 @@ const Matches = struct {
             .clock = .awake,
         } };
         const result = std.process.run(arena, io, .{
-            .argv = &.{ "git", "-C", root, "ls-files", "-z", "-co", "--exclude-standard" },
+            // A broken .git must not pick up an enclosing repository's ignore rules.
+            .argv = &.{
+                "git",                "--git-dir=.git", "--work-tree=.", "ls-files", "-z", "-co",
+                "--exclude-standard",
+            },
             .cwd = .{ .path = root },
             .stdout_limit = .limited(GIT_OUTPUT_MAX),
             .stderr_limit = .limited(GIT_OUTPUT_MAX),

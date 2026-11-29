@@ -3096,6 +3096,93 @@ test "harness: path guesses do not replace a piece path or name a refused candid
     }
 }
 
+// reference: src/harness/natural_forms_test.odin:44
+test "reference path_guess_test" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    const guess = @import("path_guess.zig").guess;
+    const Files = @import("files.zig");
+    const context: Files.Context = .{ .io = testing.io, .root = root };
+    try fixture.tmp.dir.createDirPath(testing.io, "root/.git");
+    for ([_][]const u8{ "src/app/main.odin", "src/lib/a/util.odin", "src/lib/b/util.odin" }) |path| {
+        try put_file(root, path, "x\n");
+    }
+    try expect_guess((try guess(arena, &context, "app/main.odin")), "/src/app/main.odin");
+    try expect_guess((try guess(arena, &context, "main.odin")), "/src/app/main.odin");
+    const ambiguous = try guess(arena, &context, "util.odin");
+    try testing.expect(ambiguous == .several);
+    try testing.expectEqual(2, ambiguous.several.len);
+    try expect_guess((try guess(arena, &context, "a/util.odin")), "/src/lib/a/util.odin");
+    try testing.expect((try guess(arena, &context, "nothing.odin")) == .none);
+
+    const base = try fixture.tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const outside = try std.fs.path.join(arena, &.{ base, "ymir_guess_test_out" });
+    try fixture.tmp.dir.createDirPath(testing.io, "ymir_guess_test_out");
+    try put_file(outside, "leak.odin", "x\n");
+    try put_file(root, "src/env", "x\n");
+    try fixture.tmp.dir.symLink(testing.io, outside, "root/src/link", .{ .is_directory = true });
+    const leak = try std.fs.path.join(arena, &.{ outside, "leak.odin" });
+    for ([_][]const u8{
+        "../env", "..", "src/../../ymir_guess_test_out/leak.odin", "link/leak.odin", "leak.odin", leak,
+    }) |path| {
+        errdefer std.debug.print("guess {s}\n", .{path});
+        try testing.expect((try guess(arena, &context, path)) == .none);
+    }
+
+    try fixture.tmp.dir.createDirPath(testing.io, "ymir_guess_test_git");
+    const git = try std.fs.path.join(arena, &.{ base, "ymir_guess_test_git" });
+    try put_file(git, ".gitignore", "ignored/\n");
+    try put_file(git, "ignored/only.odin", "x\n");
+    try put_file(git, "kept/k.odin", "x\n");
+    const initialized = try std.process.run(arena, testing.io, .{
+        .argv = &.{ "git", "init", "-q", git },
+        .timeout = (Io.Timeout{ .duration = .{
+            .raw = .fromSeconds(10),
+            .clock = .awake,
+        } }).toDeadline(testing.io),
+    });
+    try testing.expect(initialized.term.success());
+    const git_context: Files.Context = .{ .io = testing.io, .root = git };
+    try testing.expect((try guess(arena, &git_context, "only.odin")) == .none);
+    try expect_guess((try guess(arena, &git_context, "k.odin")), "/kept/k.odin");
+    try expect_guess((try guess(arena, &git_context, "kept")), "/kept");
+    const wrong_git = try guess(arena, &git_context, "wrong/k.odin");
+    try testing.expect(wrong_git == .several);
+    try testing.expectEqual(1, wrong_git.several.len);
+    try testing.expectEqualStrings("kept/k.odin", wrong_git.several[0]);
+
+    const misplaced = try guess(arena, &context, "src/wrong/main.odin");
+    try testing.expect(misplaced == .several);
+    try testing.expectEqual(1, misplaced.several.len);
+    try testing.expectEqualStrings("src/app/main.odin", misplaced.several[0]);
+    const Case = struct { tool: catalog.Kind, args: []const u8, text: []const u8, failed: bool };
+    for ([_]Case{
+        .{ .tool = .read, .args = "{\"path\":\"main.odin\"}", .text = "resolved from main.odin", .failed = false },
+        .{ .tool = .edit, .args = "{\"path\":\"main.odin\",\"oldText\":\"x\",\"newText\":\"y\"}", .text = "path=\"src/app/main.odin\"", .failed = true },
+        .{ .tool = .read, .args = "{\"path\":\"util.odin\"}", .text = "src/lib/a/util.odin, src/lib/b/util.odin", .failed = true },
+        .{ .tool = .read, .args = "{\"path\":\"src/wrong/main.odin\",\"outline\":true}", .text = "src/app/main.odin", .failed = true },
+        .{ .tool = .read, .args = "{\"path\":\"src/app/main.odin\",\"offset\":50}", .text = "offset 50 clamped", .failed = false },
+    }) |case| {
+        const result = fixture.harness.run(arena, case.tool, case.args, false, &fixture.no_stop, .direct);
+        errdefer std.debug.print("{s}: {s}\n", .{ case.args, result.text });
+        try testing.expectEqual(case.failed, result.failed);
+        try testing.expect(std.mem.find(u8, result.text, case.text) != null);
+        if (case.failed) try testing.expect(std.mem.find(u8, result.text, "resolved from") == null);
+    }
+    const original = try fixture.tmp.dir.readFileAlloc(testing.io, "root/src/app/main.odin", arena, .limited(100));
+    try testing.expectEqualStrings("x\n", original);
+}
+
+fn expect_guess(guess: @import("path_guess.zig").Guess, suffix: []const u8) !void {
+    errdefer std.debug.print("expected a guess ending in {s}, got {t}\n", .{ suffix, guess });
+    try testing.expect(guess == .found);
+    try testing.expect(std.mem.endsWith(u8, guess.found, suffix));
+}
+
 test "harness: a moved path lists its candidates, reads its one match and edit names it" {
     try skip_windows();
     var fixture: Fixture = undefined;
