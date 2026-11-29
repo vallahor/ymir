@@ -7535,6 +7535,142 @@ test "fold regions reference: a second note replaces the previous regions" {
     try testing.expect(std.mem.find(u8, captures[5], REGIONS_HEAD) == null);
 }
 
+const OUTLINE_A_ODIN = "package a\n\nPoint :: struct {\n\tx, y: int,\n}\n\n" ++
+    "scale :: proc(p: Point, k: int) -> Point {\n\treturn {p.x * k, p.y * k}\n}\n";
+const OUTLINE_B_PY = "class Store:\n    def get(self, key):\n        return key\n\n" ++
+    "def load(path):\n    return Store()\n";
+const OUTLINE_C_TS = "export function run(n: number): number {\n  return n * 2\n}\n";
+
+// Zig takes a fold's file uses from the results: a codemode result lists the calls its script made.
+fn outline_call(
+    history: *History,
+    name: []const u8,
+    args: []const u8,
+    file_calls: []const types.Block,
+) !void {
+    try history.append(.{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+        .id = "c1",
+        .name = name,
+        .args_json = args,
+    } }} });
+    try history.append(.{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = "c1",
+        .parts = &.{.{ .text = "ok" }},
+        .file_calls = file_calls,
+    } }} });
+}
+
+fn outline_padding(
+    history: *History,
+    arena: std.mem.Allocator,
+    user: []const u8,
+    reply: []const u8,
+) !void {
+    for (0..20) |index| {
+        const asked = try arena.print("{s} {d} " ++ FOLD_PAD, .{ user, index });
+        try history.append_text(.user, asked);
+        const answer = try arena.print("{s} {d} " ++ FOLD_PAD, .{ reply, index });
+        try history.append_text(.assistant, answer);
+    }
+}
+
+// reference: src/agent_core/fold_outline_test.odin:36
+// A fold's summary ends with the outline of the files edited in the folded run; the next fold
+// carries the paths over and builds it again with the current line ranges.
+test "fold outline reference: the outline is kept and rebuilt on the next fold" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const outline_head = @import("fold_outline.zig").HEAD;
+    var project: FoldProject = undefined;
+    try project.init();
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const dir = project.fixture.dir;
+    const io = testing.io;
+    try dir.writeFile(io, .{ .sub_path = "repo/src/a.odin", .data = OUTLINE_A_ODIN });
+    try dir.writeFile(io, .{ .sub_path = "repo/src/b.py", .data = OUTLINE_B_PY });
+    try dir.writeFile(io, .{ .sub_path = "repo/src/c.ts", .data = OUTLINE_C_TS });
+    try dir.writeFile(io, .{ .sub_path = "repo/notes.txt", .data = "plain\n" });
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "" } },
+        .{ .script = .{ .text = "model summary: no old block\n\n" ++ outline_head ++
+            "\nsrc/bogus.odin: 1 definitions (odin)\n  1-1  bogus" } },
+    };
+    var receiver: Harness = undefined;
+    try receiver.start(&replies, false);
+    defer receiver.close();
+    const native = &receiver.native;
+    project.bind(native);
+    native.set_fold_at(2000);
+    const history = &native.history;
+    try history.append_text(.user, "edit the files");
+    try outline_call(history, "edit", "{\"path\":\"src/a.odin\",\"oldText\":\"a\"," ++
+        "\"newText\":\"b\"}", &.{});
+    try outline_call(history, "codemode", "{\"code\":\"local p=\\\"src/b.py\\\"\\n" ++
+        "tools.edit{path=p, oldText=\\\"x\\\", newText=\\\"y\\\"}\\n" ++
+        "tools.write{path='notes.txt', content='z'}\"}", &.{
+        .{ .tool_call = .{
+            .id = "c1.1",
+            .name = "edit",
+            .args_json = "{\"path\":\"src/b.py\",\"oldText\":\"x\",\"newText\":\"y\"}",
+        } },
+        .{ .tool_call = .{
+            .id = "c1.2",
+            .name = "write",
+            .args_json = "{\"path\":\"notes.txt\",\"content\":\"z\"}",
+        } },
+    });
+    try outline_call(history, "write", try arena.print(
+        "{{\"path\":\"{s}/src/c.ts\",\"content\":\"x\"}}",
+        .{project.root},
+    ), &.{});
+    try outline_padding(history, arena, "step", "done");
+    const agent = native.agent();
+    const first = try agent.compact(arena);
+    try testing.expect(first == .changed);
+    try testing.expectEqual(1, native.folds);
+    const want = "\n\n" ++ outline_head ++
+        \\
+        \\src/c.ts: 1 definitions (typescript)
+        \\  1-3  function run()
+        \\src/b.py: 3 definitions (python)
+        \\  1-3  class Store
+        \\    2-3  def get
+        \\  5-6  def load
+        \\src/a.odin: 4 definitions (odin)
+        \\  3-5  Point struct
+        \\    4-4  x int
+        \\    4-4  y int
+        \\  7-9  scale proc
+    ;
+    var note = first.changed.summary;
+    errdefer std.debug.print("fold note:\n{s}\n", .{note});
+    try testing.expect(std.mem.find(u8, note, want ++ "\n\n" ++ REGIONS_HEAD) != null);
+    try testing.expect(std.mem.find(u8, note, "notes.txt:") == null);
+
+    // The next fold: a.odin moved down 2 lines; the block is built again (once) from the files.
+    try dir.writeFile(io, .{
+        .sub_path = "repo/src/a.odin",
+        .data = "package a\n\n// moved\n\n" ++ OUTLINE_A_ODIN["package a\n\n".len..],
+    });
+    try outline_padding(history, arena, "more", "ok");
+    const second = try agent.compact(arena);
+    try testing.expect(second == .changed);
+    try testing.expectEqual(2, native.folds);
+    note = second.changed.summary;
+    try testing.expectEqual(1, std.mem.count(u8, note, outline_head));
+    try testing.expect(std.mem.find(u8, note, "model summary: no old block\n\n" ++
+        outline_head ++ "\nsrc/c.ts") != null);
+    try testing.expect(std.mem.find(u8, note, "bogus") == null);
+    try testing.expect(std.mem.find(u8, note, "src/a.odin: 4 definitions (odin)\n" ++
+        "  5-7  Point struct\n    6-6  x int\n    6-6  y int\n  9-11  scale proc") != null);
+    try testing.expect(std.mem.find(u8, note, "src/b.py: 3 definitions") != null);
+    try testing.expect(std.mem.find(u8, note, "src/c.ts: 1 definitions") != null);
+    try receiver.finish();
+    // The summarizer does not see the previous block.
+    try testing.expectEqual(2, receiver.server.bodies.items.len);
+    try testing.expect(std.mem.find(u8, receiver.server.bodies.items[1], outline_head) == null);
+}
+
 fn fold_fixture_pair(
     history: *@import("history.zig"),
     id: []const u8,
