@@ -519,7 +519,8 @@ test "bash facts: the changed files line and the details in the reference order"
     try testing.expectEqualStrings("b", text_tail("a\xc3\xa9b", 30, 2));
 }
 
-test "bash facts: exit 1 of a search, a diff or a test is an answer, not a failure" {
+// reference: src/harness/natural_forms_test.odin:10
+test "reference exit1_benign_test: exit 1 classifies the last command" {
     const testing = std.testing;
     const Case = struct { command: []const u8, want: Benign };
     const cases = [_]Case{
@@ -550,6 +551,13 @@ test "bash facts: exit 1 of a search, a diff or a test is an answer, not a failu
         const got = exit1_benign(c.command, 1, .none, "", false);
         if (got != c.want) std.debug.print("{s}: got {t}\n", .{ c.command, got });
         try testing.expectEqual(c.want, got);
+        const expected = switch (c.want) {
+            .none => "",
+            .no_match => "no match",
+            .files_differ => "the files differ",
+            .false_test => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqualStrings(expected, if (got == .none) "" else got.text());
     }
     const nofile = "grep: nofile: No such file";
     try testing.expectEqual(.none, exit1_benign("grep foo nofile", 1, .none, nofile, false));
