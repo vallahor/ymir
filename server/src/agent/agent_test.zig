@@ -419,6 +419,77 @@ fn expect_guide_head(native: *const Native, id: []const u8, phase: guide_phase.P
     try testing.expectEqualStrings(guide_phase.TEXT.get(phase), head);
 }
 
+// reference: src/agent_core/guide_test.odin:243
+test "ledger guide: refused calls keep the changed phase" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: GuideProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const dir = project.fixture.dir;
+    try dir.deleteFile(testing.io, "repo/a.txt");
+    const root = try dir.realPathFileAlloc(testing.io, "repo", arena);
+    var policy = try GuideProject.Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"deny\":\"exec rm *\"}]}",
+    }, .{ .workspace = root, .project = root });
+    policy.mode = .full;
+    project.gate.put(policy, true);
+
+    const calls = [_]types.ToolCall{
+        .{ .id = "w1", .name = "write", .args_json = "{\"path\":\"a.txt\",\"content\":\"one\\n\"}" },
+        .{ .id = "b1", .name = "bash", .args_json = "{\"command\":\"rm -f a.txt\"}" },
+        .{
+            .id = "c1",
+            .name = "codemode",
+            .args_json = "{\"code\":\"tools.write{path='b.txt',content='two'}\\n" ++
+                "local c = string.format('rm -f %s', 'b.txt')\\ntools.bash{command=c}\"}",
+        },
+        .{
+            .id = "c2",
+            .name = "codemode",
+            .args_json = "{\"code\":\"tools.bash{command='rm -f b.txt'}\"}",
+        },
+        .{ .id = "b2", .name = "bash", .args_json = "{\"command\":\"exit 3\"}" },
+    };
+    var replies: [2 * calls.len]fake.Reply = undefined;
+    for (&calls, 0..) |*call, index| {
+        replies[2 * index] = try guide_answer(arena, "", call[0..1]);
+        replies[2 * index + 1] = .{ .script = .{ .text = "done" } };
+    }
+    var receiver: Harness = undefined;
+    try receiver.start(&replies, false);
+    defer receiver.close();
+    const native = &receiver.native;
+    native.config.parts.cwd = root;
+    native.guide.git_env = &project.git_env;
+    native.guide.pieces = GUIDE_PIECES;
+    native.tools = project.catalog.tools();
+    native.gate = project.gate.agent_gate();
+    var output: std.Io.Writer.Allocating = .init(arena);
+    const phases = [_]guide_phase.Phase{ .changed, .changed, .changed, .changed, .failed };
+    const errors = [_]bool{ false, true, true, true, true };
+    for (calls, phases, errors) |call, phase, is_error| {
+        try native.agent().prompt(.{ .text = "go" });
+        try pull(native, &output, null);
+        const result = try guide_result(native, call.id);
+        try testing.expectEqual(is_error, result.is_error);
+        // A policy hint may occupy the result's guide slot; it does not change the phase.
+        errdefer std.debug.print("guide phase for {s}\n", .{call.id});
+        try testing.expectEqual(phase, native.guide.phase.phase);
+        if (phase == .changed and is_error) {
+            const marker = comptime GUIDE_PREFIX ++ guide_phase.TEXT.get(.failed);
+            try testing.expect(std.mem.find(u8, result.parts[0].text, marker) == null);
+        }
+        if (std.mem.eql(u8, call.id, "c1")) {
+            try dir.access(testing.io, "repo/b.txt", .{});
+            const pre_run = "Refused before the script ran";
+            try testing.expect(std.mem.find(u8, result.parts[0].text, pre_run) == null);
+        }
+    }
+    try expect_guide_head(native, "b2", .failed);
+    try receiver.finish();
+}
+
 // reference: src/agent_core/guide_test.odin:183
 // A shell write outside Git counts before the same batch's verification.
 test "guide phase reference: bash outside git" {

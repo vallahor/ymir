@@ -3167,7 +3167,7 @@ fn prepare_finished_batch(
             .args = slot.call.args_json,
             .text = slot.result.text,
             .failed = slot.result.is_error,
-            .refused = slot.refused,
+            .refused = slot.refused or slot.result.refused,
             .nested = nested,
         };
     }

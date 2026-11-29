@@ -70,6 +70,8 @@ pub const Result = struct {
     /// Lives in the arena that `run` got.
     text: []const u8,
     is_error: bool = false,
+    /// The policy check refused the whole script before any call ran.
+    refused: bool = false,
     /// The tool's result details as JSON, for the session item; empty: none.
     details: []const u8 = "",
     /// This execution ended at the model answer boundary.

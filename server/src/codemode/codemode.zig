@@ -807,12 +807,12 @@ fn run_parsed(
             const calls = try prerun_module.literal_calls(arena, &parser.ast);
             break :checked try prerun_refusal(arena, check, calls, tools);
         };
-        // A pre-run refusal is a script error, as a run that failed before its first call.
-        if (refused.len > 0) return read_ahead(
-            arena,
-            try refusal(arena, "script error", refused, source.len),
-            &options,
-        );
+        // Retain the error text, but tell the guide that the policy ran no call.
+        if (refused.len > 0) {
+            var result = try refusal(arena, "script error", refused, source.len);
+            result.refused = true;
+            return read_ahead(arena, result, &options);
+        }
     }
     var runner: Runner = .{
         .arena = arena,
