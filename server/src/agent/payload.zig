@@ -13,7 +13,16 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 /// The segment kinds, in the wire's tokens.
-pub const Kind = enum { tool, base, workdir, instructions, skill, conversation, tool_result };
+pub const Kind = enum {
+    tool,
+    base,
+    workdir,
+    instructions,
+    skill,
+    fold,
+    conversation,
+    tool_result,
+};
 
 const Group = enum { tools, system, messages };
 
@@ -21,7 +30,7 @@ fn group_of(kind: Kind) Group {
     return switch (kind) {
         .tool => .tools,
         .base, .workdir, .instructions => .system,
-        .skill, .conversation, .tool_result => .messages,
+        .skill, .fold, .conversation, .tool_result => .messages,
     };
 }
 
@@ -32,6 +41,22 @@ pub const Segment = struct {
     tokens: i64,
     /// The text changes between requests (the conversation).
     dynamic: bool = false,
+    /// A skill whose removal is noted: its text leaves at the next cache rewrite.
+    pending: bool = false,
+};
+
+/// A skill removed from the payload. `note` is the text of its removal message, which joins
+/// the skill's own row.
+pub const Removal = struct {
+    name: []const u8,
+    note: []const u8,
+};
+
+/// What the request does not say about its messages.
+pub const Context = struct {
+    /// The text of the fold's summary message; empty when the history has no fold.
+    fold: []const u8 = "",
+    removals: []const Removal = &.{},
 };
 
 /// The breakdown of the last request. `segments` and `why` belong to the owner.
@@ -59,6 +84,7 @@ pub fn segments(
     arena: Allocator,
     request: *const types.Request,
     ratio: f64,
+    context: Context,
 ) error{OutOfMemory}![]Segment {
     var list: std.ArrayList(Segment) = .empty;
     for (request.tools) |tool| try add(
@@ -68,20 +94,34 @@ pub fn segments(
         tool.name,
         bytes_to_tokens(tool.name.len + tool.description.len + tool.schema.len),
         false,
+        false,
     );
     try system_segments(arena, &list, request.system);
     for (request.messages) |*message| {
+        const tokens = fold.tokens(message[0..1]);
         if (message.blocks.len == 1 and message.blocks[0] == .skill_text) {
             const skill = message.blocks[0].skill_text;
             const name = if (skill.provenance.name.len > 0) skill.provenance.name else "?";
             const label = try arena.print("skill: {s}", .{name});
-            try add(arena, &list, .skill, label, fold.tokens(message[0..1]), true);
+            const pending = for (context.removals) |removal| {
+                if (std.mem.eql(u8, removal.name, name)) break true;
+            } else false;
+            try add(arena, &list, .skill, label, tokens, true, pending);
+            continue;
+        }
+        if (removal_of(context.removals, message)) |name| {
+            const label = try arena.print("skill: {s}", .{name});
+            try add(arena, &list, .skill, label, tokens, true, true);
+            continue;
+        }
+        if (single_text_is(message, context.fold)) {
+            try add(arena, &list, .fold, "", tokens, true, false);
             continue;
         }
         const kind: Kind = for (message.blocks) |block| {
             if (block == .tool_result) break .tool_result;
         } else .conversation;
-        try add(arena, &list, kind, "", fold.tokens(message[0..1]), true);
+        try add(arena, &list, kind, "", tokens, true, false);
     }
     for (list.items) |*segment| segment.tokens = fold.scale_tokens(segment.tokens, ratio);
     std.mem.sort(Segment, list.items, {}, before);
@@ -102,7 +142,7 @@ fn system_segments(
             line_end + 1
         else
             rest.len;
-        try add(arena, list, .workdir, "", bytes_to_tokens(end), false);
+        try add(arena, list, .workdir, "", bytes_to_tokens(end), false, false);
         rest = rest[end..];
     }
     while (std.mem.find(u8, rest, INSTRUCTIONS_OPEN)) |open| {
@@ -123,11 +163,26 @@ fn system_segments(
             block[path_start..path_end],
             bytes_to_tokens(length),
             false,
+            false,
         );
         rest = block[length..];
     }
     base += rest.len;
-    try add(arena, list, .base, "", bytes_to_tokens(base), false);
+    try add(arena, list, .base, "", bytes_to_tokens(base), false, false);
+}
+
+/// The skill that a removal message belongs to: the message is exactly its note.
+fn removal_of(removals: []const Removal, message: *const types.Message) ?[]const u8 {
+    for (removals) |removal| {
+        if (single_text_is(message, removal.note)) return removal.name;
+    }
+    return null;
+}
+
+fn single_text_is(message: *const types.Message, text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (message.blocks.len != 1 or message.blocks[0] != .text) return false;
+    return std.mem.eql(u8, message.blocks[0].text, text);
 }
 
 fn bytes_to_tokens(bytes: usize) i64 {
@@ -142,15 +197,23 @@ fn add(
     name: []const u8,
     tokens: i64,
     dynamic: bool,
+    pending: bool,
 ) error{OutOfMemory}!void {
     if (tokens == 0 and kind != .tool) return;
     for (list.items) |*segment| {
         if (segment.kind == kind and std.mem.eql(u8, segment.name, name)) {
             segment.tokens += tokens;
+            segment.pending = segment.pending or pending;
             return;
         }
     }
-    try list.append(arena, .{ .kind = kind, .name = name, .tokens = tokens, .dynamic = dynamic });
+    try list.append(arena, .{
+        .kind = kind,
+        .name = name,
+        .tokens = tokens,
+        .dynamic = dynamic,
+        .pending = pending,
+    });
 }
 
 fn before(_: void, a: Segment, b: Segment) bool {
@@ -208,6 +271,7 @@ pub fn write(w: *Writer, last: Last) codec.EncodeError!void {
             .name = segment.name,
             .tokens = segment.tokens,
             .dynamic = segment.dynamic,
+            .pending = segment.pending,
         });
     }
     try w.writeAll("]}");
@@ -253,7 +317,7 @@ test "agent payload: the request's segments by group and size; instructions by p
         .messages = &messages,
         .tools = &tools,
     };
-    const list = try segments(arena, &request, 1);
+    const list = try segments(arena, &request, 1, .{});
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     for (list) |segment| try out.writer.print(

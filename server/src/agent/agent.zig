@@ -2491,12 +2491,28 @@ fn rule_cut(native: *Native, collect: *Collect, index: u8) TurnError!Answer {
     return .rule_cut;
 }
 
+/// The text of the summary message that a fold left first in the history, else empty.
+fn fold_note(native: *const Native) []const u8 {
+    const messages = native.history.items();
+    if (!native.history.has_fold or messages.len == 0) return "";
+    const blocks = messages[0].blocks;
+    return if (blocks.len == 1 and blocks[0] == .text) blocks[0].text else "";
+}
+
 /// Keeps the breakdown of `sent` for `x-ymir/payload`.
 fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) error{
     OutOfMemory,
 }!void {
     const ratio = native.context_ratio;
-    const list = try payload_module.segments(arena, sent, ratio);
+    // Outside the lock: the skill session has its own.
+    const removals: []const payload_module.Removal = if (native.config.skills) |session|
+        try session.removals(arena)
+    else
+        &.{};
+    const list = try payload_module.segments(arena, sent, ratio, .{
+        .fold = native.fold_note(),
+        .removals = removals,
+    });
     native.lock();
     defer native.unlock();
     _ = native.payload_arena.reset(.retain_capacity);
@@ -2533,7 +2549,8 @@ fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
         null;
     native.lock();
     defer native.unlock();
-    native.payload.usage = got;
+    // A call that reports no tokens keeps the usage of the last one that did.
+    if (got.input + got.output + got.cache_read + got.cache_write > 0) native.payload.usage = got;
     const t = &native.totals;
     t.input += @intCast(got.input);
     t.output += @intCast(got.output);
@@ -5135,6 +5152,118 @@ const OutputFixture = struct {
         project.fixture.cleanup();
     }
 };
+
+// reference: src/agent_core/payload_test.odin:163
+// The fixture adds the facts that the Zig route needs: a skill session supplies the skill
+// rows and the removal note (the history holds only the conversation).
+test "reference: payload dynamic rows and usage" {
+    const testing = std.testing;
+    const skills_module = @import("../runner/skills.zig");
+    const SkillSession = @import("../runner/skill_session.zig");
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const native = &project.native;
+    const io = testing.io;
+    const pdf_text: [800]u8 = @splat('p');
+    const web_text: [400]u8 = @splat('w');
+    const summary: [1200]u8 = @splat('f');
+    const result_text: [2000]u8 = @splat('r');
+    try project.fixture.dir.writeFile(io, .{ .sub_path = "pdf.md", .data = &pdf_text });
+    try project.fixture.dir.writeFile(io, .{ .sub_path = "web.md", .data = &web_text });
+    const entries = [_]skills_module.Entry{
+        .{
+            .info = .{
+                .name = "pdf",
+                .path = try project.fixture.dir.realPathFileAlloc(io, "pdf.md", arena),
+                .on = true,
+            },
+            .hidden = false,
+            .sub = false,
+        },
+        .{
+            .info = .{
+                .name = "web",
+                .path = try project.fixture.dir.realPathFileAlloc(io, "web.md", arena),
+                .on = true,
+            },
+            .hidden = false,
+            .sub = false,
+        },
+    };
+    var session: SkillSession = .init(testing.allocator, io, &entries);
+    defer session.deinit();
+    native.config.skills = &session;
+    defer native.config.skills = null;
+    try native.history.fold(&summary, 0, &.{});
+    try native.history.append_text(.user, "Synthetic task.");
+    try native.history.append(.{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+        .id = "c1",
+        .name = "read",
+        .args_json = "{}",
+    } }} });
+    try native.history.append(.{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = "c1",
+        .parts = &.{.{ .text = &result_text }},
+    } }} });
+    for ([_][]const u8{ "{\"load\":\"pdf\"}", "{\"load\":\"web\"}" }) |call| {
+        try testing.expect(!(try session.call(arena, call)).failed);
+    }
+    var sent = try native.request_of(arena, try native.prefix(arena), null);
+    try native.keep_payload(arena, &sent);
+    const rows = native.payload.segments;
+    const pdf_at = try test_payload_row(native.payload, .skill, "skill: pdf");
+    const web_at = try test_payload_row(native.payload, .skill, "skill: web");
+    const pdf = rows[pdf_at];
+    const web = rows[web_at];
+    try testing.expect(pdf.dynamic and web.dynamic);
+    try testing.expect(pdf.tokens > web.tokens and web.tokens > 0);
+    const fold_row = rows[try test_payload_row(native.payload, .fold, "")];
+    try testing.expect(fold_row.dynamic and fold_row.tokens >= 300);
+    const result_row = rows[try test_payload_row(native.payload, .tool_result, "")];
+    try testing.expect(result_row.dynamic and result_row.tokens >= 500);
+    _ = try test_payload_row(native.payload, .conversation, "");
+    // skills sort by size inside the group
+    try testing.expect(pdf_at < web_at);
+    // the usage of the last request, once it reports
+    try testing.expectEqual(null, native.payload.usage);
+    _ = native.count(.{});
+    try testing.expectEqual(null, native.payload.usage);
+    _ = native.count(.{ .input = 1000, .output = 50, .cache_read = 8000, .cache_write = 200 });
+    const usage = native.payload.usage orelse return error.MissingPayloadUsage;
+    try testing.expectEqual(8000, usage.cache_read);
+    const json = try native.agent().payload(arena);
+    try testing.expect(std.mem.find(u8, json, "\"usage\":{\"known\":true,\"input\":1000," ++
+        "\"output\":50,\"cacheRead\":8000,\"cacheWrite\":200}") != null);
+    try testing.expect(std.mem.find(u8, json, "\"kind\":\"skill\",\"name\":\"skill: pdf\"") != null);
+    try testing.expect(!pdf.pending and std.mem.find(u8, json, "\"pending\":false") != null);
+    // Remove: the off note joins the skill's row, which is pending until the next cache rewrite
+    try testing.expect(!(try session.call(arena, "{\"drop\":\"web\"}")).failed);
+    sent = try native.request_of(arena, try native.prefix(arena), null);
+    try native.keep_payload(arena, &sent);
+    const web_later = native.payload.segments[
+        try test_payload_row(native.payload, .skill, "skill: web")
+    ];
+    const pdf_later = native.payload.segments[
+        try test_payload_row(native.payload, .skill, "skill: pdf")
+    ];
+    try testing.expect(web_later.pending and !pdf_later.pending);
+    try testing.expect(web_later.tokens > web.tokens);
+    const later = try native.agent().payload(arena);
+    try testing.expect(std.mem.find(u8, later, "\"name\":\"skill: web\",\"tokens\":") != null);
+}
+
+fn test_payload_row(
+    last: payload_module.Last,
+    kind: payload_module.Kind,
+    name: []const u8,
+) error{MissingPayloadRow}!usize {
+    for (last.segments, 0..) |row, index| {
+        if (row.kind == kind and std.mem.eql(u8, row.name, name)) return index;
+    }
+    return error.MissingPayloadRow;
+}
 
 // reference: src/agent_core/codemode_output_test.odin:341
 test "reference: a selected excerpt stays small in the provider request" {

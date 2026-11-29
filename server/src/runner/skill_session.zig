@@ -8,6 +8,7 @@ const skills = @import("skills.zig");
 const catalog = @import("../codemode/catalog.zig");
 const types = @import("../providers/types.zig");
 const transcript = @import("../agent/transcript.zig");
+const payload_module = @import("../agent/payload.zig");
 const Kind = @import("../agent/skill_marks.zig").Kind;
 
 io: Io,
@@ -414,6 +415,30 @@ pub fn mark_loaded(session: *SkillSession, list: []@import("../wire/protocol.zig
         else
             false;
     }
+}
+
+/// The skills whose removal is noted but whose text is still in the payload, with the text
+/// of the removal message. A rewrite or a new load ends the removal.
+pub fn removals(
+    session: *SkillSession,
+    arena: Allocator,
+) Allocator.Error![]const payload_module.Removal {
+    session.mutex.lockUncancelable(session.io);
+    defer session.mutex.unlock(session.io);
+    var out: std.ArrayList(payload_module.Removal) = .empty;
+    for (session.names.items, 0..) |state, name_index| {
+        if (state.payload != .pending) continue;
+        const index: NameIndex = @fromBackingInt(@as(u32, @intCast(name_index)));
+        var at = session.events.items.len;
+        while (at > state.from) {
+            at -= 1;
+            const event = session.events.items[at];
+            if (event.name != index or event.kind != .@"ymir-skill-off") continue;
+            try out.append(arena, .{ .name = state.text, .note = event.text });
+            break;
+        }
+    }
+    return out.items;
 }
 
 pub fn pending(session: *SkillSession) bool {
