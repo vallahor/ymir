@@ -1064,3 +1064,121 @@ test "ledger prefetch: literal reads before the edit have canonical arguments" {
         );
     }
 }
+// reference: src/codemode/prefetch_syntax_test.odin:14
+test "ledger prefetch: AST boundaries" {
+    const cases = [_]struct { source: []const u8, want: []const []const u8 = &.{} }{
+        .{
+            .source = "local p=(\"src/\" .. \"main.odin\"); local n=(12); " ++
+                "tools.read{path=p,offset=n}",
+            .want = &.{"read {\"offset\":12,\"path\":\"src/main.odin\"}"},
+        },
+        .{
+            .source = "local p=\"a\";local p=(p .. \"b\");read_all(p)",
+            .want = &.{"read {\"byte\":0,\"bytes\":true,\"path\":\"ab\",\"whole\":true}"},
+        },
+        .{
+            .source = "local p=\"a\";read_all(p);p=\"b\";read_all(p)",
+            .want = &.{"read {\"byte\":0,\"bytes\":true,\"path\":\"a\",\"whole\":true}"},
+        },
+        .{ .source = "local p=\"a\";local p=missing;read_all(p)" },
+        .{ .source = "local tools={};tools.read{path=\"a\"}" },
+        .{ .source = "local async={};async.read{path=\"a\"}" },
+        .{ .source = "local read_all=function() end;read_all(\"a\")" },
+        .{ .source = "local p=\"a\";do local p=\"b\";read_all(p) end;read_all(p)" },
+        .{ .source = "if true then read_all(\"a\") end;read_all(\"b\")" },
+        .{ .source = "for i=1,2 do read_all(\"a\") end;read_all(\"b\")" },
+        .{ .source = "while false do read_all(\"a\") end;read_all(\"b\")" },
+        .{ .source = "local function f() read_all(\"a\") end;read_all(\"b\")" },
+        .{ .source = "function f() read_all(\"a\") end;read_all(\"b\")" },
+        .{
+            .source = "local f=function() read_all(\"never\") end;read_all(\"active\")",
+            .want = &.{"read {\"byte\":0,\"bytes\":true,\"path\":\"active\",\"whole\":true}"},
+        },
+        .{ .source = "local a,b=\"a\",\"b\";read_all(a)" },
+        .{
+            .source = "local states, tracking, attempts = {}, {}, {};" ++
+                "tools.read{path=\"a\"};tools.read{path=\"b\"};",
+            .want = &.{},
+        },
+        .{
+            .source = "tools.read{path=\"a\"};gate{};tools.read{path=\"b\"}",
+            .want = &.{"read {\"path\":\"a\"}"},
+        },
+        .{ .source = "local p=unknown();read_all(p);read_all(\"b\")" },
+        .{
+            .source = "unknown(tools.read{path=\"a\"});tools.read{path=\"b\"}",
+            .want = &.{"read {\"path\":\"a\"}"},
+        },
+        .{ .source = "tools.read{path=unknown()};tools.read{path=\"b\"}" },
+        .{ .source = "local x=false and tools.read{path=\"never\"};tools.read{path=\"b\"}" },
+        .{ .source = "local x=true or tools.read{path=\"never\"};tools.read{path=\"b\"}" },
+        .{ .source = "tools.read = function() end;tools.read{path=\"a\"}" },
+        .{ .source = "local t={path=\"a\"};tools.read(t)" },
+        .{ .source = "local path=\"other\";tools.read{[path]=\"a\"}" },
+        .{ .source = "tools:read{path=\"a\"}" },
+        .{ .source = "local k=\"read\";tools[k]{path=\"a\"}" },
+        .{
+            .source = "((tools[\"read\"])){[\"path\"]=(\"a\" .. \"b\")}",
+            .want = &.{"read {\"path\":\"ab\"}"},
+        },
+        .{
+            .source = "async[\"ymir__read\"]{path=\"a\"}",
+            .want = &.{"read {\"path\":\"a\"}"},
+        },
+        .{ .source = "tools.mcp__ymir__ymir__read{path=\"a\"}" },
+        .{ .source = "read_all(\"a\",tools.edit{path=\"b\"});tools.read{path=\"c\"}" },
+        .{
+            .source = "read_all(\"a\",read_all(\"b\"))",
+            .want = &.{"read {\"byte\":0,\"bytes\":true,\"path\":\"b\",\"whole\":true}"},
+        },
+        .{ .source = "tools.read({path=\"a\"},{structured=true,limit=3})" },
+        .{ .source = "tools.read({path=\"a\"},{structured=\"yes\"})" },
+        .{ .source = "tools.read{path=\"a\",[1]=\"mixed\"}" },
+        .{
+            .source = "tools.read{path=\"a\",path=\"b\",offset=nil}",
+            .want = &.{"read {\"path\":\"b\"}"},
+        },
+        .{
+            .source = "tools.read{path=\"a\"}; -- tools.edit{}\nlocal s=[==[tools.edit{};" ++
+                "tools.read{path=\"fake\"}]==];tools.read{path=\"b\"}",
+            .want = &.{ "read {\"path\":\"a\"}", "read {\"path\":\"b\"}" },
+        },
+        .{ .source = "tools.read{path=\"a\"}; if" },
+        .{ .source = "tools.read{path=\"a\",limit=1.5}" },
+    };
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    for (cases) |case| {
+        errdefer std.debug.print("prefetch source: {s}\n", .{case.source});
+        try expect_prefetch_sites(&parser, case.source, case.want);
+    }
+    const source_bytes_max = 16 * 1024;
+    const oversized: [source_bytes_max + 1]u8 = @splat('x');
+    var too_many_nodes: [source_bytes_max]u8 = undefined;
+    for (0..source_bytes_max / 4) |index| {
+        too_many_nodes[index * 4 ..][0..4].* = "f();".*;
+    }
+    const left: [80]u8 = @splat('(');
+    const right: [80]u8 = @splat(')');
+    const deep = left ++ "tools.read{path=\"a\"}" ++ right;
+    for ([_][]const u8{ &oversized, &too_many_nodes, deep }) |source| {
+        try expect_prefetch_sites(&parser, source, &.{});
+    }
+}
+
+fn expect_prefetch_sites(parser: *Parser, source: []const u8, want: []const []const u8) !void {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const parsed = try parser.parse(source, .{ .preserve_expressions = true });
+    const sites = if (parsed)
+        try prefetch_module.sites(memory.allocator(), &parser.ast, null)
+    else
+        &.{};
+    try testing.expectEqual(want.len, sites.len);
+    for (want, sites) |expected, site| {
+        var buffer: [256]u8 = undefined;
+        const got = try std.mem.print(&buffer, "{t} {s}", .{ site.tool, site.args });
+        try testing.expectEqualStrings(expected, got);
+    }
+}
