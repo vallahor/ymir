@@ -626,7 +626,9 @@ pub const View = struct {
         const start: u32 = @intCast(view.cached.items.len);
         errdefer view.cached.shrinkRetainingCapacity(start);
         view.row_start = start;
-        try view.add_row(gpa, row, layout, fresh_key);
+        const empty_message = row.kind == .agent_message and row.body.len == 0 and
+            row.extra.len == 0;
+        if (!empty_message) try view.add_row(gpa, row, layout, fresh_key);
         if (view.cached.items.len - start > LINES_MAX) {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
@@ -636,8 +638,7 @@ pub const View = struct {
             if (line.kind == .rich_block) view.rich_count += 1;
         }
         entry.foldable = row.kind == .tool_call and row.state != .failed and row.patch.len == 0;
-        entry.empty_message = row.kind == .agent_message and row.body.len == 0 and
-            row.extra.len == 0;
+        entry.empty_message = empty_message;
         entry.steer = row.kind == .user_message and row.steer;
         entry.group = old.group;
         entry.start = start;
@@ -651,7 +652,7 @@ pub const View = struct {
                 entry.bubble_text_width = @max(entry.bubble_text_width, advance);
             }
         }
-        assert(entry.count > 0);
+        assert(entry.count > 0 or entry.empty_message);
         view.rows.items[index] = entry;
         if (old.count != entry.count or old.foldable or entry.foldable or
             old.empty_message != entry.empty_message or old.steer != entry.steer)

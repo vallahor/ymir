@@ -3379,8 +3379,8 @@ test "agent recovery: an empty answer goes on" {
     );
 }
 
-// No reference cap test for stop: src/agent_core/recover_test.odin (stop_again, empty_answer).
 // Live matrix v3 C2: three empty answers after a tool result, then normal completion.
+// no reference test: git grep -n 'stop_again' a0301b53d -- '*test.odin'
 test "agent recovery: repeated empty answers after a tool complete the turn" {
     const empty: fake.Reply = .{ .script = .{ .text = "", .deltas = 0 } };
     const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, empty, empty, empty };
@@ -3440,6 +3440,7 @@ test "agent recovery: length discards both calls and sends the retained text" {
     try expect_no_tool_effects(&tools);
 }
 
+// no reference test: git grep -n 'stop_again' a0301b53d -- '*test.odin'
 test "agent recovery: empty and malformed batches share the two-continuation cap" {
     // A call with no name is a malformed batch; cut arguments are not (the next test).
     const empty: fake.Reply = .{ .script = .{ .deltas = 0 } };
@@ -7679,8 +7680,8 @@ test "agent core: metrics: fake prompt to first event and to completion" {
     try h.finish();
 }
 
-// No reference test: git grep -n 'assistant_start' a0301b53d -- 'src/runner/*test.odin'.
 // Live matrix v3 C3: the tool-bearing message encloses the nested call, not the result.
+// no reference test: git grep -n 'assistant_start' a0301b53d -- 'src/runner/*test.odin'
 test "runner: the tool-only assistant message encloses the nested call" {
     const gpa = testing.allocator;
     var memory: std.heap.ArenaAllocator = .init(gpa);
