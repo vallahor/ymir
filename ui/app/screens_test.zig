@@ -210,6 +210,34 @@ test "app sidebar: Up and Down select in range, Enter opens, n makes a session" 
     try testing.expectEqual(app_file.Pane.sidebar, app.focus);
 }
 
+// no reference test: git grep -niE 'test.*(pick_folder|folder.*shortcut)' a0301b53d -- src/gui
+test "open folder route: the icon and shortcut request the same chooser" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project_root("/p");
+    app.composer.set_text("Keep this draft");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, pixels_wide);
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.take_folder_picker());
+    try t.click_tag(ctx, "side_open_folder");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.take_folder_picker());
+    // The platform gives back no path on cancel. No session or draft state changes.
+    try testing.expect(!app.take_folder_picker());
+    try testing.expectEqualStrings("/p", app.project_root());
+    try testing.expectEqualStrings("Keep this draft", app.composer.text());
+    try testing.expect(app.current() == null);
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+
+    const mods: ymui.event.Modifiers = .{ .super = true };
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'o', .mods = mods } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.take_folder_picker());
+}
+
 test "app sidebar: a click on a row opens its session" {
     var app: App = undefined;
     try fixed_app(&app);
