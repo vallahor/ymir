@@ -555,8 +555,9 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
             app.side.first = 0;
             ctx.refresh(@src());
         }
-        // Opening another folder needs a host call that does not exist yet: the button only shows.
-        _ = try icon_button(ctx, @src(), .folder_plus, sizes.search, "side_open_folder");
+        if (try icon_button(ctx, @src(), .folder_plus, sizes.search, "side_open_folder")) {
+            if (pixels) app.folder_picker_requested = true;
+        }
         if (try icon_button(ctx, @src(), .square_pen, sizes.search, "side_new_session")) {
             app.intent = .create;
             app.focus = .composer;

@@ -73,18 +73,36 @@ pub fn fetch_sessions(
     method: *wire.Method,
 ) ymir_client.client.Error!?*SessionPage {
     if (!client.serves(.@"project/sessions")) return null;
+    method.* = .@"project/sessions";
+    const sessions = try project_sessions(client, arena, project);
+    return fetch_rosters(client, arena, sessions, method);
+}
+
+fn project_sessions(
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+) ymir_client.client.Error![]const wire.SessionSummary {
     const params: wire.ProjectSessionsParams = switch (project) {
         .id => |id| .{ .project = id, .limit = SESSIONS_PAGE },
         .root => |root| .{ .root = root, .limit = SESSIONS_PAGE },
     };
-    method.* = .@"project/sessions";
     const listed = try client.call(arena, .@"project/sessions", params);
+    return listed.sessions;
+}
+
+fn fetch_rosters(
+    client: *Client,
+    arena: Allocator,
+    sessions: []const wire.SessionSummary,
+    method: *wire.Method,
+) ymir_client.client.Error!*SessionPage {
     const page = try arena.create(SessionPage);
-    page.* = .{ .sessions = listed.sessions };
+    page.* = .{ .sessions = sessions };
     if (!client.serves(.@"workers/list")) return page;
     method.* = .@"workers/list";
-    const limit = @min(listed.sessions.len, Rosters.OWNERS_MAX);
-    for (listed.sessions[0..limit], 0..) |summary, index| {
+    const limit = @min(sessions.len, Rosters.OWNERS_MAX);
+    for (sessions[0..limit], 0..) |summary, index| {
         const rows = try client.call(arena, .@"workers/list", .{ .session = summary.id });
         page.background.append(summary.id, rows.workers) catch {
             page.partial = true;
@@ -115,6 +133,66 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Proj
     const page = fetch_sessions(client, arena, project, &method) catch |err|
         return report(app, client, @tagName(method), err);
     if (page) |rows| try install_sessions(app, rows);
+}
+
+/// Open the newest session of a chosen folder, or make its first session on this host.
+/// A null path is a cancelled chooser; it does not call the host or change the app.
+pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const u8) bool {
+    const picked = path orelse return false;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = ymir_client.discover.real_folder(client.io, picked, &buffer) catch |err| {
+        app.composer.set_notice(.failure, "Open folder: {t}", .{err});
+        return false;
+    };
+    if (std.mem.eql(u8, root, app.project_root())) return false;
+    open_folder_session(app, client, arena, root) catch |err| {
+        report(app, client, "Open folder", err) catch {
+            app.composer.set_notice(.failure, "Open folder: disconnected from the host", .{});
+        };
+    };
+    return std.mem.eql(u8, root, app.project_root());
+}
+
+fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []const u8) Error!void {
+    const project: Project = .{ .root = root };
+    const sessions = try project_sessions(client, arena, project);
+    const draft_key = try app.gpa.print("new:{s}", .{root});
+    var adopted = false;
+    defer if (!adopted) app.gpa.free(draft_key);
+    const kind: app_file.SessionKind = if (sessions.len == 0) .created else .existing;
+    const id = if (kind == .existing) sessions[0].id else create: {
+        const created = try client.call(arena, .@"session/create", .{ .root = root });
+        break :create created.session.id;
+    };
+    // Folder selection is not a submission. Leave a draft with its original folder.
+    if (app.current() == null and app.new_draft_key.len != 0 and kind == .created) {
+        try app.composer.leave(app.gpa, app.new_draft_key);
+    }
+    const opened = open_session(app, client, arena, id, kind);
+    if (app.current()) |current| if (std.mem.eql(u8, current, id)) {
+        app.set_project_root(root);
+        app.set_project(std.fs.path.basename(root));
+        app.gpa.free(app.new_draft_key);
+        app.new_draft_key = draft_key;
+        adopted = true;
+        app.side.projects[0] = .{};
+        app.side.first = 0;
+        app.side.wheeled = false;
+        app.side.pending = null;
+        app.side.background = .{};
+        try app.set_sessions(sessions);
+        try app.add_session(id);
+        try opened;
+        const listed = if (kind == .created)
+            try project_sessions(client, arena, project)
+        else
+            sessions;
+        var method: wire.Method = .@"workers/list";
+        const page = try fetch_rosters(client, arena, listed, &method);
+        try install_sessions(app, page);
+        return;
+    };
+    try opened;
 }
 
 /// The first page of the sessions when the app starts. A failure shows as a notice and the

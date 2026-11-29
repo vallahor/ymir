@@ -698,7 +698,7 @@ fn app_screen(
         .state_dir = persistence.directory(),
         .environ = init.environ_map,
     });
-    persistence.save_on_exit(io, gpa, &app, project_folder);
+    persistence.save_on_exit(io, gpa, &app, app.project_root());
     try report.finish();
     return 0;
 }
@@ -749,6 +749,7 @@ fn app_loop(
         .origin = .{ .project = loop.project_folder },
     } };
     defer github.deinit(renderer.io);
+    var github_root: [std.fs.max_path_bytes]u8 = undefined;
     var terminals: @import("TerminalRuntime.zig") = .{};
     defer terminals.deinit(app.gpa);
     app.terminals.available = @TypeOf(terminals).supported;
@@ -763,12 +764,29 @@ fn app_loop(
     while (!renderer.quit_requested) {
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
+        if (renderer.take_picked_folder()) |path| {
+            if (connection.open_folder(app, arena, path)) {
+                const mode = github.source.mode;
+                github.deinit(renderer.io);
+                app.pulls.deinit();
+                app.pulls = .{ .project = true };
+                const root = app.project_root();
+                @memcpy(github_root[0..root.len], root);
+                github = .{ .source = .{
+                    .mode = mode,
+                    .origin = .{ .project = github_root[0..root.len] },
+                } };
+            }
+            pending = .intent;
+        }
+        const folder = app.project_root();
         if (renderer.frame_delay(schedule, pending != null) == 0) {
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
-            @import("session_path.zig").find(app, renderer.io, .{ .project = loop.project_folder });
+            @import("session_path.zig").find(app, renderer.io, .{ .project = folder });
             const frame = try renderer.draw(ctx, app, loop.report, reason);
             const image_opened = @import("composer_image.zig").open(app, renderer);
+            if (app.take_folder_picker()) renderer.pick_folder(folder);
             if (app.composer.pick_files) {
                 app.composer.pick_files = false;
                 renderer.pick_files();
@@ -791,14 +809,14 @@ fn app_loop(
             if (export_request) |request| {
                 var path: [toasts.PATH_BYTES_MAX]u8 = undefined;
                 _ = rich_export.export_block(renderer, ctx, app, &frame, request, .{
-                    .project_folder = loop.project_folder,
+                    .project_folder = folder,
                     .now_ms = renderer.now_ms(),
                     .path = &path,
                 });
             }
             schedule = .after_frame(&frame, renderer.now_ms());
             if (app.files.take_reveal()) |relative| {
-                reveal_file(renderer.io, arena, loop.project_folder, relative);
+                reveal_file(renderer.io, arena, folder, relative);
             }
             const storage_changed = @import("state_store").Persistence
                 .refresh_storage(renderer.io, app, loop.state_dir);
@@ -827,7 +845,7 @@ fn app_loop(
         if (connection.pump(app, arena, renderer.now_ms())) pending = .host;
         if (github.pump(&app.pulls, app.gpa, renderer.io, renderer.now_ms())) pending = .intent;
         if (try terminals.pump(&app.terminals, app.gpa, renderer.io, arena, .{
-            .folder = loop.project_folder,
+            .folder = folder,
             .environ = loop.environ,
             .mode = .window,
         })) pending = .intent;
