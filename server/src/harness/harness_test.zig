@@ -286,7 +286,7 @@ test "harness bash tool status: each warm and fresh call has a new path" {
 }
 
 test "harness bash tool status: private directories, file and late writer" {
-    try skip_windows();
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -3666,7 +3666,7 @@ fn wait_for_rg(dir: Io.Dir) CancelStart {
 
 // reference: src/harness/search_cancel_test.odin:24
 test "search receiver: cancel does not start rg or leave its started process alive" {
-    try skip_windows();
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -4004,7 +4004,7 @@ fn reference_bg_pids(arena: std.mem.Allocator, path: []const u8) ![2]i32 {
 
 // reference: src/harness/bg_test.odin:16
 test "harness reference bash: background jobs wait, isolate, stop and end" {
-    try skip_windows();
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
     var session_ended = false;
