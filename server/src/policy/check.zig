@@ -665,6 +665,13 @@ pub fn actions_of(
             };
         },
         .git => {
+            if (document.find(ROOT, "history")) |history| {
+                if (document.tag(history) == .object) {
+                    try out.append(arena, .{ .kind = .exec, .target = "git show" });
+                    try out.append(arena, .{ .kind = .exec, .target = "git log" });
+                    return .{ .actions = out.items };
+                }
+            }
             try out.append(arena, .{ .kind = .exec, .target = git_command(&document) });
             return .{ .actions = out.items };
         },
@@ -3506,6 +3513,19 @@ fn actions_text(
         try out.print(arena, "{s} {s};", .{ action.kind_word(item.kind), item.target });
     }
     return out.items;
+}
+
+// no reference test: git grep -n -F 'git log -L' at a0301b53d; approved item B.
+test "git item B: history requires permission for both git commands" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .home = "/h", .workspace = "/p" });
+    defer policy.deinit();
+    const fixed: FixedRuns = .{ .model = "main-model" };
+    const args = "{\"history\":{\"path\":\"a.zig\",\"symbol\":\"answer\"}}";
+    const actions = try actions_text(arena, &policy, fixed.runs(), "git_state", args);
+    try testing.expectEqualStrings("exec git show;exec git log;", actions);
 }
 
 test "coordination actions: each tool and helper gives the actions of its effect" {
