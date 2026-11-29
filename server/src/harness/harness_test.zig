@@ -1757,6 +1757,40 @@ test "harness catalog: a file change made before an interrupt stays and the call
     try testing.expectEqualStrings("kept\n", kept);
 }
 
+// no reference test: git grep -n 'tags_incomplete' a0301b53d -- '*_test.odin' finds none, and
+// read_tags_test.odin:168 has no json=true case with only missing names. Expected bytes: the
+// reference binary's tool_call item (handoff of run yw_7998f980f3c4dae0, probe/ref-*.log).
+test "harness agent tools: direct read incomplete search and json miss results" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    try fixture.tmp.dir.createDirPath(io, "root/h");
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/h/a.foo", .data = "Target here\n" });
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/z.zig", .data = "fn Other() void {}\n" });
+    const tools = agent_tools.of(&fixture.harness);
+    const arena = fixture.arena_state.allocator();
+    const incomplete = tools.run(arena, .{ .id = "1", .name = "read", .args_json =
+        \\{"path":"h","symbol":"Target"}
+    }, &fixture.no_stop);
+    const hint = "incomplete symbol search: candidate h/a.foo has only line-based guesses; " ++
+        "symbol absence is not established; no usable outline for this file; use LSP or text " ++
+        "search; line-based guesses do not establish symbol absence; absence is not " ++
+        "established; narrow the path or use LSP/text search";
+    try testing.expect(incomplete.is_error);
+    try testing.expectEqualStrings(hint, incomplete.text);
+    const details = "{\"hint\":\"" ++ hint ++ "\",\"incomplete\":true}";
+    try testing.expectEqualStrings(details, incomplete.details);
+    const miss = tools.run(arena, .{ .id = "2", .name = "read", .args_json =
+        \\{"path":"z.zig","symbols":["Nope"],"json":true}
+    }, &fixture.no_stop);
+    try testing.expect(!miss.is_error);
+    const answer = "{\"items\":[],\"missing\":[{\"name\":\"Nope\",\"nearest\":[]}]}";
+    try testing.expectEqualStrings(answer, miss.text);
+    try testing.expectEqualStrings("", miss.details);
+}
+
 test "harness agent tools: schemas, lanes and calls through the seam" {
     try skip_windows();
     var fixture: Fixture = undefined;

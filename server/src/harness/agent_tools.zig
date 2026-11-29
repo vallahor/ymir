@@ -58,7 +58,11 @@ fn run(
         .parent_call_id = call.id,
         .status = call.status,
     }, stop, .direct);
-    const details = if (structured or kind == .grep or kind == .find) result.details_json else "";
+    // A read item shows only the details its result names for the wire (an incomplete search).
+    const details = if (structured or kind == .grep or kind == .find)
+        result.details_json
+    else
+        result.wire_details;
     if (result.nav.len == 0) {
         return .{ .text = result.text, .is_error = result.failed, .details = details };
     }

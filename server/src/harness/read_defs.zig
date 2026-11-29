@@ -653,6 +653,7 @@ fn shape_of(args: Args, structured: bool, bare: bool) Shape {
         .callees = single_symbol and args.boolean("callees"),
         .skeleton = single_symbol and args.boolean("skeleton"),
         .structured = structured,
+        .bare = bare,
         .bare_symbol = bare and single_symbol and !args.boolean("body"),
         .single_symbol = single_symbol,
     };
@@ -1763,8 +1764,11 @@ fn project_root(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]con
 fn incomplete_search(arena: Allocator, why: []const u8) Allocator.Error!Result {
     var result = try files.fail(arena, "incomplete symbol search: {s}; absence is not " ++
         "established; narrow the path or use LSP/text search", .{why});
-    const Details = struct { incomplete: bool, hint: []const u8 };
-    result.details_json = try to_json(arena, Details{ .incomplete = true, .hint = result.text });
+    // The keys in the order of the reference wire item (it sorts them), so a direct call's
+    // item shows the same bytes.
+    const Details = struct { hint: []const u8, incomplete: bool };
+    result.details_json = try to_json(arena, Details{ .hint = result.text, .incomplete = true });
+    result.wire_details = result.details_json;
     return result;
 }
 
@@ -1829,6 +1833,8 @@ const Shape = struct {
     callees: bool,
     skeleton: bool,
     structured: bool,
+    /// json=true: the answer is the JSON text.
+    bare: bool = false,
     /// json=true with one symbol: its matches as a bare list, or the text failure.
     bare_symbol: bool = false,
     /// symbol= with no symbols=: a miss in a file guessed by lines is one line.
@@ -1922,15 +1928,21 @@ fn answer(
             .text = "",
             .details_json = try to_json(arena, try picked(arena, all, found.at)),
         };
-    } else if (shape.structured) return answer_json(
-        arena,
-        sources,
-        all,
-        picks.items,
-        many.items,
-        missing.items,
-        caller_list,
-    );
+    } else if (shape.structured) {
+        var result = try answer_json(
+            arena,
+            sources,
+            all,
+            picks.items,
+            many.items,
+            missing.items,
+            caller_list,
+        );
+        // json=true answers with the JSON also when no name was found (reference
+        // src/harness/read_tags.odin:582 tags_out).
+        if (shape.bare) result.failed = false;
+        return result;
+    }
 
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
