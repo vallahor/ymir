@@ -1983,6 +1983,12 @@ fn model_of(
     // A provider plugin comes first: the registry let it win a built-in id only by override.
     if (plugin_provider_of(entries, provider)) |found|
         return plugin_model_of(arena, found, model, env);
+    // A custom URL comes before the built-in base of the same id (reference endpoint_of,
+    // src/agent_core/agent_core.odin:356). A disabled or absent subscription cannot fall
+    // through to a custom URL.
+    if (!is_subscription(provider)) {
+        if (try custom_model_of(arena, provider, model, env)) |custom| return custom;
+    }
     if (descriptor_module.find(provider)) |found| {
         const secret = if (found.key_env.len > 0) env.get(found.key_env) orelse "" else "";
         const window = for (descriptor_module.CATALOG) |listed| {
@@ -1991,9 +1997,17 @@ fn model_of(
         } else Native.WINDOW_DEFAULT;
         return .{ .descriptor = found.*, .model = model, .secret = secret, .window = window };
     }
-    // A disabled or absent subscription cannot fall through to a custom URL.
-    if (is_subscription(provider)) return null;
-    // A custom provider of the environment speaks the chat wire.
+    return null;
+}
+
+/// A custom provider of the environment (`YMIR_PROVIDER_<NAME>_URL`) speaks the chat wire.
+/// Null: no URL for `provider`.
+fn custom_model_of(
+    arena: std.mem.Allocator,
+    provider: []const u8,
+    model: []const u8,
+    env: *const std.process.Environ.Map,
+) error{OutOfMemory}!?ModelConfig {
     const url = env.get(try custom_var(arena, provider, "URL")) orelse return null;
     const key_env = try custom_var(arena, provider, "KEY");
     const secret = env.get(key_env) orelse "";
@@ -5907,6 +5921,62 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqual(descriptor_module.Auth.none, open.descriptor.auth);
     try testing.expectEqualStrings("", open.secret);
     try testing.expect(try model_of(arena, "gone/x", &env, &.{}) == null);
+}
+
+// no reference test: git grep -nE 'YMIR_PROVIDER_(OPENAI|ANTHROPIC)[A-Z_]*_URL' a0301b53d
+// finds none. The route: src/agent_core/agent_core.odin:356 endpoint_of takes the custom URL
+// and KEY of any provider before its built-in base.
+test "runner process: a built-in provider id with a custom URL calls that URL" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fake = @import("../providers/fake.zig");
+    const replies = [_]fake.Reply{.{ .script = .{ .text = "custom host" } }};
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    // No OPENAI_API_KEY: the built-in route has no key and sends no request to the real host.
+    try env.put("YMIR_PROVIDER_OPENAI_URL", provider.url(&url));
+    try env.put("YMIR_PROVIDER_OPENAI_KEY", "custom-key");
+    var system_clock: SystemClock = .init(io);
+    var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = "/p", .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    const agent = models.agent();
+    try agent.select_model("openai/m");
+    try testing.expectEqualStrings("openai", agent.stats().provider);
+    try agent.prompt(.{ .text = "hello" });
+    var ended = false;
+    for (0..60_000) |_| {
+        const output = agent.next() orelse break;
+        switch (output) {
+            .pending => try io.sleep(.fromMilliseconds(1), .awake),
+            .done => {
+                ended = true;
+                break;
+            },
+            .failure => |failed| {
+                std.debug.print("turn failed: {s}\n", .{failed.text});
+                return error.TurnFailed;
+            },
+            .ended => break,
+            else => {},
+        }
+    }
+    try testing.expect(ended);
+    try serving.await(io);
+    try testing.expectEqual(1, provider.bodies.items.len);
+    try testing.expectEqualStrings("Bearer custom-key", provider.routes.items[0].authorization);
+    try testing.expectEqualStrings("/v1/chat/completions", provider.routes.items[0].target);
 }
 
 const CatalogReceiver = struct {
