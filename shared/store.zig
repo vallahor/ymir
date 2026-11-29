@@ -1,10 +1,8 @@
 //! Opens the server's SQLite files at their one known schema version.
 //!
 //! - An empty file gets the schema of its kind and its `user_version` in one transaction.
-//! - A file at the known version opens as it is.
-//! - A read-write open of a file at any other version is refused before any write, with a
-//!   message that names the path and both versions; its bytes stay unchanged. There is no
-//!   upgrade path.
+//! - Project v6 gains nullable typed-mail columns if needed. Recognized v7 files also open.
+//! - Other versions are refused for writing before any write, with a message naming both versions.
 //! - A read-only open reads a file at any version and writes nothing; `Refusal.newer` says
 //!   when a newer ymir wrote it.
 //! - Files without a version (consent databases, a worker run's session.db) get each missing
@@ -102,13 +100,19 @@ pub fn open(kind: Kind, path: [:0]const u8, mode: Mode, refusal: *Refusal) OpenE
             if (now.objects == 0) {
                 try use_wal(db);
                 try create(db, s, refusal);
+                if (kind == .project) try extend_project_mail(db, refusal);
                 return db;
             }
             found = now.version;
             refusal.found = found;
         }
-        try check_version(s, found);
+        if (kind == .project and found == TYPED_PROJECT_VERSION) {
+            if ((try mail_columns(db)).count() != MAIL_COLUMNS.len) return error.VersionNewer;
+        } else {
+            try check_version(s, found);
+        }
         try use_wal(db);
+        if (kind == .project and found == s.version) try extend_project_mail(db, refusal);
         return db;
     }
     try check_version(s, version);
@@ -129,6 +133,45 @@ pub fn ensure(db: Db, object: schema.Object, refusal: *Refusal) OpenError!void {
     try db.begin_immediate();
     errdefer db.rollback();
     try ensure_in(db, object, refusal);
+    try db.commit();
+}
+
+// Version 7 already has typed mail, with NOT NULL on kind and priority. Keep its stamp:
+// an app without typed mail must not mistake the file for one it can insert into.
+const TYPED_PROJECT_VERSION = 7;
+const MailColumn = enum { kind, priority, run, status, exit, tip, verdict };
+const MailColumns = std.EnumSet(MailColumn);
+const MAIL_COLUMNS = std.enums.values(MailColumn);
+
+fn mail_columns(db: Db) OpenError!MailColumns {
+    var statement = try db.prepare("SELECT name FROM pragma_table_info('mail') WHERE " ++
+        "name IN ('kind','priority','run','status','exit','tip','verdict')");
+    defer statement.finalize();
+    var found: MailColumns = .empty;
+    for (MAIL_COLUMNS) |_| {
+        if (!try statement.step()) break;
+        const column = std.meta.stringToEnum(MailColumn, statement.column_text(0)) orelse
+            return error.Mismatch;
+        found.insert(column);
+    }
+    return found;
+}
+
+fn extend_project_mail(db: Db, refusal: *Refusal) OpenError!void {
+    if ((try mail_columns(db)).count() == MAIL_COLUMNS.len) return;
+    try db.begin_immediate();
+    errdefer db.rollback();
+    const version = try db.user_version();
+    refusal.found = version;
+    try check_version(schema.of(.project), version);
+    // Another connection can finish the extension while this one waits for the write lock.
+    const found = try mail_columns(db);
+    inline for (MAIL_COLUMNS) |column| {
+        if (!found.contains(column)) {
+            const sql_type = if (column == .exit) "INTEGER" else "TEXT";
+            try db.exec("ALTER TABLE mail ADD COLUMN " ++ @tagName(column) ++ " " ++ sql_type);
+        }
+    }
     try db.commit();
 }
 

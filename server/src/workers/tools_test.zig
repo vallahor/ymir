@@ -1339,6 +1339,32 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     try testing.expect(std.mem.find(u8, bad.text, "query: unknown entity unknown") != null);
 }
 
+// reference: src/agent_core/workers.odin:1069-1096 (reply to a call stored without a kind)
+test "legacy project mail: msg replies to an app call" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try db_module.run_put(rig.db, testing.allocator, &.{
+        .id = "yw_x",
+        .parent = "sup:s1",
+        .state = .queued,
+    }, "s1", null);
+    try rig.db.exec("INSERT INTO mail (id, at, sender, recipient, text, call) " ++
+        "VALUES (1, 1, 'sup:s1', 'yw_x', 'why?', 1)");
+    rig.coordinator.caller.id = "yw_x";
+    const result = try rig.coordinator.call(
+        rig.arena.allocator(),
+        .msg,
+        "{\"action\":\"reply\",\"id\":1,\"text\":\"because\"}",
+    );
+    try testing.expectEqualStrings("Answered #1 (to sup:s1).", result.text);
+    var reply = (try db_module.mail_reply_take(rig.db, testing.allocator, 1)) orelse
+        return error.NoReply;
+    defer reply.deinit(testing.allocator);
+    try testing.expectEqual(db_module.MailKind.reply, reply.kind());
+    try testing.expectEqualStrings("because", reply.text);
+}
+
 test "workers tools: wait reads seconds from a numeric string" {
     var rig: Rig = undefined;
     try rig.init();

@@ -3068,7 +3068,8 @@ pub fn call_of(
     recipient: []const u8,
 ) db_module.Error!?Call {
     var statement = try db.prepare(
-        "SELECT sender, text, kind FROM mail WHERE id = ?1 AND recipient = ?2",
+        "SELECT sender, text, " ++ db_module.MAIL_KIND_SQL ++
+            " FROM mail WHERE id = ?1 AND recipient = ?2",
     );
     defer statement.finalize();
     try statement.bind_int(1, call_id);
