@@ -4420,6 +4420,46 @@ test "runner coordination: tools.db_query, search_index and lesson_store give th
     }
 }
 
+const CoordCapture = struct {
+    starts: u32 = 0,
+    ends: u32 = 0,
+    args: [1024]u8 = undefined,
+    args_len: usize = 0,
+    output: [2048]u8 = undefined,
+    output_len: usize = 0,
+    failed: bool = false,
+
+    fn observer(capture: *CoordCapture) catalog_module.Observer {
+        return .{ .context = capture, .started = capture_start, .ended = capture_end };
+    }
+
+    fn capture_start(context: *anyopaque, number: u32, name: []const u8, args: []const u8) void {
+        const capture: *CoordCapture = @ptrCast(@alignCast(context));
+        if (number != 1 or !std.mem.eql(u8, name, "coord")) return;
+        capture.starts += 1;
+        if (args.len > capture.args.len) return;
+        @memcpy(capture.args[0..args.len], args);
+        capture.args_len = args.len;
+    }
+
+    fn capture_end(
+        context: *anyopaque,
+        number: u32,
+        name: []const u8,
+        output: []const u8,
+        _: []const u8,
+        is_error: bool,
+    ) void {
+        const capture: *CoordCapture = @ptrCast(@alignCast(context));
+        if (number != 1 or !std.mem.eql(u8, name, "coord")) return;
+        capture.ends += 1;
+        capture.failed = is_error;
+        if (output.len > capture.output.len) return;
+        @memcpy(capture.output[0..output.len], output);
+        capture.output_len = output.len;
+    }
+};
+
 fn expect_coordination_refusal(
     role: Coordinator.Role,
     source: []const u8,
@@ -7622,6 +7662,8 @@ test "workers retained source K: confirm save, source and owner before any remov
     }
 }
 
+// no reference test: git grep -n 'tool_execution.*coord' a0301b53d -- '*test.odin'.
+// The observer expectation comes from the pinned binary in live matrix v3 row 5.
 test "runner coordination: start{} writes a request row and gets the host's reply row; no host times out" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -7703,6 +7745,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         host.stop.store(true, .release);
         thread.join();
     };
+    var capture: CoordCapture = .{};
     const started = try codemode.run(
         gpa,
         arena.allocator(),
@@ -7710,7 +7753,11 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         "return start{task=\"build it\", name=\"builder\", effort='max', " ++
             "scout_skip='no files', " ++
             "policy={rules={{deny=\"exec git push *\"}}}}",
-        .{ .stop = &stop, .coordination = coordination.helpers() },
+        .{
+            .stop = &stop,
+            .coordination = coordination.helpers(),
+            .observer = capture.observer(),
+        },
     );
     const invalid = try codemode.run(
         gpa,
@@ -7743,6 +7790,28 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expectEqual(@as(usize, 3), host.scheduler.actor.entries.items.len);
     const run = host.scheduler.actor.get(1);
     try testing.expectEqualStrings("builder", run.name);
+    try testing.expectEqual(1, capture.starts);
+    try testing.expectEqual(1, capture.ends);
+    try testing.expect(!capture.failed);
+    const issued = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        capture.args[0..capture.args_len],
+        .{},
+    );
+    try testing.expectEqualStrings("start", (issued.object.get("verb") orelse
+        return error.MissingVerb).string);
+    const receipt = try arena.allocator().print(
+        "Started {s} (worker) in /p, with no worktree of its own. " ++
+            "You get a message when it ends; keep working meanwhile. Scout skipped: \"no files\".",
+        .{run.id},
+    );
+    const wire_output = try std.json.Stringify.valueAlloc(
+        arena.allocator(),
+        .{ .run = run.id, .text = receipt },
+        .{},
+    );
+    try testing.expectEqualStrings(wire_output, capture.output[0..capture.output_len]);
     try testing.expectEqualStrings("sup:s_1", run.parent);
     try testing.expect(std.mem.find(u8, run.policy, "exec rm *") != null);
     try testing.expect(std.mem.find(u8, run.policy, "exec git push *") != null);
