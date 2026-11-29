@@ -3723,7 +3723,8 @@ test "search receiver: cancel does not start rg or leave its started process ali
 }
 
 // reference: src/harness/search_regression_test.odin:86
-test "search receiver: the fff capability gate preserves the fallback arguments" {
+// reference: src/harness/search_regression_test.odin:87
+test "reference test_fff_scope_capability: the receiver preserves fallback arguments" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
