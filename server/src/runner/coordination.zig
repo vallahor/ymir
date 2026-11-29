@@ -5509,18 +5509,19 @@ fn await_script_wait(
     }
     const ticket_arena = coordination.script_wait_memory.allocator();
     coordination.script_wait = .{ .args = try args.copy(ticket_arena) };
-    // The submitter observes its own stop flag. Withdrawing the slot under the mutex cancels
-    // the request even if the runner is joining the submitter instead of polling.
+    // Withdraw under the mutex if the runner has not answered. A ready reply can contain
+    // mail the runner has already taken, so return it even if the submitter was stopped.
     const stop_check_ms = 50;
-    while (coordination.script_wait_mode != .closed and !stop.load(.acquire)) {
-        if (coordination.script_wait.?.reply) |result| return try (try result).copy(arena);
+    while (coordination.script_wait.?.reply == null) {
+        if (coordination.script_wait_mode == .closed or stop.load(.acquire)) break;
         coordination.script_wait_done.waitTimeout(io, mutex, .{
             .duration = .{ .raw = .fromMilliseconds(stop_check_ms), .clock = .awake },
         }) catch |err| switch (err) {
             error.Timeout => {},
-            error.Canceled => return error.WaitStopped,
+            error.Canceled => break,
         };
     }
+    if (coordination.script_wait.?.reply) |result| return try (try result).copy(arena);
     return error.WaitStopped;
 }
 
@@ -6166,8 +6167,8 @@ fn write_status_line(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Err
     if (end < line.len) try writer.writeAll("…");
 }
 
-/// The first mail of the caller (or the reply to call `call`) within `wait_ms`, taken. A
-/// stop ends the wait with no mail taken.
+/// The first mail of the caller (or the reply to call `call`) within `wait_ms`, taken.
+/// A stop ends the wait unless the runner already has a reply for it.
 fn wait_mail(
     coordination: *Coordination,
     arena: Allocator,
@@ -8598,50 +8599,128 @@ test "wait review: nested native waits share one deadline" {
 const WaitCancelReview = struct {
     done: std.Io.Event = .unset,
     stop: std.atomic.Value(bool) = .init(false),
-    cancelled: bool = false,
+    clock: clock_module.FakeClock = .{ .wall = 1_000 },
+    stop_on_poll: std.atomic.Value(bool) = .init(false),
+    arena: Allocator,
+    result: ?catalog_module.Result = null,
+    failure: ?FailError = null,
 
     fn submit(fixture: *WaitCancelReview, coordination: *Coordination) void {
         defer fixture.done.set(testing.io);
-        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer memory.deinit();
-        _ = coordination.await_script_wait(.{ .mail = .{
-            .call = 0,
-            .explicit = true,
-            .duration_ms = 60_000,
-            .deadline_ms = 61_000,
-        } }, memory.allocator(), &fixture.stop) catch |err| {
-            fixture.cancelled = err == error.WaitStopped;
+        fixture.result = coordination.wait_mail(
+            fixture.arena,
+            0,
+            60_000,
+            &fixture.stop,
+            true,
+        ) catch |err| {
+            fixture.failure = err;
             return;
         };
+    }
+
+    fn wall_ms(context: *anyopaque) i64 {
+        const fixture: *WaitCancelReview = @ptrCast(@alignCast(context));
+        // Arm this only after admission. The poll reads the clock with the ticket locked.
+        if (fixture.stop_on_poll.load(.acquire)) fixture.stop.store(true, .release);
+        return fixture.clock.wall;
+    }
+
+    fn monotonic_ns(context: *anyopaque) u64 {
+        const fixture: *WaitCancelReview = @ptrCast(@alignCast(context));
+        return fixture.clock.monotonic;
+    }
+
+    fn wait_for_ticket(coordination: *Coordination) !void {
+        const io = testing.io;
+        const admission_checks_max = 200;
+        for (0..admission_checks_max) |_| {
+            coordination.script_wait_mutex.lockUncancelable(io);
+            const active = coordination.script_wait != null;
+            coordination.script_wait_mutex.unlock(io);
+            if (active) return;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.AdmissionTimeout;
+    }
+
+    fn wait_for_result(fixture: *WaitCancelReview) !catalog_module.Result {
+        try fixture.done.waitTimeout(testing.io, .{
+            .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
+        });
+        if (fixture.failure) |err| return err;
+        return fixture.result orelse error.NoWaitResult;
     }
 };
 
 // no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'
 test "wait review: stop withdraws a ticket while the runner is not polling" {
-    const io = testing.io;
-    var clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fixture: WaitCancelReview = .{ .arena = memory.allocator() };
     var coordination: Coordination = undefined;
-    try WaitReview.open(&coordination, clock.clock());
+    try WaitReview.open(&coordination, fixture.clock.clock());
     defer coordination.deinit();
     coordination.serve_script_waits(false);
-    var fixture: WaitCancelReview = .{};
     const thread = try std.Thread.spawn(.{}, WaitCancelReview.submit, .{ &fixture, &coordination });
     defer thread.join();
     defer coordination.close_script_waits();
-    const admitted = for (0..200) |_| {
-        coordination.script_wait_mutex.lockUncancelable(io);
-        const active = coordination.script_wait != null;
-        coordination.script_wait_mutex.unlock(io);
-        if (active) break true;
-        try io.sleep(.fromMilliseconds(5), .awake);
-    } else false;
-    try testing.expect(admitted);
+    try WaitCancelReview.wait_for_ticket(&coordination);
+    const id = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .sender = WaitReview.child,
+        .recipient = WaitReview.recipient,
+        .text = "Keep this unread.",
+    }, fixture.clock.wall);
     fixture.stop.store(true, .release);
-    try fixture.done.waitTimeout(io, .{
-        .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
-    });
-    try testing.expect(fixture.cancelled);
+    const result = try fixture.wait_for_result();
+    try testing.expectEqualStrings("wait: stopped", result.text);
+    try testing.expect(result.failed);
+    try testing.expect(!result.mail_taken);
     try testing.expect(coordination.script_wait == null);
+    coordination.poll_script_wait();
+    const row = (try db_module.mail_get(coordination.db, fixture.arena, id)) orelse
+        return error.NoMail;
+    try testing.expect(!row.read);
+    try testing.expect(!row.delivered);
+}
+
+// no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'
+test "wait review: a published mail delivery wins over stop" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fixture: WaitCancelReview = .{ .arena = memory.allocator() };
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, .{
+        .context = &fixture,
+        .vtable = &.{
+            .monotonic_ns = WaitCancelReview.monotonic_ns,
+            .wall_ms = WaitCancelReview.wall_ms,
+        },
+    });
+    defer coordination.deinit();
+    coordination.serve_script_waits(false);
+    const thread = try std.Thread.spawn(.{}, WaitCancelReview.submit, .{ &fixture, &coordination });
+    defer thread.join();
+    defer coordination.close_script_waits();
+    try WaitCancelReview.wait_for_ticket(&coordination);
+    const id = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .sender = WaitReview.child,
+        .recipient = WaitReview.recipient,
+        .text = "Keep this delivery.",
+    }, fixture.clock.wall);
+    fixture.stop_on_poll.store(true, .release);
+    coordination.poll_script_wait();
+    try testing.expect(fixture.stop.load(.acquire));
+    const result = try fixture.wait_for_result();
+    const row = (try db_module.mail_get(coordination.db, fixture.arena, id)) orelse
+        return error.NoMail;
+    try testing.expect(row.read);
+    try testing.expect(row.delivered);
+    try testing.expectEqualStrings("#1 from yw_child:\nKeep this delivery.", result.text);
+    try testing.expect(result.mail_taken);
+    try testing.expect(!result.failed);
 }
 
 test "runner coordination: a review run that ended without a verdict says so in its wait" {
