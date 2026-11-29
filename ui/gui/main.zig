@@ -2,6 +2,7 @@
 //! (the working folder by default) in the sidebar and the open session's timeline, from the
 //! host of this machine. `ymir --gallery` draws the ymui gallery. `--frames N` draws N frames
 //! one after the other and exits 0: a smoke run with no person at the window.
+//! `ymir -p PROMPT` runs the one-shot client without a window.
 //!
 //! Checks with no display and no person at the window:
 //! - `--capture FILE` draws the gallery (`--gallery`) or the app screen of a fixture file
@@ -26,6 +27,7 @@ const gui = @import("gui");
 const ymui = @import("ymui");
 const ymir_app = @import("ymir_app");
 const ymir_client = @import("ymir_client");
+const oneshot = @import("oneshot");
 
 const App = ymir_app.App;
 const HostConnection = @import("HostConnection.zig");
@@ -48,6 +50,8 @@ pub const std_options: std.Options = .{
 
 const USAGE =
     \\usage: ymir [-c] [--frames N] [--metrics] [--size WxH] [DISPLAY] [FOLDER]
+    \\       ymir -p PROMPT [--output-format text|json|stream-json] [--mode MODE]
+    \\            [--model PROVIDER/ID] [--max-cost USD] [DIR]
     \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics] [--size WxH] [DISPLAY]
     \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
     \\            [DISPLAY]
@@ -74,6 +78,7 @@ const SIDE_MIN = 64;
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (oneshot.wanted(args[1..])) return oneshot.main_run(init, args[1..]);
     var stderr_buffer: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writer(init.io, &stderr_buffer);
     const err_out = &stderr.interface;
