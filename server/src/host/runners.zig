@@ -600,7 +600,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     const method = host.string_member(h, list, "method") orelse {
         const n = host.int_member(list, "id") orelse return;
         if (n < 0) return;
-        reply_call(h, @intCast(n), list);
+        reply_call(h, slot, @intCast(n), list);
         return;
     };
     var params_buffer: [host.MEMBERS_MAX]Member = undefined;
@@ -840,6 +840,7 @@ pub fn forward(
     id: []const u8,
     method: []const u8,
     params: []const Member,
+    chunked: bool,
 ) void {
     const entry = &h.runners[slot];
     const client_entry = h.client(ref) orelse return;
@@ -892,7 +893,13 @@ pub fn forward(
     h.calls.put(
         h.gpa,
         n,
-        .{ .client = ref, .runner = runner_ref(h, slot), .id = id_copy, .retry = retry },
+        .{
+            .client = ref,
+            .runner = runner_ref(h, slot),
+            .id = id_copy,
+            .retry = retry,
+            .chunked = chunked,
+        },
     ) catch {
         h.gpa.free(id_copy);
         h.gpa.free(retry);
@@ -966,7 +973,21 @@ pub fn send_worker_update(h: *Host, slot: u32, data: *const protocol.WorkerUpdat
 }
 
 /// The runner's reply to a forwarded request, to the client that sent it, as it came.
-fn reply_call(h: *Host, n: u64, list: []const Member) void {
+fn reply_call(h: *Host, slot: u32, n: u64, list: []const Member) void {
+    const pending = h.calls.get(n) orelse return;
+    const source = runner_ref(h, slot);
+    if (pending.runner.slot != source.slot or pending.runner.gen != source.gen) return;
+    if (pending.chunked and members_module.find(list, "error") == null) {
+        var buffer: [3]Member = undefined;
+        const result = host.object_members(list, "result", &buffer);
+        if (members_module.find(result, "more")) |more| {
+            if (more.kind == .true) {
+                const raw = members_module.find(list, "result").?.value;
+                host.reply_raw(h, pending.client, pending.id, .result, raw);
+                return;
+            }
+        }
+    }
     const removed = h.calls.fetchRemove(n) orelse return;
     const call = removed.value;
     defer host.call_free(h, call);

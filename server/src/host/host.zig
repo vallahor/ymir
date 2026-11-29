@@ -269,6 +269,8 @@ pub const Call = struct {
     id: []u8,
     /// `session\nclient_request_id`; empty: none.
     retry: []u8,
+    /// Only session/export can send more than one reply to a call.
+    chunked: bool = false,
 };
 
 pub const Ask = struct {
@@ -1056,6 +1058,16 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
             return;
         }
     }
+    if (index == .@"session/export") {
+        // The reply stream does not go into the mutation retry cache.
+        if (members_module.find(params, "client_request_id") != null) {
+            return reply_error(h, ref, id, .invalid_params, "export does not accept a retry id");
+        }
+        // A long id is repeated on every chunk; keep the whole stream below the outbox limit.
+        if (id.len > 1024) return reply_error(h, ref, "null", .invalid_request, "id too long");
+        if (string_member(h, params, "session") == null)
+            return reply_error(h, ref, id, .invalid_params, "session: expected a session id");
+    }
     if (index == .@"x-ymir/usage") {
         if (!h.config.provider_usage) {
             reply_unsupported(h, ref, id, method);
@@ -1133,7 +1145,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         runners.submit_launches(h);
         return;
     }
-    runners.forward(h, ref, slot, id, method, params);
+    runners.forward(h, ref, slot, id, method, params, index == .@"session/export");
 }
 
 fn is_json(text: []const u8) bool {

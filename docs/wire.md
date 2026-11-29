@@ -146,6 +146,7 @@ later `initialize` replies.
 | `x-ymir/providers/key` | admin | runner | `session`, `provider`, `key` | `{providers, env_file}` |
 | `x-ymir/providers/signin` | admin | runner | `session`, `provider`, `action` | `{url, list}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
+| `session/export` | view (file: drive) | runner | `session`, `target`, `path` (required for file) | `{text, more}` or `{path}` |
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
 | `session/end` | admin | unsupported | `session` | `{}` |
 | `project/sessions` | view | host | `project` or `root`, `limit`, `before` | `{sessions, next}` |
@@ -361,8 +362,14 @@ and is not stored: a client that misses it gets the state from the next snapshot
 
 `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`,
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress` and
-`x-ymir/grammars.installed` are not in the schema file: until the extensions join the schema, the schema file
-and its wire id stay the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
+`x-ymir/grammars.installed` are not in the schema file. The schema includes `session/export`;
+the wire id identifies the current schema bytes.
+
+For `session/export` with `target: "stream"`, concatenate `result.text` from replies with
+the request ID in arrival order. The final reply has `more: false`. Use `target: "file"`
+for Markdown over 1 MiB or Markdown that is not valid UTF-8. File export resolves relative
+paths against the session project, applies the normal write policy, and returns the absolute
+path it wrote. Do not send `client_request_id` with this method.
 
 Order rules:
 

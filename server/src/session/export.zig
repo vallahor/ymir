@@ -553,6 +553,19 @@ test "session export: a fixture session becomes Markdown with its texts, folded 
     try testing.expectEqualStrings("s_one", e.id);
     try testing.expectEqual(@as(usize, 6), e.messages.len);
     const md = try markdown(arena, e);
+    // reference: src/session_export/session_export_test.odin:35 (a0301b53d).
+    // Full bytes from the reference renderer's layout for this fixture.
+    const expected = "# Fix the <parser>\n\n" ++
+        "Session `s_one` · 6 messages · exported from ymir\n\n" ++
+        "## User\n\nPlease fix the parser.\n\n" ++
+        "## Assistant · anthropic/claude\n\nReading it.\n\n" ++
+        "<details><summary>Tool: read {\"path\":\"src/a.odin\"}</summary>\n\n" ++
+        "```json\n{\"path\":\"src/a.odin\"}\n```\n\n```\npackage a\n```\n\n</details>\n\n" ++
+        "<details><summary>Tool: bash {\"command\":\"echo ```\"} · error</summary>\n\n" ++
+        "````json\n{\"command\":\"echo ```\"}\n````\n\n```\nexit 1\n```\n\n</details>\n\n" ++
+        "## Assistant · anthropic/claude\n\nFixed.\n\n" ++
+        "## Workers\n\n- `yw_a` · builder · worker · done\n  - `yw_b` · reviewer · failed\n\n";
+    try testing.expectEqualStrings(expected, md);
     try expect_has(md, "# Fix the <parser>\n");
     // The user's and the assistant's texts.
     try expect_has(md, "## User\n\nPlease fix the parser.\n");

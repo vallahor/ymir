@@ -103,6 +103,7 @@ writer: session.Writer,
 project_db: store.Db,
 standalone_claimant: ?worker_db.StandaloneClaimant = null,
 session_id: []u8,
+session_db_path: [:0]u8,
 root: []u8,
 /// Pins the project that file previews can read, even if an ancestor moves.
 file_root: ?std.Io.Dir = null,
@@ -697,7 +698,7 @@ pub fn open(
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Session,
         };
-    defer gpa.free(db_path);
+    errdefer gpa.free(db_path);
 
     const file_root = open_file_root(io, options.root) catch |err| switch (err) {
         error.Canceled => return error.Session,
@@ -750,6 +751,7 @@ pub fn open(
         .writer = writer,
         .project_db = project_db,
         .session_id = session_id,
+        .session_db_path = db_path,
         .root = root,
         .file_root = file_root,
         .state_root = state_root,
@@ -1141,6 +1143,7 @@ pub fn close(runner: *Runner) void {
     runner.languages_arena.deinit();
     runner.gpa.free(runner.session_id);
     runner.gpa.free(runner.root);
+    runner.gpa.free(runner.session_db_path);
     runner.gpa.free(runner.state_root);
     runner.gpa.free(runner.work);
     runner.gpa.free(runner.home);
@@ -3561,6 +3564,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
     return switch (index) {
         .@"vcs/diff" => runner.vcs_diff(arena, message),
         .@"session/read" => runner.session_read(arena, message),
+        .@"session/export" => runner.session_export(arena, message, caller),
         .@"session/stats" => runner.session_stats(arena, message),
         .@"session/update" => runner.session_update(arena, message),
         .@"turn/start" => runner.turn_start(arena, message, caller),
@@ -4479,6 +4483,135 @@ fn open_file_root(io: std.Io, path: []const u8) confine.OpenError!std.Io.Dir {
         };
     defer volume.close(io);
     return confine.open_dir(io, volume, path[anchor.len..]);
+}
+
+const ExportError = codec.EncodeError || std.mem.Allocator.Error;
+const EXPORT_CHUNK_BYTES_MAX = 4096;
+// At most 6 bytes of JSON per Markdown byte, plus the envelope for each chunk.
+const EXPORT_STREAM_BYTES_MAX = 1 << 20;
+
+fn session_export(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) ExportError!void {
+    const params = try runner.params_of(protocol.SessionExportParams, arena, message) orelse return;
+    const id = message.id;
+    const path = switch (params.target) {
+        .stream => null,
+        .file => blk: {
+            if (!caller.drives()) {
+                var refusal = errors.rpc_error(.forbidden, "file export requires drive access");
+                refusal.data.?.need = .drive;
+                return runner.reply_error(id, refusal);
+            }
+            const path = params.path orelse return runner.reply_path(id, "path", "path: required");
+            if (std.mem.trim(u8, path, " \t\r\n\x0b\x0c").len == 0 or
+                path.len >= std.fs.max_path_bytes or std.mem.findScalar(u8, path, 0) != null)
+                return runner.reply_path(id, "path", "path: expected a nonempty file path");
+            break :blk (try runner.export_destination(arena, id, path)) orelse return;
+        },
+    };
+    const exporter = @import("../session/export.zig");
+    const worker_dir = paths.project_file(arena, .native, runner.root, .state) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return runner.reply_kind(id, .internal, "cannot locate export workers"),
+        };
+    const worker_dirs = [_][]const u8{ worker_dir, runner.state_root };
+    const count: usize = if (runner.state_root.len == 0) 1 else worker_dirs.len;
+    const exported = exporter.read(arena, runner.session_db_path, worker_dirs[0..count]) catch |err|
+        switch (err) {
+            error.NoSession => return runner.reply_kind(id, .not_found, "no such session"),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return runner.reply_kind(id, .internal, "cannot read session for export"),
+        };
+    const markdown = try exporter.markdown(arena, exported);
+    if (path) |file| return runner.export_file(id, file, markdown);
+    if (markdown.len > EXPORT_STREAM_BYTES_MAX)
+        return runner.reply_kind(id, .unsupported, "export exceeds 1 MiB: use target file");
+    if (!std.unicode.utf8ValidateSlice(markdown))
+        return runner.reply_kind(id, .unsupported, "export is not UTF-8: use target file");
+    var rest = markdown;
+    // Each boundary can move back by at most three bytes of a UTF-8 codepoint.
+    const chunks_max = @divCeil(EXPORT_STREAM_BYTES_MAX, EXPORT_CHUNK_BYTES_MAX - 3);
+    for (0..chunks_max) |_| {
+        var end = @min(rest.len, EXPORT_CHUNK_BYTES_MAX);
+        if (end < rest.len) {
+            for (0..3) |_| {
+                if (rest[end] & 0xc0 != 0x80) break;
+                end -= 1;
+            }
+        }
+        const more = end < rest.len;
+        try runner.reply(id, protocol.SessionExportResult{ .text = rest[0..end], .more = more });
+        if (!more) return;
+        rest = rest[end..];
+    }
+    unreachable; // The size check and the minimum chunk size bound the reply count.
+}
+
+fn export_destination(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    path: []const u8,
+) ExportError!?[]const u8 {
+    const io = runner.io;
+    const lexical = try paths.tool_path(arena, runner.root, runner.home, path);
+    const policy_path = @import("../policy/bash.zig");
+    const full = try policy_path.real_path(arena, io, lexical);
+    // Check the spelling supplied by the caller as well as the destination used for the write.
+    for ([_][]const u8{ lexical, full }, 0..) |candidate, index| {
+        if (index == 1 and std.mem.eql(u8, lexical, full)) break;
+        var args: std.Io.Writer.Allocating = .init(arena);
+        try codec.encode(&args.writer, .{ .path = candidate });
+        switch (runner.gate.check(.{
+            .id = id.json,
+            .name = "write",
+            .args = args.written(),
+            .ask_denied = true,
+        })) {
+            .allow => {},
+            .deny => |text| {
+                try runner.reply_kind(id, .forbidden, text);
+                return null;
+            },
+            .ask => |approval| {
+                try runner.reply_kind(id, .forbidden, approval.refused);
+                return null;
+            },
+        }
+    }
+    return full;
+}
+
+fn export_file(
+    runner: *Runner,
+    id: codec.Raw,
+    full: []const u8,
+    markdown: []const u8,
+) ExportError!void {
+    const io = runner.io;
+    const parent = std.fs.path.dirname(full) orelse
+        return runner.reply_path(id, "path", "path: expected a file, not a volume root");
+    const dir = open_file_root(io, parent) catch
+        return runner.reply_kind(id, .internal, "cannot open export folder");
+    defer dir.close(io);
+    // Replace by name under the checked parent handle; do not follow a new leaf symlink.
+    var atomic = dir.createFileAtomic(io, std.fs.path.basename(full), .{
+        .replace = true,
+        .permissions = if (@import("builtin").os.tag == .windows)
+            .default_file
+        else
+            .fromMode(0o600),
+    }) catch return runner.reply_kind(id, .internal, "cannot create export file");
+    defer atomic.deinit(io);
+    atomic.file.writeStreamingAll(io, markdown) catch
+        return runner.reply_kind(id, .internal, "cannot write export file");
+    atomic.replace(io) catch return runner.reply_kind(id, .internal, "cannot replace export file");
+    try runner.reply(id, protocol.SessionExportResult{ .path = full });
 }
 
 const FsReadError = codec.EncodeError || std.mem.Allocator.Error || std.Io.Cancelable;

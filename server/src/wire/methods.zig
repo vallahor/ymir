@@ -68,6 +68,7 @@ pub const table = [_]Method{
     entry("project/sessions", .view, .client, .{}, .host),
     entry("session/create", .admin, .client, mutating, .host),
     entry("session/close", .drive, .client, .{}, .host),
+    entry("session/export", .view, .client, .{}, .runner),
     entry("turn/start", .drive, .client, mutating, .runner),
     entry("turn/interrupt", .drive, .client, mutating, .runner),
     entry("queue/list", .view, .client, .{}, .runner),
@@ -212,7 +213,7 @@ comptime {
 
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 84), table.len);
+    try testing.expectEqual(@as(usize, 85), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -226,7 +227,10 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 57), advertised.len);
+    try testing.expectEqual(@as(usize, 58), advertised.len);
+    try testing.expectEqual(Served.runner, get(.@"session/export").served);
+    try testing.expectEqual(Level.view, get(.@"session/export").level);
+    try testing.expect(!get(.@"session/export").flags.mutating);
     try testing.expectEqual(Served.runner, get(find("skills/set").?).served);
     try testing.expectEqual(Served.runner, get(find("context/compact").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/providers/signin").?).served);

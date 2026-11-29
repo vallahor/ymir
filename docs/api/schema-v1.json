@@ -2088,6 +2088,42 @@
       "required": ["project"],
       "type": "object"
     },
+    "Session_Export_Params": {
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session": {
+          "type": "string"
+        },
+        "target": {
+          "enum": ["stream", "file"]
+        }
+      },
+      "required": ["session", "target"],
+      "if": {"properties": {"target": {"const": "file"}}},
+      "then": {"required": ["path"]},
+      "type": "object"
+    },
+    "Session_Export_Result": {
+      "description": "For stream, concatenate text in reply order until more is false.",
+      "oneOf": [
+        {
+          "properties": {
+            "more": {"type": "boolean"},
+            "text": {"type": "string"}
+          },
+          "required": ["text", "more"],
+          "type": "object"
+        },
+        {
+          "properties": {"path": {"type": "string"}},
+          "required": ["path"],
+          "type": "object"
+        }
+      ]
+    },
     "Session_Id_Result": {
       "properties": {
         "session": {
@@ -3833,6 +3869,16 @@
       },
       "result": {
         "$ref": "#/$defs/Empty"
+      }
+    },
+    "session/export": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Export_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Session_Export_Result"
       }
     },
     "session/fork": {
