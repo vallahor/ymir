@@ -30,6 +30,7 @@ pub const SOCKET_PATH_BYTES_MAX: u32 = 108;
 pub const ERROR_MESSAGE_BYTES_MAX: u32 = 256;
 /// The `server_info.build` of the host built with this client.
 pub const BUILD_ID: []const u8 = @import("build_options").build_id;
+pub const WIRE_ID: []const u8 = @import("build_options").wire_id;
 /// The message of the error that a call of a method the host does not list gets.
 pub const NOT_SERVED_MESSAGE = "the host does not serve this method";
 /// The JSON-RPC code of method_not_found.
@@ -288,6 +289,12 @@ pub const Client = struct {
         @memcpy(path, client.socket_path());
         try client.connect(path);
         const result = try client.handshake(arena);
+        try client.replay(arena);
+        return result;
+    }
+
+    /// Restore subscriptions only after the caller has accepted the new host.
+    pub fn replay(client: *Client, arena: Allocator) Error!void {
         for (client.subscriptions[0..client.subscription_count]) |*subscription| {
             _ = try client.call(arena, .@"session/subscribe", .{
                 .session = subscription.session(),
@@ -295,7 +302,6 @@ pub const Client = struct {
                 .snapshot = .none,
             });
         }
-        return result;
     }
 
     /// `session/subscribe`. The client keeps the session and its seq for `reconnect`.

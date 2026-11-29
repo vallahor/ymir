@@ -59,11 +59,7 @@ pub const Options = struct {
     environ_map: *const std.process.Environ.Map,
 };
 
-/// The real host the runner's app talks to.
-const Real = struct {
-    client: *Client,
-    project: link.Project,
-};
+const HostConnection = @import("HostConnection.zig");
 
 /// The project folder's real path.
 const PATH_BYTES_MAX = 4096;
@@ -513,10 +509,7 @@ const Runner = struct {
     message_len: u32 = 0,
     quit: bool = false,
     /// The real host (`YMIR_HEADLESS_REAL=1`); null: the scripted agent.
-    real: ?Real = null,
-    /// The real host's build, for `host-build`.
-    host_build: [BUILD_ID_BYTES_MAX]u8 = undefined,
-    host_build_len: u8 = 0,
+    real: ?*HostConnection = null,
     /// The event of the last successful `get_available_models` response: the fake's palette
     /// lists its models. Null: none came.
     models_event: ?u32 = null,
@@ -1013,10 +1006,7 @@ const Runner = struct {
         if (runner.real) |real| {
             const arena = runner.arena_state.allocator();
             runner.app.toasts.live_ms = runner.screen.now_ms();
-            host_changed = try link.read_host(runner.app, real.client, arena, real.project);
-            const clock = ProviderUsage.Clock.read(runner.io);
-            if (try link.update_usage(runner.app, real.client, arena, real.project, clock))
-                host_changed = true;
+            host_changed = real.pump(runner.app, arena, runner.now_ms());
         } else if (runner.usage_host) |*host| {
             _ = try host.client.poll_message(runner.scratch());
             host_changed = try runner.app.status.usage.update(
@@ -1098,10 +1088,21 @@ const Runner = struct {
             },
         );
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
+            runner.app.host_status.action != .none or
             export_request != null or image_opened or storage_changed or
             github_changed or terminal_changed;
         try runner.perform();
         return busy;
+    }
+
+    // Scripts start after the initial attempt, whether it attached or drew an error.
+    fn wait_for_initial_host(runner: *Runner) !void {
+        const initial_wait_ms = 16_000;
+        for (0..initial_wait_ms / SETTLE_POLL_MS) |_| {
+            if (runner.app.host_status.state != .starting) return;
+            try runner.sleep(SETTLE_POLL_MS);
+            _ = try runner.step();
+        }
     }
 
     /// Frames until one asks for no other (at most SETTLE_MS).
@@ -1375,7 +1376,10 @@ const Runner = struct {
                 return;
             }
         }
-        if (runner.real) |real| return link.perform(app, real.client, arena, real.project);
+        if (runner.real) |real| {
+            real.perform(app, arena, runner.now_ms());
+            return;
+        }
         if (app.settings_window.fff.take_command()) |command| switch (command) {
             .status => app.settings_window.fff.accept(.{ .local = .{
                 .version = "0.11.0",
@@ -1619,7 +1623,7 @@ const Runner = struct {
     fn set_own_build(runner: *Runner, build: []const u8) !void {
         const own = if (build.len > 0) build else ymir_client.client.BUILD_ID;
         var host = SCRIPTED_HOST;
-        if (runner.real != null) host.build = runner.host_build[0..runner.host_build_len];
+        if (runner.real) |real| host.build = real.server_build[0..real.server_build_len];
         runner.app.composer.clear_notice();
         link.host_notice(runner.app, host, own);
         try runner.settle();
@@ -2595,6 +2599,8 @@ pub fn run(
     };
     defer runner.github.deinit();
     defer runner.deinit();
+    var real_connection: HostConnection = undefined;
+    defer if (runner.real) |real| real.deinit();
     var client: Client = undefined;
     var client_live = false;
     defer if (client_live) client.deinit();
@@ -2618,31 +2624,35 @@ pub fn run(
     }
     const fixture_files = options.fixture != null and
         options.environ_map.get("YMIR_HEADLESS_FILES") != null;
-    if (options.real or fixture_files) {
-        const environ_map = options.environ_map;
-        client = try .init(gpa, io, .{ .name = "ymir" });
-        client_live = true;
-        const arena = runner.arena_state.allocator();
-        const folder = options.folder;
-        const connected = connect_real(
-            &client,
+    if (options.real) {
+        const root = @import("state_store").state_root(
+            persistence.arena.allocator(),
             io,
-            arena,
-            environ_map,
-            folder,
-            &project_buffer,
-            &runner.host_build,
-            &runner.host_build_len,
-        );
-        const project = connected catch |err| {
-            try err_out.print("FAIL {s}: the real host: {t}\n", .{ options.script, err });
-            try err_out.flush();
-            return 1;
+            options.environ_map,
+        ) catch |err| root: {
+            std.log.warn("No host state folder: {t}", .{err});
+            break :root null;
         };
-        if (options.real) {
-            runner.real = .{ .client = &client, .project = project };
-            try link.load_sessions(&app, &client, arena, project);
-        } else {
+        real_connection = try .init(gpa, io, root, project_root, options.startup);
+        real_connection.create_at_start = true;
+        runner.real = &real_connection;
+    } else {
+        if (fixture_files) {
+            client = try .init(gpa, io, .{ .name = "ymir" });
+            client_live = true;
+            const arena = runner.arena_state.allocator();
+            var build: [BUILD_ID_BYTES_MAX]u8 = undefined;
+            var build_len: u8 = 0;
+            const project = try connect_real(
+                &client,
+                io,
+                arena,
+                options.environ_map,
+                project_root,
+                &project_buffer,
+                &build,
+                &build_len,
+            );
             // The fixture's chat is scripted, but its project files use a private host.
             const created = try client.call(arena, .@"session/create", .{ .project = project.id });
             const id = created.session.id;
@@ -2650,36 +2660,17 @@ pub fn run(
             @memcpy(files_session[0..id.len], id);
             runner.files_host = .{ .client = &client, .session = files_session[0..id.len] };
         }
-    }
-    if (options.startup.requested(&app)) |id| {
-        if (runner.real) |real| {
-            try link.open(&app, real.client, runner.arena_state.allocator(), id);
-        } else {
+        if (options.startup.requested(&app)) |id| {
             const index = runner.scripted_find(id) orelse try runner.scripted_add(id, true);
             try runner.open_session(index, .existing);
-        }
-    } else if (options.startup != .continue_last) {
-        if (options.real) {
-            app.intent = .create;
-            try runner.perform();
-        } else {
-            // The scripted session starts at the first prompt or agent line.
+        } else if (options.startup != .continue_last) {
             const index = try runner.scripted_add(SESSION_PREFIX ++ "1", false);
             runner.launch = index;
             try runner.open_session(index, .created);
         }
     }
-    if (app.current() == null) {
-        if (runner.real) |real| {
-            try link.load_project_draft(
-                &app,
-                real.client,
-                runner.arena_state.allocator(),
-                real.project,
-            );
-        }
-    }
     try runner.settle();
+    if (options.real) try runner.wait_for_initial_host();
     const commands = script.entries.items(.command);
     const lines = script.entries.items(.line);
     for (commands, lines) |command, line| {
