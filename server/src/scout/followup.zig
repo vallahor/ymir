@@ -278,7 +278,15 @@ fn run_investigation(context: *const Context, arena: Allocator, run: RegistryRun
     selected.queries = selected_specs[0..count];
     if (try blocked_source(arena, context.tree, selected.roots)) |reason| return .{ .failure = reason };
     if (try blocked_selectors(arena, context.tree, selected.queries)) |reason| return .{ .failure = reason };
-    var result = switch (try query.run(arena, context.tree, context.finder, selected, context.bounds, context.semantic)) {
+    var result = switch (try query.run(
+        arena,
+        context.io,
+        context.tree,
+        context.finder,
+        selected,
+        context.bounds,
+        context.semantic,
+    )) {
         .packet => |made| made,
         .failure => |reason| return .{ .failure = reason },
     };
@@ -450,7 +458,17 @@ fn run_expansion(context: *const Context, arena: Allocator, expansion: Expansion
     }
     var request = expansion.parsed;
     request.queries = specs[0..expansion.targets.len];
-    var result = switch (try query.run_expansion(arena, context.tree, context.finder, request, context.bounds, context.semantic, expansion.targets, expansion.operation)) {
+    var result = switch (try query.run_expansion(
+        arena,
+        context.io,
+        context.tree,
+        context.finder,
+        request,
+        context.bounds,
+        context.semantic,
+        expansion.targets,
+        expansion.operation,
+    )) {
         .packet => |made| made,
         .failure => |reason| return .{ .failure = reason },
     };

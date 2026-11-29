@@ -11,6 +11,7 @@ const TreeFinder = @import("../syntax/tree_finder.zig");
 
 test {
     _ = @import("reference_scan_test.zig");
+    _ = @import("reference_render_test.zig");
 }
 
 const File = struct { path: []const u8, data: []const u8 };
@@ -712,6 +713,7 @@ fn run_seam(
     };
     const result = switch (try query.run(
         arena,
+        testing.io,
         memory.tree(),
         finder_state.finder(),
         parsed,

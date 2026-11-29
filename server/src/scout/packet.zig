@@ -33,6 +33,7 @@ pub const Status = enum {
 
 /// What a query's rows cover.
 pub const Coverage = enum {
+    none,
     syntax,
     body_compact,
     metadata,
@@ -53,7 +54,7 @@ pub const Coverage = enum {
                 "not executed; ancestor instructions outside roots are not read",
             .files => "bounded file metadata; pattern is a literal path substring, not a glob",
             .text => "text; literal line occurrences, not semantic references",
-            .lsp => "",
+            .none, .lsp => "",
             .semantic_unavailable => "semantic references unavailable; use explicit occurrences " ++
                 "for literal text coverage",
             .semantic_spent => "semantic fanout or deadline exhausted; narrow queries",
@@ -85,8 +86,11 @@ pub const Note = enum {
     }
 };
 
+pub const DEADLINE_SECONDS_MAX = 15;
+
 /// The bounds that stopped a scan.
 pub const Stop = packed struct {
+    deadline: bool = false,
     entries: bool = false,
     source_size: bool = false,
     parses: bool = false,
@@ -96,13 +100,17 @@ pub const Stop = packed struct {
     other: bool = false,
 
     pub fn any(stop: Stop) bool {
-        return stop.entries or stop.source_size or stop.parses or stop.output or
+        return stop.deadline or stop.entries or stop.source_size or stop.parses or stop.output or
             stop.read_scope or stop.other;
     }
 
     /// The bounds as one line ("" when none).
     pub fn text(stop: Stop, arena: Allocator) Allocator.Error![]const u8 {
         var parts: std.ArrayList([]const u8) = .empty;
+        if (stop.deadline) try parts.append(arena, std.fmt.comptimePrint(
+            "deadline {d}s",
+            .{DEADLINE_SECONDS_MAX},
+        ));
         if (stop.entries) try parts.append(arena, "entry bound");
         if (stop.source_size) try parts.append(arena, "source size bound");
         if (stop.parses) try parts.append(arena, "parse budget");
@@ -318,7 +326,8 @@ pub const PathAliases = struct {
         native_path: []const u8,
     ) Allocator.Error![]const u8 {
         if (native_path.len == 0) return native_path;
-        if (aliases.roots.len == 0 and !aliases.absolute) return native_path;
+        if (aliases.roots.len == 0 and !aliases.absolute and
+            !std.fs.path.isAbsolute(native_path)) return native_path;
         const absolute = if (std.fs.path.isAbsolute(native_path))
             native_path
         else
@@ -330,6 +339,12 @@ pub const PathAliases = struct {
             return arena.print("{s}:{s}", .{ root.name, tail });
         }
         if (aliases.absolute) return absolute;
+        if (aliases.checkout.len > 0 and std.fs.path.isAbsolute(native_path)) {
+            const checkout = try tree_module.slash_path(arena, aliases.checkout);
+            if (tree_module.relative(checkout, full)) |tail| {
+                return if (tail.len == 0) "." else tail;
+            }
+        }
         return native_path;
     }
 };
@@ -341,7 +356,9 @@ pub fn display_packet(
     packet: *const Packet,
     aliases: PathAliases,
 ) Allocator.Error!Packet {
-    if (aliases.roots.len == 0 and !aliases.absolute) return packet.*;
+    if (aliases.roots.len == 0 and aliases.checkout.len == 0 and !aliases.absolute) {
+        return packet.*;
+    }
     var shown = packet.*;
     shown.queries = try packet.queries.clone(arena);
     for (shown.queries.items) |*query| try display_query(arena, query, aliases);

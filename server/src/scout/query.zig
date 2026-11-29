@@ -569,7 +569,11 @@ const Source = struct {
     defs: ?[]const Def = null,
 };
 
+const DEADLINE_SECONDS_MAX = packet_module.DEADLINE_SECONDS_MAX;
+
 const Scan = struct {
+    io: std.Io,
+    started: ?std.Io.Timestamp = null,
     arena: Allocator,
     tree: Tree,
     finder: Finder,
@@ -583,6 +587,22 @@ const Scan = struct {
     entries_out: bool = false,
     blocked: bool = false,
     generated: @import("inventory_rules.zig").Generated = .{},
+
+    fn expired(scan: *const Scan) bool {
+        const started = scan.started orelse return false;
+        return started.untilNow(scan.io, .awake).toSeconds() >= DEADLINE_SECONDS_MAX;
+    }
+
+    fn stopped(scan: *const Scan) bool {
+        if (scan.expired()) return true;
+        scan.io.checkCancel() catch |err| switch (err) {
+            error.Canceled => {
+                scan.io.recancel();
+                return true;
+            },
+        };
+        return false;
+    }
 
     fn admit(scan: *Scan, path: []const u8) Allocator.Error!bool {
         const denied = try scan.tree.denied(scan.arena, path);
@@ -692,6 +712,10 @@ const Rules = struct {
     }
 
     fn read_input(rules: *Rules, scan: *Scan, path: []const u8) Allocator.Error!?[]const u8 {
+        if (scan.stopped()) {
+            scan.partial = true;
+            return null;
+        }
         if (!try scan.admit(path)) return null;
         if (!rules.ignore.reserve()) {
             scan.partial = true;
@@ -773,6 +797,10 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
     });
     // Each folder is listed once, and every listed entry is charged to the entry bound.
     while (stack.pop()) |pending| {
+        if (scan.stopped()) {
+            scan.partial = true;
+            break;
+        }
         try nodes.append(scan.arena, .{ .path = pending.path, .kind = pending.kind });
         if (pending.kind != .directory) continue;
         const listing = try scan.tree.list(scan.arena, pending.path, scan.entries_left);
@@ -847,6 +875,10 @@ fn needed(queries: []const Query, path: []const u8) bool {
 const Loaded = enum { retain, generated };
 
 fn load(scan: *Scan, source: *Source) Allocator.Error!Loaded {
+    if (scan.stopped()) {
+        scan.partial = true;
+        return .retain;
+    }
     const bytes_max = @min(scan.bounds.file_bytes_max, scan.source_left);
     const read = try scan.tree.read(scan.arena, source.path, bytes_max);
     if (read.too_big) {
@@ -923,7 +955,7 @@ fn collect(
 
 /// Parses a loaded source once under the shared parse bound.
 fn parse_source(scan: *Scan, source: *Source) Allocator.Error!void {
-    if (source.parsed or !source.measured) return;
+    if (source.parsed or !source.measured or scan.stopped()) return;
     if (scan.parses >= scan.bounds.parses_max) {
         source.parse_skipped = true;
         return;
@@ -1175,6 +1207,31 @@ fn unsearched_more(_: void, a: Unsearched, b: Unsearched) bool {
 }
 
 /// Runs one query over the sources; `previous` holds the results of the queries before it.
+const OccurrenceLines = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+    pattern: []const u8,
+    number: u32 = 0,
+
+    const Hit = struct { number: u32, text: []const u8 };
+
+    fn init(data: []const u8, pattern: []const u8) OccurrenceLines {
+        assert(data.len < std.math.maxInt(u32));
+        return .{ .lines = std.mem.splitScalar(u8, data, '\n'), .pattern = pattern };
+    }
+
+    fn next(scan: *OccurrenceLines) ?Hit {
+        while (scan.lines.next()) |raw| {
+            scan.number += 1;
+            // One CR ends the line; any earlier CR is line text.
+            const line = std.mem.cutSuffix(u8, raw, "\r") orelse raw;
+            if (std.mem.find(u8, line, scan.pattern) != null) {
+                return .{ .number = scan.number, .text = line };
+            }
+        }
+        return null;
+    }
+};
+
 fn run_query(
     scan: *Scan,
     q: Query,
@@ -1189,6 +1246,7 @@ fn run_query(
     var candidates: std.ArrayList(Symbol) = .empty;
     if (q.symbol.len > 0) try names.append(arena, q.symbol);
     var from_hits = false;
+    var late = scan.expired();
     var parse_skipped = false;
     // A selected file with no definitions read (no finder, a parse bound, unmeasured).
     var unavailable = false;
@@ -1233,11 +1291,13 @@ fn run_query(
         if (candidates.items.len == 0) {
             r.status = .unresolved;
             r.coverage = .unresolved;
-            if (parse_skipped) r.partial = true;
+            late = late or scan.expired();
+            if (parse_skipped or late) r.partial = true;
             if (r.partial) r.stop = .{
+                .deadline = late,
                 .parses = parse_skipped,
                 .read_scope = scan.blocked,
-                .other = !parse_skipped and !scan.blocked,
+                .other = !late and !parse_skipped and !scan.blocked,
             };
             return r;
         }
@@ -1268,6 +1328,8 @@ fn run_query(
     );
     try parse_definition_first(scan, q, sources, scratch);
     for (sources) |*source| {
+        // The deadline prevents new work but does not discard loaded text or definitions.
+        late = late or scan.expired();
         if (q.path.len > 0 and !under(source.path, q.path)) continue;
         const base = if (source.alone or std.mem.eql(
             u8,
@@ -1323,13 +1385,10 @@ fn run_query(
                 const hidden = tests and is_test(source.path);
                 const before = count;
                 var file_hits: u32 = 0;
-                var it = std.mem.splitScalar(u8, source.data, '\n');
-                var number: u32 = 0;
-                while (it.next()) |raw| {
-                    number += 1;
-                    // One CR before the LF ends the line; another CR is line text.
-                    const line = std.mem.cutSuffix(u8, raw, "\r") orelse raw;
-                    if (std.mem.find(u8, line, pattern) == null) continue;
+                var lines: OccurrenceLines = .init(source.data, pattern);
+                while (lines.next()) |hit| {
+                    const line = hit.text;
+                    const number = hit.number;
                     file_hits += 1;
                     if (hidden) continue;
                     if (count >= q.offset and count - q.offset < q.limit) {
@@ -1382,7 +1441,12 @@ fn run_query(
                 continue;
             }
         }
+        if (late and !source.parsed) continue;
         try parse_source(scan, source);
+        if (!source.parsed and scan.expired()) {
+            late = true;
+            continue;
+        }
         if (source.parse_skipped) parse_skipped = true;
         const defs = source.defs orelse {
             unavailable = true;
@@ -1486,11 +1550,12 @@ fn run_query(
         r.tests.shrinkRetainingCapacity(REST_MAX);
         try r.tests.append(arena, more);
     }
-    if (parse_skipped) r.partial = true;
-    r.partial = r.partial or scan.partial;
+    late = late or scan.expired();
+    r.partial = r.partial or scan.partial or parse_skipped or late;
     if (r.partial) {
         r.incomplete = !unavailable;
         r.stop = .{
+            .deadline = late,
             .entries = scan.entries_out,
             .source_size = size_skipped,
             .parses = parse_skipped,
@@ -1950,6 +2015,7 @@ pub const Citations = struct {
 /// through `semantic` when given.
 pub fn run(
     arena: Allocator,
+    io: std.Io,
     tree: Tree,
     finder: Finder,
     request: Request,
@@ -1959,6 +2025,8 @@ pub fn run(
     assert(request.roots.len > 0 and request.roots.len <= ROOTS_MAX);
     assert(request.queries.len > 0 and request.queries.len <= QUERIES_MAX);
     var scan: Scan = .{
+        .io = io,
+        .started = .now(io, .awake),
         .arena = arena,
         .tree = tree,
         .finder = finder,
@@ -1999,6 +2067,7 @@ pub fn run(
 
 pub fn run_expansion(
     arena: Allocator,
+    io: std.Io,
     tree: Tree,
     finder: Finder,
     request: Request,
@@ -2009,6 +2078,8 @@ pub fn run_expansion(
 ) Allocator.Error!Outcome {
     assert(targets.len == request.queries.len);
     var scan: Scan = .{
+        .io = io,
+        .started = .now(io, .awake),
         .arena = arena,
         .tree = tree,
         .finder = finder,
@@ -2126,6 +2197,7 @@ fn parse_count_run(arena: Allocator, tree: Tree, finder: Finder, args: []const u
     };
     const bounds: Bounds = .{};
     var scan: Scan = .{
+        .io = std.testing.io,
         .arena = arena,
         .tree = tree,
         .finder = finder,
@@ -2242,6 +2314,7 @@ const ScoutReferenceScan = struct {
     fn start(arena: Allocator, tree: Tree, finder: Finder, left: u32) Scan {
         const bounds: Bounds = .{};
         return .{
+            .io = std.testing.io,
             .arena = arena,
             .tree = tree,
             .finder = finder,
@@ -2474,7 +2547,7 @@ test "ledger scout: fit omits bodies and reserves the enclosing name" {
     , .{});
     const request = try parse(arena, input);
     try testing.expect(request == .request);
-    const outcome = try run(arena, tree, finder.finder(), request.request, .{
+    const outcome = try run(arena, testing.io, tree, finder.finder(), request.request, .{
         .source_bytes_max = 1,
     }, null);
     try testing.expect(outcome == .packet);
@@ -2491,4 +2564,508 @@ test "ledger scout: fit omits bodies and reserves the enclosing name" {
     );
     try testing.expectEqual(0, tier(.{ .path = "README.md", .kind = .file }));
     try testing.expectEqual(1, tier(.{ .path = "notes.md", .kind = .file }));
+}
+fn ignore_scope(context: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
+    const denied: *const bool = @ptrCast(context);
+    return if (denied.*) "denied" else "";
+}
+
+// reference: src/harness/scout_scan_io_test.odin:48
+test "reference scout inventory: ignore inputs charge only admitted reads" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const bounds: Bounds = .{};
+    const huge = try arena.alloc(u8, bounds.file_bytes_max + 1);
+    @memset(huge, 'x');
+    for ([_][2][]const u8{
+        .{ "rules", "hidden.py\n" },             .{ "huge", huge }, .{ ".ignore", huge },
+        .{ "git-control", "gitdir: nowhere\n" },
+    }) |entry| try tmp.dir.writeFile(io, .{ .sub_path = entry[0], .data = entry[1] });
+    try tmp.dir.symLink(io, "rules", ".gitignore", .{});
+    try tmp.dir.symLink(io, ".", "link", .{ .is_directory = true });
+    var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
+    var denied = false;
+    var source = disk.tree();
+    source.read_scope = .{ .context = &denied, .check = ignore_scope };
+    var scan: Scan = .{
+        .io = io,
+        .arena = arena,
+        .tree = source,
+        .finder = undefined,
+        .bounds = bounds,
+        .entries_left = bounds.entries_max,
+        .source_left = bounds.source_bytes_max,
+    };
+    var rules: Rules = .{};
+    for ([_][]const u8{ "huge", ".ignore", ".gitignore", "link/rules" }) |name| {
+        scan.partial = false;
+        try testing.expectEqual(null, try rules.read_input(&scan, name));
+        try testing.expectEqual(bounds.source_bytes_max, scan.source_left);
+        try testing.expect(scan.partial);
+    }
+    scan.source_left = 1;
+    scan.partial = false;
+    try testing.expectEqual(null, try rules.read_input(&scan, "rules"));
+    try testing.expect(scan.partial);
+    try testing.expectEqual(1, scan.source_left);
+    scan.source_left = bounds.source_bytes_max;
+    const data = try rules.read_input(&scan, "rules") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("hidden.py\n", data);
+    try testing.expectEqual("hidden.py\n".len, bounds.source_bytes_max - scan.source_left);
+    denied = true;
+    const before = scan.source_left;
+    try testing.expectEqual(null, try rules.read_input(&scan, "git-control"));
+    try testing.expect(scan.blocked);
+    try testing.expectEqual(before, scan.source_left);
+}
+// reference: src/harness/scout_query_prefetch_test.odin:176
+test "reference scout query: dependent bodies get the first parses" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    const io = testing.io;
+    const left_count = 4;
+    const bounds: Bounds = .{};
+    try fixture.dir.createDirPath(io, "src/a");
+    try fixture.dir.createDirPath(io, "src/b");
+    for (0..left_count) |index| try fixture.dir.writeFile(io, .{
+        .sub_path = try arena.print("src/a/a_{d}.odin", .{index}),
+        .data = try arena.print(
+            "package fixture\n\nholder_{d} :: proc() {{\n\tneedle_a := 1\n}}\n",
+            .{index},
+        ),
+    });
+    for (0..bounds.parses_max) |index| try fixture.dir.writeFile(io, .{
+        .sub_path = try arena.print("src/b/b_{d:0>3}.odin", .{index}),
+        .data = "package fixture\n\ntarget :: proc() {}\n",
+    });
+    var disk: tree_module.DiskTree = .{ .io = io, .root = fixture.dir };
+    var finder: @import("../syntax/tree_finder.zig") = .{ .io = io };
+    defer finder.deinit();
+    const value = try std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        "{\"path\":\"src\",\"queries\":[" ++
+            "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"needle_a\",\"path\":\"src/a\"}," ++
+            "{\"id\":\"b\",\"op\":\"body\",\"from\":\"o\"}," ++
+            "{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"target\",\"path\":\"src/b\"}]}",
+        .{},
+    );
+    const parsed = try parse(arena, value);
+    try testing.expect(parsed == .request);
+    var scan: Scan = .{
+        .io = io,
+        .arena = arena,
+        .tree = disk.tree(),
+        .finder = finder.finder(),
+        .bounds = bounds,
+        .entries_left = bounds.entries_max,
+        .source_left = bounds.source_bytes_max,
+    };
+    const sources = try collect(&scan, parsed.request.roots, parsed.request.queries);
+    var request = parsed.request;
+    request.view = .full;
+    const result = try run_queries(&scan, request, sources);
+    try testing.expectEqual(bounds.parses_max, scan.parses);
+    const results = result.packet.queries.items;
+    try testing.expectEqual(3, results.len);
+    try testing.expectEqualStrings("o", results[0].id);
+    try testing.expectEqualStrings("b", results[1].id);
+    try testing.expectEqualStrings("s", results[2].id);
+    var parsed_left: u32 = 0;
+    var parsed_right: u32 = 0;
+    for (sources) |source| {
+        if (!source.parsed) continue;
+        if (under(source.path, "src/a")) parsed_left += 1 else parsed_right += 1;
+    }
+    try testing.expectEqual(left_count, parsed_left);
+    try testing.expectEqual(bounds.parses_max - left_count, parsed_right);
+    try testing.expectEqual(.ok, results[1].status);
+    try testing.expect(results[2].partial);
+}
+
+// reference: src/harness/scout_query_fit_test.odin:68
+test "reference scout query: deadline still searches loaded text" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    const io = testing.io;
+    try fixture.dir.createDirPath(io, "src");
+    const fixture_files = 3;
+    for (0..fixture_files) |index| try fixture.dir.writeFile(io, .{
+        .sub_path = try arena.print("src/f_{d}.odin", .{index}),
+        .data = "package fixture\n// late_mark\nlate_proc :: proc() {}\n",
+    });
+    var disk: tree_module.DiskTree = .{ .io = io, .root = fixture.dir };
+    var finder: @import("../syntax/tree_finder.zig") = .{ .io = io };
+    defer finder.deinit();
+    const input = "{\"path\":\"src\",\"queries\":[" ++
+        "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"late_mark\"}," ++
+        "{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"late_proc\"}]}";
+    const value = try std.json.parseFromSliceLeaky(JsonValue, arena, input, .{});
+    const parsed = try parse(arena, value);
+    try testing.expect(parsed == .request);
+    const bounds: Bounds = .{};
+    var scan: Scan = .{
+        .io = io,
+        .arena = arena,
+        .tree = disk.tree(),
+        .finder = finder.finder(),
+        .bounds = bounds,
+        .entries_left = bounds.entries_max,
+        .source_left = bounds.source_bytes_max,
+    };
+    const queries = parsed.request.queries;
+    const sources = try collect(&scan, parsed.request.roots, queries);
+    scan.started = std.Io.Timestamp.now(io, .awake).subDuration(
+        .fromSeconds(DEADLINE_SECONDS_MAX + 1),
+    );
+    const hits = try run_query(&scan, queries[0], sources, &.{}, false, arena);
+    try testing.expectEqual(.ok, hits.status);
+    try testing.expectEqual(fixture_files, parse_count_hits(hits));
+    try testing.expectEqual(fixture_files, hits.searched);
+    try testing.expect(hits.partial);
+    try testing.expectStringStartsWith(try hits.stop.text(arena), "deadline");
+    const symbols = try run_query(&scan, queries[1], sources, &.{}, false, arena);
+    try testing.expectEqual(0, scan.parses);
+    try testing.expectEqual(.no_match, symbols.status);
+    try testing.expect(symbols.partial);
+    try testing.expectStringStartsWith(try symbols.stop.text(arena), "deadline");
+}
+// reference: src/harness/scout_query_prefetch_test.odin:89
+test "reference scout query load: growth after stat" {
+    const testing = std.testing;
+    const io = testing.io;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var disk: tree_module.DiskTree = .{ .io = io, .root = fixture.dir };
+    var finder: @import("../syntax/tree_finder.zig") = .{ .io = io };
+    defer finder.deinit();
+    const former_serial_limit = 64;
+    for ([_]u32{ 2, 2 * former_serial_limit + 4 }) |files| {
+        const left = 6 * @divExact(files, 2) + 5;
+        var scan: Scan = .{
+            .io = io,
+            .arena = arena,
+            .tree = disk.tree(),
+            .finder = finder.finder(),
+            .bounds = .{},
+            .entries_left = 0,
+            .source_left = left,
+        };
+        var loaded_bytes: u32 = 0;
+        for (0..files) |index| {
+            const path = try arena.print("g{d}_{d:0>3}.txt", .{ files, index });
+            try fixture.dir.writeFile(io, .{ .sub_path = path, .data = "abcde" });
+            try testing.expectEqual(5, (try fixture.dir.statFile(io, path, .{})).size);
+            try fixture.dir.writeFile(io, .{ .sub_path = path, .data = "abcdef" });
+            var source: Source = .{
+                .path = path,
+                .kind = .file,
+                .language = null,
+                .root = ".",
+                .alone = false,
+            };
+            try testing.expectEqual(.retain, try load(&scan, &source));
+            const fits = index < @divExact(files, 2);
+            try testing.expectEqual(fits, source.measured);
+            try testing.expectEqual(!fits, source.source_limit);
+            try testing.expectEqual(.file, source.kind);
+            try testing.expectEqualStrings(if (fits) "abcdef" else "", source.data);
+            loaded_bytes += @intCast(source.data.len);
+        }
+        try testing.expect(scan.partial);
+        try testing.expectEqual(5, scan.source_left);
+        try testing.expectEqual(left - scan.source_left, loaded_bytes);
+    }
+}
+
+fn load_test_cancel(_: ?*anyopaque) std.Io.Cancelable!void {
+    return error.Canceled;
+}
+
+fn load_test_recancel(_: ?*anyopaque) void {}
+
+fn unexpected_load_read(
+    _: *anyopaque,
+    _: Allocator,
+    _: []const u8,
+    _: u32,
+) Allocator.Error!tree_module.Read {
+    return error.OutOfMemory;
+}
+
+// reference: src/harness/scout_query_prefetch_test.odin:108
+test "reference scout query load: stopped reads do not open files" {
+    const testing = std.testing;
+    const io = testing.io;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var disk: tree_module.DiskTree = .{ .io = io, .root = fixture.dir };
+    var finder: @import("../syntax/tree_finder.zig") = .{ .io = io };
+    defer finder.deinit();
+    var tree = disk.tree();
+    var tree_vtable = tree.vtable.*;
+    tree_vtable.read = unexpected_load_read;
+    tree.vtable = &tree_vtable;
+    var canceled_vtable = io.vtable.*;
+    canceled_vtable.checkCancel = load_test_cancel;
+    canceled_vtable.recancel = load_test_recancel;
+    const file_count = 64 + 4;
+    var paths: [file_count + 1][]const u8 = undefined;
+    paths[0] = "gone.txt";
+    for (paths[1..], 0..) |*path, index| {
+        path.* = try arena.print("s_{d:0>3}.txt", .{index});
+        try fixture.dir.writeFile(io, .{ .sub_path = path.*, .data = "text\n" });
+    }
+    const StopCase = enum { canceled, expired };
+    for ([_]StopCase{ .expired, .canceled }) |stop| {
+        try fixture.dir.writeFile(io, .{ .sub_path = paths[0], .data = "text\n" });
+        for (paths) |path| _ = try fixture.dir.statFile(io, path, .{});
+        try fixture.dir.deleteFile(io, paths[0]);
+        const bounds: Bounds = .{};
+        var scan: Scan = .{
+            .io = if (stop == .expired) io else .{
+                .userdata = io.userdata,
+                .vtable = &canceled_vtable,
+            },
+            .started = if (stop == .expired)
+                std.Io.Timestamp.now(io, .awake).subDuration(.fromSeconds(2 * DEADLINE_SECONDS_MAX))
+            else
+                null,
+            .arena = arena,
+            .tree = tree,
+            .finder = finder.finder(),
+            .bounds = bounds,
+            .entries_left = bounds.entries_max,
+            .source_left = bounds.source_bytes_max,
+        };
+        for (paths) |path| {
+            var source: Source = .{
+                .path = path,
+                .kind = .file,
+                .language = null,
+                .root = ".",
+                .alone = false,
+            };
+            try testing.expectEqual(.retain, try load(&scan, &source));
+            try testing.expect(!source.measured);
+            try testing.expect(!source.source_limit);
+            try testing.expectEqualStrings("", source.data);
+        }
+        try testing.expect(scan.partial);
+        try testing.expectEqual(bounds.source_bytes_max, scan.source_left);
+    }
+}
+// reference: src/harness/scout_query_lines_test.odin:26
+test "reference scout query: line scanner matches split lines" {
+    const fixed = [_][]const u8{
+        "",
+        "\n",
+        "\n\n",
+        "a",
+        "a\n",
+        "a\r\n",
+        "\r\n\r\n",
+        "ab ab ab\nab\r\nxab\r\r\n\nab",
+        "\rab\r",
+        "a\rb\nab\r",
+        "ab\n",
+        &@as([40]u8, @splat('x')),
+    };
+    const pieces = [_][]const u8{
+        "ab",
+        "a",
+        "b",
+        "\n",
+        "\r\n",
+        "\r",
+        "xxxxxxxxxxxxxxxxxxxx",
+        "needle_long_literal",
+        "needle_long",
+        "  ",
+        "\n\n",
+    };
+    const patterns = [_][]const u8{
+        "a", "ab", "b",  "x",   "needle_long_literal", "needle_long", "xxxxxxxxxxxxxxxxx",
+        "",  "\n", "\r", "a\r", "\r\n",                "b\na",        "zz",
+    };
+    const generated_count = 200;
+    const pieces_max = 40;
+    const piece_bytes_max = 20;
+    var seed: u32 = 7;
+    var cases: u32 = 0;
+    for (0..fixed.len + generated_count) |index| {
+        var buffer: [pieces_max * piece_bytes_max]u8 = undefined;
+        var data: std.ArrayList(u8) = .initBuffer(&buffer);
+        if (index < fixed.len) {
+            try data.appendSliceBounded(fixed[index]);
+        } else {
+            for (0..seed % pieces_max) |_| {
+                seed = seed *% 1664525 +% 1013904223;
+                try data.appendSliceBounded(pieces[(seed >> 16) % pieces.len]);
+            }
+            seed = seed *% 1664525 +% 1013904223;
+        }
+        for (patterns) |pattern| {
+            try expect_split_lines(data.items, pattern);
+            cases += 1;
+        }
+    }
+    try std.testing.expectEqual(2968, cases);
+}
+
+fn expect_split_lines(data: []const u8, pattern: []const u8) !void {
+    var scan: OccurrenceLines = .init(data, pattern);
+    var expected = std.mem.splitSequence(u8, data, "\n");
+    var number: u32 = 0;
+    while (expected.next()) |raw| {
+        number += 1;
+        const end = if (raw.len > 0 and raw[raw.len - 1] == '\r') raw.len - 1 else raw.len;
+        const line = raw[0..end];
+        if (std.mem.find(u8, line, pattern) == null) continue;
+        const found = scan.next() orelse return error.MissingLine;
+        try std.testing.expectEqual(number, found.number);
+        try std.testing.expectEqualStrings(line, found.text);
+    }
+    try std.testing.expectEqual(null, scan.next());
+}
+// reference: src/harness/scout_query_prefetch_test.odin:139
+test "reference scout query: parsed source definitions equal inline definitions" {
+    const testing = std.testing;
+    const io = testing.io;
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const bounds: Bounds = .{};
+    const file_count = bounds.parses_max + 3;
+    try fixture.dir.createDirPath(io, "src");
+    for (0..file_count) |index| try fixture.dir.writeFile(io, .{
+        .sub_path = try arena.print("src/file_{d:0>3}.odin", .{index}),
+        .data = try arena.print(
+            "package fixture\n\ntarget :: proc() {{\n\tvalue_{d:0>3} := 1\n}}\n\n" ++
+                "other_{d:0>3} :: struct {{}}\n",
+            .{ index, index },
+        ),
+    });
+    var disk: tree_module.DiskTree = .{ .io = io, .root = fixture.dir };
+    var finder: @import("../syntax/tree_finder.zig") = .{ .io = io };
+    defer finder.deinit();
+    for ([_][]const u8{
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"target\"}]}",
+        "{\"path\":\"src\",\"queries\":[" ++
+            "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"value_\",\"limit\":128}," ++
+            "{\"id\":\"b\",\"op\":\"body\",\"from\":\"o\"}]}",
+    }) |input| {
+        const value = try std.json.parseFromSliceLeaky(JsonValue, arena, input, .{});
+        const parsed = try parse(arena, value);
+        try testing.expect(parsed == .request);
+        var request = parsed.request;
+        request.view = .full;
+        var scan: Scan = .{
+            .io = io,
+            .arena = arena,
+            .tree = disk.tree(),
+            .finder = finder.finder(),
+            .bounds = bounds,
+            .entries_left = bounds.entries_max,
+            .source_left = bounds.source_bytes_max,
+        };
+        const sources = try collect(&scan, request.roots, request.queries);
+        _ = try run_queries(&scan, request, sources);
+        const is_symbols = request.queries[0].op == .symbols;
+        if (is_symbols) {
+            try testing.expectEqual(bounds.parses_max, scan.parses);
+        } else {
+            try testing.expect(scan.parses > 1);
+        }
+        var visited: u32 = 0;
+        for (sources) |source| {
+            if (source.kind != .file) continue;
+            const was_parsed = visited < scan.parses;
+            try testing.expectEqual(was_parsed, source.parsed);
+            if (was_parsed) {
+                const direct = try scan.finder.defs(arena, source.path, source.data);
+                try testing.expect(direct != null);
+                try testing.expectEqualDeep(direct, source.defs);
+            } else if (is_symbols) {
+                try testing.expect(source.parse_skipped);
+            }
+            visited += 1;
+        }
+        try testing.expectEqual(file_count, visited);
+    }
+}
+
+// reference: src/harness/scout_query_prefetch_test.odin:208
+test "reference scout query: Lua definitions fit in the shared parse budget" {
+    const testing = std.testing;
+    const io = testing.io;
+    const bounds: Bounds = .{};
+    var fixture = testing.tmpDir(.{});
+    defer fixture.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const lua_count = 40;
+    try fixture.dir.createDirPath(io, "src");
+    for (0..lua_count) |index| try fixture.dir.writeFile(io, .{
+        .sub_path = try arena.print("src/a_{d:0>3}.lua", .{index}),
+        .data = try arena.print("local function holder_{d:0>3}()\n  return 1\nend\n", .{index}),
+    });
+    for (0..bounds.parses_max) |index| try fixture.dir.writeFile(io, .{
+        .sub_path = try arena.print("src/b_{d:0>3}.odin", .{index}),
+        .data = "package fixture\n\nholder :: proc() {}\n",
+    });
+    var disk: tree_module.DiskTree = .{ .io = io, .root = fixture.dir };
+    var finder: @import("../syntax/tree_finder.zig") = .{ .io = io };
+    defer finder.deinit();
+    const value = try std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"s\",\"op\":\"symbols\"}]}",
+        .{},
+    );
+    const parsed = try parse(arena, value);
+    try testing.expect(parsed == .request);
+    var scan: Scan = .{
+        .io = io,
+        .arena = arena,
+        .tree = disk.tree(),
+        .finder = finder.finder(),
+        .bounds = bounds,
+        .entries_left = bounds.entries_max,
+        .source_left = bounds.source_bytes_max,
+    };
+    const sources = try collect(&scan, parsed.request.roots, parsed.request.queries);
+    var request = parsed.request;
+    request.view = .full;
+    const result = try run_queries(&scan, request, sources);
+    try testing.expectEqual(bounds.parses_max, scan.parses);
+    try testing.expectEqual(1, result.packet.queries.items.len);
+    try testing.expect(result.packet.queries.items[0].partial);
+    var parsed_lua: u32 = 0;
+    for (sources) |source| {
+        if (source.parsed and source.language == .lua) parsed_lua += 1;
+    }
+    try testing.expectEqual(lua_count, parsed_lua);
 }
