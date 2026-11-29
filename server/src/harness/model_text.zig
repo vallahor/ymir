@@ -655,7 +655,8 @@ test "harness model text: split reads keep escape and UTF-8 state" {
     }
 }
 
-test "harness model text: clean drops escapes and controls, keeps clean bytes" {
+// reference: src/harness/model_text_test.odin:13
+test "reference test_model_text_sanitized: cleaner" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -666,4 +667,17 @@ test "harness model text: clean drops escapes and controls, keeps clean bytes" {
     try testing.expectEqualStrings("red\nx\u{FFFD}y", colored.text);
     try testing.expect(!colored.binary);
     try testing.expect((try clean(arena, "a\x00b")).binary);
+    const clean_text = "ok é 日本\ttab\nline\n";
+    const unchanged = try clean(arena, clean_text);
+    try testing.expect(!unchanged.binary);
+    try testing.expectEqual(clean_text.ptr, unchanged.text.ptr);
+    const controls = try clean(arena, "\x1b[31mred\x1b[0m \x1b]0;title\x07vi\x1b(B\r\n" ++
+        "x\x7f\u{0085}y\u{FFFA}z");
+    try testing.expectEqualStrings("red vi\nxyz", controls.text);
+    try testing.expect(!controls.binary);
+    const malformed = try clean(arena, "caf\xe9 na\xefve\n");
+    try testing.expectEqualStrings("caf\u{FFFD} na\u{FFFD}ve\n", malformed.text);
+    try testing.expect(!malformed.binary);
+    try testing.expect(std.unicode.utf8ValidateSlice(malformed.text));
+    try testing.expect((try clean(arena, "ELF\x00\x01\x02")).binary);
 }

@@ -1163,7 +1163,8 @@ test "harness bash: a direct call's cap decides on the relative text, not on the
     }
 }
 
-test "harness bash: binary output is a note with its size; the spill file keeps the bytes" {
+// reference: src/harness/model_text_test.odin:13
+test "reference test_model_text_sanitized: binary spill" {
     try skip_windows();
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1184,6 +1185,7 @@ test "harness bash: binary output is a note with its size; the spill file keeps 
         try testing.expect(std.mem.startsWith(u8, result.text[path_end..], "]\n[stderr]\n" ++
             "warn bold\n"));
         try testing.expect(std.unicode.utf8ValidateSlice(result.text));
+        try testing.expect(std.mem.findAny(u8, result.text, "\x00\x01\x1b") == null);
         const spilled = try Io.Dir.cwd().readFileAlloc(
             testing.io,
             spill_path,
