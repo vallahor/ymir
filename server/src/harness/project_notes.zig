@@ -734,6 +734,7 @@ test "project notes: hints_for joins the lines of the hints that apply" {
     );
 }
 
+// reference: src/agent_core/project_notes_test.odin:37
 test "project notes: hint reads the bash command; a call that worked gets no match hint" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

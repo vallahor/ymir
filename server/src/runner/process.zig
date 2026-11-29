@@ -9810,10 +9810,10 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
             "  8,wait,ok,-\n  9,wait,ok,-"), output.text);
 }
 
-// reference: src/agent_core/workers_test.odin:559
 // The reference case "Plain running child." (a plain send from a target) is left out: the
 // approved typed wait wakes on mail from a named target (coordination.zig "typed supervisor
 // wait: the next tick returns named mail"). Ledger harness:436 records the difference.
+// reference: src/agent_core/workers_test.odin:559
 test "reference: typed worker wait respects inbox priority" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
