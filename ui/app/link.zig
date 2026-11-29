@@ -103,7 +103,12 @@ fn fetch_rosters(
     method.* = .@"workers/list";
     const limit = @min(sessions.len, Rosters.OWNERS_MAX);
     for (sessions[0..limit], 0..) |summary, index| {
-        const rows = try client.call(arena, .@"workers/list", .{ .session = summary.id });
+        const rows = client.call(arena, .@"workers/list", .{ .session = summary.id }) catch |err| {
+            page.partial = true;
+            // Do not wait for more optional replies if the transport stopped answering.
+            if (err != error.Remote) break;
+            continue;
+        };
         page.background.append(summary.id, rows.workers) catch {
             page.partial = true;
             continue;

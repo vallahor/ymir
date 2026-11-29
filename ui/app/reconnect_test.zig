@@ -275,7 +275,8 @@ test "reconnect receiver: draft bytes and image survive reconnect and full resub
     try s.expect_draft(draft_bytes);
 }
 
-test "reconnect receiver: a timed out roster refresh keeps both last good lists" {
+// no reference test: GUI tests for roster failure or project/sessions.
+test "session browsing: a timed out roster does not suppress root rows" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -293,13 +294,13 @@ test "reconnect receiver: a timed out roster refresh keeps both last good lists"
     try s.reply(1, ROSTER);
     // Hold the second roster until the client's own deadline has expired.
     try link.start_sessions(&s.app, &s.client, s.arena.allocator(), PROJECT);
-    try testing.expectEqualStrings("workers/list failed: Timeout", s.app.composer.notice());
     s.reset();
     try write_reply(s.peer.?, late, "{}");
-    try s.frames(titles);
+    try s.frames(&.{ "Root work", "Fresh work", "Plan A" });
+    try testing.expectEqual(0, s.title_count("Other work"));
     try s.expect_draft(draft_bytes);
 
-    // The next refresh reads past the late reply and publishes the complete new page.
+    // The next refresh reads past the late reply and adds the complete rosters.
     s.client.config.timeout_ms = 2000;
     try s.reply(0, NEW_PAGE);
     try s.reply(1, ROSTER);
