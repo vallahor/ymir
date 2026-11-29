@@ -638,6 +638,7 @@ pub const Scout = struct {
         if (refusal) |why| return w.print("scout clone {s} blocked: {s}\n", .{ r.short, why });
         var record = r;
         record.session = scout.session;
+        record.clone_parent = r.short;
         record.root = if (scout.store) |store| store.root else "";
         const short = if (scout.store) |store| try store.put(
             arena,
@@ -678,7 +679,12 @@ pub const Scout = struct {
     ) (std.Io.Writer.Error || Allocator.Error)!void {
         try w.print("Evidence {s} recalled, not rerun (scope: ", .{r.short});
         try write_label(w, arena, r.scope);
-        try w.print("; stored {d} min ago).\n", .{@divFloor(age_ms, 60_000)});
+        try w.print("; stored {d} min ago", .{@divFloor(age_ms, 60_000)});
+        if (r.clone_parent.len > 0) {
+            try w.writeAll("; clone of parent ");
+            try write_label(w, arena, r.clone_parent);
+        }
+        try w.writeAll(").\n");
         try scout.write_source(w, arena, r, tree);
         if (r.handle.len > 0) {
             if (scout.store) |store| {

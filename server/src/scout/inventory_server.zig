@@ -321,3 +321,103 @@ fn select_symbols(
         });
     }
 }
+
+// reference: src/agent_core/scout_lsp_test.odin:90
+test "reference scout: LSP target admission precedes metadata" {
+    const testing = std.testing;
+    const PolicyGate = @import("../policy/gate.zig");
+    const Policy = @import("../policy/layers.zig").Policy;
+    const FakeClock = @import("../clock.zig").FakeClock;
+    const Probe = struct {
+        fn kind(context: *anyopaque, _: []const u8) ?@import("tree.zig").Kind {
+            const count: *u32 = @ptrCast(@alignCast(context));
+            count.* += 1;
+            return .file;
+        }
+        fn scope(
+            context: *anyopaque,
+            arena: Allocator,
+            path: []const u8,
+        ) Allocator.Error![]const u8 {
+            const gate: *PolicyGate = @ptrCast(@alignCast(context));
+            return gate.scout_read_refusal(arena, path);
+        }
+        fn cancel(_: ?*anyopaque) std.Io.Cancelable!void {
+            return error.Canceled;
+        }
+        fn recancel(_: ?*anyopaque) void {}
+    };
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = root, .project = root });
+    policy.mode = .read_only;
+    var clock: FakeClock = .{};
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var metadata: u32 = 0;
+    const tree: Tree = .{
+        .context = &metadata,
+        .checkout = root,
+        .vtable = &.{ .kind = Probe.kind, .read = undefined, .list = undefined },
+        .read_scope = .{ .context = &gate, .check = Probe.scope },
+    };
+    var sources: Sources = .{};
+    try sources.bytes.put(arena, "visible.odin", "");
+    try sources.bytes.put(arena, ".ymir/session.db", "");
+    const doc: Client.ScoutDocument = .{ .root = root, .path = root, .bytes = "" };
+    const origin: page.Relation = .{
+        .path = "visible.odin",
+        .line = 1,
+        .last = 1,
+        .column = 1,
+        .target_path = "",
+        .target_line = 0,
+        .target_last = 0,
+        .target_column = 0,
+        .kind = .references,
+    };
+    for ([_][]const u8{
+        "ignored/secret.odin", "vendor/dependency.odin", "generated/code.odin",
+        "unscanned.odin",      ".ymir/session.db",
+    }) |rel| {
+        const uri = try arena.print("file://{s}/{s}", .{ root, rel });
+        const item = try std.json.parseFromSliceLeaky(Value, arena, try arena.print(
+            "{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":0,\"character\":0}}," ++
+                "\"end\":{{\"line\":0,\"character\":1}}}}}}",
+            .{std.json.fmt(uri, .{})},
+        ), .{});
+        try testing.expectEqual(null, try location(arena, doc, item, &sources, tree, &.{}, origin));
+    }
+    try testing.expectEqual(0, metadata);
+    var hooks = testing.io.vtable.*;
+    hooks.checkCancel = Probe.cancel;
+    hooks.recancel = Probe.recancel;
+    var client: Client = .init(.{
+        .gpa = testing.allocator,
+        .io = .{ .userdata = testing.io.userdata, .vtable = &hooks },
+        .clock = clock.clock(),
+        .workspace = root,
+        .path_env = "",
+        .servers = undefined,
+        .admission = undefined,
+    });
+    const table: Table = .{};
+    var selected: page.Page = .{
+        .path = ".",
+        .mode = .definitions,
+        .stage = .inventory,
+        .limit = 1,
+        .items = &.{.{ .path = "visible.odin", .kind = .file, .measured_files = 1 }},
+    };
+    const navigation = @import("inventory_navigation.zig");
+    try navigation.append(arena, tree, &sources, &table, &client, &selected);
+    try testing.expectEqual(0, metadata);
+    const entries = selected.lsp orelse return error.MissingLspEntries;
+    try testing.expectEqual(1, entries.len);
+    try testing.expectEqualStrings("cancelled", @tagName(entries[0].status));
+    try testing.expectEqual(null, selected.relations);
+}

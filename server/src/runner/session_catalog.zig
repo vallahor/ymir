@@ -6543,6 +6543,136 @@ test "ledger harness reference: worker stop needs no source" {
     try testing.expectEqual(0, project.session.servers.count());
 }
 
+// reference: src/agent_core/scout_clone_test.odin:15
+test "reference scout: clone evidence into a worker session" {
+    const worker = @import("../workers/start_scout.zig");
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/a.odin", "package a\nalpha :: proc() -> int {return 7}\n");
+    try project.start_with_session("clone-parent");
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const sender: worker.Context = .{
+        .scout = &project.session.scout,
+        .gate = project.gate.agent_gate(),
+    };
+    const first = try sender.scout.call(arena, try clone_fixture_args(arena, "alpha"), false);
+    try testing.expect(!first.failed);
+    const id = try clone_evidence_id(first.text);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "[{\"clone\":\"s1\",\"evidence\":\"forged\"}]", "only clone=\"<scout id>\"" },
+        .{ "[{\"clone\":\"s9-zz\"}]", "unknown or expired scout id" },
+    }) |case| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{});
+        const refused = try worker.prepare(arena, sender, value, null);
+        try testing.expect(refused.failed);
+        try reference_contains(refused.text, case[1]);
+    }
+    const seed = try worker.prepare(arena, sender, try clone_selection(arena, id), null);
+    try testing.expect(!seed.failed);
+    try reference_contains(seed.text, "return 7");
+    var receiver_store: RecallStore = .init(testing.allocator, "wk".*);
+    defer receiver_store.deinit();
+    var receiver_scout = project.session.scout;
+    receiver_scout.store = &receiver_store;
+    receiver_scout.session = "clone-worker";
+    const receiver: worker.Context = .{ .scout = &receiver_scout, .gate = sender.gate };
+    const notice = try worker.receive_bounded(arena, receiver, seed.text, "", 0);
+    try reference_contains(notice, try arena.print(
+        "(scope: src; clone of parent {s}, not rerun)",
+        .{id},
+    ));
+    try reference_contains(notice, "Evidence s1-");
+    try reference_contains(notice, "Source: unchanged since (1 file checked).");
+    try reference_contains(notice, "return 7");
+    try project.write("src/a.odin", "package a\nalpha :: proc() -> int {return 8}\n");
+    const recall_args = try std.json.Stringify.valueAlloc(arena, .{
+        .recall = try clone_evidence_id(notice),
+    }, .{});
+    const recall = try receiver_scout.call(arena, recall_args, false);
+    try testing.expect(!recall.failed);
+    try reference_contains(recall.text, "changed or unreadable since: src/a.odin");
+    try reference_contains(recall.text, "return 7");
+    try reference_contains(recall.text, try arena.print("clone of parent {s}", .{id}));
+
+    const padding: [9000]u8 = @splat('y');
+    try project.write("src/big.odin", "package a\nbig :: proc() {\n /* " ++ padding ++ " */\n}\n");
+    const large = try sender.scout.call(arena, try clone_fixture_args(arena, "big"), false);
+    const big = try clone_selection(arena, try clone_evidence_id(large.text));
+    const too_large = try worker.prepare(arena, sender, big, null);
+    try testing.expect(too_large.failed);
+    try reference_contains(too_large.text, "scout clones encode to");
+    try reference_contains(too_large.text, "clone a narrower result");
+
+    for ([_][]const u8{ "../outside", "~/home.txt", "/abs", "src/a.odin" }) |path| {
+        const wire = try std.json.Stringify.valueAlloc(arena, .{.{ .clone = RecallStore.Record{
+            .short = "s1-ab",
+            .text = "x",
+            .scope = "src",
+            .roots = &.{"src"},
+            .files = &.{.{ .path = path, .version = 1 }},
+        } }}, .{});
+        const received = try worker.receive_bounded(arena, receiver, wire, "", 0);
+        try testing.expectEqual(
+            std.mem.eql(u8, path, "src/a.odin"),
+            std.mem.find(u8, received, "clone of parent s1-ab, not rerun") != null,
+        );
+    }
+}
+
+fn clone_fixture_args(arena: Allocator, symbol: []const u8) Allocator.Error![]const u8 {
+    return arena.print(
+        "{{\"path\":\"src\",\"queries\":[" ++
+            "{{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"{s}\"}}," ++
+            "{{\"id\":\"b\",\"op\":\"body\",\"from\":\"s\"}}],\"view\":\"full\"}}",
+        .{symbol},
+    );
+}
+
+fn clone_selection(arena: Allocator, id: []const u8) !std.json.Value {
+    const selection = try std.json.Stringify.valueAlloc(arena, .{.{ .clone = id }}, .{});
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, selection, .{});
+}
+
+fn clone_evidence_id(body: []const u8) error{MissingEvidence}![]const u8 {
+    const prefix = "Evidence ";
+    const start = std.mem.find(u8, body, prefix) orelse return error.MissingEvidence;
+    return std.mem.sliceTo(body[start + prefix.len ..], ' ');
+}
+
+// reference: src/agent_core/worker_scout_bounds_test.odin:109
+test "reference worker scout: receiver cannot see denied source" {
+    const worker = @import("../workers/start_scout.zig");
+    var project: ReferenceProject = undefined;
+    try project.init(.read_only);
+    defer project.deinit();
+    try project.write(
+        ".ymir/session.db/never.py",
+        "def Denied_Receiver_Fact(): return 'source sentinel'\n",
+    );
+    try project.start_with_session("yw_denied");
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const path = try arena.print("{s}/.ymir/session.db", .{project.harness.context.root});
+    try testing.expect((try project.gate.scout_read_refusal(arena, path)).len > 0);
+    const selection = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\[ {"path":".ymir/session.db","watch":true} ]
+    , .{});
+    const seed = try worker.prepare(arena, null, selection, null);
+    try testing.expect(!seed.failed);
+    const body = try worker.receive_bounded(arena, .{
+        .scout = &project.session.scout,
+        .gate = project.gate.agent_gate(),
+    }, seed.text, "", 0);
+    try testing.expectEqual(0, project.session.watches.count);
+    try testing.expectEqual(1, std.mem.count(u8, body, "<scout_map>"));
+    for ([_][]const u8{ "Denied_Receiver_Fact", "source sentinel", "never.py" }) |fact| {
+        try testing.expect(std.mem.find(u8, body, fact) == null);
+    }
+    try reference_contains(body, "scout blocked");
+}
+
 // reference: src/agent_core/scout_evidence_fold_test.odin:52
 test "ledger harness reference: a fold keeps scout evidence still shown by a clone" {
     var project: ReferenceProject = undefined;
@@ -6596,6 +6726,199 @@ test "ledger harness reference: a fold keeps scout evidence still shown by a clo
     opts.previous = note;
     opts.kept = &.{notice};
     try testing.expectEqualStrings("", try fold_scout.recovery(arena, store, opts));
+}
+
+// reference: src/agent_core/scout_registry_fold_test.odin:11
+test "reference scout: fold carries a named investigation into replay" {
+    const fold = @import("../agent/fold.zig");
+    const recovery = @import("../agent/fold_scout.zig");
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try write_scout_fixture(&project);
+    const arena = project.memory.allocator();
+    const filler = try arena.alloc(u8, 9 * (@divFloor(fold.SUMMARY_RESULT_MAX, 9) + 1));
+    for (0..@divExact(filler.len, 9)) |index| @memcpy(filler[index * 9 ..][0..9], "evidence ");
+    try project.write("src/pricing/fold.odin", try std.mem.concat(arena, u8, &.{
+        "package pricing\nfold_body :: proc() {\n // negative input\n /* ", filler, " */\n}\n",
+    }));
+    const session = "scout-fold";
+    try project.start_with_session(session);
+    defer project.session.deinit();
+    const result = try project.run(session,
+        \\text(tools.scout{path='.',queries={{id='orientation',op='orient'},
+        \\ {id='named_body',op='body',path='src/pricing/fold.odin',symbol='fold_body'}},
+        \\ run={'orientation','named_body'},view='full'})
+    , false);
+    try testing.expect(!result.is_error);
+    try testing.expect(result.text.len > fold.SUMMARY_RESULT_MAX);
+    const prefix = "investigation_id: ";
+    const start = std.mem.find(u8, result.text, prefix) orelse return error.MissingInvestigation;
+    const id = std.mem.sliceTo(result.text[start + prefix.len ..], '\n');
+    const scout = &project.session.scout;
+    const records = &project.session.recalls;
+    try testing.expect(records.live_handle(session, id, scout.now_ms()));
+
+    var provider: ScoutTestProvider = undefined;
+    try provider.start(&project, &.{
+        .{ .script = .{ .text = "Summarize the source." } },
+        .{ .script = .{ .text = "Continue." } },
+    });
+    defer provider.close();
+    const native = &provider.native;
+    native.set_fold_at(1);
+    native.set_fold_keep(0);
+    try native.history.append(.{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = session,
+        .parts = &.{.{ .text = result.text }},
+    } }} });
+    try native.history.append_text(.user, "Continue with the named investigation.");
+    const agent = native.agent();
+    try testing.expect((try agent.compact(arena)) == .changed);
+    try testing.expectEqual(1, native.folds);
+    try testing.expectEqual(2, native.history.items().len);
+    const note = native.history.items()[0].blocks[0].text;
+    for ([_][]const u8{ id, "named_body", "orientation" }) |part|
+        try reference_contains(note, part);
+    var options: recovery.Options = .{
+        .session = session,
+        .root = records.root,
+        .now_ms = scout.now_ms(),
+        .previous = note,
+    };
+    const metadata = try recovery.recovery(arena, records, options);
+    for ([_][]const u8{ id, "named_body", "orientation" }) |part|
+        try reference_contains(metadata, part);
+    try testing.expect(metadata.len <= fold.SUMMARY_RESULT_MAX);
+    try testing.expect(std.mem.find(u8, metadata, "evidence ") == null);
+    const stripped = try recovery.cut(arena, metadata);
+    try testing.expectEqualStrings("", std.mem.trim(u8, stripped, " \n\r\t"));
+    options.session = "another-session";
+    try testing.expectEqualStrings("", try recovery.recovery(arena, records, options));
+
+    const replay = try project.run("scout-replay", try arena.print(
+        "local r=tools.scout({{path='.',investigation_id={f},run={{'named_body'}}," ++
+            "view='full'}},{{structured=true}}); assert(#r.queries==1); text(json.encode(r))",
+        .{std.json.fmt(id, .{})},
+    ), false);
+    try reference_success(replay, "negative input");
+    try native.history.append_text(.user, "Continue again.");
+    try testing.expect((try agent.compact(arena)) == .changed);
+    try testing.expectEqual(2, native.folds);
+    const next = native.history.items()[0].blocks[0].text;
+    for ([_][]const u8{ id, "named_body", "orientation" }) |part|
+        try reference_contains(next, part);
+    try testing.expectEqual(1, std.mem.count(u8, next, recovery.HEAD));
+    try provider.serving.await(testing.io);
+}
+
+const ScoutTestProvider = struct {
+    const Fake = @import("../providers/fake.zig").Server;
+    const Native = @import("../agent/agent.zig");
+    const Descriptor = @import("../providers/descriptor.zig").Descriptor;
+    const Serving = Io.Future(@typeInfo(@TypeOf(Fake.serve)).@"fn".return_type.?);
+
+    server: Fake,
+    serving: Serving,
+    descriptor: Descriptor,
+    url: [64]u8,
+    native: Native,
+
+    fn start(
+        fixture: *ScoutTestProvider,
+        project: *ReferenceProject,
+        replies: []const @import("../providers/fake.zig").Reply,
+    ) !void {
+        const io = testing.io;
+        const gpa = testing.allocator;
+        fixture.server = try Fake.init(io, 0, replies);
+        errdefer fixture.server.deinit(io, gpa);
+        fixture.serving = try io.concurrent(Fake.serve, .{ &fixture.server, io, gpa });
+        fixture.descriptor = .{
+            .id = "fake",
+            .base_url = fixture.server.url(&fixture.url),
+            .auth = .bearer,
+            .wire = .chat,
+            .flags = .{ .keepwarm = false },
+        };
+        fixture.native = .init(gpa, io, project.clock.clock(), .{
+            .descriptor = &fixture.descriptor,
+            .credential = .{ .secret = "test-key" },
+            .model = "m",
+            .session = project.session.scout.session,
+            .parts = .{ .cwd = project.harness.context.root, .date = "2026-11-26" },
+            .keepwarm = false,
+        });
+        fixture.native.tools = project.session.tools();
+        fixture.native.gate = project.gate.agent_gate();
+        fixture.native.fold_scout_store = &project.session.recalls;
+        fixture.native.watch_scout = &project.session.scout;
+    }
+
+    fn close(fixture: *ScoutTestProvider) void {
+        fixture.native.deinit();
+        fixture.serving.cancel(testing.io) catch |err| std.log.debug("fake provider: {t}", .{err});
+        fixture.server.deinit(testing.io, testing.allocator);
+    }
+};
+
+// reference: src/agent_core/scout_lsp_test.odin:16
+test "reference scout: host LSP rows are bounded and busy does not wait" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Lsp = @import("../scout/inventory_page.zig").Lsp;
+    var project: ReferenceProject = undefined;
+    try project.init(.read_only);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    for ([_][]const u8{ "a.scout_unknown", "b.scout_unknown", "c.scout_unknown" }) |path| {
+        try project.write(path, "source\n");
+    }
+    try project.start();
+    defer project.session.deinit();
+    const receiver = &project.session.scout;
+    try testing.expect(receiver.inventory_client != null);
+    const first = try receiver.call(arena, "{\"mode\":\"definitions\",\"json\":true}", false);
+    try testing.expect(!first.failed);
+    const page = try std.json.parseFromSliceLeaky(
+        struct { lsp: []const Lsp },
+        arena,
+        first.text,
+        .{ .ignore_unknown_fields = true },
+    );
+    try testing.expectEqual(2, page.lsp.len);
+    for (page.lsp) |entry| {
+        try testing.expectEqualStrings("unavailable", @tagName(entry.status));
+        try testing.expect(entry.recovery.len > 0);
+    }
+    const args = "{\"path\":\"a.scout_unknown\",\"mode\":\"definitions\",\"json\":true}";
+    const busy = busy: {
+        const client = &project.session.client;
+        client.mutex.lockUncancelable(testing.io);
+        defer client.mutex.unlock(testing.io);
+        break :busy try receiver.call(arena, args, false);
+    };
+    try testing.expect(!busy.failed);
+    try reference_contains(busy.text, "\"status\":\"busy\"");
+    const executable = @import("test_options").fake_lsp;
+    try project.write(".ymir/checks.json", try std.json.Stringify.valueAlloc(arena, .{
+        .servers = .{.{
+            .id = "fixture",
+            .enabled = true,
+            .include = .{"*.scout_unknown"},
+            .command = .{ executable, "ledger_definition" },
+        }},
+    }, .{}));
+    const config = try arena.print("{s}/.ymir/checks.json", .{project.harness.context.root});
+    project.session.client.options.checks_files = .{ config, "" };
+    const warm = try project.run("scout-lsp-warm",
+        \\text(tools.lsp{action="symbols",path="a.scout_unknown"})
+    , false);
+    try testing.expect(!warm.is_error);
+    const recovered = try receiver.call(arena, args, false);
+    try testing.expect(!recovered.failed);
+    try reference_contains(recovered.text, "\"status\":\"recovery\"");
+    try reference_contains(recovered.text, "unranked");
+    try reference_contains(recovered.text, "no recognized installed grammar");
 }
 
 // reference: src/agent_core/scout_lsp_test.odin:54
