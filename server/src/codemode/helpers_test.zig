@@ -4543,6 +4543,75 @@ test "codemode helpers: git symbols reports changed definitions and committed ou
     }
 }
 
+// no reference test: git grep -n -e "cur.head" a0301b53d -- src/git
+// Expected heads follow inventory A and the approved tree-sitter decision.
+test "git item A: hunk heads and names use the enclosing definition" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && " ++
+            "printf 'const Box = struct {\n    fn measure(\n        x: u32,\n" ++
+            "    ) u32 {\n        return x + 1;\n    }\n};\n' > a.zig && " ++
+            "cp a.zig b.unknown && cp a.zig c.zig && " ++
+            "awk 'BEGIN {printf \"//\"; for (i=0;i<1048576;i++) printf \"x\"; print \"\"}' " ++
+            ">> c.zig && git add . && " ++
+            "git -c user.name=test -c user.email=test@example.org commit -qm init && " ++
+            "sed 's/x + 1/x + 2/' a.zig > b.unknown && cp b.unknown a.zig && " ++
+            "sed 's/x + 1/x + 2/' c.zig > c.tmp && mv c.tmp c.zig",
+    );
+    try testing.expect(!init.failed);
+    var trees: @import("../syntax/tree_finder.zig") = .{ .io = testing.io };
+    defer trees.deinit();
+    var explore: codemode.Explore = .{ .finder = trees.finder() };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
+    for ([_]Case{
+        .{
+            .source = "local h=git_data{hunks=true,context=1}.hunks.items; " ++
+                "return h[1].head..'\\n'..h[2].head..'\\n'..h[3].head",
+            .text = "@@ -4,3 +4,3 @@ Box.measure 2-6\n" ++
+                "@@ -4,3 +4,3 @@ const Box = struct {\n@@ -4,3 +4,3 @@ const Box = struct {",
+        },
+        .{
+            .source = "local s=git{paths={'a.zig'},names={'measure'},context=3}; " ++
+                "return s:find('a.zig @@ -2,6 +2,6 @@ Box.measure 2-6',1,true) ~= nil",
+            .text = "true",
+        },
+        .{
+            .source = "local h=git_data{names={'measure'},context=1}.hunks; " ++
+                "return h.total..':'..(h.items[1] and h.items[1].path or '')",
+            .text = "1:a.zig",
+        },
+        .{
+            .source = "local s=git{names={'measure'},context=1}; " ++
+                "return s:find('a.zig @@ -4,3 +4,3 @@ Box.measure 2-6',1,true) ~= nil",
+            .text = "true",
+        },
+        .{
+            .source = "local h=git_data{paths={'a.zig'},names={'measure'},context=1," ++
+                "symbols=true}.hunks.items; return h[1] and h[1].head or ''",
+            .text = "@@ -4,3 +4,3 @@ Box.measure 2-6",
+        },
+    }) |case| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop, .explore = &explore },
+        );
+        errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+}
+
 test "codemode helpers: git rejects invalid fields before bash" {
     const fields = "; fields: base, rev, range, show, from, dir, paths, names, hunks, " ++
         "log, files, context, blame, audit, symbols";

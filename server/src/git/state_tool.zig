@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const catalog_module = @import("../codemode/catalog.zig");
 const git_report = @import("../codemode/git_report.zig");
 const git_run = @import("run.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 pub const NAME = "git_state";
 
@@ -88,6 +89,8 @@ pub fn call(
         const from = int_of(fields, "from");
         return answer(try git_report.show(git_report.DirectGit, &git, arena, spec, s, from));
     }
+    var trees: TreeFinder = .{ .io = io };
+    defer trees.deinit();
     const o: git_report.StateOptions = .{
         .base = text_of(fields, "base"),
         .rev = text_of(fields, "rev"),
@@ -98,6 +101,7 @@ pub fn call(
         .log = int_of(fields, "log"),
         .files = flag_of(fields, "files"),
         .context = int_of(fields, "context"),
+        .finder = trees.finder(),
     };
     // As the reference's state: the arguments are refused before anything else is needed.
     if (try git_report.refusal(arena, o)) |why| return refused(why);

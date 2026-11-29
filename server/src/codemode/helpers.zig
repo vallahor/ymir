@@ -5795,14 +5795,24 @@ const git_symbols = @import("git_symbols.zig");
 const GitFinder = @import("../scout/finder.zig");
 const GitHunk = git_audit.Hunk;
 
+const GitHunkOptions = struct {
+    names: []const []const u8 = &.{},
+    full_patch: []const u8 = "",
+};
+
 /// Keep whole hunks. Only the header and body take part in a literal search.
-fn git_hunks(c: Call, patch: []const u8, names: []const []const u8) LuaFailure![]const GitHunk {
+fn git_hunks(c: Call, patch: []const u8, options: GitHunkOptions) LuaFailure![]const GitHunk {
     if (patch.len > git_report.BYTES_MAX or
         std.mem.count(u8, std.mem.trim(u8, patch, "\n"), "\n") >= git_report.PATCH_LINES_MAX)
     {
         return c.failf("{s}: incomplete git report", .{c.name()});
     }
     var out: std.ArrayList(GitHunk) = .empty;
+    const finder = c.context.git_finder;
+    var heads: git_symbols.HeadLookup = if (finder != null)
+        try .init(c.ev.arena, options.full_patch)
+    else
+        .{};
     var lines: LineIter = .{ .s = patch };
     var path: []const u8 = "";
     var head: []const u8 = "";
@@ -5814,21 +5824,27 @@ fn git_hunks(c: Call, patch: []const u8, names: []const []const u8) LuaFailure![
         if (file or hunk) {
             if (head.len > 0) {
                 const text = std.mem.trimEnd(u8, patch[body..span.start], "\n");
-                if (git_hunk_matches(head, text, names)) {
+                if (finder) |find| head = try heads.head(c.ev.arena, find, head, text);
+                if (git_hunk_matches(head, text, options.names)) {
                     try out.append(c.ev.arena, .{ .path = path, .head = head, .text = text });
                 }
             }
             head = if (hunk) line else "";
             body = lines.pos;
-            if (file) path = "";
+            if (file) {
+                heads.select(line["diff --git ".len..]);
+                path = "";
+            }
         } else if (head.len == 0) {
+            if (std.mem.startsWith(u8, line, "index ")) heads.check_index(line);
             if (std.mem.startsWith(u8, line, "+++ b/") or
                 std.mem.startsWith(u8, line, "--- a/")) path = line[6..];
         }
     }
     if (head.len > 0) {
         const text = std.mem.trimEnd(u8, patch[body..], "\n");
-        if (git_hunk_matches(head, text, names)) {
+        if (finder) |find| head = try heads.head(c.ev.arena, find, head, text);
+        if (git_hunk_matches(head, text, options.names)) {
             try out.append(c.ev.arena, .{ .path = path, .head = head, .text = text });
         }
     }
@@ -6355,7 +6371,7 @@ fn git_audit_answer(c: Call, output: []const u8, out: ?TableId) LuaFailure![]con
                 return c.failf("{s}: could not read claims", .{c.name()});
         }
     }
-    const report = try git_audit.collect(ev.arena, try git_hunks(c, patch, &.{}), .{
+    const report = try git_audit.collect(ev.arena, try git_hunks(c, patch, .{}), .{
         .root = root,
         .tracked = tracked,
         .untracked = untracked,
@@ -7162,7 +7178,10 @@ fn git_answer(
     const symbol_patch = if (symbols) sections.next() orelse return git_incomplete(c) else null;
     const hunks: []const GitHunk = if (patch) blk: {
         const body = sections.next() orelse return git_incomplete(c);
-        break :blk try git_hunks(c, body, names);
+        break :blk try git_hunks(c, body, .{
+            .names = names,
+            .full_patch = symbol_patch orelse "",
+        });
     } else &.{};
     if (sections.next() != null) return git_incomplete(c);
     if (out) |table| try git_data_hunks(c, table, hunks);
