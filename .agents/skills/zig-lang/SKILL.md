@@ -72,6 +72,8 @@ Each line has its std citations, its use and its pitfall in std-patterns.md, by 
   std, a library or a dependency (`zig-pkg/`, the global cache, C headers and sources): read
   the code that the call reaches, then the whole module (its doc comments and its other
   functions), then grep that code base for other uses of the same function or declaration.
+  When you replace a std option default (`.default` to `.omit`), read what the default did and
+  keep every input it served (std sent Basic auth from URL userinfo); test that input.
   The library uses its own API correctly: copy its pattern, and compare it with yours to find
   the fault. Do not try a change before you can name the cause from the source. Example:
   `Io.Reader.ending` is a `@constCast` of a `const`, and `readSliceShort` writes `r.seek`
@@ -213,7 +215,11 @@ review commands are in performance-memory.md section 3.
 - Handle every error: `try`, `errdefer` on the line after the acquire (a statement, with no
   capture), `catch |err| switch (err)` with named arms and `else => |rest| return rest` for
   the errors that pass through (lang 7). Never `catch {}` and never `_ =` on an error union.
-- After the last fallible step of a state change: `errdefer comptime unreachable;`.
+- After the last fallible step of a state change: `errdefer comptime unreachable;`. Reserve
+  the memory for the result before the step that takes or commits (read a row, mark mail
+  delivered): an allocation that fails after it loses the data.
+- One owner per release. If a callee releases on its own failure (`defer unlock`), the caller
+  keeps no armed `errdefer` that releases again: after a failed commit the lock was left twice.
 - A stored result that can fail is a tagged union with a `ready` and a `failed` case; "no
   value" is `?T`, so every value of `T` stays valid (style-safety.md section 4).
 
@@ -230,6 +236,11 @@ review commands are in performance-memory.md section 3.
   Change stored state only after the receiver has the effect.
 - A value read from another module's record keeps that record's type (a signed exit stays
   signed); do not declare a narrower copy.
+- A pid, process group, fd number or port that you keep after its owner ended can name a new
+  owner. Do not signal, attach or grant access from the kept number alone: keep the handle, or
+  prove the identity again at the use.
+- A stop or deadline check that runs after an effect was accepted returns the effect's result
+  (the receipt), not the stop.
 - No recursion by default: use a loop with a fixed-capacity stack. Recursion needs a `depth`
   argument, an error at `depth_max` and a test that reaches the limit.
 - The parent function keeps the branches, the loops and the state; helpers are pure leaves.
@@ -238,8 +249,11 @@ review commands are in performance-memory.md section 3.
 - Store `u32` or smaller (fields, indices, counts). Use `usize` only where the language gives
   it (slice `len`, `for (0..n)`, std and C APIs). Convert once with `@intCast`, next to the
   limit that proves the fit. State the rounding: `@divExact`, `@divFloor`, `@divTrunc`, `@divCeil`.
-- Names: no abbreviations; `gpa` or `arena`, not `allocator`; follow the case convention of
-  the project. At most 100 columns; comments say why (style-safety.md section 6).
+  A float constant is `1.0 / 3.0`: `1 / 3` is an integer division and gives 0.
+- Names: no abbreviations; `gpa` or `arena`, not `allocator`. This project: `snake_case`
+  functions and variables, `PascalCase` types, `SCREAMING_SNAKE_CASE` constants (`DEPTH_MAX`),
+  `_` inside compound words. At most 100 columns; comments say why (style-safety.md section 6).
+  Name an outside source in a comment (where it comes from, why); never call code a copy.
 - Project rule: no `anytype` parameter in a new API (the exception: style-safety.md section 5).
 
 ### Memory and allocators
@@ -263,6 +277,13 @@ review commands are in performance-memory.md section 3.
 - Return a named error when a fixture lookup fails, not `orelse unreachable` or `.?`. Run a
   missing-key case and use `expectError` to check that it fails without a panic.
 - Use `std.testing.allocator` (fails on a leak or a double free) and `std.testing.io`.
+- A test reaches no real user state (`HOME`, keychain, the live project folder). Inject the
+  reader or the command and refuse the real one in test builds. A fixture that starts a host
+  makes its own `.git` boundary and ends its children at teardown.
+- A skipped test is listed with its reason. A skip for a missing component (a library, a
+  tool, a variable) is a gap, not a pass.
+- A test of ported behavior carries `// reference: <file>:<line>`, with the reference's fixture
+  and expected string. Without one: `// no reference test: <the search that found none>`.
 - `try std.testing.expectEqual(3, actual);`: expected first; a literal takes the type of `actual`.
 - Use `std.testing.expect*`, not `assert`: a release test run does not detect a failed `assert`.
 - Cover the error paths: `try std.testing.checkAllAllocationFailures(gpa, function, .{args});`.
@@ -280,6 +301,7 @@ Reviews of this project found the same faults again and again. Read `git diff <b
 once before you report, and fix each of these in the changed lines:
 
 1. A line over 100 bytes, also a test name or a string literal (split it with `++`).
+   `zig fmt` does not split it: check with `awk 'length > 100'` on the added lines.
 2. A new `anytype`, `anyerror`, `catch {}`, or a `pub fn` with an inferred error set (`!T`).
 3. A new field that holds a pointer, a slice of pointers or a callback.
 4. A new `std.mem.eql` decision on a closed set, or a kind, state or id stored as text.
@@ -288,3 +310,8 @@ once before you report, and fix each of these in the changed lines:
 7. A new or changed test that you did not see fail, or an expectation that became weaker.
 8. Text that a model or a user sees: compare its bytes with the source of the wording, on the
    refusal and error paths too, not only on the normal case.
+9. Fix the class, not the case. After a fix, search the code base for sibling call sites of the
+   same helper, guard or pattern, and fix or list each one. When a type, a field, an enum
+   variant or a result shape changes, list every consumer and check each. Update each
+   hand-kept mirror (tables, docs, ledgers, wire texts, the client side of a wire) and its
+   test. Prefer one test at the shared choke point over one test per site.
