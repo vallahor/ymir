@@ -3169,6 +3169,69 @@ fn expect_described(options: description.Options, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, sent[2].description);
 }
 
+fn expect_prompt_variant(value: ?[]const u8, old: []const u8, new: []const u8) !void {
+    const layers = @import("../settings/layers.zig");
+    var stack = layers.empty_stack();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const key = "prompt_variant";
+    if (value) |json| stack.set(.global, .{ .members = &.{.{ .key = key, .value = json }} });
+    const variant = try layers.prompt_variant(arena, &stack);
+    const main = @embedFile("../codemode/testdata/description_main.txt");
+    const expected = if (old.len == 0) main else changed: {
+        const offset = std.mem.find(u8, main, old) orelse return error.MissingReferenceText;
+        break :changed try arena.print("{s}{s}{s}", .{
+            main[0..offset], new, main[offset + old.len ..],
+        });
+    };
+    try expect_described(.{ .form = .main, .variant = variant, .tree_sitter = true }, expected);
+    try testing.expect(prompt.preferred_of(&.{.{
+        .name = "codemode",
+        .description = expected,
+        .schema = "{}",
+    }}));
+}
+
+// no reference test: git grep -n 'prompt_variant' a0301b53d -- src
+// The existing main description snapshot pins the reference arm, including the Zig additions.
+test "prompt variant: the default description keeps every byte" {
+    try expect_prompt_variant(null, "", "");
+    try expect_prompt_variant("\"reference\"", "", "");
+    try expect_prompt_variant("\"invalid\"", "", "");
+}
+
+// no reference test: git grep -n 'prompt_variant' a0301b53d -- src
+test "prompt variant: batch_reads changes only the preference sentence" {
+    try expect_prompt_variant(
+        "\"batch_reads\"",
+        "Prefer codemode over bash and single calls for 2+ reads, searches " ++
+            "or lsp calls, loops, output filtering and any ;, && or | chain. ",
+        "Use one codemode script for reads, searches and lookups needed for the next decision, " ++
+            "including follow-ups you can select in Lua; prefer it to bash for loops, output " ++
+            "filtering and any ;, && or | chain. ",
+    );
+}
+
+// no reference test: git grep -n 'prompt_variant' a0301b53d -- src
+test "prompt variant: ready_edit changes only the edit example" {
+    try expect_prompt_variant(
+        "\"ready_edit\"",
+        "Edit and check: local p=\"src/a.c\"; claim{paths={p}}; ",
+        "Edit and check on a path ready for editing: local p=\"src/a.c\"; ",
+    );
+}
+
+// no reference test: git grep -n 'prompt_variant' a0301b53d -- src
+test "prompt variant: exact_anchor changes only the oldText sentence" {
+    try expect_prompt_variant(
+        "\"exact_anchor\"",
+        "oldText must match once; include enough exact surrounding context.",
+        "Build oldText from the exact file bytes (including tabs and spaces), " ++
+            "with enough unchanged context to match once.",
+    );
+}
+
 test "session catalog: the codemode description of the main form equals the testdata" {
     try expect_described(
         .{ .form = .main, .tree_sitter = true },

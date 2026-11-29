@@ -8,10 +8,15 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
+pub const PromptVariant = @import("../settings/table.zig").PromptVariant;
 
 /// The preference head, first when the setting `codemode_preferred` is on (or absent).
 pub const PREFERENCE_HEAD = "Prefer codemode over bash and single calls for 2+ reads, searches " ++
     "or lsp calls, loops, output filtering and any ;, && or | chain. ";
+pub const PREFERENCE_BATCH =
+    "Use one codemode script for reads, searches and lookups needed for the next decision, " ++
+    "including follow-ups you can select in Lua; prefer it to bash for loops, output " ++
+    "filtering and any ;, && or | chain. ";
 /// Left out of the preference head when codemode is the only tool sent.
 pub const DIRECT_CLAUSE = "Direct calls stay for one isolated operation or a project script; ";
 pub const PREFERENCE_TAIL = "ymir_* tools run only in codemode.";
@@ -172,6 +177,7 @@ pub const Form = enum {
 /// What the description of one agent depends on.
 pub const Options = struct {
     form: Form,
+    variant: PromptVariant = .reference,
     /// The setting `codemode_preferred`; absent means on.
     preferred: bool = true,
     /// Codemode is the only tool sent (the tools mode `codemode`).
@@ -195,16 +201,34 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     assert(!options.report or options.form == .worker);
     var out: std.ArrayList(u8) = .empty;
     if (options.preferred) {
-        try out.appendSlice(arena, PREFERENCE_HEAD);
+        const head = if (options.variant == .batch_reads) PREFERENCE_BATCH else PREFERENCE_HEAD;
+        try out.appendSlice(arena, head);
         if (!options.tools_only) try out.appendSlice(arena, DIRECT_CLAUSE);
         try out.appendSlice(arena, PREFERENCE_TAIL ++ "\n");
     }
     try out.appendSlice(arena, HEAD_CALLS);
     try out.appendSlice(arena, if (options.outcome.contains(.order)) ORDER else ORDER_FROM);
-    try out.appendSlice(arena, HEAD_FAILURES);
+    if (options.variant == .exact_anchor) {
+        try append_variant(
+            &out,
+            arena,
+            HEAD_FAILURES,
+            "oldText must match once; include enough exact surrounding context.",
+            "Build oldText from the exact file bytes (including tabs and spaces), " ++
+                "with enough unchanged context to match once.",
+        );
+    } else try out.appendSlice(arena, HEAD_FAILURES);
     if (options.lsp) try out.appendSlice(arena, LSP_LINE);
     if (options.tree_sitter) try out.appendSlice(arena, TS_LINE);
-    try out.appendSlice(arena, HEAD_SEARCH);
+    if (options.variant == .ready_edit) {
+        try append_variant(
+            &out,
+            arena,
+            HEAD_SEARCH,
+            "Edit and check: local p=\"src/a.c\"; claim{paths={p}}; ",
+            "Edit and check on a path ready for editing: local p=\"src/a.c\"; ",
+        );
+    } else try out.appendSlice(arena, HEAD_SEARCH);
     if (options.report) try out.appendSlice(arena, REPORT_HELPER);
     if (options.form.plans()) try out.appendSlice(arena, DELEGATE);
     try out.appendSlice(arena, TAIL);
@@ -219,6 +243,23 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         try out.appendSlice(arena, "\n" ++ TPL);
     }
     return out.items;
+}
+
+/// Fix the replacement span at build time; a missing or repeated anchor is an error.
+fn append_variant(
+    out: *std.ArrayList(u8),
+    arena: Allocator,
+    comptime original: []const u8,
+    comptime old: []const u8,
+    comptime new: []const u8,
+) Allocator.Error!void {
+    const adjusted = comptime changed: {
+        @setEvalBranchQuota(20_000);
+        assert(std.mem.count(u8, original, old) == 1);
+        const first = std.mem.find(u8, original, old).?;
+        break :changed original[0..first] ++ new ++ original[first + old.len ..];
+    };
+    try out.appendSlice(arena, adjusted);
 }
 
 /// The project's own notes, committed with the repo: its `codemode` lines end the description.

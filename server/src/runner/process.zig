@@ -1409,8 +1409,10 @@ pub fn run(
         try models.set_tooling_block(try session_catalog.tooling_block(scratch.allocator(), root));
         models.set_tooling_source(session_catalog.tooling_source());
         // The codemode description of this agent's form (docs 03b section 1).
+        const variant = try settings_layers.prompt_variant(scratch.allocator(), &loaded.stack);
         try session_catalog.describe(.{
             .form = prompt_role.form(),
+            .variant = variant,
             .report = if (worker_run) |run_row| Status.report_expected(&run_row) else false,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
             .project_lines = if (loads.notes)
