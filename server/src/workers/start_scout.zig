@@ -96,6 +96,7 @@ fn clone_record(arena: Allocator, context: ?Context, short: []const u8) Allocato
 const Recipe = union(enum) { ok: Value, refused: []const u8 };
 fn recipe(arena: Allocator, item: Value) Allocator.Error!Recipe {
     if (recipe_refusal(item.object)) |why| return .{ .refused = why };
+    if (try outside_refusal(arena, item.object)) |why| return .{ .refused = why };
     if (item.object.get("watch")) |watch| {
         if (watch == .bool and !watch.bool) return .{
             .refused = "scout watch=false is not an executable start recipe",
@@ -215,6 +216,117 @@ fn recipe_refusal(object: std.json.ObjectMap) ?[]const u8 {
         }
     }
     return null;
+}
+
+/// A query path or target path outside the recipe's roots names the query, the roots and a
+/// recipe that covers both, so the sender can fix the start in one call.
+fn outside_refusal(arena: Allocator, object: std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    if (object.get("text") != null) return null;
+    const queries = object.get("queries") orelse return null;
+    if (queries != .array or queries.array.items.len > query.QUERIES_MAX) return null;
+    var roots: [ITEMS_MAX][]const u8 = undefined;
+    var count: u32 = 0;
+    if (object.get("paths")) |paths| {
+        for (paths.array.items) |root| {
+            roots[count] = try clean(arena, root.string);
+            count += 1;
+        }
+    } else {
+        roots[0] = try clean(arena, object.get("path").?.string);
+        count = 1;
+    }
+    for (queries.array.items) |spec| {
+        if (spec != .object) continue;
+        const id = spec.object.get("id") orelse Value{ .string = "" };
+        const name = if (id == .string) id.string else "";
+        if (spec.object.get("path")) |path| if (path == .string) {
+            if (!try inside(arena, path.string, roots[0..count])) {
+                return try outside(arena, name, "path", path.string, roots[0..count]);
+            }
+        };
+        const target = spec.object.get("target") orelse continue;
+        if (target != .object) continue;
+        if (target.object.get("path")) |path| if (path == .string) {
+            if (!try inside(arena, path.string, roots[0..count])) {
+                return try outside(arena, name, "target.path", path.string, roots[0..count]);
+            }
+        };
+    }
+    return null;
+}
+
+fn clean(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (out.items.len != 0) try out.append(arena, '/');
+        try out.appendSlice(arena, part);
+    }
+    return if (out.items.len == 0) "." else out.items;
+}
+
+fn inside(arena: Allocator, path: []const u8, roots: []const []const u8) Allocator.Error!bool {
+    const cleaned = try clean(arena, path);
+    for (roots) |root| {
+        if (std.mem.eql(u8, cleaned, root)) return true;
+        if (cleaned.len > root.len and std.mem.startsWith(u8, cleaned, root) and
+            cleaned[root.len] == '/') return true;
+    }
+    return false;
+}
+
+fn outside(
+    arena: Allocator,
+    id: []const u8,
+    field: []const u8,
+    path: []const u8,
+    roots: []const []const u8,
+) Allocator.Error![]const u8 {
+    const cleaned = try clean(arena, path);
+    var listed: std.ArrayList(u8) = .empty;
+    var table: std.ArrayList(u8) = .empty;
+    const all_count = roots.len + 1;
+    var common = roots[0];
+    for (0..all_count) |index| {
+        const item = if (index < roots.len) roots[index] else cleaned;
+        if (index < roots.len) {
+            if (index != 0) try listed.appendSlice(arena, ", ");
+            try listed.appendSlice(arena, item);
+        }
+        if (index != 0) try table.append(arena, ',');
+        try table.appendSlice(arena, try arena.print("{f}", .{std.json.fmt(item, .{})}));
+        common = shared_parent(common, item);
+    }
+    const fits = all_count <= ITEMS_MAX;
+    const hint = if (common.len != 0 and fits)
+        try arena.print("use a common parent path={f} or paths={{{s}}}", .{
+            std.json.fmt(common, .{}), table.items,
+        })
+    else if (common.len != 0)
+        try arena.print("use a common parent path={f}", .{std.json.fmt(common, .{})})
+    else if (fits)
+        try arena.print("use paths={{{s}}}", .{table.items})
+    else
+        "use fewer, broader paths (at most 4)";
+    return try arena.print("scout query {f} {s} {f} is outside its slice roots [{s}]; {s}", .{
+        std.json.fmt(id, .{}), field, std.json.fmt(cleaned, .{}), listed.items, hint,
+    });
+}
+
+/// The common parent of two clean relative paths by whole segments; empty when none.
+fn shared_parent(left: []const u8, right: []const u8) []const u8 {
+    var end: usize = 0;
+    var start: usize = 0;
+    while (start < left.len and start < right.len) {
+        const left_end = std.mem.findScalarPos(u8, left, start, '/') orelse left.len;
+        const right_end = std.mem.findScalarPos(u8, right, start, '/') orelse right.len;
+        if (left_end != right_end) break;
+        if (!std.mem.eql(u8, left[start..left_end], right[start..right_end])) break;
+        end = left_end;
+        start = left_end + 1;
+    }
+    return left[0..end];
 }
 
 fn refusal(text: []const u8) Result {

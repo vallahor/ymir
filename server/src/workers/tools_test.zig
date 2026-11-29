@@ -309,6 +309,126 @@ test "workers tools: start refuses invalid scout recipes before admission" {
     }
 }
 
+// reference: src/agent_core/worker_scout_test.odin:20
+test "reference worker scout: start selection is bounded and refuses each varied payload" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const start_scout = @import("start_scout.zig");
+    const selection = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\[{"path":"src/harness","pattern":"missing_hint|same_name_in_repo","depth":1,
+        \\"offset":0,"limit":10,"mode":"definitions","watch":true}]
+    , .{});
+    const wire = try start_scout.prepare(arena, null, selection, null);
+    try testing.expect(!wire.failed);
+    try testing.expect(std.mem.find(u8, wire.text, "\"watch\":true") != null);
+    const again = try start_scout.prepare(arena, null, selection, null);
+    try testing.expectEqualStrings(wire.text, again.text);
+    const misplaced = try rig.go(
+        "local ok, why = pcall(start, {task='t', name='n', scout={{path='src/harness', " ++
+            "queries={{id='bs', op='symbols', path='src/byte_scan/byte_scan.odin'}}}}}); " ++
+            "assert(not ok); return why",
+    );
+    errdefer std.debug.print("misplaced: {s}\n", .{misplaced.text});
+    try testing.expect(std.mem.find(u8, misplaced.text, "\"bs\"") != null);
+    try testing.expect(std.mem.find(u8, misplaced.text, "[src/harness]") != null);
+    try testing.expect(std.mem.find(u8, misplaced.text, "paths={") != null);
+    try testing.expectEqualStrings("worker: scout query \"bs\" path " ++
+        "\"src/byte_scan/byte_scan.odin\" is outside its slice roots [src/harness]; use a " ++
+        "common parent path=\"src\" or paths={\"src/harness\",\"src/byte_scan/byte_scan.odin\"}", misplaced.text);
+    const fixed = [_][]const u8{
+        \\{"action":"start","explore":[{"path":"src"}]}
+        ,
+        \\{"action":"start","explore":null,"scout":[{"path":"src"}]}
+        ,
+        \\{"action":"start","scout":[]}
+        ,
+        \\{"action":"start","scout":null}
+        ,
+        \\{"action":"start","scout":"all context"}
+        ,
+        \\{"action":"start","scout":[{"path":".","text":"all"}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","text":""}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","text":"x","extra":"x"}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","text":1}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","depth":"1"}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","depth":1.5}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","watch":"true"}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","focus":1}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","mode":"everything"}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","offset":-1}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","limit":0}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","unknown":true}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","budget":4096}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","from":"x"}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","symbols":true}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","refs":true}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","drop":"true"}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","offset":0.5}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","limit":1.5}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src","text":"x","watch":true}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src/.."}]}
+        ,
+        \\{"action":"start","scout":[{"path":"/"}]}
+        ,
+        \\{"action":"start","scout":[{"path":"./"}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src"},{"path":"src"},{"path":"src"},
+        \\{"path":"src"},{"path":"src"}]}
+        ,
+        \\{"action":"status","scout":[{"path":"src","text":"x"}]}
+        ,
+        \\{"action":"start","scout":[{"path":"src"}],"lessons":1}
+        ,
+        \\{"action":"start","scout":[{"path":"src"}],"lessons":"  "}
+        ,
+        \\{"action":"status","lessons":"scout"}
+        ,
+    };
+    const long_lessons = try arena.alloc(u8, 512 + 1);
+    @memset(long_lessons, 'x');
+    const long_text = try arena.alloc(u8, 8192);
+    @memset(long_text, 'x');
+    const generated = [_][]const u8{
+        try arena.print(
+            "{{\"action\":\"start\",\"scout\":[{{\"path\":\"src\"}}],\"lessons\":\"{s}\"}}",
+            .{long_lessons},
+        ),
+        try arena.print(
+            "{{\"action\":\"start\",\"scout\":[{{\"path\":\"src\",\"text\":\"{s}\"}}]}}",
+            .{long_text},
+        ),
+    };
+    for ([_][]const []const u8{ &fixed, &generated }) |group| for (group) |body| {
+        const answer = try rig.coordinator.call(arena, .worker, body);
+        errdefer std.debug.print("body: {s}\nanswer: {s}\n", .{ body, answer.text });
+        try testing.expect(answer.failed);
+        try testing.expect(std.mem.startsWith(u8, answer.text, "worker:"));
+        try testing.expectEqual(0, rig.scheduler.actor.entries.items.len);
+    };
+}
+
 test "workers tools: start refuses unknown fields without starting a child" {
     var rig: Rig = undefined;
     try rig.init();
