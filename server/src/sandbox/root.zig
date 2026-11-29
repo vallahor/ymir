@@ -18,5 +18,7 @@ test {
     _ = net;
     _ = Proxy;
     _ = relay;
-    _ = @import("macos_test.zig");
+    if (comptime @import("builtin").os.tag == .macos) {
+        _ = @import("macos_test.zig");
+    }
 }
