@@ -4830,3 +4830,79 @@ test "reference test_prompt_read_source_bounds" {
     try testing.expect(explicit.failed);
     try testing.expect(std.mem.find(u8, explicit.text, "large source") != null);
 }
+
+// reference: src/harness/read_shape_test.odin:20
+test "reference test_read_skeleton_callees" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.tmp.dir.deleteTree(testing.io, "src");
+    try fx.put("a.odin", "package a\n\ntwice :: proc(n: int) -> int {\n\treturn n * 2\n}\n" ++
+        "\nouter :: proc(n: int) -> int {\n\tinner :: proc(k: int) -> int {\n" ++
+        "\t\treturn twice(k)\n\t}\n\treturn inner(n) // twice\n}\n");
+    try fx.put("s.py", "def norm(k):\n    return k\n\nclass Store:\n" ++
+        "    def get(self, key):\n        return norm(key)\n\n" ++
+        "    def put(self, key):\n        self.get(key)\n");
+    try fx.put("r.ts", "function clamp(n: number) {\n  return n\n}\n" ++
+        "export function run(n: number) {\n  return clamp(n) + 'clamp'.length\n}\n");
+    const unavailable = "callees unavailable: outline queries do not provide call references; " ++
+        "use a configured LSP for semantic navigation\n";
+    const elided = " [skeleton: children by declaration, bodies elided]\n";
+    const Case = struct {
+        args: []const u8,
+        prefix: []const u8,
+        suffix: []const u8 = "",
+        exact: bool = false,
+        bad: bool = false,
+    };
+    const cases = [_]Case{
+        .{
+            .args = "{\"path\":\"a.odin\",\"symbol\":\"outer\",\"skeleton\":true}",
+            .prefix = "outer · a.odin:7-12 · 6 lines" ++ elided ++
+                "     7\touter :: proc(n: int) -> int {\n" ++
+                "     8\t\tinner :: proc(k: int) -> int  … 9-10\n" ++
+                "    11\t\treturn inner(n) // twice\n    12\t}\n",
+            .exact = true,
+        },
+        .{
+            .args = "{\"path\":\"a.odin\",\"symbol\":\"outer\",\"callees\":true}",
+            .prefix = "outer · a.odin:7-12 · 6 lines\n     7\touter",
+            .suffix = "    12\t}\n" ++ unavailable,
+        },
+        .{
+            .args = "{\"path\":\"s.py\",\"symbol\":\"Store\",\"skeleton\":true,\"callees\":true}",
+            .prefix = "Store · s.py:4-9 · 6 lines" ++ elided ++
+                "     4\tclass Store:\n     5\t    def get(self, key):  … 6\n" ++
+                "     7\t\n     8\t    def put(self, key):  … 9\n" ++ unavailable,
+            .exact = true,
+        },
+        .{
+            .args = "{\"path\":\"r.ts\",\"symbol\":\"run\",\"skeleton\":true,\"callees\":true}",
+            .prefix = "run · r.ts:4-6 · 3 lines" ++ elided ++
+                "     4\texport function run(n: number) {\n\t… body elided (5-6)\n" ++
+                unavailable,
+            .exact = true,
+        },
+        .{
+            .args = "{\"path\":\"r.ts\",\"symbol\":\"clamp\",\"callees\":true}",
+            .prefix = "",
+            .suffix = unavailable,
+        },
+        .{
+            .args = "{\"path\":\"s.py\",\"symbol\":\"nope\",\"skeleton\":true}",
+            .prefix = "no definition \"nope\"",
+            .bad = true,
+        },
+    };
+    for (cases) |case| {
+        const result = try fx.call(files.read, case.args, false);
+        errdefer std.debug.print("{s}\n{s}\n", .{ case.args, result.text });
+        try testing.expectEqual(case.bad, result.failed);
+        if (case.exact) {
+            try testing.expectEqualStrings(case.prefix, result.text);
+        } else {
+            try testing.expect(std.mem.startsWith(u8, result.text, case.prefix));
+            try testing.expect(std.mem.endsWith(u8, result.text, case.suffix));
+        }
+    }
+}
