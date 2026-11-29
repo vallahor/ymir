@@ -276,6 +276,17 @@ pub fn start_session(
     return slot;
 }
 
+/// Release the last reservation before it has a backlog or enters the pool.
+pub fn cancel_last_reservation(h: *Host, slot: u32) void {
+    const entry = &h.runners[slot];
+    std.debug.assert(entry.state == .launching);
+    std.debug.assert(entry.backlog.items.len == 0);
+    const queued = h.launch_queue.popBack();
+    std.debug.assert(queued == slot);
+    entry.launch.?.memory.deinit();
+    drop_launch_slot(h, slot);
+}
+
 fn make_launch(
     h: *Host,
     index: u32,

@@ -1274,6 +1274,52 @@ test "host work: a runner token survives other starts; a stale generation and it
     try testing.expectEqual(fresh, Ref{ .slot = event.slot, .gen = event.gen });
 }
 
+// no reference test: git grep -inE 'usage|runner.*full' a0301b53d -- src/host
+test "host: usage reports no such session when the runner table is full" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = try TestHost.create();
+    defer t.destroy();
+    t.h.config.provider_usage = true;
+    try t.h.projects.ensureUnusedCapacity(gpa, 1);
+    {
+        const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(path);
+        const root = try gpa.dupe(u8, path);
+        errdefer gpa.free(root);
+        const id = try gpa.dupe(u8, "p");
+        t.h.projects.appendAssumeCapacity(.{ .id = id, .root = root });
+    }
+    const path = try session_module.db_path(gpa, t.h.projects.items[0].root, "s1");
+    defer gpa.free(path);
+    var writer = try session_module.Writer.open(gpa, io, path, "s1", 1);
+    writer.close();
+
+    const table = try gpa.alloc(runners.Runner, host.RUNNERS_MAX);
+    defer gpa.free(table);
+    var names: [host.RUNNERS_MAX][16]u8 = undefined;
+    for (table, &names, 0..) |*slot, *name, index| {
+        slot.* = .{
+            .state = .live,
+            .session = try std.mem.print(name, "s_other_{d}", .{index}),
+        };
+    }
+    t.h.runners = table;
+    defer t.h.runners = &t.runner_list;
+
+    const ref = try t.open_client(0);
+    host.handle(&t.h, ref, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/usage\"," ++
+        "\"params\":{\"session\":\"s1\",\"project\":7}}");
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32008," ++
+            "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n",
+        try t.wire(0),
+    );
+}
+
 test "host work: a pending read: unsubscribe, a runner change and a client close each end it; a late result goes nowhere" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();

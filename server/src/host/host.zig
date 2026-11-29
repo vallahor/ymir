@@ -1115,18 +1115,19 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
     };
     if (launch == .failed) return reply_error(h, ref, id, .not_found, "no such session");
     const live = runners.runner_of(h, session);
-    const project_index = if (live) |slot| h.runners[slot].project else project: {
-        break :project session_project(h, session, params, known) orelse
-            return reply_error(h, ref, id, .not_found, "no such session");
-    };
-    // Refuse a mismatched project before allocating a launch slot that we would not submit.
-    if (index == .@"x-ymir/usage" and !usage_project_matches(h, project_index, params, known)) {
-        return reply_error(h, ref, id, .not_found, "no such session in this project");
-    }
     const slot = live orelse start: {
+        const project_index = session_project(h, session, params, known) orelse
+            return reply_error(h, ref, id, .not_found, "no such session");
         const reserved = runners.runner_for(h, project_index, session, null, "", .request);
         break :start reserved orelse return reply_error(h, ref, id, .not_found, "no such session");
     };
+    // Admission errors take precedence. Release a new reservation before rejecting usage.
+    if (index == .@"x-ymir/usage") {
+        if (!usage_project_matches(h, h.runners[slot].project, params, known)) {
+            if (live == null) runners.cancel_last_reservation(h, slot);
+            return reply_error(h, ref, id, .not_found, "no such session in this project");
+        }
+    }
     if (!h.runners[slot].ready) {
         runners.backlog_add(h, slot, ref, line);
         runners.submit_launches(h);
