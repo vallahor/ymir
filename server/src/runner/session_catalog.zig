@@ -4637,6 +4637,7 @@ test "spec tests: no tests runner in checks.json starts nothing" {
 }
 
 test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's group" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var project: SpecProject = undefined;
     try project.init(false);
     defer project.deinit();
