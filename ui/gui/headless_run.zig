@@ -2376,6 +2376,25 @@ const Runner = struct {
             .usage_reply => |span| try runner.reply_usage(runner.text(span)),
             .expect_usage_meter => |meter| try runner.expect_usage_meter(meter.used, meter.tick),
             .fake_model => |model| try runner.fake_model(model.provider, model.model),
+            .folder => |chosen| {
+                if (!runner.app.take_folder_picker()) return runner.fail("no folder chooser");
+                if (chosen) |span| {
+                    const real = runner.real orelse return runner.fail("no real host");
+                    const path = runner.text(span);
+                    if (real.open_folder(runner.app, runner.scratch(), path)) {
+                        runner.project_root = runner.app.project_root();
+                        const mode = runner.github.mode;
+                        runner.github.deinit();
+                        runner.github = .{
+                            .mode = mode,
+                            .origin = .{ .project = runner.project_root },
+                        };
+                        runner.app.pulls.deinit();
+                        runner.app.pulls = .{ .project = true };
+                    }
+                }
+                try runner.settle();
+            },
             .drop => |range| {
                 const spans = runner.script.spans.items[range.start..][0..range.len];
                 const center = try ymui.testing.Testing.center_of(runner.ctx, "prompt");
@@ -2688,7 +2707,7 @@ pub fn run(
         try out.flush();
         if (runner.quit) break;
     }
-    persistence.save_on_exit(io, gpa, &app, project_root);
+    persistence.save_on_exit(io, gpa, &app, runner.project_root);
     if (context_options.view_compare) {
         try report_views(out, ctx.views.total);
         if (ctx.views.total.mismatches != 0) return 1;

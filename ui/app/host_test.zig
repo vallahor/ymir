@@ -390,6 +390,15 @@ test "app: a real host: two clients for two folders; the second folder is regist
     try link.start_sessions(&third_app, &third, arena, .{ .id = found.id });
     try testing.expectEqual(1, third_app.session_count());
     try testing.expectEqualStrings(session, third_app.session_id(0));
+
+    // The chooser continues the newest session of the exact folder on the existing link.
+    // reference: src/gui/app_palette_test.odin:8–14 (the host supplies the exact folder's list)
+    try testing.expect(!link.open_folder(&first_app, &first, arena, null));
+    try testing.expect(first_app.current() == null);
+    try testing.expect(link.open_folder(&first_app, &first, arena, other));
+    try testing.expectEqualStrings(other, first_app.project_root());
+    try testing.expectEqualStrings(session, first_app.current() orelse return error.NoSession);
+    try testing.expectEqual(1, first_app.session_count());
 }
 
 const ShellCase = struct {

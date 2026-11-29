@@ -91,6 +91,21 @@ pub fn online(app: *const App) bool {
     };
 }
 
+/// Do not use the client while the attach worker owns it.
+pub fn open_folder(
+    connection: *HostConnection,
+    app: *App,
+    arena: Allocator,
+    path: []const u8,
+) bool {
+    if (connection.future != null or !online(app)) return false;
+    if (!link.open_folder(app, &connection.client, arena, path)) return false;
+    // Both the folder and the project must survive the next reconnect.
+    connection.folder = app.project_root();
+    connection.project = .{ .root = connection.folder };
+    return true;
+}
+
 /// Only the frame thread changes App. Discard offline intents, never replay them as commands.
 pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u64) void {
     const action = app.host_status.action;
