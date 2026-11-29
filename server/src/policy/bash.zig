@@ -30,6 +30,9 @@ pub const Parsed = struct {
     write_paths: []const []const u8 = &.{},
     /// Why no policy may allow the command (`curl | sh`, `rm -r` on the project); null: none.
     hard_lock: ?[]const u8 = null,
+    /// Why the parse could not see every action (too long, nested too deep); null: it saw all.
+    /// The actions are then incomplete, so no level may drop the refusal.
+    unseen: ?[]const u8 = null,
 };
 
 /// Where relative paths start and what `~` is. With `io`, a path is its real path: symlinks
@@ -54,14 +57,21 @@ const Parser = struct {
     actions: std.ArrayList(Action) = .empty,
     sources: std.ArrayList(Source) = .empty,
     hard_lock: ?[]const u8 = null,
+    unseen: ?[]const u8 = null,
 
     fn lock(parser: *Parser, why: []const u8) void {
         if (parser.hard_lock == null) parser.hard_lock = why;
     }
 
+    /// A limit of the parse: the hard lock, and the actions are incomplete.
+    fn limit(parser: *Parser, why: []const u8) void {
+        parser.lock(why);
+        if (parser.unseen == null) parser.unseen = why;
+    }
+
     fn push_source(parser: *Parser, text: []const u8, depth: u32) Error!void {
         if (depth >= DEPTH_MAX or parser.sources.items.len >= SOURCES_MAX) {
-            parser.lock("command nested too deep to check");
+            parser.limit(TOO_DEEP);
             return;
         }
         try parser.sources.append(parser.arena, .{ .text = text, .depth = depth });
@@ -69,7 +79,7 @@ const Parser = struct {
 
     fn add_write(parser: *Parser, word: []const u8) Error!void {
         if (parser.actions.items.len >= ACTIONS_MAX) {
-            parser.lock("command too long to check");
+            parser.limit(TOO_LONG);
             return;
         }
         const lexical = try resolve_path(parser.arena, parser.lexical_context, word);
@@ -79,7 +89,7 @@ const Parser = struct {
 
     fn add(parser: *Parser, kind: action.Kind, target: []const u8) Error!void {
         if (parser.actions.items.len >= ACTIONS_MAX) {
-            parser.lock("command too long to check");
+            parser.limit(TOO_LONG);
             return;
         }
         try parser.actions.append(parser.arena, .{ .kind = kind, .target = target });
@@ -95,7 +105,7 @@ pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Er
     }
     var parser: Parser = .{ .arena = arena, .context = real, .lexical_context = context };
     if (command.len > COMMAND_BYTES_MAX) {
-        return .{ .actions = &.{}, .hard_lock = "command too long to check" };
+        return .{ .actions = &.{}, .hard_lock = TOO_LONG, .unseen = TOO_LONG };
     }
     if (try shell_runs_fetch(arena, command)) parser.lock(FETCH_LOCK);
     try parser.push_source(command, 0);
@@ -103,7 +113,7 @@ pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Er
     while (parser.sources.items.len > 0) : (done += 1) {
         // Nested bodies can refill the queue after earlier sources have been popped.
         if (done > SOURCES_MAX) {
-            parser.lock("command nested too deep to check");
+            parser.limit(TOO_DEEP);
             break;
         }
         const source = parser.sources.pop().?;
@@ -113,6 +123,7 @@ pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Er
         .actions = parser.actions.items,
         .write_paths = parser.write_paths.items,
         .hard_lock = parser.hard_lock,
+        .unseen = parser.unseen,
     };
 }
 
@@ -408,6 +419,9 @@ fn heredoc_tag(raw: []const u8) []const u8 {
 }
 
 const FETCH_LOCK = "downloads and runs a script (curl|wget … | sh)";
+/// The hard locks of the parse's own limits: the actions are then incomplete.
+const TOO_LONG = "command too long to check";
+const TOO_DEEP = "command nested too deep to check";
 
 /// `sh -c "$(curl ...)"` and `bash <(curl ...)`, on the command without quotes and
 /// backslashes: a shell runs what the download gives.
@@ -487,7 +501,7 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
                     continue;
                 }
                 if (command.words.items.len >= WORDS_MAX) {
-                    parser.lock("command too long to check");
+                    parser.limit(TOO_LONG);
                     continue;
                 }
                 try command.words.append(parser.arena, text);
@@ -504,7 +518,7 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
             },
         }
     }
-    parser.lock("command too long to check");
+    parser.limit(TOO_LONG);
 }
 
 /// A path under `.ssh/` or `.aws/` written out, on a path boundary (not
@@ -1020,11 +1034,11 @@ fn queue_shell_inputs(parser: *Parser, source: Source) Error!InputPlan {
     const plan = InputPlan.build(parser.arena, parser.context, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FlowLimit => {
-            parser.lock("command too long to check");
+            parser.limit(TOO_LONG);
             return empty;
         },
     };
-    if (plan.unresolved()) parser.lock("command nested too deep to check");
+    if (plan.unresolved()) parser.limit(TOO_DEEP);
     for (plan.tokens, 0..) |token, i| switch (token.op) {
         .body, .odd_body, .open_body => if (plan.reads(token.redirect_start)) {
             try parser.push_source(text[token.start..token.end], source.depth + 1);

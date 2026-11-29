@@ -8,6 +8,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const action = @import("action.zig");
 const layers = @import("layers.zig");
+const sandbox_level = @import("../sandbox/level.zig");
 const bash = @import("bash.zig");
 const platform_paths = @import("../platform/paths.zig");
 const inline_code = @import("inline_code.zig");
@@ -333,7 +334,22 @@ pub const Actions = struct {
 };
 
 /// `lock`: a hard lock of the bash parse; its deny text is the hard-lock text with `why`.
-pub const Refusal = struct { rule: []const u8, why: []const u8, lock: bool = false };
+pub const Refusal = struct {
+    rule: []const u8,
+    why: []const u8,
+    lock: bool = false,
+    /// Why the check could not see every action of the call; null: it saw all. Sandbox level
+    /// off keeps such a refusal, with this text: the user's rules cannot decide unseen actions.
+    unseen: ?[]const u8 = null,
+};
+
+/// The refusal that holds at the floor locks `locks`: with none (sandbox level off) a hard
+/// lock goes, unless the check could not see the whole call; any other refusal stays.
+fn refusal_at(refusal: Refusal, locks: sandbox_level.FloorLocks) ?Refusal {
+    if (locks.count() > 0 or !refusal.lock) return refusal;
+    const why = refusal.unseen orelse return null;
+    return .{ .rule = refusal.rule, .why = why, .lock = true, .unseen = why };
+}
 
 const ROOT: Index = @fromBackingInt(0);
 
@@ -875,8 +891,7 @@ pub fn check(
     grants: Grants,
 ) Error!Outcome {
     const found = try actions_of(arena, policy, call, resolver);
-    // Sandbox level off keeps no floor lock: the hard lock refusals of the command text too.
-    const refused = if (policy.floor_locks.count() > 0) found.refusal else null;
+    const refused = if (found.refusal) |refusal| refusal_at(refusal, policy.floor_locks) else null;
     if (refused) |refusal| {
         const verdict: Verdict = .{
             .decision = .deny,
@@ -1219,7 +1234,7 @@ fn bash_actions(
     });
     if (parsed.hard_lock) |why| return .{
         .actions = parsed.actions,
-        .refusal = .{ .rule = "hard lock", .why = why, .lock = true },
+        .refusal = .{ .rule = "hard lock", .why = why, .lock = true, .unseen = parsed.unseen },
     };
     var git_write = false;
     for (parsed.actions) |item| {
@@ -2411,6 +2426,63 @@ test "one check: a floor hard lock denies with the hard-lock text; the audit row
         try testing.expectEqualStrings("hard lock", row.rule);
         try testing.expectEqualStrings("floor", row.layer);
     }
+}
+
+// no reference test: `git grep -n -i "sandbox_level\|floor_locks" a0301b53d` finds nothing; the
+// cases are review yw_04ba3225998471c6 B2 and the user's slider ruling (docs/lessons/decisions/,
+// the "sandbox levels" lesson): off removes ymir's locks, not the user's own rules or the mode.
+test "one check: sandbox level off drops the hard locks, not the refusals of an unseen command" {
+    const Level = @import("../sandbox/level.zig").Level;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var policy = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"allow\":\"exec *\"},{\"deny\":\"exec rm *\"}]}",
+    }, .{ .home = "/h", .project = "/p", .workspace = "/p" });
+    defer policy.deinit();
+    policy.floor_locks = Level.off.floor();
+    const Run = struct {
+        fn call(
+            gpa: std.mem.Allocator,
+            held: *const Policy,
+            tool: []const u8,
+            args: []const u8,
+        ) !Outcome {
+            return check(gpa, held, .{ .tool = tool, .args = args, .id = "c" }, .main, .{}, .{});
+        }
+
+        fn bash_call(gpa: std.mem.Allocator, held: *const Policy, command: []const u8) !Outcome {
+            const args = try std.json.Stringify.valueAlloc(gpa, .{ .command = command }, .{});
+            return call(gpa, held, "bash", args);
+        }
+    };
+    // A content hard lock goes at off: the command runs by the rules.
+    const chmod = try Run.bash_call(a, &policy, "chmod -R 777 x");
+    try testing.expectEqual(Decision.allow, chmod.decision);
+    // Too long to check: the check cannot see `rm`, so the refusal stays.
+    const padding = try a.alloc(u8, bash.COMMAND_BYTES_MAX);
+    @memset(padding, 'x');
+    const long = try std.mem.concat(a, u8, &.{ "rm -rf src #", padding });
+    const too_long = try Run.bash_call(a, &policy, long);
+    try testing.expectEqual(Decision.deny, too_long.decision);
+    try testing.expectEqualStrings(
+        "Blocked by a hard lock: command too long to check",
+        too_long.text,
+    );
+    // Nested too deep: the same.
+    const deep = try Run.bash_call(
+        a,
+        &policy,
+        "rm -rf $(echo $(echo $(echo $(echo $(echo $(echo $(ls))))))))",
+    );
+    try testing.expectEqual(Decision.deny, deep.decision);
+    try testing.expectEqualStrings(
+        "Blocked by a hard lock: command nested too deep to check",
+        deep.text,
+    );
+    // Arguments that are not JSON and a tool with no policy actions stay refused.
+    try testing.expectEqual(Decision.deny, (try Run.call(a, &policy, "bash", "{bad")).decision);
+    try testing.expectEqual(Decision.deny, (try Run.call(a, &policy, "nope", "{}")).decision);
 }
 
 test "one check: a floor path deny names the path in the hard-lock text, the row its rule" {
