@@ -848,15 +848,44 @@ fn shell_export(
     name: []const u8,
     path: []const u8,
 ) error{OutOfMemory}![]const u8 {
-    const quote = switch (shell) {
-        .bash => "'\\''",
-        .powershell => "''",
-    };
-    const escaped = try std.mem.replaceOwned(u8, arena, path, "'", quote);
     return switch (shell) {
-        .bash => arena.print("export {s}='{s}'; ", .{ name, escaped }),
-        .powershell => arena.print("$env:{s}='{s}'; ", .{ name, escaped }),
+        .bash => arena.print("export {s}='{s}'; ", .{
+            name, try std.mem.replaceOwned(u8, arena, path, "'", "'\\''"),
+        }),
+        .powershell => blk: {
+            // PowerShell about_Quoting_Rules: smart quotes are also string delimiters.
+            var escaped = path;
+            for ([_][]const u8{ "'", "‘", "’", "‚", "‛" }) |quote| {
+                const doubled = try std.mem.concat(arena, u8, &.{ quote, quote });
+                escaped = try std.mem.replaceOwned(u8, arena, escaped, quote, doubled);
+            }
+            break :blk arena.print("$env:{s}='{s}'; ", .{ name, escaped });
+        },
     };
+}
+
+// no reference test: git grep -in powershell a0301b53d -- src
+test "Windows review: scratch export keeps PowerShell quote forms inside the path" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const project = try std.fs.path.join(arena, &.{ root, "a'‘’‚‛; marker; #", "scratch" });
+    const escaped = try std.fs.path.join(arena, &.{
+        root,
+        "a''‘‘’’‚‚‛‛; marker; #",
+        "scratch",
+    });
+    const expected = try arena.print("$env:YMIR_SCRATCH='{s}'; ", .{escaped});
+    try testing.expectEqualStrings(expected, try scratch_export(
+        arena,
+        testing.io,
+        project,
+        .powershell,
+    ));
 }
 
 const test_report = @import("../codemode/test_report.zig");

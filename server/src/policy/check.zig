@@ -695,7 +695,10 @@ pub fn actions_of(
         .powershell => {
             const command = string_member(&document, "command") orelse return .{};
             try out.append(arena, .{ .kind = .powershell, .target = command });
-            return .{ .actions = out.items };
+            return .{
+                .actions = out.items,
+                .refusal = try powershell_lock(arena, policy.roots, command),
+            };
         },
         .git => {
             try out.append(arena, .{ .kind = .exec, .target = git_command(&document) });
@@ -1225,6 +1228,92 @@ fn settings_name(low: []const u8) ?[]const u8 {
     return null;
 }
 
+/// PowerShell is not Bash. Reject literal lock references without using a Bash path parser
+/// or trying to evaluate a PowerShell expression. This is not an OS confinement boundary.
+fn powershell_lock(
+    arena: std.mem.Allocator,
+    roots: action.Roots,
+    command: []const u8,
+) Error!?Refusal {
+    if (command.len > bash.COMMAND_BYTES_MAX) return .{
+        .rule = HARD_LOCK,
+        .why = "the shell command is too long",
+        .lock = true,
+    };
+    const low = try powershell_path_text(arena, command);
+    const state: Refusal = .{
+        .rule = HARD_LOCK,
+        .why = "touches ymir's own state" ++ bash.STATE_HINT,
+        .lock = true,
+    };
+    for (SECRET_FLOOR) |entry| {
+        const stem = std.mem.trimEnd(u8, entry, "*");
+        if (std.mem.find(u8, low, stem) == null) continue;
+        const why = if (std.mem.eql(u8, stem, ".ssh") or std.mem.eql(u8, stem, ".aws"))
+            bash.SSH_AWS_LOCK
+        else
+            try arena.print("touches ~/{s}", .{entry});
+        return .{ .rule = SECRETS_READ, .why = why, .lock = true };
+    }
+    const home_words = [_][]const u8{
+        "~",
+        "$home",
+        "${home}",
+        "$env:home",
+        "${env:home}",
+        "$env:userprofile",
+        "${env:userprofile}",
+        "$env:localappdata",
+        "${env:localappdata}",
+        "$env:appdata",
+        "${env:appdata}",
+    };
+    var home_reference = false;
+    for (home_words) |word| home_reference = home_reference or std.mem.find(u8, low, word) != null;
+    if (std.mem.find(u8, low, ".ymir")) |at| {
+        const rest = low[at..];
+        const end = std.mem.findAny(u8, rest, " \t\r\n\"';,)|}>“”‘’‚‛") orelse rest.len;
+        const path = rest[0..end];
+        // Recognize the settings/state path before falling back to the whole state folder lock.
+        const target = try arena.print("/{s}", .{path});
+        for ([_][]const u8{ roots.home, roots.account_home }) |root| {
+            if (root.len == 0) continue;
+            const normalized = try powershell_path_text(arena, root);
+            const prefix = try arena.print("{s}/", .{std.mem.trimEnd(u8, normalized, "/")});
+            if (!home_reference and !std.mem.endsWith(u8, low[0..at], prefix)) continue;
+            const in_home = try arena.print("/home{s}", .{target});
+            if (try bash.state_name(arena, "/home", in_home)) |name| {
+                return .{
+                    .rule = HARD_LOCK,
+                    .why = try arena.print("touches {s}{s}", .{ name, bash.STATE_HINT }),
+                    .lock = true,
+                };
+            }
+        }
+        if (settings_name(target)) |name| {
+            return .{
+                .rule = STATE_WRITE,
+                .why = try arena.print("writes to {s}", .{name}),
+                .lock = true,
+            };
+        }
+        return state;
+    }
+    if (roots.state.len != 0) {
+        const literal = try powershell_path_text(arena, roots.state);
+        if (std.mem.find(u8, low, literal) != null) return state;
+    }
+    if (std.mem.find(u8, low, "ymir_state_dir") != null) return state;
+    if (home_reference) return .{ .rule = HARD_LOCK, .why = bash.SSH_AWS_LOCK, .lock = true };
+    return null;
+}
+
+fn powershell_path_text(arena: std.mem.Allocator, text: []const u8) Error![]const u8 {
+    const low = try std.ascii.allocLowerString(arena, text);
+    std.mem.replaceScalar(u8, low, '\\', '/');
+    return low;
+}
+
 /// A hard lock on a path: its text and the rule of its audit row (the floor rule that covers
 /// the path, else "hard lock").
 const PathLock = struct { text: []const u8, rule: []const u8 };
@@ -1504,6 +1593,93 @@ test "Windows policy: PowerShell asks for the opaque command, not bash actions" 
     policy.mode = .read_only;
     const denied = try check(state.allocator(), &policy, call, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, denied.decision);
+}
+
+// no reference test: git grep -in powershell a0301b53d -- src
+test "Windows review: PowerShell hard locks precede command approval" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var policy = try Policy.load(testing.allocator, &.{}, .{
+        .home = "/session",
+        .account_home = "/account",
+        .state = "/private state",
+        .project = "/project",
+        .workspace = "/project",
+    });
+    defer policy.deinit();
+    const cases = [_][2][]const u8{
+        .{ "Get-Content /account/.ssh/marker", "cat /account/.ssh/marker" },
+        .{ "Get-Content ~/.ssh/marker", "cat ~/.ssh/marker" },
+        .{ "Get-Content $HOME/.ssh/marker", "cat ~/.ssh/marker" },
+        .{ "Get-Content $env:USERPROFILE/.ssh/marker", "cat /account/.ssh/marker" },
+        .{ "Get-Content $env:LOCALAPPDATA/.ssh/marker", "cat /account/.ssh/marker" },
+        .{ "Get-Content $env:APPDATA/.ssh/marker", "cat /account/.ssh/marker" },
+        .{ "Get-Content /session/.ymir/settings.json", "cat ~/.ymir/settings.json" },
+        .{ "'x' > .ymir/local/settings.json", "echo x > .ymir/local/settings.json" },
+    };
+    for (cases) |pair| {
+        const expected = try check(arena, &policy, .{
+            .tool = "bash",
+            .args = try arena.print("{{\"command\":\"{s}\"}}", .{pair[1]}),
+        }, .main, .{}, .{});
+        try testing.expectEqual(Decision.deny, expected.decision);
+        const actual = try check(arena, &policy, .{
+            .tool = "powershell",
+            .args = try arena.print("{{\"command\":\"{s}\"}}", .{pair[0]}),
+        }, .main, .{}, .{});
+        try testing.expectEqualStrings(expected.text, actual.text);
+        try testing.expectEqual(Decision.deny, actual.decision);
+    }
+    for ([_][]const u8{
+        "Get-Content 'C:/PROJECT/.YMIR'",
+        "Get-Content '/private state/settings.json'",
+        "Get-Content $env:YMIR_STATE_DIR",
+        "Get-ChildItem ${env:USERPROFILE}",
+    }) |command| {
+        const actual = try check(arena, &policy, .{
+            .tool = "powershell",
+            .args = try arena.print("{{\"command\":\"{s}\"}}", .{command}),
+        }, .main, .{}, .{});
+        try testing.expectEqual(Decision.deny, actual.decision);
+        try testing.expect(std.mem.startsWith(u8, actual.text, "Blocked by a hard lock: "));
+    }
+    const plain: Call = .{ .tool = "powershell", .args = "{\"command\":\"Write-Output x\"}" };
+    policy.role = .worker;
+    const worker = try check(arena, &policy, plain, .worker, .{}, .{});
+    try testing.expectEqual(Decision.deny, worker.decision);
+    try testing.expectEqual(action.Layer.role, worker.verdict.layer);
+
+    var restricted = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"deny\":\"file.read private/**\"}]}",
+    }, policy.roots);
+    defer restricted.deinit();
+    const denied = try check(arena, &restricted, plain, .main, .{}, .{});
+    try testing.expectEqual(Decision.deny, denied.decision);
+    try testing.expectEqual(action.Layer.global, denied.verdict.layer);
+}
+
+// no reference test: git grep -in powershell a0301b53d -- src
+test "Windows review: closed PowerShell rule denies a slash-bearing command" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const deny = "{\"rules\":[{\"deny\":\"powershell *\"}]}";
+    const cases = [_][2]?[]const u8{ .{ "{", null }, .{ deny, null }, .{ null, deny } };
+    for (cases) |project| {
+        var policy = try Policy.load(testing.allocator, &.{
+            null,
+            project[0],
+            project[1],
+            "{\"rules\":[{\"allow\":\"powershell Write-Output a/b\"}]}",
+        }, .{ .home = "/h", .project = "/p", .workspace = "/p" });
+        defer policy.deinit();
+        const result = try check(arena, &policy, .{
+            .tool = "powershell",
+            .args = "{\"command\":\"Write-Output a/b\"}",
+        }, .main, .{}, .{});
+        try testing.expectEqual(Decision.deny, result.decision);
+    }
 }
 
 test "one check: tools become actions, unknown tools are denied" {

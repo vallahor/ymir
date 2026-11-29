@@ -479,7 +479,7 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
         const token = try lexer.next();
         switch (token) {
             .word => |text| {
-                if (secret_text(text)) parser.lock("touches ~/.ssh or ~/.aws");
+                if (secret_text(text)) parser.lock(SSH_AWS_LOCK);
                 if (pending) |kind| {
                     pending = null;
                     const owned = plan.reads(lexer.redirect_start);
@@ -1157,6 +1157,7 @@ fn chmod_lock(parser: *Parser, args: []const []const u8) void {
 }
 
 /// How the model reads ymir's state instead of opening it.
+pub const SSH_AWS_LOCK = "touches ~/.ssh or ~/.aws";
 pub const STATE_HINT = "; read it with the db{} or transcript{} helper";
 
 /// The databases of ymir's state, by the start of their file names.

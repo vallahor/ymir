@@ -156,6 +156,8 @@ pub const Roots = struct {
     home: []const u8 = "",
     /// An additional lock root, never used to expand a tool argument.
     account_home: []const u8 = "",
+    /// The runner state directory, including a user-supplied override.
+    state: []const u8 = "",
     project: []const u8 = "",
     workspace: []const u8 = "",
     tmp: []const u8 = "",

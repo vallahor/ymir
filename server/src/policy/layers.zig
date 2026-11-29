@@ -241,6 +241,9 @@ pub const Policy = struct {
         action_in: Action,
         subject: *const rules.Subject,
     ) Verdict {
+        if (action_in.kind == .powershell) {
+            if (policy.opaque_shell_refusal()) |denied| return denied;
+        }
         var verdict: ?Verdict = null;
         for ([_]Layer{ .session, .project_local, .global }) |layer| {
             if (policy.closed.contains(layer)) continue;
@@ -264,15 +267,37 @@ pub const Policy = struct {
         }) |layer| {
             const narrow = layer == .project_shared or layer == .worker_chain or
                 policy.closed.contains(layer);
-            if (!narrow) continue;
+            if (!narrow and action_in.kind != .powershell) continue;
             const index = policy.layer_decide(layer, subject) orelse continue;
             const rule = &policy.rules[index];
+            // An opaque shell deny cannot be narrowed to an individual effect of the command.
+            if (!narrow and rule.decision != .deny) continue;
             if (rule.decision != .allow and
                 rule.decision.stronger(result.decision)) result = rule_verdict(rule);
         }
         const role = policy.role_verdict(action_in);
         if (role.decision.stronger(result.decision)) result = role;
         return result;
+    }
+
+    fn opaque_shell_refusal(policy: *const Policy) ?Verdict {
+        if (policy.role == .worker) return .{
+            .decision = .deny,
+            .layer = .role,
+            .rule = "role worker",
+            .why = "cannot confine PowerShell writes to the worker's worktree and temp folder",
+        };
+        for (policy.rules) |rule| {
+            if (rule.layer == .floor or policy.closed.contains(rule.layer)) continue;
+            if (!action.is_file(rule.kind) or rule.decision != .deny) continue;
+            return .{
+                .decision = .deny,
+                .layer = rule.layer,
+                .rule = rule.text,
+                .why = "cannot verify the PowerShell command against this file deny",
+            };
+        }
+        return null;
     }
 
     /// The index of the rule of `layer` that decides `subject`: the strongest decision, then

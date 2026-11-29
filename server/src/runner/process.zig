@@ -688,6 +688,7 @@ pub fn run(
     const roots: PolicyGate.Roots = .{
         .home = folders.home,
         .account_home = account_home,
+        .state = layout.root,
         .project = root,
         .workspace = if (worker_run != null) launch else root,
         .tmp = tmp,
