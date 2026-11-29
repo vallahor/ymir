@@ -1,4 +1,84 @@
-# Speed findings: model-session routes at 58617d93
+# Speed findings: model-session routes
+
+## Paired measurements at cc90f886
+
+**Runner launch blocked another client for 39.66 ms on Zig versus 7.80 ms on the reference.**
+The idle control took 0.03 and 0.04 ms, respectively. All six launch pairs favored the reference.
+In contrast, both binaries started the predicted test before the next request. No second test
+thread is indicated. These are baseline comparisons, not before/after gains.
+
+Measured on an Apple M4, macOS 26.6.2, arm64. Reference `a0301b53d`, Zig `cc90f886` (supplied
+ReleaseFast artifact), pinned fake provider, fff library and rg. The Zig SHA-256 was
+`2df24e95cfe5cb8265ba91a54457ddba8f54adff5b6cd5d9ac153f0824f2bfa3`. All five hashes matched
+before each arm. Six pairs per numeric row, alternating Zig/reference then reference/Zig.
+`pgrep -x zig` was empty before and after all 36 arms. No pair exceeded a one-minute load
+change of 1. Private HOME, state, TMPDIR and a writable clone per arm; no real conversations.
+Fixture tree `411130e97cdd4e7522346e09cf7a99c6575c2cc3` has 256 C files, 16 sparse hits,
+10 text files of 64 lines, a sentinel and a one-second TAP runner. Tests used full mode.
+
+Milliseconds, **min / median**. Ratio = Zig median / reference median; Δ = median of paired
+Zig minus reference. Turn clocks span `turn/start` to successful completion; tool clocks match
+wire start and completion by item ID. They overlap; do not add them. See the
+[per-pair clocks](measurements.tsv). Warm means a repeat in the same runner.
+
+| Rank and interval | Ref min / med | Zig min / med | Ratio | Δ ms |
+|---|---:|---:|---:|---:|
+| 1 Edit + test, same turn | 1358.37 / 1376.67 | 1266.52 / 1285.71 | 0.93 | −75.83 |
+| 1 Claim after 500 ms | 588.73 / 599.60 | 583.64 / 612.06 | 1.02 | +1.12 |
+| 1 Repeat, no edit | 1133.93 / 1140.07 | 117.22 / 130.55 | 0.11 | −1009.00 |
+| 1 Changed input, discard | 1176.55 / 1188.18 | 1202.12 / 1212.51 | 1.02 | +32.85 |
+| 2 Scout definition + body | Not measured¹ | — | — | — |
+| 3 Scout sparse occurrence | Not measured² | — | — | — |
+| 4 Clean report, first tool | 38.38 / 46.98 | 41.47 / 47.46 | 1.01 | −1.92 |
+| 4 Clean report, repeat tool | 6.65 / 8.15 | 7.68 / 10.75 | 1.32 | +2.31 |
+| 4 Change via bash, turn | 189.93 / 205.00 | 181.46 / 222.34 | 1.08 | +20.96 |
+| 4 Dirty report, first tool | 7.07 / 8.60 | 7.56 / 11.38 | 1.32 | +2.45 |
+| 4 Dirty report, repeat tool | 7.02 / 8.05 | 7.33 / 11.33 | 1.41 | +3.20 |
+| 5 Create, with second client | 6.99 / 7.83 | 33.81 / 39.68 | 5.07 | +32.09 |
+| 5 Queued session/read | 52.87 / 54.15 | 74.63 / 86.39 | 1.60 | +24.04 |
+| 5 Second client, idle | 0.03 / 0.04 | 0.02 / 0.03 | 0.73 | −0.01 |
+| 5 Second client, during create | 6.97 / 7.80 | 33.78 / 39.66 | 5.09 | +32.09 |
+| 5 First prompt, completed | 16.23 / 17.73 | 2.15 / 2.69 | 0.15 | −15.07 |
+| 5 Next prompt, completed | 1.78 / 2.08 | 1.27 / 1.69 | 0.81 | −0.37 |
+| 5 Worker launch | Not measured³ | — | — | — |
+
+1. No pair: the reference's partial-result hint differs from Zig's. At `src/harness/` in the
+   reference, `scout_render.odin:399` emits `tools.read%!(MISSING CLOSE BRACE)ath=`; Zig emits
+   `tools.read{path=` (`server/src/scout/render.zig:335-339`). Keep the correct Zig text.
+2. Both returned the same ordered hits and pagination after masking the generated recall ID.
+   Neither labelled the responding backend in the wire result. No backend-attributed timing.
+3. On the named worker control the reference returned error −32004, capability `workers/start`.
+   A Zig admission or completed worker is not a pair with that refusal.
+
+**What the intervals establish.** The cold create replies were read *after* the second client's
+initialize returned. The create and concurrent-client intervals are not independent. Both
+clients paid a synchronous prefix, not the whole time to runner readiness. Reference
+`src/host/runner.odin:90-119` starts a scheduler and child; `src/worker_host/scheduler.odin`
+starts the scheduler on a thread (1194 onward). Zig `server/src/host/runners.zig:187-209` opens
+the project's scheduler and starts the child on the host loop. `host/workers.zig:172-253`
+opens storage, sets up the scheduler and runs recovery there. This explains why another client
+waits; these clocks cannot apportion the 32 ms among those steps. Runner construction also
+calls the tooling census (`runner/process.zig:1405-1410`), unlike reference first-use refresh
+(`src/agent_core/tooling.odin:61-66`). Do not credit the entire read delay to that census.
+
+The TAP child stamps confirm overlap on both arms and a new run after invalidation. The repeat
+without an edit reran the reference child; Zig reused the result. The claim delta changed sign
+across pairs. Zig also computes a reuse stamp (`codemode/agent_tool.zig:557-564`); its share of
+the discard delta was not isolated. The first control used an invalid runner format; none of
+those clocks count. All reported test turns required one parsed pass.
+
+The report item was **git_state**, not the six-command fallback described by the earlier
+inventory. `server/src/codemode/helpers.zig:6462-6466` dispatches it to the host tool. Zig
+`codemode/git_report.zig:434-449` already starts log and both diffs alongside porcelain v2
+status, like reference `src/git/state.odin:95-121`. The dirty rows follow the clean rows in
+the same process. The remaining few milliseconds are not evidence for another report thread.
+No per-spawn, private-index walk, launch phase or parse phase breakdown was obtained.
+
+No server change, third arm or speedup claim. Instrument the cold scheduler open and child start
+separately before moving either off the host loop. Per-arm load, resource and hash receipts
+and the scoped driver are indexed in run `yw_731eda9a446335dc`'s handoff.
+
+## Inventory at 58617d93
 
 **Measure the test wait and Scout first. Do not add a thread yet.** In the completed Zig task,
 individual test subprocess calls occupied 14.20 s and 18.71 s; two nested Scout calls occupied
@@ -16,7 +96,7 @@ equal. The thread ruling is
 `docs/lessons/decisions/no-threads-as-the-reference-has-them-zig-uses-io-a-thread-on.md`.
 Match the job, ownership and measured benefit, not the reference's idle thread count.
 
-**Measurement status:** no timing runs in this lane yet. Main deferred the paired ReleaseFast
+**Inventory status at 58617d93:** no timing runs in that lane. Main deferred the paired ReleaseFast
 measurements until other work ends. No speed change, before/after claim or new thread.
 The earlier `perf-zig-vs-ref.md` had zero accepted timing samples and different binaries.
 The older `analysis-1128/server-remaining.md` catalogs missing assertions, not measured costs;
