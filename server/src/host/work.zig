@@ -1524,6 +1524,7 @@ test "host work: stopping cancels a running and a queued snapshot before their s
     try testing.expectEqual(0, t.pool.in_flight);
 }
 
+// no reference test: the fork cases in src/host/host_test.odin:504-514 lack a folder collision.
 test "host work: a fork whose folder already exists fails and keeps the folder and its files" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1626,6 +1627,8 @@ test "host work: the host's stop interrupts a SQL statement that already runs" {
     try testing.expectEqual(0, t.pool.in_flight);
 }
 
+// no reference test: grep -Ei 'fork|interrupt' src/host/subscribe_work_test.odin.
+// The reference fork runs inline in src/host/host.odin:438-466.
 test "host work: a fork that the stop interrupted mid-statement leaves no session folder" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

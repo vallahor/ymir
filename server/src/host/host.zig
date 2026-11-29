@@ -1816,6 +1816,7 @@ const GuardStarter = struct {
     }
 };
 
+// no reference test: grep -Ei 'invocation.*trust|grant' src/host/host_test.odin.
 test "workspace trust: the create guard: forbidden for a client that may not grant" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
