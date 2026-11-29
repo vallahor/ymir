@@ -439,10 +439,9 @@ pub const MailOrder = struct {
     hold_matches: bool = false,
 };
 pub const MailFingerprint = struct { hash: u64, count: u32 };
-pub const WaitMailError = Error || error{WaitMailLimit};
 
 /// Only sorted pending IDs go through the scheduler on an unchanged inbox.
-pub fn pending_fingerprint(db: Db, recipient: []const u8) WaitMailError!MailFingerprint {
+pub fn pending_fingerprint(db: Db, recipient: []const u8) Error!?MailFingerprint {
     var statement = try db.prepare("SELECT id FROM mail WHERE recipient = ?1 " ++
         "AND read = 0 ORDER BY id LIMIT ?2");
     defer statement.finalize();
@@ -451,13 +450,13 @@ pub fn pending_fingerprint(db: Db, recipient: []const u8) WaitMailError!MailFing
     var hash: std.hash.Wyhash = .init(0);
     var count: u32 = 0;
     while (try statement.step()) {
-        if (count == ROWS_MAX) return error.WaitMailLimit;
+        if (count == ROWS_MAX) return null;
         const id = statement.column_int(0);
         hash.update(std.mem.asBytes(&id));
         count += 1;
     }
     hash.update(std.mem.asBytes(&count));
-    return .{ .hash = hash.final(), .count = count };
+    return MailFingerprint{ .hash = hash.final(), .count = count };
 }
 
 pub const WaitInbox = struct {
@@ -465,6 +464,7 @@ pub const WaitInbox = struct {
     targets_json: []const u8,
     /// An already-ended run keeps its usual result, unless its own end mail is pending.
     terminal_id: []const u8 = "",
+    expired: bool = false,
 };
 
 pub const WaitMail = struct { row: Mail, matched: bool };
@@ -475,12 +475,15 @@ pub fn wait_interrupt(
     arena: std.mem.Allocator,
     inbox: WaitInbox,
     previous: *?MailFingerprint,
-) WaitMailError!?WaitMail {
-    const fingerprint = try pending_fingerprint(db, inbox.recipient);
-    if (previous.*) |seen| {
-        if (std.meta.eql(seen, fingerprint)) return null;
+) Error!?WaitMail {
+    // At the deadline, check the target directly. A large inbox uses the same path.
+    const fingerprint = if (inbox.expired) null else try pending_fingerprint(db, inbox.recipient);
+    if (fingerprint) |current| {
+        if (previous.*) |seen| {
+            if (std.meta.eql(seen, current)) return null;
+        }
     }
-    if (fingerprint.count > 0) {
+    if (fingerprint == null or fingerprint.?.count > 0) {
         var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ ", " ++ MAIL_NAMED ++
             " FROM mail WHERE recipient = ?1 AND read = 0 AND kind NOT IN " ++
             "('approval','copy') AND id != coalesce(json_extract(?3, '$.handled_id'), 0) " ++

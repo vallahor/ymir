@@ -1283,6 +1283,7 @@ fn check_typed_wait(scheduler: *Scheduler, index: u32, now: i64) !void {
     const wake = try db_module.wait_interrupt(scheduler.db, arena, .{
         .recipient = run.id,
         .targets_json = run.wait_arg,
+        .expired = remaining == 0,
     }, &entry.wait_mail_fingerprint);
     if (wake == null and remaining > 0) return;
     const events: []const typed_wait.Event = if (wake) |event|
@@ -2797,6 +2798,39 @@ test "workers scheduler: the hook holds an end notice until release" {
     try testing.expect(!try s.release(c));
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "yw_p"));
+}
+
+// no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'
+test "typed wait scheduler: a full inbox cannot block a match or the deadline" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const now = s.clock.wall_ms();
+    const matched = try s.start(try new_run("yw_match", "sup:s1", false));
+    const expired = try s.start(try new_run("yw_expired", "sup:s1", false));
+    for ([_]u32{ matched, expired }, [_]i64{ now + 1_000, now }) |run, until| {
+        try s.send(.{ .turn_ended = .{ .run = run, .end = .{ .wait = .{
+            .kind = .typed,
+            .arg = "{\"targets\":[\"yw_child\"]}",
+            .until_ms = until,
+        } } } });
+        const recipient = s.actor.get(run).id;
+        for (0..1_025) |_| _ = try db_module.mail_send(rig.t.db, .{
+            .event_kind = .message,
+            .sender = "yw_other",
+            .recipient = recipient,
+        }, now);
+    }
+    _ = try db_module.mail_send(rig.t.db, .{
+        .event_kind = .child_end,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = "yw_match",
+        .child_end = .{ .run = "yw_child", .status = .pass, .exit = 0 },
+    }, now);
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.running, s.actor.get(expired).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(matched).state);
 }
 
 // reference: src/worker_host/mail_state_test.odin:156

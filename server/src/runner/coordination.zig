@@ -5580,6 +5580,7 @@ pub fn resume_script_wait(coordination: *Coordination, arena: Allocator) FailErr
     const wake = try db_module.wait_interrupt(coordination.db, arena, .{
         .recipient = coordination.coordinator.caller.id,
         .targets_json = saved.targets_json,
+        .expired = left == 0,
     }, &saved.fingerprint);
     if (wake == null and left > 0) return .pending;
     const matched = if (wake) |ready| ready.matched else false;
@@ -5649,6 +5650,7 @@ fn poll_run_wait(
         .recipient = coordination.coordinator.caller.id,
         .targets_json = waiting.targets_json,
         .terminal_id = if (terminal) found.id else "",
+        .expired = outcome.remaining_ms == 0,
     }, fingerprint)) |wake| {
         outcome.event_id = wake.row.id;
         outcome.event = WaitEvent.from_row(&wake.row);
@@ -6111,11 +6113,11 @@ fn poll_mail_wait(
     const expired = args.deadline_ms <= coordination.clock.wall_ms();
     if (try coordination.steer_pending()) return .{ .text = STEER_NOTE, .failed = true };
     if (stopped) return .{ .text = "wait: stopped", .failed = true };
-    const fingerprint = try db_module.pending_fingerprint(
+    const fingerprint = if (expired) null else try db_module.pending_fingerprint(
         coordination.db,
         coordination.coordinator.caller.id,
     );
-    const unchanged = if (previous.*) |seen| std.meta.eql(seen, fingerprint) else false;
+    const unchanged = fingerprint != null and std.meta.eql(previous.*, fingerprint);
     if (!unchanged) {
         if (try coordination.take_wait_mail(arena, args.call)) |result| return result;
         previous.* = fingerprint;
@@ -6245,7 +6247,6 @@ fn ring_of(coordination: *Coordination, who: []const u8) void {
 /// The errors of the stores and the host requests that a helper call meets.
 const FailError = Coordinator.RequestError || planner.Error || error{
     WaitInFlight,
-    WaitMailLimit,
     WaitStopped,
 };
 
