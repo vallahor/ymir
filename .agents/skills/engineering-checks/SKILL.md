@@ -32,6 +32,10 @@ description: Plan parallel work, verify lane results, and check commits before a
   verify the non-visual series builds without a pending image or its drawing changes.
 - Give a known failure an owner at first sight: record the base, command, failed assertion and
   next check. Get the handoff onto the owner's work list before reporting it as pre-existing.
+- **Third same failure.** When one check fails the same way a third time, stop retrying.
+  Write the failure, the two earlier attempts and what each changed. Then change the approach
+  (question the assumption or the boundary that owns the fault) or escalate once, with that
+  record. Do not run the check a fourth time unchanged.
 - Mark a claim without primary evidence unverified. Do not repeat it as a result. Link the
   command, commit and first failed assertion; distinguish setup failure from test execution.
   Compare suspect warnings with a passing log before assigning cause.
@@ -53,6 +57,25 @@ description: Plan parallel work, verify lane results, and check commits before a
 - **Classify by structured data, not message substrings.** Use an error code, status or typed
   cause. Test that changing the wording or inserting a status-like number in a message leaves
   the retry and failure cause unchanged for the same structured input.
+
+## Review: refute first
+
+Use this for policy, sandbox and trust reviews (the only reviews AGENTS.md requires). Read the
+code and the brief; do not trust the author's reasoning.
+
+- For each candidate finding, try to disprove it before you write it down. Name one concrete
+  input and trace it through the code. Look for a guard upstream or downstream that already
+  stops the path: an admission check, a refusal, a type that cannot hold the value.
+- Disproved: drop it, or keep one line (input and the guard that stops it) so nobody
+  finds it again. Proved: it has the input, the path, the effect, and a source line for each.
+- Neither proved nor disproved: record it as `needs-validation`. Write the probe that would
+  settle it (input, command, expected refusal). It has no severity and it does not block.
+- A proved finding blocks only for a reason in AGENTS.md "A review blocks only on ...": an
+  acceptance criterion that fails, a model-visible byte that differs, a policy failure (a
+  denied read, write or run takes effect, or its data shows in a result), or a regression
+  against main. Any other proved finding is a note with an owner.
+- The report lists blockers, `needs-validation` items with their probes, and what you did not
+  read. A source trace is not a runtime probe: say which one you did.
 
 ## Integrator
 
