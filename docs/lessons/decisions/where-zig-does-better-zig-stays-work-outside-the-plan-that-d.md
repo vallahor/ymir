@@ -14,7 +14,7 @@ Every better Zig behavior and every unreachable row waited for a user decision a
 
 ## Fix
 
-User 2026-11-28: 'se o zig fizer melhor, segue com o zig; o que nao estiver nos planos e nao for deixar a ymir zig prior, deixe de lado por enquanto'. (1) Better Zig behavior or text stays: record it as an approved difference citing this decision, with both outputs. (2) Rows outside the plan that do not improve ymir Zig (test-only seams, fixture-only differences with no shipped route) are excluded as deferred, citing this decision, old evidence kept. Applied: codemode ledger rows 134-139, 173-179, 202, 204, 205, 208, 222; typed wait text (blocker 8).
+User 2026-11-28: 'se o zig fizer melhor, segue com o zig; o que nao estiver nos planos e nao for deixar a ymir zig prior, deixe de lado por enquanto'. (1) Better Zig behavior or text stays: record it as an approved difference citing this decision, with both outputs. (2) Rows outside the plan that do not improve ymir Zig (test-only seams, fixture-only differences with no shipped route) are excluded as deferred, citing this decision, old evidence kept. Applied: codemode ledger rows 134, 135, 138, 139, 173, 176-179, 202, 204, 205, 208, 222; typed wait text (blocker 8).
 
 ## Where
 
