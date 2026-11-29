@@ -9810,9 +9810,6 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
             "  8,wait,ok,-\n  9,wait,ok,-"), output.text);
 }
 
-// The reference case "Plain running child." (a plain send from a target) is left out: the
-// approved typed wait wakes on mail from a named target (coordination.zig "typed supervisor
-// wait: the next tick returns named mail"). Ledger harness:436 records the difference.
 // reference: src/agent_core/workers_test.odin:559
 test "reference: typed worker wait respects inbox priority" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -9824,6 +9821,7 @@ test "reference: typed worker wait respects inbox priority" {
         sleeping: bool = false,
         wakes: bool,
     }{
+        .{ .kind = .message, .priority = .normal, .text = "Plain running child.", .wakes = false },
         .{ .kind = .message, .priority = .interrupt, .text = "Urgent action.", .wakes = true },
         .{ .kind = .call, .priority = .interrupt, .text = "Decision.", .wakes = true },
         .{
@@ -9870,7 +9868,9 @@ test "reference: typed worker wait respects inbox priority" {
         errdefer std.debug.print("Worker wait case {s}: {s}\n", .{ case.text, output.text });
         try testing.expect(!output.failed);
         try testing.expectEqual(case.wakes, std.mem.find(u8, output.text, "\"notice\":") != null);
-        try testing.expect(std.mem.find(u8, output.text, "\"state\":\"running\"") != null);
+        // The reference checks `"outcome":"Timeout"` when the wait does not wake.
+        const state = if (case.wakes) "\"state\":\"running\"" else "\"state\":\"timeout\"";
+        try testing.expect(std.mem.find(u8, output.text, state) != null);
     }
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "sup1", .agent = .worker });

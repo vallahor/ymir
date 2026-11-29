@@ -9053,10 +9053,10 @@ test "typed supervisor wait: the next tick returns named mail and keeps the abso
     coordination.poll_script_wait();
     try testing.expect(coordination.script_wait.?.reply == null);
     _ = try db_module.mail_send(db, .{
-        .event_kind = .message,
+        .event_kind = .finding,
         .sender = "yw_review",
         .recipient = "sup:s_1",
-        .text = "Please clarify.",
+        .text = "[ymir finding] Please clarify.",
     }, clock.wall);
     clock.advance_ns(100 * std.time.ns_per_ms);
     coordination.poll_script_wait();
@@ -9067,7 +9067,7 @@ test "typed supervisor wait: the next tick returns named mail and keeps the abso
     try testing.expect(reply == .run);
     try testing.expect(!reply.run.outcome.matched);
     const event = reply.run.outcome.event orelse return error.NoInterrupt;
-    try testing.expectEqual(.message, event.kind);
+    try testing.expectEqual(.finding, event.kind);
     try testing.expectEqualStrings("yw_review", event.run);
     try testing.expectEqual(3_599_900, reply.run.outcome.remaining_ms);
     try testing.expect(reply.run.outcome.saved);
