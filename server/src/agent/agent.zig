@@ -1477,6 +1477,7 @@ fn turn(native: *Native) TurnError!TurnResult {
                     empty_continuations = 0;
                 } else {
                     if (empty_continuations == EMPTY_CONTINUATIONS_MAX) {
+                        if (next.reason == .empty) return .completed;
                         try native.push_text(.failure, "the provider returned no usable answer");
                         return .ended;
                     }
@@ -2380,6 +2381,10 @@ fn request_answer(
         .fallback, .rule_cut => unreachable,
         .continuation => |next| {
             if (next.progress) try native.history.append_text(.assistant, collect.text.items);
+            if (next.reason == .empty and !collect.started) {
+                try native.push(.{ .kind = .message_start });
+                collect.started = true;
+            }
         },
         .batch => {
             // The hook preserves call order and IDs. Only the mapped name and the final

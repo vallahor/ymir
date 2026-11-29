@@ -3358,6 +3358,50 @@ fn empty_turn_plugins(
     return host;
 }
 
+// reference: src/agent_core/recover_test.odin:189
+test "agent recovery: an empty answer goes on" {
+    const empty: fake.Reply = .{ .script = .{ .text = "", .deltas = 0 } };
+    const replies = [_]fake.Reply{ empty, .{ .script = .{ .text = "done now" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "had no text and no tool call") != null);
+    try testing.expectEqualStrings("start\nend \nstart\ndelta done now\nend done now\ndone\n", out.written());
+}
+
+// No reference cap test for stop: src/agent_core/recover_test.odin (stop_again, empty_answer).
+// Live matrix v3 C2: three empty answers after a tool result, then normal completion.
+test "agent recovery: repeated empty answers after a tool complete the turn" {
+    const empty: fake.Reply = .{ .script = .{ .text = "", .deltas = 0 } };
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, empty, empty, empty };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "ROW8" });
+    try pull(&h.native, &out, null);
+    try testing.expect(std.mem.endsWith(u8, out.written(), "start\nend \nstart\nend \nstart\nend \ndone\n"));
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(4, bodies.len);
+    const reminder = "<system-reminder>Your last answer had no text and no tool call: " ++
+        "the task is not done. Go on with the next tool call, or give the " ++
+        "final answer.</system-reminder>";
+    try testing.expect(std.mem.find(u8, bodies[1], reminder) == null);
+    try testing.expect(std.mem.find(u8, bodies[2], reminder) != null);
+    try testing.expect(std.mem.find(u8, bodies[3], reminder) != null);
+}
+
 test "agent recovery: length discards both calls and sends the retained text" {
     // The first edit is valid. The reference discards it with the cut second call.
     const cut_batch = RECOVERY_TEXT ++ RECOVERY_EDIT_FRAME ++ RECOVERY_CUT_CALL ++
@@ -3398,7 +3442,7 @@ test "agent recovery: empty and malformed batches share the two-continuation cap
     const broken: fake.Reply = .{ .recorded = RECOVERY_EDIT_FRAME ++ RECOVERY_NAMELESS_CALL ++
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: [DONE]\n\n" };
-    const replies = [_]fake.Reply{ empty, broken, empty, RECOVERY_SPARE };
+    const replies = [_]fake.Reply{ empty, broken, broken, RECOVERY_SPARE };
     var tools: TestTools = .{};
     defer tools.runs.deinit(testing.allocator);
     var h: Harness = undefined;
@@ -3410,7 +3454,7 @@ test "agent recovery: empty and malformed batches share the two-continuation cap
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "failure the provider returned no usable answer\n",
+        "start\nend \nfailure the provider returned no usable answer\n",
         out.written(),
     );
     // The empty answer asked again is a stop; the incomplete batch and the last answer are not.
