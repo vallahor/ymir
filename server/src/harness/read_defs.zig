@@ -4419,7 +4419,8 @@ test "read defs: a kinds body read over the read cap lists the rest with their r
     }
 }
 
-test "read defs: a real miss has no outline state, a missing grammar and a shell outline do" {
+// reference: src/harness/read_tags_support_test.odin:10-28
+test "reference test_read_outline_support_and_misses: receiver cases" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
