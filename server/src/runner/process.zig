@@ -3700,20 +3700,13 @@ const SessionTools = struct {
             std.log.warn("sandbox: the scratch folder was not made: {t}", .{err});
         };
         const trees = try Profile.session_trees(arena, io, inputs.root, inputs.scratch);
-        const scratch_list = [_][]const u8{inputs.scratch};
-        const scratch_only = scratch_list[0..if (inputs.scratch.len == 0) 0 else 1];
+        const written = try Profile.level_inputs(arena, level, trees, inputs.scratch);
         const profile = try Profile.build(arena, io, .{
-            .write = switch (shape.writes) {
-                .anywhere, .standard, .project => trees.write,
-                .scratch => scratch_only,
-            },
-            .writes_open = shape.writes == .anywhere,
-            .caches = shape.caches,
-            .env_allow = switch (shape.env) {
-                .whole => null,
-                .allowlist => &sandbox_level.ENV_ALLOW,
-            },
-            .rules = trees.rules,
+            .write = written.write,
+            .writes_open = written.writes_open,
+            .caches = written.caches,
+            .env_allow = written.env_allow,
+            .rules = written.rules,
             .read_only_files = protected,
             .sockets_deny = sockets,
             .home = inputs.home,
