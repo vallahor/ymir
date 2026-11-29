@@ -700,7 +700,8 @@ test "test context: enrich signature" {
     }
     const report: test_report.Report = .{ .failed = 3, .failures = &failures };
     const rendered = try test_report.report_text(arena, report, false, .tests, 1, 3);
-    try testing.expect(std.mem.find(u8, rendered, "{line,test,message,in,code:raw}:\n  4,") != null);
+    const head = "{line,test,message,in,code:raw}:\n  4,";
+    try testing.expect(std.mem.find(u8, rendered, head) != null);
     try testing.expect(std.mem.find(u8, rendered, ",helper,return n + 1\n") != null);
 }
 
