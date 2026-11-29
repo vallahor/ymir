@@ -11,12 +11,17 @@ const outcome_pieces = @import("../harness/outcome_pieces.zig");
 pub const PromptVariant = @import("../settings/table.zig").PromptVariant;
 
 /// The preference head, first when the setting `codemode_preferred` is on (or absent).
-pub const PREFERENCE_HEAD = "Prefer codemode over bash and single calls for 2+ reads, searches " ++
+const PREFERENCE_START = "Prefer codemode over ";
+const PREFERENCE_END = " and single calls for 2+ reads, searches " ++
     "or lsp calls, loops, output filtering and any ;, && or | chain. ";
-pub const PREFERENCE_BATCH =
+const BATCH_START =
     "Use one codemode script for reads, searches and lookups needed for the next decision, " ++
-    "including follow-ups you can select in Lua; prefer it to bash for loops, output " ++
-    "filtering and any ;, && or | chain. ";
+    "including follow-ups you can select in Lua; prefer it to ";
+const BATCH_END = " for loops, output filtering and any ;, && or | chain. ";
+pub const PREFERENCE_HEAD = PREFERENCE_START ++ "bash" ++ PREFERENCE_END;
+pub const PREFERENCE_BATCH = BATCH_START ++ "bash" ++ BATCH_END;
+pub const PREFERENCE_POWERSHELL = PREFERENCE_START ++ "powershell" ++ PREFERENCE_END;
+pub const PREFERENCE_BATCH_POWERSHELL = BATCH_START ++ "powershell" ++ BATCH_END;
 /// Left out of the preference head when codemode is the only tool sent.
 pub const DIRECT_CLAUSE = "Direct calls stay for one isolated operation or a project script; ";
 pub const PREFERENCE_TAIL = "ymir_* tools run only in codemode.";
@@ -182,6 +187,7 @@ pub const Options = struct {
     preferred: bool = true,
     /// Codemode is the only tool sent (the tools mode `codemode`).
     tools_only: bool = false,
+    powershell: bool = false,
     /// The project's shell-to-codemode lines, in their order.
     project_lines: []const []const u8 = &.{},
     /// An LSP server covers a project file type.
@@ -201,7 +207,10 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     assert(!options.report or options.form == .worker);
     var out: std.ArrayList(u8) = .empty;
     if (options.preferred) {
-        const head = if (options.variant == .batch_reads) PREFERENCE_BATCH else PREFERENCE_HEAD;
+        const head = if (options.variant == .batch_reads)
+            (if (options.powershell) PREFERENCE_BATCH_POWERSHELL else PREFERENCE_BATCH)
+        else
+            (if (options.powershell) PREFERENCE_POWERSHELL else PREFERENCE_HEAD);
         try out.appendSlice(arena, head);
         if (!options.tools_only) try out.appendSlice(arena, DIRECT_CLAUSE);
         try out.appendSlice(arena, PREFERENCE_TAIL ++ "\n");
@@ -229,6 +238,19 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             "Edit and check on a path ready for editing: local p=\"src/a.c\"; ",
         );
     } else try out.appendSlice(arena, HEAD_SEARCH);
+    if (options.powershell) {
+        // Only rewrite built-in examples, not project-supplied text.
+        var rendered = out.items;
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "tools.bash", "tools.powershell" },
+            .{ "Plain bash", "Plain powershell" },
+            .{ "structured bash", "structured powershell" },
+            .{ "bash stays", "powershell stays" },
+            .{ "sleep 9; make", "Start-Sleep -Seconds 9; make" },
+            .{ "Foreground bash", "Foreground powershell" },
+        }) |pair| rendered = try std.mem.replaceOwned(u8, arena, rendered, pair[0], pair[1]);
+        out = .fromOwnedSlice(rendered);
+    }
     if (options.report) try out.appendSlice(arena, REPORT_HELPER);
     if (options.form.plans()) try out.appendSlice(arena, DELEGATE);
     try out.appendSlice(arena, TAIL);

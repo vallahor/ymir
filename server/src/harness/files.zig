@@ -4545,7 +4545,7 @@ test "reference search: bounds and catalog" {
             const result = switch (spec.kind) {
                 .grep => try grep(arena, &context, args, false, route),
                 .find => try find(arena, &context, args, false, route),
-                .read, .write, .edit, .bash, .ls => unreachable,
+                .read, .write, .edit, .bash, .powershell, .ls => unreachable,
             };
             const want = try arena.print("{s} must be an integer", .{spec.field});
             try testing.expect(result.failed);

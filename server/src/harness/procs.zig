@@ -78,6 +78,8 @@ spill_number: u64 = 0,
 secrets: ?*secret_mask.Known,
 worker_output: bool,
 bash: []const u8,
+shell_kind: ShellKind,
+powershell_version: PowerShellVersion,
 accepted: Capabilities,
 self_exe: []const u8,
 warm: bool,
@@ -1246,8 +1248,9 @@ pub const Options = struct {
     secrets: ?*secret_mask.Known = null,
     /// Keep the masked output of a worker command for recovery after an exit.
     worker_output: bool = false,
-    /// The bash program.
+    /// The shell executable. Empty keeps the unavailable bash tool.
     bash: []const u8,
+    shell_kind: ShellKind = .bash,
     /// The missing sandbox capabilities the user accepted.
     accepted: Capabilities = .empty,
     self_exe: []const u8 = "",
@@ -1295,6 +1298,8 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
         .secrets = options.secrets,
         .worker_output = options.worker_output,
         .bash = options.bash,
+        .shell_kind = options.shell_kind,
+        .powershell_version = version_for_executable(options.bash),
         .accepted = options.accepted,
         .self_exe = options.self_exe,
         .warm = options.warm and !IS_WINDOWS,
@@ -2394,12 +2399,35 @@ fn start_windows(
     profile: ?*const Profile,
 ) void {
     const slot = &procs.slots[index];
-    const env = windows_env(arena, procs.env) catch {
-        slot.fail_start(.system_resources);
-        return;
+    const env = switch (procs.shell_kind) {
+        .bash => windows_env(arena, procs.env) catch {
+            slot.fail_start(.system_resources);
+            return;
+        },
+        .powershell => procs.env,
+    };
+    const command = switch (procs.shell_kind) {
+        .bash => slot.command.items,
+        .powershell => powershell_command(
+            arena,
+            procs.powershell_version,
+            slot.command.items,
+        ) catch {
+            slot.fail_start(.system_resources);
+            return;
+        },
+    };
+    const bash_argv = [_][]const u8{ procs.bash, "--noprofile", "--norc", "-c", command };
+    // pi 1.6.0 dist/utils/shell.js:121-146: use the executable directly, not cmd.exe.
+    const ps_argv = [_][]const u8{
+        procs.bash, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-Command", command,
     };
     const options: process.Child.Options = .{
-        .argv = &.{ procs.bash, "--noprofile", "--norc", "-c", slot.command.items },
+        .argv = switch (procs.shell_kind) {
+            .bash => &bash_argv,
+            .powershell => &ps_argv,
+        },
         .env = env,
         .cwd = procs.root,
         .capture_max = Child.STDOUT_BURST_MAX,
@@ -3113,4 +3141,163 @@ test "harness procs: find_bash finds a bash and never the WSL launcher" {
         &.{"PATH=/usr/bin:/bin"},
     )).?;
     try std.testing.expect(std.mem.endsWith(u8, found, "/bash"));
+}
+
+// no reference test: git grep -in powershell a0301b53d -- src
+// pi 1.6.0 dist/utils/shell.js:121-146.
+test "Windows shell: PowerShell resolver prefers version before location" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const env = &.{
+        try arena.print("Path={s}", .{root}),
+        try arena.print("ProgramFiles={s}", .{root}),
+        try arena.print("SystemRoot={s}", .{root}),
+    };
+    const places: []const []const []const u8 = &.{
+        &.{ "System32", "WindowsPowerShell", "v1.0", "powershell.exe" },
+        &.{"powershell.exe"},
+        &.{ "PowerShell", "7", "pwsh.exe" },
+        &.{"pwsh.exe"},
+    };
+    try std.testing.expectEqual(null, try find_powershell(arena, io, env));
+    for (places) |parts| {
+        const path = try std.fs.path.join(arena, parts);
+        if (std.fs.path.dirname(path)) |parent| try tmp.dir.createDirPath(io, parent);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+        const expected = try std.fs.path.join(arena, &.{ root, path });
+        const found = (try find_powershell(arena, io, env)) orelse return error.ShellNotFound;
+        try std.testing.expectEqualStrings(expected, found);
+    }
+}
+
+// no reference test: git grep -in powershell a0301b53d -- src
+// pi 1.6.0 dist/core/tools/powershell.js:5-24.
+test "Windows shell: PowerShell 5.1 exit suffix excludes trailing backtick and PS7" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const utf8 = "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } " ++
+        "catch " ++ "{}\n";
+    const command = "git push 2>&1 | Select-Object -Last 3";
+    const suffix = "\n;\nif ($?) { exit 0 }\n" ++
+        "if (($LASTEXITCODE -eq 0) -and " ++
+        "(\"$($Error[0].FullyQualifiedErrorId)\" -like \"NativeCommandError*\")) " ++
+        "{ exit 0 }\nexit 1";
+    try std.testing.expectEqualStrings(
+        utf8 ++ command ++ suffix,
+        try powershell_command(arena, .v5_1, command),
+    );
+    try std.testing.expectEqualStrings(
+        utf8 ++ command ++ "`",
+        try powershell_command(arena, .v5_1, command ++ "`"),
+    );
+    try std.testing.expectEqualStrings(
+        utf8 ++ command,
+        try powershell_command(arena, .v7, command),
+    );
+}
+
+pub const ShellKind = enum { bash, powershell };
+pub const PowerShellVersion = enum {
+    v5_1,
+    v7,
+
+    pub fn label(version: PowerShellVersion) []const u8 {
+        return switch (version) {
+            .v5_1 => "Windows PowerShell 5.1",
+            .v7 => "PowerShell 7",
+        };
+    }
+};
+
+const ShellChoice = struct { kind: ShellKind, executable: []const u8 };
+
+/// Select once at runner start. Without either executable, retain the bash tool and its error.
+pub fn find_shell(
+    arena: std.mem.Allocator,
+    io: Io,
+    env: []const []const u8,
+) error{OutOfMemory}!ShellChoice {
+    if (try find_bash(arena, io, env)) |path| return .{ .kind = .bash, .executable = path };
+    if (IS_WINDOWS) {
+        if (try find_powershell(arena, io, env)) |path|
+            return .{ .kind = .powershell, .executable = path };
+    }
+    return .{ .kind = .bash, .executable = "" };
+}
+
+fn version_for_executable(executable: []const u8) PowerShellVersion {
+    const basename = std.fs.path.basenameWindows(executable);
+    return if (std.ascii.eqlIgnoreCase(basename, "powershell.exe")) .v5_1 else .v7;
+}
+
+// pi 1.6.0 dist/utils/shell.js:121-146: prefer PS7 before either Windows PowerShell path.
+fn find_powershell(
+    arena: std.mem.Allocator,
+    io: Io,
+    env: []const []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    const path = windows_env_value(env, "PATH") orelse "";
+    for ([_]PowerShellVersion{ .v7, .v5_1 }) |version| {
+        const name = switch (version) {
+            .v7 => "pwsh.exe",
+            .v5_1 => "powershell.exe",
+        };
+        var folders = std.mem.tokenizeScalar(u8, path, ';');
+        for (0..PATH_DIRS_MAX) |_| {
+            const folder = folders.next() orelse break;
+            const candidate = try std.fs.path.join(arena, &.{ folder, name });
+            if (shell_file(io, candidate)) return candidate;
+        }
+        const key, const relative = switch (version) {
+            .v7 => .{ "ProgramFiles", @as([]const []const u8, &.{ "PowerShell", "7", name }) },
+            .v5_1 => .{ "SystemRoot", @as([]const []const u8, &.{
+                "System32", "WindowsPowerShell", "v1.0", name,
+            }) },
+        };
+        const root = windows_env_value(env, key) orelse continue;
+        if (root.len == 0) continue;
+        var parts: [5][]const u8 = undefined;
+        parts[0] = root;
+        @memcpy(parts[1..][0..relative.len], relative);
+        const candidate = try std.fs.path.join(arena, parts[0 .. relative.len + 1]);
+        if (shell_file(io, candidate)) return candidate;
+    }
+    return null;
+}
+
+fn windows_env_value(env: []const []const u8, key: []const u8) ?[]const u8 {
+    for (env) |entry| {
+        const name, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
+        if (std.ascii.eqlIgnoreCase(name, key)) return value;
+    }
+    return null;
+}
+
+fn shell_file(io: Io, path: []const u8) bool {
+    const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return stat.kind == .file;
+}
+
+// pi 1.6.0 dist/core/tools/powershell.js:5-24: UTF-8 and the 5.1 native stderr rule.
+fn powershell_command(
+    arena: std.mem.Allocator,
+    version: PowerShellVersion,
+    command: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const utf8 = "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } " ++
+        "catch " ++ "{}\n";
+    const suffix = if (version == .v5_1 and !std.mem.endsWith(u8, command, "`"))
+        "\n;\nif ($?) { exit 0 }\n" ++
+            "if (($LASTEXITCODE -eq 0) -and " ++
+            "(\"$($Error[0].FullyQualifiedErrorId)\" -like \"NativeCommandError*\")) " ++
+            "{ exit 0 }\nexit 1"
+    else
+        "";
+    return std.mem.concat(arena, u8, &.{ utf8, command, suffix });
 }

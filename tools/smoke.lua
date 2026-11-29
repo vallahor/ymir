@@ -98,6 +98,39 @@ if windows or linux_wire then
   end
   local answer = "WINDOWS-SMOKE-ANSWER"
   local code = [==[text("WIN-SMOKE-" .. (6 * 7))]==]
+  local marker = "WIN-SMOKE-42"
+  local shell = windows and env.get("YMIR_SMOKE_SHELL") or nil
+  if shell then
+    -- The VM has no OS sandbox. Keep this setting in the smoke's private state only.
+    assert(fs.write(path.join(state, "settings.json"), [[{"sandbox":"off"}]]))
+  end
+  local shell_commands = {
+    ["Write-Output PS-SMOKE-7"] = true,
+    ["cmd.exe /d /c exit 7; exit $LASTEXITCODE"] = true,
+  }
+  if shell == "powershell" then
+    marker = "PS-SMOKE-7"
+    code = [==[
+local r = tools.powershell({command="Write-Output PS-SMOKE-7"},{structured=true})
+assert(r.exit == 0 and r.text:find("PS-SMOKE-7",1,true), r.text)
+text("PS-SMOKE-7")
+text("PowerShell success exit " .. r.exit)
+local bad = tools.powershell({command="cmd.exe /d /c exit 7; exit $LASTEXITCODE"},
+  {structured=true,expect="fail"})
+assert(bad.exit == 7, bad.text)
+text("PowerShell native exit " .. bad.exit)
+]==]
+  elseif shell == "bash" then
+    marker = "BASH-SMOKE-7"
+    code = [==[
+local r = tools.bash({command="echo BASH-SMOKE-7"},{structured=true})
+assert(r.exit == 0 and r.text:find("BASH-SMOKE-7",1,true), r.text)
+text("BASH-SMOKE-7")
+text("Git Bash exit " .. r.exit)
+]==]
+  else
+    assert(not shell, "YMIR_SMOKE_SHELL must be powershell or bash")
+  end
   local fake = assert(spawn_wire({
     bin, "fake-provider", "--tool", code, "--tool-name", "codemode",
     "--tool-arg", "code", "--text", answer,
@@ -130,13 +163,18 @@ if windows or linux_wire then
       local line, problem = connection:recv(READY_MS)
       assert(line, "wire receive: " .. tostring(problem))
       local message = json.decode(line)
-      if message.method == "event" then
+      if message.method == "request/approval" and shell == "powershell" then
+        local card = message.params
+        assert(shell_commands[card.message], "unexpected approval: " .. line)
+        print(line)
+        send({ id = message.id, result = { decision = "once" } })
+      elseif message.method == "event" then
         local event = message.params
         local data = event.data
         if event.type == "item.completed" and data.kind == "tool_call" and
             data.data.tool == "codemode" then
           tool = data.status == "completed" and
-            data.data.output:match("^[^\n]+") == "WIN-SMOKE-42"
+            data.data.output:match("^[^\n]+") == marker
         end
         if event.type == "item.completed" or event.type == "turn.completed" then
           print(line)
@@ -177,9 +215,9 @@ if windows or linux_wire then
       receive()
     end
     assert(completed, "no completed turn")
-    assert(tool, "no codemode result WIN-SMOKE-42")
+    assert(tool, "no codemode result " .. marker)
     assert(answered, "no assistant answer " .. answer)
-    print("ok   codemode WIN-SMOKE-42; answer " .. answer)
+    print("ok   codemode " .. marker .. "; answer " .. answer)
     connection:close()
     connection = assert(sock.connect(endpoint))
     initialize()

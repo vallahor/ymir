@@ -5386,7 +5386,7 @@ fn command_exec(
         return runner.reply_kind(message.id, .conflict, "a shell line runs: interrupt it first");
     if (std.mem.trim(u8, params.command, " \t\r\n").len == 0)
         return runner.reply_kind(message.id, .invalid_params, "command: empty");
-    if (runner.shells == null)
+    if (runner.shells == null or runner.shells.?.shell_kind != .bash)
         return runner.reply_unsupported(message.id, message.method, "this runner has no shell");
     var id_buffer: [ID_BYTES]u8 = undefined;
     const item = runner.new_id(&id_buffer, "c");

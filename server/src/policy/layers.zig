@@ -296,7 +296,12 @@ pub const Policy = struct {
 
     fn mode_verdict(policy: *const Policy, subject: Action) Verdict {
         return switch (policy.mode) {
-            .auto, .full => .{ .decision = .allow, .layer = .mode },
+            .auto, .full => if (subject.kind == .powershell) .{
+                .decision = .ask,
+                .layer = .mode,
+                .rule = "unclassified PowerShell command",
+                .why = "PowerShell commands require approval unless a matching rule allows them",
+            } else .{ .decision = .allow, .layer = .mode },
             .ask => {
                 if (subject.kind == .file_read and policy.workspace_glob.len > 0 and
                     rules.glob_match(policy.workspace_glob, subject.target))
@@ -432,6 +437,7 @@ pub fn read_only_denial(subject: Action) ?ReadOnlyDenial {
             if (READ_ONLY_GIT_SET.has(sub)) return null;
             return .git;
         },
+        .powershell => return .program,
         .exec => {
             var words = std.mem.tokenizeScalar(u8, subject.target, ' ');
             const program = basename(words.next() orelse return null);

@@ -68,7 +68,7 @@ pub const Word = struct {
 pub fn has_words(kind: Kind) bool {
     return switch (kind) {
         .exec, .git, .signal, .secret, .spawn, .msg, .plan => true,
-        .file_read, .file_write, .net, .mcp => false,
+        .file_read, .file_write, .net, .mcp, .powershell => false,
     };
 }
 
@@ -395,6 +395,7 @@ pub fn rule_match(
         },
         .net => alternatives_match(rule.pattern, target),
         .mcp => std.mem.eql(u8, rule.pattern, "*") or glob_match(rule.pattern, target),
+        .powershell => glob_match(rule.pattern, target),
         .git, .signal, .secret, .spawn, .msg, .plan => words_match_words(pattern_words, subject),
     };
 }

@@ -29,6 +29,8 @@ pub const Kind = enum(u8) {
     plan,
     /// `server/tool`; a plugin tool is `plugin/tool`.
     mcp,
+    /// An opaque PowerShell command. Bash rules and grants do not match it.
+    powershell,
 };
 
 pub const KIND_WORDS = std.EnumArray(Kind, []const u8).init(.{
@@ -43,6 +45,7 @@ pub const KIND_WORDS = std.EnumArray(Kind, []const u8).init(.{
     .msg = "msg",
     .plan = "plan",
     .mcp = "mcp",
+    .powershell = "powershell",
 });
 
 pub fn kind_word(kind: Kind) []const u8 {

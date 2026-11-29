@@ -134,9 +134,22 @@ pub fn deinit(harness: *Harness) void {
     harness.* = undefined;
 }
 
+pub fn powershell_version(harness: *const Harness) ?Procs.PowerShellVersion {
+    if (!harness.has_bash or harness.procs.shell_kind != .powershell) return null;
+    return harness.procs.powershell_version;
+}
+
 pub fn shells(harness: *Harness) ?*Procs {
     if (harness.has_bash) return &harness.procs;
     return null;
+}
+
+pub fn has_tool(harness: *const Harness, kind: catalog.Kind) bool {
+    return switch (kind) {
+        .bash => harness.powershell_version() == null,
+        .powershell => harness.powershell_version() != null,
+        else => true,
+    };
 }
 
 /// Reads the exact path with the byte limits of an eager mention.
@@ -196,7 +209,7 @@ fn reader_of(kind: catalog.Kind) LibraryRoots.ReadScope.Reader {
         .grep => .grep,
         .find => .find,
         .ls => .ls,
-        .write, .edit, .bash => unreachable,
+        .write, .edit, .bash, .powershell => unreachable,
     };
 }
 
@@ -210,14 +223,15 @@ fn run_prepared(
     presentation: bash.Presentation,
 ) std.mem.Allocator.Error!Result {
     const structured = options.structured;
+    if (!harness.has_tool(kind)) return files.fail(arena, "no tool {s}", .{@tagName(kind)});
     var args = files.Args.parse(arena, args_json);
     var dispatch: LibraryRoots.Dispatch = .{ .request = .null };
-    if (kind != .bash) if (args.object) |object| {
+    if (catalog.lane_of(kind) != .bash) if (args.object) |object| {
         dispatch = try harness.library_roots.prepare(arena, .{ .object = object }, switch (kind) {
             .ls => .list,
             .write, .edit => .write,
             .read, .grep, .find => .read,
-            .bash => unreachable,
+            .bash, .powershell => unreachable,
         });
         if (dispatch.result) |result| {
             if (dispatch.escaped.len > 0) if (dispatch.scope) |scope| {
@@ -236,7 +250,7 @@ fn run_prepared(
     scoped.stop = stop;
     scoped.file_lease = options.file_lease;
     defer switch (kind) {
-        .write, .edit, .bash => scoped.file_lease.clear(scoped.io),
+        .write, .edit, .bash, .powershell => scoped.file_lease.clear(scoped.io),
         .read, .grep, .find, .ls => {},
     };
     scoped.guess_kind = kind;
@@ -268,7 +282,7 @@ fn run_prepared(
     // wide grep's hit list goes next to it. Bash names its own (`Procs.Request.call_id`).
     scoped.spill_file = switch (kind) {
         .grep, .find, .ls => (try harness.spill.path(arena, options.call_id)) orelse "",
-        .read, .write, .edit, .bash => "",
+        .read, .write, .edit, .bash, .powershell => "",
     };
     scoped.searcher = if (scoped.library_root == null) &harness.search else null;
     const context = &scoped;
@@ -293,7 +307,7 @@ fn run_prepared(
     };
     // A tool that can change files: fff's index rescans before its next search.
     switch (kind) {
-        .write, .edit, .bash => harness.search.note_change(),
+        .write, .edit, .bash, .powershell => harness.search.note_change(),
         .read, .grep, .find, .ls => {},
     }
     const patch = kind == .write or kind == .edit;
@@ -318,7 +332,7 @@ fn run_prepared(
         .grep => files.grep(arena, context, args, structured, search),
         .find => files.find(arena, context, args, structured, search),
         .ls => files.ls(arena, context, args, structured),
-        .bash => harness.run_bash(arena, args, options, stop, presentation),
+        .bash, .powershell => harness.run_bash(arena, args, options, stop, presentation),
     };
     // The call was open at the interrupt (01 section 6.9).
     if (stop.load(.acquire)) return interrupted(kind, presentation);
@@ -348,7 +362,7 @@ fn run_prepared(
                 };
             }
         },
-        .read, .write, .edit, .bash => {},
+        .read, .write, .edit, .bash, .powershell => {},
     }
     if (guessed.len > 0) result.text = try std.mem.concat(arena, u8, &.{ guessed, result.text });
     return dispatch.with_problems(arena, result);
@@ -404,7 +418,10 @@ fn run_bash(
         },
         stop,
         presentation,
-        if (options.bash_purpose == .tool) harness.sandbox_lines else null,
+        if (options.bash_purpose == .tool and harness.powershell_version() == null)
+            harness.sandbox_lines
+        else
+            null,
         &harness.changed,
         .{ .io = harness.context.io, .config = harness.checks },
         .{ .harness = harness, .options = options },
@@ -436,7 +453,7 @@ fn guesses(kind: catalog.Kind, args: files.Args) bool {
             };
             break :recovers true;
         },
-        .write, .ls, .bash => false,
+        .write, .ls, .bash, .powershell => false,
     };
 }
 
@@ -531,13 +548,14 @@ pub fn check(
     parser: outcome.Parser,
     stop: *const std.atomic.Value(bool),
 ) (Procs.RequestError || error{OutOfMemory})!outcome.Outcome {
-    const procs = harness.shells() orelse return .{
+    const procs = if (harness.has_tool(.bash)) harness.shells() else null;
+    const bash_procs = procs orelse return .{
         .state = .not_started,
         .report = "not started: " ++ bash.NO_BASH,
     };
     harness.test_reuse.begin_effect(harness.context.io);
     defer harness.test_reuse.end_effect(harness.context.io);
-    return bash.check(arena, procs, command, timeout_s, parser, stop);
+    return bash.check(arena, bash_procs, command, timeout_s, parser, stop);
 }
 
 pub fn tool_catalog(harness: *Harness) catalog.Catalog {
@@ -546,12 +564,16 @@ pub fn tool_catalog(harness: *Harness) catalog.Catalog {
 
 const VTABLE: catalog.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
 
-const SCRIPT_TOOLS = catalog.TOOLS ++ [_]catalog.Tool{.{
+const OUTLINE_TOOL = [_]catalog.Tool{.{
     .name = code_outline.NAME,
     .description = code_outline.DESCRIPTION,
     .schema_json = code_outline.SCHEMA,
     .effect = .read,
 }};
+
+const SCRIPT_TOOLS = catalog.TOOLS ++ OUTLINE_TOOL;
+const SCRIPT_PS5_TOOLS = catalog.tools_for(.v5_1).* ++ OUTLINE_TOOL;
+const SCRIPT_PS7_TOOLS = catalog.tools_for(.v7).* ++ OUTLINE_TOOL;
 
 const SCRIPT_VTABLE: catalog.Catalog.VTable = .{
     .list = list_script,
@@ -563,12 +585,17 @@ pub fn script_catalog(harness: *Harness) catalog.Catalog {
     return .{ .context = harness, .vtable = &SCRIPT_VTABLE };
 }
 
-fn list_script(_: *anyopaque) []const catalog.Tool {
-    return &SCRIPT_TOOLS;
+fn list_script(context: *anyopaque) []const catalog.Tool {
+    const harness: *Harness = @ptrCast(@alignCast(context));
+    return switch (harness.powershell_version() orelse return &SCRIPT_TOOLS) {
+        .v5_1 => &SCRIPT_PS5_TOOLS,
+        .v7 => &SCRIPT_PS7_TOOLS,
+    };
 }
 
-fn list(_: *anyopaque) []const catalog.Tool {
-    return &catalog.TOOLS;
+fn list(context: *anyopaque) []const catalog.Tool {
+    const harness: *Harness = @ptrCast(@alignCast(context));
+    return catalog.tools_for(harness.powershell_version());
 }
 
 fn start(
@@ -579,9 +606,10 @@ fn start(
     stop: *const std.atomic.Value(bool),
 ) catalog.StartError!catalog.CallId {
     const harness: *Harness = @ptrCast(@alignCast(context));
-    const tool: CallTool = if (catalog.kind_of(name)) |kind|
-        .{ .file_tool = kind }
-    else if (options.script and std.meta.stringToEnum(enum { code_outline }, name) != null)
+    const tool: CallTool = if (catalog.kind_of(name)) |kind| tool: {
+        if (!harness.has_tool(kind)) return error.UnknownTool;
+        break :tool .{ .file_tool = kind };
+    } else if (options.script and std.meta.stringToEnum(enum { code_outline }, name) != null)
         .code_outline
     else
         return error.UnknownTool;

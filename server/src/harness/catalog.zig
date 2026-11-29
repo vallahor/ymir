@@ -164,9 +164,39 @@ pub const Catalog = struct {
 };
 
 /// The harness tools, in catalog order.
-pub const Kind = enum(u8) { read, write, edit, bash, grep, find, ls };
+pub const Kind = enum(u8) { read, write, edit, bash, grep, find, ls, powershell };
 
-pub const KIND_COUNT = @typeInfo(Kind).@"enum".field_names.len;
+pub const KIND_COUNT = @backingInt(Kind.powershell);
+// no reference test: git grep -in powershell a0301b53d -- src
+test "Windows catalog: PowerShell replaces only the shell slot" {
+    const selected = tools_for(.v5_1);
+    for (selected, TOOLS, 0..) |tool, original, i| {
+        if (i == @backingInt(Kind.bash)) {
+            try testing.expectEqualStrings("powershell", tool.name);
+            try testing.expectEqualStrings(original.schema_json, tool.schema_json);
+            try testing.expect(std.mem.find(u8, tool.description, "PowerShell 5.1") != null);
+        } else try testing.expectEqualDeep(original, tool);
+    }
+    try testing.expectEqualDeep(TOOLS, tools_for(null).*);
+    try testing.expectEqualStrings("powershell", tools_for(.v7)[3].name);
+    try testing.expect(std.mem.find(u8, tools_for(.v7)[3].description, "PowerShell 7") != null);
+}
+
+const PowerShellVersion = @import("procs.zig").PowerShellVersion;
+
+pub fn tools_for(version: ?PowerShellVersion) *const [KIND_COUNT]Tool {
+    return switch (version orelse return &TOOLS) {
+        .v5_1 => &POWERSHELL_5_TOOLS,
+        .v7 => &POWERSHELL_7_TOOLS,
+    };
+}
+
+pub fn schemas_for(version: ?PowerShellVersion) *const [KIND_COUNT]types.ToolSchema {
+    return switch (version orelse return &SCHEMAS) {
+        .v5_1 => &POWERSHELL_5_SCHEMAS,
+        .v7 => &POWERSHELL_7_SCHEMAS,
+    };
+}
 
 /// The result text of a call that a cancel stopped (01 section 6.9).
 pub const INTERRUPTED = agent_tools.INTERRUPTED;
@@ -300,23 +330,42 @@ comptime {
 }
 
 /// The schemas the native agent sends, in catalog order.
-pub const SCHEMAS: [KIND_COUNT]types.ToolSchema = blk: {
+pub const SCHEMAS = schemas_of(TOOLS);
+const POWERSHELL_5_TOOLS = with_powershell(.v5_1);
+const POWERSHELL_7_TOOLS = with_powershell(.v7);
+const POWERSHELL_5_SCHEMAS = schemas_of(POWERSHELL_5_TOOLS);
+const POWERSHELL_7_SCHEMAS = schemas_of(POWERSHELL_7_TOOLS);
+
+fn with_powershell(comptime version: PowerShellVersion) [KIND_COUNT]Tool {
+    var out = TOOLS;
+    const shell = &out[@backingInt(Kind.bash)];
+    shell.name = @tagName(Kind.powershell);
+    shell.description = "Run commands in " ++ version.label() ++
+        " in the working folder; capped output, timeout in seconds (default 120). " ++
+        "background=true returns a job id; job=ID gives its state and output tail. " ++
+        "wait=N waits up to N s, kill=true ends the job; status_only=true omits output. " ++
+        "Jobs end with the session or a stop.";
+    return out;
+}
+
+fn schemas_of(tools: [KIND_COUNT]Tool) [KIND_COUNT]types.ToolSchema {
     var out: [KIND_COUNT]types.ToolSchema = undefined;
-    for (TOOLS, 0..) |tool, index| {
+    for (tools, 0..) |tool, index| {
         out[index] = .{
             .name = tool.name,
             .description = tool.description,
             .schema = tool.schema_json,
         };
     }
-    break :blk out;
-};
+    return out;
+}
 
 pub fn kind_of(name: []const u8) ?Kind {
     return std.meta.stringToEnum(Kind, name);
 }
 
 pub fn tool_of(kind: Kind) *const Tool {
+    if (kind == .powershell) return &POWERSHELL_7_TOOLS[@backingInt(Kind.bash)];
     return &TOOLS[@backingInt(kind)];
 }
 
@@ -326,7 +375,7 @@ pub fn lane_of(kind: Kind) agent_tools.Lane {
     return switch (kind) {
         .read, .grep, .find, .ls => .read,
         .write, .edit => .write,
-        .bash => .bash,
+        .bash, .powershell => .bash,
     };
 }
 

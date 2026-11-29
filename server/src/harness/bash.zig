@@ -834,13 +834,29 @@ fn scratch_export(
     arena: std.mem.Allocator,
     io: std.Io,
     scratch: []const u8,
+    shell: Procs.ShellKind,
 ) error{OutOfMemory}![]const u8 {
     if (scratch.len == 0) return "";
     // A folder that cannot be made (a file is there, no access) is not exported.
     std.Io.Dir.cwd().createDirPath(io, scratch) catch return "";
-    return try arena.print("export YMIR_SCRATCH='{s}'; ", .{
-        try std.mem.replaceOwned(u8, arena, scratch, "'", "'\\''"),
-    });
+    return shell_export(arena, shell, "YMIR_SCRATCH", scratch);
+}
+
+fn shell_export(
+    arena: std.mem.Allocator,
+    shell: Procs.ShellKind,
+    name: []const u8,
+    path: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const quote = switch (shell) {
+        .bash => "'\\''",
+        .powershell => "''",
+    };
+    const escaped = try std.mem.replaceOwned(u8, arena, path, "'", quote);
+    return switch (shell) {
+        .bash => arena.print("export {s}='{s}'; ", .{ name, escaped }),
+        .powershell => arena.print("$env:{s}='{s}'; ", .{ name, escaped }),
+    };
 }
 
 const test_report = @import("../codemode/test_report.zig");
@@ -939,7 +955,8 @@ pub fn run(
         options.parent_call_id
     else
         options.call_id;
-    const helper = options.bash_purpose == .test_runner and !background and
+    const is_bash = shells.shell_kind == .bash;
+    const helper = is_bash and options.bash_purpose == .test_runner and !background and
         cache.matches_shell(io, command, .hit);
     if (helper) if (try harness.test_stamp(arena)) |stamp| {
         if (!stop.load(.acquire) and cache.skip_shell(io, command, stamp)) return .{
@@ -947,7 +964,8 @@ pub fn run(
             .details_json = "{\"exit\":0,\"ms\":0}",
         };
     };
-    const eligible = !background and options.bash_purpose == .tool and source_call.len > 0 and
+    const eligible = is_bash and !background and options.bash_purpose == .tool and
+        source_call.len > 0 and
         presentation != .user and cache.generation_if_idle(io) != null;
     const format = if (eligible) try bash_known.single_test(arena, known, command) else null;
     const stamp = if (format != null) try harness.test_stamp(arena) else null;
@@ -978,7 +996,7 @@ pub fn run(
     defer if (running) cache.end_effect(io);
     // A job has no time limit unless the call gives one: it ends with the session.
     const job_limit_s: f64 = if (background) job_limit(args) else 0;
-    const repository = if (background or ChangedFiles.looks_only(command))
+    const repository = if (background or (is_bash and ChangedFiles.looks_only(command)))
         null
     else
         try ChangedFiles.git_root(arena, changed.io, shells.root);
@@ -988,15 +1006,13 @@ pub fn run(
         shells.status_owner,
     );
     defer call.close(shells.io);
-    const status_line = if (call.path.len != 0) try arena.print(
-        "export YMIR_TOOL_STATUS='{s}'; ",
-        .{
-            try std.mem.replaceOwned(u8, arena, call.path, "'", "'\\''"),
-        },
-    ) else "";
+    const status_line = if (call.path.len != 0)
+        try shell_export(arena, shells.shell_kind, "YMIR_TOOL_STATUS", call.path)
+    else
+        "";
     const export_line = try std.mem.concat(arena, u8, &.{
         status_line,
-        try scratch_export(arena, shells.io, shells.scratch),
+        try scratch_export(arena, shells.io, shells.scratch, shells.shell_kind),
     });
     const started = std.Io.Timestamp.now(changed.io, .real);
     const id = shells.submit(.{
@@ -1010,7 +1026,7 @@ pub fn run(
         .timeout_ns = @intFromFloat(job_limit_s * std.time.ns_per_s),
         .job = background,
         .streams = if (background or want.merged) .merged else .split,
-        .track_sandbox = lines != null and !background,
+        .track_sandbox = (lines != null or !is_bash) and !background,
         .call_id = call_id,
     }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -1510,9 +1526,9 @@ test "harness bash: the scratch folder is made and exported before the command" 
     defer memory.deinit();
     const arena = memory.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    try testing.expectEqualStrings("", try scratch_export(arena, io, ""));
+    try testing.expectEqualStrings("", try scratch_export(arena, io, "", .bash));
     const scratch = try std.fs.path.join(arena, &.{ root, ".ymir/local/tmp/w'1" });
-    const line = try scratch_export(arena, io, scratch);
+    const line = try scratch_export(arena, io, scratch, .bash);
     const quoted = try std.mem.replaceOwned(u8, arena, scratch, "'", "'\\''");
     try testing.expectEqualStrings(
         try arena.print("export YMIR_SCRATCH='{s}'; ", .{quoted}),
@@ -1521,11 +1537,11 @@ test "harness bash: the scratch folder is made and exported before the command" 
     var made = try std.Io.Dir.cwd().openDir(io, scratch, .{});
     made.close(io);
     // The second call finds the folder.
-    try testing.expectEqualStrings(line, try scratch_export(arena, io, scratch));
+    try testing.expectEqualStrings(line, try scratch_export(arena, io, scratch, .bash));
     // A file in its place: no export.
     try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
     const file = try std.fs.path.join(arena, &.{ root, "file" });
-    try testing.expectEqualStrings("", try scratch_export(arena, io, file));
+    try testing.expectEqualStrings("", try scratch_export(arena, io, file, .bash));
 }
 
 test "harness bash: a stopped command whose shell was replaced has an unknown exit" {

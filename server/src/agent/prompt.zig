@@ -136,6 +136,20 @@ pub fn head_of(role: Role, pieces: outcome_pieces.Pieces) []const u8 {
     };
 }
 
+/// Only a PowerShell session adds a shell note to the system prompt.
+pub fn shell_head(
+    arena: std.mem.Allocator,
+    role: Role,
+    pieces: outcome_pieces.Pieces,
+    version: ?@import("../harness/procs.zig").PowerShellVersion,
+) std.mem.Allocator.Error![]const u8 {
+    const base = head_of(role, pieces);
+    const powershell = version orelse return base;
+    // pi 1.6.0 dist/core/tools/powershell.js:12-14 supplies the prompt snippet.
+    return arena.print("{s}\n\nExecute PowerShell commands with powershell " ++
+        "(tools.powershell in codemode). Commands run in {s}.", .{ base, powershell.label() });
+}
+
 /// The head of the main role with the default outcome pieces: fixed text only.
 pub const HEAD_MAIN = head_text(.main, .guide);
 
@@ -335,7 +349,9 @@ pub fn preferred_of(tools: []const types.ToolSchema) bool {
     for (tools) |tool| {
         if (std.mem.eql(u8, tool.name, "codemode"))
             return std.mem.startsWith(u8, tool.description, description.PREFERENCE_HEAD) or
-                std.mem.startsWith(u8, tool.description, description.PREFERENCE_BATCH);
+                std.mem.startsWith(u8, tool.description, description.PREFERENCE_BATCH) or
+                std.mem.startsWith(u8, tool.description, description.PREFERENCE_POWERSHELL) or
+                std.mem.startsWith(u8, tool.description, description.PREFERENCE_BATCH_POWERSHELL);
     }
     return false;
 }
@@ -572,7 +588,12 @@ fn expect_golden(role: Role, golden: []const u8) !void {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const instructions = [_]Instruction{.{ .path = "/h/AGENTS.md", .text = "rule" }};
-    try out.writer.writeAll(head_of(role, outcome_pieces.DEFAULT));
+    try out.writer.writeAll(try shell_head(
+        testing.allocator,
+        role,
+        outcome_pieces.DEFAULT,
+        null,
+    ));
     try write_tail(&out.writer, .{
         .cwd = "/p",
         .date = "2026-11-21",
@@ -811,6 +832,25 @@ test "agent prompt: the preference is read from the head of the codemode descrip
     try testing.expect(preferred_of(&on));
     try testing.expect(!preferred_of(&off));
     try testing.expect(!preferred_of(on[0..1]));
+}
+
+// no reference test: git grep -in powershell a0301b53d -- src
+test "PowerShell preference: the rendered codemode head keeps the preference" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    for ([_]description.PromptVariant{ .reference, .batch_reads }) |variant| {
+        const rendered = try description.build(arena, .{
+            .form = .main,
+            .variant = variant,
+            .powershell = true,
+        });
+        try testing.expect(preferred_of(&.{.{
+            .name = "codemode",
+            .description = rendered,
+            .schema = "{}",
+        }}));
+    }
 }
 
 // reference: src/agent_core/guide_test.odin:450

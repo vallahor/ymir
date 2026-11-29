@@ -178,6 +178,7 @@ const ToolClass = enum {
     read,
     write,
     bash,
+    powershell,
     git,
     /// `msg`: the verb is the `action` argument; without one, the codemode helper
     /// `msg{to?, text, call?, reply?}`.
@@ -223,7 +224,7 @@ pub fn is_bash(tool: []const u8) bool {
 }
 
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
-    .{ "ask_user", .free },      .{ "skill", .free },           .{ "db_query", .free },
+    .{ "ask_user", .free },         .{ "skill", .free },           .{ "db_query", .free },
     .{
         "lesson_store",
         .free,
@@ -233,19 +234,19 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "lessons",
         .free,
     },
-    .{ "search_index", .free },  .{ "claim", .free },           .{ "store", .free },
-    .{ "load", .free },          .{ "pick", .free },
+    .{ "search_index", .free },     .{ "claim", .free },           .{ "store", .free },
+    .{ "load", .free },             .{ "pick", .free },
     .{
         "json",
         .free,
     },
-    .{ "fmt", .free },           .{ "text", .free },
+    .{ "fmt", .free },              .{ "text", .free },
     .{
         "tests",
         .free,
     },
-    .{ "gate", .free },          .{ "steps", .free },           .{ "headless", .free },
-    .{ "test_run", .free },      .{ "query", .free },
+    .{ "gate", .free },             .{ "steps", .free },           .{ "headless", .free },
+    .{ "test_run", .free },         .{ "query", .free },
     // The outline receiver admits every candidate through the search read scope.
               .{ "code_outline", .free },
     // The checker asks the gate for each path, command and formatter write.
@@ -259,23 +260,23 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "wait_for",
         .free,
     },
-    .{ "procs", .free },         .{ "me", .free },              .{ "parent", .free },
-    .{ "children", .free },      .{ "siblings", .free },
+    .{ "procs", .free },            .{ "me", .free },              .{ "parent", .free },
+    .{ "children", .free },         .{ "siblings", .free },
     .{
         "checkpoint",
         .free,
     },
-    .{ "rewind", .free },        .{ "decisions", .free },
+    .{ "rewind", .free },           .{ "decisions", .free },
     .{
         "lsp_status",
         .free,
     },
-    .{ "codemode", .free },      .{ "read", .read },
+    .{ "codemode", .free },         .{ "read", .read },
     .{
         "grep",
         .read,
     },
-    .{ "find", .read },          .{ "ls", .read },              .{ "scout", .read },
+    .{ "find", .read },             .{ "ls", .read },              .{ "scout", .read },
     .{ "lsp", .read },
     .{
         "read_lines",
@@ -286,19 +287,20 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "region",
         .read,
     },
-    .{ "refs", .read },          .{ "where", .read },           .{ "search", .read },
+    .{ "refs", .read },             .{ "where", .read },           .{ "search", .read },
     .{ "tail", .read },
     .{
         "read_all",
         .read,
     },
-    .{ "write", .write },        .{ "edit", .write },
+    .{ "write", .write },           .{ "edit", .write },
     .{
         "replace_all",
         .write,
     },
-    .{ "bash", .bash },          .{ "git", .git },              .{ "git_data", .git },
-    .{ "git_state", .git },      .{ "msg", .msg },              .{ "plan", .plan },
+    .{ "powershell", .powershell }, .{ "bash", .bash },            .{ "git", .git },
+    .{ "git_data", .git },          .{ "git_state", .git },        .{ "msg", .msg },
+    .{ "plan", .plan },
     .{
         "close",
         .plan_verb,
@@ -308,19 +310,19 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "decide",
         .plan_verb,
     },
-    .{ "done", .plan_verb },     .{ "report", .plan_verb },     .{ "step_done", .plan_verb },
+    .{ "done", .plan_verb },        .{ "report", .plan_verb },     .{ "step_done", .plan_verb },
     .{ "decision", .plan_verb },
     .{
         "plan_create",
         .plan_verb,
     },
-    .{ "worker", .worker },      .{ "start", .start },
+    .{ "worker", .worker },         .{ "start", .start },
     .{
         "worker_start",
         .start,
     },
-    .{ "consult", .consult },    .{ "approval", .free },        .{ "proc_stack", .free },
-    .{ "worker_look", .look },   .{ "reload_settings", .free }, .{ "read_link", .free },
+    .{ "consult", .consult },       .{ "approval", .free },        .{ "proc_stack", .free },
+    .{ "worker_look", .look },      .{ "reload_settings", .free }, .{ "read_link", .free },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
@@ -479,7 +481,7 @@ fn coordination_actions(
         .look => switch (std.meta.stringToEnum(LookVerb, verb orelse return) orelse return) {
             .report => try out.append(arena, .{ .kind = .plan, .target = "done" }),
         },
-        .free, .read, .write, .bash, .git => unreachable,
+        .free, .read, .write, .bash, .powershell, .git => unreachable,
     }
 }
 
@@ -688,6 +690,11 @@ pub fn actions_of(
                 const refusal: Refusal = .{ .rule = found.rule, .why = found.text, .lock = true };
                 return .{ .actions = out.items, .refusal = refusal };
             }
+            return .{ .actions = out.items };
+        },
+        .powershell => {
+            const command = string_member(&document, "command") orelse return .{};
+            try out.append(arena, .{ .kind = .powershell, .target = command });
             return .{ .actions = out.items };
         },
         .git => {
@@ -1472,6 +1479,32 @@ pub fn audit_row(
 }
 
 const testing = std.testing;
+
+// no reference test: git grep -in powershell a0301b53d -- src
+test "Windows policy: PowerShell asks for the opaque command, not bash actions" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var policy = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"allow\":\"exec *\"}]}",
+    }, .{ .home = "/h", .project = "/p", .workspace = "/p" });
+    defer policy.deinit();
+    policy.mode = .full;
+    const call: Call = .{
+        .tool = "powershell",
+        .args = "{\"command\":\"Write-Output x; Write-Output y\"}",
+    };
+    const outcome = try check(state.allocator(), &policy, call, .main, .{}, .{});
+    try testing.expectEqual(Decision.ask, outcome.decision);
+    try testing.expectEqualStrings("Write-Output x; Write-Output y", outcome.subject.target);
+    const job = try check(state.allocator(), &policy, .{
+        .tool = "powershell",
+        .args = "{\"job\":\"j1\",\"kill\":true}",
+    }, .main, .{}, .{});
+    try testing.expectEqual(Decision.allow, job.decision);
+    policy.mode = .read_only;
+    const denied = try check(state.allocator(), &policy, call, .main, .{}, .{});
+    try testing.expectEqual(Decision.deny, denied.decision);
+}
 
 test "one check: tools become actions, unknown tools are denied" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

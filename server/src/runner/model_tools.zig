@@ -102,6 +102,7 @@ const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
     },
     // The default outcome pieces have near and staged.
     .edit = EDIT[1][1],
+    .powershell = @import("../harness/catalog.zig").schemas_for(.v7)[@backingInt(Kind.bash)],
     .bash = .{
         .name = "bash",
         .description = "Run bash -c in the project; capped output, timeout" ++

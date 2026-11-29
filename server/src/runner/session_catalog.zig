@@ -469,6 +469,7 @@ pub const SessionCatalog = struct {
     /// and tree-sitter lines of the file types `tooling_block` listed against the probe now.
     pub fn describe(session: *SessionCatalog, options: description.Options) Allocator.Error!void {
         var full = options;
+        full.powershell = session.harness.powershell_version() != null;
         full.lsp = session.covers(.lsp);
         full.tree_sitter = session.covers(.tree_sitter);
         return session.agent_tools.describe(full);
@@ -786,6 +787,7 @@ const AgentTools = struct {
             out.appendAssumeCapacity(switch (kind) {
                 // The edit tool's text and fields follow the pieces the edit reads.
                 .edit => model_tools.edit(outcome.contains(.near), outcome.contains(.staged)),
+                .powershell => schema,
                 else => model_tools.harness(kind),
             });
         }
@@ -894,8 +896,8 @@ const AgentTools = struct {
         };
         // A direct bash call ends the speculative tests{} run (SpecTests.zig).
         if (harness_catalog.kind_of(call.name)) |kind| switch (kind) {
-            .bash => agent_tools.codemode.spec_discard(arena) catch |err| switch (err) {
-                error.OutOfMemory => return .{ .text = "out of memory", .is_error = true },
+            .bash, .powershell => agent_tools.codemode.spec_discard(arena) catch {
+                return .{ .text = "out of memory", .is_error = true };
             },
             .read, .grep, .find, .ls, .edit, .write => {},
         };
@@ -927,8 +929,10 @@ const AgentTools = struct {
         const kind = harness_catalog.kind_of(call.name) orelse return result;
         const session: *SessionCatalog = @fieldParentPtr("agent_tools", agent_tools);
         switch (kind) {
-            .bash => invalidate_bash_changes(session, arena, result.details) catch |err|
-                std.log.warn("lsp: could not invalidate bash changes: {t}", .{err}),
+            .bash, .powershell => {
+                invalidate_bash_changes(session, arena, result.details) catch |err|
+                    std.log.warn("lsp: could not invalidate bash changes: {t}", .{err});
+            },
             .read => if (!result.is_error and call.mention_source_left == null) {
                 session.check_catalog.read_completed(arena, call.args_json) catch |err|
                     std.log.warn("check: could not clear the format note: {t}", .{err});

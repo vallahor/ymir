@@ -745,6 +745,7 @@ pub fn run(
     // The session's tools: every shell in the OS sandbox, its network through the proxy. It
     // outlives the agent (its defer runs after the one of `models`).
     const shell_env = try env_of(arena, init.environ_map);
+    const shell = try Procs.find_shell(arena, io, shell_env);
     var sandbox_guard = guard_module.detect(gpa, io, .native());
     // This runner owns the stable task state. Join after the last tool releases its guard.
     var ps_copy = try guard_module.PsCopy.init(&sandbox_guard, arena, gpa, io, folders.home);
@@ -784,7 +785,8 @@ pub fn run(
         .secrets = &secrets.known,
         .worker_output = worker_run != null,
         .guard = sandbox_guard,
-        .bash = try Procs.find_bash(arena, io, shell_env) orelse "",
+        .bash = shell.executable,
+        .shell_kind = shell.kind,
         .settings_files = settings_files,
         .stamps = loaded.stamps,
         .tree_trusted = workspace_trust.trusted,
@@ -1137,7 +1139,12 @@ pub fn run(
         .session = session_id,
         .stats_session_path = own_db,
         .skills = &skills,
-        .head = prompt.head_of(prompt_role, outcome),
+        .head = try prompt.shell_head(
+            arena,
+            prompt_role,
+            outcome,
+            session_tools.harness.powershell_version(),
+        ),
         .oracle = prompt_role == .oracle,
         .parts = .{
             .cwd = launch,
@@ -3603,8 +3610,9 @@ const SessionTools = struct {
         secrets: ?*secret_mask.Known = null,
         worker_output: bool = false,
         guard: guard_module.Guard,
-        /// Empty: no bash on this machine (the bash tool says so).
+        /// The shell executable. Empty keeps the unavailable bash tool.
         bash: []const u8,
+        shell_kind: Procs.ShellKind = .bash,
         /// The settings files the sandbox switch reads again when one changes, and their
         /// stamps when `stack` was read.
         settings_files: files.Files = .{},
@@ -3747,6 +3755,7 @@ const SessionTools = struct {
             .secrets = inputs.secrets,
             .worker_output = inputs.worker_output,
             .bash = inputs.bash,
+            .shell_kind = inputs.shell_kind,
             .secret_set = &session_tools.secret_set,
             .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
                 inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and

@@ -159,7 +159,7 @@ fn rule_entries(
                 try out.append(scratch, try scratch.print("{s}(/{s})", .{ tool, glob.text }));
             }
         },
-        .net, .git, .signal, .secret, .spawn, .msg, .plan, .mcp => {},
+        .net, .git, .signal, .secret, .spawn, .msg, .plan, .mcp, .powershell => {},
     }
 }
 

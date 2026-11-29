@@ -1,3 +1,4 @@
 area	id	input	assertions	zig_test	status	evidence
 windows	host/pipe	native ARM64	session, tool, turn, reconnect, exit 0	-	verified	ARM64 smoke
 windows	host/pipe	emulated x64	session, tool, turn, reconnect, exit 0	-	verified	x64 smoke
+windows	shell/fallback	Git Bash present, PowerShell only, or neither	startup order, catalog, opaque approval, output and exits	Windows ; PowerShell preference:	verified	yw_521f5c62ec55015f: shell-red.log, catalog-red.log, shell.log, vm-ps-arm-3.log, vm-bash-arm.log

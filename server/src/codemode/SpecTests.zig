@@ -167,7 +167,7 @@ pub fn note_call(
 ) Allocator.Error!void {
     const kind = @import("../harness/catalog.zig").kind_of(name) orelse return;
     switch (kind) {
-        .bash => switch (purpose) {
+        .bash, .powershell => switch (purpose) {
             .tool, .test_runner => try discard(link, arena),
             .spec_test, .git_query, .refs_scan => {},
         },

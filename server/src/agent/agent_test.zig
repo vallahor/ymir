@@ -1031,7 +1031,7 @@ const TestTools = struct {
 
     fn lane(_: *anyopaque, kind: catalog.Kind) tools_module.Lane {
         return switch (kind) {
-            .bash => .bash,
+            .bash, .powershell => .bash,
             .edit => .write,
             else => .read,
         };
