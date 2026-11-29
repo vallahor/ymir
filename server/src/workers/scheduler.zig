@@ -1291,7 +1291,12 @@ fn check_typed_wait(scheduler: *Scheduler, index: u32, now: i64) !void {
         &.{};
     const matched = if (wake) |event| event.matched else false;
     const next_arg = if (wake != null and !matched and remaining > 0) next: {
-        var targets = try std.json.parseFromSliceLeaky(typed_wait.Targets, arena, run.wait_arg, .{});
+        var targets = try std.json.parseFromSliceLeaky(
+            typed_wait.Targets,
+            arena,
+            run.wait_arg,
+            .{},
+        );
         targets.handled_id = wake.?.row.id;
         break :next try std.json.Stringify.valueAlloc(arena, targets, .{});
     } else null;
