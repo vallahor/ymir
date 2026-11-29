@@ -1794,6 +1794,104 @@ test "harness procs: shell call cost, warm and cold" {
     );
 }
 
+const ByteMeter = struct {
+    bytes: std.atomic.Value(usize) = .init(0),
+    const Allocator = std.mem.Allocator;
+    const backing = testing.allocator;
+
+    fn allocator(meter: *ByteMeter) Allocator {
+        return .{ .ptr = meter, .vtable = &.{
+            .alloc = allocate,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn add(context: *anyopaque, count: usize) void {
+        const meter: *ByteMeter = @ptrCast(@alignCast(context));
+        _ = meter.bytes.fetchAdd(count, .monotonic);
+    }
+
+    fn allocate(ctx: *anyopaque, len: usize, align_: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const memory = backing.rawAlloc(len, align_, ra) orelse return null;
+        add(ctx, len);
+        return memory;
+    }
+
+    fn resize(ctx: *anyopaque, buf: []u8, align_: std.mem.Alignment, len: usize, ra: usize) bool {
+        if (!backing.rawResize(buf, align_, len, ra)) return false;
+        add(ctx, len -| buf.len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, buf: []u8, align_: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const memory = backing.rawRemap(buf, align_, len, ra) orelse return null;
+        add(ctx, if (memory == buf.ptr) len -| buf.len else len);
+        return memory;
+    }
+
+    fn free(_: *anyopaque, buf: []u8, align_: std.mem.Alignment, ra: usize) void {
+        backing.rawFree(buf, align_, ra);
+    }
+};
+
+// reference: src/harness/pool_reply_test.odin:45
+test "reference test_warm_shell_large_output_scratch" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    defer fixture.arena_state.deinit();
+    var meter: ByteMeter = .{};
+    try fixture.procs.start(.{
+        .gpa = meter.allocator(),
+        .io = testing.io,
+        .clock = fixture.system.clock(),
+        .guard = PLAIN,
+        .profiles = &.{null},
+        .root = fixture.root,
+        .env = fixture.env,
+        .spill_dir = fixture.spill,
+        .bash = BASH,
+    });
+    defer fixture.procs.deinit();
+    try fixture.wait_warm(1);
+    const before = meter.bytes.load(.monotonic);
+    const stdout_bytes = 8_000_000;
+    const id = try fixture.procs.submit(.{
+        .command = "head -c 8000000 /dev/zero | tr '\\0' a; echo; echo tail >&2",
+        .timeout_ns = 30 * std.time.ns_per_s,
+        .streams = .split,
+    });
+    try testing.expect(fixture.procs.wait(id, &fixture.no_stop, 30 * std.time.ns_per_s, true));
+    var reply: std.heap.ArenaAllocator = .init(meter.allocator());
+    defer reply.deinit();
+    const result = try fixture.procs.take(id, reply.allocator());
+    const allocated = meter.bytes.load(.monotonic) - before;
+    errdefer std.debug.print("allocated {d} bytes for {d} stdout bytes\n", .{
+        allocated,
+        stdout_bytes,
+    });
+    try testing.expect(result.pooled);
+    try testing.expectEqual(0, result.end.exited);
+    try testing.expectEqual(stdout_bytes + 1, result.total);
+    try testing.expectEqualStrings("tail\n", result.err.output);
+    try testing.expect(allocated < 2 * stdout_bytes);
+    const suffix = "\n[stderr]\ntail\n";
+    // The reference checks the in-memory stdout length. The spill reader needs one
+    // more byte of capacity to observe EOF; the asserted length stays exact.
+    const whole = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        result.spill,
+        fixture.arena_state.allocator(),
+        .limited(stdout_bytes + suffix.len + 1),
+    );
+    try testing.expectEqual(stdout_bytes + suffix.len, whole.len);
+    try testing.expect(std.mem.allEqual(u8, whole[0..stdout_bytes], 'a'));
+    try testing.expectEqualStrings(suffix, whole[stdout_bytes..]);
+}
+
 // reference: src/harness/harness_test.odin:305
 test "harness reference: warm shell" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;

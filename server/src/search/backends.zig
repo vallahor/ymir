@@ -1049,8 +1049,8 @@ test "search backends: the order, the scope and what fff takes" {
     try testing.expect(!fff_scope("src/a-b"));
 }
 
-// reference: src/harness/search_regression_test.odin:86
-test "search receiver: fff admits only safe scope and pattern bytes" {
+// reference: src/harness/search_regression_test.odin:87
+test "reference test_fff_scope_capability: scope and pattern bytes" {
     try testing.expectEqualStrings("Case", scope_of("/repo", "/repo/Case") orelse
         return error.ExpectedScope);
     try testing.expect(scope_of("/repo", "/repo-other/Case") == null);

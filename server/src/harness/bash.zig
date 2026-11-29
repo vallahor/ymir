@@ -1557,7 +1557,8 @@ test "harness bash: stderr keeps up to a quarter of the cap; a stream's unused s
     try testing.expectEqual(Share{ .out = 0, .err = 1000 }, share(0, 2000, 1000));
 }
 
-test "harness bash: a direct call's paths under the folder show relative; the folder stays" {
+// reference: src/harness/model_text_test.odin:46
+test "reference test_bash_cwd_relative: path tokens" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1566,9 +1567,9 @@ test "harness bash: a direct call's paths under the folder show relative; the fo
     const Case = struct { text: []const u8, base: []const u8, want: []const u8 };
     const cases = [_]Case{
         .{
-            .text = "/w/proj/src/a.zig:3:1: error\n",
+            .text = "/w/proj/src/a.odin:3:1: error\n",
             .base = cwd,
-            .want = "src/a.zig:3:1: error\n",
+            .want = "src/a.odin:3:1: error\n",
         },
         .{
             .text = "worktree /w/proj (main)\n'/w/proj/' x=/w/proj/b",

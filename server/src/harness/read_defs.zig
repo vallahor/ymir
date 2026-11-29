@@ -4300,7 +4300,8 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
     }
 }
 
-test "read defs: a folder symbol search over the file limit, a guess or a cancel is incomplete" {
+// reference: src/harness/read_tags_support_test.odin:37
+test "reference test_read_folder_incomplete_is_not_miss" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -4545,34 +4546,86 @@ test "read defs: a member variable's outline row carries its type in a type colu
         "  4-4,function,inner,\n  7-7,struct,Thing,\n", folder.text);
 }
 
-test "read defs: a symbol matches its name in any case, a name with two definitions lists both" {
+// reference: src/harness/read_tags_test.odin:21
+test "reference test_read_symbol" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    try fixture.tmp.dir.deleteTree(testing.io, "src");
     try fixture.put("a.odin", "package p\n\n// Doc of helper.\nhelper :: proc(n: int) -> int {\n" ++
         "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
     try fixture.put("sub/b.odin", "package p\n\nhelper_two :: proc() {\n\tinner :: proc() {}\n" ++
         "}\n\nThing :: struct {}\n");
+    const helper_args = "{\"path\":\"a.odin\",\"symbol\":\"helper\"}";
+    const helper = try fixture.call(files.read, helper_args, false);
+    try testing.expect(!helper.failed);
+    try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
+        "     3\t// Doc of helper.\n     4\thelper :: proc(n: int) -> int {\n" ++
+        "     5\t\treturn n * 2\n     6\t}\n", helper.text);
     const upper =
         try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"HELPER\"}", false);
     try testing.expect(!upper.failed);
-    try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
-        "     3\t// Doc of helper.\n     4\thelper :: proc(n: int) -> int {\n" ++
-        "     5\t\treturn n * 2\n     6\t}\n", upper.text);
+    try testing.expectEqualStrings(helper.text, upper.text);
     const lower = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"thing\"}", false);
     try testing.expect(!lower.failed);
     try testing.expectEqualStrings("2 definitions of \"thing\"; name one with Parent.Name or " ++
         "path=\nThing (struct) a.odin:8-10\nThing (struct) sub/b.odin:7-7\n", lower.text);
     const exact = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"Thing\"}", false);
+    try testing.expect(!exact.failed);
     try testing.expectEqualStrings("2 definitions of \"Thing\"; name one with Parent.Name or " ++
         "path=\nThing (struct) a.odin:8-10\nThing (struct) sub/b.odin:7-7\n", exact.text);
     const part = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"elp\"}", false);
+    try testing.expect(!part.failed);
     try testing.expect(std.mem.startsWith(u8, part.text, "helper · a.odin:4-6 · 3 lines + " ++
         "1 doc line  [no exact \"elp\"]\n     3\t"));
     const held = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"help\"}", false);
+    try testing.expect(!held.failed);
     try testing.expect(std.mem.startsWith(u8, held.text, "no definition named \"help\"; 2 names " ++
         "hold it (symbol= one of them):\nhelper (function) a.odin:4-6\n" ++
         "helper_two (function) sub/b.odin:3-5\n"));
+    const nested = try fixture.call(files.read, "{\"path\":\"sub\",\"symbol\":\"helper_two.inner\"}", false);
+    try testing.expect(!nested.failed);
+    try testing.expect(std.mem.startsWith(u8, nested.text, "helper_two.inner · sub/b.odin:4-4 · 1 line\n     4\t"));
+    const near = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"helpr\"}", false);
+    try testing.expect(near.failed);
+    try testing.expect(std.mem.find(u8, near.text, "no definition \"helpr\" in a.odin") != null);
+    try testing.expect(std.mem.find(u8, near.text, "nearest:\nhelper (function) a.odin:4-6\n" ++
+        "hint: codemode where{text=\"helpr\"}") != null);
+    const nowhere = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"nowhere\"}", false);
+    try testing.expect(nowhere.failed);
+    try testing.expect(std.mem.find(u8, nowhere.text, "no file holds") != null);
+    const outline = try fixture.call(files.read, "{\"path\":\"a.odin\",\"outline\":true}", false);
+    try testing.expectEqualStrings("summary: 3 definitions in a.odin (10 lines, odin)\n" ++
+        "shown: all\nsymbols[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n" ++
+        "  8-10,struct,Thing,\n  9-9,variable,x,int\n", outline.text);
+    const region = try fixture.call(files.read, "{\"path\":\"a.odin\",\"region\":5}", false);
+    try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
+        "  helper :: proc(n: int) -> int", region.text);
+    const outside = try fixture.call(files.read, "{\"path\":\"a.odin\",\"region\":7}", false);
+    try testing.expect(std.mem.find(u8, outside.text, "outside every definition") != null);
+    const structured = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"helper\",\"json\":true}", false);
+    try testing.expectEqualStrings("[{\"path\":\"a.odin\",\"name\":\"helper\",\"kind\":\"function\"," ++
+        "\"first\":3,\"last\":6,\"line\":4,\"signature\":\"helper :: proc(n: int) -> int\"," ++
+        "\"label\":\"helper proc\",\"depth\":0}]", structured.text);
+    const folder = try fixture.call(files.read, "{\"path\":\".\",\"outline\":true}", false);
+    try testing.expect(!folder.failed);
+    try testing.expect(std.mem.startsWith(u8, folder.text, "summary: 6 definitions in 2 files under .\nshown: all\n" ++
+        "\"a.odin\"[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n"));
+    try testing.expect(std.mem.find(u8, folder.text, "\n\"sub/b.odin\"[3]:\n" ++
+        "  3-5,function,helper_two,\n  4-4,function,inner,\n") != null);
+    const folder_region = try fixture.call(files.read, "{\"path\":\"sub\",\"region\":3}", false);
+    try testing.expect(folder_region.failed);
+    try testing.expect(std.mem.find(u8, folder_region.text, "is a folder") != null);
+    const body = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"Thing\",\"body\":true}", false);
+    try testing.expect(!body.failed);
+    try testing.expect(std.mem.startsWith(u8, body.text, "Thing · a.odin:8-10 · 3 lines\n"));
+    const union_result = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"Thing\",\"symbols\":[\"helper\"]}", false);
+    try testing.expect(!union_result.failed);
+    try testing.expect(std.mem.startsWith(u8, union_result.text, "Thing · a.odin:8-10"));
+    try testing.expect(std.mem.find(u8, union_result.text, "\nhelper · a.odin:4-6") != null);
+    const skeleton = try fixture.call(files.read, "{\"path\":\"a.odin\",\"skeleton\":true}", false);
+    try testing.expect(!skeleton.failed);
+    try testing.expect(std.mem.startsWith(u8, skeleton.text, "summary: 3 definitions in a.odin"));
 }
 
 test "read defs: skeleton=true without a symbol reads the outline" {
@@ -4701,5 +4754,155 @@ test "read defs: a folder symbol found in a file without a grammar ends with the
     }) |args| {
         const result = try fixture.call(files.read, args, false);
         try testing.expectEqualStrings(expected, result.text);
+    }
+}
+
+// reference: src/harness/prompt_read_test.odin:8
+test "reference test_prompt_read_source_bounds" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.tmp.dir.deleteTree(testing.io, "src");
+    const arena = fx.arena_state.allocator();
+    const src = "package a\nhelper :: proc() { /* BOUNDED_BODY */ }\n";
+    try fx.put("a.odin", src);
+    const full = try std.fs.path.join(arena, &.{ fx.context.root, "a.odin" });
+    var budget: u32 = src.len - 1;
+    const short = try read_source(arena, &fx.context, full, &budget);
+    try testing.expect(short == .failure);
+    try testing.expect(short.failure.text.len > 0);
+    try testing.expectEqual(0, budget);
+    const large = try arena.alloc(u8, src.len + EAGER_FILE_BYTES_MAX);
+    @memcpy(large[0..src.len], src);
+    @memset(large[src.len..], ' ');
+    try fx.put("large.odin", large);
+    budget = 4 * EAGER_FILE_BYTES_MAX;
+    const folder_args = "{\"path\":\".\",\"symbols\":[\"helper\"],\"json\":true}";
+    const folder = try read_mention(arena, &fx.context, Args.parse(arena, folder_args), &budget);
+    try testing.expect(folder.failed);
+    try testing.expect(std.mem.find(u8, folder.text, "incomplete symbol search") != null);
+    try testing.expect(std.mem.find(u8, folder.text, "large source") != null);
+
+    try fx.put("snapshot/a.odin", src);
+    var local = fx.context;
+    local.root = try std.fs.path.join(arena, &.{ fx.context.root, "snapshot" });
+    const args = Args.parse(arena, "{\"path\":\"a.odin\",\"symbols\":[\"helper\"],\"json\":true}");
+    var shape = shape_of(args, true, true);
+    shape.tree = true;
+    var sources: std.ArrayList(Source) = .empty;
+    var defs: std.ArrayList(Entry) = .empty;
+    const names: []const []const u8 = &.{"helper"};
+    const finder = fx.trees.finder();
+    budget = EAGER_FILE_BYTES_MAX;
+    const failure = try collect(
+        arena,
+        &local,
+        finder,
+        local.root,
+        names,
+        shape,
+        &budget,
+        &sources,
+        &defs,
+        null,
+    );
+    try testing.expectEqual(null, failure);
+    const replacement = try arena.alloc(u8, EAGER_FILE_BYTES_MAX + 2);
+    replacement[0] = 0;
+    @memset(replacement[1..], 'x');
+    try fx.put("snapshot/a.odin", replacement);
+    const snapshot = try answer(
+        arena,
+        &local,
+        finder,
+        names,
+        .{},
+        sources.items,
+        defs.items,
+        ".",
+        shape,
+        false,
+    );
+    try testing.expect(!snapshot.failed);
+    try testing.expect(std.mem.find(u8, snapshot.details_json, "BOUNDED_BODY") != null);
+    budget = EAGER_FILE_BYTES_MAX;
+    const explicit = try read_mention(arena, &local, args, &budget);
+    try testing.expect(explicit.failed);
+    try testing.expect(std.mem.find(u8, explicit.text, "large source") != null);
+}
+
+// reference: src/harness/read_shape_test.odin:20
+test "reference test_read_skeleton_callees" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.tmp.dir.deleteTree(testing.io, "src");
+    try fx.put("a.odin", "package a\n\ntwice :: proc(n: int) -> int {\n\treturn n * 2\n}\n" ++
+        "\nouter :: proc(n: int) -> int {\n\tinner :: proc(k: int) -> int {\n" ++
+        "\t\treturn twice(k)\n\t}\n\treturn inner(n) // twice\n}\n");
+    try fx.put("s.py", "def norm(k):\n    return k\n\nclass Store:\n" ++
+        "    def get(self, key):\n        return norm(key)\n\n" ++
+        "    def put(self, key):\n        self.get(key)\n");
+    try fx.put("r.ts", "function clamp(n: number) {\n  return n\n}\n" ++
+        "export function run(n: number) {\n  return clamp(n) + 'clamp'.length\n}\n");
+    const unavailable = "callees unavailable: outline queries do not provide call references; " ++
+        "use a configured LSP for semantic navigation\n";
+    const elided = " [skeleton: children by declaration, bodies elided]\n";
+    const Case = struct {
+        args: []const u8,
+        prefix: []const u8,
+        suffix: []const u8 = "",
+        exact: bool = false,
+        bad: bool = false,
+    };
+    const cases = [_]Case{
+        .{
+            .args = "{\"path\":\"a.odin\",\"symbol\":\"outer\",\"skeleton\":true}",
+            .prefix = "outer · a.odin:7-12 · 6 lines" ++ elided ++
+                "     7\touter :: proc(n: int) -> int {\n" ++
+                "     8\t\tinner :: proc(k: int) -> int  … 9-10\n" ++
+                "    11\t\treturn inner(n) // twice\n    12\t}\n",
+            .exact = true,
+        },
+        .{
+            .args = "{\"path\":\"a.odin\",\"symbol\":\"outer\",\"callees\":true}",
+            .prefix = "outer · a.odin:7-12 · 6 lines\n     7\touter",
+            .suffix = "    12\t}\n" ++ unavailable,
+        },
+        .{
+            .args = "{\"path\":\"s.py\",\"symbol\":\"Store\",\"skeleton\":true,\"callees\":true}",
+            .prefix = "Store · s.py:4-9 · 6 lines" ++ elided ++
+                "     4\tclass Store:\n     5\t    def get(self, key):  … 6\n" ++
+                "     7\t\n     8\t    def put(self, key):  … 9\n" ++ unavailable,
+            .exact = true,
+        },
+        .{
+            .args = "{\"path\":\"r.ts\",\"symbol\":\"run\",\"skeleton\":true,\"callees\":true}",
+            .prefix = "run · r.ts:4-6 · 3 lines" ++ elided ++
+                "     4\texport function run(n: number) {\n\t… body elided (5-6)\n" ++
+                unavailable,
+            .exact = true,
+        },
+        .{
+            .args = "{\"path\":\"r.ts\",\"symbol\":\"clamp\",\"callees\":true}",
+            .prefix = "",
+            .suffix = unavailable,
+        },
+        .{
+            .args = "{\"path\":\"s.py\",\"symbol\":\"nope\",\"skeleton\":true}",
+            .prefix = "no definition \"nope\"",
+            .bad = true,
+        },
+    };
+    for (cases) |case| {
+        const result = try fx.call(files.read, case.args, false);
+        errdefer std.debug.print("{s}\n{s}\n", .{ case.args, result.text });
+        try testing.expectEqual(case.bad, result.failed);
+        if (case.exact) {
+            try testing.expectEqualStrings(case.prefix, result.text);
+        } else {
+            try testing.expect(std.mem.startsWith(u8, result.text, case.prefix));
+            try testing.expect(std.mem.endsWith(u8, result.text, case.suffix));
+        }
     }
 }
