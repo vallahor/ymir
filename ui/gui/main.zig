@@ -28,12 +28,11 @@ const ymir_app = @import("ymir_app");
 const ymir_client = @import("ymir_client");
 
 const App = ymir_app.App;
-const Client = ymir_client.Client;
+const HostConnection = @import("HostConnection.zig");
 const Renderer = gui.window.Renderer;
 const Driver = ymui.testing.Driver(Renderer);
 const Image = gui.png.Image;
 const discover = ymir_client.discover;
-const link = ymir_app.link;
 const rich_view = ymir_app.rich_block_view;
 const toasts = ymir_app.toasts;
 const wire = ymir_client.wire;
@@ -658,41 +657,16 @@ fn app_screen(
         offline.composer.set_notice(.failure, "No state folder. Offline; state not saved.", .{});
         return show(gpa, io, err_out, out, &offline, options, memory);
     };
-    const socket_path = try std.fs.path.join(init.arena.allocator(), &.{
-        root, "run", "host", "server.sock",
-    });
-    if (socket_path.len >= ymir_client.client.SOCKET_PATH_BYTES_MAX)
-        return fail(err_out, "ymir: the host socket path is too long\n", .{});
     var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const project_folder = discover.real_folder(io, folder, &folder_buffer) catch |err| {
         var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
         const text = discover.folder_error_text(&text_buffer, folder, err);
         return fail(err_out, "ymir: {s}\n", .{text});
     };
-    var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const server_path = try discover.server_next_to_self(io, &server_buffer);
-
-    var client: Client = try .init(gpa, io, .{ .name = "ymir" });
-    defer client.deinit();
-    _ = try discover.connect_or_start(&client, io, socket_path, .{
-        .server_path = server_path,
-        .args = &.{ "--project", project_folder },
-    });
+    var connection = try HostConnection.init(gpa, io, root, project_folder, options.startup);
+    defer connection.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const hello = try client.handshake(arena_state.allocator());
-    const host = hello.host orelse return fail(
-        err_out,
-        "ymir: the server at {s} is not a host\n",
-        .{socket_path},
-    );
-    // A host that another client started for another folder: the folder goes as `root`, and
-    // the host registers it.
-    const listed_project = discover.project_of(io, host.projects, project_folder);
-    const project: link.Project = if (listed_project) |found|
-        .{ .id = try init.arena.allocator().dupe(u8, found.id) }
-    else
-        .{ .root = project_folder };
     var app: App = .init(gpa);
     defer app.deinit();
     app.composer.image_io = io;
@@ -702,7 +676,6 @@ fn app_screen(
     app.view.rich_export_enabled = true;
     app.set_project(std.fs.path.basename(project_folder));
     app.set_project_root(project_folder);
-    link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);
     // The window starts with the keys in the prompt; its skills have their own menu.
     app.focus = .composer;
     app.palette.skill_rows = false;
@@ -710,12 +683,6 @@ fn app_screen(
     try app.window_themes.start(gpa, io, init.environ_map.get("HOME"));
     try persistence.restore(&app, project_folder);
     try persistence.restore_workers(io, &app);
-    try link.start_sessions(&app, &client, arena_state.allocator(), project);
-    if (options.startup.requested(&app)) |id| {
-        try link.open(&app, &client, arena_state.allocator(), id);
-    } else try link.load_project_draft(&app, &client, arena_state.allocator(), project);
-    _ = arena_state.reset(.retain_capacity);
-
     var renderer: Renderer = undefined;
     try renderer.init(gpa, io, window_options("ymir", options));
     defer renderer.deinit();
@@ -724,14 +691,14 @@ fn app_screen(
     ctx.clipboard = gui.input.clipboard;
     var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
     const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
-    try app_loop(&renderer, ctx, &app, &client, &arena_state, project, .{
+    try app_loop(&renderer, ctx, &app, &connection, &arena_state, .{
         .frames_max = options.frames_max,
         .report = report_or_null,
         .project_folder = project_folder,
         .state_dir = persistence.directory(),
         .environ = init.environ_map,
     });
-    persistence.save_on_exit(io, gpa, &app, project_folder);
+    persistence.save_on_exit(io, gpa, &app, app.project_root());
     try report.finish();
     return 0;
 }
@@ -770,9 +737,8 @@ fn app_loop(
     renderer: *Renderer,
     ctx: *ymui.Context,
     app: *App,
-    client: *Client,
+    connection: *HostConnection,
     arena_state: *std.heap.ArenaAllocator,
-    project: link.Project,
     loop: Loop,
 ) !void {
     var github: @import("github_worker.zig") = .{ .source = .{
@@ -783,6 +749,7 @@ fn app_loop(
         .origin = .{ .project = loop.project_folder },
     } };
     defer github.deinit(renderer.io);
+    var github_root: [std.fs.max_path_bytes]u8 = undefined;
     var terminals: @import("TerminalRuntime.zig") = .{};
     defer terminals.deinit(app.gpa);
     app.terminals.available = @TypeOf(terminals).supported;
@@ -797,12 +764,29 @@ fn app_loop(
     while (!renderer.quit_requested) {
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
+        if (renderer.take_picked_folder()) |path| {
+            if (connection.open_folder(app, arena, path)) {
+                const mode = github.source.mode;
+                github.deinit(renderer.io);
+                app.pulls.deinit();
+                app.pulls = .{ .project = true };
+                const root = app.project_root();
+                @memcpy(github_root[0..root.len], root);
+                github = .{ .source = .{
+                    .mode = mode,
+                    .origin = .{ .project = github_root[0..root.len] },
+                } };
+            }
+            pending = .intent;
+        }
+        const folder = app.project_root();
         if (renderer.frame_delay(schedule, pending != null) == 0) {
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
-            @import("session_path.zig").find(app, renderer.io, .{ .project = loop.project_folder });
+            @import("session_path.zig").find(app, renderer.io, .{ .project = folder });
             const frame = try renderer.draw(ctx, app, loop.report, reason);
             const image_opened = @import("composer_image.zig").open(app, renderer);
+            if (app.take_folder_picker()) renderer.pick_folder(folder);
             if (app.composer.pick_files) {
                 app.composer.pick_files = false;
                 renderer.pick_files();
@@ -825,14 +809,14 @@ fn app_loop(
             if (export_request) |request| {
                 var path: [toasts.PATH_BYTES_MAX]u8 = undefined;
                 _ = rich_export.export_block(renderer, ctx, app, &frame, request, .{
-                    .project_folder = loop.project_folder,
+                    .project_folder = folder,
                     .now_ms = renderer.now_ms(),
                     .path = &path,
                 });
             }
             schedule = .after_frame(&frame, renderer.now_ms());
             if (app.files.take_reveal()) |relative| {
-                reveal_file(renderer.io, arena, loop.project_folder, relative);
+                reveal_file(renderer.io, arena, folder, relative);
             }
             const storage_changed = @import("state_store").Persistence
                 .refresh_storage(renderer.io, app, loop.state_dir);
@@ -842,9 +826,9 @@ fn app_loop(
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;
-            link.perform(app, client, arena, project) catch |err| switch (err) {
-                error.Closed, error.NotConnected => try link.relink(app, client, arena, project),
-            };
+            const before = app.host_status.state;
+            connection.perform(app, arena, renderer.now_ms());
+            if (app.host_status.state != before) pending = .host;
             // A started sign-in's page (Settings > Providers) opens in the browser.
             if (app.palette.providers.take_web_url()) |url| {
                 const sdl = @import("sdl");
@@ -858,19 +842,18 @@ fn app_loop(
             }
         }
         app.toasts.live_ms = renderer.now_ms();
-        if (try link.read_host(app, client, arena, project)) pending = .host;
+        if (connection.pump(app, arena, renderer.now_ms())) pending = .host;
         if (github.pump(&app.pulls, app.gpa, renderer.io, renderer.now_ms())) pending = .intent;
         if (try terminals.pump(&app.terminals, app.gpa, renderer.io, arena, .{
-            .folder = loop.project_folder,
+            .folder = folder,
             .environ = loop.environ,
             .mode = .window,
         })) pending = .intent;
-        const clock = ymir_app.ProviderUsage.Clock.read(client.io);
-        if (try link.update_usage(app, client, arena, project, clock)) pending = .host;
+        const clock = ymir_app.ProviderUsage.Clock.read(renderer.io);
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
-        if (comptime WATCH_HOST) {
-            if (client.socket_handle()) |handle| {
+        if (HostConnection.online(app) and WATCH_HOST) {
+            if (connection.client.socket_handle()) |handle| {
                 handles[0] = @intCast(handle);
                 handle_count = 1;
             }
@@ -884,6 +867,9 @@ fn app_loop(
         if (app.current() != null) if (app.status.usage.wait_ms(clock)) |delay| {
             timeout_ms = @min(timeout_ms orelse delay, delay);
         };
+        if (connection.wait_ms(app, renderer.now_ms())) |delay| {
+            timeout_ms = @min(timeout_ms orelse delay, delay);
+        }
         if (loop.report) |report| try report.wait(timeout_ms);
         const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);

@@ -191,6 +191,7 @@ pub const Window = struct {
         storage_page: *StoragePage,
         install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
+        main_session: bool,
     ) Error!?Action {
         std.debug.assert(window.shown);
         try window.search_undo.reserve(gpa);
@@ -226,10 +227,11 @@ pub const Window = struct {
             .status_bar => status_format.value().len > 0,
             else => false,
         } else false;
-        const restore = try window.title_bar(ctx, palette, sizes, editing, local_dirty);
+        const dirty = main_session and page_dirty(palette, window.schema_page orelse .general);
+        const restore = try window.title_bar(ctx, palette, sizes, editing, local_dirty or dirty);
         if (!window.shown) return null;
         if (restore) {
-            window.restoring = 0;
+            window.restoring = if (main_session) 0 else null;
             if (pixel_settings) switch (window.schema_page orelse .general) {
                 .appearance => {
                     shadows.* = true;
@@ -335,6 +337,7 @@ pub const Window = struct {
             storage_page,
             install_skills,
             pulls,
+            main_session,
         );
         if (!window.shown or window.schema_page != .github) pulls.draft.clear();
         return restored orelse chosen;
@@ -347,7 +350,7 @@ pub const Window = struct {
         palette: *Palette,
         sizes: Sizes,
         editing: bool,
-        local_dirty: bool,
+        dirty: bool,
     ) Error!bool {
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "settings_header",
@@ -374,9 +377,8 @@ pub const Window = struct {
         });
         try ymui.spacer(ctx, @src(), .none);
         var restore = false;
-        if (window.schema_page) |page| if (!editing) {
-            const disabled = window.restoring != null or
-                (!local_dirty and !page_dirty(palette, page));
+        if (window.schema_page != null and !editing) {
+            const disabled = window.restoring != null or !dirty;
             restore = if (sizes.narrow) try ymui.icon_button(ctx, @src(), controls.RESET_ICON, .{
                 .tip = "Restore defaults",
                 .tag = "settings_restore",
@@ -387,7 +389,7 @@ pub const Window = struct {
                 .disabled = disabled,
                 .tab_index = 3,
             });
-        };
+        }
         const closed = try ymui.button(ctx, @src(), "Close", .{
             .tag = "settings_close",
             .tab_index = 3,
@@ -704,6 +706,7 @@ pub const Window = struct {
         storage_page: *StoragePage,
         install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
+        main_session: bool,
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -737,7 +740,10 @@ pub const Window = struct {
             try rich_blocks_row(ctx, chat_rich_blocks);
             try shadows_row(ctx, shadows);
             try reduce_motion_row(ctx, motion);
-            const action = try window.schema_rows(ctx, palette, status, page);
+            const action = if (main_session)
+                try window.schema_rows(ctx, palette, status, page)
+            else
+                null;
             try @import("settings_themes.zig").draw(ctx, &window.select, themes);
             try @import("spacing_settings.zig").draw(ctx, spacing, ui_font, code_font);
             return action;
@@ -755,15 +761,32 @@ pub const Window = struct {
             return null;
         }
         if (page == .workers and ctx.metrics.unit == .pixel) {
-            const action = try window.schema_rows(ctx, palette, status, page);
+            const action = if (main_session)
+                try window.schema_rows(ctx, palette, status, page)
+            else
+                null;
             try profiles.draw(ctx);
             return action;
         }
+        if (page == .github) {
+            try @import("settings_github.zig").draw(pulls, ctx);
+            return null;
+        }
+        if (!main_session) {
+            const note = switch (page) {
+                // src/i18n/i18n.odin:2050
+                .models => "The lists are the models of the session on screen: " ++
+                    "open a session to fill them.",
+                .chat, .keyboard, .plugins, .voice => EMPTY_PAGE,
+                else => "Open a main session to change its settings",
+            };
+            _ = try ymui.label(ctx, @src(), note, .{
+                .tag = "settings_session_note",
+                .color = .muted,
+            });
+            return null;
+        }
         return switch (page) {
-            .github => {
-                try @import("settings_github.zig").draw(pulls, ctx);
-                return null;
-            },
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
             .context => if (palette.schema.context) |settings|
                 window.context_rows(ctx, settings)

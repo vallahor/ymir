@@ -450,6 +450,8 @@ fn add_ui(
     // The build id the host of this build reports: a client names a host of another build.
     const client_build_options = b.addOptions();
     client_build_options.addOption([]const u8, "build_id", build_id);
+    const wire_hash = std.hash.Fnv1a_64.hash(@embedFile("docs/api/schema-v1.json"));
+    client_build_options.addOption([]const u8, "wire_id", b.fmt("{x:0>16}", .{wire_hash}));
     client.addOptions("build_options", client_build_options);
     client_test.addOptions("build_options", client_build_options);
     ui_test.dependOn(

@@ -81,6 +81,8 @@ pub const Intent = union(enum) {
     none,
     /// Open the session at this index of the list.
     open: u32,
+    /// Fetch the next server page of the open project.
+    more_sessions,
     /// Read the selected worker's identity without switching the root subscription.
     worker_read,
     /// Make a session in the project, then open it.
@@ -158,6 +160,7 @@ pub const SessionEntry = struct {
 
 pub const App = struct {
     gpa: Allocator,
+    host_status: @import("HostStatus.zig") = .{},
     sessions: std.ArrayList(SessionEntry) = .empty,
     /// The ids and the titles of `sessions`.
     store: std.ArrayList(u8) = .empty,
@@ -184,6 +187,7 @@ pub const App = struct {
     project_bytes: [PROJECT_NAME_BYTES_MAX]u8 = undefined,
     project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
     project_root_len: u16 = 0,
+    folder_picker_requested: bool = false,
     project_len: u8 = 0,
     focus: Pane = .sidebar,
     /// The local receiver sets a path only for a session with a file.
@@ -503,6 +507,12 @@ pub const App = struct {
         return app.project_root_bytes[0..app.project_root_len];
     }
 
+    pub fn take_folder_picker(app: *App) bool {
+        const requested = app.folder_picker_requested;
+        app.folder_picker_requested = false;
+        return requested;
+    }
+
     pub fn project_name(app: *const App) []const u8 {
         return app.project_bytes[0..app.project_len];
     }
@@ -546,24 +556,52 @@ pub const App = struct {
     /// Replaces the list with one page of `project/sessions`; the cursor stays on the open
     /// session when the page has it.
     pub fn set_sessions(app: *App, summaries: []const wire.SessionSummary) SessionsError!void {
+        try app.store_sessions(summaries, .replace);
+        app.side.next_len = 0;
+        const count = app.session_count();
+        app.selected = if (app.current()) |id| app.find_session(id) orelse 0 else 0;
+        if (app.selected >= count) app.selected = if (count == 0) 0 else count - 1;
+    }
+
+    /// Append older summaries without changing existing rows, selection, or open views.
+    pub fn append_sessions(app: *App, summaries: []const wire.SessionSummary) SessionsError!void {
+        try app.store_sessions(summaries, .append);
+    }
+
+    const SessionWrite = enum { replace, append };
+
+    fn store_sessions(
+        app: *App,
+        summaries: []const wire.SessionSummary,
+        mode: SessionWrite,
+    ) SessionsError!void {
         if (summaries.len > SESSIONS_MAX) return error.TooManySessions;
         var bytes: usize = 0;
+        var count: u32 = 0;
         for (summaries, 0..) |summary, index| {
             if (summary.id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
-            // Each owner can contribute its roster to the sidebar only once.
             for (summaries[0..index]) |before| {
                 if (std.mem.eql(u8, before.id, summary.id)) return error.DuplicateSessionId;
             }
-            bytes += summary.id.len + @min(summary.title.len, TITLE_BYTES_MAX);
+            // A row may have moved between pages while the list was open.
+            if (mode == .append and app.find_session(summary.id) != null) continue;
+            count += 1;
+            bytes += summary.id.len + TITLE_BYTES_MAX;
         }
-        app.sessions.clearRetainingCapacity();
-        app.store.clearRetainingCapacity();
-        try app.sessions.ensureTotalCapacity(app.gpa, summaries.len);
-        try app.store.ensureTotalCapacity(app.gpa, bytes);
+        const existing = if (mode == .append) app.session_count() else 0;
+        const stored = if (mode == .append) app.store.items.len else 0;
+        if (existing + count > SESSIONS_MAX) return error.TooManySessions;
+        try app.sessions.ensureTotalCapacity(app.gpa, existing + count);
+        try app.store.ensureTotalCapacity(app.gpa, stored + bytes);
         errdefer comptime unreachable;
+        if (mode == .replace) {
+            app.sessions.clearRetainingCapacity();
+            app.store.clearRetainingCapacity();
+        }
         for (summaries) |summary| {
+            if (mode == .append and app.find_session(summary.id) != null) continue;
             const id = app.put(summary.id);
-            const title = app.put(markdown.clip_utf8(summary.title, TITLE_BYTES_MAX));
+            const title = app.put_title(summary.title);
             app.sessions.appendAssumeCapacity(.{
                 .id = id,
                 .title = title,
@@ -571,9 +609,6 @@ pub const App = struct {
                 .active_s = sidebar.epoch_seconds(summary.last_active) orelse 0,
             });
         }
-        const count = app.session_count();
-        app.selected = if (app.current()) |id| app.find_session(id) orelse 0 else 0;
-        if (app.selected >= count) app.selected = if (count == 0) 0 else count - 1;
     }
 
     /// Puts a new session with no title first in the list, for a host that does not list its
@@ -583,10 +618,10 @@ pub const App = struct {
         if (app.session_count() == SESSIONS_MAX) return error.TooManySessions;
         if (id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
         try app.sessions.ensureUnusedCapacity(app.gpa, 1);
-        try app.store.ensureUnusedCapacity(app.gpa, id.len);
+        try app.store.ensureUnusedCapacity(app.gpa, id.len + TITLE_BYTES_MAX);
         errdefer comptime unreachable;
         const span = app.put(id);
-        const title: Span = .{ .start = span.start, .len = 0 };
+        const title = app.put_title("");
         app.sessions.insertAssumeCapacity(0, .{ .id = span, .title = title, .status = .idle });
         if (app.current() != null) app.selected = app.find_session(app.current().?) orelse 0;
     }
@@ -595,6 +630,24 @@ pub const App = struct {
         const start: u32 = @intCast(app.store.items.len);
         app.store.appendSliceAssumeCapacity(bytes);
         return .{ .start = start, .len = @intCast(bytes.len) };
+    }
+
+    fn put_title(app: *App, title: []const u8) Span {
+        const empty: [TITLE_BYTES_MAX]u8 = @splat(0);
+        var span = app.put(&empty);
+        app.write_title(&span, title);
+        return span;
+    }
+
+    fn write_title(app: *App, span: *Span, title: []const u8) void {
+        const clipped = markdown.clip_utf8(title, TITLE_BYTES_MAX);
+        @memcpy(app.store.items[span.start..][0..clipped.len], clipped);
+        span.len = @intCast(clipped.len);
+    }
+
+    pub fn set_session_title(app: *App, id: []const u8, title: []const u8) void {
+        const index = app.find_session(id) orelse return;
+        app.write_title(&app.sessions.items[index].title, title);
     }
 
     pub fn set_status(app: *App, id: []const u8, status: wire.SessionStatus) void {
@@ -1015,6 +1068,7 @@ pub const App = struct {
                     &app.storage_page,
                     &app.install_skills,
                     &app.pulls,
+                    app.current() != null and !worker_view,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;
@@ -1737,6 +1791,7 @@ pub const App = struct {
         });
         const caret_menu = above and popup == .menu and app.popup_style == .modal and
             ctx.metrics.unit == .pixel;
+        if (pixels) try app.host_status.draw(ctx);
         if (above and !caret_menu and !model_popup) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none,
@@ -2167,7 +2222,7 @@ pub const App = struct {
     ) void {
         const workspace_page = page == .github or page == .appearance or
             (page == .skills and app.install_skills.available);
-        if (!workspace_page and (app.current() == null or app.active_worker_tab() != null)) {
+        if (!workspace_page and app.active_worker_tab() != null) {
             app.composer.set_notice(.info, "Open a main session to change its settings", .{});
         } else {
             app.palette.close();
@@ -2538,6 +2593,13 @@ pub const App = struct {
                 .key => |key| key,
                 else => continue,
             };
+            if (ctx.metrics.unit == .pixel and key.action == .press and key.code == .codepoint and
+                key.codepoint == 'o' and key.mods.is_command())
+            {
+                ctx.handle(event, @src());
+                app.folder_picker_requested = true;
+                return;
+            }
             if (SettingsWindow.shortcut(key)) {
                 ctx.handle(event, @src());
                 app.open_settings_window(ctx);

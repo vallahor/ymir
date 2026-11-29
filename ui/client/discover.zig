@@ -128,6 +128,36 @@ pub const Host = struct {
     }
 };
 
+pub const STDERR_BYTES_MAX = 2048;
+const STDERR_READS_MAX = 4096;
+
+pub const StartDiagnostics = struct {
+    bytes: [STDERR_BYTES_MAX]u8 = undefined,
+    len: u32 = 0,
+
+    pub fn tail(diagnostics: *const StartDiagnostics) []const u8 {
+        return std.mem.trim(u8, diagnostics.bytes[0..diagnostics.len], " \t\r\n");
+    }
+
+    fn read(io: Io, file: Io.File, deadline: Io.Timeout) StartDiagnostics {
+        var result: StartDiagnostics = .{};
+        var buffer: [STDERR_BYTES_MAX]u8 = undefined;
+        for (0..STDERR_READS_MAX) |_| {
+            var vectors = [1][]u8{&buffer};
+            const operation = io.operateTimeout(.{
+                .file_read_streaming = .{ .file = file, .data = &vectors },
+            }, deadline) catch break;
+            const count = operation.file_read_streaming catch break;
+            if (count == 0) break;
+            const keep = @min(result.len, result.bytes.len - count);
+            @memmove(result.bytes[0..keep], result.bytes[result.len - keep .. result.len]);
+            @memcpy(result.bytes[keep..][0..count], buffer[0..count]);
+            result.len = @intCast(keep + count);
+        }
+        return result;
+    }
+};
+
 pub const StartOptions = struct {
     /// The ymir-server binary.
     server_path: []const u8,
@@ -138,6 +168,7 @@ pub const StartOptions = struct {
     /// Null: this process's working folder.
     cwd: ?[]const u8 = null,
     timeout_ms: u32 = START_TIMEOUT_MS,
+    diagnostics: ?*StartDiagnostics = null,
 };
 
 pub const StartError = std.process.SpawnError || WaitLineError || error{ TooManyArgs, SocketPathTooLong };
@@ -156,7 +187,7 @@ pub fn start_host(io: Io, options: StartOptions) StartError!Host {
             .cwd = if (options.cwd) |cwd| .{ .path = cwd } else .inherit,
             .stdin = .ignore,
             .stdout = .pipe,
-            .stderr = .ignore,
+            .stderr = if (options.diagnostics != null) .pipe else .ignore,
             // Its own process group: the hang-up of the client's terminal goes to the terminal's
             // foreground group, and the host outlives the client that started it.
             .pgid = if (builtin.os.tag == .windows) null else 0,
@@ -164,7 +195,24 @@ pub fn start_host(io: Io, options: StartOptions) StartError!Host {
     };
     errdefer host.child.kill(io);
     var line_buffer: [LINE_BYTES_MAX]u8 = undefined;
-    const path = try wait_line(io, host.child.stdout.?, READY_PREFIX, &line_buffer, timeout_of(io, options.timeout_ms));
+    const deadline = timeout_of(io, options.timeout_ms);
+    const stdout = host.child.stdout.?;
+    const ready = if (options.diagnostics) |diagnostics| read: {
+        const stderr = host.child.stderr.?;
+        var drain = try io.concurrent(StartDiagnostics.read, .{ io, stderr, deadline });
+        const ready = wait_line(io, stdout, READY_PREFIX, &line_buffer, deadline);
+        if (ready) |_| {
+            _ = drain.cancel(io);
+        } else |err| switch (err) {
+            // On EOF, let the reader take the final bytes already written by the child.
+            error.Closed => diagnostics.* = drain.await(io),
+            else => diagnostics.* = drain.cancel(io),
+        }
+        stderr.close(io);
+        host.child.stderr = null;
+        break :read ready;
+    } else wait_line(io, stdout, READY_PREFIX, &line_buffer, deadline);
+    const path = try ready;
     if (path.len > host.socket_path_buffer.len) return error.SocketPathTooLong;
     @memcpy(host.socket_path_buffer[0..path.len], path);
     host.socket_path_len = @intCast(path.len);
@@ -228,6 +276,28 @@ pub fn wait_line(io: Io, file: Io.File, prefix: []const u8, buffer: []u8, deadli
 pub fn timeout_of(io: Io, timeout_ms: u32) Io.Timeout {
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
     return timeout.toDeadline(io);
+}
+
+// no reference test: git grep -Ei 'test.*(cold.connect|start.*stderr)' a0301b53d -- src
+test "discover: a failed cold start retains the stderr tail" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const file = try tmp.dir.createFile(io, "server", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "#!/bin/sh\nprintf 'startup failed\\n' >&2\nexit 1\n");
+        try file.setPermissions(io, .fromMode(0o700));
+    }
+    var buffer: [ROOT_BYTES_MAX]u8 = undefined;
+    const path = buffer[0..try tmp.dir.realPathFile(io, "server", &buffer)];
+    var diagnostics: StartDiagnostics = .{};
+    try std.testing.expectError(error.Closed, start_host(io, .{
+        .server_path = path,
+        .diagnostics = &diagnostics,
+    }));
+    try std.testing.expectEqualStrings("startup failed", diagnostics.tail());
 }
 
 test "discover: a missing folder, a file and a folder" {

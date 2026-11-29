@@ -129,6 +129,9 @@ pub const Renderer = struct {
     quit_requested: bool = false,
     /// The SDL event type of the host watch's wake.
     wake_type: u32,
+    folder_dialog_open: bool = false,
+    picked_folder: [std.fs.max_path_bytes]u8 = undefined,
+    picked_folder_len: u16 = 0,
     text_input_on: bool = false,
     pointer: PointerShape = .default,
     cursors: std.EnumArray(PointerShape, ?*c.SDL_Cursor) = .initFill(null),
@@ -205,7 +208,7 @@ pub const Renderer = struct {
             log.info("no vsync: {s}", .{std.mem.span(c.SDL_GetError())});
         if (!c.SDL_SetRenderDrawBlendMode(sdl_renderer, c.SDL_BLENDMODE_BLEND))
             return sdl_error("SDL_SetRenderDrawBlendMode");
-        const wake_type = c.SDL_RegisterEvents(2);
+        const wake_type = c.SDL_RegisterEvents(3);
         if (wake_type == 0) return sdl_error("SDL_RegisterEvents");
         const atlas_texture = try create_atlas_texture(sdl_renderer);
         errdefer c.SDL_DestroyTexture(atlas_texture);
@@ -922,6 +925,15 @@ pub const Renderer = struct {
 
     /// One SDL event into the list; true when it is the host watch's wake.
     fn take(r: *Renderer, sdl_event: *const c.SDL_Event, exposed: *bool) WaitError!bool {
+        if (sdl_event.type == r.wake_type + 2) {
+            r.folder_dialog_open = false;
+            const raw: [*:0]const u8 = @ptrCast(sdl_event.user.data1 orelse return false);
+            defer c.SDL_free(sdl_event.user.data1);
+            const path = std.mem.span(raw);
+            @memcpy(r.picked_folder[0..path.len], path);
+            r.picked_folder_len = @intCast(path.len);
+            return true;
+        }
         if (sdl_event.type == r.wake_type + 1) {
             const raw: [*:0]const u8 = @ptrCast(sdl_event.user.data1 orelse return false);
             defer c.SDL_free(sdl_event.user.data1);
@@ -1012,6 +1024,37 @@ pub const Renderer = struct {
     pub fn pick_files(r: *Renderer) void {
         const tag: *anyopaque = @ptrFromInt(r.wake_type + 1);
         c.SDL_ShowOpenFileDialog(files_picked, tag, r.window, null, 0, null, true);
+    }
+
+    pub fn pick_folder(r: *Renderer, start: []const u8) void {
+        if (r.folder_dialog_open) return;
+        r.folder_dialog_open = true;
+        var location: [std.fs.max_path_bytes + 1]u8 = undefined;
+        assert(start.len < location.len);
+        @memcpy(location[0..start.len], start);
+        location[start.len] = 0;
+        const initial = location[0..start.len :0];
+        const tag: *anyopaque = @ptrFromInt(r.wake_type + 2);
+        c.SDL_ShowOpenFolderDialog(folder_picked, tag, r.window, initial.ptr, false);
+    }
+
+    pub fn take_picked_folder(r: *Renderer) ?[]const u8 {
+        if (r.picked_folder_len == 0) return null;
+        const path = r.picked_folder[0..r.picked_folder_len];
+        r.picked_folder_len = 0;
+        return path;
+    }
+
+    fn folder_picked(tag: ?*anyopaque, files: [*c]const [*c]const u8, _: c_int) callconv(.c) void {
+        var event = std.mem.zeroes(c.SDL_Event);
+        event.user.type = @intCast(@intFromPtr(tag));
+        if (files != null and files[0] != null) {
+            const path = files[0];
+            var len: usize = 0;
+            while (len <= std.fs.max_path_bytes and path[len] != 0) len += 1;
+            if (len <= std.fs.max_path_bytes) event.user.data1 = c.SDL_strdup(path);
+        }
+        if (!c.SDL_PushEvent(&event) and event.user.data1 != null) c.SDL_free(event.user.data1);
     }
 
     const IMAGE_PASTE_BYTES_MAX = 2 * 1024 * 1024;

@@ -14,7 +14,8 @@ const PNG = "\x89PNG\r\n\x1a\n";
 const HELLO =
     \\{"protocol_version":1,"server_info":{"name":"test","version":"1"},
     \\ "client":{"id":"client","level":"drive"},"capabilities":{"methods":["initialize",
-    \\ "project/sessions","session/subscribe","session/read","workers/list","turn/start"]}}
+    \\ "project/sessions","session/subscribe","session/read","session/unsubscribe",
+    \\ "workers/list","turn/start"]}}
 ;
 const ROOT = "{\"id\":\"root\",\"status\":\"idle\",\"last_seq\":7}";
 const ROOT_READ = "{\"session\":" ++ ROOT ++ "}";
@@ -275,7 +276,8 @@ test "reconnect receiver: draft bytes and image survive reconnect and full resub
     try s.expect_draft(draft_bytes);
 }
 
-test "reconnect receiver: a timed out roster refresh keeps both last good lists" {
+// no reference test: GUI tests for roster failure or project/sessions.
+test "session browsing: a timed out roster does not suppress root rows" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -293,13 +295,13 @@ test "reconnect receiver: a timed out roster refresh keeps both last good lists"
     try s.reply(1, ROSTER);
     // Hold the second roster until the client's own deadline has expired.
     try link.start_sessions(&s.app, &s.client, s.arena.allocator(), PROJECT);
-    try testing.expectEqualStrings("workers/list failed: Timeout", s.app.composer.notice());
     s.reset();
     try write_reply(s.peer.?, late, "{}");
-    try s.frames(titles);
+    try s.frames(&.{ "Root work", "Fresh work", "Plan A" });
+    try testing.expectEqual(0, s.title_count("Other work"));
     try s.expect_draft(draft_bytes);
 
-    // The next refresh reads past the late reply and publishes the complete new page.
+    // The next refresh reads past the late reply and adds the complete rosters.
     s.client.config.timeout_ms = 2000;
     try s.reply(0, NEW_PAGE);
     try s.reply(1, ROSTER);
@@ -311,6 +313,106 @@ test "reconnect receiver: a timed out roster refresh keeps both last good lists"
     try testing.expectEqual(0, s.title_count("Other work"));
     try testing.expectEqual(0, s.title_count("Unnamed worker"));
     try s.expect_draft(draft_bytes);
+}
+
+// no reference test: GUI tests for session.updated or first-prompt title refresh.
+test "session browsing: a live title event renames the open row" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(ROOTS_ONLY, &.{ "{}", "{}" });
+    const event =
+        \\{"session":"root","seq":8,"type":"session.updated","data":{"title":"Named now"}}
+    ;
+    try send_event(s.peer.?, event);
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    s.reset();
+    try s.frames(&.{ "Named now", "Other work" });
+    const stale =
+        \\{"session":"root","seq":8,"type":"session.updated","data":{"title":"Stale"}}
+    ;
+    try send_event(s.peer.?, stale);
+    try testing.expect(!try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    s.reset();
+    try s.frames(&.{ "Named now", "Other work" });
+}
+
+// no reference test: GUI tests for first-prompt title refresh over the wire.
+test "session browsing: the first completed turn reads the server title" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start("{\"sessions\":[" ++ ROOT ++ "]}", &.{ROSTER});
+    try s.frames(&.{"root"});
+    const event =
+        \\{"session":"root","seq":8,"type":"turn.completed","data":{"status":"completed"}}
+    ;
+    try send_event(s.peer.?, event);
+    try s.reply(0, ROOT_READ); // The runner did not set a title.
+    try s.reply(1, PAGE); // The project list derives it from the first prompt.
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    s.reset();
+    try s.frames(&.{"Root work"});
+    try testing.expectEqual(0, s.title_count("root"));
+}
+
+// no reference test: GUI tests for Show More or paging through project/sessions.
+test "session browsing: Show More opens access to two older sessions" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const first =
+        \\{"sessions":[{"id":"root","title":"Root work","status":"idle"}],"next":"100:root"}
+    ;
+    const older =
+        \\{"sessions":[{"id":"older-a","title":"Older A","status":"idle"},
+        \\ {"id":"older-b","title":"Older B","status":"idle"}]}
+    ;
+    try s.start(first, &.{ROSTER});
+    try s.frames(&.{"Root work"});
+    try testing.expect(s.ctx.find_tag("show_more") != null);
+    try s.reply(0, older);
+    try s.view.click_tag(s.ctx, "show_more");
+    _ = try s.view.settle(s.ctx, &s.app);
+    try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    s.reset();
+    try s.frames(&.{ "Root work", "Older A", "Older B" });
+    try testing.expect(s.ctx.find_tag("show_more") == null);
+
+    try open_older(&s, "older-a", "Only A");
+    s.app.composer.set_text("Draft A");
+    try open_older(&s, "older-b", "Only B");
+    try testing.expectEqualStrings("", s.app.composer.text());
+    s.app.composer.set_text("Draft B");
+    try open_older(&s, "older-a", "Only A");
+    try testing.expectEqualStrings("Draft A", s.app.composer.text());
+    try open_older(&s, "older-b", "Only B");
+    try testing.expectEqualStrings("Draft B", s.app.composer.text());
+}
+
+fn open_older(s: *Screen, id: []const u8, text: []const u8) !void {
+    const index = s.app.find_session(id) orelse return error.MissingOlderSession;
+    const arena = s.arena.allocator();
+    const session = try arena.print(
+        "{{\"id\":\"{s}\",\"status\":\"idle\",\"last_seq\":7}}",
+        .{id},
+    );
+    const snapshot = try arena.print(
+        "{{\"last_seq\":7,\"snapshot\":{{\"snapshot_seq\":7,\"session\":{s}," ++
+            "\"items\":[{{\"id\":\"prompt\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":\"{s}\"}}}}]}}}}",
+        .{ session, text },
+    );
+    try s.reply(0, snapshot);
+    try s.reply(1, try arena.print("{{\"session\":{s}}}", .{session}));
+    try s.reply(2, "{}"); // Unsubscribe the previous session.
+    try s.reply(3, "{}"); // The optional worker list.
+    s.app.intent = .{ .open = index };
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    s.reset();
+    try testing.expectEqualStrings(id, s.app.current() orelse return error.NotOpen);
+    try testing.expectEqual(1, s.app.timeline.rows.len);
+    try testing.expectEqualStrings(text, s.app.timeline.row(0).body);
 }
 
 test "reconnect receiver: a late prompt reply leaves the draft and does not send it twice" {
@@ -355,6 +457,32 @@ test "reconnect receiver: a late prompt reply leaves the draft and does not send
     try s.frames(titles);
     try testing.expectEqual(.none, s.app.local_queue().?.hold.kind);
     try s.expect_draft(draft_bytes);
+}
+
+// no reference test: git grep -Ei 'test.*(host.loss|cold.connect)' a0301b53d -- src/gui
+test "reconnect receiver: an absent host leaves the draft drawable" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(ROOTS_ONLY, &.{ ROSTER, "{}" });
+    const draft_bytes = try s.draft();
+    defer gpa.free(draft_bytes);
+    try send_event(s.peer.?,
+        \\{"type":"request.opened","session":"root","seq":8,"data":{"request":"approval",
+        \\"session":"root","kind":"tool","reason":"Run tool?","available_decisions":["deny"]}}
+    );
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    s.reset();
+    _ = try s.view.settle(s.ctx, &s.app);
+    try testing.expectEqualStrings("approval", s.app.card.request());
+    try s.host.dir.dir.deleteFile(io, "host");
+    s.disconnect();
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try s.frames(&.{ "Root work", "Other work" });
+    try s.expect_draft(draft_bytes);
+    try testing.expectEqualStrings("root", s.app.current() orelse "");
+    try testing.expectEqualStrings("approval", s.app.card.request());
+    try testing.expect(!s.app.card.answered);
 }
 
 test "reconnect receiver: the rebuilt session tree keeps exact titles and unique run ids" {

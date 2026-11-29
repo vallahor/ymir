@@ -12,6 +12,7 @@ const SELECT_STATE = "SELECT octet_length(value), CASE WHEN octet_length(value) 
     "THEN value END FROM kv WHERE key='state'";
 
 pub const Persistence = @import("persistence.zig").Persistence;
+pub const state_root = @import("persistence.zig").state_root;
 
 pub const PRIVATE_DIR: Dir.Permissions = if (@hasDecl(Dir.Permissions, "fromMode"))
     .fromMode(0o700)
