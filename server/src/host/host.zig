@@ -525,12 +525,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         const ready_events = loop.wait(&events, deadline - now) catch break;
         for (ready_events) |ev| dispatch(&h, ev);
     }
+    // Kill and reap the children we already own even if the pool will not stop.
+    // Launching slots stay reserved for the jobs that still own their results.
+    runners.release_owned(&h);
     work.wait_all(&h) catch |err| {
         // A pool task can still use the host's storage: no teardown may free it.
         std.log.err("host: the pool did not stop in time: {t}", .{err});
         std.process.exit(1);
     };
-    runners.release_all(&h);
     clean_stop = !h.failed;
     return if (h.failed) 1 else 0;
 }
@@ -957,6 +959,17 @@ pub fn push_line(h: *Host, ref: Ref, line: []const u8) void {
 /// One JSON-RPC message of a client. Only top-level members are read; params pass on as
 /// they came.
 pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
+    handle_request(h, ref, line, .allowed);
+}
+
+const LaunchAccess = enum { allowed, failed };
+
+/// Replay the backlog without trying the failed launch again.
+pub fn handle_after_failed_launch(h: *Host, ref: Ref, line: []const u8) void {
+    handle_request(h, ref, line, .failed);
+}
+
+fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) void {
     _ = h.arena.reset(.retain_capacity);
     const entry = h.client(ref) orelse return;
     var list_buffer: [TOP_MEMBERS_MAX]Member = undefined;
@@ -1100,16 +1113,21 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         .@"session/subscribe" => return work.subscribe(h, ref, session, id, params, known),
         else => {},
     };
-    const slot = runner_for_request(h, session, params, known) orelse {
-        reply_error(h, ref, id, .not_found, "no such session");
-        return;
+    if (launch == .failed) return reply_error(h, ref, id, .not_found, "no such session");
+    const live = runners.runner_of(h, session);
+    const project_index = if (live) |slot| h.runners[slot].project else project: {
+        break :project session_project(h, session, params, known) orelse
+            return reply_error(h, ref, id, .not_found, "no such session");
     };
-    const runner = &h.runners[slot];
-    if (index == .@"x-ymir/usage" and !usage_project_matches(h, runner.project, params, known)) {
-        reply_error(h, ref, id, .not_found, "no such session in this project");
-        return;
+    // Refuse a mismatched project before allocating a launch slot that we would not submit.
+    if (index == .@"x-ymir/usage" and !usage_project_matches(h, project_index, params, known)) {
+        return reply_error(h, ref, id, .not_found, "no such session in this project");
     }
-    if (!runner.ready) {
+    const slot = live orelse start: {
+        const reserved = runners.runner_for(h, project_index, session, null, "", .request);
+        break :start reserved orelse return reply_error(h, ref, id, .not_found, "no such session");
+    };
+    if (!h.runners[slot].ready) {
         runners.backlog_add(h, slot, ref, line);
         runners.submit_launches(h);
         return;
@@ -1473,13 +1491,6 @@ fn usage_project_matches(h: *Host, project_index: u32, params: []const Member, k
         return std.mem.eql(u8, hint, h.projects.items[project_index].id);
     }
     return true;
-}
-
-/// The runner of a session that one of the host's projects holds: the live one, else a new one.
-fn runner_for_request(h: *Host, session: []const u8, params: []const Member, known: ?u32) ?u32 {
-    if (runners.runner_of(h, session)) |slot| return slot;
-    const index = session_project(h, session, params, known) orelse return null;
-    return runners.runner_for(h, index, session, null, "", .request);
 }
 
 /// params.cwd when it is a folder below root: the session's working folder; empty: the root.
@@ -1865,7 +1876,7 @@ test "workspace trust: the create guard: forbidden for a client that may not gra
     defer workers.stop(&h);
     defer pool.deinit();
     defer if (starter.peer != FD_NONE) fd_module.close(starter.peer);
-    defer runners.release_all(&h);
+    defer runners.release_owned(&h);
     try add_project(&h, "p", root);
     const text = try arena.print(
         "{{\"project\":\"p\",\"settings\":{{\"x-ymir/invocation-trust-root\":\"{s}\"}}}}",

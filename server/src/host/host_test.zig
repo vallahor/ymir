@@ -184,15 +184,27 @@ fn seconds(count: i64) std.Io.Timeout {
 // no reference test: grep -Ei 'concurrent.*launch|blocked.*start|start.*another client' src/host
 // The reference starts the child inline too (src/host/runner.odin:95-100).
 test "host: runner launch serves a second client before the starter returns" {
-    try launch_with_gate(false);
+    try launch_with_gate(.concurrent);
 }
 
 // reference: src/host/host.odin:419 (no reference test for a starter that returns no child).
 test "host: runner launch failure keeps the create error" {
-    try launch_with_gate(true);
+    try launch_with_gate(.failed_create);
 }
 
-fn launch_with_gate(fail: bool) !void {
+// no reference test: no queued start failure in src/host/runner.odin:90-119.
+test "host: runner launch failure preserves the queued close reply" {
+    try launch_with_gate(.failed_close);
+}
+
+// no reference test: no pending launch slot in src/host/runner.odin:90-119.
+test "host: rejected usage does not reserve a runner launch" {
+    try launch_with_gate(.rejected_usage);
+}
+
+const LaunchCase = enum { concurrent, failed_create, failed_close, rejected_usage };
+
+fn launch_with_gate(case: LaunchCase) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -204,7 +216,13 @@ fn launch_with_gate(fail: bool) !void {
     defer gpa.free(listen_dir);
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
-    var gate: LaunchGate = .{ .fail = fail };
+    if (case == .failed_close or case == .rejected_usage) {
+        const path = try session_module.db_path(gpa, root, SESSION);
+        defer gpa.free(path);
+        var writer = try session_module.Writer.open(gpa, io, path, SESSION, 1);
+        writer.close();
+    }
+    var gate: LaunchGate = .{ .fail = case == .failed_create or case == .failed_close };
     var ready: Ready = .{};
     var clock: SystemClock = .init(io);
     var code: u8 = 99;
@@ -217,6 +235,7 @@ fn launch_with_gate(fail: bool) !void {
         .ready = Ready.on_ready,
         .ready_context = &ready,
         .pool_threads = 1,
+        .provider_usage = case == .rejected_usage,
     }, &code });
     defer {
         gate.release.set(io);
@@ -236,11 +255,13 @@ fn launch_with_gate(fail: bool) !void {
     defer host.fd_module.close(first.fd);
     try first.send(initialize);
     _ = try first.expect("\"result\":");
-    try first.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n" ++
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/create\"," ++
+    try first.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n");
+    if (case == .rejected_usage) return rejected_usage(&first);
+    if (case == .failed_close) return failed_close(&first, &gate, initialize);
+    try first.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/create\"," ++
         "\"params\":{\"project\":\"p\"}}\n");
     try gate.entered.waitTimeout(io, seconds(5));
-    if (!fail) {
+    if (case == .concurrent) {
         var second: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
         defer host.fd_module.close(second.fd);
         try second.send(initialize);
@@ -256,7 +277,7 @@ fn launch_with_gate(fail: bool) !void {
         try testing.expect(std.mem.find(u8, try first.next(), "already initialized") != null);
     }
     gate.release.set(io);
-    if (fail) {
+    if (case == .failed_create) {
         try testing.expectEqualStrings(
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32603," ++
                 "\"message\":\"the session runner did not start\"," ++
@@ -267,6 +288,40 @@ fn launch_with_gate(fail: bool) !void {
         _ = try first.expect("\"id\":2,\"result\":{\"session\":");
         _ = try first.expect("\"id\":3,\"result\":");
     }
+}
+
+fn rejected_usage(client: *LineIn) !void {
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/usage\"," ++
+        "\"params\":{\"session\":\"" ++ SESSION ++ "\",\"project\":7}}\n");
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32008," ++
+            "\"message\":\"no such session in this project\",\"data\":{\"kind\":\"not_found\"}}}",
+        try client.next(),
+    );
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/unsubscribe\"," ++
+        "\"params\":{\"session\":\"" ++ SESSION ++ "\"}}\n");
+    const unsubscribed = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}";
+    try testing.expectEqualStrings(unsubscribed, try client.next());
+}
+
+fn failed_close(client: *LineIn, gate: *LaunchGate, initialize: []const u8) !void {
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/update\"," ++
+        "\"params\":{\"session\":\"" ++ SESSION ++ "\",\"title\":\"new\"}}\n");
+    try gate.entered.waitTimeout(testing.io, seconds(5));
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/close\"," ++
+        "\"params\":{\"session\":\"" ++ SESSION ++ "\",\"force\":true}}\n");
+    try client.send(initialize);
+    try testing.expect(std.mem.find(u8, try client.next(), "already initialized") != null);
+    gate.release.set(testing.io);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32008," ++
+            "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}",
+        try client.next(),
+    );
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"closed\":true}}",
+        try client.next(),
+    );
 }
 
 const ExitSource = enum { stub, child };

@@ -141,7 +141,7 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
         return failure_from_errno(errno_now());
     };
 
-    const pid = c.fork();
+    const pid = fd_module.fork();
     if (pid == 0) exec_in_child(
         path,
         argv,
@@ -252,7 +252,7 @@ fn start_with_stdio(
     limits: child_module.Limits,
 ) ?StartFailure {
     const report = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
-    const pid = c.fork();
+    const pid = fd_module.fork();
     if (pid == 0)
         exec_in_child(path, argv, envp, cwd, in_out, in_out, err_fd, fd3, report[1], limits);
     fd_module.close(report[1]);

@@ -385,10 +385,7 @@ fn finish_launch(h: *Host, slot: u32) void {
         if (started) {
             host.handle(h, item.client, item.line);
         } else {
-            var list_buffer: [host.MEMBERS_MAX]Member = undefined;
-            const list = members_module.members(item.line, &list_buffer) catch continue;
-            const id = members_module.find(list, "id") orelse continue;
-            host.reply_error(h, item.client, id.value, .not_found, "no such session");
+            host.handle_after_failed_launch(h, item.client, item.line);
         }
     }
 }
@@ -1511,10 +1508,10 @@ pub fn any_process(h: *Host) bool {
     return false;
 }
 
-/// Shutdown: every slot is freed; a process still running is killed and reaped.
-pub fn release_all(h: *Host) void {
+/// Shutdown kills and reaps owned processes. Launching slots still belong to the pool.
+pub fn release_owned(h: *Host) void {
     for (h.runners, 0..) |*entry, slot| {
-        if (entry.state == .free) continue;
+        if (entry.state == .free or entry.state == .launching) continue;
         if (entry.state == .live) gone(h, @intCast(slot), "the host stopped", false);
         if (entry.state == .free) continue;
         h.gpa.free(entry.pending_why);
@@ -1640,22 +1637,9 @@ pub const ProcessStarter = struct {
 
 /// A Unix socket pair: [0] the host's end (non-blocking, close-on-exec), [1] the child's.
 pub fn socket_pair() ?[2]Fd {
-    var pair: [2]Fd = undefined;
-    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return null;
-    fd_module.set_cloexec(pair[0]) catch {
-        fd_module.close(pair[0]);
-        fd_module.close(pair[1]);
-        return null;
-    };
-    // The child's end goes to the child as its stdio; a failure only lets it leak into
-    // other children started before this one closes it.
-    fd_module.set_cloexec(pair[1]) catch |err| std.log.warn(
-        "host: the child end of a socket pair is not close-on-exec: {t}",
-        .{err},
-    );
+    const pair = fd_module.stream_pair() catch return null;
     fd_module.set_nonblock(pair[0]) catch {
-        fd_module.close(pair[0]);
-        fd_module.close(pair[1]);
+        fd_module.close_pair(pair);
         return null;
     };
     if (builtin.os.tag.isDarwin()) {
