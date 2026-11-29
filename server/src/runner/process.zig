@@ -9294,7 +9294,8 @@ test "typed worker wait: the runner handles mail and sleeps until a named end" {
         .preparer = .{ .context = &runners, .begin_fn = WorkerProviderRunners.begin },
     });
     defer scheduler.deinit();
-    var row: WorkerRun = .{ .worktree = false, .model = "fake/m" };
+    var row: WorkerRun = .{ .worktree = false };
+    try row.set(gpa, "model", "fake/m");
     try row.set(gpa, "id", "yw_1");
     try row.set(gpa, "parent", "sup:s_1");
     try row.set(gpa, "task", "Wait for the reviewer.");
@@ -9374,9 +9375,15 @@ test "typed worker wait: the runner handles mail and sleeps until a named end" {
     try testing.expectEqualStrings("Handled the review mail.", end.text);
     const waiting = end.wait orelse return error.NoWorkerWait;
     try testing.expectEqual(.typed, waiting.kind);
+    // The active-tool line can precede admission of the wait ticket.
+    const finished_ms = rig.system_clock.clock().wall_ms();
     try testing.expect(waiting.until_ms >= clock.wall + 3_600_000);
-    try testing.expect(waiting.until_ms <= now + 3_600_000);
-    try scheduler.send(.{ .turn_ended = .{ .run = index, .end = .{ .wait = waiting } } });
+    try testing.expect(waiting.until_ms <= finished_ms + 3_600_000);
+    try scheduler.send(.{ .turn_ended = .{ .run = index, .end = .{ .wait = .{
+        .kind = waiting.kind,
+        .arg = waiting.arg,
+        .until_ms = waiting.until_ms,
+    } } } });
     try testing.expectEqual(.sleeping, scheduler.actor.get(index).state);
     try testing.expectEqual(waiting.until_ms, scheduler.actor.get(index).wait_until);
     try testing.expectEqual(2, fake_served(&provider, io));

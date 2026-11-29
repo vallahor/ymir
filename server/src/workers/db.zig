@@ -426,7 +426,9 @@ const MAIL_NAMED = "(CASE WHEN kind = 'child_end' THEN run ELSE sender END) " ++
 const MAIL_CLASS = "CASE WHEN priority = 'interrupt' THEN 0 WHEN (" ++ MAIL_NAMED ++
     ") AND kind IN ('message','urgent','steer','call','reply','finding','child_end') THEN 0 " ++
     "WHEN priority = 'first' OR kind = 'child_end' THEN 1 ELSE 2 END";
-const MAIL_ORDER_SQL = " ORDER BY " ++ MAIL_CLASS ++ ", urgent DESC, id";
+// Only a typed wait changes delivery order. Ordinary inbox reads keep their old order.
+const MAIL_ORDER_SQL = " ORDER BY CASE WHEN ?3 = '' THEN 0 ELSE (" ++ MAIL_CLASS ++
+    ") END, urgent DESC, id";
 const MAIL_HOLD_MATCH = " AND (?4 = 0 OR kind != 'child_end' OR NOT (" ++ MAIL_NAMED ++ "))";
 const ORACLE_ORDER_SQL = " ORDER BY CASE priority WHEN 'interrupt' THEN 0 " ++
     "WHEN 'first' THEN 1 ELSE 2 END, urgent DESC, id";
@@ -1884,7 +1886,9 @@ test "typed worker wait: delivery promotes an unrelated end to first class" {
         .recipient = "yw_p",
         .child_end = .{ .run = "yw_b", .status = .pass, .exit = 0 },
     }, 2);
-    const inbox = try mail_take(db, gpa, "yw_p", 2);
+    const inbox = try mail_take_ordered(db, gpa, "yw_p", 2, .{
+        .targets_json = "{\"targets\":[\"yw_c\"]}",
+    });
     defer Mail.free_all(gpa, inbox);
     try std.testing.expectEqual(2, inbox.len);
     try std.testing.expectEqual(ended, inbox[0].id);
