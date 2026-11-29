@@ -491,6 +491,20 @@ test "ledger guide: refused calls keep the changed phase" {
 }
 
 // reference: src/agent_core/codemode_test.odin:44
+// Python case: inline_code_policy.odin:16,245 at a0301b53d.
+const EXPECTED_INLINE_PYTHON_REFUSAL =
+    "Blocked by the agent productivity policy: recognized inline Python (-c). Nothing in " ++
+    "this command ran: send its other parts again without the inline code. Do not " ++
+    "improvise Python, Ruby, Perl, Node, PHP, Lua, Deno, Bun or R inline or through stdin. " ++
+    "Use plain sh for simple commands and native tools or codemode (Lua) with its exposed " ++
+    "tools for anything more, e.g. local v=read_json(\"f.json\"), or for v in " ++
+    "jsonl(\"f.jsonl\") do ... end, or re.gsub(s,[=[\\d+]=],\"N\") and fmt(\"%-8s " ++
+    "%5.1f\",name,x). A new script file written to get around this refusal is the same " ++
+    "improvisation. Existing project scripts and module toolchains remain allowed, and so " ++
+    "is inline code in the project's own language (a pyproject.toml, setup.py, " ++
+    "package.json, Gemfile or composer.json at its root says which). If a capability is " ++
+    "missing, explain it.";
+
 test "ledger native refusals: direct and computed Lua calls agree" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const policy_check = @import("../policy/check.zig");
@@ -499,14 +513,28 @@ test "ledger native refusals: direct and computed Lua calls agree" {
         command: []const u8,
         mode: @import("../policy/layers.zig").Mode,
         layer: @import("../policy/action.zig").Layer,
+        expected: []const u8,
     }{
-        .{ .command = "sudo false; printf ran > marker", .mode = .full, .layer = .floor },
+        .{
+            .command = "sudo false; printf ran > marker",
+            .mode = .full,
+            .layer = .floor,
+            // agent_core.odin:2441 and locks.odin:109 at a0301b53d.
+            .expected = "Blocked by a hard lock: sudo",
+        },
         .{
             .command = "python3 -c 'open(\"marker\",\"w\")'",
             .mode = .full,
             .layer = .inline_code,
+            .expected = EXPECTED_INLINE_PYTHON_REFUSAL,
         },
-        .{ .command = "printf ran > marker", .mode = .read_only, .layer = .mode },
+        .{
+            .command = "printf ran > marker",
+            .mode = .read_only,
+            .layer = .mode,
+            // agent_core.odin:2480 at a0301b53d.
+            .expected = "Blocked by ymir's read-only mode (the user did not allow it).",
+        },
     };
     for (cases) |case| {
         var project: GuideProject = undefined;
@@ -534,7 +562,7 @@ test "ledger native refusals: direct and computed Lua calls agree" {
         try testing.expectEqual(.deny, verdict.decision);
         try testing.expectEqual(case.layer, verdict.verdict.layer);
         if (case.layer == .floor) try testing.expectEqualStrings("sudo", verdict.verdict.lock);
-        try testing.expect(verdict.text.len > 0);
+        try testing.expectEqualStrings(case.expected, verdict.text);
 
         var code: std.Io.Writer.Allocating = .init(arena);
         try code.writer.writeAll("tools.bash(json.decode(");
@@ -565,7 +593,7 @@ test "ledger native refusals: direct and computed Lua calls agree" {
             const result = try guide_result(native, id);
             errdefer std.debug.print("{s}, {s}:\n{s}\n", .{ case.command, id, result.parts[0].text });
             try testing.expect(result.is_error);
-            try testing.expect(std.mem.find(u8, result.parts[0].text, verdict.text) != null);
+            try testing.expect(std.mem.find(u8, result.parts[0].text, case.expected) != null);
             try testing.expectError(error.FileNotFound, dir.access(testing.io, "repo/marker", .{}));
         }
         try receiver.finish();
