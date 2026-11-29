@@ -1915,6 +1915,35 @@ const GrantHost = struct {
     }
 };
 
+// no reference test: host initialize tests have no client build or wire fields.
+test "wire: clients can list sessions without matching fingerprints" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var grant: GrantHost = undefined;
+    try grant.start(arena);
+    defer grant.stop();
+    const list_params = try arena.print("{{\"project\":\"{s}\"}}", .{grant.project});
+
+    const init_params = [_][]const u8{
+        "{\"protocol_version\":1,\"client_info\":{\"name\":\"client\",\"version\":\"0.1\"}}",
+        "{\"protocol_version\":1,\"client_info\":{\"name\":\"client\",\"version\":\"0.1\"}," ++
+            "\"build\":\"other-build\",\"wire\":\"0000000000000000\"}",
+    };
+    for (init_params) |init| {
+        var client: LineIn = .{ .fd = try unix_socket.connect(grant.socket_path) };
+        defer host.fd_module.close(client.fd);
+        var line: [1024]u8 = undefined;
+        _ = try result_of(try send_request(&client, &line, 1, "initialize", init));
+        try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+        try testing.expectEqualStrings(
+            "{}",
+            try result_of(try send_request(&client, &line, 2, "project/sessions", list_params)),
+        );
+    }
+}
+
 test "workspace trust: a granted session ends with its creating connection; a reopen is untrusted" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var storage: std.heap.ArenaAllocator = .init(testing.allocator);

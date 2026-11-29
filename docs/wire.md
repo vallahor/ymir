@@ -79,9 +79,12 @@ The reply:
 | `capabilities` | `methods` (the methods someone serves), `events` (empty today), `limits.message_bytes` (4194304), `limits.queue` (64) |
 | `host` | `id` (`h_` and 16 hex digits, new per start), `projects` (`{id, name, root}` per known project) |
 
-A client compares `server_info.wire` with the wire id it was built for (see
-[The schema file and the wire id](#the-schema-file-and-the-wire-id)). Another value means another wire: the client
-tells the user that the host is stale. `server_info.build` names the binary.
+The host reports `server_info.wire` and `server_info.build` but does not require or compare
+client fingerprints. A client can use standard methods after the handshake even if it sends no
+fingerprint or sends a different one. A client built for a specific wire can compare
+`server_info.wire` with its own id and refuse a mismatch (see
+[The schema file and the wire id](#the-schema-file-and-the-wire-id)). `server_info.build` names
+the binary.
 
 ## Methods
 
