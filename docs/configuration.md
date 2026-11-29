@@ -15,8 +15,8 @@ A setting comes from the most specific layer that sets it, in this order (the la
 2. **global**: `~/.ymir/settings.json`. On Windows: `%USERPROFILE%\.ymir\settings.json`. With
    `--state DIR` or `YMIR_STATE_DIR`: `DIR/settings.json`.
 3. **project shared**: `<root>/.ymir/settings.json`, committed with the repository. It only
-   narrows security: `mode`, `sandbox_net` and `sandbox_bash` apply only when they are not wider
-   than the layers below, `sandbox` applies only as `"on"`, and `policy` keeps only its deny and
+   narrows security: `mode`, `sandbox_level`, `sandbox_net` and `sandbox_bash` apply only when
+   they are not wider than the layers below, `sandbox` applies only as `"on"`, and `policy` keeps only its deny and
    ask rules. It may not set `env`, `secrets`, `secret_grants`, `policy_grants` or `roots_file`.
    Its `net_allow` adds only the hosts that the user accepted when they trusted the working tree.
    In a working tree that is not trusted, it gives only `mode`, the sandbox keys and `policy`.
@@ -94,6 +94,7 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `tools_mode` | one of "all", "codemode" | `"codemode"` | global, project shared, project local, session | The tools the provider gets: all sends every tool and codemode, codemode sends codemode alone. The environment variable YMIR_TOOLS overrides it. |
 | `tools_mode_models` | an object of "provider/id" to "all" or "codemode" | none | global, project shared, project local, session | A model's own tools mode, over tools_mode. A layer replaces the object of the layers below whole. |
 | `sandbox` | one of "on", "off" | `"on"` | global, project shared, project local, session | The OS sandbox around the agent's shells, in every mode. The shared project file may only set it to on. |
+| `sandbox_level` | one of "off", "floor_state", "floor_secrets", "floor_startup", "open", "standard", "guarded", "locked" | `"standard"` | global, project shared, project local, session | How strict the sandbox is, from the least strict: off (no lock, the floor too), floor_state, floor_secrets and floor_startup (the floor locks one by one), open (the whole floor; writes and network open), standard, guarded (writes in the project only, no tool caches, the network at most the allowlist, a short environment), locked (writes in the scratch folder only, no network). sandbox off turns off the OS sandbox only. The shared project file may only make it stricter. |
 | `sandbox_net` | one of "off", "localhost", "allowlist", "on" | `"allowlist"` | global, project shared, project local, session | The network of sandboxed shells: off, localhost only, the hosts of net_allow, or open. The shared project file may only narrow it (off < localhost < allowlist < on). |
 | `net_allow` | an array of "host" or "host:port" strings | none | global, project shared, project local | The hosts sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches every subdomain; no port means ports 80 and 443; :* means every port. The shared project file adds hosts only in a trusted working tree, and only those the user accepted with the trust. |
 | `sandbox_bash` | one of "ask", "read", "all" | `"all"` | global, project shared, project local, session | In ask mode, which sandboxed bash calls run without a card: none, read-only commands, or all. The shared project file may only narrow it (ask < read < all). |

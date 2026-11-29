@@ -3651,8 +3651,15 @@ const SessionTools = struct {
             ) catch continue;
             try session_tools.allowlist.add_texts(gpa, texts);
         }
+        // The level is read once here; only the OS sandbox's off holds live (the switch).
+        const level = settings_layers.sandbox_level_of(arena, inputs.stack) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.UnknownLevel => sandbox_level.Level.default,
+            };
+        const shape = level.shape();
         const net_setting = try settings_layers.merge(arena, inputs.stack, "sandbox_net");
-        const mode = net_mode_of(net_setting);
+        const mode = Profile.level_net(shape.net, net_mode_of(net_setting));
         session_tools.net_mode = mode;
         session_tools.proxy_on = false;
         if (mode == .allowlist) {
@@ -3680,7 +3687,9 @@ const SessionTools = struct {
             try paths.tool_path(arena, base, inputs.policy.roots.home, global_file);
         session_tools.protected_roots = roots_paths ++ [2][]const u8{ roots_folder, fallback };
         const protected = &session_tools.protected_roots;
-        const socket = if (inputs.runner_env) |env| env.get("SSH_AUTH_SOCK") orelse "" else "";
+        // The ssh agent signs as the user: a secret, so the secrets lock of the floor keeps it.
+        const agent_env = if (level.floor().contains(.secrets)) inputs.runner_env else null;
+        const socket = if (agent_env) |env| env.get("SSH_AUTH_SOCK") orelse "" else "";
         const sockets: []const []const u8 = if (socket.len == 0) &.{} else &.{
             if (std.fs.path.isAbsolute(socket)) socket else try std.fs.path.join(arena, &.{
                 try std.process.currentPathAlloc(io, arena), socket,
@@ -3691,8 +3700,19 @@ const SessionTools = struct {
             std.log.warn("sandbox: the scratch folder was not made: {t}", .{err});
         };
         const trees = try Profile.session_trees(arena, io, inputs.root, inputs.scratch);
+        const scratch_list = [_][]const u8{inputs.scratch};
+        const scratch_only = scratch_list[0..if (inputs.scratch.len == 0) 0 else 1];
         const profile = try Profile.build(arena, io, .{
-            .write = trees.write,
+            .write = switch (shape.writes) {
+                .anywhere, .standard, .project => trees.write,
+                .scratch => scratch_only,
+            },
+            .writes_open = shape.writes == .anywhere,
+            .caches = shape.caches,
+            .env_allow = switch (shape.env) {
+                .whole => null,
+                .allowlist => &sandbox_level.ENV_ALLOW,
+            },
             .rules = trees.rules,
             .read_only_files = protected,
             .sockets_deny = sockets,
@@ -3705,18 +3725,16 @@ const SessionTools = struct {
                 .socks_port = if (session_tools.proxy_on) session_tools.proxy.socks_port else 0,
             },
         });
-        const sandbox = (try settings_layers.merge(
-            arena,
-            inputs.stack,
-            "sandbox",
-        )).value orelse "\"on\"";
         session_tools.profiles = .{profile};
         const setting: SandboxSetting = .{
             .gpa = gpa,
             .io = io,
             .files = inputs.settings_files,
             .stamps = inputs.stamps,
-            .on_now = guard_module.sandbox_on(sandbox),
+            .level_now = sandbox_level.of_switch(
+                level,
+                (try settings_layers.merge(arena, inputs.stack, "sandbox")).value,
+            ),
             .tree_trusted = .init(inputs.tree_trusted),
             .read_trusted = inputs.tree_trusted,
         };
@@ -3758,7 +3776,8 @@ const SessionTools = struct {
             .bash = inputs.bash,
             .shell_kind = inputs.shell_kind,
             .secret_set = &session_tools.secret_set,
-            .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
+            .allow_inherited_sandbox = level == .standard and
+                net_setting.from == .default and !has_net_allow and
                 inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
                 roots_file.len == 0 and !has_roots_file(io, protected),
         }, setting);
@@ -3892,6 +3911,7 @@ const SessionTools = struct {
 };
 
 const SandboxSetting = @import("../sandbox/admission.zig").Setting;
+const sandbox_level = @import("../sandbox/level.zig");
 
 /// The trust that the settings readers of the shells' sandbox switch and of the secrets pass.
 /// They read no `net_allow`, so a trusted tree accepts no hosts here; the shared file narrows
@@ -6378,7 +6398,7 @@ test "runner process: the sandbox switch reads the settings files again after ea
         .io = io,
         .files = .{ .session = try std.fs.path.join(arena, &.{ base, "settings.json" }) },
         .stamps = .initFill(.{}),
-        .on_now = true,
+        .level_now = .standard,
         .tree_trusted = .init(true),
         .read_trusted = true,
     };
@@ -6407,7 +6427,7 @@ test "runner process: the sandbox switch of an untrusted tree skips the local fi
         .io = io,
         .files = .{ .local = try std.fs.path.join(arena, &.{ base, "local.json" }) },
         .stamps = .initFill(.{}),
-        .on_now = true,
+        .level_now = .standard,
         .tree_trusted = .init(false),
         .read_trusted = false,
     };
@@ -8260,7 +8280,7 @@ const CoordinationRig = struct {
         var checks = checks_config.Config{};
         if (bodies != null) {
             // This fixture executes only stock commands in its private tree.
-            session_tools.harness.admission.setting.?.on_now = false;
+            session_tools.harness.admission.setting.?.level_now = .off;
             const path = try std.fs.path.join(arena, &.{ rig.root, ".ymir", "checks.json" });
             const check_files = try arena.dupe([]const u8, &.{path});
             checks = (try checks_config.load(arena, io, check_files)).config;
@@ -13836,7 +13856,7 @@ test "runner process: the trust feed loads the tree's instructions, project chec
         .io = io,
         .files = .{},
         .stamps = .initFill(.{}),
-        .on_now = true,
+        .level_now = .standard,
         .tree_trusted = .init(false),
         .read_trusted = false,
     };
@@ -14039,7 +14059,7 @@ test "runner process: the trust feed resolves the launch tree again and loads on
         .io = io,
         .files = .{},
         .stamps = .initFill(.{}),
-        .on_now = true,
+        .level_now = .standard,
         .tree_trusted = .init(false),
         .read_trusted = false,
     };

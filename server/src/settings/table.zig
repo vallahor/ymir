@@ -4,6 +4,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Mode = @import("../policy/layers.zig").Mode;
+const sandbox_level = @import("../sandbox/level.zig");
 
 /// The settings layers, lowest first: a later layer overrides an earlier one.
 pub const Layer = enum(u8) {
@@ -209,6 +210,7 @@ pub const Key = enum(u8) {
     tools_mode,
     tools_mode_models,
     sandbox,
+    sandbox_level,
     sandbox_net,
     net_allow,
     sandbox_bash,
@@ -301,6 +303,19 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .layers = ALL,
             .effect = "The OS sandbox around the agent's shells, in every mode. The shared " ++
                 "project file may only set it to on.",
+        },
+        .sandbox_level = .{
+            .kind = .choice,
+            .choices = &sandbox_level.WORDS,
+            .default = "\"standard\"",
+            .layers = ALL,
+            .effect = "How strict the sandbox is, from the least strict: off (no lock, the " ++
+                "floor too), floor_state, floor_secrets and floor_startup (the floor locks one " ++
+                "by one), open (the whole floor; writes and network open), standard, guarded " ++
+                "(writes in the project only, no tool caches, the network at most the " ++
+                "allowlist, a short environment), locked (writes in the scratch folder only, " ++
+                "no network). sandbox off turns off the OS sandbox only. The shared project " ++
+                "file may only make it stricter.",
         },
         .sandbox_net = .{
             .kind = .choice,

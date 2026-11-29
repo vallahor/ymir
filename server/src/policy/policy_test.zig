@@ -6,6 +6,7 @@ const testing = std.testing;
 const policy_module = @import("root.zig");
 const Policy = policy_module.Policy;
 const Roots = policy_module.Roots;
+const Level = @import("../sandbox/level.zig").Level;
 
 const roots: Roots = .{ .home = "/h", .project = "/p", .workspace = "/p", .tmp = "/t" };
 
@@ -481,6 +482,78 @@ test "deny paths and floor paths" {
     defer arena.deinit();
     const floor = try policy_module.floor_paths(arena.allocator(), roots);
     try testing.expect(floor.len > 4);
+}
+
+// no reference test: `git grep -n -i "sandbox_level\|@startup" a0301b53d` finds nothing; the
+// floor groups and their order are the design's floor (yw_51781fd2610c5531/design.md, 4.2)
+// with the user's slider ruling (docs/lessons/decisions/, the "sandbox levels" lesson).
+test "policy floor: each sandbox level keeps its floor locks, in full mode too" {
+    var policy = try load(&.{});
+    defer policy.deinit();
+    policy.mode = .full;
+    const Case = struct {
+        level: Level,
+        kind: policy_module.Kind,
+        target: []const u8,
+        denied: bool,
+    };
+    const cases = [_]Case{
+        .{ .level = .standard, .kind = .file_write, .target = "/h/.zshrc", .denied = true },
+        .{ .level = .open, .kind = .file_write, .target = "/h/.bashrc", .denied = true },
+        .{ .level = .floor_startup, .kind = .file_write, .target = "/h/.zshrc", .denied = true },
+        .{ .level = .floor_startup, .kind = .exec, .target = "sudo ls", .denied = false },
+        .{ .level = .open, .kind = .exec, .target = "sudo ls", .denied = true },
+        .{ .level = .floor_secrets, .kind = .file_write, .target = "/h/.zshrc", .denied = false },
+        .{ .level = .floor_secrets, .kind = .file_read, .target = "/h/.ssh/id", .denied = true },
+        .{ .level = .floor_state, .kind = .file_read, .target = "/h/.ssh/id", .denied = false },
+        .{
+            .level = .floor_state,
+            .kind = .file_write,
+            .target = "/p/.ymir/settings.json",
+            .denied = true,
+        },
+        .{
+            .level = .off,
+            .kind = .file_write,
+            .target = "/p/.ymir/settings.json",
+            .denied = false,
+        },
+        .{ .level = .off, .kind = .file_read, .target = "/h/.ssh/id", .denied = false },
+        .{ .level = .off, .kind = .exec, .target = "sudo ls", .denied = false },
+        .{ .level = .locked, .kind = .file_write, .target = "/h/.zshrc", .denied = true },
+    };
+    for (cases) |case| {
+        policy.floor_locks = case.level.floor();
+        const verdict = decide(&policy, case.kind, case.target);
+        const want: policy_module.Decision = if (case.denied) .deny else .allow;
+        testing.expectEqual(want, verdict.decision) catch |err| {
+            std.debug.print("level {t}: {t} {s}\n", .{ case.level, case.kind, case.target });
+            return err;
+        };
+    }
+    policy.floor_locks = Level.standard.floor();
+    const startup = decide(&policy, .file_write, "/h/.config/fish/config.fish");
+    try testing.expectEqual(policy_module.Layer.floor, startup.layer);
+    try testing.expectEqualStrings("deny file.write @startup", startup.rule);
+    try testing.expectEqualStrings("login and startup files run code at the user's next " ++
+        "login; only the user changes them", startup.why);
+}
+
+test "policy floor: sandbox level off lowers no floor path to the OS sandbox" {
+    var policy = try load(&.{});
+    defer policy.deinit();
+    var out: std.ArrayList(policy_module.DenyPath) = .empty;
+    defer out.deinit(testing.allocator);
+    try policy.deny_paths(testing.allocator, .file_write, &out);
+    var startup = false;
+    for (out.items) |entry| {
+        if (std.mem.eql(u8, entry.glob, "/h/.zshrc")) startup = true;
+    }
+    try testing.expect(startup);
+    policy.floor_locks = Level.off.floor();
+    out.clearRetainingCapacity();
+    try policy.deny_paths(testing.allocator, .file_write, &out);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
 }
 
 test "policy load has no leak when memory runs out" {

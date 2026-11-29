@@ -13,6 +13,7 @@ const Program = @import("bash.zig").Program;
 const Document = @import("../wire/document.zig");
 const Index = @import("../wire/document.zig").Index;
 const languages = @import("../settings/languages.zig");
+const sandbox_level = @import("../sandbox/level.zig");
 
 pub const Kind = action.Kind;
 pub const Action = action.Action;
@@ -96,7 +97,7 @@ pub const DenyPath = struct {
 };
 
 /// The named sets of the floor.
-pub const FloorSet = enum { ymir_state, secrets };
+pub const FloorSet = enum { ymir_state, secrets, startup };
 
 pub const FloorPath = struct {
     set: FloorSet,
@@ -149,6 +150,9 @@ pub const Policy = struct {
     sandbox_bash: SandboxBash = .all,
     /// The `sandbox_net` setting in force.
     sandbox_net: SandboxNet = .allowlist,
+    /// The floor locks of the `sandbox_level` in force: a floor rule of another lock does not
+    /// decide and is not lowered to the OS sandbox.
+    floor_locks: sandbox_level.FloorLocks = .full,
 
     /// Reads the policy of each layer. `layers_json[i]` is the `policy` JSON text of
     /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, worker
@@ -308,6 +312,7 @@ pub const Policy = struct {
         var index = range.start;
         while (index < range.start + range.count) : (index += 1) {
             const rule = &policy.rules[index];
+            if (!policy.floor_kept(rule)) continue;
             if (!rules.rule_match(rule, policy.globs, policy.words, subject)) continue;
             if (best) |at| {
                 const current = &policy.rules[at];
@@ -404,6 +409,14 @@ pub const Policy = struct {
         }
     }
 
+    /// False for a floor rule whose lock the sandbox level took away. A floor rule's
+    /// `source_position` is its index in `FLOOR`.
+    fn floor_kept(policy: *const Policy, rule: *const Rule) bool {
+        if (rule.layer != .floor) return true;
+        assert(rule.source_position < FLOOR.len);
+        return policy.floor_locks.contains(FLOOR[rule.source_position].group);
+    }
+
     /// The paths that `kind` may not touch, from the floor and every deny rule of a layer
     /// (the narrow ones too). The sandbox lowers the literal ones; the code check keeps the
     /// rest. The globs are views into the policy.
@@ -416,6 +429,7 @@ pub const Policy = struct {
         assert(action.is_file(kind));
         for (policy.rules) |*rule| {
             if (rule.kind != kind or rule.decision != .deny) continue;
+            if (!policy.floor_kept(rule)) continue;
             for (policy.globs[rule.glob_start..][0..rule.glob_count]) |glob| {
                 try out.append(gpa, .{ .glob = glob.text, .layer = rule.layer, .rule = rule.text });
             }
@@ -643,8 +657,27 @@ pub fn is_absolute(path: []const u8) bool {
         (path[2] == '/' or path[2] == '\\');
 }
 
-/// The globs of `@ymir_state` and `@secrets` under `roots`, in `arena`. A set whose root is
-/// empty gives no glob.
+/// The home's login and startup files (`@startup`): each runs code at the user's next login
+/// or git call, and no normal task writes one.
+const STARTUP_FILES = [_][]const u8{
+    "/.bashrc",
+    "/.bash_profile",
+    "/.bash_login",
+    "/.profile",
+    "/.zshrc",
+    "/.zshenv",
+    "/.zprofile",
+    "/.zlogin",
+    "/.config/fish/**",
+    "/.gitconfig",
+    "/.config/git/**",
+    "/Library/LaunchAgents/**",
+    "/.config/systemd/user/**",
+    "/.config/autostart/**",
+};
+
+/// The globs of `@ymir_state`, `@secrets` and `@startup` under `roots`, in `arena`. A set
+/// whose root is empty gives no glob.
 pub fn floor_paths(
     arena: std.mem.Allocator,
     roots: Roots,
@@ -697,6 +730,12 @@ pub fn floor_paths(
                 .{ .set = .secrets, .glob = try std.mem.concat(arena, u8, &.{ home, suffix }) },
             );
         }
+        for (STARTUP_FILES) |suffix| {
+            try out.append(
+                arena,
+                .{ .set = .startup, .glob = try std.mem.concat(arena, u8, &.{ home, suffix }) },
+            );
+        }
     }
     return out.items;
 }
@@ -704,26 +743,54 @@ pub fn floor_paths(
 /// `lock`: a hard lock; its deny text is "Blocked by a hard lock: <lock>", the text the model
 /// knows for it. The audit row keeps the floor layer and the rule.
 const FloorRule = struct {
+    /// The floor lock the rule belongs to: the sandbox level keeps or drops it.
+    group: sandbox_level.FloorLock,
     decision: Decision = .deny,
     text: []const u8,
     why: []const u8,
     lock: []const u8 = "",
 };
 
-/// The floor: nobody removes it, and `full` mode keeps it.
+/// The floor: `full` mode keeps it; only the user's `sandbox_level` takes a lock of it away.
 const FLOOR = [_]FloorRule{
     .{
+        .group = .ymir_state,
         .text = "file.write @ymir_state",
         .why = "ymir's own state (databases, settings, policy files) is written only by ymir",
     },
-    .{ .text = "file.read @secrets", .why = "credentials stay out of the agent's reach" },
-    .{ .text = "file.write @secrets", .why = "credentials stay out of the agent's reach" },
-    .{ .text = "secret *", .why = "credentials stay out of the agent's reach" },
-    .{ .text = "signal ymir", .why = "the agent does not stop ymir itself" },
-    .{ .text = "exec sudo|doas *", .why = "no command runs as another user", .lock = "sudo" },
-    .{ .text = "exec dd *", .why = "dd writes raw devices", .lock = "dd" },
-    .{ .text = "exec mkfs* *", .why = "mkfs erases a file system", .lock = "mkfs" },
     .{
+        .group = .secrets,
+        .text = "file.read @secrets",
+        .why = "credentials stay out of the agent's reach",
+    },
+    .{
+        .group = .secrets,
+        .text = "file.write @secrets",
+        .why = "credentials stay out of the agent's reach",
+    },
+    .{ .group = .secrets, .text = "secret *", .why = "credentials stay out of the agent's reach" },
+    .{
+        .group = .startup,
+        .text = "file.write @startup",
+        .why = "login and startup files run code at the user's next login; only the user " ++
+            "changes them",
+    },
+    .{ .group = .ymir_state, .text = "signal ymir", .why = "the agent does not stop ymir itself" },
+    .{
+        .group = .commands,
+        .text = "exec sudo|doas *",
+        .why = "no command runs as another user",
+        .lock = "sudo",
+    },
+    .{ .group = .commands, .text = "exec dd *", .why = "dd writes raw devices", .lock = "dd" },
+    .{
+        .group = .commands,
+        .text = "exec mkfs* *",
+        .why = "mkfs erases a file system",
+        .lock = "mkfs",
+    },
+    .{
+        .group = .secrets,
         .text = "exec security find-*-password|dump-keychain *",
         .why = "the keychain stays out of the agent's reach",
         .lock = "reads the keychain (security find-*-password)",

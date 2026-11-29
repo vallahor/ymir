@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const paths = @import("../platform/paths.zig");
 const process = @import("../process/root.zig");
 const bash = @import("../policy/bash.zig");
+const level = @import("level.zig");
 
 /// The writable trees: the workspace, the session's temp folder, the shared temp folders
 /// and the tool caches.
@@ -44,6 +45,9 @@ net: Net = .{},
 limits: Limits = .{},
 /// The environment keys the process gets; null: every key the caller passes.
 env_allow: ?[]const []const u8 = null,
+/// Every path is writable but the rules and denials (sandbox levels `open` and the floor
+/// steps); false: only the write roots and own trees.
+writes_open: bool = false,
 
 const LaunchSource = struct {
     io: std.Io,
@@ -188,13 +192,14 @@ pub fn key(profile: *const Profile) u64 {
     hasher.update(std.mem.asBytes(&profile.limits.processes));
     hasher.update(std.mem.asBytes(&profile.limits.memory_bytes));
     if (profile.env_allow) |keys| hash_list(&hasher, keys) else hasher.update("*");
+    hasher.update(&.{@intFromBool(profile.writes_open)});
     return hasher.final();
 }
 
 /// True when `path` is in a write root (or an own tree) and no later read-only rule or
 /// denial takes it back.
 pub fn writable(profile: *const Profile, path: []const u8) bool {
-    var result = false;
+    var result = profile.writes_open;
     for (profile.write_roots) |root| {
         if (in_tree(path, root)) result = true;
     }
@@ -277,7 +282,21 @@ pub const Inputs = struct {
     net: Net = .{},
     limits: Limits = .{},
     env_allow: ?[]const []const u8 = null,
+    /// See `Profile.writes_open`.
+    writes_open: bool = false,
+    /// The home's tool caches (`CACHE_TREES`) are write roots.
+    caches: bool = true,
 };
+
+/// The network mode of a sandbox level's cap over the `sandbox_net` setting.
+pub fn level_net(cap: level.NetCap, setting: NetMode) NetMode {
+    return switch (cap) {
+        .open => .on,
+        .setting => setting,
+        .allowlist_most => if (setting == .on) .allowlist else setting,
+        .closed => .off,
+    };
+}
 
 /// Home-relative trees that development tools write their caches to.
 pub const CACHE_TREES = [_][]const u8{ ".cache", "Library/Caches", ".npm", ".cargo", "go/pkg" };
@@ -332,7 +351,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     var home: []const u8 = "";
     if (inputs.home.len > 0) {
         home = try grant_path(arena, io, inputs.home) orelse "";
-        if (home.len > 0) {
+        if (home.len > 0 and inputs.caches) {
             for (CACHE_TREES) |tree| {
                 const path = try std.fs.path.join(arena, &.{ home, tree });
                 if (!exists(io, path)) continue;
@@ -435,6 +454,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         .net = inputs.net,
         .limits = inputs.limits,
         .env_allow = inputs.env_allow,
+        .writes_open = inputs.writes_open,
     };
     profile.set_own(own.items, try copy_names(arena, own_names.items));
     assert(profile.write_roots.len <= LIST_MAX);
@@ -1234,6 +1254,29 @@ test "sandbox profile: session trees make a missing git hooks folder and keep it
         try testing.expectEqualStrings(git, last.path);
         try testing.expect(!last.write);
     }
+}
+
+// no reference test: `git grep -n -i "sandbox_level\|writes_open" a0301b53d` finds nothing; the
+// rows are the network column of the level table (yw_51781fd2610c5531/design.md, 4.1).
+test "sandbox profile: a level's network cap over sandbox_net" {
+    try testing.expectEqual(NetMode.on, level_net(.open, .off));
+    try testing.expectEqual(NetMode.localhost, level_net(.setting, .localhost));
+    try testing.expectEqual(NetMode.allowlist, level_net(.allowlist_most, .on));
+    try testing.expectEqual(NetMode.off, level_net(.allowlist_most, .off));
+    try testing.expectEqual(NetMode.off, level_net(.closed, .on));
+}
+
+test "sandbox profile: open writes go everywhere but the rules and denials" {
+    const profile: Profile = .{
+        .writes_open = true,
+        .write_rules = &.{.{ .path = "/p/.git/hooks", .write = false }},
+        .deny = &.{.{ .path = "/h/.zshrc", .read = false, .why = "" }},
+    };
+    try testing.expect(profile.writable("/h/x"));
+    try testing.expect(!profile.writable("/p/.git/hooks/pre-commit"));
+    try testing.expect(!profile.writable("/h/.zshrc"));
+    const closed: Profile = .{};
+    try testing.expect(profile.key() != closed.key());
 }
 
 test "sandbox profile: the key tells profiles apart" {

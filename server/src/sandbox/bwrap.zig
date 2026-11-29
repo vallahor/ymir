@@ -73,6 +73,8 @@ pub fn wrap(
 ) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     try out.appendSlice(arena, &BASE);
+    // Open writes: the root is bound read-write; the read-only rules below still hold.
+    if (profile.writes_open) out.items[1] = "--bind";
     for (profile.write_roots) |root| try bind(arena, &out, probe, "--bind", root);
     for (profile.own) |tree| try bind(arena, &out, probe, "--bind", tree);
     for (profile.mount_guards) |rule|
@@ -198,6 +200,27 @@ test "sandbox bwrap: binds in order, hidden paths, sockets and the network" {
     const open_argv = try wrap(arena, list.probe(), &open, &.{"/bin/true"}, "/srv/ymir-server");
     const open_joined = try std.mem.join(arena, " ", open_argv);
     try testing.expect(std.mem.find(u8, open_joined, "--unshare-net") == null);
+}
+
+// no reference test: `git grep -n -i "sandbox_level\|writes_open" a0301b53d` finds nothing; the
+// expected argv is the open level of the design (yw_51781fd2610c5531/design.md, 4.1 and 4.6).
+test "sandbox bwrap: open writes bind the root read-write and the floor read-only" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var list: ListProbe = .{ .entries = &.{ "/w/proj/", "/h/.zshrc", "/h/.ssh/" } };
+    const profile: Profile = .{
+        .writes_open = true,
+        .write_roots = &.{"/w/proj"},
+        .deny = &.{.{ .path = "/h/.zshrc", .read = false, .why = "r" }},
+        .hide = &.{.{ .path = "/h/.ssh", .tree = true }},
+        .net = .{ .mode = .on },
+    };
+    const argv = try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, "");
+    const joined = try std.mem.join(arena, " ", argv);
+    try testing.expectEqualStrings(BWRAP ++ " --bind / / --dev /dev --proc /proc" ++
+        " --bind /w/proj /w/proj --ro-bind /h/.zshrc /h/.zshrc --tmpfs /h/.ssh" ++
+        " --unshare-pid --die-with-parent -- /bin/true", joined);
 }
 
 test "sandbox bwrap: library roots protection pins parents before read-only files" {

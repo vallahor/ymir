@@ -320,6 +320,38 @@ the two switches, for example `auto · sandbox` or `auto · no sandbox`
 - `server/src/runner/process.zig` "runner process: the sandbox switch reads the settings files again after each change";
 - `server/src/harness/procs_test.zig` "harness procs: the sandbox switch is asked at each command; off starts the command with no profile".
 
+### Sandbox levels
+
+`sandbox_level` (`"standard"` by default) is one slider, from the least strict
+(`server/src/sandbox/level.zig`):
+
+| Level | Floor locks | Shell writes | Shell network |
+|---|---|---|---|
+| `off` | none | anywhere (no OS sandbox) | open |
+| `floor_state` | ymir state | anywhere but the floor | open |
+| `floor_secrets` | + secrets | anywhere but the floor | open |
+| `floor_startup` | + startup files | anywhere but the floor | open |
+| `open` | + commands (the whole floor) | anywhere but the floor | open |
+| `standard` | the whole floor | project, git folders, scratch, temp, tool caches | `sandbox_net` |
+| `guarded` | the whole floor | project, git folders, scratch, temp | `sandbox_net`, at most `allowlist` |
+| `locked` | the whole floor | scratch and temp only | off |
+
+The floor locks are the floor rules of the policy, in groups: ymir state (`file.write @ymir_state`, `signal ymir`),
+secrets (`@secrets`, `secret *`, the keychain command, the ssh agent socket), startup files (`file.write @startup`:
+the home's shell login files, `~/.gitconfig`, `~/.config/git`, `~/.config/fish`, `~/Library/LaunchAgents`,
+`~/.config/systemd/user`, `~/.config/autostart`), and commands (`sudo`, `doas`, `dd`, `mkfs`). `guarded` and
+`locked` also give the shells a short environment (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `USER`, `SHELL`, and the
+proxy keys). At `off` the hard lock refusals of a command text do not hold either. `sandbox: "off"` turns off the
+OS sandbox only, as before levels: the floor locks stay with `sandbox_level`. The shared project file may only
+make the level stricter. The OS profile takes the level at the session start; a change to or from `off` holds
+from the next command.
+
+`/ymir-sandbox level LEVEL` writes the session's `sandbox_level` (and `sandbox: "on"` for a level that is not `off`).
+An agent's text that lowers the level gets `forbidden`: `only the user lowers the sandbox level`. An unknown level
+gets `invalid_params`. The tests: `server/src/sandbox/level.zig` "sandbox level: ...",
+`server/src/policy/policy_test.zig` "policy floor: ...", `server/src/runner/runner_test.zig` "runner: /ymir-sandbox
+level writes the session level; an agent may only go stricter".
+
 ## Network allowlist and proxy
 
 `sandbox_net` sets the network of a sandboxed process:

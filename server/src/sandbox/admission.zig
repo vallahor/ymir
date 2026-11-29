@@ -5,7 +5,7 @@ const Profile = @import("profile.zig");
 const Procs = @import("../harness/procs.zig");
 const files = @import("../settings/files.zig");
 const settings_layers = @import("../settings/layers.zig");
-const guard_module = @import("guard.zig");
+const Level = @import("level.zig").Level;
 
 base: ?Profile = null,
 setting: ?Setting = null,
@@ -16,7 +16,8 @@ pub fn select(owner: *Admission) ?*const Profile {
     return if (owner.base) |*base| base else null;
 }
 
-/// The user's `sandbox` setting for the shells. Each command reads the settings files again
+/// The user's `sandbox` and `sandbox_level` settings for the shells: level off is the switch
+/// off. Each command reads the settings files again
 /// when one changed (time or size), so a `/ymir-sandbox` write or a hand edit holds from the
 /// next command. A file that does not read or parse keeps the switch in force, as the
 /// runner keeps its settings in force. Must not move after `procs_switch`.
@@ -25,11 +26,11 @@ pub const Setting = struct {
     io: std.Io,
     files: files.Files,
     stamps: files.Stamps,
-    on_now: bool,
+    level_now: Level,
     /// The working tree is trusted, so its local settings file applies whole; `/ymir-trust`
     /// sets it from the runner's thread.
     tree_trusted: std.atomic.Value(bool),
-    /// The trust that `on_now` was read with: a new trust reads the files again.
+    /// The trust that `level_now` was read with: a new trust reads the files again.
     read_trusted: bool,
     /// The shells of the tools and the runner ask from their own threads.
     mutex: std.Io.Mutex = .init,
@@ -44,6 +45,11 @@ pub const Setting = struct {
     }
 
     pub fn on(setting: *Setting) bool {
+        return setting.level() != .off;
+    }
+
+    /// The sandbox level in force; a file that does not read or parse keeps the last one.
+    pub fn level(setting: *Setting) Level {
         setting.mutex.lockUncancelable(setting.io);
         defer setting.mutex.unlock(setting.io);
         const trusted = setting.tree_trusted.load(.acquire);
@@ -51,9 +57,9 @@ pub const Setting = struct {
             setting.io,
             std.Io.Dir.cwd(),
             setting.files,
-        ) catch return setting.on_now;
+        ) catch return setting.level_now;
         if (trusted == setting.read_trusted and
-            files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
+            files.stamps_equal(&now, &setting.stamps)) return setting.level_now;
         var scratch: std.heap.ArenaAllocator = .init(setting.gpa);
         defer scratch.deinit();
         const loaded = files.load(
@@ -62,17 +68,15 @@ pub const Setting = struct {
             std.Io.Dir.cwd(),
             setting.files,
             if (trusted) .{ .trusted = &.{} } else .untrusted,
-        ) catch return setting.on_now;
+        ) catch return setting.level_now;
         // The stamps of a bad file too: it is read again only after its next change.
         setting.stamps = loaded.stamps;
         setting.read_trusted = trusted;
-        if (loaded.bad.len > 0) return setting.on_now;
-        const value = settings_layers.merge(
+        if (loaded.bad.len > 0) return setting.level_now;
+        setting.level_now = settings_layers.sandbox_os_level_of(
             scratch.allocator(),
             &loaded.stack,
-            "sandbox",
-        ) catch return setting.on_now;
-        setting.on_now = guard_module.sandbox_on(value.value orelse "\"on\"");
-        return setting.on_now;
+        ) catch return setting.level_now;
+        return setting.level_now;
     }
 };

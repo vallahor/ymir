@@ -17,6 +17,7 @@ const prerun_module = @import("prerun.zig");
 const sqlite = @import("../store/sqlite.zig");
 const settings_layers = @import("../settings/layers.zig");
 const settings_languages = @import("../settings/languages.zig");
+const sandbox_level = @import("../sandbox/level.zig");
 const agent_module = @import("../runner/agent.zig");
 const Clock = @import("../clock.zig").Clock;
 const secrets_module = @import("../platform/secrets.zig");
@@ -1235,6 +1236,13 @@ pub fn load_settings(
     if (word_of(net_value.value)) |word| {
         if (std.meta.stringToEnum(layers.SandboxNet, word)) |net| policy.sandbox_net = net;
     }
+    // The merge keeps only checked words; a value that bypassed it keeps the whole floor.
+    const level = settings_layers.sandbox_level_of(scratch.allocator(), stack) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnknownLevel => sandbox_level.Level.default,
+        };
+    policy.floor_locks = level.floor();
     if (mode_override) |mode| {
         policy.mode = mode;
         return policy;
