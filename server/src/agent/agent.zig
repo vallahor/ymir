@@ -5361,6 +5361,170 @@ test "reference: tooling mid session" {
     try testing.expectEqual(2, notices(native));
 }
 
+/// Runs one call as the model's answer and returns its result, as the history keeps it.
+fn test_output_call(
+    native: *Native,
+    name: []const u8,
+    args: []const u8,
+    id: []const u8,
+) !types.ToolResult {
+    try native.history.append(.{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+        .id = id,
+        .name = name,
+        .args_json = args,
+    } }} });
+    _ = try native.run_batch();
+    const messages = native.history.items();
+    const last = messages[messages.len - 1];
+    if (last.blocks.len != 1 or last.blocks[0] != .tool_result) return error.MissingResult;
+    return last.blocks[0].tool_result;
+}
+
+fn test_spill_path(preview: []const u8) ?[]const u8 {
+    const head = "; whole output: ";
+    const start = (std.mem.find(u8, preview, head) orelse return null) + head.len;
+    const end = std.mem.find(u8, preview[start..], " — read/grep it]") orelse return null;
+    return preview[start..][0..end];
+}
+
+// reference: src/agent_core/codemode_output_test.odin:192
+test "reference: codemode output native recovery and outbound projection" {
+    const testing = std.testing;
+    const cap = @import("../harness/cap.zig");
+    for ([_]bool{ false, true }) |fails| {
+        var project: OutputFixture = undefined;
+        try project.init();
+        defer project.deinit();
+        const arena = project.memory.allocator();
+        const native = &project.native;
+        const io = testing.io;
+        try project.fixture.dir.writeFile(io, .{
+            .sub_path = "child.txt",
+            .data = "CHILD_ONLY_NATIVE_OUTPUT_8451\n",
+        });
+        // The parent marker is computed, not present in the source/history. The child marker
+        // exists only in its file and live child result event.
+        const base =
+            \\local raw=tools.read{path='child.txt'}; assert(#raw>0)
+            \\text(string.char(80,65,82,69,78,84,95,80,82,69,86,73,69,87,95,56,52,53,49))
+            \\for i=1,1000 do text('ROW '..i..' '..string.rep('界',20)) end
+            \\text('SYNTHETIC OUTPUT END')
+        ;
+        const code = if (fails) base ++ "\nerror('SYNTHETIC ERROR TAIL')" else base;
+        const args = try std.json.Stringify.valueAlloc(arena, .{
+            .language = "lua",
+            .code = code,
+        }, .{});
+        const result = try test_output_call(native, AgentTool.NAME, args, "output-parent");
+        try testing.expectEqual(1, result.parts.len);
+        const preview = result.parts[0].text;
+        errdefer std.debug.print("preview: {s}\n", .{preview});
+        try testing.expectEqual(fails, result.is_error);
+        // No nested read result enters history.
+        try testing.expectEqual(2, native.history.items().len);
+        var nested_starts: usize = 0;
+        var child_frames: usize = 0;
+        // A nested call's items carry the parent's id: the start in `d`, the end in its own
+        // id ("output-parent/1").
+        for (native.queue.items) |*item| switch (item.kind) {
+            .tool_start => if (item.d.len > 0) {
+                nested_starts += 1;
+            },
+            .tool_end => if (std.mem.startsWith(u8, item.a, "output-parent/")) {
+                child_frames += 1;
+            },
+            else => {},
+        };
+        try testing.expectEqual(1, nested_starts);
+        try testing.expect(child_frames > 0);
+        try testing.expect(std.unicode.utf8ValidateSlice(preview));
+        try testing.expect(preview.len <= cap.CAP + 1024);
+        try testing.expect(std.mem.find(u8, preview, "bytes cut") != null);
+        const tail = if (fails) "SYNTHETIC ERROR TAIL" else "SYNTHETIC OUTPUT END";
+        try testing.expect(std.mem.find(u8, preview, tail) != null);
+        const path = test_spill_path(preview) orelse return error.MissingSpill;
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+        try testing.expect(raw.len > 40000 and std.unicode.utf8ValidateSlice(raw));
+        try testing.expectEqual(20000, std.mem.count(u8, raw, "界"));
+        const metadata = try std.json.parseFromSliceLeaky(struct {
+            code_bytes: usize,
+            output_bytes: usize,
+            preview_bytes: usize,
+            output_complete: bool,
+        }, arena, result.details, .{ .ignore_unknown_fields = true });
+        try testing.expectEqual(code.len, metadata.code_bytes);
+        try testing.expectEqual(raw.len, metadata.output_bytes);
+        try testing.expectEqual(preview.len, metadata.preview_bytes);
+        try testing.expect(!metadata.output_complete);
+        // This is the actual prepared provider body, not an observation from a model.
+        const projected = try fold.pair_calls(arena, try native.context_view(arena, true));
+        var projected_bytes: usize = 0;
+        for (projected) |message| for (message.blocks) |block| {
+            if (block != .tool_result) continue;
+            try testing.expectEqualStrings("output-parent", block.tool_result.call_id);
+            for (block.tool_result.parts) |part| {
+                if (part == .text) projected_bytes += part.text.len;
+            }
+        };
+        try testing.expectEqual(preview.len, projected_bytes);
+        const body = try excerpt_request_body(native, arena);
+        try testing.expectEqual(0, std.mem.count(u8, body, "code_bytes"));
+        try testing.expectEqual(1, std.mem.count(u8, body, "PARENT_PREVIEW_8451"));
+        try testing.expectEqual(0, std.mem.count(u8, body, "CHILD_ONLY_NATIVE_OUTPUT_8451"));
+        try testing.expectEqual(1, std.mem.count(u8, body, "\"type\":\"tool_result\""));
+        try testing.expect(body.len <= cap.CAP + args.len + 4096);
+        // Recover every raw line through bounded production read calls. Strip only read's
+        // framing (the page head, numbered rows), not content or UTF-8 bytes.
+        var recovered: std.ArrayList(u8) = .empty;
+        const ends_line = std.mem.endsWith(u8, raw, "\n");
+        const lines = std.mem.count(u8, raw, "\n") + @intFromBool(!ends_line);
+        var offset: usize = 1;
+        while (offset <= lines) : (offset += 200) {
+            const page = try test_output_call(native, "read", try arena.print(
+                "{{\"path\":{f},\"offset\":{d},\"limit\":200}}",
+                .{ std.json.fmt(path, .{}), offset },
+            ), try arena.print("recover-{d}", .{offset}));
+            const page_text = page.parts[0].text;
+            errdefer std.debug.print("page: {s}\n", .{page_text});
+            try testing.expect(!page.is_error);
+            try testing.expect(page_text.len < 16_384);
+            var shown: usize = 0;
+            var rows = std.mem.splitScalar(u8, page_text, '\n');
+            while (rows.next()) |line| {
+                const tab = std.mem.findScalar(u8, line, '\t') orelse continue;
+                // the page head and notes are not raw file content
+                if (!std.mem.startsWith(u8, line, "  ")) continue;
+                if (shown == 0) try testing.expect(std.mem.startsWith(
+                    u8,
+                    line,
+                    try arena.print("  {d}\t", .{offset}),
+                ));
+                try recovered.appendSlice(arena, line[tab + 1 ..]);
+                try recovered.append(arena, '\n');
+                shown += 1;
+            }
+            try testing.expectEqual(@min(200, lines - offset + 1), shown);
+        }
+        var got = recovered.items;
+        if (!ends_line and got.len > 0) got = got[0 .. got.len - 1];
+        try testing.expectEqualStrings(raw, got);
+        const grep = try test_output_call(native, "grep", try arena.print(
+            "{{\"path\":{f},\"pattern\":\"ROW 317 \"}}",
+            .{std.json.fmt(path, .{})},
+        ), "recover-grep");
+        try testing.expect(!grep.is_error);
+        try testing.expect(std.mem.find(u8, grep.parts[0].text, "ROW 317 ") != null);
+        // Stale recovery paths fail. No hidden universal store supplies content.
+        try std.Io.Dir.cwd().deleteFile(io, path);
+        const missing = try test_output_call(native, "read", try arena.print(
+            "{{\"path\":{f},\"offset\":1,\"limit\":2}}",
+            .{std.json.fmt(path, .{})},
+        ), "recover-stale");
+        try testing.expect(missing.is_error);
+        try testing.expect(std.mem.find(u8, missing.parts[0].text, "ROW 317 ") == null);
+    }
+}
+
 fn test_payload_row(
     last: payload_module.Last,
     kind: payload_module.Kind,
