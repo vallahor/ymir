@@ -1546,6 +1546,7 @@ test "harness bash: the exit line names the folder the command ended in when it 
     try testing.expectEqual(@as(?[]const u8, null), at_base.ended_in);
 }
 
+// reference: src/harness/harness_test.odin:340
 test "harness bash: the scratch folder is made and exported before the command" {
     const testing = std.testing;
     const io = testing.io;
