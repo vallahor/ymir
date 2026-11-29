@@ -9810,6 +9810,71 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
             "  8,wait,ok,-\n  9,wait,ok,-"), output.text);
 }
 
+// reference: src/agent_core/workers_test.odin:559
+// The reference case "Plain running child." (a plain send from a target) is left out: the
+// approved typed wait wakes on mail from a named target (coordination.zig "typed supervisor
+// wait: the next tick returns named mail"). Ledger harness:436 records the difference.
+test "reference: typed worker wait respects inbox priority" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const cases = [_]struct {
+        kind: worker_db.MailKind,
+        priority: worker_db.MailPriority,
+        text: []const u8,
+        sleeping: bool = false,
+        wakes: bool,
+    }{
+        .{ .kind = .message, .priority = .interrupt, .text = "Urgent action.", .wakes = true },
+        .{ .kind = .call, .priority = .interrupt, .text = "Decision.", .wakes = true },
+        .{ .kind = .call, .priority = .interrupt, .text = "Sleeping child needs help.", .sleeping = true, .wakes = true },
+    };
+    for (cases) |case| {
+        var rig: CoordinationRig = undefined;
+        try rig.init(.{ .id = "sup1", .agent = .worker });
+        defer rig.deinit();
+        const db = rig.coordination.db;
+        for ([_][]const u8{ "kid", "kid2" }) |id| {
+            const sleeping = case.sleeping and std.mem.eql(u8, id, "kid2");
+            try worker_db.run_put(db, testing.allocator, &.{
+                .id = id,
+                .parent = "sup1",
+                .state = if (sleeping) .sleeping else .running,
+            }, "sup1", null);
+        }
+        for ([_][]const u8{ "owner", "sibling" }) |sender| {
+            _ = try worker_db.mail_send(db, .{
+                .event_kind = .message,
+                .sender = sender,
+                .recipient = "sup1",
+                .text = "FYI alongside actionable mail.",
+            }, 1);
+        }
+        _ = try worker_db.mail_send(db, .{
+            .event_kind = case.kind,
+            .priority = case.priority,
+            .sender = "kid2",
+            .recipient = "sup1",
+            .text = case.text,
+            .call = case.kind == .call,
+        }, 2);
+        const output = try rig.run(
+            \\local w=wait_workers{ids={'kid','kid2'},seconds=1}
+            \\return json.encode({notice=w.notice,state=w.kid.state})
+        );
+        errdefer std.debug.print("Worker wait case {s}: {s}\n", .{ case.text, output.text });
+        try testing.expect(!output.failed);
+        try testing.expectEqual(case.wakes, std.mem.find(u8, output.text, "\"notice\":") != null);
+        try testing.expect(std.mem.find(u8, output.text, "\"state\":\"running\"") != null);
+    }
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "sup1", .agent = .worker });
+    defer rig.deinit();
+    const unknown = try rig.run("wait_workers{ids={'missing'},seconds=1}");
+    try testing.expect(unknown.failed);
+    try testing.expect(std.mem.find(u8, unknown.text, "no worker missing") != null);
+    try testing.expect(std.mem.find(u8, unknown.text, "came for you") == null);
+}
+
 // no reference test: git grep -n wait_mail a0301b53d -- '*_test.odin' finds no zero poll.
 // expected from: the reference binary, CATALOG-MAIL-POLL (isolated-r.live.txt:39–47).
 test "codemode reference: mail poll return values" {
