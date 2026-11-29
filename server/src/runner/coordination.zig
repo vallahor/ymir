@@ -90,7 +90,9 @@ script_wait_mutex: std.Io.Mutex = .init,
 script_wait_done: std.Io.Condition = .init,
 script_wait_mode: enum { local, session, worker, closed } = .local,
 script_wait: ?ScriptWait = null,
-script_wait_memory: std.heap.ArenaAllocator,
+// Byte owners for the ticket. Their descriptors are not part of the request or reply.
+script_wait_request_bytes: std.ArrayList(u8) = .empty,
+script_wait_reply_bytes: std.ArrayList(u8) = .empty,
 saved_wait: ?SavedWait = null,
 mail_order_active: bool = false,
 
@@ -149,7 +151,6 @@ pub fn open(
         .gpa = gpa,
         .io = io,
         .clock = clock,
-        .script_wait_memory = .init(gpa),
         .db = db,
         .planner_db = planner_db,
         .ymir_db = ymir_db,
@@ -194,7 +195,8 @@ pub fn deinit(coordination: *Coordination) void {
     if (coordination.ymir_db) |*ymir_db| ymir_db.close();
     if (coordination.pending_wait) |pending| coordination.gpa.free(pending.arg);
     coordination.drop_saved_wait();
-    coordination.script_wait_memory.deinit();
+    coordination.script_wait_request_bytes.deinit(coordination.gpa);
+    coordination.script_wait_reply_bytes.deinit(coordination.gpa);
     coordination.planner_db.close();
     coordination.db.close();
     coordination.* = undefined;
@@ -5373,54 +5375,123 @@ const MailWait = struct {
 };
 
 const ScriptWait = struct {
-    // Strings in the request and reply live in the coordinator's ticket arena.
-    args: Args,
+    request: Request,
     fingerprint: ?MailFingerprint = null,
-    reply: ?FailError!Reply = null,
+    reply: ?Completion = null,
 
-    const Args = union(enum) {
-        run: RunWait,
-        mail: MailWait,
+    const Args = union(enum) { run: RunWait, mail: MailWait };
+    const Reply = union(enum) { run: RunReply, mail: MailReply };
+    const RunReply = struct { found: RunState, outcome: WaitOutcome };
+    const MailReply = struct {
+        text: []const u8,
+        details_json: []const u8 = "",
+        failed: bool = false,
+        mail_taken: bool = false,
 
-        fn copy(args: Args, arena: Allocator) Allocator.Error!Args {
-            return switch (args) {
-                .run => |run| .{ .run = .{
-                    .name = try arena.dupe(u8, run.name),
-                    .targets_json = try arena.dupe(u8, run.targets_json),
-                    .deadline_ms = run.deadline_ms,
-                    .active_until_ms = run.active_until_ms,
-                } },
-                .mail => args,
+        fn result(reply: MailReply) catalog_module.Result {
+            return .{
+                .text = reply.text,
+                .details_json = reply.details_json,
+                .failed = reply.failed,
+                .mail_taken = reply.mail_taken,
             };
         }
     };
 
-    const Reply = union(enum) {
-        run: struct { found: RunState, outcome: WaitOutcome },
-        mail: catalog_module.Result,
+    const Request = union(enum) { run: TicketValue(RunWait), mail: MailWait };
+    const Answer = union(enum) {
+        run: TicketValue(RunReply),
+        mail: TicketValue(MailReply),
 
-        fn copy(reply: Reply, arena: Allocator) Allocator.Error!Reply {
-            var owned = reply;
-            switch (owned) {
-                .run => |*run| {
-                    run.found.id = try arena.dupe(u8, run.found.id);
-                    run.found.answer = try arena.dupe(u8, run.found.answer);
-                    if (run.found.run) |*row| row.* = try row.clone(arena);
-                    run.outcome.notice = try arena.dupe(u8, run.outcome.notice);
-                    if (run.outcome.event) |*event| {
-                        event.run = try arena.dupe(u8, event.run);
-                        if (event.tip) |tip| event.tip = try arena.dupe(u8, tip);
-                    }
-                },
-                .mail => |*mail| {
-                    mail.text = try arena.dupe(u8, mail.text);
-                    mail.details_json = try arena.dupe(u8, mail.details_json);
-                },
-            }
-            return owned;
+        fn copy(answer: Answer, bytes: []const u8, arena: Allocator) Allocator.Error!Reply {
+            return switch (answer) {
+                .run => |run| .{ .run = try ticket_read(RunReply, run, bytes, arena) },
+                .mail => |mail| .{ .mail = try ticket_read(MailReply, mail, bytes, arena) },
+            };
         }
     };
+
+    const Completion = union(enum) { ready: Answer, failed: FailError };
 };
+
+const TicketSpan = struct { offset: u32, len: u32 };
+const TicketError = Allocator.Error || error{WaitTicketTooLarge};
+
+// Keep record fields typed. Replace each string (including strings in a run row) with a range
+// in the corresponding byte owner. Reject new field shapes until their storage is explicit.
+fn TicketValue(comptime T: type) type {
+    if (T == []const u8) return TicketSpan;
+    return switch (@typeInfo(T)) {
+        .optional => |info| ?TicketValue(info.child),
+        .@"struct" => |info| record: {
+            var types: [info.field_types.len]type = undefined;
+            for (info.field_types, &types) |Field, *Encoded| Encoded.* = TicketValue(Field);
+            break :record @Struct(.auto, null, info.field_names, &types, &@splat(.{}));
+        },
+        .bool, .int, .float, .@"enum" => T,
+        .array => |info| if (info.child == u8) T else @compileError("unsupported ticket array"),
+        else => @compileError("unsupported ticket field: " ++ @typeName(T)),
+    };
+}
+
+fn ticket_store(
+    comptime T: type,
+    value: T,
+    bytes: *std.ArrayList(u8),
+    gpa: Allocator,
+) TicketError!TicketValue(T) {
+    if (T == []const u8) {
+        const bytes_max = std.math.maxInt(u32);
+        if (value.len > bytes_max - bytes.items.len) return error.WaitTicketTooLarge;
+        const span: TicketSpan = .{
+            .offset = @intCast(bytes.items.len),
+            .len = @intCast(value.len),
+        };
+        try bytes.appendSlice(gpa, value);
+        return span;
+    }
+    return switch (@typeInfo(T)) {
+        .optional => |info| if (value) |item|
+            try ticket_store(info.child, item, bytes, gpa)
+        else
+            null,
+        .@"struct" => |info| record: {
+            var stored: TicketValue(T) = undefined;
+            inline for (info.field_names, info.field_types) |name, Field| {
+                @field(stored, name) = try ticket_store(Field, @field(value, name), bytes, gpa);
+            }
+            break :record stored;
+        },
+        else => value,
+    };
+}
+
+/// Borrow request bytes for the runner, or copy reply bytes into the submitter's arena.
+fn ticket_read(
+    comptime T: type,
+    stored: TicketValue(T),
+    bytes: []const u8,
+    arena: ?Allocator,
+) Allocator.Error!T {
+    if (T == []const u8) {
+        const view = bytes[stored.offset..][0..stored.len];
+        return if (arena) |owned| try owned.dupe(u8, view) else view;
+    }
+    return switch (@typeInfo(T)) {
+        .optional => |info| if (stored) |item|
+            try ticket_read(info.child, item, bytes, arena)
+        else
+            null,
+        .@"struct" => |info| record: {
+            var value: T = undefined;
+            inline for (info.field_names, info.field_types) |name, Field| {
+                @field(value, name) = try ticket_read(Field, @field(stored, name), bytes, arena);
+            }
+            break :record value;
+        },
+        else => stored,
+    };
+}
 
 const SavedWait = struct {
     targets_json: []const u8,
@@ -5503,12 +5574,19 @@ fn await_script_wait(
         coordination.drop_saved_wait();
     }
     if (coordination.script_wait_mode == .local) return null;
+    const gpa = coordination.gpa;
+    const request_bytes = &coordination.script_wait_request_bytes;
+    const reply_bytes = &coordination.script_wait_reply_bytes;
     defer {
         coordination.script_wait = null;
-        _ = coordination.script_wait_memory.reset(.free_all);
+        request_bytes.clearAndFree(gpa);
+        reply_bytes.clearAndFree(gpa);
     }
-    const ticket_arena = coordination.script_wait_memory.allocator();
-    coordination.script_wait = .{ .args = try args.copy(ticket_arena) };
+    const ticket_request: ScriptWait.Request = switch (args) {
+        .run => |run| .{ .run = try ticket_store(RunWait, run, request_bytes, gpa) },
+        .mail => |mail| .{ .mail = mail },
+    };
+    coordination.script_wait = .{ .request = ticket_request };
     // Withdraw under the mutex if the runner has not answered. A ready reply can contain
     // mail the runner has already taken, so return it even if the submitter was stopped.
     const stop_check_ms = 50;
@@ -5521,8 +5599,11 @@ fn await_script_wait(
             error.Canceled => break,
         };
     }
-    if (coordination.script_wait.?.reply) |result| return try (try result).copy(arena);
-    return error.WaitStopped;
+    const completion = coordination.script_wait.?.reply orelse return error.WaitStopped;
+    return switch (completion) {
+        .ready => |answer| try answer.copy(reply_bytes.items, arena),
+        .failed => |err| err,
+    };
 }
 
 /// The runner loop owns the inbox pass and the deadline checks.
@@ -5534,16 +5615,27 @@ pub fn poll_script_wait(coordination: *Coordination) void {
     const waiting = if (coordination.script_wait) |*ticket| ticket else return;
     if (waiting.reply != null) return;
     if (coordination.poll_wait(waiting)) |maybe| {
-        const reply = maybe orelse return;
-        waiting.reply = reply;
-    } else |err| waiting.reply = err;
+        const answer = maybe orelse return;
+        waiting.reply = .{ .ready = answer };
+    } else |err| waiting.reply = .{ .failed = err };
     coordination.script_wait_done.signal(io);
 }
 
-fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?ScriptWait.Reply {
-    const arena = coordination.script_wait_memory.allocator();
-    switch (waiting.args) {
-        .run => |args| {
+fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?ScriptWait.Answer {
+    const gpa = coordination.gpa;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const reply_bytes = &coordination.script_wait_reply_bytes;
+    switch (waiting.request) {
+        .run => |stored| {
+            // The request buffer cannot grow while the runner uses it under the ticket mutex.
+            const args = try ticket_read(
+                RunWait,
+                stored,
+                coordination.script_wait_request_bytes.items,
+                null,
+            );
             var outcome: WaitOutcome = .{};
             if (try coordination.poll_run_wait(
                 arena,
@@ -5565,7 +5657,8 @@ fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?Scrip
                         .call_id = if (outcome.event.?.kind == .call) outcome.event_id else 0,
                     });
                 }
-                return .{ .run = .{ .found = found, .outcome = outcome } };
+                const reply: ScriptWait.RunReply = .{ .found = found, .outcome = outcome };
+                return .{ .run = try ticket_store(ScriptWait.RunReply, reply, reply_bytes, gpa) };
             }
         },
         .mail => |args| if (try coordination.poll_mail_wait(
@@ -5573,7 +5666,9 @@ fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?Scrip
             args,
             &waiting.fingerprint,
             false,
-        )) |mail| return .{ .mail = mail },
+        )) |mail| {
+            return .{ .mail = try ticket_store(ScriptWait.MailReply, mail, reply_bytes, gpa) };
+        },
     }
     return null;
 }
@@ -6190,7 +6285,7 @@ fn wait_mail(
             error.WaitStopped => return .{ .text = "wait: stopped", .failed = true },
             else => return err,
         };
-    if (ready) |reply| return reply.mail;
+    if (ready) |reply| return reply.mail.result();
     var fingerprint: ?MailFingerprint = null;
     while (true) {
         if (try coordination.poll_mail_wait(
@@ -6198,7 +6293,7 @@ fn wait_mail(
             args,
             &fingerprint,
             stop.load(.acquire),
-        )) |mail| return mail;
+        )) |mail| return mail.result();
         const left = args.deadline_ms - coordination.clock.wall_ms();
         _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
     }
@@ -6210,7 +6305,7 @@ fn poll_mail_wait(
     args: MailWait,
     previous: *?MailFingerprint,
     stopped: bool,
-) FailError!?catalog_module.Result {
+) FailError!?ScriptWait.MailReply {
     const expired = args.deadline_ms <= coordination.clock.wall_ms();
     if (try coordination.steer_pending()) return .{ .text = STEER_NOTE, .failed = true };
     if (stopped) return .{ .text = "wait: stopped", .failed = true };
@@ -6326,7 +6421,7 @@ fn ring_of(coordination: *Coordination, who: []const u8) void {
 }
 
 /// The errors of the stores and the host requests that a helper call meets.
-const FailError = Coordinator.RequestError || planner.Error || error{
+const FailError = Coordinator.RequestError || planner.Error || TicketError || error{
     WaitInFlight,
     WaitStopped,
 };
@@ -8375,13 +8470,12 @@ test "typed supervisor wait: the next tick returns named mail and keeps the abso
     const deadline = clock.wall + 3_600_000;
     coordination.serve_script_waits(false);
     // Install the same admitted ticket that the tool thread hands to the loop.
-    coordination.script_wait = .{
-        .args = .{ .run = .{
-            .name = "yw_review",
-            .targets_json = "{\"targets\":[\"yw_review\"]}",
-            .deadline_ms = deadline,
-        } },
-    };
+    const stored = try ticket_store(RunWait, .{
+        .name = "yw_review",
+        .targets_json = "{\"targets\":[\"yw_review\"]}",
+        .deadline_ms = deadline,
+    }, &coordination.script_wait_request_bytes, gpa);
+    coordination.script_wait = .{ .request = .{ .run = stored } };
     coordination.poll_script_wait();
     try testing.expect(coordination.script_wait.?.reply == null);
     _ = try db_module.mail_send(db, .{
@@ -8392,7 +8486,10 @@ test "typed supervisor wait: the next tick returns named mail and keeps the abso
     }, clock.wall);
     clock.advance_ns(100 * std.time.ns_per_ms);
     coordination.poll_script_wait();
-    const reply = try (coordination.script_wait.?.reply orelse return error.StillParked);
+    const reply = switch (coordination.script_wait.?.reply orelse return error.StillParked) {
+        .ready => |answer| try answer.copy(coordination.script_wait_reply_bytes.items, arena),
+        .failed => |err| return err,
+    };
     try testing.expect(reply == .run);
     try testing.expect(!reply.run.outcome.matched);
     const event = reply.run.outcome.event orelse return error.NoInterrupt;
@@ -8721,6 +8818,99 @@ test "wait review: a published mail delivery wins over stop" {
     try testing.expectEqualStrings("#1 from yw_child:\nKeep this delivery.", result.text);
     try testing.expect(result.mail_taken);
     try testing.expect(!result.failed);
+}
+
+fn ticket_has_pointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => true,
+        .optional => |info| ticket_has_pointer(info.child),
+        .error_union => |info| ticket_has_pointer(info.payload),
+        .array => |info| ticket_has_pointer(info.child),
+        inline .@"struct", .@"union" => |info| found: {
+            inline for (info.field_types) |Field| {
+                if (ticket_has_pointer(Field)) break :found true;
+            }
+            break :found false;
+        },
+        else => false,
+    };
+}
+
+const WaitRunTicketReview = struct {
+    const name = "test-child";
+    const answer = "The plan is ready.";
+    const tip = "0123456789abcdef";
+    const run: run_module.Run = .{
+        .id = WaitReview.child,
+        .name = name,
+        .parent = WaitReview.recipient,
+        .state = .done,
+        .result = answer,
+    };
+
+    const Error = FailError || error{ TestExpectedEqual, TestUnexpectedResult };
+
+    done: std.Io.Event = .unset,
+    failure: ?Error = null,
+
+    fn submit(fixture: *WaitRunTicketReview, coordination: *Coordination) void {
+        defer fixture.done.set(testing.io);
+        check_reply(coordination) catch |err| {
+            fixture.failure = err;
+        };
+    }
+
+    fn check_reply(coordination: *Coordination) !void {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const stop: std.atomic.Value(bool) = .init(false);
+        var fingerprint: ?MailFingerprint = null;
+        var outcome: WaitOutcome = .{};
+        const found = try coordination.wait_run(memory.allocator(), .{
+            .name = name,
+            .targets_json = WaitReview.targets,
+            .deadline_ms = 61_000,
+            .active_until_ms = 2_000,
+        }, &fingerprint, &outcome, &stop);
+        try testing.expectEqualStrings(WaitReview.child, found.id);
+        try testing.expectEqualStrings(answer, found.answer);
+        try testing.expectEqualDeep(run, found.run orelse return error.TestUnexpectedResult);
+        try testing.expect(outcome.matched);
+        try testing.expectEqual(@as(i64, 60_000), outcome.remaining_ms);
+        const event = outcome.event orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(.child_end, event.kind);
+        try testing.expectEqualStrings(WaitReview.child, event.run);
+        try testing.expectEqualStrings(tip, event.tip orelse return error.TestUnexpectedResult);
+    }
+};
+
+// no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'
+test "wait review: a named run returns through a pointer-free ticket" {
+    var clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    coordination.serve_script_waits(true);
+    const Review = WaitRunTicketReview;
+    try db_module.run_put(coordination.db, testing.allocator, &Review.run, "s_1", Review.answer);
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .child_end,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = WaitReview.recipient,
+        .text = Review.answer,
+        .child_end = .{ .run = WaitReview.child, .tip = Review.tip, .status = .pass, .exit = 0 },
+    }, clock.wall);
+    var fixture: Review = .{};
+    const thread = try std.Thread.spawn(.{}, Review.submit, .{ &fixture, &coordination });
+    defer thread.join();
+    defer coordination.close_script_waits();
+    try WaitCancelReview.wait_for_ticket(&coordination);
+    coordination.poll_script_wait();
+    try fixture.done.waitTimeout(testing.io, .{
+        .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
+    });
+    if (fixture.failure) |err| return err;
+    try testing.expect(!ticket_has_pointer(ScriptWait));
 }
 
 test "runner coordination: a review run that ended without a verdict says so in its wait" {
