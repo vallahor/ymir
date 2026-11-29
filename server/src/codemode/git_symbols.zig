@@ -317,7 +317,7 @@ pub const Outline = struct {
 pub fn outline(arena: Allocator, finder: ?Finder, path: []const u8, source: []const u8) Error!Outline {
     var fallback: line_finder.LineFinder = .{};
     const find = finder orelse fallback.finder();
-    const defs = try find.defs(arena, path, source) orelse &.{};
+    const defs = try find.defs_with_metadata(arena, path, source) orelse &.{};
     if (defs.len > DEFS_MAX) return error.InvalidPatch;
     return .{
         .defs = defs,

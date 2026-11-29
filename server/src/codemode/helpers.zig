@@ -7068,9 +7068,14 @@ fn git_show_symbols_answer(
         const depth = outline.depth(i);
         try text.append(ev.arena, '\n');
         for (0..depth) |_| try text.appendSlice(ev.arena, "  ");
-        try text.print(ev.arena, "{d}-{d}  {s}", .{
-            item.def.first, item.def.last, if (item.signature.len == 0) item.def.name else item.signature,
-        });
+        // As the reference's code_tags.label: the definition's label first.
+        const label = if (item.def.label.len > 0)
+            item.def.label
+        else if (item.signature.len == 0)
+            item.def.name
+        else
+            item.signature;
+        try text.print(ev.arena, "{d}-{d}  {s}", .{ item.def.first, item.def.last, label });
         if (items) |list| {
             const row = try git_symbol_row(ev, &item);
             try put(ev, row, "line", value.int_value(item.def.first));

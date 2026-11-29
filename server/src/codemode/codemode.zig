@@ -812,7 +812,10 @@ fn run_parsed(
             "{s}\nno code ran: the argument check before the run found {d} problem{s}",
             .{ found.text, found.count, if (found.count == 1) "" else "s" },
         );
-        return read_ahead(arena, try refusal(arena, "script error", body, source.len), &options);
+        // As the reference's script error: the hint for the slip follows the problems.
+        const hint = try hint_module.hint_for(arena, source, body, try tool_names(arena, catalog));
+        const text = if (hint.len > 0) try arena.print("{s}\nhint: {s}", .{ body, hint }) else body;
+        return read_ahead(arena, try refusal(arena, "script error", text, source.len), &options);
     }
     // A script with effects drops the kept run before it runs; one that only reads keeps it.
     if (options.kept) |slot| {

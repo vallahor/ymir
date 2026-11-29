@@ -4977,6 +4977,168 @@ test "reference receivers: stacks on an owned shell child" {
     try expect_receiver_text(try project.run("cm-stacks", code, true), true, refusal);
 }
 
+/// A real repository at the project root: one commit of `path` with `committed`, then
+/// `path` written again with `changed` (reference: test_kit.git_repo, then test_kit.write).
+fn reference_git_repo(
+    project: *ReferenceProject,
+    path: []const u8,
+    committed: []const u8,
+    changed: []const u8,
+) !void {
+    const arena = project.memory.allocator();
+    try project.write(path, committed);
+    const command = "git init -q -b main && git add -A && git -c user.name=t " ++
+        "-c user.email=t@example.com -c commit.gpgsign=false commit -q -m init";
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
+    const result = project.harness.run(arena, .bash, args, false, &project.stop, .direct);
+    errdefer std.debug.print("Git fixture: {s}\n", .{result.text});
+    try testing.expect(!result.failed);
+    try project.write(path, changed);
+}
+
+// reference: src/agent_core/git_state_test.odin:13
+test "reference receivers: git and git_data on a real repository" {
+    const io = testing.io;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    try reference_git_repo(
+        &project,
+        "src/a.odin",
+        "package a\n\nparse_args :: proc() {}\n",
+        "package a\n\nparse_args :: proc() { x := 1 }\n",
+    );
+    var coordination: Coordination = undefined;
+    try coordination.open(testing.allocator, io, project.clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{
+            .id = "yw_git",
+            .session = "s_reference",
+            .cwd = project.harness.context.root,
+            .role = .worker,
+        },
+    });
+    defer coordination.deinit();
+    // As the runner (process.zig): git_state takes the runner environment.
+    var git_env: std.process.Environ.Map = .init(arena);
+    defer git_env.deinit();
+    try git_env.put("HOME", try project.fixture.dir.realPathFileAlloc(io, "home", arena));
+    try git_env.put("PATH", "/opt/homebrew/bin:/usr/bin:/bin");
+    try project.start_with(.{}, null, &coordination);
+    defer project.session.deinit();
+    project.session.codemode.env = git_env;
+    try project.session.describe(.{ .form = .main });
+    const desc = (try ledger_schema(project.session.tools().schemas(), "codemode")).description;
+    var example: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, desc, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "Repo state: ")) example = line["Repo state: ".len..];
+    }
+    try testing.expect(example.len != 0);
+    const cases = [_][2][]const u8{
+        .{ example, "main @ " },
+        .{ example, "diff (uncommitted): 1 file, +1 -1: src/a.odin +1 -1" },
+        .{ "text(git_data{}.status.items[1].code)", "M" },
+        .{ "text(git{names={\"parse_args\"}})", "+parse_args :: proc() { x := 1 }" },
+        .{
+            "text(git{blame={path=\"src/a.odin\", symbol=\"parse_args\"}})",
+            "blame src/a.odin:3-3 [proc parse_args]: 1 commit\nL3-3 uncommitted",
+        },
+        .{
+            "local b=git_data{blame={path=\"src/a.odin\", from=1}}.blame; " ++
+                "text(fmt(\"%d-%d %d\", b.items[1].line, b.items[1].last, " ++
+                "#b.items[1].commit))",
+            "1-1 7",
+        },
+        .{
+            "text(git{show=\"HEAD:src/a.odin\", from=3})",
+            "HEAD:src/a.odin lines 3-3 of 3\n     3\tparse_args :: proc() {}",
+        },
+        .{
+            "text(git{dir=\"src\", range=\"HEAD..HEAD\"})",
+            "range HEAD..HEAD: HEAD has 0 commits not in HEAD",
+        },
+        .{ "text(git{symbols=true})", "src/a.odin (odin)\n  ~ function parse_args 3-3" },
+        .{ "text(git_data{symbols=true}.symbols.files[1].items[1].change)", "modified" },
+        .{
+            "text(git{show=\"HEAD:src/a.odin\", symbols=true})",
+            "HEAD:src/a.odin: 1 definitions (odin)\n3-3  parse_args proc",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("Code: {s}\n", .{case[0]});
+        try expect_receiver_text(try project.run("cm-git", case[0], true), false, case[1]);
+    }
+    for ([_][]const u8{ "git", "git_data" }) |helper| {
+        for ([_][]const u8{ "stat", "diff", "patch", "staged" }) |field| {
+            const codes = [_][]const u8{
+                try arena.print("{s}{{{s}=true}}", .{ helper, field }),
+                try arena.print("local args={{}}; args[\"{s}\"]=true; {s}(args)", .{
+                    field, helper,
+                }),
+            };
+            for (codes) |code| {
+                errdefer std.debug.print("Code: {s}\n", .{code});
+                const result = try project.run("cm-git", code, true);
+                try expect_receiver_text(
+                    result,
+                    true,
+                    try arena.print("unknown field {s}", .{field}),
+                );
+                try expect_receiver_text(result, true, "git{} includes a diff stat");
+                try expect_receiver_text(result, true, "git diff --cached");
+            }
+        }
+    }
+    try expect_receiver_text(
+        try project.run("cm-git", "git{branch=\"x\"}", true),
+        true,
+        "unknown field branch",
+    );
+    try expect_receiver_text(
+        try project.run("cm-git", "git{blame={path=\"src/a.odin\"}, log=3}", true),
+        true,
+        "blame takes no other field (got log)",
+    );
+    try expect_receiver_text(
+        try project.run("cm-git", "git{show=\"HEAD:src/a.odin\", log=3}", true),
+        true,
+        "show takes only from=, symbols= and dir= (got log)",
+    );
+    // audit: a code change is fine (empty text); with a claim elsewhere the file is outside
+    // it; rev= is refused.
+    try expect_receiver_text(
+        try project.run("cm-git", "text(\"[\" .. git{audit=true} .. \"]\")", true),
+        false,
+        "[]",
+    );
+    // The reference appends to the agent's claims; here the caller's live run claims.
+    try @import("../workers/db.zig").run_put(
+        coordination.db,
+        testing.allocator,
+        &.{ .id = "yw_git", .parent = "sup:s_reference", .state = .running },
+        "s_reference",
+        null,
+    );
+    const claimed = try project.run("cm-git", "claim{paths={\"docs\"}}", true);
+    errdefer std.debug.print("Claim: {s}\n", .{claimed.text});
+    try testing.expect(!claimed.is_error);
+    const audit = try project.run(
+        "cm-git",
+        "text(git{audit=true}); text(git_data{audit=true}.audit.items[1].kind)",
+        true,
+    );
+    try expect_receiver_text(audit, false, "src/a.odin:3 outside-claim\n");
+    try expect_receiver_text(audit, false, "outside-claim");
+    try expect_receiver_text(
+        try project.run("cm-git", "git{audit=true, rev=\"HEAD\"}", true),
+        true,
+        "audit takes base=",
+    );
+}
+
 // reference: src/agent_core/nav_hint_test.odin:14
 test "reference: navigation hints arrive after script output" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
