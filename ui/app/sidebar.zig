@@ -38,6 +38,8 @@ pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX +
 pub const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
 const TAG_BYTES_MAX = 24;
+/// The wire cursor has up to 20 time digits, a colon and a session id.
+pub const CURSOR_BYTES_MAX = 21 + app_file.SESSION_ID_BYTES_MAX;
 
 /// The line height of the pixel metrics at the ui scale 1: the metrics give the scale by it.
 const PIXEL_LINE: f32 = 20;
@@ -170,6 +172,7 @@ pub const More = struct {
     project: u8,
     /// The sessions left out.
     count: u32,
+    next_page: bool,
 };
 
 const Child = struct {
@@ -209,6 +212,8 @@ pub const Side = struct {
     /// The first line in view, and the scroll state of the wheel.
     first: u32 = 0,
     wheel_remainder: f32 = 0,
+    next_bytes: [CURSOR_BYTES_MAX]u8 = undefined,
+    next_len: u16 = 0,
     background: workers.Background = .{},
     folded_workers: [app_file.SESSIONS_MAX]bool = @splat(false),
     pending: ?workers.RunId = null,
@@ -216,6 +221,18 @@ pub const Side = struct {
     revealed: u32 = 0,
     items: [LINES_MAX]Item = undefined,
     item_count: u32 = 0,
+
+    pub fn next_cursor(side: *const Side) ?[]const u8 {
+        if (side.next_len == 0) return null;
+        return side.next_bytes[0..side.next_len];
+    }
+
+    pub fn set_next_cursor(side: *Side, next: ?[]const u8) void {
+        const cursor = next orelse "";
+        assert(cursor.len <= CURSOR_BYTES_MAX);
+        @memcpy(side.next_bytes[0..cursor.len], cursor);
+        side.next_len = @intCast(cursor.len);
+    }
 
     pub fn lines(side: *const Side) []const Item {
         return side.items[0..side.item_count];
@@ -392,9 +409,11 @@ pub fn plan(app: *App) void {
             add_children(app, index, card);
         }
         const more = if (folded) 0 else listable - listed;
-        if (more > 0 or (!folded and state.shown > 0)) {
+        const next = project == 0 and !folded and !side.active_only and
+            side.next_cursor() != null and app.session_count() < app_file.SESSIONS_MAX;
+        if (more > 0 or next or (!folded and state.shown > 0)) {
             side.add(.{
-                .line = .{ .more = .{ .project = project, .count = more } },
+                .line = .{ .more = .{ .project = project, .count = more, .next_page = next } },
                 .card = card,
             });
         }
@@ -1062,6 +1081,10 @@ fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool) Err
         if (try link(ctx, @src(), text, "show_more")) {
             state.shown = (if (state.shown > 0) state.shown else PROJECT_ROWS) +| PROJECT_MORE;
             ctx.refresh(@src());
+        }
+    } else if (more.next_page) {
+        if (try link(ctx, @src(), "Show more", "show_more")) {
+            if (app.intent == .none) app.intent = .more_sessions;
         }
     }
     if (state.shown > 0) {

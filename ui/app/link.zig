@@ -8,6 +8,7 @@
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
+const sidebar = @import("sidebar.zig");
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
@@ -27,7 +28,7 @@ const App = app_file.App;
 const Change = ymir_client.timeline.Change;
 
 /// The sessions one `project/sessions` call asks for.
-pub const SESSIONS_PAGE: i64 = 200;
+pub const SESSIONS_PAGE: u32 = 200;
 /// The host's messages one `read_host` reads; the rest wait for the next pass, after a frame.
 const MESSAGES_PER_PASS_MAX = 256;
 /// The paths one `x-ymir/files/find` asks for.
@@ -60,6 +61,7 @@ const Rosters = @FieldType(@FieldType(App, "side"), "background");
 
 pub const SessionPage = struct {
     sessions: []const wire.SessionSummary,
+    next: ?[]const u8 = null,
     background: Rosters = .{},
     received: [Rosters.OWNERS_MAX]bool = @splat(false),
     partial: bool = false,
@@ -74,31 +76,40 @@ pub fn fetch_sessions(
 ) ymir_client.client.Error!?*SessionPage {
     if (!client.serves(.@"project/sessions")) return null;
     method.* = .@"project/sessions";
-    const sessions = try project_sessions(client, arena, project);
-    return fetch_rosters(client, arena, sessions, method);
+    const listed = try project_sessions(client, arena, project, SESSIONS_PAGE, null);
+    return fetch_rosters(client, arena, listed, method);
 }
 
 fn project_sessions(
     client: *Client,
     arena: Allocator,
     project: Project,
-) ymir_client.client.Error![]const wire.SessionSummary {
+    limit: u32,
+    before: ?[]const u8,
+) ymir_client.client.Error!wire.ProjectSessionsResult {
     const params: wire.ProjectSessionsParams = switch (project) {
-        .id => |id| .{ .project = id, .limit = SESSIONS_PAGE },
-        .root => |root| .{ .root = root, .limit = SESSIONS_PAGE },
+        .id => |id| .{ .project = id, .limit = limit, .before = before },
+        .root => |root| .{ .root = root, .limit = limit, .before = before },
     };
     const listed = try client.call(arena, .@"project/sessions", params);
-    return listed.sessions;
+    if (listed.next) |next| {
+        if (next.len == 0 or next.len > sidebar.CURSOR_BYTES_MAX) return error.BadMessage;
+        if (before) |cursor| {
+            if (std.mem.eql(u8, next, cursor)) return error.BadMessage;
+        }
+    }
+    return listed;
 }
 
 fn fetch_rosters(
     client: *Client,
     arena: Allocator,
-    sessions: []const wire.SessionSummary,
+    listed: wire.ProjectSessionsResult,
     method: *wire.Method,
 ) ymir_client.client.Error!*SessionPage {
     const page = try arena.create(SessionPage);
-    page.* = .{ .sessions = sessions };
+    const sessions = listed.sessions;
+    page.* = .{ .sessions = sessions, .next = listed.next };
     if (!client.serves(.@"workers/list")) return page;
     method.* = .@"workers/list";
     const limit = @min(sessions.len, Rosters.OWNERS_MAX);
@@ -120,6 +131,7 @@ fn fetch_rosters(
 
 pub fn install_sessions(app: *App, page: *const SessionPage) app_file.SessionsError!void {
     try app.set_sessions(page.sessions);
+    app.side.set_next_cursor(page.next);
     app.side.background = page.background;
     app.side.folded_workers = @splat(false);
     if (page.partial) app.composer.set_notice(.info, "Worker list is partial", .{});
@@ -160,7 +172,8 @@ pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const 
 
 fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []const u8) Error!void {
     const project: Project = .{ .root = root };
-    const sessions = try project_sessions(client, arena, project);
+    const first = try project_sessions(client, arena, project, SESSIONS_PAGE, null);
+    const sessions = first.sessions;
     const draft_key = try app.gpa.print("new:{s}", .{root});
     var adopted = false;
     defer if (!adopted) app.gpa.free(draft_key);
@@ -189,9 +202,9 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
         try app.add_session(id);
         try opened;
         const listed = if (kind == .created)
-            try project_sessions(client, arena, project)
+            try project_sessions(client, arena, project, SESSIONS_PAGE, null)
         else
-            sessions;
+            first;
         var method: wire.Method = .@"workers/list";
         const page = try fetch_rosters(client, arena, listed, &method);
         try install_sessions(app, page);
@@ -387,6 +400,17 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     for (values.settings) |setting| app.take_setting(setting);
 }
 
+fn more_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    const before = app.side.next_cursor() orelse return;
+    const room = app_file.SESSIONS_MAX - app.session_count();
+    if (room == 0 or !client.serves(.@"project/sessions")) return;
+    const page = try project_sessions(client, arena, project, @min(room, SESSIONS_PAGE), before);
+    try app.append_sessions(page.sessions);
+    app.side.set_next_cursor(page.next);
+    const shown = &app.side.projects[0].shown;
+    shown.* = @max(shown.*, sidebar.PROJECT_ROWS) + sidebar.PROJECT_MORE;
+}
+
 /// Does what the last frame asked. A failure is a notice; only a lost link is an error.
 pub fn perform(app: *App, client: *Client, arena: Allocator, project: Project) LinkError!void {
     const intent = app.take_intent();
@@ -432,6 +456,7 @@ fn perform_intent(
                 }
             }
         },
+        .more_sessions => try more_sessions(app, client, arena, project),
         .create => try create(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
         .compact => if (app.current()) |id| try compact(client, arena, id),

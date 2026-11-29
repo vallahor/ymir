@@ -14,7 +14,8 @@ const PNG = "\x89PNG\r\n\x1a\n";
 const HELLO =
     \\{"protocol_version":1,"server_info":{"name":"test","version":"1"},
     \\ "client":{"id":"client","level":"drive"},"capabilities":{"methods":["initialize",
-    \\ "project/sessions","session/subscribe","session/read","workers/list","turn/start"]}}
+    \\ "project/sessions","session/subscribe","session/read","session/unsubscribe",
+    \\ "workers/list","turn/start"]}}
 ;
 const ROOT = "{\"id\":\"root\",\"status\":\"idle\",\"last_seq\":7}";
 const ROOT_READ = "{\"session\":" ++ ROOT ++ "}";
@@ -355,6 +356,65 @@ test "session browsing: the first completed turn reads the server title" {
     s.reset();
     try s.frames(&.{"Root work"});
     try testing.expectEqual(0, s.title_count("root"));
+}
+
+// no reference test: GUI tests for Show More or paging through project/sessions.
+test "session browsing: Show More opens access to two older sessions" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const first =
+        \\{"sessions":[{"id":"root","title":"Root work","status":"idle"}],"next":"100:root"}
+    ;
+    const older =
+        \\{"sessions":[{"id":"older-a","title":"Older A","status":"idle"},
+        \\ {"id":"older-b","title":"Older B","status":"idle"}]}
+    ;
+    try s.start(first, &.{ROSTER});
+    try s.frames(&.{"Root work"});
+    try testing.expect(s.ctx.find_tag("show_more") != null);
+    try s.reply(0, older);
+    try s.view.click_tag(s.ctx, "show_more");
+    _ = try s.view.settle(s.ctx, &s.app);
+    try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    s.reset();
+    try s.frames(&.{ "Root work", "Older A", "Older B" });
+    try testing.expect(s.ctx.find_tag("show_more") == null);
+
+    try open_older(&s, "older-a", "Only A");
+    s.app.composer.set_text("Draft A");
+    try open_older(&s, "older-b", "Only B");
+    try testing.expectEqualStrings("", s.app.composer.text());
+    s.app.composer.set_text("Draft B");
+    try open_older(&s, "older-a", "Only A");
+    try testing.expectEqualStrings("Draft A", s.app.composer.text());
+    try open_older(&s, "older-b", "Only B");
+    try testing.expectEqualStrings("Draft B", s.app.composer.text());
+}
+
+fn open_older(s: *Screen, id: []const u8, text: []const u8) !void {
+    const index = s.app.find_session(id) orelse return error.MissingOlderSession;
+    const arena = s.arena.allocator();
+    const session = try arena.print(
+        "{{\"id\":\"{s}\",\"status\":\"idle\",\"last_seq\":7}}",
+        .{id},
+    );
+    const snapshot = try arena.print(
+        "{{\"last_seq\":7,\"snapshot\":{{\"snapshot_seq\":7,\"session\":{s}," ++
+            "\"items\":[{{\"id\":\"prompt\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":\"{s}\"}}}}]}}}}",
+        .{ session, text },
+    );
+    try s.reply(0, snapshot);
+    try s.reply(1, try arena.print("{{\"session\":{s}}}", .{session}));
+    try s.reply(2, "{}"); // Unsubscribe the previous session.
+    try s.reply(3, "{}"); // The optional worker list.
+    s.app.intent = .{ .open = index };
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    s.reset();
+    try testing.expectEqualStrings(id, s.app.current() orelse return error.NotOpen);
+    try testing.expectEqual(1, s.app.timeline.rows.len);
+    try testing.expectEqualStrings(text, s.app.timeline.row(0).body);
 }
 
 test "reconnect receiver: a late prompt reply leaves the draft and does not send it twice" {
