@@ -1307,6 +1307,11 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         }
     }
     if (change == .applied) {
+        if (event.type == .@"session.updated") {
+            if (decode(wire.SessionUpdatedData, scratch, event.data)) |data| {
+                if (data.title) |title| app.set_session_title(id, title);
+            }
+        }
         app.set_status(id, app.timeline.session_status);
         if (app.timeline.revision != before) app.take_crumb_prompt(before);
     }
@@ -1470,7 +1475,14 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator) Error!bool {
         };
         switch (try apply(app, arena, message)) {
             .ignored => {},
-            .applied => changed = true,
+            .applied => {
+                changed = true;
+                if (message == .event) {
+                    if (message.event.type == .@"turn.completed") {
+                        try refresh_untitled_session(app, client, arena, message.event.session);
+                    }
+                }
+            },
             // The host lost events for this client: a new snapshot of the open session.
             .resync => if (app.current()) |current| {
                 const id = try arena.dupe(u8, current);
@@ -1480,6 +1492,22 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator) Error!bool {
         }
     }
     return true;
+}
+
+// Some first turns set the title in the runner without a separate title event.
+fn refresh_untitled_session(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    id: []const u8,
+) Error!void {
+    if (!client.serves(.@"session/read")) return;
+    const index = app.find_session(id) orelse return;
+    if (!app.is_current(index) or app.session_title(index).len != 0) return;
+    const read = client.call(arena, .@"session/read", .{ .session = id }) catch |err|
+        return report(app, client, "session/read", err);
+    if (!std.mem.eql(u8, read.session.id, id)) return error.BadMessage;
+    app.set_session_title(id, read.session.title);
 }
 
 /// Freeze uncertain deliveries; an offline frame cannot send or acknowledge them.

@@ -562,7 +562,7 @@ pub const App = struct {
             for (summaries[0..index]) |before| {
                 if (std.mem.eql(u8, before.id, summary.id)) return error.DuplicateSessionId;
             }
-            bytes += summary.id.len + @min(summary.title.len, TITLE_BYTES_MAX);
+            bytes += summary.id.len + TITLE_BYTES_MAX;
         }
         app.sessions.clearRetainingCapacity();
         app.store.clearRetainingCapacity();
@@ -571,7 +571,7 @@ pub const App = struct {
         errdefer comptime unreachable;
         for (summaries) |summary| {
             const id = app.put(summary.id);
-            const title = app.put(markdown.clip_utf8(summary.title, TITLE_BYTES_MAX));
+            const title = app.put_title(summary.title);
             app.sessions.appendAssumeCapacity(.{
                 .id = id,
                 .title = title,
@@ -591,10 +591,10 @@ pub const App = struct {
         if (app.session_count() == SESSIONS_MAX) return error.TooManySessions;
         if (id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
         try app.sessions.ensureUnusedCapacity(app.gpa, 1);
-        try app.store.ensureUnusedCapacity(app.gpa, id.len);
+        try app.store.ensureUnusedCapacity(app.gpa, id.len + TITLE_BYTES_MAX);
         errdefer comptime unreachable;
         const span = app.put(id);
-        const title: Span = .{ .start = span.start, .len = 0 };
+        const title = app.put_title("");
         app.sessions.insertAssumeCapacity(0, .{ .id = span, .title = title, .status = .idle });
         if (app.current() != null) app.selected = app.find_session(app.current().?) orelse 0;
     }
@@ -603,6 +603,24 @@ pub const App = struct {
         const start: u32 = @intCast(app.store.items.len);
         app.store.appendSliceAssumeCapacity(bytes);
         return .{ .start = start, .len = @intCast(bytes.len) };
+    }
+
+    fn put_title(app: *App, title: []const u8) Span {
+        const empty: [TITLE_BYTES_MAX]u8 = @splat(0);
+        var span = app.put(&empty);
+        app.write_title(&span, title);
+        return span;
+    }
+
+    fn write_title(app: *App, span: *Span, title: []const u8) void {
+        const clipped = markdown.clip_utf8(title, TITLE_BYTES_MAX);
+        @memcpy(app.store.items[span.start..][0..clipped.len], clipped);
+        span.len = @intCast(clipped.len);
+    }
+
+    pub fn set_session_title(app: *App, id: []const u8, title: []const u8) void {
+        const index = app.find_session(id) orelse return;
+        app.write_title(&app.sessions.items[index].title, title);
     }
 
     pub fn set_status(app: *App, id: []const u8, status: wire.SessionStatus) void {

@@ -314,6 +314,49 @@ test "session browsing: a timed out roster does not suppress root rows" {
     try s.expect_draft(draft_bytes);
 }
 
+// no reference test: GUI tests for session.updated or first-prompt title refresh.
+test "session browsing: a live title event renames the open row" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(ROOTS_ONLY, &.{ "{}", "{}" });
+    const event =
+        \\{"session":"root","seq":8,"type":"session.updated","data":{"title":"Named now"}}
+    ;
+    try send_event(s.peer.?, event);
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    s.reset();
+    try s.frames(&.{ "Named now", "Other work" });
+    const stale =
+        \\{"session":"root","seq":8,"type":"session.updated","data":{"title":"Stale"}}
+    ;
+    try send_event(s.peer.?, stale);
+    try testing.expect(!try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    s.reset();
+    try s.frames(&.{ "Named now", "Other work" });
+}
+
+// no reference test: GUI tests for first-prompt title refresh over the wire.
+test "session browsing: the first completed turn reads the server title" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start("{\"sessions\":[" ++ ROOT ++ "]}", &.{ROSTER});
+    try s.frames(&.{"root"});
+    const event =
+        \\{"session":"root","seq":8,"type":"turn.completed","data":{"status":"completed"}}
+    ;
+    try send_event(s.peer.?, event);
+    const named =
+        \\{"session":{"id":"root","title":"Root work","status":"idle","last_seq":8}}
+    ;
+    try s.reply(0, named);
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    s.reset();
+    try s.frames(&.{"Root work"});
+    try testing.expectEqual(0, s.title_count("root"));
+}
+
 test "reconnect receiver: a late prompt reply leaves the draft and does not send it twice" {
     var s: Screen = undefined;
     try s.init();
