@@ -50,6 +50,31 @@ test "ymui frame: a box with a label in pixels" {
     try expect_golden(.pixels(size, 1), BoxWithLabel{}, @embedFile("testdata/box_label_pixels.txt"));
 }
 
+const ClippedRow = struct {
+    index: u32,
+
+    pub fn run(row: ClippedRow, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{
+            .key = .{ .number = row.index },
+            .clip_x = true,
+        });
+        _ = try element.label(ctx, @src(), "row", .{});
+        element.box_end(ctx);
+    }
+};
+
+// no reference test: Clay clip bookkeeping is specific to the Zig renderer.
+test "ymui frame: virtual rows retire unused clip containers" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view: Testing = .init(gpa, .cells(20, 5));
+    defer view.deinit();
+    const rows_max = 120; // Clay reserves 100 clip containers.
+    for (0..rows_max) |index| {
+        _ = try renderer.run_frame(ctx, &view, ClippedRow{ .index = @intCast(index) });
+    }
+}
+
 const ThreeColumns = struct {
     pub fn run(_: ThreeColumns, ctx: *Context) Error!void {
         _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
