@@ -425,7 +425,7 @@ pub const OpenError = error{
     Agent,
     /// The backend is not one this build has.
     Backend,
-    /// A newer ymir wrote session.db.
+    /// A newer ymir wrote project.db or session.db.
     Newer,
     /// Another runner holds the writer lock after the wait.
     Busy,
@@ -899,6 +899,7 @@ fn open_project_db(gpa: std.mem.Allocator, io: std.Io, root: []const u8) OpenErr
     var refusal: store.Refusal = .{};
     return store.open(.project, path_z, .read_write, &refusal) catch |err| switch (err) {
         error.NoMemory => error.OutOfMemory,
+        error.VersionNewer => error.Newer,
         else => error.Project,
     };
 }

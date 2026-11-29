@@ -43,7 +43,7 @@ pub const Schema = struct {
 
 pub fn of(kind: Kind) Schema {
     return switch (kind) {
-        .project => .{ .objects = &project, .version = 7, .versioned = true },
+        .project => .{ .objects = &project, .version = 6, .versioned = true },
         .session => .{ .objects = &session, .version = 4, .versioned = true },
         .run_session => .{ .objects = &run_session, .version = 0, .versioned = false },
         .planner => .{ .objects = &planner, .version = 3, .versioned = true },
@@ -187,7 +187,7 @@ const project = [_]Object{
     \\ reply_to INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0,
     \\ hops INTEGER NOT NULL DEFAULT 0, chain TEXT NOT NULL DEFAULT '',
     \\ delivered INTEGER NOT NULL DEFAULT 0, failed TEXT NOT NULL DEFAULT '',
-    \\ kind TEXT NOT NULL, priority TEXT NOT NULL,
+    \\ kind TEXT, priority TEXT,
     \\ run TEXT, status TEXT, exit INTEGER, tip TEXT, verdict TEXT)
     },
     .{ .name = "mail_to", .sql =

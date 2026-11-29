@@ -2634,9 +2634,11 @@ const BriefLater = struct {
 
 fn brief_mail(db: sqlite.Db, arena: Allocator, id: []const u8) ![]const BriefLater {
     var statement = try db.prepare(
-        \\SELECT id, at, sender, text, kind, strftime('%Y-%m-%d %H:%M UTC', at / 1000, 'unixepoch')
-        \\FROM mail WHERE recipient = ?1 AND sender <> 'ymir' AND NOT
-    ++ " " ++ db_module.WAKE_SQL ++ " ORDER BY at, id LIMIT ?2");
+        "SELECT id, at, sender, text, " ++ db_module.MAIL_KIND_SQL ++
+            ", strftime('%Y-%m-%d %H:%M UTC', at / 1000, 'unixepoch') " ++
+            "FROM mail WHERE recipient = ?1 AND sender <> 'ymir' AND NOT " ++
+            db_module.WAKE_SQL ++ " ORDER BY at, id LIMIT ?2",
+    );
     defer statement.finalize();
     try statement.bind_text(1, id);
     try statement.bind_int(2, db_module.ROWS_MAX);

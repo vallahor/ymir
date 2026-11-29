@@ -283,8 +283,21 @@ pub const SENDER_YMIR = "ymir";
 pub const COPY_PREFIX = "[ymir copy] ";
 /// The prefix of an approval's wake mail; `msg` refuses it (policy/approval.zig).
 pub const APPROVAL_PREFIX = "[ymir approval] ";
+// Only app rows (NULL kind) use the old flags and text prefixes. Typed rows never
+// infer their kind from the body, even when the body starts with a legacy prefix.
+pub const MAIL_KIND_SQL = "coalesce(kind, CASE " ++
+    "WHEN reply_to != 0 THEN 'reply' WHEN call != 0 THEN 'call' " ++
+    "WHEN instr(text, '" ++ APPROVAL_PREFIX ++ "') = 1 THEN 'approval' " ++
+    "WHEN urgent = 1 AND instr(text, '" ++ STEER_PREFIX ++ "') = 1 THEN 'steer' " ++
+    "WHEN sender = 'ymir' AND instr(text, '" ++ COPY_PREFIX ++ "') = 1 THEN 'copy' " ++
+    "WHEN sender = 'ymir' THEN 'notice' " ++
+    "WHEN instr(text, '[ymir finding] ') = 1 THEN 'finding' " ++
+    "WHEN instr(text, '[ymir decision] ') = 1 THEN 'decision' ELSE 'message' END)";
+const MAIL_PRIORITY_SQL = "coalesce(priority, CASE WHEN urgent != 0 THEN 'interrupt' " ++
+    "ELSE 'normal' END)";
+
 /// SQL for the approval wake row, which the model does not read.
-pub const WAKE_SQL = "(kind = 'approval')";
+pub const WAKE_SQL = "(" ++ MAIL_KIND_SQL ++ " = 'approval')";
 
 pub fn read_mail_kind(text: []const u8) error{BadRow}!MailKind {
     return std.meta.stringToEnum(MailKind, text) orelse error.BadRow;
@@ -418,23 +431,25 @@ pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
 }
 
 const MAIL_COLUMNS = "id, at, sender, recipient, text, urgent, call, reply_to, read, " ++
-    "hops, chain, delivered, failed, kind, run, status, exit, tip, priority, verdict";
+    "hops, chain, delivered, failed, " ++ MAIL_KIND_SQL ++ " AS kind, run, status, exit, tip, " ++
+    MAIL_PRIORITY_SQL ++ " AS priority, verdict";
 
 // The stored class is never changed by a wait. `?3` is the wait's JSON target object.
 const MAIL_NAMED = "(CASE WHEN kind = 'child_end' THEN run ELSE sender END) " ++
     "IN (SELECT value FROM json_each(nullif(?3, ''), '$.targets'))";
-const MAIL_CLASS = "CASE WHEN priority = 'interrupt' THEN 0 WHEN (" ++ MAIL_NAMED ++
-    ") AND kind IN ('message','urgent','steer','call','reply','finding','child_end') THEN 0 " ++
-    "WHEN priority = 'first' OR kind = 'child_end' THEN 1 ELSE 2 END";
+const MAIL_CLASS = "CASE WHEN " ++ MAIL_PRIORITY_SQL ++ " = 'interrupt' THEN 0 WHEN (" ++
+    MAIL_NAMED ++ ") AND " ++ MAIL_KIND_SQL ++
+    " IN ('message','urgent','steer','call','reply','finding','child_end') THEN 0 " ++
+    "WHEN " ++ MAIL_PRIORITY_SQL ++ " = 'first' OR kind = 'child_end' THEN 1 ELSE 2 END";
 // Only a typed wait changes delivery order. Ordinary inbox reads keep their old order.
 const MAIL_ORDER_KEYS = "CASE WHEN ?3 = '' THEN 0 ELSE (" ++ MAIL_CLASS ++
     ") END, urgent DESC, id";
 const MAIL_ORDER_SQL = " ORDER BY " ++ MAIL_ORDER_KEYS;
-const MAIL_HOLD_MATCH = " AND (?4 = 0 OR kind != 'child_end' OR NOT (" ++ MAIL_NAMED ++ "))";
+const MAIL_HOLD_MATCH = " AND (?4 = 0 OR kind IS NOT 'child_end' OR NOT (" ++ MAIL_NAMED ++ "))";
 const CALL_UNROUTED_OPEN = "failed = '' AND " ++
     "NOT EXISTS (SELECT 1 FROM mail r WHERE r.reply_to = mail.id) " ++
     "AND NOT EXISTS (SELECT 1 FROM kv WHERE kv.key = 'route:' || mail.id)";
-const ORACLE_ORDER_SQL = " ORDER BY CASE priority WHEN 'interrupt' THEN 0 " ++
+const ORACLE_ORDER_SQL = " ORDER BY CASE " ++ MAIL_PRIORITY_SQL ++ " WHEN 'interrupt' THEN 0 " ++
     "WHEN 'first' THEN 1 ELSE 2 END, urgent DESC, id";
 
 pub const MailOrder = struct {
@@ -521,9 +536,10 @@ pub fn wait_interrupt(
     }
     if (fingerprint == null or fingerprint.?.count > 0) {
         var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ ", " ++ MAIL_NAMED ++
-            " FROM mail WHERE recipient = ?1 AND read = 0 AND kind NOT IN " ++
-            "('approval','copy') AND id != coalesce(json_extract(?3, '$.handled_id'), 0) " ++
-            "AND (kind != 'call' OR (" ++ CALL_UNROUTED_OPEN ++ ")) " ++
+            " FROM mail WHERE recipient = ?1 AND read = 0 AND " ++ MAIL_KIND_SQL ++
+            " NOT IN ('approval','copy') " ++
+            "AND id != coalesce(json_extract(?3, '$.handled_id'), 0) " ++
+            "AND (" ++ MAIL_KIND_SQL ++ " != 'call' OR (" ++ CALL_UNROUTED_OPEN ++ ")) " ++
             "AND (" ++ MAIL_CLASS ++ ") = 0 AND " ++
             "(?2 = '' OR (kind = 'child_end' AND run = ?2))" ++
             " ORDER BY urgent DESC, id LIMIT 1");
@@ -739,7 +755,7 @@ pub fn notice_take_ordered(
 }
 
 pub const STEER_PREFIX = "[ymir steer from ";
-const STEER_SQL = "kind = 'steer'";
+const STEER_SQL = MAIL_KIND_SQL ++ " = 'steer'";
 const MailSelection = enum { all, steer, no_call };
 
 /// Waits leave these rows unread. The agent takes them at its next request boundary.
@@ -1738,6 +1754,57 @@ pub const TestDb = struct {
         t.tmp.cleanup();
     }
 };
+
+// reference: src/project_db/schema.odin:83-89,132-140 (app-created mail and version)
+test "project sharing: app version 6 delivers legacy and typed mail" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try TestDb.path_of(&buffer, &tmp);
+    const legacy_sql = "INSERT INTO mail(at, sender, recipient, text, urgent) " ++
+        "VALUES (1, 'yw_a', 'yw_b', 'from the app', 1)";
+    {
+        var app = try Db.open(path, .read_write_create);
+        defer app.close();
+        try app.exec(
+            \\CREATE TABLE mail (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+            \\ sender TEXT NOT NULL, recipient TEXT NOT NULL, text TEXT NOT NULL,
+            \\ urgent INTEGER NOT NULL DEFAULT 0, call INTEGER NOT NULL DEFAULT 0,
+            \\ reply_to INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0,
+            \\ hops INTEGER NOT NULL DEFAULT 0, chain TEXT NOT NULL DEFAULT '');
+            \\CREATE INDEX mail_to ON mail (recipient, read);
+            \\CREATE INDEX mail_reply ON mail (reply_to);
+            \\ALTER TABLE mail ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
+            \\ALTER TABLE mail ADD COLUMN failed TEXT NOT NULL DEFAULT '';
+            \\CREATE INDEX mail_sender ON mail (sender, id);
+        );
+        try app.set_user_version(6);
+        try app.exec(legacy_sql);
+    }
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, path, .read_write, &refusal);
+    defer db.close();
+    try testing.expectEqual(6, try db.user_version());
+    try db.exec(legacy_sql); // An app can still insert without the extension columns.
+    _ = try mail_send(db, .{
+        .event_kind = .notice,
+        .sender = SENDER_YMIR,
+        .recipient = "yw_b",
+        .text = "typed notice",
+        .notice_run = "yw_a",
+    }, 2);
+    const delivered = try mail_take(db, gpa, "yw_b", 3);
+    defer Mail.free_all(gpa, delivered);
+    try testing.expectEqual(3, delivered.len);
+    for (delivered[0..2]) |mail| {
+        try testing.expectEqual(MailKind.message, mail.kind());
+        try testing.expectEqual(MailPriority.interrupt, mail.priority);
+        try testing.expectEqualStrings("from the app", mail.text);
+    }
+    try testing.expectEqual(MailKind.notice, delivered[2].kind());
+    try testing.expectEqualStrings("yw_a", delivered[2].notice_run orelse "");
+}
 
 // no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
 test "workers db: only the live standalone process can keep its holds" {

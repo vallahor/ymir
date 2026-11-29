@@ -1960,6 +1960,31 @@ test "runner: opening a session with events and no backend row writes no setting
     try testing.expectEqual(@as(usize, 0), count(before, Runner.BACKEND_KEY ++ "="));
 }
 
+// reference: src/runner/runner.odin:135-137,225-234 (typed cause and failure text)
+test "project sharing: a newer project reports Newer, not Project" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const store = @import("../store/store.zig");
+    try fixture.tmp.dir.createDirPath(testing.io, ".ymir/local");
+    const path = try testing.allocator.printSentinel(
+        "{s}/.ymir/local/project.db",
+        .{fixture.root},
+        0,
+    );
+    defer testing.allocator.free(path);
+    {
+        var db = try store.Db.open(path, .read_write_create);
+        defer db.close();
+        try db.set_user_version(99);
+    }
+    try testing.expectError(error.Newer, fixture.open());
+    var buffer: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        "the session runner did not open: Newer",
+        Runner.open_error_text(&buffer, "s_1", error.Newer, 0),
+    );
+}
+
 test "runner: opening a session makes the project id and the local folder's .gitignore" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

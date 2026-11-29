@@ -185,15 +185,15 @@ test "store: a newer and an older file are refused with their text and stay unch
 }
 
 // no reference test: git grep -n 'schema version' a0301b53d -- src/worker_host
-// Project version 6 is the old Zig schema, not a reference schema.
-test "supervisor stall A1: project version 6 is refused without changes" {
+// Pre-v6 files still need a migration outside the shared-project path.
+test "project sharing: project version 5 is refused without changes" {
     var dir: TestDir = .init();
     defer dir.deinit();
     const path = dir.path("project.db");
     {
         var db = try Db.open(path, .read_write_create);
         defer db.close();
-        try db.exec("CREATE TABLE mail (id INTEGER PRIMARY KEY); PRAGMA user_version = 6");
+        try db.exec("CREATE TABLE mail (id INTEGER PRIMARY KEY); PRAGMA user_version = 5");
     }
     const before = try file_digest(path);
     var refusal: Refusal = .{};
@@ -206,9 +206,34 @@ test "supervisor stall A1: project version 6 is refused without changes" {
     }
     var buffer: [512]u8 = undefined;
     const text = refusal.message(&buffer, error.VersionOlder, path);
-    try testing.expectEqualStrings(": schema version 6 is older than this ymir knows (7); " ++
+    try testing.expectEqualStrings(": schema version 5 is older than this ymir knows (6); " ++
         "the file was not changed.", text[path.len..]);
     try testing.expectEqualSlices(u8, &before, &(try file_digest(path)));
+}
+
+// no reference test: git grep -n PROJECT_MIGRATIONS a0301b53d -- src/project_db/schema.odin
+// The previous project v7 layout was specific to typed mail.
+test "project sharing: version 7 with typed mail opens without changing its stamp" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    const path = dir.path("project.db");
+    {
+        var db = try Db.open(path, .read_write_create);
+        defer db.close();
+        try db.set_user_version(7);
+        try db.exec("CREATE TABLE mail (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, " ++
+            "priority TEXT NOT NULL, run TEXT, status TEXT, exit INTEGER, " ++
+            "tip TEXT, verdict TEXT);" ++
+            "INSERT INTO mail (id, kind, priority) VALUES (1, 'message', 'normal')");
+    }
+    var refusal: Refusal = .{};
+    var db = try open(.project, path, .read_write, &refusal);
+    defer db.close();
+    try testing.expectEqual(7, try db.user_version());
+    var mail = try db.prepare("SELECT kind FROM mail WHERE id = 1");
+    defer mail.finalize();
+    try testing.expect(try mail.step());
+    try testing.expectEqualStrings("message", mail.column_text(0));
 }
 
 test "store: a newer project file is refused for writing, read read-only, and keeps every byte" {
@@ -353,7 +378,7 @@ test "store: tables made on first use keep the version and their text" {
         schema.in_place.search_fts,
         &refusal,
     ) catch |err| try testing.expectEqual(error.Sqlite, err);
-    try testing.expectEqual(@as(u32, 7), try db.user_version());
+    try testing.expectEqual(@as(u32, 6), try db.user_version());
     var statement = try db.prepare("SELECT sql FROM sqlite_schema WHERE name = ?1");
     defer statement.finalize();
     for (objects) |object| {
@@ -371,7 +396,7 @@ test "store: a new project file has the decision table, its index and every obje
     var refusal: Refusal = .{};
     var db = try open(.project, dir.path("project.db"), .read_write, &refusal);
     defer db.close();
-    try testing.expectEqual(@as(u32, 7), try db.user_version());
+    try testing.expectEqual(@as(u32, 6), try db.user_version());
 
     var names = try db.prepare("SELECT group_concat(name, ' ') " ++
         "FROM (SELECT name FROM sqlite_schema " ++
