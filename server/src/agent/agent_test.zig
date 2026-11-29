@@ -237,7 +237,13 @@ const GuideProject = struct {
     set: @import("../mcp/tools.zig").Set,
     catalog: SessionCatalog,
 
+    const Coordination = @import("../runner/coordination.zig");
+
     fn init(project: *GuideProject, in_git: bool) !void {
+        return project.init_with(in_git, null);
+    }
+
+    fn init_with(project: *GuideProject, in_git: bool, coordination: ?*Coordination) !void {
         project.fixture = testing.tmpDir(.{});
         errdefer project.fixture.cleanup();
         project.memory = .init(gpa);
@@ -308,6 +314,15 @@ const GuideProject = struct {
         errdefer project.harness.deinit();
         const tools = @import("../harness/agent_tools.zig").of(&project.harness);
         project.set = try .build(arena, tools, &.{});
+        if (coordination) |owner| {
+            try owner.open(gpa, io, project.clock.clock(), .{
+                .project_db = try arena.printSentinel("{s}/project.db", .{home}, 0),
+                .planner_db = try arena.printSentinel("{s}/planner.db", .{home}, 0),
+                .ymir_db = try arena.printSentinel("{s}/ymir.db", .{home}, 0),
+                .caller = .{ .id = "sup:s_test", .session = "s_test", .cwd = root, .role = .main },
+            });
+        }
+        errdefer if (coordination) |owner| owner.deinit();
         try project.catalog.start(.{
             .gpa = gpa,
             .io = io,
@@ -323,6 +338,7 @@ const GuideProject = struct {
             .session = "s_test",
             .policy = &project.gate,
             .outcome = GUIDE_PIECES,
+            .coordination = coordination,
         });
     }
 
@@ -340,7 +356,12 @@ const GuideProject = struct {
     }
 
     fn deinit(project: *GuideProject) void {
+        project.deinit_with(null);
+    }
+
+    fn deinit_with(project: *GuideProject, coordination: ?*Coordination) void {
         project.catalog.deinit();
+        if (coordination) |owner| owner.deinit();
         project.harness.deinit();
         project.gate.deinit();
         project.fixture.cleanup();
@@ -672,6 +693,123 @@ test "ledger worktree hint: only executed creation is noted once" {
         const body = receiver.server.bodies.items[(calls.items.len - 2) * 2 + 1];
         try testing.expect(std.mem.find(u8, body, "[ymir worktree]") != null);
     }
+}
+
+// reference: src/agent_core/tool_catalog_test.odin:253
+const REFERENCE_CATALOG_CALL =
+    "\n" ++
+    "local admitted={}; for _,name in ipairs(ALL_TOOLS) do admitted[name]=true end\n" ++
+    "assert(admitted.read and admitted.edit and admitted.lsp)\n" ++
+    "assert(admitted.check or excluded.check)\n" ++
+    "local excluded={}; for _,d in ipairs(TOOL_CATALOG) do if not d.nested then exclu" ++
+    "ded[d.name]=d.reason end end\n" ++
+    "assert(excluded.codemode and not excluded.decide and not excluded.read_link and " ++
+    "not excluded.msg and not excluded.checkpoint and not excluded.rewind and not exc" ++
+    "luded.ask_user)\n" ++
+    "for _,name in ipairs({'codemode'}) do\n" ++
+    "  local ok,why=pcall(tools[name],{}); assert(not ok and string.find(why,excluded" ++
+    "[name],1,true))\n" ++
+    "end\n" ++
+    "local raw=tools.read{path='input.txt'}\n" ++
+    "local found=false; for line in string.lines(raw) do if string.find(line,'value: " ++
+    "string,',1,true) then found=true end end\n" ++
+    "assert(found)\n" ++
+    "tools.edit{path='input.txt',oldText=[=[Item :: struct {\n" ++
+    "  value: string,\n" ++
+    "}]=],newText=[=[Item :: struct {\n" ++
+    "  value: int,\n" ++
+    "}]=]}\n" ++
+    "assert(string.find(tools.read{path='input.txt'},'value: int,',1,true))\n" ++
+    "return 'native-catalog'\n";
+test "ledger catalog dispatch: edit, one confirmation and cancel" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: GuideProject = undefined;
+    var coordination: GuideProject.Coordination = undefined;
+    try project.init_with(false, &coordination);
+    defer project.deinit_with(&coordination);
+    const arena = project.memory.allocator();
+    const dir = project.fixture.dir;
+    const root = try dir.realPathFileAlloc(testing.io, "repo", arena);
+    try dir.writeFile(testing.io, .{
+        .sub_path = "repo/input.txt",
+        .data = "Item :: struct {\n  value: string,\n}\n",
+    });
+    const tools = project.catalog.tools();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const snapshot = tools.run(arena, .{
+        .id = "snapshot",
+        .name = "codemode",
+        .args_json = "{\"language\":\"lua\",\"code\":\"tools.read{path='input.txt'}; " ++
+            "tools.read{path='input.txt'}; return 'snapshot'\"}",
+    }, &stop);
+    try testing.expect(!snapshot.is_error);
+    const args = try std.json.Stringify.valueAlloc(arena, .{
+        .language = "lua",
+        .code = REFERENCE_CATALOG_CALL,
+    }, .{});
+    const replies = [_]fake.Reply{
+        try guide_answer(arena, "", &.{.{
+            .id = "lua-script",
+            .name = "codemode",
+            .args_json = args,
+        }}),
+        .{ .script = .{ .text = "done" } },
+        try guide_answer(arena, "", &.{.{
+            .id = "ask",
+            .name = "codemode",
+            .args_json = "{\"language\":\"lua\",\"code\":\"assert(not pcall(tools.worker,{})); " ++
+                "tools.write{path='approved.txt',content='once'}\"}",
+        }}),
+        .{ .script = .{ .text = "done" } },
+    };
+    var receiver: Harness = undefined;
+    try receiver.start(&replies, false);
+    defer receiver.close();
+    const native = &receiver.native;
+    native.config.parts.cwd = root;
+    native.tools = tools;
+    native.gate = project.gate.agent_gate();
+    var output: std.Io.Writer.Allocating = .init(arena);
+    try native.agent().prompt(.{ .text = "go" });
+    try pull(native, &output, null);
+    const result = try guide_result(native, "lua-script");
+    errdefer std.debug.print("catalog result:\n{s}\n", .{result.parts[0].text});
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.find(u8, result.parts[0].text, "native-catalog") != null);
+    var history_results: usize = 0;
+    for (native.history.items()) |message| for (message.blocks) |block| {
+        if (block == .tool_result) history_results += 1;
+    };
+    try testing.expectEqual(1, history_results);
+    const changed = try dir.readFileAlloc(testing.io, "repo/input.txt", arena, .limited(100));
+    try testing.expectEqualStrings("Item :: struct {\n  value: int,\n}\n", changed);
+
+    var ask_policy = try GuideProject.Policy.load(testing.allocator, &.{}, .{
+        .workspace = root,
+        .project = root,
+    });
+    ask_policy.mode = .ask;
+    project.gate.put(ask_policy, true);
+    output.clearRetainingCapacity();
+    try native.agent().prompt(.{ .text = "go" });
+    try pull(native, &output, true);
+    const asked = try guide_result(native, "ask");
+    errdefer std.debug.print("confirmation result:\n{s}\nevents:\n{s}\n", .{
+        asked.parts[0].text, output.written(),
+    });
+    try testing.expect(!asked.is_error);
+    try testing.expectEqual(1, std.mem.count(u8, output.written(), "\napproval "));
+    try receiver.finish();
+
+    stop.store(true, .release);
+    const cancelled = tools.run(arena, .{
+        .id = "cancel",
+        .name = "codemode",
+        .args_json = "{\"language\":\"lua\",\"code\":" ++
+            "\"tools.write{path='never',content='bad'}\"}",
+    }, &stop);
+    try testing.expect(cancelled.is_error);
+    try testing.expectError(error.FileNotFound, dir.access(testing.io, "repo/never", .{}));
 }
 
 // reference: src/agent_core/guide_test.odin:183
