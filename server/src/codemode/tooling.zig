@@ -204,7 +204,8 @@ pub fn list_files(
     defer environment.deinit();
     for (env) |assignment| {
         const name, const value = std.mem.cutScalar(u8, assignment, '=') orelse continue;
-        try environment.put(name, value);
+        // Windows can include per-drive entries such as =C:=C:\\work. Git uses an explicit root.
+        if (std.process.Environ.Map.validateKeyForPut(name)) try environment.put(name, value);
     }
     const result = std.process.run(arena, io, .{
         .argv = &.{ "git", "-C", root, "ls-files", "-z" },

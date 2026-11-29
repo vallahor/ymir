@@ -7,6 +7,7 @@
 //! link never replaces a file that another process made first.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const paths = @import("paths.zig");
 
 pub const FILE = "project.json";
@@ -234,11 +235,18 @@ fn make_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u
         .{ out, FILE_VERSION },
     ) catch unreachable;
     dir.writeFile(io, .{ .sub_path = temp_name, .data = body }) catch return error.Io;
-    defer dir.deleteFile(io, temp_name) catch |err| std.log.debug(
+    var renamed = false;
+    defer if (!renamed) dir.deleteFile(io, temp_name) catch |err| std.log.debug(
         "project: temp file: {t}",
         .{err},
     );
-    dir.hardLink(temp_name, dir, FILE, io, .{}) catch |err| switch (err) {
+    // The Windows Io backend does not implement hard links. A non-replacing rename
+    // preserves the same atomic publication and the first writer still wins.
+    const publish = switch (builtin.os.tag) {
+        .windows => dir.renamePreserve(temp_name, dir, FILE, io),
+        else => dir.hardLink(temp_name, dir, FILE, io, .{}),
+    };
+    publish catch |err| switch (err) {
         // Another process made it first: its id wins.
         error.PathAlreadyExists => {
             if (try read_id(gpa, io, root, out)) return;
@@ -246,6 +254,7 @@ fn make_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u
         },
         else => return error.Io,
     };
+    renamed = builtin.os.tag == .windows;
 }
 
 const testing = std.testing;

@@ -29,6 +29,7 @@ const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const records = @import("records.zig");
 const session_module = host.session_module;
+const transport = host.transport;
 const fd_module = host.fd_module;
 const TimerId = @import("../loop/timers.zig").TimerId;
 const trust = @import("../settings/trust.zig");
@@ -59,6 +60,7 @@ pub const Runner = struct {
     state: State = .free,
     gen: u32 = 0,
     fd: Fd = host.FD_NONE,
+    stream: transport.Stream = if (transport.is_windows) .{} else {},
     session: []u8 = &.{},
     project: u32 = 0,
     reader: frame.LineReader = undefined,
@@ -419,6 +421,12 @@ fn drop_launch_slot(h: *Host, slot: u32) void {
 }
 
 fn discard_launch(h: *Host, slot: u32, started: host.Started) void {
+    if (transport.is_windows) {
+        const entry = &h.runners[slot];
+        const key = host.token(.runner_child, slot, entry.gen, 0);
+        process.Child.discard_redirected(h.gpa, h.loop, key, started);
+        return;
+    }
     fd_module.close(started.fd);
     if (started.pid) |pid| {
         const entry = &h.runners[slot];
@@ -430,33 +438,37 @@ fn discard_launch(h: *Host, slot: u32, started: host.Started) void {
 fn publish_launch(h: *Host, slot: u32, started: host.Started) bool {
     const entry = &h.runners[slot];
     const gen = entry.gen;
-    h.loop.watch_fd(started.fd, .{ .read = true }, host.token(.runner_fd, slot, gen, 0)) catch {
-        discard_launch(h, slot, started);
-        return false;
-    };
-    if (started.pid) |pid| {
-        entry.child.adopt_stdio(h.gpa, h.loop, host.token(.runner_child, slot, gen, 0), pid);
-        if (entry.child.end != null) {
-            entry.child.deinit();
-            h.loop.unwatch_fd(started.fd) catch |err| std.log.warn(
-                "host: a runner unwatch failed: {t}",
-                .{err},
-            );
-            fd_module.close(started.fd);
+    if (transport.is_windows) {
+        if (!attach_redirected(h, slot, started)) return false;
+    } else {
+        h.loop.watch_fd(started.fd, .{ .read = true }, host.token(.runner_fd, slot, gen, 0)) catch {
+            discard_launch(h, slot, started);
             return false;
+        };
+        if (started.pid) |pid| {
+            entry.child.adopt_stdio(h.gpa, h.loop, host.token(.runner_child, slot, gen, 0), pid);
+            if (entry.child.end != null) {
+                entry.child.deinit();
+                h.loop.unwatch_fd(started.fd) catch |err| std.log.warn(
+                    "host: a runner unwatch failed: {t}",
+                    .{err},
+                );
+                fd_module.close(started.fd);
+                return false;
+            }
+            entry.has_process = true;
+            if (h.config.records_dir.len != 0) {
+                entry.record = records.groups.session(
+                    h.io,
+                    h.config.records_dir,
+                    @intCast(pid),
+                ) catch null;
+            }
         }
-        entry.has_process = true;
-        if (h.config.records_dir.len != 0) {
-            entry.record = records.groups.session(
-                h.io,
-                h.config.records_dir,
-                @intCast(pid),
-            ) catch null;
-        }
+        entry.fd = started.fd;
     }
     const now = h.loop.now_ns();
     entry.state = .live;
-    entry.fd = started.fd;
     entry.outbox = .init(RUNNER_OUT_BYTES);
     entry.started_ns = now;
     entry.active_ns = now;
@@ -469,10 +481,41 @@ fn publish_launch(h: *Host, slot: u32, started: host.Started) bool {
     return true;
 }
 
+fn attach_redirected(h: *Host, slot: u32, started: host.Started) bool {
+    const entry = &h.runners[slot];
+    const key = host.token(.runner_fd, slot, entry.gen, 0);
+    const space = entry.reader.writable(h.gpa) catch {
+        discard_launch(h, slot, started);
+        return false;
+    };
+    entry.stream.open(h.loop, started.output, started.input, key, .associate) catch {
+        discard_launch(h, slot, started);
+        return false;
+    };
+    const child_key = host.token(.runner_child, slot, entry.gen, 0);
+    entry.child.adopt_redirected(h.gpa, h.loop, child_key, started);
+    if (entry.child.end != null) {
+        entry.stream.close();
+        entry.child.deinit();
+        return false;
+    }
+    entry.stream.read(space) catch {
+        entry.stream.close();
+        entry.child.deinit();
+        return false;
+    };
+    entry.has_process = true;
+    return true;
+}
+
 pub fn on_fd(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
     if (slot >= h.runners.len) return;
     const entry = &h.runners[slot];
     if (entry.state != .live or entry.gen != gen) return;
+    if (transport.is_windows) {
+        if (ev.kind == .completion) completion(h, slot, ev);
+        return;
+    }
     switch (ev.kind) {
         .readable => readable(h, slot),
         .writable => flush(h, slot),
@@ -480,8 +523,28 @@ pub fn on_fd(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
     }
 }
 
+fn completion(h: *Host, slot: u32, ev: host.Event) void {
+    const entry = &h.runners[slot];
+    if (entry.stream.read_op.finish(ev)) {
+        if (ev.status != 0 or ev.bytes == 0)
+            return gone(h, slot, "the session runner exited", true);
+        if (!runner_bytes(h, slot, ev.bytes)) return;
+        const space = entry.reader.writable(h.gpa) catch {
+            gone(h, slot, "the host is out of memory", true);
+            return;
+        };
+        entry.stream.read(space) catch return gone(h, slot, "the session runner exited", true);
+    } else if (entry.stream.write_op.finish(ev)) {
+        if (ev.status != 0 or ev.bytes == 0) {
+            entry.stream.close_write();
+            return;
+        }
+        entry.outbox.consume(ev.bytes);
+    }
+    flush(h, slot);
+}
+
 fn readable(h: *Host, slot: u32) void {
-    const ref = runner_ref(h, slot);
     var reads: u32 = 0;
     while (reads < READS_PER_EVENT) : (reads += 1) {
         const entry = &h.runners[slot];
@@ -504,29 +567,41 @@ fn readable(h: *Host, slot: u32) void {
             gone(h, slot, "the session runner exited", true);
             return;
         }
-        entry.reader.commit(@intCast(count));
-        var lines: u32 = 0;
-        while (lines <= frame.MESSAGE_BYTES_MAX) : (lines += 1) {
-            const next = h.runners[slot].reader.next();
-            switch (next.status) {
-                .more => break,
-                // The runner is trusted; an oversized line is dropped.
-                .too_long => continue,
-                .line => {
-                    runner_line(h, slot, next.line);
-                    // The line may have ended the runner: its buffers are gone.
-                    if (live_runner(h, ref) == null) return;
-                },
-            }
-        }
+        if (!runner_bytes(h, slot, @intCast(count))) return;
     }
     flush(h, slot);
+}
+
+fn runner_bytes(h: *Host, slot: u32, count: u32) bool {
+    const ref = runner_ref(h, slot);
+    h.runners[slot].reader.commit(count);
+    var lines: u32 = 0;
+    while (lines <= frame.MESSAGE_BYTES_MAX) : (lines += 1) {
+        const next = h.runners[slot].reader.next();
+        switch (next.status) {
+            .more => break,
+            // The runner is trusted; an oversized line is dropped.
+            .too_long => continue,
+            .line => {
+                runner_line(h, slot, next.line);
+                // The line may have ended the runner: its buffers are gone.
+                if (live_runner(h, ref) == null) return false;
+            },
+        }
+    }
+    return true;
 }
 
 /// Sends what the runner's outbox holds; the rest waits for writable.
 pub fn flush(h: *Host, slot: u32) void {
     const entry = &h.runners[slot];
     if (entry.state != .live) return;
+    if (transport.is_windows) {
+        if (entry.stream.write_op.pending or entry.stream.write_pipe == null) return;
+        const pending = entry.outbox.pending();
+        if (pending.len > 0) entry.stream.write(pending) catch entry.stream.close_write();
+        return;
+    }
     var writes: u32 = 0;
     while (entry.outbox.pending_bytes() > 0 and writes < WRITES_PER_FLUSH) : (writes += 1) {
         const pending = entry.outbox.pending();
@@ -1231,12 +1306,16 @@ pub fn gone(h: *Host, slot: u32, why_default: []const u8, exited: bool) void {
         backlog.deinit(h.gpa);
     }
     // The socket goes first: the runner reads EOF and ends in order.
-    h.loop.unwatch_fd(entry.fd) catch |err| std.log.warn(
-        "host: a runner unwatch failed: {t}",
-        .{err},
-    );
-    fd_module.close(entry.fd);
-    entry.fd = host.FD_NONE;
+    if (transport.is_windows) {
+        entry.stream.close();
+    } else {
+        h.loop.unwatch_fd(entry.fd) catch |err| std.log.warn(
+            "host: a runner unwatch failed: {t}",
+            .{err},
+        );
+        fd_module.close(entry.fd);
+        entry.fd = host.FD_NONE;
+    }
     entry.reader.deinit(h.gpa);
     entry.outbox.deinit(h.gpa);
     h.gpa.free(entry.failed);
@@ -1553,7 +1632,6 @@ pub const ProcessStarter = struct {
 
     fn start(context: *anyopaque, request: host.StartRequest) ?host.Started {
         const self: *ProcessStarter = @ptrCast(@alignCast(context));
-        if (builtin.os.tag == .windows) return null;
         var argv_buffer: [16][]const u8 = undefined;
         var argc: usize = 0;
         for ([_][]const u8{
@@ -1599,6 +1677,18 @@ pub const ProcessStarter = struct {
             request.gpa.free(env[env.len - 1]);
             request.gpa.free(env);
         };
+        if (transport.is_windows) {
+            const log = if (self.log_dir.len > 0) request.gpa.print(
+                "{s}\\runner-{s}.log",
+                .{ self.log_dir, request.session },
+            ) catch return null else null;
+            defer if (log) |path| request.gpa.free(path);
+            return process.Child.spawn_redirected(request.gpa, .{
+                .argv = argv_buffer[0..argc],
+                .env = env,
+                .cwd = request.root,
+            }, log);
+        }
         const pair = socket_pair() orelse return null;
         // Without its log the runner still starts; its stderr then goes nowhere.
         const log_fd = open_log(self.log_dir, request.session) catch |err| no_log: {

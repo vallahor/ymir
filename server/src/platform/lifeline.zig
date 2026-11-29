@@ -8,7 +8,7 @@
 //!
 //! A thread looks at the owners every `POLL_MS`; when one is gone it calls `on_gone` once.
 //! macOS reads the start from the BSD process info (microseconds), Linux from
-//! `/proc/PID/stat` (clock ticks after boot). Other systems know no start: nothing is watched.
+//! `/proc/PID/stat` (clock ticks after boot), Windows the process creation FILETIME.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -21,6 +21,7 @@ pub const POLL_MS = 250;
 pub const IDENT_BYTES_MAX = 48;
 
 const OS = builtin.os.tag;
+const win32 = @import("../loop/win32.zig");
 const STAT_BYTES_MAX = 1024;
 /// The largest PTHREAD_STACK_MIN of the supported C libraries: glibc on aarch64. glibc on
 /// x86_64 and macOS ask for 16 KiB, musl for 2 KiB.
@@ -108,6 +109,25 @@ pub fn identify(io: std.Io, pid: i32) ?Ident {
             const text = std.Io.Dir.cwd().readFile(io, path, &buffer) catch return null;
             return .{ .pid = pid, .start = stat_start(text) orelse return null };
         },
+        .windows => {
+            const handle = win32.OpenProcess(
+                win32.PROCESS_QUERY_LIMITED_INFORMATION | win32.SYNCHRONIZE,
+                0,
+                @intCast(pid),
+            ) orelse return null;
+            defer _ = win32.CloseHandle(handle);
+            var created: std.os.windows.FILETIME = undefined;
+            var exited: std.os.windows.FILETIME = undefined;
+            var kernel: std.os.windows.FILETIME = undefined;
+            var user: std.os.windows.FILETIME = undefined;
+            if (win32.GetProcessTimes(handle, &created, &exited, &kernel, &user) == 0)
+                return null;
+            if (win32.WaitForSingleObject(handle, 0) != win32.WAIT_TIMEOUT) return null;
+            return .{
+                .pid = pid,
+                .start = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime,
+            };
+        },
         else => return null,
     }
 }
@@ -128,8 +148,12 @@ fn stat_start(text: []const u8) ?u64 {
 
 /// This process; null where the start is not known.
 pub fn self(io: std.Io) ?Ident {
-    if (OS != .macos and OS != .linux) return null;
-    return identify(io, std.c.getpid());
+    return switch (OS) {
+        .macos, .linux => identify(io, std.c.getpid()),
+        .windows => identify(io, std.math.cast(i32, std.os.windows.GetCurrentProcessId()) orelse
+            return null),
+        else => null,
+    };
 }
 
 /// The process still runs: the same pid with the same start (start 0: the pid alone).

@@ -33,9 +33,13 @@ pub const STILL_ACTIVE: DWORD = 259;
 pub const GENERIC_READ: DWORD = 0x8000_0000;
 pub const GENERIC_WRITE: DWORD = 0x4000_0000;
 pub const OPEN_EXISTING: DWORD = 3;
+pub const OPEN_ALWAYS: DWORD = 4;
+pub const FILE_APPEND_DATA: DWORD = 0x4;
 pub const FILE_SHARE_READ: DWORD = 0x1;
 pub const FILE_SHARE_WRITE: DWORD = 0x2;
 pub const FILE_FLAG_OVERLAPPED: DWORD = 0x4000_0000;
+pub const SECURITY_IDENTIFICATION: DWORD = 0x0001_0000;
+pub const SECURITY_SQOS_PRESENT: DWORD = 0x0010_0000;
 pub const FILE_FLAG_FIRST_PIPE_INSTANCE: DWORD = 0x0008_0000;
 pub const PIPE_ACCESS_INBOUND: DWORD = 0x1;
 pub const PIPE_ACCESS_OUTBOUND: DWORD = 0x2;
@@ -54,6 +58,7 @@ pub const STARTF_USESTDHANDLES: DWORD = 0x100;
 
 // winnt.h
 pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+pub const SYNCHRONIZE: DWORD = 0x0010_0000;
 pub const TOKEN_QUERY: DWORD = 0x0008;
 pub const TOKEN_INFORMATION_CLASS_USER: c_int = 1;
 pub const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: DWORD = 0x0000_0400;
@@ -182,6 +187,17 @@ pub extern "kernel32" fn SetHandleInformation(
     dwMask: DWORD,
     dwFlags: DWORD,
 ) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CreateEventW(
+    attributes: ?*SECURITY_ATTRIBUTES,
+    manual_reset: BOOL,
+    initial_state: BOOL,
+    name: ?[*:0]const WCHAR,
+) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn ResetEvent(event_handle: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn SetConsoleCtrlHandler(
+    handler: *const fn (DWORD) callconv(.winapi) BOOL,
+    add: BOOL,
+) callconv(.winapi) BOOL;
 pub extern "kernel32" fn WaitForSingleObject(
     hHandle: HANDLE,
     dwMilliseconds: DWORD,
@@ -246,6 +262,13 @@ pub extern "kernel32" fn OpenProcess(
 ) callconv(.winapi) ?HANDLE;
 pub extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
 pub extern "kernel32" fn ResumeThread(hThread: HANDLE) callconv(.winapi) DWORD;
+pub extern "kernel32" fn GetProcessTimes(
+    process: HANDLE,
+    creation: *windows.FILETIME,
+    exit: *windows.FILETIME,
+    kernel: *windows.FILETIME,
+    user: *windows.FILETIME,
+) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetExitCodeProcess(
     hProcess: HANDLE,
     lpExitCode: *DWORD,

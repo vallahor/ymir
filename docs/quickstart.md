@@ -1,7 +1,7 @@
 # Quick start
 
 This page tells you how to build ymir, start `ymir-tui`, choose a model and stop the host. It is for the first run
-on macOS or Linux. The host does not run on Windows yet.
+on macOS or Linux. On Windows the server uses a [named pipe](wire.md#transport), without a TUI.
 
 ## Build
 

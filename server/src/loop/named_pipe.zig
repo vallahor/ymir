@@ -115,38 +115,52 @@ pub fn name_for(state_root: []const u8) Error!Name {
     return name;
 }
 
+/// A protected DACL that permits only the current token user to open a pipe.
+pub const UserSecurity = struct {
+    attributes: win32.SECURITY_ATTRIBUTES,
+
+    pub fn init() Error!UserSecurity {
+        var own: TokenUser = .{};
+        try process_user(win32.GetCurrentProcess(), &own);
+        var sid_text: ?[*:0]u16 = null;
+        if (win32.ConvertSidToStringSidW(own.sid(), &sid_text) == 0) return error.SystemResources;
+        defer _ = win32.LocalFree(sid_text);
+        const sid = std.mem.span(sid_text.?);
+        if (sid.len > SID_TEXT_MAX) return error.NameTooLong;
+
+        // "D:P(A;;GA;;;<SID>)": a protected DACL with one entry, full access for the user.
+        const prefix = std.unicode.utf8ToUtf16LeStringLiteral("D:P(A;;GA;;;");
+        var sddl: [prefix.len + SID_TEXT_MAX + 2]u16 = undefined;
+        @memcpy(sddl[0..prefix.len], prefix);
+        @memcpy(sddl[prefix.len..][0..sid.len], sid);
+        sddl[prefix.len + sid.len] = ')';
+        sddl[prefix.len + sid.len + 1] = 0;
+        var descriptor: ?*anyopaque = null;
+        if (win32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl[0 .. prefix.len + sid.len + 1 :0],
+            win32.SDDL_REVISION_1,
+            &descriptor,
+            null,
+        ) == 0) return error.SystemResources;
+        return .{ .attributes = .{
+            .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES),
+            .lpSecurityDescriptor = descriptor,
+            .bInheritHandle = 0,
+        } };
+    }
+
+    pub fn deinit(security: *UserSecurity) void {
+        _ = win32.LocalFree(security.attributes.lpSecurityDescriptor);
+        security.* = undefined;
+    }
+};
+
 /// Makes a listening instance. The first instance (`first`) refuses a name that exists; later
 /// instances (one per waiting client) join the server's own pipe. The DACL grants access to
 /// the server's user only.
 pub fn listen(name: [:0]const u16, first: bool) Error!HANDLE {
-    var own: TokenUser = .{};
-    try process_user(win32.GetCurrentProcess(), &own);
-    var sid_text: ?[*:0]u16 = null;
-    if (win32.ConvertSidToStringSidW(own.sid(), &sid_text) == 0) return error.SystemResources;
-    defer _ = win32.LocalFree(sid_text);
-    const sid = std.mem.span(sid_text.?);
-    if (sid.len > SID_TEXT_MAX) return error.NameTooLong;
-
-    // "D:P(A;;GA;;;<SID>)": a protected DACL with one entry, full access for the user.
-    const prefix = std.unicode.utf8ToUtf16LeStringLiteral("D:P(A;;GA;;;");
-    var sddl: [prefix.len + SID_TEXT_MAX + 2]u16 = undefined;
-    @memcpy(sddl[0..prefix.len], prefix);
-    @memcpy(sddl[prefix.len..][0..sid.len], sid);
-    sddl[prefix.len + sid.len] = ')';
-    sddl[prefix.len + sid.len + 1] = 0;
-    var descriptor: ?*anyopaque = null;
-    if (win32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        sddl[0 .. prefix.len + sid.len + 1 :0],
-        win32.SDDL_REVISION_1,
-        &descriptor,
-        null,
-    ) == 0) return error.SystemResources;
-    defer _ = win32.LocalFree(descriptor);
-    var attributes: win32.SECURITY_ATTRIBUTES = .{
-        .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES),
-        .lpSecurityDescriptor = descriptor,
-        .bInheritHandle = 0,
-    };
+    var security = try UserSecurity.init();
+    defer security.deinit();
 
     var open_mode = win32.PIPE_ACCESS_DUPLEX | win32.FILE_FLAG_OVERLAPPED;
     if (first) open_mode |= win32.FILE_FLAG_FIRST_PIPE_INSTANCE;
@@ -159,7 +173,7 @@ pub fn listen(name: [:0]const u16, first: bool) Error!HANDLE {
         OUT_BUFFER,
         IN_BUFFER,
         0,
-        &attributes,
+        &security.attributes,
     );
     if (handle == win32.INVALID_HANDLE_VALUE) {
         return switch (win32.GetLastError()) {
@@ -179,11 +193,13 @@ pub const AcceptStart = enum {
 
 /// Starts an overlapped accept on a listening instance associated with the loop.
 pub fn accept_start(handle: HANDLE, overlapped: *win32.OVERLAPPED) Error!AcceptStart {
-    overlapped.* = .{};
+    overlapped.* = .{ .hEvent = overlapped.hEvent };
     if (win32.ConnectNamedPipe(handle, overlapped) != 0) return .pending;
     return switch (win32.GetLastError()) {
         win32.ERROR_IO_PENDING => .pending,
-        win32.ERROR_PIPE_CONNECTED => .connected,
+        // A client can open and close before ConnectNamedPipe. Hand off the instance
+        // so the caller can retire it and give the next client a fresh one.
+        win32.ERROR_PIPE_CONNECTED, win32.ERROR_NO_DATA => .connected,
         else => error.SystemResources,
     };
 }
@@ -203,7 +219,7 @@ pub fn connect(name: [:0]const u16) Error!HANDLE {
         0,
         null,
         win32.OPEN_EXISTING,
-        win32.FILE_FLAG_OVERLAPPED,
+        win32.FILE_FLAG_OVERLAPPED | win32.SECURITY_SQOS_PRESENT | win32.SECURITY_IDENTIFICATION,
         null,
     );
     if (handle == win32.INVALID_HANDLE_VALUE) {

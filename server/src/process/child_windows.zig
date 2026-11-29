@@ -6,6 +6,7 @@
 const std = @import("std");
 const windows = std.os.windows;
 const win32 = @import("../loop/win32.zig");
+const named_pipe = @import("../loop/named_pipe.zig");
 const child_module = @import("child.zig");
 const Child = child_module;
 const Capture = child_module.Capture;
@@ -196,6 +197,14 @@ fn prepare(
 /// A named pipe whose server end (overlapped, for the loop) reads what the child writes into
 /// the inheritable client end.
 fn output_pipe(arena: std.mem.Allocator, part: u32) ?[2]win32.HANDLE {
+    return stdio_pipe(arena, part, .output);
+}
+
+fn stdio_pipe(
+    arena: std.mem.Allocator,
+    part: u32,
+    direction: enum { input, output },
+) ?[2]win32.HANDLE {
     const number = pipe_counter.fetchAdd(1, .monotonic);
     const own_pid = windows.GetCurrentProcessId();
     const name = arena.print(
@@ -207,17 +216,20 @@ fn output_pipe(arena: std.mem.Allocator, part: u32) ?[2]win32.HANDLE {
     const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch |err| switch (err) {
         error.OutOfMemory, error.InvalidWtf8 => return null,
     };
+    var security = named_pipe.UserSecurity.init() catch return null;
+    defer security.deinit();
     const server = win32.CreateNamedPipeW(
         wide,
-        win32.PIPE_ACCESS_INBOUND | win32.FILE_FLAG_OVERLAPPED |
+        (if (direction == .input) win32.PIPE_ACCESS_OUTBOUND else win32.PIPE_ACCESS_INBOUND) |
+            win32.FILE_FLAG_OVERLAPPED |
             win32.FILE_FLAG_FIRST_PIPE_INSTANCE,
         win32.PIPE_TYPE_BYTE | win32.PIPE_READMODE_BYTE | win32.PIPE_WAIT |
             win32.PIPE_REJECT_REMOTE_CLIENTS,
         1,
+        if (direction == .input) PIPE_BUFFER else 0,
+        if (direction == .output) PIPE_BUFFER else 0,
         0,
-        PIPE_BUFFER,
-        0,
-        null,
+        &security.attributes,
     );
     if (server == win32.INVALID_HANDLE_VALUE) return null;
     var inherit: win32.SECURITY_ATTRIBUTES = .{
@@ -227,7 +239,7 @@ fn output_pipe(arena: std.mem.Allocator, part: u32) ?[2]win32.HANDLE {
     };
     const client = win32.CreateFileW(
         wide,
-        win32.GENERIC_WRITE,
+        if (direction == .input) win32.GENERIC_READ else win32.GENERIC_WRITE,
         0,
         &inherit,
         win32.OPEN_EXISTING,
@@ -258,6 +270,8 @@ fn input_pipe(arena: std.mem.Allocator, bytes: []const u8) ?win32.HANDLE {
     const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch |err| switch (err) {
         error.OutOfMemory, error.InvalidWtf8 => return null,
     };
+    var security = named_pipe.UserSecurity.init() catch return null;
+    defer security.deinit();
     const server = win32.CreateNamedPipeW(
         wide,
         win32.PIPE_ACCESS_OUTBOUND | win32.FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -267,7 +281,7 @@ fn input_pipe(arena: std.mem.Allocator, bytes: []const u8) ?win32.HANDLE {
         child_module.STDIN_MAX,
         0,
         0,
-        null,
+        &security.attributes,
     );
     if (server == win32.INVALID_HANDLE_VALUE) return null;
     defer _ = win32.CloseHandle(server);
@@ -297,7 +311,7 @@ fn input_pipe(arena: std.mem.Allocator, bytes: []const u8) ?win32.HANDLE {
 }
 
 pub fn start(child: *Child, options: Options) ?StartFailure {
-    // Caller-owned standard streams are not wired on Windows yet (the host does not run there).
+    // Windows host runners use spawn_redirected instead of POSIX caller-owned streams.
     if (options.stdio != null) return .{ .reason = .bad_argument, .code = 0 };
     var arena_state: std.heap.ArenaAllocator = .init(child.gpa);
     defer arena_state.deinit();
@@ -340,8 +354,28 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     child.os.pipes[1] = err[0];
     defer _ = win32.CloseHandle(err[1]);
 
+    const streams = .{ input, out[1], err[1] };
+    if (create(&child.os, arena, prepared, options.limits, streams)) |failure| return failure;
+
+    child.stdout.open = true;
+    child.stderr.open = true;
+    register(child) catch {
+        kill_group(child);
+        release(child);
+        return system_failure();
+    };
+    return null;
+}
+
+fn create(
+    state: *State,
+    arena: std.mem.Allocator,
+    prepared: Prepared,
+    limits: child_module.Limits,
+    streams: [3]win32.HANDLE,
+) ?StartFailure {
     // Only the three standard handles reach the child, even when another thread spawns too.
-    var handles = [3]win32.HANDLE{ input, out[1], err[1] };
+    var handles = streams;
     var list_size: usize = 0;
     _ = win32.InitializeProcThreadAttributeList(null, 1, 0, &list_size);
     const list_memory = arena.alignedAlloc(u8, .of(usize), list_size) catch return system_failure();
@@ -366,9 +400,9 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     };
     startup.StartupInfo.cb = @sizeOf(win32.STARTUPINFOEXW);
     startup.StartupInfo.dwFlags = win32.STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = input;
-    startup.StartupInfo.hStdOutput = out[1];
-    startup.StartupInfo.hStdError = err[1];
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[2];
     var info: windows.PROCESS.INFORMATION = undefined;
     const created = windows.kernel32.CreateProcessW(
         prepared.application,
@@ -388,35 +422,27 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
         &info,
     );
     if (!created.toBool()) return last_failure();
-    child.os.process = info.hProcess;
-    child.os.pid = info.dwProcessId;
-    child.os.reaped = false;
+    state.process = info.hProcess;
+    state.pid = info.dwProcessId;
+    state.reaped = false;
 
     // The job is set while the child is suspended, so its own children start inside it.
-    const job_failure: ?StartFailure = make_job(child, info.hProcess, options.limits);
+    const job_failure: ?StartFailure = make_job(state, info.hProcess, limits);
     if (job_failure) |failure| {
         _ = win32.TerminateProcess(info.hProcess, KILL_EXIT_CODE);
         _ = win32.CloseHandle(info.hThread);
         _ = win32.WaitForSingleObject(info.hProcess, win32.INFINITE);
-        child.os.reaped = true;
+        state.reaped = true;
         return failure;
     }
-    _ = win32.ResumeThread(info.hThread);
-    _ = win32.CloseHandle(info.hThread);
-
-    child.stdout.open = true;
-    child.stderr.open = true;
-    register(child) catch {
-        kill_group(child);
-        release(child);
-        return system_failure();
-    };
+    defer _ = win32.CloseHandle(info.hThread);
+    if (win32.ResumeThread(info.hThread) == std.math.maxInt(u32)) return last_failure();
     return null;
 }
 
-fn make_job(child: *Child, process: win32.HANDLE, bounds: child_module.Limits) ?StartFailure {
+fn make_job(state: *State, process: win32.HANDLE, bounds: child_module.Limits) ?StartFailure {
     const job = win32.CreateJobObjectW(null, null) orelse return last_failure();
-    child.os.job = job;
+    state.job = job;
     var limits: win32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION = .{};
     limits.BasicLimitInformation.LimitFlags = win32.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
         win32.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
@@ -446,6 +472,105 @@ fn make_job(child: *Child, process: win32.HANDLE, bounds: child_module.Limits) ?
         return last_failure();
     }
     if (win32.AssignProcessToJobObject(job, process) == 0) return last_failure();
+    return null;
+}
+
+pub const Redirected = struct {
+    state: State,
+    input: win32.HANDLE,
+    output: win32.HANDLE,
+};
+
+/// The launch task owns the process, job and both host ends until the loop takes them.
+pub fn spawn_redirected(
+    gpa: std.mem.Allocator,
+    options: Options,
+    log_path: ?[]const u8,
+) ?Redirected {
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prepared = switch (prepare(arena, options)) {
+        .ok => |value| value,
+        .failed => |failure| {
+            std.log.warn("runner start: {t} ({d})", .{ failure.reason, failure.code });
+            return null;
+        },
+    };
+    const input = stdio_pipe(arena, 0, .input) orelse return null;
+    defer _ = win32.CloseHandle(input[1]);
+    const output = stdio_pipe(arena, 1, .output) orelse {
+        _ = win32.CloseHandle(input[0]);
+        return null;
+    };
+    defer _ = win32.CloseHandle(output[1]);
+    var transferred = false;
+    defer if (!transferred) {
+        _ = win32.CloseHandle(input[0]);
+        _ = win32.CloseHandle(output[0]);
+    };
+    const log = open_redirect_log(arena, log_path) orelse return null;
+    defer _ = win32.CloseHandle(log);
+    var state: State = .{};
+    if (create(&state, arena, prepared, options.limits, .{ input[1], output[1], log })) |failure| {
+        std.log.warn("runner start: {t} ({d})", .{ failure.reason, failure.code });
+        if (state.job) |job| _ = win32.CloseHandle(job);
+        if (state.process) |handle| {
+            _ = win32.WaitForSingleObject(handle, win32.INFINITE);
+            _ = win32.CloseHandle(handle);
+        }
+        return null;
+    }
+    transferred = true;
+    return .{ .state = state, .input = input[0], .output = output[0] };
+}
+
+pub fn close_redirected_pipes(redirected: Redirected) void {
+    _ = win32.CloseHandle(redirected.input);
+    _ = win32.CloseHandle(redirected.output);
+}
+
+fn open_redirect_log(arena: std.mem.Allocator, path: ?[]const u8) ?win32.HANDLE {
+    var inherit: win32.SECURITY_ATTRIBUTES = .{
+        .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = null,
+        .bInheritHandle = 1,
+    };
+    if (path) |text| log: {
+        const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, text) catch break :log;
+        const file = win32.CreateFileW(
+            wide,
+            win32.FILE_APPEND_DATA,
+            win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE,
+            &inherit,
+            win32.OPEN_ALWAYS,
+            0,
+            null,
+        );
+        if (file != win32.INVALID_HANDLE_VALUE) return file;
+        std.log.warn("host: the runner log did not open: {d}", .{win32.GetLastError()});
+    }
+    const nul = win32.CreateFileW(
+        std.unicode.utf8ToUtf16LeStringLiteral("NUL"),
+        win32.GENERIC_WRITE,
+        win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE,
+        &inherit,
+        win32.OPEN_EXISTING,
+        0,
+        null,
+    );
+    return if (nul == win32.INVALID_HANDLE_VALUE) null else nul;
+}
+
+pub fn watch_stdio(child: *Child) ?StartFailure {
+    child.os.watch = child.loop.watch_process(
+        child.os.process.?,
+        child.token_base + child_module.PART_EXIT,
+    ) catch {
+        kill_group(child);
+        record_end(child);
+        return system_failure();
+    };
     return null;
 }
 

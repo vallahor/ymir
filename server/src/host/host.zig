@@ -19,6 +19,7 @@ pub const Event = loop_root.Event;
 pub const Token = loop_root.Token;
 pub const fd_module = loop_root.fd;
 const unix_socket = loop_root.unix_socket;
+pub const transport = @import("../loop/host_transport.zig");
 pub const frame = @import("../wire/frame.zig");
 pub const members_module = @import("../wire/members.zig");
 pub const Member = members_module.Member;
@@ -160,7 +161,7 @@ pub const StartRequest = struct {
     cwd: []const u8,
 };
 
-pub const Started = struct {
+pub const Started = if (transport.is_windows) process.Child.Redirected else struct {
     /// The host's end of the runner's standard input and output: non-blocking, close-on-exec.
     fd: Fd,
     /// A wait right that the host takes when it attaches the child to its loop.
@@ -239,6 +240,7 @@ pub const Client = struct {
     live: bool = false,
     gen: u32 = 0,
     fd: Fd = FD_NONE,
+    stream: transport.Stream = if (transport.is_windows) .{} else {},
     /// The API's client id (`c_<id>`): never reused, unlike a slot.
     id: u64 = 0,
     /// `reader`, `outbox` and `device` hold buffers. A closed slot keeps small buffers, so
@@ -253,14 +255,14 @@ pub const Client = struct {
     close_after: bool = false,
     level: Level = .drive,
     /// How the client reached the host. The host listens only on its local Unix socket.
-    transport: Transport = .local_unix,
+    transport: Transport = .local,
     device: std.ArrayList(u8) = .empty,
     since: [24]u8 = undefined,
     since_len: u8 = 0,
     subs: std.ArrayList(Sub) = .empty,
 };
 
-pub const Transport = enum { local_unix };
+pub const Transport = enum { local };
 
 pub const Call = struct {
     client: Ref,
@@ -299,6 +301,7 @@ pub const Host = struct {
     config: Config,
     /// Null: not listening yet.
     listener: ?Fd = null,
+    pipe_listener: transport.Listener = if (transport.is_windows) .{} else {},
     clients: []Client = &.{},
     runners: []runners.Runner = &.{},
     launch_queue: std.Deque(u32) = .empty,
@@ -321,6 +324,7 @@ pub const Host = struct {
     reaper: records.Reaper = .{},
     worker_procs: []workers.Proc = &.{},
     bell: ?Bell = null,
+    bell_watch: Bell.Watch = .{},
     live_bytes: u32 = 0,
     live_lines: u32 = 0,
     /// Builds one outgoing line; reused.
@@ -374,29 +378,36 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         &.{ config.listen_dir, SOCKET_FILE },
     ) catch return fail(config.error_out, "out of memory");
     defer gpa.free(socket_path);
-    // No fallback path: clients find the host only at this path.
-    var path_error_buffer: [SOCKET_PATH_ERROR_BYTES]u8 = undefined;
-    unix_socket.check_path(socket_path) catch |err| return fail(
-        config.error_out,
-        socket_path_text(&path_error_buffer, socket_path, err),
-    );
+    if (!transport.is_windows) {
+        // No fallback path: clients find the host only at this path.
+        var path_error_buffer: [SOCKET_PATH_ERROR_BYTES]u8 = undefined;
+        unix_socket.check_path(socket_path) catch |err| return fail(
+            config.error_out,
+            socket_path_text(&path_error_buffer, socket_path, err),
+        );
+    }
     std.Io.Dir.cwd().createDirPath(io, config.listen_dir) catch return fail(
         config.error_out,
         "cannot make the socket folder",
     );
-    var dir_z: [std.fs.max_path_bytes:0]u8 = undefined;
-    if (config.listen_dir.len < dir_z.len) {
-        @memcpy(dir_z[0..config.listen_dir.len], config.listen_dir);
-        dir_z[config.listen_dir.len] = 0;
-        _ = c.chmod(&dir_z, 0o700);
+    if (!transport.is_windows) {
+        var dir_z: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (config.listen_dir.len < dir_z.len) {
+            @memcpy(dir_z[0..config.listen_dir.len], config.listen_dir);
+            dir_z[config.listen_dir.len] = 0;
+            _ = c.chmod(&dir_z, 0o700);
+        }
     }
     // Before the listen: a stale socket goes only while this host holds the state.
     var state_lock: ?WriterLock = null;
     if (config.state_root.len > 0) state_lock = take_state_lock(gpa, io, config) orelse return 1;
     defer if (state_lock) |*lock| lock.release();
-    const listener = listen_socket(io, config.error_out, socket_path) orelse return 1;
-    var listener_open = true;
-    defer if (listener_open) fd_module.close(listener);
+    const listener = if (transport.is_windows)
+        FD_NONE
+    else
+        listen_socket(io, config.error_out, socket_path) orelse return 1;
+    var listener_open = !transport.is_windows;
+    defer if (!transport.is_windows and listener_open) fd_module.close(listener);
 
     var loop = Loop.init(gpa, io, config.clock, .{}) catch return fail(
         config.error_out,
@@ -422,7 +433,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         .loop = &loop,
         .pool = &pool,
         .config = config,
-        .listener = listener,
+        .listener = if (transport.is_windows) null else listener,
         .out = .init(gpa),
         .arena = .init(gpa),
         .wire = wire_id(),
@@ -469,13 +480,28 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         add_project(&h, entry.id, entry.root) catch return fail(config.error_out, "out of memory");
     }
 
-    loop.watch_fd(listener, .{ .read = true }, token(.listener, 0, 0, 0)) catch return fail(
-        config.error_out,
-        "cannot watch the listener",
-    );
+    var pipe_path: [@import("../loop/named_pipe.zig").NAME_MAX]u8 = undefined;
+    const address = if (transport.is_windows) address: {
+        const source = if (config.state_root.len > 0) config.state_root else config.listen_dir;
+        h.pipe_listener.name = @import("../loop/named_pipe.zig").name_for(source) catch
+            return fail(config.error_out, "cannot name the pipe");
+        const n = std.unicode.utf16LeToUtf8(&pipe_path, h.pipe_listener.name.slice()) catch
+            return fail(config.error_out, "cannot encode the pipe name");
+        pipe_listen(&h, true) catch |err| return fail(config.error_out, switch (err) {
+            error.PipeNameTaken => "another process owns the pipe name",
+            else => "cannot listen on the pipe",
+        });
+        break :address pipe_path[0..n];
+    } else address: {
+        loop.watch_fd(listener, .{ .read = true }, token(.listener, 0, 0, 0)) catch return fail(
+            config.error_out,
+            "cannot watch the listener",
+        );
+        break :address socket_path;
+    };
     records.start(gpa, io, config.records_dir);
     recover_worker_roots(&h);
-    if (config.ready) |ready| ready(config.ready_context, socket_path);
+    if (config.ready) |ready| ready(config.ready_context, address);
     runners.arm_idle_check(&h);
 
     var events: [EVENTS_PER_WAIT]Event = undefined;
@@ -497,16 +523,20 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
 
     // Shutdown: no new client; the clients close; the runners read EOF and exit; a runner
     // still running after the deadline is killed with its group.
-    loop.unwatch_fd(listener) catch |err| std.log.warn(
-        "host: the listener unwatch failed: {t}",
-        .{err},
-    );
-    fd_module.close(listener);
-    listener_open = false;
-    std.Io.Dir.cwd().deleteFile(io, socket_path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => std.log.warn("host: the socket file was not removed: {t}", .{err}),
-    };
+    if (transport.is_windows) {
+        h.pipe_listener.close();
+    } else {
+        loop.unwatch_fd(listener) catch |err| std.log.warn(
+            "host: the listener unwatch failed: {t}",
+            .{err},
+        );
+        fd_module.close(listener);
+        listener_open = false;
+        std.Io.Dir.cwd().deleteFile(io, socket_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => std.log.warn("host: the socket file was not removed: {t}", .{err}),
+        };
+    }
     h.stopping = true;
     for (h.clients, 0..) |*entry, slot| {
         if (entry.live) client_close(&h, @intCast(slot));
@@ -717,12 +747,20 @@ pub fn ask_free(h: *Host, entry: *Ask) void {
 fn dispatch(h: *Host, ev: Event) void {
     const d = decode(ev.token);
     switch (d.kind) {
-        .listener => accept_all(h),
+        .listener => if (!transport.is_windows) accept_all(h),
         .client => {
+            if (transport.is_windows) {
+                if (h.pipe_listener.handle != null and h.pipe_listener.key == ev.token) {
+                    pipe_accept(h, d.slot, ev);
+                    return;
+                }
+            }
             if (d.slot >= h.clients.len) return;
             const entry = &h.clients[d.slot];
             if (!entry.live or entry.gen != d.gen) return;
-            switch (ev.kind) {
+            if (transport.is_windows) {
+                client_completion(h, d.slot, ev);
+            } else switch (ev.kind) {
                 .readable => client_readable(h, d.slot),
                 .writable => flush(h, d.slot),
                 else => {},
@@ -756,28 +794,101 @@ fn accept_all(h: *Host) void {
             continue;
         };
         const entry = &h.clients[slot];
-        if (!entry.held) {
-            const reader = frame.LineReader.init(h.gpa, frame.MESSAGE_BYTES_MAX) catch {
-                fd_module.close(fd);
-                continue;
-            };
-            entry.reader = reader;
-            entry.outbox = .init(client_outbox_limit(h));
-            entry.held = true;
-        }
-        entry.reader.reset();
-        entry.outbox.reset();
-        entry.device.clearRetainingCapacity();
-        h.next_client_id += 1;
-        entry.live = true;
+        init_client(h, slot, fd) catch {
+            fd_module.close(fd);
+            continue;
+        };
         entry.gen = next_gen(entry.gen);
-        entry.fd = fd;
-        entry.id = h.next_client_id;
         h.loop.watch_fd(fd, .{ .read = true }, token(.client, slot, entry.gen, 0)) catch {
             client_close(h, slot);
             continue;
         };
     }
+}
+
+fn init_client(h: *Host, slot: u32, fd: Fd) error{OutOfMemory}!void {
+    const entry = &h.clients[slot];
+    if (!entry.held) {
+        entry.reader = try frame.LineReader.init(h.gpa, frame.MESSAGE_BYTES_MAX);
+        entry.outbox = .init(client_outbox_limit(h));
+        entry.held = true;
+    }
+    entry.reader.reset();
+    entry.outbox.reset();
+    entry.device.clearRetainingCapacity();
+    h.next_client_id += 1;
+    entry.live = true;
+    entry.fd = fd;
+    entry.id = h.next_client_id;
+}
+
+/// Reserve the next generation before associating the handle. Its IOCP key cannot change
+/// when the instance becomes a client. If full, a closing client reopens the listener.
+fn pipe_listen(h: *Host, first: bool) transport.Listener.Error!void {
+    if (h.stopping or h.pipe_listener.handle != null) return;
+    for (h.clients, 0..) |*entry, index| {
+        if (entry.live) continue;
+        entry.gen = next_gen(entry.gen);
+        try h.pipe_listener.arm(h.loop, first, token(.client, @intCast(index), entry.gen, 0));
+        return;
+    }
+}
+
+fn rearm_pipe(h: *Host) void {
+    if (h.pipe_listener.name.len == 0) return;
+    pipe_listen(h, false) catch |err| {
+        std.log.err("host: cannot reopen the pipe listener: {t}", .{err});
+        h.failed = true;
+    };
+}
+
+fn pipe_accept(h: *Host, slot: u32, ev: Event) void {
+    const named_pipe = @import("../loop/named_pipe.zig");
+    const fd = h.pipe_listener.take(ev) catch {
+        h.pipe_listener.close();
+        rearm_pipe(h);
+        return;
+    };
+    var owned = true;
+    defer if (owned) named_pipe.close(fd);
+    if (!(named_pipe.client_is_same_user(fd) catch false)) {
+        std.log.warn("host: refused a pipe client whose user could not be verified", .{});
+        rearm_pipe(h);
+        return;
+    }
+    init_client(h, slot, fd) catch {
+        rearm_pipe(h);
+        return;
+    };
+    const entry = &h.clients[slot];
+    entry.stream.open(h.loop, fd, fd, ev.token, .already_associated) catch unreachable;
+    owned = false;
+    rearm_pipe(h);
+    client_read_next(h, slot);
+}
+
+fn client_read_next(h: *Host, slot: u32) void {
+    const entry = &h.clients[slot];
+    if (entry.close_after) return;
+    const space = entry.reader.writable(h.gpa) catch {
+        client_close(h, slot);
+        return;
+    };
+    entry.stream.read(space) catch client_close(h, slot);
+}
+
+fn client_completion(h: *Host, slot: u32, ev: Event) void {
+    if (ev.kind != .completion) return;
+    const entry = &h.clients[slot];
+    if (entry.stream.read_op.finish(ev)) {
+        if (ev.status != 0 or ev.bytes == 0) return client_close(h, slot);
+        if (!client_bytes(h, slot, ev.bytes)) return;
+        client_read_next(h, slot);
+    } else if (entry.stream.write_op.finish(ev)) {
+        if (ev.status != 0 or ev.bytes == 0) return client_close(h, slot);
+        entry.outbox.consume(ev.bytes);
+    }
+    flush(h, slot);
 }
 
 /// Replies always go out; only events count against `out_limit`. The outbox bound is above
@@ -789,7 +900,6 @@ fn client_outbox_limit(h: *const Host) u32 {
 }
 
 fn client_readable(h: *Host, slot: u32) void {
-    const gen = h.clients[slot].gen;
     var reads: u32 = 0;
     while (reads < READS_PER_EVENT) : (reads += 1) {
         const entry = &h.clients[slot];
@@ -813,34 +923,40 @@ fn client_readable(h: *Host, slot: u32) void {
             client_close(h, slot);
             return;
         }
-        entry.reader.commit(@intCast(count));
-        var lines: u32 = 0;
-        while (lines <= frame.MESSAGE_BYTES_MAX) : (lines += 1) {
-            const live = &h.clients[slot];
-            const next = live.reader.next();
-            switch (next.status) {
-                .more => break,
-                .too_long => {
-                    reply_error(
-                        h,
-                        .{ .slot = slot, .gen = gen },
-                        "null",
-                        .invalid_request,
-                        "message too large",
-                    );
-                    live.close_after = true;
-                    break;
-                },
-                .line => {
-                    if (is_blank(next.line)) continue;
-                    handle(h, .{ .slot = slot, .gen = gen }, next.line);
-                    // The line may have closed the client: its buffers are gone.
-                    if (h.client(.{ .slot = slot, .gen = gen }) == null) return;
-                },
-            }
-        }
+        if (!client_bytes(h, slot, @intCast(count))) return;
     }
     flush(h, slot);
+}
+
+fn client_bytes(h: *Host, slot: u32, count: u32) bool {
+    const gen = h.clients[slot].gen;
+    h.clients[slot].reader.commit(count);
+    var lines: u32 = 0;
+    while (lines <= frame.MESSAGE_BYTES_MAX) : (lines += 1) {
+        const live = &h.clients[slot];
+        const next = live.reader.next();
+        switch (next.status) {
+            .more => break,
+            .too_long => {
+                reply_error(
+                    h,
+                    .{ .slot = slot, .gen = gen },
+                    "null",
+                    .invalid_request,
+                    "message too large",
+                );
+                live.close_after = true;
+                break;
+            },
+            .line => {
+                if (is_blank(next.line)) continue;
+                handle(h, .{ .slot = slot, .gen = gen }, next.line);
+                // The line may have closed the client: its buffers are gone.
+                if (h.client(.{ .slot = slot, .gen = gen }) == null) return false;
+            },
+        }
+    }
+    return true;
 }
 
 fn is_blank(line: []const u8) bool {
@@ -854,6 +970,14 @@ fn is_blank(line: []const u8) bool {
 pub fn flush(h: *Host, slot: u32) void {
     const entry = &h.clients[slot];
     if (!entry.live) return;
+    if (transport.is_windows) {
+        if (entry.stream.write_op.pending) return;
+        const pending = entry.outbox.pending();
+        if (pending.len > 0) {
+            entry.stream.write(pending) catch client_close(h, slot);
+        } else if (entry.close_after) client_close(h, slot);
+        return;
+    }
     var writes: u32 = 0;
     while (entry.outbox.pending_bytes() > 0 and writes < WRITES_PER_FLUSH) : (writes += 1) {
         const pending = entry.outbox.pending();
@@ -898,12 +1022,19 @@ pub fn client_close(h: *Host, slot: u32) void {
     const entry = &h.clients[slot];
     if (!entry.live) return;
     work.snapshot_cancel(h, h.client_ref(slot), null, false);
-    h.loop.unwatch_fd(entry.fd) catch |err| std.log.warn(
-        "host: a client unwatch failed: {t}",
-        .{err},
-    );
-    fd_module.close(entry.fd);
-    entry.live = false;
+    const closed_gen = entry.gen;
+    if (transport.is_windows) {
+        entry.live = false;
+        rearm_pipe(h);
+        entry.stream.close();
+    } else {
+        h.loop.unwatch_fd(entry.fd) catch |err| std.log.warn(
+            "host: a client unwatch failed: {t}",
+            .{err},
+        );
+        fd_module.close(entry.fd);
+        entry.live = false;
+    }
     // A buffer that grew past its first size goes back; the slot keeps the small ones.
     if (entry.reader.buffer.len > frame.READER_BYTES_INITIAL or
         entry.outbox.bytes.capacity > frame.READER_BYTES_INITIAL or
@@ -926,7 +1057,7 @@ pub fn client_close(h: *Host, slot: u32) void {
     for (h.runners, 0..) |*runner, runner_slot| {
         if (runner.state != .live) continue;
         const owner = runner.lease orelse continue;
-        if (owner.slot != slot or owner.gen != live.gen) continue;
+        if (owner.slot != slot or owner.gen != closed_gen) continue;
         end_session(h, @intCast(runner_slot), "the connection that created the session closed");
     }
 }
@@ -1792,7 +1923,7 @@ fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force:
 fn may_grant(h: *Host, ref: Ref) bool {
     const entry = h.client(ref) orelse return false;
     return switch (entry.transport) {
-        .local_unix => switch (entry.level) {
+        .local => switch (entry.level) {
             .view, .mail => false,
             // A local drive client is the session's user: it may call the admin methods.
             .drive, .admin => true,

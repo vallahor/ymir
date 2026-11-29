@@ -6,7 +6,6 @@
 //! their `lifeline.OWNER_ENV`.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const host = @import("host.zig");
 const trust = @import("../settings/trust.zig");
 const runners = @import("runners.zig");
@@ -65,7 +64,10 @@ const ReadyContext = struct { out: *std.Io.Writer };
 fn on_ready(context: ?*anyopaque, socket_path: []const u8) void {
     const ready: *ReadyContext = @ptrCast(@alignCast(context.?));
     // The ready line is the report to the parent: a failed write has nowhere else to go.
-    ready.out.print("ready unix:{s}\n", .{socket_path}) catch |err| switch (err) {
+    ready.out.print(
+        "ready {s}:{s}\n",
+        .{ host.transport.scheme, socket_path },
+    ) catch |err| switch (err) {
         error.WriteFailed => return,
     };
     ready.out.flush() catch |err| switch (err) {
@@ -77,17 +79,9 @@ fn on_signal(_: std.posix.SIG) callconv(.c) void {
     host.request_stop();
 }
 
-fn install_signals() void {
-    if (builtin.os.tag == .windows) return;
-    var action: std.posix.Sigaction = .{
-        .handler = .{ .handler = on_signal },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(.TERM, &action, null);
-    std.posix.sigaction(.INT, &action, null);
-    action.handler = .{ .handler = std.posix.SIG.IGN };
-    std.posix.sigaction(.PIPE, &action, null);
+fn on_console_signal(_: u32) callconv(host.transport.console_call) c_int {
+    host.request_stop();
+    return 1;
 }
 
 /// The options of `--host`; each takes one value.
@@ -260,7 +254,11 @@ pub fn run(
         } else |_| {}
     }
 
-    install_signals();
+    host.transport.install_stop(on_signal, on_console_signal) catch {
+        try err_out.writeAll("ymir-server --host: cannot install the stop handler\n");
+        return 1;
+    };
+    defer host.transport.remove_stop(on_console_signal);
     lifeline.watch(io, lifeline.owners_of(io, init.environ_map, false), host.request_stop) catch {
         try err_out.writeAll("ymir-server --host: cannot start the lifeline thread\n");
         return 1;

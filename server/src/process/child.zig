@@ -217,6 +217,52 @@ pub fn start(
     if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
 }
 
+pub const Redirected = if (IS_WINDOWS) Os.Redirected else void;
+
+pub fn spawn_redirected(
+    gpa: std.mem.Allocator,
+    options: Options,
+    log_path: ?[]const u8,
+) ?Redirected {
+    if (!IS_WINDOWS) @compileError("POSIX uses spawn_stdio");
+    if (options.argv.len == 0 or options.argv.len > ARGV_MAX or options.env.len > ENV_MAX)
+        return null;
+    return Os.spawn_redirected(gpa, options, log_path);
+}
+
+pub fn discard_redirected(
+    gpa: std.mem.Allocator,
+    loop: *Loop,
+    token_base: Token,
+    redirected: Redirected,
+) void {
+    if (!IS_WINDOWS) @compileError("POSIX has no redirected handles");
+    Os.close_redirected_pipes(redirected);
+    var child: Child = undefined;
+    child.adopt_redirected(gpa, loop, token_base, redirected);
+    child.deinit();
+}
+
+pub fn adopt_redirected(
+    self: *Child,
+    gpa: std.mem.Allocator,
+    loop: *Loop,
+    token_base: Token,
+    redirected: Redirected,
+) void {
+    if (!IS_WINDOWS) @compileError("POSIX uses adopt_stdio");
+    assert(token_base + TOKEN_SPAN - 1 <= Loop.TOKEN_MAX);
+    self.* = .{
+        .gpa = gpa,
+        .loop = loop,
+        .token_base = token_base,
+        .stdout = .{ .max = 0 },
+        .stderr = .{ .max = 0 },
+        .os = redirected.state,
+    };
+    if (Os.watch_stdio(self)) |failure| self.end = .{ .failed_start = failure };
+}
+
 /// Starts a POSIX child with caller-owned streams, without touching the event loop.
 /// The caller owns the wait right on success and must give it to `adopt_stdio`.
 pub fn spawn_stdio(gpa: std.mem.Allocator, options: Options) ?std.c.pid_t {
