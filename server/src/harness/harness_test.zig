@@ -1092,22 +1092,27 @@ test "harness bash: script details keep the last whole character and the last th
     try testing.expectEqualStrings(expected_lines, last.string);
 }
 
-test "harness bash: a direct call shows paths under its folder relative, a script's call not" {
+// reference: src/harness/model_text_test.odin:46
+test "reference test_bash_cwd_relative: receiver" {
     try skip_windows();
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const command =
-        \\{"command":"printf '%s/src/a.zig:3:1: error: x\\n' \"$PWD\"; exit 1","structured":true}
+        \\{"command":"printf '%s/src/a.odin:3:1: Error: x\\n' \"$PWD\"; exit 1","structured":true}
     ;
     const direct = fixture.bash_as(command, .direct);
     try testing.expect(direct.failed);
-    try testing.expect(std.mem.startsWith(u8, direct.text, "src/a.zig:3:1: error: x\n[exit 1 · "));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        direct.text,
+        "src/a.odin:3:1: Error: x\n[exit 1 · ",
+    ));
     try testing.expect(std.mem.find(u8, direct.text, fixture.root) == null);
     // The details keep the absolute path.
     const absolute = try std.fs.path.join(
         fixture.arena_state.allocator(),
-        &.{ fixture.root, "src/a.zig" },
+        &.{ fixture.root, "src/a.odin" },
     );
     const details = try std.json.parseFromSlice(
         std.json.Value,
@@ -1122,6 +1127,12 @@ test "harness bash: a direct call shows paths under its folder relative, a scrip
 
     const script = fixture.bash_as(command, .script);
     try testing.expect(std.mem.startsWith(u8, script.text, absolute));
+    const success = fixture.bash_as(
+        \\{"command":"printf '%s/a\n' \"$PWD\""}
+    , .script);
+    try testing.expect(!success.failed);
+    const expected = try fixture.arena_state.allocator().print("{s}/a\n", .{fixture.root});
+    try testing.expectEqualStrings(expected, success.text);
 }
 
 test "harness bash: a direct call's cap decides on the relative text, not on the raw bytes" {
