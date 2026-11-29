@@ -285,6 +285,7 @@ test "harness bash tool status: each warm and fresh call has a new path" {
     }
 }
 
+// reference: src/harness/status_posix_test.odin:12
 test "harness bash tool status: private directories, file and late writer" {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

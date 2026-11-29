@@ -417,6 +417,7 @@ test "mcp cli: the arguments parse as the documented forms" {
     }) |args| try testing.expect(parse(args) == null);
 }
 
+// reference: src/mcp_control/config_test.odin:13
 test "mcp cli: each action writes its row and the session loader reads it" {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -526,6 +526,7 @@ const EXPECTED_INLINE_PYTHON_REFUSAL =
     "package.json, Gemfile or composer.json at its root says which). If a capability is " ++
     "missing, explain it.";
 
+// reference: src/agent_core/codemode_test.odin:44
 test "ledger native refusals: direct and computed Lua calls agree" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const policy_check = @import("../policy/check.zig");
@@ -628,6 +629,7 @@ const EXPECTED_MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementati
     "cleanup work, plus artifact copying. Use the assigned worker tree. Explicit " ++
     "user-requested Git operations remain allowed; this is advisory only.";
 
+// reference: src/agent_core/codemode_output_test.odin:110
 test "ledger worktree hint: only executed creation is noted once" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const commands = [_][2]types.ToolCall{
@@ -721,6 +723,7 @@ const REFERENCE_CATALOG_CALL =
     "}]=]}\n" ++
     "assert(string.find(tools.read{path='input.txt'},'value: int,',1,true))\n" ++
     "return 'native-catalog'\n";
+// reference: src/agent_core/tool_catalog_test.odin:253
 test "ledger catalog dispatch: edit, one confirmation and cancel" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var project: GuideProject = undefined;

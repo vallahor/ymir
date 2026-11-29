@@ -3280,6 +3280,8 @@ test "session catalog: the preference off leaves bash's description and drops co
     );
 }
 
+// reference: src/agent_core/codemode_preference_test.odin:16
+// reference: src/agent_core/tooling_test.odin:91
 test "session catalog: a settings change of the preference and a tooling change rebuild the descriptions" {
     const main = @embedFile("../codemode/testdata/description_main.txt");
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
@@ -4634,6 +4636,7 @@ test "spec tests: no tests runner in checks.json starts nothing" {
     try testing.expectEqual(1, try project.runs());
 }
 
+// reference: src/agent_core/spec_tests_test.odin:157
 test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's group" {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var project: SpecProject = undefined;

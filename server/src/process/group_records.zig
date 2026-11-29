@@ -360,6 +360,7 @@ test "group records: a leaderless number without a saved member is not proof" {
     _ = try tmp.dir.statFile(io, stale.name(&buf), .{});
 }
 
+// no reference test: proc_tree tests for reap_orphans and overlapping records.
 test "group records: a stale first overlap does not shield a live sibling" {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     const Trace = struct {

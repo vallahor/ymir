@@ -211,6 +211,7 @@ comptime {
     }
 }
 
+// no reference test: session/export in reference API and host tests.
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
     try testing.expectEqual(@as(usize, 85), table.len);
