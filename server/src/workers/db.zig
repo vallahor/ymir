@@ -843,16 +843,14 @@ pub const WaitMailTake = struct {
 
 pub const WaitMailDelivery = union(enum) { inbox: []Mail, reply: Mail };
 
-/// The fingerprint and the delivery decision use the same write snapshot.
-/// The delivery result is owned by the caller's arena.
-pub fn poll_wait_mail(
+/// The caller holds a write transaction through selection, rendering and publication storage.
+/// The delivery result is owned by the caller's arena. Publish the new fingerprint on commit.
+pub fn poll_wait_mail_locked(
     db: Db,
     arena: std.mem.Allocator,
     args: WaitMailTake,
     previous: *?MailFingerprint,
 ) Error!?WaitMailDelivery {
-    try db.begin_immediate();
-    errdefer db.rollback();
     const current = if (args.expired) null else try pending_fingerprint(db, args.recipient);
     var result: ?WaitMailDelivery = null;
     if (current == null or !std.meta.eql(previous.*, current)) {
@@ -864,7 +862,6 @@ pub fn poll_wait_mail(
             if (rows.len != 0) result = .{ .inbox = rows };
         }
     }
-    try db.commit();
     if (result == null) previous.* = current;
     return result;
 }

@@ -88,6 +88,7 @@ wait_mutex: std.Io.Mutex = .init,
 /// The runner services these requests while the script awaits its catalog result.
 script_wait_mutex: std.Io.Mutex = .init,
 script_wait_done: std.Io.Condition = .init,
+script_wait_storage: std.Io.Condition = .init,
 script_wait_mode: enum { local, session, worker, closed } = .local,
 script_wait: ?ScriptWait = null,
 // Byte owners for the ticket. Their descriptors are not part of the request or reply.
@@ -5378,7 +5379,10 @@ const ScriptWait = struct {
     request: Request,
     fingerprint: ?MailFingerprint = null,
     reply: ?Completion = null,
+    reserving_mail: bool = false,
+    mail_storage: MailStorage = .{ .capacity = 0 },
 
+    const MailStorage = union(enum) { capacity: u32, need: u32, failed };
     const Args = union(enum) { run: RunWait, mail: MailWait };
     const Reply = union(enum) { run: RunReply, mail: MailReply };
     const RunReply = struct { found: RunState, outcome: WaitOutcome };
@@ -5587,23 +5591,57 @@ fn await_script_wait(
         .mail => |mail| .{ .mail = mail },
     };
     coordination.script_wait = .{ .request = ticket_request };
-    // Withdraw under the mutex if the runner has not answered. A ready reply can contain
-    // mail the runner has already taken, so return it even if the submitter was stopped.
+    return try coordination.collect_script_wait(arena, stop);
+}
+
+fn collect_script_wait(
+    coordination: *Coordination,
+    arena: Allocator,
+    stop: *const std.atomic.Value(bool),
+) FailError!ScriptWait.Reply {
+    const io = coordination.io;
+    const mutex = &coordination.script_wait_mutex;
+    const waiting = &coordination.script_wait.?;
+    var reserved: []u8 = &.{};
+    var canceled = false;
     const stop_check_ms = 50;
-    while (coordination.script_wait.?.reply == null) {
-        if (coordination.script_wait_mode == .closed or stop.load(.acquire)) break;
-        coordination.script_wait_done.waitTimeout(io, mutex, .{
-            .duration = .{ .raw = .fromMilliseconds(stop_check_ms), .clock = .awake },
-        }) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => break,
-        };
+    while (waiting.reply == null) {
+        // A poll that asked for storage must finish or roll back before we withdraw.
+        if (waiting.reserving_mail) {
+            if (waiting.mail_storage == .need) {
+                const len = waiting.mail_storage.need;
+                if (arena.realloc(reserved, len)) |memory| {
+                    reserved = memory;
+                    waiting.mail_storage = .{ .capacity = len };
+                } else |_| waiting.mail_storage = .failed;
+                coordination.script_wait_storage.signal(io);
+            }
+            coordination.script_wait_done.waitUncancelable(io, mutex);
+        } else {
+            if (canceled or coordination.script_wait_mode == .closed or stop.load(.acquire)) break;
+            coordination.script_wait_done.waitTimeout(io, mutex, .{
+                .duration = .{ .raw = .fromMilliseconds(stop_check_ms), .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => canceled = true,
+            };
+        }
     }
-    const completion = coordination.script_wait.?.reply orelse return error.WaitStopped;
-    return switch (completion) {
-        .ready => |answer| try answer.copy(reply_bytes.items, arena),
-        .failed => |err| err,
+    // A ready reply wins over stop: its mail can already be committed.
+    const completion = waiting.reply orelse return error.WaitStopped;
+    const answer = switch (completion) {
+        .ready => |answer| answer,
+        .failed => |err| return err,
     };
+    const bytes = coordination.script_wait_reply_bytes.items;
+    if (answer == .mail and answer.mail.mail_taken) {
+        // The runner committed only after this buffer could hold the complete reply.
+        const owned = reserved[0..bytes.len];
+        @memcpy(owned, bytes);
+        return .{ .mail = ticket_read(ScriptWait.MailReply, answer.mail, owned, null) catch
+            unreachable };
+    }
+    return answer.copy(bytes, arena);
 }
 
 /// The runner loop owns the inbox pass and the deadline checks.
@@ -5613,22 +5651,26 @@ pub fn poll_script_wait(coordination: *Coordination) void {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     const waiting = if (coordination.script_wait) |*ticket| ticket else return;
-    if (waiting.reply != null) return;
+    if (waiting.reply != null or waiting.reserving_mail) return;
+    defer {
+        const notify = waiting.reply != null or waiting.reserving_mail;
+        waiting.reserving_mail = false;
+        if (notify) coordination.script_wait_done.signal(io);
+    }
     if (coordination.poll_wait(waiting)) |maybe| {
         const answer = maybe orelse return;
         waiting.reply = .{ .ready = answer };
     } else |err| waiting.reply = .{ .failed = err };
-    coordination.script_wait_done.signal(io);
 }
 
 fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?ScriptWait.Answer {
-    const gpa = coordination.gpa;
-    var memory: std.heap.ArenaAllocator = .init(gpa);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    const reply_bytes = &coordination.script_wait_reply_bytes;
     switch (waiting.request) {
         .run => |stored| {
+            const gpa = coordination.gpa;
+            var memory: std.heap.ArenaAllocator = .init(gpa);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            const reply_bytes = &coordination.script_wait_reply_bytes;
             // The request buffer cannot grow while the runner uses it under the ticket mutex.
             const args = try ticket_read(
                 RunWait,
@@ -5661,14 +5703,7 @@ fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?Scrip
                 return .{ .run = try ticket_store(ScriptWait.RunReply, reply, reply_bytes, gpa) };
             }
         },
-        .mail => |args| if (try coordination.poll_mail_wait(
-            arena,
-            args,
-            &waiting.fingerprint,
-            false,
-        )) |mail| {
-            return .{ .mail = try ticket_store(ScriptWait.MailReply, mail, reply_bytes, gpa) };
-        },
+        .mail => |args| return coordination.poll_ticket_mail(waiting, args),
     }
     return null;
 }
@@ -6309,7 +6344,104 @@ fn poll_mail_wait(
     const expired = args.deadline_ms <= coordination.clock.wall_ms();
     if (try coordination.steer_pending()) return .{ .text = STEER_NOTE, .failed = true };
     if (stopped) return .{ .text = "wait: stopped", .failed = true };
-    const delivery = try db_module.poll_wait_mail(coordination.db, arena, .{
+    const db = coordination.db;
+    try db.begin_immediate();
+    errdefer db.rollback();
+    var fingerprint = previous.*;
+    const mail = try coordination.render_mail_wait_locked(arena, args, expired, &fingerprint);
+    try db.commit();
+    previous.* = fingerprint;
+    return mail;
+}
+
+const TicketMailPoll = union(enum) {
+    pending,
+    ready: TicketValue(ScriptWait.MailReply),
+    need: u32,
+};
+
+fn poll_ticket_mail(
+    coordination: *Coordination,
+    waiting: *ScriptWait,
+    args: MailWait,
+) FailError!?ScriptWait.Answer {
+    const storage_requests_max = 4;
+    for (0..storage_requests_max + 1) |attempt| {
+        const capacity = waiting.mail_storage.capacity;
+        switch (try coordination.stage_ticket_mail(args, &waiting.fingerprint, capacity)) {
+            .pending => return null,
+            .ready => |mail| return .{ .mail = mail },
+            .need => |len| {
+                if (attempt == storage_requests_max) return error.WaitTicketTooLarge;
+                // The size check rolled back the take. Do not hold a DB lock while waiting.
+                waiting.reserving_mail = true;
+                waiting.mail_storage = .{ .need = len };
+                const io = coordination.io;
+                coordination.script_wait_done.signal(io);
+                const storage_timeout_ms = 5_000;
+                coordination.script_wait_storage.waitTimeout(io, &coordination.script_wait_mutex, .{
+                    .duration = .{ .raw = .fromMilliseconds(storage_timeout_ms), .clock = .awake },
+                }) catch |err| switch (err) {
+                    error.Timeout, error.Canceled => {},
+                };
+                switch (waiting.mail_storage) {
+                    .capacity => {},
+                    .failed => return error.OutOfMemory,
+                    .need => return error.WaitStopped,
+                }
+            },
+        }
+    }
+    unreachable;
+}
+
+fn stage_ticket_mail(
+    coordination: *Coordination,
+    args: MailWait,
+    previous: *?MailFingerprint,
+    capacity: u32,
+) FailError!TicketMailPoll {
+    const gpa = coordination.gpa;
+    const bytes = &coordination.script_wait_reply_bytes;
+    bytes.clearRetainingCapacity();
+    const expired = args.deadline_ms <= coordination.clock.wall_ms();
+    if (try coordination.steer_pending()) {
+        const mail: ScriptWait.MailReply = .{ .text = STEER_NOTE, .failed = true };
+        return .{ .ready = try ticket_store(ScriptWait.MailReply, mail, bytes, gpa) };
+    }
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const db = coordination.db;
+    try db.begin_immediate();
+    errdefer db.rollback();
+    var fingerprint = previous.*;
+    const maybe = try coordination.render_mail_wait_locked(
+        memory.allocator(),
+        args,
+        expired,
+        &fingerprint,
+    );
+    const result: TicketMailPoll = if (maybe) |mail| result: {
+        const stored = try ticket_store(ScriptWait.MailReply, mail, bytes, gpa);
+        if (mail.mail_taken and bytes.items.len > capacity) {
+            db.rollback();
+            return .{ .need = @intCast(bytes.items.len) };
+        }
+        break :result .{ .ready = stored };
+    } else .pending;
+    try db.commit();
+    previous.* = fingerprint;
+    return result;
+}
+
+fn render_mail_wait_locked(
+    coordination: *Coordination,
+    arena: Allocator,
+    args: MailWait,
+    expired: bool,
+    previous: *?MailFingerprint,
+) FailError!?ScriptWait.MailReply {
+    const delivery = try db_module.poll_wait_mail_locked(coordination.db, arena, .{
         .recipient = coordination.coordinator.caller.id,
         .call_id = args.call,
         .limit = NoteSources.MAIL_MAX,
@@ -8818,6 +8950,100 @@ test "wait review: a published mail delivery wins over stop" {
     try testing.expectEqualStrings("#1 from yw_child:\nKeep this delivery.", result.text);
     try testing.expect(result.mail_taken);
     try testing.expect(!result.failed);
+}
+
+const MailAllocationReview = struct {
+    const Side = enum { runner, submitter };
+
+    fn take(coordination: *Coordination, arena: Allocator) !catalog_module.Result {
+        var fixture: WaitCancelReview = .{ .arena = arena };
+        const thread = try std.Thread.spawn(.{}, WaitCancelReview.submit, .{
+            &fixture, coordination,
+        });
+        defer thread.join();
+        WaitCancelReview.wait_for_ticket(coordination) catch |err| {
+            coordination.close_script_waits();
+            return err;
+        };
+        coordination.poll_script_wait();
+        return fixture.wait_for_result() catch |err| {
+            if (err == error.Timeout) coordination.close_script_waits();
+            return err;
+        };
+    }
+
+    fn attempt(side: Side, fail_index: usize) !bool {
+        var clock: clock_module.FakeClock = .{ .wall = 1_000 };
+        var coordination: Coordination = undefined;
+        try WaitReview.open(&coordination, clock.clock());
+        defer coordination.deinit();
+        coordination.serve_script_waits(false);
+        const id = try db_module.mail_send(coordination.db, .{
+            .event_kind = .message,
+            .sender = WaitReview.child,
+            .recipient = WaitReview.recipient,
+            .text = "Keep this mail on allocation failure.",
+        }, clock.wall);
+        const expected = "#1 from yw_child:\nKeep this mail on allocation failure.";
+        var failure: testing.FailingAllocator = .init(testing.allocator, .{
+            .fail_index = fail_index,
+        });
+        const gpa = coordination.gpa;
+        var output: std.heap.ArenaAllocator = .init(gpa);
+        defer output.deinit();
+        var failing_output: std.heap.ArenaAllocator = .init(failure.allocator());
+        defer failing_output.deinit();
+        const result = run: {
+            if (side == .runner) coordination.gpa = failure.allocator();
+            defer coordination.gpa = gpa;
+            break :run take(&coordination, switch (side) {
+                .runner => output.allocator(),
+                .submitter => failing_output.allocator(),
+            });
+        };
+        if (result) |mail| {
+            try testing.expect(!mail.failed);
+            try testing.expect(mail.mail_taken);
+            try testing.expectEqualStrings(expected, mail.text);
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(failure.has_induced_failure);
+            const row = (try db_module.mail_get(coordination.db, output.allocator(), id)) orelse
+                return error.NoMail;
+            try testing.expect(!row.read);
+            try testing.expect(!row.delivered);
+            const retry = try take(&coordination, output.allocator());
+            try testing.expect(!retry.failed);
+            try testing.expect(retry.mail_taken);
+            try testing.expectEqualStrings(expected, retry.text);
+        }
+        const row = (try db_module.mail_get(coordination.db, output.allocator(), id)) orelse
+            return error.NoMail;
+        try testing.expect(row.read);
+        try testing.expect(row.delivered);
+        return !failure.has_induced_failure;
+    }
+
+    fn check_allocations(side: Side) !void {
+        const fail_indices_max = 32;
+        for (0..fail_indices_max) |index| {
+            if (try attempt(side, index)) {
+                try testing.expect(index > 0);
+                return;
+            }
+        }
+        return error.AllocationSweepIncomplete;
+    }
+};
+
+// no reference test: git grep -niE 'typed.*wait|failingallocator' a0301b53d -- '*_test.odin'
+test "wait review: runner allocation failure does not deliver mail" {
+    try MailAllocationReview.check_allocations(.runner);
+}
+
+// no reference test: internal allocation sweep; see the runner allocation failure test above.
+test "wait review: submitter allocation failure does not deliver mail" {
+    try MailAllocationReview.check_allocations(.submitter);
 }
 
 fn ticket_has_pointer(comptime T: type) bool {
