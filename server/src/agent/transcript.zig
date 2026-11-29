@@ -1090,6 +1090,7 @@ test "agent transcript: a fold row keeps its kept rows; an older note goes; a ba
     );
 }
 
+// no reference test: git grep "ymirRefused\|ymirFileCalls" a0301b53d -- src finds nothing.
 test "agent transcript: a fold can recover codemode call counts and file calls" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();

@@ -541,10 +541,10 @@ test "reference: fold regions" {
     try testing.expectEqualStrings("summary\n\nskill x was loaded", try regions_cut(arena, note));
 }
 
-// reference: src/agent_core/fold_regions_test.odin:52
 // The reference passes a budget of the head, the end and 60 bytes. Zig has one fixed limit
 // (BLOCK_BYTES_MAX, 6000 bytes), so three large definitions edited later fill the block: the
 // older failed edit does not fit, and the field edit, the newest, comes first as "lines 4-4".
+// reference: src/agent_core/fold_regions_test.odin:52
 test "reference: fold regions keep the newest regions under the block limit" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
