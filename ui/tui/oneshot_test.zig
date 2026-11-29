@@ -847,6 +847,7 @@ test "oneshot: select print mode before the option terminator" {
     try testing.expect(!oneshot.wanted(&.{ "--", "-p" }));
 }
 
+// no reference test: git grep -n help a0301b53d -- src/cli/one_shot_test.odin (only parse -h)
 test "oneshot: the command line" {
     try testing.expect(oneshot.wanted(&.{ "-p", "hi" }));
     try testing.expect(oneshot.wanted(&.{ "--mode", "ask", "--print", "hi" }));

@@ -1244,6 +1244,7 @@ test "workspace trust flags: process consent leaves existing store files and row
     try testing.expect((try check(arena, io, store_path, other, .{})).trusted);
 }
 
+// no reference test: git grep -n probe a0301b53d -- 'src/server_main/*_test.odin'
 test "workspace trust flags: invalid server arguments print full usage on stderr" {
     if (IS_WINDOWS) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
