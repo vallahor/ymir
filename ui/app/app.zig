@@ -158,6 +158,7 @@ pub const SessionEntry = struct {
 
 pub const App = struct {
     gpa: Allocator,
+    host_status: @import("HostStatus.zig") = .{},
     sessions: std.ArrayList(SessionEntry) = .empty,
     /// The ids and the titles of `sessions`.
     store: std.ArrayList(u8) = .empty,
@@ -1737,6 +1738,7 @@ pub const App = struct {
         });
         const caret_menu = above and popup == .menu and app.popup_style == .modal and
             ctx.metrics.unit == .pixel;
+        if (pixels) try app.host_status.draw(ctx);
         if (above and !caret_menu and !model_popup) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none,
