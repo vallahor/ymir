@@ -7315,6 +7315,119 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     try testing.expect(std.mem.find(u8, plain, "<scout_map>") == null);
 }
 
+// reference: src/agent_core/explore_test.odin:148
+test "reference explore: a worker's start notice holds the start evidence only with handoff" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var system_clock: SystemClock = .init(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir/local");
+    try tmp.dir.createDirPath(io, "repo/src/a");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/src/a/a.odin",
+        .data = "package a\n\nadd_two :: proc(n: int) -> int {\n\treturn n * 2\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/src/a/a_test.odin",
+        .data = "package a\n\nuse :: proc() {\n\t_ = add_two(1)\n}\n",
+    });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    var stack = settings_layers.empty_stack();
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
+    defer policy.deinit();
+    const recipe = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\[{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"add_two"}]}]
+    , .{});
+    const seed = try start_scout.prepare(arena, null, recipe, null);
+    try testing.expect(!seed.failed);
+    const brief = "Change add_two to add.";
+    for ([_]bool{ false, true }) |on| {
+        var session_tools: SessionTools = undefined;
+        try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+            .tree_trusted = true,
+            .root = root,
+            .home = home,
+            .temp = base,
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .policy = &policy,
+            .stack = &stack,
+            .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+            .spill_run = 1,
+            .guard = .{ .kind = .passthrough, .available = false },
+            .bash = "",
+        });
+        defer session_tools.deinit(gpa, io);
+        var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
+        var session_catalog: SessionCatalog = undefined;
+        try session_catalog.start(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = system_clock.clock(),
+            .harness = &session_tools.harness,
+            .mcp_set = &mcp_set,
+            .gate = .none,
+            .root = root,
+            .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .path_env = "/usr/bin:/bin",
+            .guard = .{ .kind = .passthrough, .available = false },
+            .session = "yw_explore",
+        });
+        defer session_catalog.deinit();
+        session_catalog.codemode.explore.pieces = if (on)
+            explore_module.pieces_of("handoff,first")
+        else
+            .empty;
+        const receiver: start_scout.Context = .{ .scout = &session_catalog.scout, .gate = .none };
+        const notice = try worker_start_notice(arena, brief, .{
+            .id = "yw_explore",
+            .task = brief,
+            .scout_seed = seed.text,
+        }, &session_catalog.codemode, receiver, "");
+        errdefer std.debug.print("notice:\n{s}\n", .{notice});
+        try testing.expectEqual(on, std.mem.find(u8, notice, "<start_evidence>") != null);
+        if (!on) continue;
+        for ([_][]const u8{
+            "</scout_map>\n\n<start_evidence>\n",
+            "The <scout_map> above ran in this checkout at this start: it is current",
+            "src/a/a.odin:3-5 ",
+            "If the brief gives a first script, start with it; where its lines differ from " ++
+                "the rows above, the rows are right, and the rows and the script below add " ++
+                "no step to it.",
+            "3: add_two :: proc(n: int) -> int {",
+            "text(refs{name=\"add_two\",path=\"src/a\"})",
+            "</start_evidence>",
+        }) |want| {
+            errdefer std.debug.print("missing: {s}\n", .{want});
+            try testing.expect(std.mem.find(u8, notice, want) != null);
+        }
+        var stop: std.atomic.Value(bool) = .init(false);
+        const grep = session_catalog.tools().run(arena, .{
+            .id = "explore",
+            .name = "codemode",
+            .args_json = "{\"code\":\"text(tools.grep{pattern=\\\"add_two\\\"," ++
+                "path=\\\"src\\\"})\"}",
+        }, &stop);
+        errdefer std.debug.print("grep:\n{s}\n", .{grep.text});
+        try testing.expect(!grep.is_error);
+        try testing.expect(std.mem.find(u8, grep.text, "Definitions this request names") == null);
+    }
+}
+
 // The coordination tests cover creation of the run and its seed. Start here at the
 // receiver's task and history, and drive them through the worker turn and chat wire.
 test "runner process: consult first input carries handoff and only full restores caller history" {
