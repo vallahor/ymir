@@ -6543,6 +6543,133 @@ test "ledger harness reference: worker stop needs no source" {
     try testing.expectEqual(0, project.session.servers.count());
 }
 
+// reference: src/agent_core/scout_clone_test.odin:15
+test "reference scout: clone evidence into a worker session" {
+    const worker = @import("../workers/start_scout.zig");
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("src/a.odin", "package a\nalpha :: proc() -> int {return 7}\n");
+    try project.start_with_session("clone-parent");
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const sender: worker.Context = .{
+        .scout = &project.session.scout,
+        .gate = project.gate.agent_gate(),
+    };
+    const first = try sender.scout.call(arena, try clone_fixture_args(arena, "alpha"), false);
+    try testing.expect(!first.failed);
+    const id = try clone_evidence_id(first.text);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "[{\"clone\":\"s1\",\"evidence\":\"forged\"}]", "only clone=\"<scout id>\"" },
+        .{ "[{\"clone\":\"s9-zz\"}]", "unknown or expired scout id" },
+    }) |case| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{});
+        const refused = try worker.prepare(arena, sender, value, null);
+        try testing.expect(refused.failed);
+        try reference_contains(refused.text, case[1]);
+    }
+    const seed = try worker.prepare(arena, sender, try clone_selection(arena, id), null);
+    try testing.expect(!seed.failed);
+    try reference_contains(seed.text, "return 7");
+    var receiver_store: RecallStore = .init(testing.allocator, "wk".*);
+    defer receiver_store.deinit();
+    var receiver_scout = project.session.scout;
+    receiver_scout.store = &receiver_store;
+    receiver_scout.session = "clone-worker";
+    const receiver: worker.Context = .{ .scout = &receiver_scout, .gate = sender.gate };
+    const notice = try worker.receive_bounded(arena, receiver, seed.text, "", 0);
+    try reference_contains(notice, try arena.print(
+        "(scope: src; clone of parent {s}, not rerun)",
+        .{id},
+    ));
+    try reference_contains(notice, "Evidence s1-");
+    try reference_contains(notice, "Source: unchanged since (1 file checked).");
+    try reference_contains(notice, "return 7");
+    try project.write("src/a.odin", "package a\nalpha :: proc() -> int {return 8}\n");
+    const recall_args = try std.json.Stringify.valueAlloc(arena, .{
+        .recall = try clone_evidence_id(notice),
+    }, .{});
+    const recall = try receiver_scout.call(arena, recall_args, false);
+    try testing.expect(!recall.failed);
+    try reference_contains(recall.text, "changed or unreadable since: src/a.odin");
+    try reference_contains(recall.text, "return 7");
+    try reference_contains(recall.text, try arena.print("clone of parent {s}", .{id}));
+
+    const padding: [9000]u8 = @splat('y');
+    try project.write("src/big.odin", "package a\nbig :: proc() {\n /* " ++ padding ++ " */\n}\n");
+    const large = try sender.scout.call(arena, try clone_fixture_args(arena, "big"), false);
+    const big = try clone_selection(arena, try clone_evidence_id(large.text));
+    const too_large = try worker.prepare(arena, sender, big, null);
+    try testing.expect(too_large.failed);
+    try reference_contains(too_large.text, "scout clones encode to");
+    try reference_contains(too_large.text, "clone a narrower result");
+
+    for ([_][]const u8{ "../outside", "~/home.txt", "/abs", "src/a.odin" }) |path| {
+        const wire = try std.json.Stringify.valueAlloc(arena, .{.{ .clone = RecallStore.Record{
+            .short = "s1-ab",
+            .text = "x",
+            .scope = "src",
+            .roots = &.{"src"},
+            .files = &.{.{ .path = path, .version = 1 }},
+        } }}, .{});
+        const received = try worker.receive_bounded(arena, receiver, wire, "", 0);
+        try testing.expectEqual(
+            std.mem.eql(u8, path, "src/a.odin"),
+            std.mem.find(u8, received, "clone of parent s1-ab, not rerun") != null,
+        );
+    }
+}
+
+fn clone_fixture_args(arena: Allocator, symbol: []const u8) Allocator.Error![]const u8 {
+    return arena.print(
+        "{{\"path\":\"src\",\"queries\":[" ++
+            "{{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"{s}\"}}," ++
+            "{{\"id\":\"b\",\"op\":\"body\",\"from\":\"s\"}}],\"view\":\"full\"}}",
+        .{symbol},
+    );
+}
+
+fn clone_selection(arena: Allocator, id: []const u8) !std.json.Value {
+    const selection = try std.json.Stringify.valueAlloc(arena, .{.{ .clone = id }}, .{});
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, selection, .{});
+}
+
+fn clone_evidence_id(body: []const u8) error{MissingEvidence}![]const u8 {
+    const prefix = "Evidence ";
+    const start = std.mem.find(u8, body, prefix) orelse return error.MissingEvidence;
+    return std.mem.sliceTo(body[start + prefix.len ..], ' ');
+}
+
+// reference: src/agent_core/worker_scout_bounds_test.odin:109
+test "reference worker scout: receiver cannot see denied source" {
+    const worker = @import("../workers/start_scout.zig");
+    var project: ReferenceProject = undefined;
+    try project.init(.read_only);
+    defer project.deinit();
+    try project.write(".ymir/session.db/never.py", "def Denied_Receiver_Fact(): return 'source sentinel'\n");
+    try project.start_with_session("yw_denied");
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const path = try arena.print("{s}/.ymir/session.db", .{project.harness.context.root});
+    try testing.expect((try project.gate.scout_read_refusal(arena, path)).len > 0);
+    const selection = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\[ {"path":".ymir/session.db","watch":true} ]
+    , .{});
+    const seed = try worker.prepare(arena, null, selection, null);
+    try testing.expect(!seed.failed);
+    const body = try worker.receive_bounded(arena, .{
+        .scout = &project.session.scout,
+        .gate = project.gate.agent_gate(),
+    }, seed.text, "", 0);
+    try testing.expectEqual(0, project.session.watches.count);
+    try testing.expectEqual(1, std.mem.count(u8, body, "<scout_map>"));
+    for ([_][]const u8{ "Denied_Receiver_Fact", "source sentinel", "never.py" }) |fact| {
+        try testing.expect(std.mem.find(u8, body, fact) == null);
+    }
+    try reference_contains(body, "scout blocked");
+}
+
 // reference: src/agent_core/scout_evidence_fold_test.odin:52
 test "ledger harness reference: a fold keeps scout evidence still shown by a clone" {
     var project: ReferenceProject = undefined;

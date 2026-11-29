@@ -66,6 +66,7 @@ pub const Record = struct {
     short: []const u8 = "",
     session: []const u8 = "",
     scope: []const u8 = "",
+    clone_parent: []const u8 = "",
     text: []const u8 = "",
     files: []const File = &.{},
     roots: []const []const u8 = &.{},
@@ -137,6 +138,7 @@ pub fn put(
     const root = if (record.root.len == 0) store.root else record.root;
     if (root.len > LABEL_BYTES_MAX) return null;
     if (record.session.len > LABEL_BYTES_MAX or record.scope.len > LABEL_BYTES_MAX) return null;
+    if (record.clone_parent.len > ID_OVERHEAD_BYTES) return null;
     if (record.targets.len != 0) {
         var bytes = 2 * record.session.len + root.len + ID_OVERHEAD_BYTES;
         for (record.targets) |target| {
@@ -173,6 +175,7 @@ pub fn put(
         .short = try memory.print("s{d}-{s}", .{ store.serial, &store.tag }),
         .session = try memory.dupe(u8, record.session),
         .scope = try memory.dupe(u8, record.scope),
+        .clone_parent = try memory.dupe(u8, record.clone_parent),
         .text = try memory.dupe(u8, record.text),
         .files = files,
         .roots = roots,
@@ -439,6 +442,7 @@ pub fn get(
                 .short = try arena.dupe(u8, r.short),
                 .session = try arena.dupe(u8, r.session),
                 .scope = try arena.dupe(u8, r.scope),
+                .clone_parent = try arena.dupe(u8, r.clone_parent),
                 .text = try arena.dupe(u8, r.text),
                 .handle = try arena.dupe(u8, r.handle),
                 .request_json = try arena.dupe(u8, r.request_json),

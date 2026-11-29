@@ -85,6 +85,7 @@ fn clone_record(arena: Allocator, context: ?Context, short: []const u8) Allocato
         "scout clone {s}: {s}",
         .{ short, got.why.text() },
     ) };
+    if (clone_path_refusal(got.record)) |why| return .{ .refused = why };
     if (try denied(arena, current.gate, got.record)) |why| return .{ .refused = try arena.print(
         "scout clone {s} blocked: {s}",
         .{ short, why },
@@ -229,6 +230,19 @@ fn access(arena: Allocator, gate: Gate, path: []const u8) Allocator.Error!?[]con
     };
 }
 
+fn clone_path_refusal(record: Store.Record) ?[]const u8 {
+    for (record.roots) |path| {
+        if (std.mem.eql(u8, path, ".")) continue;
+        if (!local_scope(path) or path[0] == '~') return "scout clone roots must be relative scopes";
+    }
+    for (record.files) |file| {
+        if (!local_scope(file.path) or file.path[0] == '~') {
+            return "scout clone files must be relative paths with versions";
+        }
+    }
+    return null;
+}
+
 fn denied(arena: Allocator, gate: Gate, record: Store.Record) Allocator.Error!?[]const u8 {
     for (record.roots) |path| {
         if (try access(arena, gate, path)) |why| return why;
@@ -311,12 +325,14 @@ fn receive_packets(
         }
         var piece: std.Io.Writer.Allocating = .init(arena);
         switch (packet) {
-            .clone => |record| try context.scout.receive_clone(
-                &piece.writer,
-                arena,
-                record,
-                try denied(arena, context.gate, record),
-            ),
+            .clone => |record| {
+                const why = clone_path_refusal(record) orelse try denied(
+                    arena,
+                    context.gate,
+                    record,
+                );
+                try context.scout.receive_clone(&piece.writer, arena, record, why);
+            },
             .recipe => |value| {
                 var request = value;
                 if (charged != null) {
@@ -330,7 +346,7 @@ fn receive_packets(
                     .args = args,
                 })) {
                     .allow => try context.scout.execute(arena, args, false, &ticket, .worker),
-                    .deny => |why| refusal(why),
+                    .deny => |why| refusal(try arena.print("scout blocked: {s}", .{why})),
                     .ask => refusal("the receiver's scout policy needs approval"),
                 };
                 try piece.writer.writeAll(result.text);
