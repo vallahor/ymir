@@ -271,6 +271,8 @@ pub const Options = struct {
     /// nothing; without `trace` no trace; without `revert` and `composite` no mark{} and
     /// revert(m). The kept run of `resume` is the caller's: it gives no `kept`.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+    /// Null keeps the caller's catalog text (there is no session preference).
+    bash_preferred: ?bool = null,
     /// The session's speculative tests{} (SpecTests.zig); null: none.
     spec: ?SpecTests.Link = null,
     test_reuse: ?*@import("../harness/TestReuse.zig") = null,
@@ -736,11 +738,27 @@ fn script_tools(arena: Allocator, catalog: Catalog) Allocator.Error![]const Tool
 
 /// The tools of a run: the ones a script sees (script_tools), then the unlisted ones, which only
 /// the helper of the same name calls.
-fn run_tools(arena: Allocator, catalog: Catalog) Allocator.Error![]const Tool {
+fn run_tools(
+    arena: Allocator,
+    catalog: Catalog,
+    bash_preferred: ?bool,
+) Allocator.Error![]const Tool {
     const all = catalog.list();
     const listed = try script_tools(arena, catalog);
     const out = try arena.alloc(Tool, all.len);
     @memcpy(out[0..listed.len], listed);
+    if (bash_preferred) |preferred| {
+        for (out[0..listed.len]) |*tool| {
+            if (harness_catalog.kind_of(tool.name) == .bash) {
+                const base = harness_catalog.SCRIPT_BASH_DESCRIPTION;
+                tool.description = if (preferred)
+                    base ++ " " ++ @import("description.zig").BASH_PREFERENCE
+                else
+                    base;
+                break;
+            }
+        }
+    }
     var count = listed.len;
     for (all) |tool| {
         if (tool.listed) continue;
@@ -818,7 +836,7 @@ fn run_parsed(
         .arena = arena,
         .catalog = catalog,
         .options = options,
-        .tools = try run_tools(arena, catalog),
+        .tools = try run_tools(arena, catalog, options.bash_preferred),
         .catalog_global = names_catalog(source),
         .trace = trace_of(options),
         .clock = .start(options),
@@ -935,7 +953,7 @@ fn resume_run(
         .arena = arena,
         .catalog = catalog,
         .options = options,
-        .tools = try run_tools(arena, catalog),
+        .tools = try run_tools(arena, catalog, options.bash_preferred),
         .catalog_global = names_catalog(ready.source),
         .trace = trace_of(options),
         .clock = .start(options),
@@ -1201,7 +1219,7 @@ pub fn stream_run(
             .arena = arena,
             .catalog = catalog,
             .options = options,
-            .tools = try run_tools(arena, catalog),
+            .tools = try run_tools(arena, catalog, options.bash_preferred),
             .trace = trace_of(options),
             .clock = .start(options),
             .revert = revert_of(gpa, options),

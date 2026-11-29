@@ -169,6 +169,7 @@ pub const Config = struct {
     explore: ?*codemode.Explore = null,
     /// The outcome pieces on (codemode Options.outcome).
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+    bash_preferred: ?bool = null,
     /// The session's kept run (codemode Options.kept): the run thread only tests it for null;
     /// `finish` keeps the run there on the agent's thread.
     kept: ?*resume_module.Slot = null,
@@ -587,6 +588,7 @@ fn run_main(stream: *Stream) void {
         .store_allocator = stream.gpa,
         .explore = stream.config.explore,
         .outcome = stream.config.outcome,
+        .bash_preferred = stream.config.bash_preferred,
         .kept = stream.config.kept,
     };
     codemode.stream_run(

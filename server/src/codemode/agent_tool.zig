@@ -85,6 +85,10 @@ test_harness: ?*@import("../harness/harness.zig") = null,
 /// The caller is a consultant run: it never speculates.
 consultant: bool = false,
 
+/// The initial preference and the last setting published during the session.
+bash_preferred: bool = true,
+bash_preferred_next: std.atomic.Value(enum(u8) { initial, off, on }) = .init(.initial),
+
 pub const NAME = "codemode";
 
 pub const DESCRIPTION =
@@ -395,6 +399,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .session_store = &tool.session_store,
         .explore = &tool.explore,
         .outcome = tool.outcome,
+        .bash_preferred = tool.bash_preference(),
         .kept = if (tool.outcome.contains(.@"resume")) &tool.kept else null,
     };
     if (config.mode == .on and call.rewind != null) {
@@ -588,6 +593,14 @@ fn spec_start_run(tool: *AgentTool, edits: []const []const u8) Allocator.Error!v
     });
 }
 
+pub fn bash_preference(tool: *const AgentTool) bool {
+    return switch (tool.bash_preferred_next.load(.acquire)) {
+        .initial => tool.bash_preferred,
+        .off => false,
+        .on => true,
+    };
+}
+
 fn run_script(
     tool: *AgentTool,
     arena: Allocator,
@@ -678,6 +691,7 @@ fn run_script(
         .kept = if (tool.outcome.contains(.@"resume")) &tool.kept else null,
         .explore = &tool.explore,
         .outcome = tool.outcome,
+        .bash_preferred = tool.bash_preference(),
     }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
     return tool.result_with_details(
         arena,

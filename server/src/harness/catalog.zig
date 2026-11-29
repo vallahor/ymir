@@ -171,6 +171,13 @@ pub const KIND_COUNT = @typeInfo(Kind).@"enum".field_names.len;
 /// The result text of a call that a cancel stopped (01 section 6.9).
 pub const INTERRUPTED = agent_tools.INTERRUPTED;
 
+/// Bash help shown to a Lua script. The provider has its own description.
+pub const SCRIPT_BASH_DESCRIPTION = "Run bash -c in the project; capped output, " ++
+    "timeout in seconds (default 120). background=true returns a job id at once; job=ID gives " ++
+    "its state and output tail (status_only=true requires job and omits output reads/fields; " ++
+    "kill=true still cancels), wait=N waits up to N s for its end, kill=true ends it. " ++
+    "Jobs end with the session or a stop.";
+
 pub const TOOLS = [KIND_COUNT]Tool{
     .{
         .name = "read",
