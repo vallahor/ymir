@@ -7,6 +7,75 @@ const Bell = @This();
 
 const std = @import("std");
 const net = std.Io.net;
+const builtin = @import("builtin");
+const Loop = @import("../loop/loop.zig");
+
+pub const Watch = switch (builtin.os.tag) {
+    .windows => SignalWatch,
+    else => ReadinessWatch,
+};
+
+const ReadinessWatch = struct {
+    pub fn start(_: *ReadinessWatch, bell: *Bell, loop: *Loop, key: Loop.Token) Loop.Error!void {
+        try loop.watch_fd(bell.socket.handle, .{ .read = true }, key);
+    }
+
+    pub fn stop(_: *ReadinessWatch, bell: *Bell, loop: *Loop) void {
+        loop.unwatch_fd(bell.socket.handle) catch |err| std.log.warn(
+            "workers: the bell unwatch failed: {t}",
+            .{err},
+        );
+    }
+
+    pub fn drain(_: *ReadinessWatch, bell: *Bell) void {
+        const rings_max = 64;
+        var buffer: [16]u8 = undefined;
+        for (0..rings_max) |_| {
+            const count = std.c.recv(bell.socket.handle, &buffer, buffer.len, std.c.MSG.DONTWAIT);
+            if (count <= 0) break;
+        }
+    }
+};
+
+const SignalWatch = struct {
+    task: ?std.Io.Future(void) = null,
+    signal: Loop.SignalId = undefined,
+
+    const Error = error{ WrongThread, TooManySignals, ConcurrencyUnavailable };
+
+    pub fn start(watch: *SignalWatch, bell: *Bell, loop: *Loop, key: Loop.Token) Error!void {
+        const signal = try loop.signal_register(key);
+        errdefer loop.signal_unregister(signal) catch unreachable;
+        watch.task = try loop.io.concurrent(receive_rings, .{ bell, loop, signal });
+        watch.signal = signal;
+    }
+
+    pub fn stop(watch: *SignalWatch, _: *Bell, loop: *Loop) void {
+        if (watch.task) |*task| {
+            task.cancel(loop.io);
+            loop.signal_unregister(watch.signal) catch unreachable;
+            watch.task = null;
+        }
+    }
+
+    pub fn drain(_: *SignalWatch, _: *Bell) void {}
+
+    fn receive_rings(bell: *Bell, loop: *Loop, signal: Loop.SignalId) void {
+        var buffer: [16]u8 = undefined;
+        // One cancellable receive at a time for the life of the watch. The wait consumes
+        // the datagram before it signals the loop, so the loop does not read it again.
+        while (true) {
+            _ = bell.socket.receive(loop.io, &buffer) catch |err| switch (err) {
+                error.Canceled => return,
+                else => {
+                    std.log.warn("workers: the bell receive failed: {t}", .{err});
+                    return;
+                },
+            };
+            loop.signal(signal);
+        }
+    }
+};
 
 socket: net.Socket,
 

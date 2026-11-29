@@ -2,6 +2,7 @@
 --
 --   ymir-server script tools/smoke.lua BIN [TUI [GUI]]
 -- Optionally set YMIR_SMOKE_ROOT to an empty, private /tmp/yh.XXXXXXXX directory.
+-- On Windows, set YMIR_SMOKE_ROOT to a fresh absolute folder. The wire smoke keeps its logs.
 --
 -- BIN is the ymir-server binary under test; TUI is the ymir-tui binary and GUI the ymir binary (default: next to
 -- BIN; `zig build gui -Dgui` installs ymir, the default install does not: with no ymir the GUI checks skip). The
@@ -58,10 +59,115 @@ local function summary()
 end
 
 if path.sep == "\\" then
-  -- The host and ymir-tui are POSIX only for now (build.zig builds no ymir-tui for Windows).
-  skip("all", "the host and ymir-tui do not run on Windows yet")
-  summary()
-  os.exit(0)
+  -- Windows has no TUI. Use the same fake provider through the host's wire instead.
+  -- no reference test: a0301b53d src/platform/local_ipc/socket_windows.odin is a stub.
+  local root = assert(env.get("YMIR_SMOKE_ROOT"), "set YMIR_SMOKE_ROOT to a fresh folder")
+  assert(root:match("^%a:[/\\]"), "YMIR_SMOKE_ROOT must be absolute")
+  assert(not fs.exists(root), "YMIR_SMOKE_ROOT must not exist")
+  local home = path.join(root, "home")
+  local temp = path.join(root, "tmp")
+  local state = path.join(root, "state")
+  local project = path.join(root, "project")
+  for _, dir in ipairs({ home, temp, state, project }) do assert(fs.mkdir(dir)) end
+  local env_vars = {
+    HOME = home, USERPROFILE = home, LOCALAPPDATA = home, APPDATA = home,
+    TEMP = temp, TMP = temp, TMPDIR = temp, YMIR_STATE_DIR = state,
+    YMIR_PROC_OWNER = "", YMIR_PROC_HARNESS = "",
+  }
+  local opts = { env = env_vars, cwd = project }
+  local answer = "WINDOWS-SMOKE-ANSWER"
+  local code = [==[text("WIN-SMOKE-" .. (6 * 7))]==]
+  local fake = assert(proc.spawn({
+    bin, "fake-provider", "--tool", code, "--tool-name", "codemode",
+    "--tool-arg", "code", "--text", answer,
+  }, opts))
+  local host, connection
+  local ok, why = pcall(function()
+    local ready_line = fake:read_line(READY_MS) or ""
+    local url = ready_line:match("^listening on (http://127%.0%.0%.1:%d+/v1)$")
+    assert(url, "fake provider readiness: " .. fake:stderr())
+    env_vars.YMIR_PROVIDER_FAKE_URL, env_vars.YMIR_PROVIDER_FAKE_MODELS = url, "m"
+    env_vars.YMIR_MODEL, env_vars.YMIR_TOOLS = "fake/m", "codemode"
+    env_vars.YMIR_PROC_HARNESS = tostring(fake.pid)
+    host = assert(proc.spawn({bin, "--host", "--state", state, "--project", project}, opts))
+    local ready = host:read_line(READY_MS)
+    local pipe = ready and ready:match("^ready pipe:(.+)$")
+    assert(pipe, "host readiness: " .. tostring(ready) .. " " .. host:stderr())
+    print(ready)
+    connection = assert(sock.connect(pipe))
+    local id, tool, answered, completed = 0, false, false, false
+    local function send(message)
+      message.jsonrpc = "2.0"
+      assert(connection:send(json.encode(message)))
+    end
+    local function receive()
+      local line, problem = connection:recv(READY_MS)
+      assert(line, "wire receive: " .. tostring(problem))
+      local message = json.decode(line)
+      if message.method == "event" then
+        local event = message.params
+        local data = event.data
+        if event.type == "item.completed" and data.kind == "tool_call" and
+            data.data.tool == "codemode" then
+          tool = data.status == "completed" and
+            data.data.output:match("^[^\n]+") == "WIN-SMOKE-42"
+        end
+        if event.type == "item.completed" or event.type == "turn.completed" then
+          print(line)
+        end
+        if event.type == "item.completed" and data.kind == "agent_message" and
+            data.data.text == answer then answered = true end
+        if event.type == "turn.completed" then
+          assert(data.status == "completed", "turn failed: " .. line)
+          completed = true
+        end
+      end
+      return message
+    end
+    local function call(method, params)
+      id = id + 1
+      send({ id = id, method = method, params = params })
+      for _ = 1, 512 do
+        local reply = receive()
+        if reply.id == id then
+          return assert(reply.result, method .. ": " .. json.encode(reply.error or reply))
+        end
+      end
+      error(method .. ": no reply")
+    end
+    local function initialize()
+      call("initialize", { protocol_version = 1, client_info = { name = "smoke", version = "0" } })
+      send({ method = "initialized" })
+    end
+    initialize()
+    local session = call("session/create", { root = project }).session
+    if type(session) == "table" then session = session.id end
+    assert(type(session) == "string" and #session > 0, "no session id")
+    print("ok   wire session " .. session)
+    call("session/subscribe", { session = session, after_seq = 0 })
+    call("turn/start", { session = session, input = { text = "Run the smoke tool and answer." } })
+    for _ = 1, 512 do
+      if completed then break end
+      receive()
+    end
+    assert(completed, "no completed turn")
+    assert(tool, "no codemode result WIN-SMOKE-42")
+    assert(answered, "no assistant answer " .. answer)
+    print("ok   codemode WIN-SMOKE-42; answer " .. answer)
+    connection:close()
+    connection = assert(sock.connect(pipe))
+    initialize()
+    print("ok   wire reconnect")
+    fake:kill()
+    local exit, problem = host:wait(READY_MS)
+    assert(exit == 0, "host stop: " .. tostring(exit or problem) .. " " .. host:stderr())
+    print("ok   host exit 0")
+  end)
+  if connection then connection:close() end
+  if host then host:kill() end
+  fake:kill()
+  if not ok then print("FAIL Windows wire smoke: " .. tostring(why)) end
+  os.exit(ok and 0 or 1)
 end
 local root, home, state, project
 local container, container_id, root_id, uid, system

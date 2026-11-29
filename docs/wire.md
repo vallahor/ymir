@@ -29,8 +29,10 @@ ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
 - `--project DIR` registers a project root at start. A client can also name a root later (the `root` param, below).
   The home folder and the state folder are refused as project roots.
 - SIGTERM and SIGINT stop the host cleanly (exit 0). Its runners get the end of their input and end too.
-- The host side is `server/src/host/serve.zig:run`. On Windows the host comes with the IOCP event loop; until then
-  the host runs on macOS and Linux.
+- On Windows the host prints `ready pipe:PATH`. Connect to the named pipe at `PATH`; each
+  end checks the other process's user. The pipe rejects remote clients and uses IOCP.
+- On Windows, a console Ctrl+C or Ctrl+Break requests a clean stop. The host also stops
+  when its test harness process exits. Runner input and output use separate pipes.
 
 The runner is a child of the host and is not a client endpoint. It reads the same wire lines on stdin and writes its
 replies and events on stdout (`ymir-server --run --root DIR --session ID`, `server/src/runner/process.zig`). The

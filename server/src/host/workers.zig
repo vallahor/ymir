@@ -33,8 +33,6 @@ const plugin_consent = @import("../plugin/consent.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
 const Run = run_module.Run;
 
-/// Rings one bell event drains at most.
-const RINGS_PER_EVENT = 64;
 /// Bell ports one ring reaches at most.
 const BELL_PORTS_MAX = 16;
 const SLICE_NS: u64 = @as(u64, @intCast(bell_module.SLICE_MS)) * std.time.ns_per_ms;
@@ -139,11 +137,7 @@ pub fn start(h: *Host) void {
         break :no_bell null;
     };
     if (h.bell) |*bell| {
-        h.loop.watch_fd(
-            bell.socket.handle,
-            .{ .read = true },
-            host.token(.bell, 0, 0, 0),
-        ) catch |err| {
+        h.bell_watch.start(bell, h.loop, host.token(.bell, 0, 0, 0)) catch |err| {
             std.log.warn("workers: the host bell is not watched: {t}", .{err});
         };
     }
@@ -156,10 +150,7 @@ pub fn stop(h: *Host) void {
     for (h.worker_procs) |*proc| proc_free(h, proc);
     for (h.workers) |*project| close(h, project);
     if (h.bell) |*bell| {
-        h.loop.unwatch_fd(bell.socket.handle) catch |err| std.log.warn(
-            "workers: the bell unwatch failed: {t}",
-            .{err},
-        );
+        h.bell_watch.stop(bell, h.loop);
         bell.close(h.io);
         h.bell = null;
     }
@@ -482,12 +473,7 @@ pub fn delete_ready(h: *Host, index: u32) void {
 /// The bell rang: drain the rings, then read the rows of every open project.
 pub fn on_bell(h: *Host) void {
     const bell = if (h.bell) |*b| b else return;
-    var buffer: [16]u8 = undefined;
-    var rings: u32 = 0;
-    while (rings < RINGS_PER_EVENT) : (rings += 1) {
-        const count = c.recv(bell.socket.handle, &buffer, buffer.len, c.MSG.DONTWAIT);
-        if (count <= 0) break;
-    }
+    h.bell_watch.drain(bell);
     for (h.workers) |*project| {
         if (project.open) serve(project);
     }

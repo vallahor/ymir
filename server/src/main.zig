@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const ymir_server = @import("ymir_server");
 
 const USAGE =
@@ -99,7 +98,6 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
             return .{ .invocation = .{ .state = parsed.state } };
         },
         .@"--host" => {
-            if (comptime builtin.os.tag == .windows) return null;
             const parsed = (try ymir_server.host.serve.parse(arena, rest, err)) orelse return null;
             return .{ .invocation = .{ .state = parsed.state } };
         },
@@ -195,13 +193,7 @@ pub fn main(os_init: std.process.Init) !u8 {
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
         .mcp => return ymir_server.mcp.cli.run(init, rest, out, err),
         .@"--run" => return ymir_server.runner.process.run(init, rest, out, err, granted),
-        .@"--host" => {
-            // The host runs on the event loop, which has no Windows code yet.
-            if (comptime builtin.os.tag == .windows) {
-                try err.writeAll("ymir-server: --host is not available on Windows yet\n");
-                return 2;
-            } else return ymir_server.host.serve.run(init, rest, out, err, granted);
-        },
+        .@"--host" => return ymir_server.host.serve.run(init, rest, out, err, granted),
         .@"net-relay" => return ymir_server.sandbox.relay.run(io, rest, err),
         .update => {
             const repo = ymir_server.release_repo;
