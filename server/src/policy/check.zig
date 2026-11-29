@@ -1267,6 +1267,22 @@ fn powershell_lock(
         try powershell_literals(arena, policy.roots, command)
     else
         command;
+    if (try shell_lock(arena, policy, resolver, source, homes)) |refusal| return refusal;
+    if (command.len <= bash.COMMAND_BYTES_MAX) {
+        const backstop = try powershell_backstop(arena, policy, resolver, command, homes);
+        if (backstop) |refusal| return refusal;
+    }
+    return powershell_fallback(arena, policy.roots, command);
+}
+
+/// The Bash hard lock of `source`: the parse's own lock, else a floor rule with a lock name.
+fn shell_lock(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    source: []const u8,
+    homes: ShellHomes,
+) Error!?Refusal {
     const checked = try bash_actions(arena, policy, resolver, source, homes);
     if (checked.refusal) |refusal| return refusal;
     for (checked.actions) |item| {
@@ -1275,7 +1291,162 @@ fn powershell_lock(
             return .{ .rule = verdict.rule, .why = verdict.lock, .lock = true };
         }
     }
-    return powershell_fallback(arena, policy.roots, command);
+    return null;
+}
+
+/// The most PowerShell tokens that one Bash parse of the backstop checks. A token gives at
+/// most two actions (a write and a read), so a parse stays under the Bash limits.
+const POWERSHELL_TOKENS_PER_PARSE: usize = 100;
+
+comptime {
+    assert(POWERSHELL_TOKENS_PER_PARSE + 1 < bash.WORDS_MAX);
+    assert(2 * POWERSHELL_TOKENS_PER_PARSE + 1 < bash.ACTIONS_MAX);
+}
+
+/// The git sub-commands that have a Bash hard lock.
+const GitLocked = enum { push, reset, clean, checkout, restore };
+
+/// One word of a PowerShell command, split inside quotes too, and its statement.
+const PowerShellWord = struct { text: []const u8, statement: u32 };
+
+/// The literal tokens of a PowerShell command. `paths` keeps a quoted value whole; `words`
+/// also splits it, so a git argument string gives its arguments.
+const PowerShellTokens = struct {
+    paths: std.ArrayList([]const u8) = .empty,
+    words: std.ArrayList(PowerShellWord) = .empty,
+    token: std.ArrayList(u8) = .empty,
+    statement: u32 = 0,
+    head: bool = true,
+    /// Every statement starts with a read or list cmdlet and nothing is redirected.
+    read_only: bool = true,
+
+    fn scan(
+        tokens: *PowerShellTokens,
+        arena: std.mem.Allocator,
+        roots: action.Roots,
+        command: []const u8,
+    ) Error!void {
+        assert(command.len <= bash.COMMAND_BYTES_MAX);
+        var quote: u8 = 0;
+        var at: usize = 0;
+        while (at < command.len) : (at += 1) {
+            const byte = command[at];
+            if (quote != 0) {
+                if (byte != quote) {
+                    try tokens.token.append(arena, byte);
+                } else if (at + 1 < command.len and command[at + 1] == quote) {
+                    try tokens.token.append(arena, byte);
+                    at += 1;
+                } else quote = 0;
+                continue;
+            }
+            switch (byte) {
+                '\'', '"' => quote = byte,
+                '`' => if (at + 1 < command.len) {
+                    at += 1;
+                    try tokens.token.append(arena, command[at]);
+                },
+                ' ', '\t', '\r', ',', '=', '<' => try tokens.flush(arena, roots),
+                '(', ')', '{', '}' => {
+                    try tokens.flush(arena, roots);
+                    tokens.head = true;
+                },
+                '>' => {
+                    try tokens.flush(arena, roots);
+                    tokens.read_only = false;
+                },
+                '\n', ';', '|', '&' => {
+                    try tokens.flush(arena, roots);
+                    tokens.statement += 1;
+                    tokens.head = true;
+                },
+                else => try tokens.token.append(arena, byte),
+            }
+        }
+        try tokens.flush(arena, roots);
+    }
+
+    fn flush(tokens: *PowerShellTokens, arena: std.mem.Allocator, roots: action.Roots) Error!void {
+        const raw = tokens.token.items;
+        if (raw.len == 0) return;
+        // The arena keeps the bytes; the next token starts a new list.
+        tokens.token = .empty;
+        if (tokens.head) {
+            tokens.head = false;
+            const low = try std.ascii.allocLowerString(arena, raw);
+            const verb = POWERSHELL_VERBS.get(low) orelse PowerShellVerb.write;
+            switch (verb) {
+                .read, .list => {},
+                else => tokens.read_only = false,
+            }
+        }
+        // `-Name:value` binds the value to the parameter.
+        var value = raw;
+        if (raw[0] == '-') {
+            const colon = std.mem.findScalar(u8, raw, ':') orelse raw.len;
+            try tokens.add_word(arena, raw[0..colon]);
+            value = raw[@min(colon + 1, raw.len)..];
+        }
+        var pieces = std.mem.tokenizeAny(u8, value, " \t\r\n,");
+        while (pieces.next()) |piece| try tokens.add_word(arena, piece);
+        if (value.len == 0 or value[0] == '-') return;
+        try tokens.paths.append(arena, try powershell_operand(arena, roots, value));
+    }
+
+    fn add_word(tokens: *PowerShellTokens, arena: std.mem.Allocator, text: []const u8) Error!void {
+        try tokens.words.append(arena, .{ .text = text, .statement = tokens.statement });
+    }
+};
+
+/// Every literal token of the command checked as a Bash path operand (a read when the command
+/// only reads, else a write), then each literal git invocation, so a form that the cmdlet
+/// projection misses still meets the Bash locks with the Bash text.
+fn powershell_backstop(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    command: []const u8,
+    homes: ShellHomes,
+) Error!?Refusal {
+    var tokens: PowerShellTokens = .{};
+    try tokens.scan(arena, policy.roots, command);
+    const program = if (tokens.read_only) "cat" else "touch";
+    const paths = tokens.paths.items;
+    var start: usize = 0;
+    while (start < paths.len) : (start += POWERSHELL_TOKENS_PER_PARSE) {
+        const end = @min(paths.len, start + POWERSHELL_TOKENS_PER_PARSE);
+        var source: std.ArrayList(u8) = .empty;
+        try source.appendSlice(arena, program);
+        for (paths[start..end]) |path| try powershell_append_word(arena, &source, path);
+        if (try shell_lock(arena, policy, resolver, source.items, homes)) |refusal| {
+            return refusal;
+        }
+    }
+    // `git` or `git.exe` anywhere, then a locked sub-command later in the same statement.
+    const words = tokens.words.items;
+    var git_statement: ?u32 = null;
+    for (words, 0..) |word, index| {
+        const path = try arena.dupe(u8, word.text);
+        std.mem.replaceScalar(u8, path, '\\', '/');
+        const name = try std.ascii.allocLowerString(arena, bash.basename(path));
+        if (std.mem.eql(u8, name, "git") or std.mem.eql(u8, name, "git.exe")) {
+            git_statement = word.statement;
+            continue;
+        }
+        if (git_statement != word.statement) continue;
+        if (std.meta.stringToEnum(GitLocked, word.text) == null) continue;
+        var source: std.ArrayList(u8) = .empty;
+        try source.appendSlice(arena, "git");
+        const last = @min(words.len, index + POWERSHELL_TOKENS_PER_PARSE);
+        for (words[index..last]) |argument| {
+            if (argument.statement != word.statement) break;
+            try powershell_append_word(arena, &source, argument.text);
+        }
+        if (try shell_lock(arena, policy, resolver, source.items, homes)) |refusal| {
+            return refusal;
+        }
+    }
+    return null;
 }
 
 const PowerShellVerb = enum {
@@ -1968,6 +2139,21 @@ test "Windows review: PowerShell hard locks precede command approval" {
         .{ "Get-Content $env:APPDATA/.ssh/marker", "cat /account/.ssh/marker" },
         .{ "Get-Content /session/.ymir/settings.json", "cat ~/.ymir/settings.json" },
         .{ "'x' > .ymir/local/settings.json", "echo x > .ymir/local/settings.json" },
+        // Review of bb913270 (yw_3ab46e6369f9ced5 review.md item 1): literal operands that the
+        // per-cmdlet projection missed.
+        .{ "New-Item -ItemType File -Name '.env.review'", "touch .env.review" },
+        .{ "Remove-Item -LiteralPath 'first.tmp', '.env.review'", "rm first.tmp .env.review" },
+        .{ "Get-Content -LiteralPath:'.ymir\\local\\project.db'", "cat .ymir/local/project.db" },
+        .{ "Start-Process -FilePath git -ArgumentList 'clean -n -f'", "git clean -n -f" },
+        // Variants of the same class.
+        .{ "Get-Content -Path:'.ymir\\local\\project.db'", "cat .ymir/local/project.db" },
+        .{ "Remove-Item 'a.tmp', 'b.tmp', '.env.review'", "rm a.tmp b.tmp .env.review" },
+        .{ "Start-Process git.exe -ArgumentList @('reset', '--hard')", "git reset --hard" },
+        .{
+            "Start-Process -FilePath 'C:\\Program Files\\Git\\cmd\\git.exe' " ++
+                "-ArgumentList 'push','--force'",
+            "git push --force",
+        },
     };
     // Review item 1 pins these texts from Bash at 2ae124dc independently of the shared checks.
     const pinned = std.StaticStringMap([]const u8).initComptime(.{
@@ -2009,10 +2195,10 @@ test "Windows review: PowerShell hard locks precede command approval" {
     }
     for ([_][]const u8{
         "Get-Content .git/config",
-        "Set-Content notes.txt '.git/config'",
         "Set-Content .gitignore x",
-        "Write-Output 'git reset --hard'",
         "git clean -n",
+        "Start-Process git -ArgumentList 'clean -n'",
+        "Get-Content -Path:'notes\\.env.review.md'",
     }) |command| {
         const actual = try check(arena, &policy, .{
             .tool = "powershell",
