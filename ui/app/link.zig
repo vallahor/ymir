@@ -30,9 +30,6 @@ const Change = ymir_client.timeline.Change;
 pub const SESSIONS_PAGE: i64 = 200;
 /// The host's messages one `read_host` reads; the rest wait for the next pass, after a frame.
 const MESSAGES_PER_PASS_MAX = 256;
-/// After a link loss `relink` tries this often to connect again, this far apart.
-const RECONNECT_TRIES_MAX = 50;
-const RECONNECT_DELAY_MS = 100;
 /// The paths one `x-ymir/files/find` asks for.
 const FIND_LIMIT: i64 = mention_file.PATHS_MAX;
 /// The project setting that hides the grammar card on open (`ask` or `never`).
@@ -41,7 +38,7 @@ pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 pub const Error = queue_link.Error || ymir_client.timeline.Error ||
     app_file.SessionsError || ymir_client.diff.Error || @import("diff_view.zig").LoadError ||
     error{ NoSnapshot, WrongSession };
-/// The errors of a user action that end the loop's pass: the link is gone, and `relink` follows.
+/// The errors of a user action that end the loop's pass because the link is gone.
 /// Every other failure of an action is a notice, and the app goes on.
 pub const LinkError = error{ Closed, NotConnected };
 
@@ -59,42 +56,65 @@ comptime {
     std.debug.assert(SESSIONS_PAGE <= app_file.SESSIONS_MAX);
 }
 
-/// The first page of the project's sessions, newest first.
-pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
-    // A host that does not list sessions: the list keeps the sessions made here.
-    if (!client.serves(.@"project/sessions")) return;
+const Rosters = @FieldType(@FieldType(App, "side"), "background");
+
+pub const SessionPage = struct {
+    sessions: []const wire.SessionSummary,
+    background: Rosters = .{},
+    received: [Rosters.OWNERS_MAX]bool = @splat(false),
+    partial: bool = false,
+};
+
+/// Fetch a complete page without touching the visible app.
+pub fn fetch_sessions(
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+    method: *wire.Method,
+) ymir_client.client.Error!?*SessionPage {
+    if (!client.serves(.@"project/sessions")) return null;
     const params: wire.ProjectSessionsParams = switch (project) {
         .id => |id| .{ .project = id, .limit = SESSIONS_PAGE },
         .root => |root| .{ .root = root, .limit = SESSIONS_PAGE },
     };
+    method.* = .@"project/sessions";
     const listed = try client.call(arena, .@"project/sessions", params);
-    const Background = @TypeOf(app.side.background);
-    var background: Background = .{};
-    var received: [Background.OWNERS_MAX]bool = @splat(false);
-    const limit = if (client.serves(.@"workers/list"))
-        @min(listed.sessions.len, Background.OWNERS_MAX)
-    else
-        0;
-    // The page and its rosters form one tree. A missing reply leaves the old tree intact.
+    const page = try arena.create(SessionPage);
+    page.* = .{ .sessions = listed.sessions };
+    if (!client.serves(.@"workers/list")) return page;
+    method.* = .@"workers/list";
+    const limit = @min(listed.sessions.len, Rosters.OWNERS_MAX);
     for (listed.sessions[0..limit], 0..) |summary, index| {
-        const rows = client.call(arena, .@"workers/list", .{ .session = summary.id }) catch |err|
-            return report(app, client, "workers/list", err);
-        background.append(summary.id, rows.workers) catch {
-            app.composer.set_notice(.info, "Worker list is partial", .{});
+        const rows = try client.call(arena, .@"workers/list", .{ .session = summary.id });
+        page.background.append(summary.id, rows.workers) catch {
+            page.partial = true;
             continue;
         };
-        received[index] = true;
+        page.received[index] = true;
     }
-    try app.set_sessions(listed.sessions);
-    app.side.background = background;
+    return page;
+}
+
+pub fn install_sessions(app: *App, page: *const SessionPage) app_file.SessionsError!void {
+    try app.set_sessions(page.sessions);
+    app.side.background = page.background;
     app.side.folded_workers = @splat(false);
-    for (listed.sessions[0..limit], 0..) |summary, index| {
-        if (!received[index] or app.is_current(@intCast(index))) continue;
+    if (page.partial) app.composer.set_notice(.info, "Worker list is partial", .{});
+    for (page.sessions[0..@min(page.sessions.len, Rosters.OWNERS_MAX)], 0..) |summary, index| {
+        if (!page.received[index] or app.is_current(@intCast(index))) continue;
         if (app.view_index(summary.id)) |view| {
-            const range = background.range(summary.id);
-            app.views.items[view].dismissed.load_background(&background, range);
+            const range = page.background.range(summary.id);
+            app.views.items[view].dismissed.load_background(&page.background, range);
         }
     }
+}
+
+/// The first page of the project's sessions, newest first.
+pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    var method: wire.Method = .@"project/sessions";
+    const page = fetch_sessions(client, arena, project, &method) catch |err|
+        return report(app, client, @tagName(method), err);
+    if (page) |rows| try install_sessions(app, rows);
 }
 
 /// The first page of the sessions when the app starts. A failure shows as a notice and the
@@ -1324,37 +1344,33 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
     return .applied;
 }
 
-pub const RelinkError = Error || ymir_client.client.ConnectError || error{HostGone};
+pub const RelinkError = Error || ymir_client.client.ConnectError;
 
 /// Process replies and start a due read only after the settings events for this pass.
-pub fn update_usage(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    project: Project,
-    clock: ProviderUsage.Clock,
-) RelinkError!bool {
-    return app.status.usage.update(client, app.current(), clock) catch |err| switch (err) {
+pub fn update_usage(app: *App, client: *Client, clock: ProviderUsage.Clock) Error!bool {
+    return app.status.usage.update(client, app.current(), clock);
+}
+
+/// For callers without a connection controller: at most one attempt, with no retry sleep.
+pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project) !bool {
+    return read_connected(app, client, arena) catch |err| switch (err) {
         error.Closed, error.NotConnected => {
-            try relink(app, client, arena, project);
+            mark_disconnected(app, client);
+            relink(app, client, arena, project) catch |failure| switch (failure) {
+                error.FileNotFound, error.ConnectionRefused, error.Closed, error.NotConnected => {},
+                else => |other| return other,
+            };
             return true;
         },
         else => |other| return other,
     };
 }
 
-/// Reads what the host sent, with no wait, into the app: at most MESSAGES_PER_PASS_MAX
-/// messages. True when the app changed or more may wait.
-pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project) !bool {
+/// Read at most MESSAGES_PER_PASS_MAX messages without waiting for another event.
+pub fn read_connected(app: *App, client: *Client, arena: Allocator) Error!bool {
     var changed = false;
     for (0..MESSAGES_PER_PASS_MAX) |_| {
-        const polled = client.poll_message(arena) catch |err| switch (err) {
-            error.Closed, error.NotConnected => {
-                try relink(app, client, arena, project);
-                return true;
-            },
-            else => |other| return other,
-        };
+        const polled = try client.poll_message(arena);
         const message = polled orelse {
             if (!app.status.model_catalog_due or app.turn_running()) return changed;
             const id = try arena.dupe(u8, app.current() orelse return changed);
@@ -1383,16 +1399,16 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
     return true;
 }
 
-/// After a link loss: connect to the same socket again and subscribe after the last seq the
-/// app got (the client's reconnect), then load the list again. The screen does not draw while
-/// it tries.
-pub fn relink(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    project: Project,
-) RelinkError!void {
+/// Freeze uncertain deliveries; an offline frame cannot send or acknowledge them.
+pub fn mark_disconnected(app: *App, client: *Client) void {
+    client.close_link();
+    freeze_deliveries(app);
+}
+
+/// Preserve the app projection while the transport is offline or stopping.
+pub fn freeze_deliveries(app: *App) void {
     app.status.usage.connected(false);
+    app.card.answered = false;
     // A runner can exit during the gap. Durable replay alone cannot account for a pending
     // steer. The active projection lives on App; parked projections live in their slots.
     for (app.queues.slots.items) |*slot| {
@@ -1406,25 +1422,24 @@ pub fn relink(
             if (active) slot.last_seq = app.timeline.last_seq;
         }
     }
-    for (0..RECONNECT_TRIES_MAX) |_| {
-        if (client.reconnect(arena)) |_| {
-            app.status.usage.connected(client.serves(ymir_client.provider_usage.METHOD));
-            try start_sessions(app, client, arena, project);
-            if (app.current()) |current| {
-                // The replay updates the active settings. Only a gap needs a new snapshot.
-                if (app.local_queue()) |q| if (q.needs_snapshot) {
-                    const id = try arena.dupe(u8, current);
-                    open(app, client, arena, id) catch |err| try report(app, client, "open", err);
-                };
-            } else try load_project_draft(app, client, arena, project);
-            return;
-        } else |err| switch (err) {
-            error.FileNotFound, error.ConnectionRefused, error.Closed, error.NotConnected => {},
-            else => |other| return other,
-        }
-        try client.io.sleep(.fromMilliseconds(RECONNECT_DELAY_MS), .awake);
-    }
-    return error.HostGone;
+}
+
+fn relink(app: *App, client: *Client, arena: Allocator, project: Project) RelinkError!void {
+    errdefer client.close_link();
+    _ = try client.reconnect(arena);
+    try start_sessions(app, client, arena, project);
+    try restore_link(app, client, arena, project);
+}
+
+/// Reconcile uncertain deliveries, rather than resending user actions after the gap.
+pub fn restore_link(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    app.status.usage.connected(client.serves(ymir_client.provider_usage.METHOD));
+    if (app.current()) |current| {
+        if (app.local_queue()) |q| if (q.needs_snapshot) {
+            const id = try arena.dupe(u8, current);
+            try open(app, client, arena, id);
+        };
+    } else try load_project_draft(app, client, arena, project);
 }
 
 /// The data of an event for the status row; null: it does not decode, and the row keeps what
