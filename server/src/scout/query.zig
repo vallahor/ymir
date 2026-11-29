@@ -87,6 +87,10 @@ pub const SemanticQuestion = struct {
     name: []const u8,
     offset: u32,
     limit: u32,
+    /// The scan was cancelled: the seam does no language server IO.
+    cancelled: bool = false,
+    /// The time left before the scan's deadline; null: the scan has no deadline.
+    deadline_ns: ?u64 = null,
 };
 
 pub const SemanticRow = struct {
@@ -593,8 +597,16 @@ const Scan = struct {
         return started.untilNow(scan.io, .awake).toSeconds() >= DEADLINE_SECONDS_MAX;
     }
 
-    fn stopped(scan: *const Scan) bool {
-        if (scan.expired()) return true;
+    /// The time left before the deadline; null: the scan has no start time.
+    fn left_ns(scan: *const Scan) ?u64 {
+        const started = scan.started orelse return null;
+        const spent = started.untilNow(scan.io, .awake).nanoseconds;
+        const total: i96 = DEADLINE_SECONDS_MAX * std.time.ns_per_s;
+        if (spent >= total) return 0;
+        return @intCast(total - spent);
+    }
+
+    fn cancelled(scan: *const Scan) bool {
         scan.io.checkCancel() catch |err| switch (err) {
             error.Canceled => {
                 scan.io.recancel();
@@ -602,6 +614,11 @@ const Scan = struct {
             },
         };
         return false;
+    }
+
+    fn stopped(scan: *const Scan) bool {
+        if (scan.expired()) return true;
+        return scan.cancelled();
     }
 
     fn admit(scan: *Scan, path: []const u8) Allocator.Error!bool {
@@ -1620,6 +1637,8 @@ fn ask_semantic(scan: *Scan, q: Query, r: *QueryResult, sources: []Source) Alloc
         .name = s.name,
         .offset = q.offset,
         .limit = q.limit,
+        .cancelled = scan.cancelled(),
+        .deadline_ns = scan.left_ns(),
     });
     r.status = answer.status;
     r.coverage = .lsp;
