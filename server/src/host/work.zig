@@ -372,7 +372,8 @@ pub fn on_pool(h: *Host) void {
             const d = host.decode(token);
             switch (d.kind) {
                 .snapshot_job => if (d.slot < SNAPSHOT_JOBS) snapshot_done(h, &h.jobs[d.slot]),
-                .fork_job => if (d.slot < FORK_JOBS) fork_done(h, &h.forks[d.slot]),
+                .fork_job => if (d.slot < FORK_JOBS) fork_done(h, d.slot),
+                .runner_launch => runners.launch_done(h, d.slot, d.gen),
                 .worker_prep => host.workers.prepared(h, d.slot, token),
                 .worker_clean => host.workers.cleaned(h, d.slot, token),
                 .worker_delete => host.workers.delete_ready(h, d.slot),
@@ -640,11 +641,13 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
     };
 }
 
-fn fork_done(h: *Host, job: *ForkJob) void {
-    defer {
-        h.gpa.free(job.buffer);
-        job.* = .{};
-    }
+fn free_fork(h: *Host, job: *ForkJob) void {
+    h.gpa.free(job.buffer);
+    job.* = .{};
+}
+
+fn fork_done(h: *Host, index: u32) void {
+    const job = &h.forks[index];
     const live = !h.stopping and h.client(job.client) != null;
     switch (job.outcome.?) {
         .written => {},
@@ -655,10 +658,35 @@ fn fork_done(h: *Host, job: *ForkJob) void {
             std.log.debug("host: the fork {s} was not written: {t}", .{ job.session, err });
             if (live)
                 host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
+            free_fork(h, job);
             return;
         },
     }
-    // An end or a newer ask while the oracle was written: its generation is stale.
+    if (fork_launch_allowed(h, index)) {
+        if (runners.runner_of(h, job.session)) |slot| return fork_launched(h, index, slot);
+        if (runners.launching(h, job.session)) |slot|
+            return runners.join_fork_launch(h, slot, index);
+        const after: runners.AfterLaunch = .{ .fork = index };
+        if (runners.runner_for(h, job.project, job.session, null, job.cwd, after)) |_| {
+            runners.submit_launches(h);
+            return;
+        }
+    }
+    fork_launched(h, index, null);
+}
+
+/// The requester and the oracle generation must still be current when the child starts.
+pub fn fork_launch_allowed(h: *Host, index: u32) bool {
+    const job = &h.forks[index];
+    if (h.stopping or h.client(job.client) == null) return false;
+    return job.side != .oracle or runners.oracle_wanted(h, job.parent, job.generation);
+}
+
+pub fn fork_launched(h: *Host, index: u32, started: ?u32) void {
+    const job = &h.forks[index];
+    defer free_fork(h, job);
+    const live = !h.stopping and h.client(job.client) != null;
+    // An end or newer ask during either job makes this oracle generation stale.
     if (job.side == .oracle and !runners.oracle_wanted(h, job.parent, job.generation)) {
         drop_dir(h.io, job.dir);
         if (live) host.reply_error(
@@ -670,14 +698,11 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         );
         return;
     }
-    const slot = (if (live)
-        runners.runner_for(h, job.project, job.session, null, job.cwd)
-    else
-        null) orelse {
+    const slot = started orelse {
         // No id went out: nobody can open it.
         drop_dir(h.io, job.dir);
         if (live)
-            host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
+            host.reply_error(h, job.client, job.id, .internal, runners.START_FAILED);
         return;
     };
     const title: ?[]const u8 = if (job.title.len > 0) job.title else null;
@@ -1249,6 +1274,52 @@ test "host work: a runner token survives other starts; a stale generation and it
     try testing.expectEqual(fresh, Ref{ .slot = event.slot, .gen = event.gen });
 }
 
+// no reference test: git grep -inE 'usage|runner.*full' a0301b53d -- src/host
+test "host: usage reports no such session when the runner table is full" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = try TestHost.create();
+    defer t.destroy();
+    t.h.config.provider_usage = true;
+    try t.h.projects.ensureUnusedCapacity(gpa, 1);
+    {
+        const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(path);
+        const root = try gpa.dupe(u8, path);
+        errdefer gpa.free(root);
+        const id = try gpa.dupe(u8, "p");
+        t.h.projects.appendAssumeCapacity(.{ .id = id, .root = root });
+    }
+    const path = try session_module.db_path(gpa, t.h.projects.items[0].root, "s1");
+    defer gpa.free(path);
+    var writer = try session_module.Writer.open(gpa, io, path, "s1", 1);
+    writer.close();
+
+    const table = try gpa.alloc(runners.Runner, host.RUNNERS_MAX);
+    defer gpa.free(table);
+    var names: [host.RUNNERS_MAX][16]u8 = undefined;
+    for (table, &names, 0..) |*slot, *name, index| {
+        slot.* = .{
+            .state = .live,
+            .session = try std.mem.print(name, "s_other_{d}", .{index}),
+        };
+    }
+    t.h.runners = table;
+    defer t.h.runners = &t.runner_list;
+
+    const ref = try t.open_client(0);
+    host.handle(&t.h, ref, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/usage\"," ++
+        "\"params\":{\"session\":\"s1\",\"project\":7}}");
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32008," ++
+            "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n",
+        try t.wire(0),
+    );
+}
+
 test "host work: a pending read: unsubscribe, a runner change and a client close each end it; a late result goes nowhere" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
@@ -1499,6 +1570,7 @@ test "host work: stopping cancels a running and a queued snapshot before their s
     try testing.expectEqual(0, t.pool.in_flight);
 }
 
+// no reference test: the fork cases in src/host/host_test.odin:504-514 lack a folder collision.
 test "host work: a fork whose folder already exists fails and keeps the folder and its files" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1542,7 +1614,7 @@ test "host work: a fork whose folder already exists fails and keeps the folder a
         };
         fork_run(job);
         try testing.expectEqual(ForkOutcome{ .failed = case.err }, job.outcome.?);
-        fork_done(&t.h, job);
+        fork_done(&t.h, 0);
         var buffer: [16]u8 = undefined;
         try testing.expectEqualStrings("theirs", try tmp.dir.readFile(io, case.file, &buffer));
     }
@@ -1601,6 +1673,8 @@ test "host work: the host's stop interrupts a SQL statement that already runs" {
     try testing.expectEqual(0, t.pool.in_flight);
 }
 
+// no reference test: grep -Ei 'fork|interrupt' src/host/subscribe_work_test.odin.
+// The reference fork runs inline in src/host/host.odin:438-466.
 test "host work: a fork that the stop interrupted mid-statement leaves no session folder" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1629,7 +1703,7 @@ test "host work: a fork that the stop interrupted mid-statement leaves no sessio
     };
     job.outcome = .{ .failed = error.Interrupted };
     t.h.stopping = true;
-    fork_done(&t.h, job);
+    fork_done(&t.h, 0);
     try testing.expectEqual(State.free, job.state);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "f1", .{}));
 }

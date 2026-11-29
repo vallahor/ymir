@@ -33,16 +33,28 @@ fn address(path: []const u8) PathError!c.sockaddr.un {
 }
 
 fn stream_socket() error{SystemResources}!Fd {
-    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
-    if (fd < 0) return error.SystemResources;
-    errdefer fd_module.close(fd);
-    try fd_module.set_cloexec(fd);
+    const fd = try open_stream();
     if (builtin.os.tag.isDarwin()) {
         // A write to a closed peer gives EPIPE instead of killing the process.
         const SO_NOSIGPIPE: c_int = 0x1022;
         const on: c_int = 1;
         _ = c.setsockopt(fd, c.SOL.SOCKET, SO_NOSIGPIPE, std.mem.asBytes(&on), @sizeOf(c_int));
     }
+    return fd;
+}
+
+fn open_stream() error{SystemResources}!Fd {
+    if (builtin.os.tag == .linux) {
+        const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
+        if (fd < 0) return error.SystemResources;
+        return fd;
+    }
+    fd_module.lock_inheritance();
+    defer fd_module.unlock_inheritance();
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SystemResources;
+    errdefer fd_module.close(fd);
+    try fd_module.set_cloexec(fd);
     return fd;
 }
 
@@ -68,16 +80,23 @@ pub fn listen(path: []const u8) ListenError!Fd {
 
 /// Returns null when no connection waits (the listener is non-blocking).
 pub fn accept(listener: Fd) error{SystemResources}!?Fd {
-    const fd = c.accept(listener, null, null);
+    fd_module.lock_inheritance();
+    defer fd_module.unlock_inheritance();
+    const fd = if (builtin.os.tag == .linux)
+        c.accept4(listener, null, null, c.SOCK.CLOEXEC | c.SOCK.NONBLOCK)
+    else
+        c.accept(listener, null, null);
     if (fd < 0) {
         return switch (c.errno(fd)) {
             .AGAIN, .INTR, .CONNABORTED => null,
             else => error.SystemResources,
         };
     }
-    errdefer fd_module.close(fd);
-    try fd_module.set_cloexec(fd);
-    try fd_module.set_nonblock(fd);
+    if (builtin.os.tag != .linux) {
+        errdefer fd_module.close(fd);
+        try fd_module.set_cloexec(fd);
+        try fd_module.set_nonblock(fd);
+    }
     return fd;
 }
 

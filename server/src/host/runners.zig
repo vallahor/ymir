@@ -51,7 +51,7 @@ pub const PART_READY: u4 = 0;
 pub const PART_EXIT_WAIT: u4 = 1;
 pub const PART_REAP: u4 = 2;
 
-pub const State = enum { free, live, ending };
+pub const State = enum { free, launching, live, ending };
 
 pub const Backlog = struct { client: Ref, line: []u8 };
 
@@ -89,6 +89,7 @@ pub const Runner = struct {
     /// The `net_allow` hosts that the trust accepted, as the runner sent them: a JSON list, or
     /// `null` for every host; empty: none. The session's workers get them.
     trust_hosts: []u8 = &.{},
+    launch: ?Launch = null,
     has_process: bool = false,
     child: process.Child = undefined,
     ready_timer: ?TimerId = null,
@@ -139,6 +140,7 @@ pub fn runner_for(
     session: []const u8,
     backend: ?host.Backend,
     cwd: []const u8,
+    after: AfterLaunch,
 ) ?u32 {
     if (runner_of(h, session)) |slot| return slot;
     const root = h.projects.items[index].root;
@@ -149,7 +151,7 @@ pub fn runner_for(
         folder,
         wanted,
     ) else null;
-    return start_session(h, index, session, backend, cwd, grant);
+    return start_session(h, index, session, backend, cwd, grant, after);
 }
 
 pub fn matching_root(
@@ -169,6 +171,69 @@ pub fn matching_root(
     return wanted;
 }
 
+pub const START_FAILED = "the session runner did not start";
+
+pub const AfterLaunch = union(enum) {
+    request,
+    create: Create,
+    fork: u32,
+
+    pub const Create = struct {
+        client: Ref,
+        id: []const u8,
+        title: []const u8,
+        leased: bool,
+    };
+};
+
+/// The pool task owns `result` until take_done. It has no host, slot or loop pointer.
+const Launch = struct {
+    memory: std.heap.ArenaAllocator,
+    io: std.Io,
+    starter: host.Starter,
+    request: host.StartRequest,
+    after: AfterLaunch,
+    open_project: bool = false,
+    result: Result = .{},
+
+    const Result = struct {
+        db: ?@import("../workers/db.zig").Db = null,
+        child: ?host.Started = null,
+    };
+
+    fn run(context: *anyopaque) void {
+        const job: *Launch = @ptrCast(@alignCast(context));
+        const db = if (job.open_project)
+            host.workers.open_project_db(job.request.gpa, job.io, job.request.root, true)
+        else
+            null;
+        job.result = .{
+            .db = db,
+            .child = job.starter.vtable.start(job.starter.context, job.request),
+        };
+    }
+};
+
+pub fn launching(h: *const Host, session: []const u8) ?u32 {
+    for (h.runners, 0..) |*entry, slot| {
+        if (entry.state != .launching) continue;
+        if (std.mem.eql(u8, entry.session, session)) return @intCast(slot);
+    }
+    return null;
+}
+
+/// The fork's new store can be found by a reader between its write and its completion.
+/// If that reader already queued a launch, finish the fork on that launch as well.
+pub fn join_fork_launch(h: *Host, slot: u32, fork: u32) void {
+    const entry = &h.runners[slot];
+    std.debug.assert(entry.state == .launching);
+    const job = &entry.launch.?;
+    std.debug.assert(job.after == .request);
+    // The pool task neither reads nor writes the continuation.
+    job.after = .{ .fork = fork };
+}
+
+/// Reserves a session slot and queues one launch. The existing runner slots bound the queue.
 pub fn start_session(
     h: *Host,
     index: u32,
@@ -176,72 +241,232 @@ pub fn start_session(
     backend: ?host.Backend,
     cwd: []const u8,
     grant: ?[]const u8,
+    after: AfterLaunch,
 ) ?u32 {
-    if (runner_of(h, session)) |slot| return slot;
     if (h.stopping) return null;
     const slot = for (h.runners, 0..) |*entry, position| {
         if (entry.state == .free) break @as(u32, @intCast(position));
     } else return null;
     const entry = &h.runners[slot];
-    const gen = host.next_gen(entry.gen);
-    // The session's coordination tools need the project's workers: project.db, made here when
-    // it is missing, and the scheduler that serves its request rows. The runner opens its
-    // coordination only when project.db exists, so this comes before the start.
-    _ = host.workers.open(h, index, .create);
-    const session_copy = h.gpa.dupe(u8, session) catch |err| switch (err) {
-        error.OutOfMemory => return null,
-    };
+    const session_copy = h.gpa.dupe(u8, session) catch return null;
     const reader = frame.LineReader.init(h.gpa, frame.MESSAGE_BYTES_MAX) catch {
         h.gpa.free(session_copy);
         return null;
     };
-    entry.* = .{ .gen = gen };
-    const started = h.config.starter.vtable.start(h.config.starter.context, .{
-        .gpa = h.gpa,
-        .loop = h.loop,
-        .root = h.projects.items[index].root,
-        .session = session,
-        .backend = backend,
-        .cwd = cwd,
-        .invocation_root = grant,
-        .child = &entry.child,
-        .token_base = host.token(.runner_child, slot, gen, 0),
-    }) orelse {
+    const job = make_launch(h, index, session, backend, cwd, grant, after) catch {
         var unused = reader;
         unused.deinit(h.gpa);
         h.gpa.free(session_copy);
         return null;
     };
+    entry.* = .{
+        .state = .launching,
+        .gen = host.next_gen(entry.gen),
+        .project = index,
+        .session = session_copy,
+        .reader = reader,
+        .launch = job,
+    };
+    h.launch_queue.pushBack(h.gpa, slot) catch {
+        var memory = job.memory;
+        memory.deinit();
+        drop_launch_slot(h, slot);
+        return null;
+    };
+    return slot;
+}
+
+/// Release the last reservation before it has a backlog or enters the pool.
+pub fn cancel_last_reservation(h: *Host, slot: u32) void {
+    const entry = &h.runners[slot];
+    std.debug.assert(entry.state == .launching);
+    std.debug.assert(entry.backlog.items.len == 0);
+    const queued = h.launch_queue.popBack();
+    std.debug.assert(queued == slot);
+    entry.launch.?.memory.deinit();
+    drop_launch_slot(h, slot);
+}
+
+fn make_launch(
+    h: *Host,
+    index: u32,
+    session: []const u8,
+    backend: ?host.Backend,
+    cwd: []const u8,
+    grant: ?[]const u8,
+    after: AfterLaunch,
+) error{OutOfMemory}!Launch {
+    const gpa = std.heap.smp_allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    errdefer memory.deinit();
+    const arena = memory.allocator();
+    const request: host.StartRequest = .{
+        .gpa = gpa,
+        .root = try arena.dupe(u8, h.projects.items[index].root),
+        .session = try arena.dupe(u8, session),
+        .backend = backend,
+        .cwd = try arena.dupe(u8, cwd),
+        .invocation_root = if (grant) |root| try arena.dupe(u8, root) else null,
+    };
+    var continuation = after;
+    if (continuation == .create) {
+        continuation.create.id = try arena.dupe(u8, after.create.id);
+        continuation.create.title = try arena.dupe(u8, after.create.title);
+    }
+    return .{
+        .memory = memory,
+        .io = h.io,
+        .starter = h.config.starter,
+        .request = request,
+        .after = continuation,
+    };
+}
+
+/// At most one launch runs at a time. The next launch sees the scheduler installed by
+/// the previous one, so two session starts do not open the same project store in parallel.
+pub fn submit_launches(h: *Host) void {
+    if (h.launch_active) return;
+    for (0..h.runners.len) |_| {
+        const slot = h.launch_queue.popFront() orelse return;
+        const entry = &h.runners[slot];
+        std.debug.assert(entry.state == .launching);
+        const job = &entry.launch.?;
+        if (launch_allowed(h, job.after)) {
+            job.open_project = entry.project < h.workers.len and !h.workers[entry.project].open;
+            h.pool.submit(.{
+                .run = Launch.run,
+                .context = job,
+                .token = host.token(.runner_launch, slot, entry.gen, 0),
+            }) catch {
+                finish_launch(h, slot);
+                continue;
+            };
+            h.launch_active = true;
+            return;
+        }
+        finish_launch(h, slot);
+    }
+}
+
+pub fn launch_done(h: *Host, slot: u32, gen: u32) void {
+    std.debug.assert(h.launch_active);
+    std.debug.assert(h.runners[slot].gen == gen);
+    finish_launch(h, slot);
+    h.launch_active = false;
+    submit_launches(h);
+}
+
+fn finish_launch(h: *Host, slot: u32) void {
+    const entry = &h.runners[slot];
+    var job = entry.launch.?;
+    entry.launch = null;
+    defer job.memory.deinit();
+    var backlog = take_backlog(entry);
+    defer {
+        for (backlog.items) |item| h.gpa.free(item.line);
+        backlog.deinit(h.gpa);
+    }
+    if (job.result.db) |db| {
+        if (h.stopping) {
+            var unused = db;
+            unused.close();
+        } else {
+            _ = host.workers.attach(h, entry.project, .create, db);
+        }
+    }
+    const started = if (job.result.child) |child| started: {
+        if (launch_allowed(h, job.after)) break :started publish_launch(h, slot, child);
+        discard_launch(h, slot, child);
+        break :started false;
+    } else false;
+    if (entry.state == .launching) drop_launch_slot(h, slot);
+    switch (job.after) {
+        .request => {},
+        .create => |create| if (!h.stopping) host.finish_create(
+            h,
+            create,
+            job.request.backend,
+            if (started) slot else null,
+        ),
+        .fork => |fork| work.fork_launched(h, fork, if (started) slot else null),
+    }
+    if (h.stopping) return;
+    for (backlog.items) |item| {
+        if (h.client(item.client) == null) continue;
+        if (started) {
+            host.handle(h, item.client, item.line);
+        } else {
+            host.handle_after_failed_launch(h, item.client, item.line);
+        }
+    }
+}
+
+fn launch_allowed(h: *Host, after: AfterLaunch) bool {
+    if (h.stopping) return false;
+    return switch (after) {
+        .request => true,
+        .create => |create| !create.leased or h.client(create.client) != null,
+        .fork => |fork| work.fork_launch_allowed(h, fork),
+    };
+}
+
+fn drop_launch_slot(h: *Host, slot: u32) void {
+    const entry = &h.runners[slot];
+    std.debug.assert(entry.state == .launching);
+    entry.reader.deinit(h.gpa);
+    h.gpa.free(entry.session);
+    entry.* = .{ .gen = entry.gen };
+}
+
+fn discard_launch(h: *Host, slot: u32, started: host.Started) void {
+    fd_module.close(started.fd);
+    if (started.pid) |pid| {
+        const entry = &h.runners[slot];
+        entry.child.adopt_stdio(h.gpa, h.loop, host.token(.runner_child, slot, entry.gen, 0), pid);
+        entry.child.deinit();
+    }
+}
+
+fn publish_launch(h: *Host, slot: u32, started: host.Started) bool {
+    const entry = &h.runners[slot];
+    const gen = entry.gen;
+    h.loop.watch_fd(started.fd, .{ .read = true }, host.token(.runner_fd, slot, gen, 0)) catch {
+        discard_launch(h, slot, started);
+        return false;
+    };
+    if (started.pid) |pid| {
+        entry.child.adopt_stdio(h.gpa, h.loop, host.token(.runner_child, slot, gen, 0), pid);
+        if (entry.child.end != null) {
+            entry.child.deinit();
+            h.loop.unwatch_fd(started.fd) catch |err| std.log.warn(
+                "host: a runner unwatch failed: {t}",
+                .{err},
+            );
+            fd_module.close(started.fd);
+            return false;
+        }
+        entry.has_process = true;
+        if (h.config.records_dir.len != 0) {
+            entry.record = records.groups.session(
+                h.io,
+                h.config.records_dir,
+                @intCast(pid),
+            ) catch null;
+        }
+    }
     const now = h.loop.now_ns();
-    // Field by field: `child` holds the started process and must not move.
     entry.state = .live;
     entry.fd = started.fd;
-    entry.session = session_copy;
-    entry.workspace_trusted = false;
-    entry.project = index;
-    entry.reader = reader;
     entry.outbox = .init(RUNNER_OUT_BYTES);
     entry.started_ns = now;
     entry.active_ns = now;
-    entry.has_process = started.process;
-    if (started.process and h.config.records_dir.len != 0) {
-        entry.record = records.groups.session(
-            h.io,
-            h.config.records_dir,
-            @intCast(entry.child.os.pid),
-        ) catch null;
-    }
-    h.loop.watch_fd(started.fd, .{ .read = true }, host.token(.runner_fd, slot, gen, 0)) catch {
-        gone(h, slot, "the session runner did not start", false);
-        return null;
-    };
     entry.ready_timer = timer_or_null(
         h,
         h.config.ready_timeout_ns,
         host.token(.runner_timer, slot, gen, PART_READY),
     );
-    work.snapshot_invalidate(h, session, null);
-    return slot;
+    work.snapshot_invalidate(h, entry.session, null);
+    return true;
 }
 
 pub fn on_fd(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
@@ -558,9 +783,7 @@ fn runner_ready(h: *Host, slot: u32) void {
     entry.ready = true;
     cancel_timer(h, &entry.ready_timer);
     work.on_runner_ready(h, slot);
-    var backlog = entry.backlog;
-    entry.backlog = .empty;
-    entry.backlog_bytes = 0;
+    var backlog = take_backlog(entry);
     defer backlog.deinit(h.gpa);
     for (backlog.items) |item| {
         defer h.gpa.free(item.line);
@@ -568,7 +791,14 @@ fn runner_ready(h: *Host, slot: u32) void {
     }
 }
 
-/// Keeps a client message until the runner is ready.
+fn take_backlog(entry: *Runner) std.ArrayList(Backlog) {
+    const backlog = entry.backlog;
+    entry.backlog = .empty;
+    entry.backlog_bytes = 0;
+    return backlog;
+}
+
+/// Keeps a client message until the runner starts or is ready.
 pub fn backlog_add(h: *Host, slot: u32, ref: Ref, line: []const u8) void {
     const entry = &h.runners[slot];
     if (entry.backlog.items.len >= BACKLOG_MAX or
@@ -1289,10 +1519,10 @@ pub fn any_process(h: *Host) bool {
     return false;
 }
 
-/// Shutdown: every slot is freed; a process still running is killed and reaped.
-pub fn release_all(h: *Host) void {
+/// Shutdown kills and reaps owned processes. Launching slots still belong to the pool.
+pub fn release_owned(h: *Host) void {
     for (h.runners, 0..) |*entry, slot| {
-        if (entry.state == .free) continue;
+        if (entry.state == .free or entry.state == .launching) continue;
         if (entry.state == .live) gone(h, @intCast(slot), "the host stopped", false);
         if (entry.state == .free) continue;
         h.gpa.free(entry.pending_why);
@@ -1376,19 +1606,17 @@ pub const ProcessStarter = struct {
             break :no_log null;
         };
         defer if (log_fd) |fd| fd_module.close(fd);
-        request.child.start(request.gpa, request.loop, .{
+        defer fd_module.close(pair[1]);
+        const pid = process.Child.spawn_stdio(request.gpa, .{
             .argv = argv_buffer[0..argc],
             .env = env,
             .cwd = request.root,
             .stdio = .{ .in_out = pair[1], .err = log_fd },
-        }, request.token_base);
-        fd_module.close(pair[1]);
-        if (request.child.end != null) {
+        }) orelse {
             fd_module.close(pair[0]);
-            request.child.deinit();
             return null;
-        }
-        return .{ .fd = pair[0], .process = true };
+        };
+        return .{ .fd = pair[0], .pid = pid };
     }
 
     /// `env` without its YMIR_STATE_DIR, then `YMIR_STATE_DIR=<state>` last. The caller frees
@@ -1420,22 +1648,9 @@ pub const ProcessStarter = struct {
 
 /// A Unix socket pair: [0] the host's end (non-blocking, close-on-exec), [1] the child's.
 pub fn socket_pair() ?[2]Fd {
-    var pair: [2]Fd = undefined;
-    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return null;
-    fd_module.set_cloexec(pair[0]) catch {
-        fd_module.close(pair[0]);
-        fd_module.close(pair[1]);
-        return null;
-    };
-    // The child's end goes to the child as its stdio; a failure only lets it leak into
-    // other children started before this one closes it.
-    fd_module.set_cloexec(pair[1]) catch |err| std.log.warn(
-        "host: the child end of a socket pair is not close-on-exec: {t}",
-        .{err},
-    );
+    const pair = fd_module.stream_pair() catch return null;
     fd_module.set_nonblock(pair[0]) catch {
-        fd_module.close(pair[0]);
-        fd_module.close(pair[1]);
+        fd_module.close_pair(pair);
         return null;
     };
     if (builtin.os.tag.isDarwin()) {

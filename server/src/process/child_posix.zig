@@ -141,7 +141,7 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
         return failure_from_errno(errno_now());
     };
 
-    const pid = c.fork();
+    const pid = fd_module.fork();
     if (pid == 0) exec_in_child(
         path,
         argv,
@@ -239,7 +239,7 @@ fn read_report(report_fd: c.fd_t) ?c.E {
     return @fromBackingInt(@as(u16, @intCast(code)));
 }
 
-/// The start with the caller's fds as the standard streams: no pipes, only the exit watch.
+/// The start with caller-owned standard streams. The wait right stays unwatched.
 fn start_with_stdio(
     child: *Child,
     path: [*:0]const u8,
@@ -252,7 +252,7 @@ fn start_with_stdio(
     limits: child_module.Limits,
 ) ?StartFailure {
     const report = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
-    const pid = c.fork();
+    const pid = fd_module.fork();
     if (pid == 0)
         exec_in_child(path, argv, envp, cwd, in_out, in_out, err_fd, fd3, report[1], limits);
     fd_module.close(report[1]);
@@ -268,8 +268,15 @@ fn start_with_stdio(
         reap_blocking(child);
         return failure_from_errno(code);
     }
+    return null;
+}
+
+/// Attaches a child without captured streams to its owner's loop.
+pub fn watch_stdio(child: *Child) ?StartFailure {
+    std.debug.assert(!child.os.reaped);
+    std.debug.assert(child.os.watch == null);
     child.os.watch = child.loop.watch_process(
-        pid,
+        child.os.pid,
         child.token_base + child_module.PART_EXIT,
     ) catch {
         kill_group(child);
