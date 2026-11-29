@@ -334,7 +334,8 @@ pub const Prefix = struct {
 pub fn preferred_of(tools: []const types.ToolSchema) bool {
     for (tools) |tool| {
         if (std.mem.eql(u8, tool.name, "codemode"))
-            return std.mem.startsWith(u8, tool.description, description.PREFERENCE_HEAD);
+            return std.mem.startsWith(u8, tool.description, description.PREFERENCE_HEAD) or
+                std.mem.startsWith(u8, tool.description, description.PREFERENCE_BATCH);
     }
     return false;
 }

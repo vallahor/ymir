@@ -130,6 +130,13 @@ pub const OFF_ON = [_][]const u8{ "off", "on" };
 pub const GRAMMAR_OFFER_VALUES = [_][]const u8{ "ask", "never" };
 /// The tags of `stream.Mode` (codemode/stream.zig; layers.zig checks that they agree).
 pub const CODEMODE_STREAM_VALUES = [_][]const u8{ "on", "reads", "off" };
+pub const PromptVariant = enum(u8) { reference, batch_reads, ready_edit, exact_anchor };
+const PROMPT_VARIANT_VALUES = values: {
+    const variants = std.enums.values(PromptVariant);
+    var names: [variants.len][]const u8 = undefined;
+    for (variants, &names) |variant, *name| name.* = @tagName(variant);
+    break :values names;
+};
 pub const EFFORT_ESCALATE_VALUES = [_][]const u8{ "off", "on", "force" };
 pub const DRIVER_VALUES = [_][]const u8{ "ymir", "claude-code" };
 pub const SESSION_START_VALUES = [_][]const u8{ "launch_folder", "git_root" };
@@ -228,6 +235,7 @@ pub const Key = enum(u8) {
     languages,
     test_parsers,
     test_reuse,
+    prompt_variant,
     auto_download,
     grammar_offer,
     search,
@@ -444,6 +452,14 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .test_parsers = .{ .kind = .test_parsers, .layers = ALL, .effect = "Test-output parsers " ++
             "in Lua by format name, over the bundled ones; null removes a name. Only the " ++
             "global layer may name a .lua file." },
+        .prompt_variant = .{
+            .kind = .choice,
+            .choices = &PROMPT_VARIANT_VALUES,
+            .default = "\"reference\"",
+            .layers = NO_SESSION,
+            .effect = "Select one experimental codemode hint for a new session. " ++
+                "Reference keeps the original text.",
+        },
         .test_reuse = .{
             .kind = .choice,
             .choices = &ON_OFF,
