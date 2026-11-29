@@ -58,7 +58,9 @@ fn run(
         .parent_call_id = call.id,
         .status = call.status,
     }, stop, .direct);
-    const details = if (structured or kind == .grep or kind == .find) result.details_json else "";
+    // An image refusal keeps its details: the agent sends the image to a model that takes one.
+    const shown = structured or kind == .grep or kind == .find or result.image;
+    const details = if (shown) result.details_json else "";
     if (result.nav.len == 0) {
         return .{ .text = result.text, .is_error = result.failed, .details = details };
     }

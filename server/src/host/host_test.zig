@@ -994,6 +994,156 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
     try testing.expect(std.mem.find(u8, result, "AFTER-EDIT") == null);
 }
 
+// no reference test: git -C odin/ymir grep '"result"' a0301b53d -- 'src/**/*_test.odin'
+// has no read of an image on the wire; the expected item result is the reference host's wire
+// item for the same read (probe in .ymir/local/runs/yw_73488cb3531e0adc/handoff.md).
+test "host read: an image read's item result names the file; a binary read's result stays empty" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const cwd = std.Io.Dir.cwd();
+    defer cwd.deleteTree(io, root) catch |err|
+        std.log.warn("read test: remove {s}: {t}", .{ root, err });
+    const listen_dir = try arena.print("{s}/l", .{root});
+    const home = try arena.print("{s}/h", .{root});
+    const state = try arena.print("{s}/s", .{root});
+    const temp = try arena.print("{s}/t", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
+        listen_dir, home, state, temp,
+    } });
+    for ([_][]const u8{ home, state, temp }) |path| try cwd.createDirPath(io, path);
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+    try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}/shot.png", .{root}), .data = png });
+    const binary = try arena.print("{s}/bin.dat", .{root});
+    try cwd.writeFile(io, .{ .sub_path = binary, .data = "a\x00b" });
+    const db_path = try session_module.db_path(arena, root, SESSION);
+    var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
+    writer.close();
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+    const fake = @import("../providers/fake.zig");
+    var calls: [2][]const u8 = undefined;
+    for (&calls, [_][]const u8{ "shot.png", "bin.dat" }) |*call, path| {
+        var stream: std.Io.Writer.Allocating = .init(arena);
+        const script: fake.Script = .{ .tool = path, .tool_name = "read", .tool_arg = "path" };
+        try fake.write_script(&stream.writer, script, false);
+        call.* = stream.written();
+    }
+    const replies = [_]fake.Reply{
+        .{ .recorded = calls[0] },
+        .{ .script = .{ .text = "DONE" } },
+        .{ .recorded = calls[1] },
+        .{ .script = .{ .text = "DONE" } },
+    };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    var starter: @import("runners.zig").ProcessStarter = .{
+        .exe = try cwd.realPathFileAlloc(io, exe, arena),
+        .log_dir = root,
+        .state = state,
+        .env = &.{
+            try arena.print("HOME={s}", .{home}),
+            try arena.print("TMPDIR={s}", .{temp}),
+            try arena.print("YMIR_STATE_DIR={s}", .{state}),
+            try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
+            try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{provider.url(&url)}),
+            try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
+            "YMIR_PROVIDER_FAKE_MODELS=m",
+            "YMIR_MODEL=fake/m",
+            "YMIR_TOOLS=all",
+            "YMIR_KEEPWARM=0",
+            "PATH=/usr/bin:/bin",
+        },
+    };
+    const items = try receive_reads(arena, root, listen_dir, &resolved.id, &starter);
+    try serving.await(io);
+    // The reference host's item result for a read of an image: the three details. The key
+    // order is not compared: the reference writes the keys sorted for every tool.
+    const event = try std.json.parseFromSliceLeaky(std.json.Value, arena, items[0], .{});
+    const item = event.object.get("params").?.object.get("data").?.object;
+    try testing.expectEqualStrings("completed", item.get("status").?.string);
+    const result = item.get("data").?.object.get("result").?.object;
+    try testing.expectEqual(3, result.count());
+    try testing.expectEqual(16, result.get("bytes").?.integer);
+    try testing.expectEqualStrings("image/png", result.get("mime").?.string);
+    const real_root = try cwd.realPathFileAlloc(io, root, arena);
+    const shot = try arena.print("{s}/shot.png", .{real_root});
+    try testing.expectEqualStrings(shot, result.get("image").?.string);
+    // A binary read fails as before: no details on its item.
+    try testing.expect(std.mem.find(u8, items[1], "\"result\":{}") != null);
+    try testing.expect(std.mem.find(u8, items[1], "\"status\":\"failed\"") != null);
+}
+
+/// The completed read items of two turns, one read each, through the host's socket.
+fn receive_reads(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    listen_dir: []const u8,
+    id: *const [project.ID_LEN]u8,
+    starter: *@import("runners.zig").ProcessStarter,
+) ![2][]const u8 {
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(testing.io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = id, .root = root }},
+        .starter = starter.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+        testing.expectEqual(0, code) catch |err| std.log.err("read test host: {t}", .{err});
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+    const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [512]u8 = undefined;
+    const initialize = "{\"protocol_version\":1}";
+    _ = try result_of(try send_request(&client, &buffer, 1, "initialize", initialize));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    const subscribe = "{\"session\":\"s_1\",\"snapshot\":\"none\"}";
+    _ = try result_of(try send_request(&client, &buffer, 2, "session/subscribe", subscribe));
+    var items: [2][]const u8 = undefined;
+    const lines_max = 256;
+    for (&items, 0..) |*item, turn| {
+        const input = "{\"session\":\"s_1\",\"input\":{\"text\":\"Read the file\"}}";
+        const request: u32 = @intCast(3 + turn);
+        _ = try result_of(try send_request(&client, &buffer, request, "turn/start", input));
+        var found: ?[]const u8 = null;
+        for (0..lines_max) |_| {
+            const line = try client.next();
+            if (std.mem.find(u8, line, "\"type\":\"item.completed\"") != null and
+                std.mem.find(u8, line, "\"tool\":\"read\"") != null)
+                found = try arena.dupe(u8, line);
+            if (std.mem.find(u8, line, "\"type\":\"turn.completed\"") != null) break;
+        }
+        item.* = found orelse return error.NotFound;
+    }
+    return items;
+}
+
 fn receive_codemode_approval(
     arena: std.mem.Allocator,
     root: []const u8,
