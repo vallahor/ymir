@@ -4452,7 +4452,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     // Stop after accounting for the admitted call; Lua must not catch the timeout.
     try eval.check_stop(ev, 0);
-    if (result.failed and db_query) return tool_error(ev, "db_query", result.text);
+    if (result.failed) {
+        if (db_query) return tool_error(ev, "db_query", result.text);
+        if (helper == .start and link != null) return tool_error(ev, "coord", result.text);
+    }
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
     if (result.failed) {

@@ -4460,6 +4460,60 @@ const CoordCapture = struct {
     }
 };
 
+// no reference test: git grep -n 'call 1 failed.*coord' a0301b53d -- '*test.odin'.
+// Expected: live matrix v3 row 5b, before the agent adds its guide.
+test "runner coordination: a refused start is a failed nested coord call" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:test", .session = "test", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    var empty: u8 = 0;
+    const catalog_under_test = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    const NoFiles = struct {
+        fn read(
+            _: *anyopaque,
+            _: Allocator,
+            _: []const u8,
+        ) Allocator.Error!@import("../codemode/trace.zig").Snapshot {
+            return .absent;
+        }
+        fn display(_: *anyopaque, path: []const u8) []const u8 {
+            return path;
+        }
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    var capture: CoordCapture = .{};
+    const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, "start{task=\"Q7CHILDTASK: answer with done\", " ++
+        "scout_skip=\"probe: no source investigation needed\"}", .{
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+        .observer = capture.observer(),
+        .files = .{ .context = &empty, .read = NoFiles.read, .display = NoFiles.display },
+    });
+    const refusal = "start: name is required without step=. Think of a short name (2-5 words) " ++
+        "that describes the task: start{task=\"...\", name=\"fix login timeout\", " ++
+        "scout_skip=\"...\"}";
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings("[tool error: coord]\n" ++ refusal ++
+        "\nsummary: call 1 failed (line 1): coord; 0 ok; 0 not run\n\n" ++
+        "trace: 1 statement without changes (in the summary above)\n" ++
+        "net: no file changed\nverified: none in this run", result.text);
+    try testing.expectEqual(1, capture.starts);
+    try testing.expectEqual(1, capture.ends);
+    try testing.expect(capture.failed);
+    try testing.expectEqualStrings(refusal, capture.output[0..capture.output_len]);
+}
+
 fn expect_coordination_refusal(
     role: Coordinator.Role,
     source: []const u8,
