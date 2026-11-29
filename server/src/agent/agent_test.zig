@@ -237,7 +237,13 @@ const GuideProject = struct {
     set: @import("../mcp/tools.zig").Set,
     catalog: SessionCatalog,
 
+    const Coordination = @import("../runner/coordination.zig");
+
     fn init(project: *GuideProject, in_git: bool) !void {
+        return project.init_with(in_git, null);
+    }
+
+    fn init_with(project: *GuideProject, in_git: bool, coordination: ?*Coordination) !void {
         project.fixture = testing.tmpDir(.{});
         errdefer project.fixture.cleanup();
         project.memory = .init(gpa);
@@ -308,6 +314,15 @@ const GuideProject = struct {
         errdefer project.harness.deinit();
         const tools = @import("../harness/agent_tools.zig").of(&project.harness);
         project.set = try .build(arena, tools, &.{});
+        if (coordination) |owner| {
+            try owner.open(gpa, io, project.clock.clock(), .{
+                .project_db = try arena.printSentinel("{s}/project.db", .{home}, 0),
+                .planner_db = try arena.printSentinel("{s}/planner.db", .{home}, 0),
+                .ymir_db = try arena.printSentinel("{s}/ymir.db", .{home}, 0),
+                .caller = .{ .id = "sup:s_test", .session = "s_test", .cwd = root, .role = .main },
+            });
+        }
+        errdefer if (coordination) |owner| owner.deinit();
         try project.catalog.start(.{
             .gpa = gpa,
             .io = io,
@@ -323,6 +338,7 @@ const GuideProject = struct {
             .session = "s_test",
             .policy = &project.gate,
             .outcome = GUIDE_PIECES,
+            .coordination = coordination,
         });
     }
 
@@ -340,7 +356,12 @@ const GuideProject = struct {
     }
 
     fn deinit(project: *GuideProject) void {
+        project.deinit_with(null);
+    }
+
+    fn deinit_with(project: *GuideProject, coordination: ?*Coordination) void {
         project.catalog.deinit();
+        if (coordination) |owner| owner.deinit();
         project.harness.deinit();
         project.gate.deinit();
         project.fixture.cleanup();
@@ -417,6 +438,378 @@ fn expect_guide_head(native: *const Native, id: []const u8, phase: guide_phase.P
         if (candidate.len > 0 and std.mem.startsWith(u8, line, candidate)) break candidate;
     } else line;
     try testing.expectEqualStrings(guide_phase.TEXT.get(phase), head);
+}
+
+// reference: src/agent_core/guide_test.odin:243
+test "ledger guide: refused calls keep the changed phase" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: GuideProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const dir = project.fixture.dir;
+    try dir.deleteFile(testing.io, "repo/a.txt");
+    const root = try dir.realPathFileAlloc(testing.io, "repo", arena);
+    var policy = try GuideProject.Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"deny\":\"exec rm *\"}]}",
+    }, .{ .workspace = root, .project = root });
+    policy.mode = .full;
+    project.gate.put(policy, true);
+
+    const calls = [_]types.ToolCall{
+        .{ .id = "w1", .name = "write", .args_json = "{\"path\":\"a.txt\",\"content\":\"one\\n\"}" },
+        .{ .id = "b1", .name = "bash", .args_json = "{\"command\":\"rm -f a.txt\"}" },
+        .{
+            .id = "c1",
+            .name = "codemode",
+            .args_json = "{\"code\":\"tools.write{path='b.txt',content='two'}\\n" ++
+                "local c = string.format('rm -f %s', 'b.txt')\\ntools.bash{command=c}\"}",
+        },
+        .{
+            .id = "c2",
+            .name = "codemode",
+            .args_json = "{\"code\":\"tools.bash{command='rm -f b.txt'}\"}",
+        },
+        .{ .id = "b2", .name = "bash", .args_json = "{\"command\":\"exit 3\"}" },
+    };
+    var replies: [2 * calls.len]fake.Reply = undefined;
+    for (&calls, 0..) |*call, index| {
+        replies[2 * index] = try guide_answer(arena, "", call[0..1]);
+        replies[2 * index + 1] = .{ .script = .{ .text = "done" } };
+    }
+    var receiver: Harness = undefined;
+    try receiver.start(&replies, false);
+    defer receiver.close();
+    const native = &receiver.native;
+    native.config.parts.cwd = root;
+    native.guide.git_env = &project.git_env;
+    native.guide.pieces = GUIDE_PIECES;
+    native.tools = project.catalog.tools();
+    native.gate = project.gate.agent_gate();
+    var output: std.Io.Writer.Allocating = .init(arena);
+    const phases = [_]guide_phase.Phase{ .changed, .changed, .changed, .changed, .failed };
+    const errors = [_]bool{ false, true, true, true, true };
+    for (calls, phases, errors) |call, phase, is_error| {
+        try native.agent().prompt(.{ .text = "go" });
+        try pull(native, &output, null);
+        const result = try guide_result(native, call.id);
+        try testing.expectEqual(is_error, result.is_error);
+        // A policy hint may occupy the result's guide slot; it does not change the phase.
+        errdefer std.debug.print("guide phase for {s}\n", .{call.id});
+        try testing.expectEqual(phase, native.guide.phase.phase);
+        if (phase == .changed and is_error) {
+            const marker = comptime GUIDE_PREFIX ++ guide_phase.TEXT.get(.failed);
+            try testing.expect(std.mem.find(u8, result.parts[0].text, marker) == null);
+        }
+        if (std.mem.eql(u8, call.id, "c1")) {
+            try dir.access(testing.io, "repo/b.txt", .{});
+            const pre_run = "Refused before the script ran";
+            try testing.expect(std.mem.find(u8, result.parts[0].text, pre_run) == null);
+        }
+    }
+    try expect_guide_head(native, "b2", .failed);
+    try receiver.finish();
+}
+
+// reference: src/agent_core/codemode_test.odin:44
+// Python case: inline_code_policy.odin:16,245 at a0301b53d.
+const EXPECTED_INLINE_PYTHON_REFUSAL =
+    "Blocked by the agent productivity policy: recognized inline Python (-c). Nothing in " ++
+    "this command ran: send its other parts again without the inline code. Do not " ++
+    "improvise Python, Ruby, Perl, Node, PHP, Lua, Deno, Bun or R inline or through stdin. " ++
+    "Use plain sh for simple commands and native tools or codemode (Lua) with its exposed " ++
+    "tools for anything more, e.g. local v=read_json(\"f.json\"), or for v in " ++
+    "jsonl(\"f.jsonl\") do ... end, or re.gsub(s,[=[\\d+]=],\"N\") and fmt(\"%-8s " ++
+    "%5.1f\",name,x). A new script file written to get around this refusal is the same " ++
+    "improvisation. Existing project scripts and module toolchains remain allowed, and so " ++
+    "is inline code in the project's own language (a pyproject.toml, setup.py, " ++
+    "package.json, Gemfile or composer.json at its root says which). If a capability is " ++
+    "missing, explain it.";
+
+test "ledger native refusals: direct and computed Lua calls agree" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const policy_check = @import("../policy/check.zig");
+    const codec = @import("../wire/codec.zig");
+    const cases = [_]struct {
+        command: []const u8,
+        mode: @import("../policy/layers.zig").Mode,
+        layer: @import("../policy/action.zig").Layer,
+        expected: []const u8,
+    }{
+        .{
+            .command = "sudo false; printf ran > marker",
+            .mode = .full,
+            .layer = .floor,
+            // agent_core.odin:2441 and locks.odin:109 at a0301b53d.
+            .expected = "Blocked by a hard lock: sudo",
+        },
+        .{
+            .command = "python3 -c 'open(\"marker\",\"w\")'",
+            .mode = .full,
+            .layer = .inline_code,
+            .expected = EXPECTED_INLINE_PYTHON_REFUSAL,
+        },
+        .{
+            .command = "printf ran > marker",
+            .mode = .read_only,
+            .layer = .mode,
+            // agent_core.odin:2480 at a0301b53d.
+            .expected = "Blocked by ymir's read-only mode (the user did not allow it).",
+        },
+    };
+    for (cases) |case| {
+        var project: GuideProject = undefined;
+        try project.init(false);
+        defer project.deinit();
+        const arena = project.memory.allocator();
+        const dir = project.fixture.dir;
+        const root = try dir.realPathFileAlloc(testing.io, "repo", arena);
+        var policy = try GuideProject.Policy.load(testing.allocator, &.{}, .{
+            .workspace = root,
+            .project = root,
+        });
+        policy.mode = case.mode;
+        project.gate.put(policy, true);
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .command = case.command }, .{});
+        const verdict = try policy_check.check_call(
+            arena,
+            testing.io,
+            &project.gate.policy,
+            .{ .tool = "bash", .args = args },
+            .main,
+            .{ .io = testing.io },
+            .{},
+        );
+        try testing.expectEqual(.deny, verdict.decision);
+        try testing.expectEqual(case.layer, verdict.verdict.layer);
+        if (case.layer == .floor) try testing.expectEqualStrings("sudo", verdict.verdict.lock);
+        try testing.expectEqualStrings(case.expected, verdict.text);
+
+        var code: std.Io.Writer.Allocating = .init(arena);
+        try code.writer.writeAll("tools.bash(json.decode(");
+        try codec.write_string(&code.writer, args);
+        try code.writer.writeAll("))");
+        const script = try std.json.Stringify.valueAlloc(arena, .{ .code = code.written() }, .{});
+        const replies = [_]fake.Reply{
+            try guide_answer(arena, "", &.{.{ .id = "direct", .name = "bash", .args_json = args }}),
+            .{ .script = .{ .text = "done" } },
+            try guide_answer(arena, "", &.{.{
+                .id = "lua-denied",
+                .name = "codemode",
+                .args_json = script,
+            }}),
+            .{ .script = .{ .text = "done" } },
+        };
+        var receiver: Harness = undefined;
+        try receiver.start(&replies, false);
+        defer receiver.close();
+        const native = &receiver.native;
+        native.config.parts.cwd = root;
+        native.tools = project.catalog.tools();
+        native.gate = project.gate.agent_gate();
+        var output: std.Io.Writer.Allocating = .init(arena);
+        for ([_][]const u8{ "direct", "lua-denied" }) |id| {
+            try native.agent().prompt(.{ .text = "go" });
+            try pull(native, &output, null);
+            const result = try guide_result(native, id);
+            errdefer std.debug.print("{s}, {s}:\n{s}\n", .{ case.command, id, result.parts[0].text });
+            try testing.expect(result.is_error);
+            try testing.expect(std.mem.find(u8, result.parts[0].text, case.expected) != null);
+            try testing.expectError(error.FileNotFound, dir.access(testing.io, "repo/marker", .{}));
+        }
+        try receiver.finish();
+    }
+}
+
+// reference: src/agent_core/codemode_output_test.odin:110
+const EXPECTED_MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefer " ++
+    "worker start (worker_start in codemode), which creates and tracks a managed worktree and " ++
+    "copies configured worktree-include paths. Manual worktrees add placement, status and " ++
+    "cleanup work, plus artifact copying. Use the assigned worker tree. Explicit " ++
+    "user-requested Git operations remain allowed; this is advisory only.";
+
+test "ledger worktree hint: only executed creation is noted once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const commands = [_][2]types.ToolCall{
+        .{
+            .{ .id = "list", .name = "bash", .args_json = "{\"command\":\"git -C absent worktree list; git -C absent status\"}" },
+            .{ .id = "list", .name = "codemode", .args_json = "{\"code\":\"text(tools.bash({command=[[git -C absent worktree list; " ++
+                "git -C absent status]]},{structured=true}).text)\"}" },
+        },
+        .{
+            .{ .id = "create", .name = "bash", .args_json = "{\"command\":\"git -C absent worktree add unused\"}" },
+            .{ .id = "create", .name = "codemode", .args_json = "{\"code\":\"local cmd = [[git -C absent worktree ]] .. 'add unused'; " ++
+                "local r=tools.bash({command=cmd},{structured=true}); text(r.text)\"}" },
+        },
+    };
+    const example: types.ToolCall = .{ .id = "example", .name = "codemode", .args_json = "{\"code\":\"local example = [[tools.bash{command='git worktree add example'}]]; " ++
+        "text(example)\"}" };
+    const again: types.ToolCall = .{ .id = "again", .name = "bash", .args_json = "{\"command\":\"git -C absent worktree add other\"}" };
+    for ([_]bool{ false, true }, 0..) |nested, index| {
+        var project: GuideProject = undefined;
+        try project.init(false);
+        defer project.deinit();
+        const arena = project.memory.allocator();
+        var calls: std.ArrayList(types.ToolCall) = .empty;
+        try calls.append(arena, commands[0][index]);
+        if (nested) try calls.append(arena, example);
+        try calls.appendSlice(arena, &.{ commands[1][index], again });
+        var replies: [8]fake.Reply = undefined;
+        for (calls.items, 0..) |*call, number| {
+            replies[2 * number] = try guide_answer(arena, "", call[0..1]);
+            replies[2 * number + 1] = .{ .script = .{ .text = "done" } };
+        }
+        var receiver: Harness = undefined;
+        try receiver.start(replies[0 .. calls.items.len * 2], false);
+        defer receiver.close();
+        const native = &receiver.native;
+        native.config.parts.cwd = try project.fixture.dir.realPathFileAlloc(
+            testing.io,
+            "repo",
+            arena,
+        );
+        native.tools = project.catalog.tools();
+        native.gate = project.gate.agent_gate();
+        var output: std.Io.Writer.Allocating = .init(arena);
+        for (calls.items, 0..) |call, number| {
+            try native.agent().prompt(.{ .text = "go" });
+            try pull(native, &output, null);
+            const result = try guide_result(native, call.id);
+            try testing.expectEqual(1, result.parts.len);
+            try testing.expect(result.parts[0] == .text);
+            const preview = result.parts[0].text;
+            if (number == calls.items.len - 2) {
+                errdefer std.debug.print("Worktree creation result:\n{s}\n", .{preview});
+                try testing.expect(std.mem.find(u8, preview, "cannot change to 'absent'") != null);
+                try testing.expect(std.mem.find(u8, preview, "Blocked") == null);
+                try testing.expectEqual(!nested, result.is_error);
+                try testing.expectEqual(1, std.mem.count(u8, preview, EXPECTED_MANUAL_WORKTREE_HINT));
+            } else {
+                try testing.expect(std.mem.find(u8, preview, "[ymir worktree]") == null);
+            }
+            try testing.expect(std.mem.find(u8, preview, "[ymir focus]") == null);
+        }
+        try receiver.finish();
+        const body = receiver.server.bodies.items[(calls.items.len - 2) * 2 + 1];
+        try testing.expect(std.mem.find(u8, body, "[ymir worktree]") != null);
+    }
+}
+
+// reference: src/agent_core/tool_catalog_test.odin:253
+const REFERENCE_CATALOG_CALL =
+    "\n" ++
+    "local admitted={}; for _,name in ipairs(ALL_TOOLS) do admitted[name]=true end\n" ++
+    "assert(admitted.read and admitted.edit and admitted.lsp)\n" ++
+    "assert(admitted.check or excluded.check)\n" ++
+    "local excluded={}; for _,d in ipairs(TOOL_CATALOG) do if not d.nested then exclu" ++
+    "ded[d.name]=d.reason end end\n" ++
+    "assert(excluded.codemode and not excluded.decide and not excluded.read_link and " ++
+    "not excluded.msg and not excluded.checkpoint and not excluded.rewind and not exc" ++
+    "luded.ask_user)\n" ++
+    "for _,name in ipairs({'codemode'}) do\n" ++
+    "  local ok,why=pcall(tools[name],{}); assert(not ok and string.find(why,excluded" ++
+    "[name],1,true))\n" ++
+    "end\n" ++
+    "local raw=tools.read{path='input.txt'}\n" ++
+    "local found=false; for line in string.lines(raw) do if string.find(line,'value: " ++
+    "string,',1,true) then found=true end end\n" ++
+    "assert(found)\n" ++
+    "tools.edit{path='input.txt',oldText=[=[Item :: struct {\n" ++
+    "  value: string,\n" ++
+    "}]=],newText=[=[Item :: struct {\n" ++
+    "  value: int,\n" ++
+    "}]=]}\n" ++
+    "assert(string.find(tools.read{path='input.txt'},'value: int,',1,true))\n" ++
+    "return 'native-catalog'\n";
+test "ledger catalog dispatch: edit, one confirmation and cancel" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: GuideProject = undefined;
+    var coordination: GuideProject.Coordination = undefined;
+    try project.init_with(false, &coordination);
+    defer project.deinit_with(&coordination);
+    const arena = project.memory.allocator();
+    const dir = project.fixture.dir;
+    const root = try dir.realPathFileAlloc(testing.io, "repo", arena);
+    try dir.writeFile(testing.io, .{
+        .sub_path = "repo/input.txt",
+        .data = "Item :: struct {\n  value: string,\n}\n",
+    });
+    const tools = project.catalog.tools();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const snapshot = tools.run(arena, .{
+        .id = "snapshot",
+        .name = "codemode",
+        .args_json = "{\"language\":\"lua\",\"code\":\"tools.read{path='input.txt'}; " ++
+            "tools.read{path='input.txt'}; return 'snapshot'\"}",
+    }, &stop);
+    try testing.expect(!snapshot.is_error);
+    const args = try std.json.Stringify.valueAlloc(arena, .{
+        .language = "lua",
+        .code = REFERENCE_CATALOG_CALL,
+    }, .{});
+    const replies = [_]fake.Reply{
+        try guide_answer(arena, "", &.{.{
+            .id = "lua-script",
+            .name = "codemode",
+            .args_json = args,
+        }}),
+        .{ .script = .{ .text = "done" } },
+        try guide_answer(arena, "", &.{.{
+            .id = "ask",
+            .name = "codemode",
+            .args_json = "{\"language\":\"lua\",\"code\":\"assert(not pcall(tools.worker,{})); " ++
+                "tools.write{path='approved.txt',content='once'}\"}",
+        }}),
+        .{ .script = .{ .text = "done" } },
+    };
+    var receiver: Harness = undefined;
+    try receiver.start(&replies, false);
+    defer receiver.close();
+    const native = &receiver.native;
+    native.config.parts.cwd = root;
+    native.tools = tools;
+    native.gate = project.gate.agent_gate();
+    var output: std.Io.Writer.Allocating = .init(arena);
+    try native.agent().prompt(.{ .text = "go" });
+    try pull(native, &output, null);
+    const result = try guide_result(native, "lua-script");
+    errdefer std.debug.print("catalog result:\n{s}\n", .{result.parts[0].text});
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.find(u8, result.parts[0].text, "native-catalog") != null);
+    var history_results: usize = 0;
+    for (native.history.items()) |message| for (message.blocks) |block| {
+        if (block == .tool_result) history_results += 1;
+    };
+    try testing.expectEqual(1, history_results);
+    const changed = try dir.readFileAlloc(testing.io, "repo/input.txt", arena, .limited(100));
+    try testing.expectEqualStrings("Item :: struct {\n  value: int,\n}\n", changed);
+
+    var ask_policy = try GuideProject.Policy.load(testing.allocator, &.{}, .{
+        .workspace = root,
+        .project = root,
+    });
+    ask_policy.mode = .ask;
+    project.gate.put(ask_policy, true);
+    output.clearRetainingCapacity();
+    try native.agent().prompt(.{ .text = "go" });
+    try pull(native, &output, true);
+    const asked = try guide_result(native, "ask");
+    errdefer std.debug.print("confirmation result:\n{s}\nevents:\n{s}\n", .{
+        asked.parts[0].text, output.written(),
+    });
+    try testing.expect(!asked.is_error);
+    try testing.expectEqual(1, std.mem.count(u8, output.written(), "\napproval "));
+    try receiver.finish();
+
+    stop.store(true, .release);
+    const cancelled = tools.run(arena, .{
+        .id = "cancel",
+        .name = "codemode",
+        .args_json = "{\"language\":\"lua\",\"code\":" ++
+            "\"tools.write{path='never',content='bad'}\"}",
+    }, &stop);
+    try testing.expect(cancelled.is_error);
+    try testing.expectError(error.FileNotFound, dir.access(testing.io, "repo/never", .{}));
 }
 
 // reference: src/agent_core/guide_test.odin:183

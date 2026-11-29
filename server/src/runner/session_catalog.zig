@@ -639,9 +639,6 @@ const AgentTools = struct {
     bash_preferred: bool = false,
     /// The options of the last `describe`; null: not described (codemode's own text).
     options: ?description.Options = null,
-    /// The preference a settings change asks for (`set_preferred`): 0 none, 1 off, 2 on. The
-    /// next schema read on the agent's thread builds the descriptions with it.
-    preferred_next: std.atomic.Value(u8) = .init(0),
     /// The tools-only form a tools mode change asks for (`set_tools_only`): 0 none, 1 off, 2 on.
     tools_only_next: std.atomic.Value(u8) = .init(0),
     /// Holds `codemode_text` and the project lines for later descriptions.
@@ -714,11 +711,12 @@ const AgentTools = struct {
         agent_tools.texts.deinit();
         agent_tools.texts = next;
         agent_tools.options = owned;
+        agent_tools.codemode.bash_preferred = owned.preferred;
     }
 
     /// The preference in force from the next request: any thread.
     fn set_preferred(agent_tools: *AgentTools, preferred: bool) void {
-        agent_tools.preferred_next.store(if (preferred) 2 else 1, .release);
+        agent_tools.codemode.bash_preferred_next.store(if (preferred) .on else .off, .release);
     }
 
     /// The tools-only form in force from the next request: any thread.
@@ -741,7 +739,7 @@ const AgentTools = struct {
     fn follow_settings(agent_tools: *AgentTools) void {
         const now = agent_tools.options orelse return;
         var next = now;
-        next.preferred = asked(agent_tools.preferred_next.load(.acquire)) orelse now.preferred;
+        next.preferred = agent_tools.codemode.bash_preference();
         next.tools_only = asked(agent_tools.tools_only_next.load(.acquire)) orelse now.tools_only;
         if (next.preferred == now.preferred and next.tools_only == now.tools_only) return;
         agent_tools.describe(next) catch |err| switch (err) {
@@ -3306,7 +3304,7 @@ test "session catalog: a settings change of the preference and a tooling change 
         AgentTool.DESCRIPTION,
         agent_tools.tools().schemas()[2].description,
     );
-    agent_tools.preferred_next.store(0, .release);
+    codemode.bash_preferred_next.store(.initial, .release);
     var first = "zig build check -> check{}".*;
     var second = "rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}".*;
     var lines = [_][]const u8{ &first, &second };
@@ -6006,6 +6004,33 @@ test "codemode reference: unknown helper fields" {
         "\t";
     const result = try project.run("helper-unknown", code, true);
     try reference_success(result, "unknown fields refused");
+}
+
+// reference: src/agent_core/tool_catalog_test.odin:15-69; tool_catalog.odin:45,146-162
+test "ledger nested bash catalog bytes" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.start();
+    defer project.session.deinit();
+    const base = "Run bash -c in the project; capped output, timeout in seconds " ++
+        "(default 120). background=true returns a job id at once; job=ID gives its state " ++
+        "and output tail (status_only=true requires job and omits output reads/fields; " ++
+        "kill=true still cancels), wait=N waits up to N s for its end, kill=true ends it. " ++
+        "Jobs end with the session or a stop.";
+    const suffix = " One command or project script; chains of grep, sed, cat, ls or git " ++
+        "(;, &&, |) belong in codemode.";
+    const script = "for _, tool in ipairs(TOOL_CATALOG) do " ++
+        "if tool.name == 'bash' then return tool.description end end; error('missing bash')";
+    const on = try project.run("catalog-on", script, true);
+    try testing.expect(!on.is_error);
+    try testing.expectEqualStrings(base ++ suffix, on.text);
+
+    try project.session.describe(.{ .form = .main, .preferred = true });
+    project.session.set_preferred(false);
+    const off = try project.run("catalog-off", script, true);
+    try testing.expect(!off.is_error);
+    try testing.expectEqualStrings(base, off.text);
 }
 
 // reference: src/agent_core/tool_catalog_test.odin:174
