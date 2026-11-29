@@ -1860,7 +1860,14 @@ fn expect_restore_refusal(receiver: *@import("../runner/coordination.zig"), aren
     try testing.expectEqual(run_module.State.failed, run.state);
     const helper = receiver.helpers();
     const stop: std.atomic.Value(bool) = .init(false);
-    const notice = try helper.call(helper.context, arena, .wait, "{\"mail\":true,\"seconds\":0}", &stop);
+    const notice = try helper.call(
+        helper.context,
+        arena,
+        .wait,
+        "{\"mail\":true,\"seconds\":0}",
+        &stop,
+        null,
+    );
     try testing.expect(!notice.failed);
     const line = try arena.print(
         "[ymir_worker FAILED] **worker** (runId `yw_restore`, exit 1) (failed: {s}) · cause start",

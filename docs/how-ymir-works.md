@@ -380,7 +380,7 @@ the walk the server ranks the list (`server/src/search/rank.zig:best`): the quer
 aside, a match in the file name, at a word start or next to the last match first.
 
 The tests: `server/src/codemode/codemode_test.zig` "codemode: an unread structured failure stops the next call with an effect; reads still run",
-`server/src/codemode/codemode_test.zig` "codemode stream: reads start while the arguments stream; effects wait; a read after a write runs again",
+`server/src/codemode/codemode_test.zig` "codemode stream prefetch: a write stops later reads from starting early",
 `server/src/codemode/file_helpers_test.zig` "file helpers: replace_all kinds keep code, comment or string matches",
 `server/src/codemode/helpers_test.zig` "codemode helpers: the coordination helpers bind through the interface passed in",
 `server/src/scout/scout_test.zig` "scout tool: a result starts with its recall id; recall checks the session and the files",

@@ -106,15 +106,20 @@ pub fn write_line(writer: *Io.Writer, text: []const u8) Io.Writer.Error!void {
     }
 }
 
+fn status_args(cwd: []const u8) [8][]const u8 {
+    return .{ "git", "--no-optional-locks", "-C", cwd, "status", "--porcelain=v1", "-b", "-z" };
+}
+
 fn git(
     arena: Allocator,
     io: Io,
     cwd: []const u8,
     command: enum { status, head },
 ) Allocator.Error!?[]const u8 {
-    const prefix = [_][]const u8{ "git", "--no-optional-locks", "-C", cwd };
-    const status = prefix ++ [_][]const u8{ "status", "--porcelain=v1", "-b", "-z" };
-    const head = prefix ++ [_][]const u8{ "log", "-1", "--format=%h %s" };
+    const status = status_args(cwd);
+    const head = [_][]const u8{
+        "git", "--no-optional-locks", "-C", cwd, "log", "-1", "--format=%h %s",
+    };
     const result = std.process.run(arena, io, .{
         .argv = switch (command) {
             .status => &status,
@@ -135,4 +140,44 @@ fn git(
         else => return null,
     };
     return if (result.term.success()) result.stdout else null;
+}
+
+// reference: src/agent_core/worker_scout_bounds_test.odin:12
+test "ledger harness reference: worker git state bounds and escapes dirty names" {
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo");
+    const cwd = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/keep.txt", .data = "x\n" });
+    const commands: []const []const []const u8 = &.{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "add", "keep.txt" },
+        &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init" },
+    };
+    for (commands) |command| {
+        const argv = try std.mem.concat(arena, []const u8, &.{ &.{ "git", "-C", cwd }, command });
+        const result = try std.process.run(arena, io, .{ .argv = argv });
+        try testing.expect(result.term.success());
+    }
+    for (0..NAMES_MAX + 1) |index| {
+        const path = try arena.print("repo/d{d:0>2}.txt", .{index});
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "x\n" });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/a\nb.txt", .data = "x\n" });
+    const state = try notice(arena, io, cwd);
+    const count = try arena.print("dirty: {d} files", .{NAMES_MAX + 2});
+    const offset = std.mem.find(u8, state, count) orelse return error.NoDirtyCount;
+    const line = std.mem.sliceTo(state[offset..], '\n');
+    try testing.expect(std.mem.endsWith(u8, line, " (+2 more)"));
+    try testing.expect(std.mem.find(u8, line, "a?b.txt") != null);
+    try testing.expect(std.mem.find(u8, state, "a\nb") == null);
+    try testing.expectEqual(NAMES_MAX - 1, std.mem.count(u8, line, ", "));
+    const argv = status_args(cwd);
+    try testing.expect(argv.len > 2);
+    try testing.expectEqualStrings("--no-optional-locks", argv[1]);
 }

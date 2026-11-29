@@ -549,7 +549,10 @@ fn read_string_saving(lx: *Lexer, t: *Token, del: u8) Fail!void {
     while (lx.cur() != del) {
         const c = lx.cur();
         switch (c) {
-            EOZ => return lx.fail(.syntax, "unfinished string", "<eof>"),
+            EOZ => {
+                lx.err_at = .{ .kind = .string, .start = t.start, .end = lx.pos, .line = t.line };
+                return lx.fail(.syntax, "unfinished string", "<eof>");
+            },
             '\n', '\r' => {
                 const near = try lx.quote(lx.buf.items);
                 lx.err_at = .{ .kind = .string, .start = t.start, .end = lx.pos, .line = t.line };

@@ -2098,6 +2098,74 @@ test "scout watch: deliver a notice at the inclusive recipe limit" {
     try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
 }
 
+// reference: src/agent_core/scout_watch_test.odin:13
+test "ledger harness reference: watch registration has bounds and a canonical stop" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watches.clear();
+    fixture.scout.watches = &watches;
+    const Key = struct {
+        fn of(a: Allocator, cwd: []const u8, args: []const u8) !?[]const u8 {
+            return tool.Watches.key(a, cwd, try std.json.parseFromSliceLeaky(Value, a, args, .{}));
+        }
+    };
+    const focus = "{\"focus\":\"removed\",\"watch\":true}";
+    try testing.expectEqual(null, try Key.of(arena, "/tree", focus));
+    try testing.expectEqual(null, try Key.of(arena, "/tree", "{\"queries\":[],\"watch\":true}"));
+    const pattern = (try Key.of(arena, "/tree", "{\"pattern\":\"one\"}")) orelse
+        return error.MissingWatchKey;
+    const symbol = (try Key.of(arena, "/tree", "{\"symbol\":\"one\"}")) orelse
+        return error.MissingWatchKey;
+    try testing.expect(!std.mem.eql(u8, pattern, symbol));
+    const missing = "{\"path\":\"not-there\",\"watch\":true}";
+    try testing.expect((try fixture.scout.call(arena, missing, false)).failed);
+    try testing.expect(!(try fixture.scout.call(arena, "{}", false)).failed);
+    try testing.expectEqual(0, watches.count);
+    const cwd = fixture.store.root;
+    // This test feeds successful replies to capture, not composed search calls.
+    for (0..tool.Watches.COUNT_MAX + 1) |i| {
+        const args = try arena.print("{{\"pattern\":\"f{d}\",\"watch\":true}}", .{i});
+        const key = (try Key.of(arena, cwd, args)) orelse return error.MissingWatchKey;
+        try watches.capture(key, args, false, "data");
+    }
+    try testing.expectEqual(tool.Watches.COUNT_MAX, watches.count);
+    const canonical = try Key.of(arena, cwd, "{\"watch\":true}");
+    const equivalent = try Key.of(arena, cwd,
+        \\{"path":"./x/..","mode":"definitions","depth":1,"offset":0,
+        \\ "limit":20000,"json":true,"watch":false}
+    );
+    const expected_key = canonical orelse return error.MissingWatchKey;
+    try testing.expectEqualStrings(expected_key, equivalent orelse return error.MissingWatchKey);
+    const large = try arena.alloc(u8, tool.Watches.BYTES_MAX + 1);
+    @memset(large, 'x');
+    const args = "{\"pattern\":\"f0\",\"watch\":true}";
+    const first = (try Key.of(arena, cwd, args)) orelse return error.MissingWatchKey;
+    try watches.capture(first, args, false, large);
+    try testing.expectEqual(tool.Watches.BYTES_MAX, watches.items[0].body.len);
+    const layer = @import("../runner/agent.zig");
+    const denied: layer.Gate = .{ .check_fn = struct {
+        fn check(_: ?*anyopaque, _: layer.ToolCall) layer.GateResult {
+            return .{ .deny = "scout refused" };
+        }
+    }.check };
+    const worker = @import("../workers/start_scout.zig");
+    const stop = "[{\"recipe\":{\"path\":\"./x/..\",\"pattern\":\"f0\",\"watch\":false}}]";
+    const context: worker.Context = .{ .scout = &fixture.scout, .gate = denied };
+    _ = try worker.receive_bounded(arena, context, stop, "", 0);
+    try testing.expectEqual(tool.Watches.COUNT_MAX, watches.count);
+    const admitted_stop = "{\"path\":\"./x/..\",\"pattern\":\"f0\",\"watch\":false}";
+    try testing.expect(!(try fixture.scout.call(arena, admitted_stop, false)).failed);
+    try testing.expectEqual(tool.Watches.COUNT_MAX - 1, watches.count);
+    const oversized = try arena.print("{{\"pattern\":\"{s}\",\"watch\":true}}", .{large});
+    _ = try fixture.scout.call(arena, oversized, false);
+    try testing.expectEqual(tool.Watches.COUNT_MAX - 1, watches.count);
+}
+
 test "scout watch: bound the recipes and ignore navigation changes" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -2231,6 +2299,186 @@ test "scout inventory: a cursor advances to the next root without reading past i
     try testing.expect(b.get("next") == null);
     try testing.expect(!b.get("more").?.bool);
     try testing.expectEqual(2, fixture.memory.reads);
+}
+
+// reference: src/harness/scout_scopes_test.odin:9-37
+test "reference scout: scope inventory and cursor" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var checkout = testing.tmpDir(.{});
+    defer checkout.cleanup();
+    var external = testing.tmpDir(.{});
+    defer external.cleanup();
+    try checkout.dir.createDirPath(io, "src");
+    try checkout.dir.writeFile(io, .{ .sub_path = "src/a.py", .data = "def alpha():\n    pass\n" });
+    try checkout.dir.writeFile(io, .{ .sub_path = "src/b.py", .data = "def beta():\n    pass\n" });
+    for ([_]File{
+        .{ .path = "credentials.json", .data = "NEVER_EMIT_SECRET" },
+        .{ .path = "session.db", .data = "NEVER_EMIT_DATABASE" },
+        .{ .path = ".env", .data = "NEVER_EMIT_ENV" },
+        .{ .path = ".ignore", .data = "ignored.txt\n" },
+        .{ .path = "ignored.txt", .data = "NEVER_EMIT_IGNORED" },
+    }) |file| try external.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    try external.dir.symLink(io, "credentials.json", "link", .{});
+    const root = try checkout.dir.realPathFileAlloc(io, ".", arena);
+    const outside = try external.dir.realPathFileAlloc(io, ".", arena);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = checkout.dir };
+    var finder: TreeFinder = .{ .io = io };
+    defer finder.deinit();
+    var scout: tool.Scout = .{
+        .io = io,
+        .tree = disk.tree(),
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+    };
+    scout.tree.checkout = root;
+    var args = try arena.print("{{\"paths\":[\"src\",{f}],\"limit\":1,\"json\":true}}", .{
+        std.json.fmt(outside, .{}),
+    });
+    const single = try arena.print("{{\"path\":{f}}}", .{
+        std.json.fmt(try std.fs.path.join(arena, &.{ outside, "credentials.json" }), .{}),
+    });
+    try expect_refusal(&scout, arena, args, "external source requires read_scope");
+    try expect_refusal(&scout, arena, single, "external source requires read_scope");
+
+    // The external scope is not an implicit grant. Permit only these two fixture roots.
+    const Scope = struct {
+        roots: [2][]const u8,
+
+        fn check(context: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+            const scope: *const @This() = @ptrCast(@alignCast(context));
+            for (scope.roots) |prefix| {
+                if (tree_module.relative(prefix, path) != null) return "";
+            }
+            return "outside fixture scope";
+        }
+    };
+    var scope: Scope = .{ .roots = .{ root, outside } };
+    scout.read_scope = .{ .context = &scope, .check = Scope.check };
+    for ([_][]const u8{ "a.py", "b.py" }, 0..) |expected, turn| {
+        const result = try scout.call(arena, args, false);
+        try testing.expect(!result.failed);
+        try expect_contains(result.text, "credentials.json");
+        try expect_contains(result.text, "session.db");
+        try expect_absent(result.text, "NEVER_EMIT");
+        try expect_absent(result.text, "ignored.txt");
+        try expect_absent(result.text, "\"path\":\"link\"");
+        const packet = try decode_packet(arena, result.text);
+        const items = try elements(try packet_field(packet, "items"));
+        try testing.expectEqual(1, items.len);
+        const path = try packet_field(try item_at(items, 0), "path");
+        try testing.expect(path == .string);
+        try expect_text(expected, path.string);
+        var next = try packet_field(packet, "next");
+        try testing.expect(next == .object);
+        const offset = try packet_field(next, "offset");
+        try testing.expect(offset == .integer);
+        const cursor: i64 = if (turn == 0) 1 else 20_001;
+        try testing.expectEqual(cursor, offset.integer);
+        try next.object.put(arena, "json", .{ .bool = true });
+        args = try std.json.Stringify.valueAlloc(arena, next, .{});
+    }
+    const result = try scout.call(arena, single, false);
+    try testing.expect(!result.failed);
+    try expect_absent(result.text, "NEVER_EMIT");
+    scout.read_scope = null;
+    try expect_refusal(&scout, arena, args, "external source requires read_scope");
+}
+
+// reference: src/harness/scout_scopes_test.odin:39-51
+test "reference scout: scope admission and stop" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{});
+    defer fixture.deinit();
+    var context: u8 = 0;
+    fixture.scout.read_scope = .{ .context = &context, .check = struct {
+        fn check(_: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+            return if (std.mem.endsWith(u8, path, "blocked")) "DENIED" else "";
+        }
+    }.check };
+    const denied = try fixture.scout.call(arena, "{\"paths\":[\"missing\",\"blocked\"]}", false);
+    try testing.expect(denied.failed);
+    try expect_contains(denied.text, "DENIED");
+    const stop = try fixture.scout.call(arena,
+        \\{"paths":["missing","also-missing"],"watch":false}
+    , false);
+    try testing.expect(!stop.failed);
+    for ([_][]const u8{
+        "{\"path\":\"src\",\"paths\":[\"src\"]}",
+        "{\"paths\":[]}",
+        "{\"paths\":[1]}",
+        "{\"paths\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}",
+    }) |args| {
+        const bad = try fixture.scout.call(arena, args, false);
+        try testing.expect(bad.failed);
+    }
+    try testing.expectEqual(0, fixture.memory.attempts);
+}
+
+// reference: src/harness/scout_scopes_test.odin:84-98
+test "reference scout: scope inventory truncation refuses offset" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var checkout = testing.tmpDir(.{});
+    defer checkout.cleanup();
+    var external = testing.tmpDir(.{});
+    defer external.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |name| {
+        try external.dir.writeFile(io, .{ .sub_path = name, .data = "data" });
+    }
+    const root = try checkout.dir.realPathFileAlloc(io, ".", arena);
+    const outside = try external.dir.realPathFileAlloc(io, ".", arena);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = checkout.dir };
+    var finder: TreeFinder = .{ .io = io };
+    defer finder.deinit();
+    const Scope = struct { prefix: []const u8 };
+    var allowed: Scope = .{ .prefix = outside };
+    var scout: tool.Scout = .{
+        .io = io,
+        .tree = disk.tree(),
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+        .bounds = .{ .entries_max = 2 },
+        .read_scope = .{ .context = &allowed, .check = struct {
+            fn check(
+                context: *anyopaque,
+                _: Allocator,
+                path: []const u8,
+            ) Allocator.Error![]const u8 {
+                const scope: *const Scope = @ptrCast(@alignCast(context));
+                return if (tree_module.relative(scope.prefix, path) != null) "" else "denied";
+            }
+        }.check },
+    };
+    scout.tree.checkout = root;
+    const args = try arena.print("{{\"path\":{f},\"limit\":1,\"json\":true}}", .{
+        std.json.fmt(outside, .{}),
+    });
+    const result = try scout.call(arena, args, false);
+    try testing.expect(!result.failed);
+    const packet = try decode_packet(arena, result.text);
+    const partial = try packet_field(packet, "scan_partial");
+    try testing.expect(partial == .bool and partial.bool);
+    const more = try packet_field(packet, "more");
+    try testing.expect(more == .bool and !more.bool);
+    const coverage = try packet_field(packet, "coverage");
+    try testing.expect(coverage == .string);
+    try expect_contains(coverage.string, "omitted entries unknown");
+    const retry = try arena.print("{{\"path\":{f},\"limit\":1,\"offset\":1,\"json\":true}}", .{
+        std.json.fmt(outside, .{}),
+    });
+    const resumed = try scout.call(arena, retry, false);
+    try testing.expect(resumed.failed);
+    try expect_contains(resumed.text, "cannot resume");
 }
 
 test "scout inventory: trim the first rich row and reserve source for enrichment" {
@@ -3804,6 +4052,75 @@ test "scout tool: recall keeps its text after the retained target expires" {
     var clone: std.Io.Writer.Allocating = .init(arena);
     try fixture.scout.receive_clone(&clone.writer, arena, got.record, null);
     try testing.expect(std.mem.find(u8, clone.written(), "Expired: handle " ++ handle) != null);
+}
+
+// reference: src/harness/scout_evidence_test.odin:131-155
+test "reference scout: expired handles survive in recall and clone" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{.{
+        .path = "src/a.odin",
+        .data = "package a\nalpha :: proc() -> int {return 7}\n",
+    }};
+    var sender: Fixture = undefined;
+    sender.init(&files);
+    defer sender.deinit();
+    sender.scout.session = "evidence";
+    const first = try sender.scout.call(arena,
+        \\{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"alpha"}]}
+    , false);
+    try testing.expect(!first.failed);
+    try testing.expectStringStartsWith(first.text, "Evidence ");
+    const end = std.mem.find(u8, first.text, " (") orelse return error.MissingRecallId;
+    const id = first.text["Evidence ".len..end];
+    try testing.expect(id.len != 0);
+    try expect_contains(first.text, "expand={result_id=\"scout:");
+    try expect_absent(first.text, "result_id: ");
+    const args = try arena.print("{{\"recall\":{f}}}", .{std.json.fmt(id, .{})});
+    const live = try sender.scout.call(arena, args, false);
+    try testing.expect(!live.failed);
+    try expect_absent(live.text, "Expired");
+
+    var aged = false;
+    for (&sender.store.slots) |*slot| {
+        if (!slot.used) continue;
+        if (!std.mem.eql(u8, slot.record.short, id)) continue;
+        slot.record.at_ms -= 16 * 60 * 1000;
+        aged = true;
+        break;
+    }
+    try testing.expect(aged);
+    const rerun = "rerun for live ones: " ++
+        "tools.scout{path=\"src\",queries={{id=\"s\",op=\"symbols\",symbol=\"alpha\"}}}";
+    const old = try sender.scout.call(arena, args, false);
+    try testing.expect(!old.failed);
+    try expect_contains(old.text, "Expired: ");
+    try expect_contains(old.text, rerun);
+
+    const handoff = @import("../workers/start_scout.zig");
+    const selection = try arena.print("[{{\"clone\":{f}}}]", .{std.json.fmt(id, .{})});
+    const seeds = try decode_packet(arena, selection);
+    const seed = try handoff.prepare(
+        arena,
+        .{ .scout = &sender.scout, .gate = .none },
+        seeds,
+        null,
+    );
+    try testing.expect(!seed.failed);
+    var worker: Fixture = undefined;
+    worker.init(&files);
+    defer worker.deinit();
+    worker.store.tag = "cd".*;
+    worker.scout.session = "worker";
+    const result = try handoff.receive(
+        arena,
+        .{ .scout = &worker.scout, .gate = .none },
+        seed.text,
+    );
+    try expect_contains(result, "clone of parent");
+    try expect_contains(result, "Expired: ");
+    try expect_contains(result, rerun);
 }
 
 test "scout tool: recall checks access beyond the hash limit" {

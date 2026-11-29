@@ -10568,6 +10568,31 @@ test "runner process: plan_create, decision, step_done and decide meet the polic
     }
 }
 
+// reference: src/agent_core/lua_owner_test.odin:123
+test "ledger Lua owner: only the worker timer wait ends the turn" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_lua_wait", .agent = .worker });
+    defer rig.deinit();
+    const worker = try rig.run("return tools.wait{[\"for\"]=\"timer\",seconds=5}");
+    errdefer std.debug.print("worker wait:\n{s}\n", .{worker.text});
+    try testing.expect(!worker.failed);
+    try testing.expect(std.mem.find(u8, worker.text, "Waiting") != null);
+    try testing.expect(rig.coordination.turn_wait() != null);
+    var supervisor_rig: CoordinationRig = undefined;
+    try supervisor_rig.init(.{ .id = "sup:s1", .agent = .worker });
+    defer supervisor_rig.deinit();
+    supervisor_rig.coordination.coordinator.caller.role = .main;
+    const supervisor = try supervisor_rig.run(
+        "local m, t = tools.wait{[\"for\"]=\"timer\",seconds=1}; return tostring(m)",
+    );
+    errdefer std.debug.print("supervisor wait:\n{s}\n", .{supervisor.text});
+    try testing.expect(!supervisor.failed);
+    try testing.expect(std.mem.find(u8, supervisor.text, "nil") != null);
+    try testing.expect(supervisor_rig.coordination.turn_wait() == null);
+}
+
 test "runner process: a worker records a plan decision, reads prior answers and refuses a card" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

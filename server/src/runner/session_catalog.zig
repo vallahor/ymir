@@ -6289,6 +6289,267 @@ test "scout reference: normal codemode acceptance" {
     try reference_success(result, "scout-query-normal-acceptance");
 }
 
+// reference: src/agent_core/scout_host_test.odin:44
+test "ledger harness reference: scout admits a configured library root" {
+    var project: ReferenceProject = undefined;
+    try project.init(.read_only);
+    defer project.deinit();
+    try project.fixture.dir.createDirPath(testing.io, "lib/fmt");
+    try project.fixture.dir.writeFile(testing.io, .{
+        .sub_path = "lib/fmt/fmt.odin",
+        .data = "package fmt\n\nshout :: proc() {}\n",
+    });
+    try project.write("main.odin", "package main\n");
+    try project.write(".ymir/roots.json", "{\"roots\": {\"lib\": \"../lib\"}}");
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.session.scout.call(project.memory.allocator(),
+        \\{"path":"lib:","queries":[{"id":"s","op":"symbols","symbol":"shout"}]}
+    , false);
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(!result.failed);
+    try reference_contains(result.text, "lib:fmt/fmt.odin");
+}
+
+// reference: src/agent_core/scout_host_test.odin:14
+test "ledger harness reference: scout honors ignores in a checkout under home" {
+    var project: ReferenceProject = undefined;
+    try project.init(.read_only);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const home = try project.fixture.dir.realPathFileAlloc(testing.io, ".", arena);
+    var policy = try Policy.load(testing.allocator, &.{}, .{
+        .workspace = project.harness.context.root,
+        .project = project.harness.context.root,
+        .home = home,
+    });
+    policy.mode = .read_only;
+    project.gate.put(policy, false);
+    try project.write(".git/HEAD", "ref: refs/heads/main\n");
+    try project.write(".gitignore", "hidden.py\n");
+    try project.write("hidden.py", "def hidden(): pass\n");
+    try project.write("visible.py", "def visible(): pass\n");
+    try project.start();
+    defer project.session.deinit();
+    try testing.expect((try project.gate.scout_read_refusal(arena, home)).len > 0);
+    const result = try project.session.scout.call(arena,
+        \\{"mode":"tree","depth":2,"json":true}
+    , false);
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(!result.failed);
+    try reference_contains(result.text, "\"path\":\"visible.py\"");
+    try testing.expect(std.mem.find(u8, result.text, "\"path\":\"hidden.py\"") == null);
+    try testing.expect(std.mem.find(u8, result.text, "\"scan_partial\":true") == null);
+}
+
+// reference: src/agent_core/scout_watch_test.odin:126
+test "ledger harness reference: a refused watch refresh keeps the pending result" {
+    var project: ReferenceProject = undefined;
+    try project.init(.full);
+    defer project.deinit();
+    try project.start();
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const request = "{\"watch\":true}";
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, request, .{});
+    const key = (try scout_tool.Watches.key(arena, project.harness.context.root, value)) orelse
+        return error.MissingWatchKey;
+    const watches = &project.session.watches;
+    try watches.capture(key, request, false, "previous");
+    const gate: @import("agent.zig").Gate = .{ .check_fn = struct {
+        fn check(_: ?*anyopaque, _: @import("agent.zig").ToolCall) @import("agent.zig").GateResult {
+            return .{ .deny = "scout refused" };
+        }
+    }.check };
+    watches.folded();
+    const notices = try project.session.scout.refresh(arena, gate, &project.stop);
+    try testing.expectEqual(0, notices.len);
+    try testing.expectEqualStrings("previous", watches.items[0].body);
+    try testing.expect(watches.items[0].pending);
+}
+
+// reference: src/agent_core/scout_evidence_fold_test.odin:12
+test "ledger harness reference: a fold carries only shown scout evidence" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try write_scout_fixture(&project);
+    try project.start_with_session("scout-evidence-fold");
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const result = try project.run("scout-evidence",
+        \\text(tools.scout{path='src',queries={{id='o',op='occurrences',pattern='package'}}})
+    , false);
+    try testing.expect(!result.is_error);
+    const start = std.mem.find(u8, result.text, "Evidence ") orelse return error.MissingEvidence;
+    const id = std.mem.sliceTo(result.text[start + "Evidence ".len ..], ' ');
+    const Message = @import("../providers/types.zig").Message;
+    const fold_scout = @import("../agent/fold_scout.zig");
+    const store = &project.session.recalls;
+    var opts: fold_scout.Options = .{
+        .session = "scout-evidence-fold",
+        .root = project.harness.context.root,
+        .now_ms = project.session.scout.now_ms(),
+    };
+    const quiet: Message = .{ .role = .user, .blocks = &.{.{ .text = "no scout here" }} };
+    opts.run = &.{quiet};
+    try testing.expectEqualStrings("", try fold_scout.recovery(arena, store, opts));
+    opts.run = &.{.{ .role = .user, .blocks = &.{.{ .text = result.text }} }};
+    try testing.expectEqualStrings("", try fold_scout.recovery(arena, store, opts));
+    opts.run = &.{ quiet, .{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = "scout-evidence",
+        .parts = &.{.{ .text = result.text }},
+    } }} } };
+    const note = try fold_scout.recovery(arena, store, opts);
+    const line = try arena.print("the fold dropped scout context {s} (scope: src); " ++
+        "recall it with tools.scout{{recall=\"{s}\"}}", .{ id, id });
+    try reference_contains(note, line);
+    try testing.expectEqual(1, std.mem.count(u8, note, "Hint: "));
+    const run = opts.run;
+    opts.run = &.{};
+    opts.previous = note;
+    try reference_contains(try fold_scout.recovery(arena, store, opts), line);
+    opts.previous = "";
+    opts.run = run;
+    opts.session = "other";
+    const other = try fold_scout.recovery(arena, store, opts);
+    try testing.expect(std.mem.find(u8, other, "scout context") == null);
+}
+
+// reference: src/agent_core/worker_scout_stop_test.odin:10
+test "ledger harness reference: worker stop needs no source" {
+    var project: ReferenceProject = undefined;
+    try project.init(.read_only);
+    defer project.deinit();
+    try project.start();
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const watches = &project.session.watches;
+    const paths = "\"paths\":[\"missing-source\",\"missing-second\"]";
+    const start = "{" ++ paths ++ ",\"watch\":true}";
+    const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, start, .{});
+    const key = (try scout_tool.Watches.key(arena, project.harness.context.root, request)) orelse
+        return error.MissingWatchKey;
+    try watches.capture(key, start, false, "retained local data");
+    const worker = @import("../workers/start_scout.zig");
+    const Agent = @import("agent.zig");
+    const refusal: Agent.Gate = .{ .check_fn = struct {
+        fn check(_: ?*anyopaque, _: Agent.ToolCall) Agent.GateResult {
+            return .{ .deny = "scout refused" };
+        }
+    }.check };
+    const stop = "[{\"recipe\":{" ++ paths ++ ",\"watch\":false}}]";
+    const refused: worker.Context = .{ .scout = &project.session.scout, .gate = refusal };
+    _ = try worker.receive_bounded(arena, refused, stop, "", 0);
+    try testing.expectEqual(1, watches.count);
+    const notice = try worker.receive_bounded(arena, .{
+        .scout = &project.session.scout,
+        .gate = project.gate.agent_gate(),
+    }, stop, "", 0);
+    try testing.expectEqual(0, watches.count);
+    try reference_contains(notice, "scout watch stopped");
+    try testing.expectEqual(0, project.session.servers.count());
+}
+
+// reference: src/agent_core/scout_evidence_fold_test.odin:52
+test "ledger harness reference: a fold keeps scout evidence still shown by a clone" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try write_scout_fixture(&project);
+    const session = "scout-evidence-fold-clone";
+    try project.start_with_session(session);
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const result = try project.run("scout-evidence",
+        \\text(tools.scout{path='src',queries={{id='o',op='occurrences',pattern='package'}}})
+    , false);
+    try testing.expect(!result.is_error);
+    const prefix = "Evidence ";
+    const start = std.mem.find(u8, result.text, prefix) orelse return error.MissingEvidence;
+    const id = std.mem.sliceTo(result.text[start + prefix.len ..], ' ');
+    const worker = @import("../workers/start_scout.zig");
+    const context: worker.Context = .{ .scout = &project.session.scout, .gate = .none };
+    const bytes = try std.json.Stringify.valueAlloc(arena, .{.{ .clone = id }}, .{});
+    const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+    const seed = try worker.prepare(arena, context, request, null);
+    try testing.expect(!seed.failed);
+    const cloned = try worker.receive(arena, context, seed.text);
+    const cloned_start = std.mem.find(u8, cloned, prefix) orelse return error.MissingEvidence;
+    const cloned_id = std.mem.sliceTo(cloned[cloned_start + prefix.len ..], ' ');
+    const shown: types.Message = .{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = "scout-evidence",
+        .parts = &.{.{ .text = result.text }},
+    } }} };
+    const notice: types.Message = .{ .role = .user, .blocks = &.{.{ .text = cloned }} };
+    const fold_scout = @import("../agent/fold_scout.zig");
+    var opts: fold_scout.Options = .{
+        .session = session,
+        .root = project.harness.context.root,
+        .now_ms = project.session.scout.now_ms(),
+        .run = &.{notice},
+        .is_notice = struct {
+            fn check(_: types.Message, _: usize) bool {
+                return true;
+            }
+        }.check,
+    };
+    const store = &project.session.recalls;
+    const note = try fold_scout.recovery(arena, store, opts);
+    try reference_contains(note, try arena.print("scout context {s} ", .{cloned_id}));
+    opts.run = &.{shown};
+    opts.kept = &.{ notice, shown };
+    try testing.expectEqualStrings("", try fold_scout.recovery(arena, store, opts));
+    opts.run = &.{};
+    opts.previous = note;
+    opts.kept = &.{notice};
+    try testing.expectEqualStrings("", try fold_scout.recovery(arena, store, opts));
+}
+
+// reference: src/agent_core/scout_lsp_test.odin:54
+test "ledger harness reference: installed OLS confirms a source reference through codemode" {
+    const io = testing.io;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const lookup = try std.process.run(arena, io, .{
+        .argv = &.{ "/bin/sh", "-c", "command -v ols" },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(3), .clock = .awake }) },
+    });
+    if (!lookup.term.success()) return error.SkipZigTest;
+    const ols = std.mem.trim(u8, lookup.stdout, " \t\r\n");
+    if (!std.fs.path.isAbsolute(ols)) return error.SkipZigTest;
+    try project.write("input.odin", "package fixture\nNoise_A :: 1\nNoise_B :: 2\n" ++
+        "Noise_C :: 3\nNoise_D :: 4\nNoise_E :: 5\n" ++
+        "Scout_Fact :: proc() -> int { return 11 }\n" ++
+        "Use_Fact :: proc() -> int { return Scout_Fact() }\n");
+    try project.write(".ymir/checks.json", try std.json.Stringify.valueAlloc(arena, .{
+        .servers = .{.{ .id = "ols", .enabled = true, .include = .{"*.odin"}, .command = .{ols} }},
+    }, .{}));
+    try project.start();
+    defer project.session.deinit();
+    const result = try project.run("scout-real",
+        \\local warm = tools.lsp{action="symbols",path="input.odin"}
+        \\local r = tools.scout({path=".",queries={
+        \\ {id="symbol",op="symbols",path="input.odin",symbol="Scout_Fact"},
+        \\ {id="refs",op="references",from="symbol"}
+        \\}},{structured=true})
+        \\local refs=r.queries[2]
+        \\assert(refs.status=="confirmed",json.encode(r))
+        \\assert(not refs.partial,json.encode(r))
+        \\local found=false
+        \\for _,group in ipairs(refs.groups) do
+        \\ for _,span in ipairs(group.ranges) do if span.first==8 then found=true end end
+        \\end
+        \\assert(found,"missing actual reference: "..json.encode(r))
+        \\text("real OLS confirmed declarations and references via agent codemode scout")
+    , false);
+    try reference_success(result, "real OLS confirmed");
+}
+
 const ReferenceFixtureError = Allocator.Error || Io.Dir.WriteFileError || Io.Dir.CreateDirPathError;
 
 fn write_scout_fixture(project: *ReferenceProject) ReferenceFixtureError!void {
@@ -6657,6 +6918,129 @@ test "ledger tools: default revert without a revert bit" {
     try testing.expectEqualStrings("one\n", try project.read("a.txt"));
     const without = outcome_pieces.DEFAULT.differenceWith(.initOne(.composite));
     try testing.expect(!outcome_pieces.revert_on(without));
+}
+
+fn ledger_lua_coordination(
+    project: *ReferenceProject,
+    coordination: *Coordination,
+    role: @import("../workers/tools.zig").Role,
+    id: []const u8,
+    session: []const u8,
+) !void {
+    const arena = project.memory.allocator();
+    const root = project.harness.context.root;
+    try coordination.open(testing.allocator, testing.io, project.clock.clock(), .{
+        .project_db = try arena.printSentinel("{s}/project.db", .{root}, 0),
+        .planner_db = try arena.printSentinel("{s}/planner.db", .{root}, 0),
+        .ymir_db = try arena.printSentinel("{s}/ymir.db", .{root}, 0),
+        .caller = .{ .id = id, .session = session, .cwd = root, .role = role },
+    });
+}
+
+// reference: src/agent_core/lua_owner_test.odin:147
+test "ledger Lua owner: decisions returns the direct call text" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    var coordination: Coordination = undefined;
+    try ledger_lua_coordination(&project, &coordination, .main, "sup:s1", "s1");
+    defer coordination.deinit();
+    try project.start_with(.{ .session = "s1" }, null, &coordination);
+    defer project.session.deinit();
+    const arena = project.memory.allocator();
+    const want = try coordination.coordinator.call(arena, .decisions, "{\"query\":\"db\"}");
+    try testing.expect(!want.failed);
+    const script = "return tools.decisions{query=\"db\"}";
+    // Compare the script's result without the agent's workspace trace footer.
+    const got = try codemode_module.run(
+        testing.allocator,
+        arena,
+        project.session.codemode.catalog,
+        script,
+        .{ .stop = &project.stop, .coordination = coordination.helpers() },
+    );
+    try testing.expect(!got.failed);
+    try testing.expectEqualStrings(want.text, got.text);
+}
+
+const ledger_ask_script = "return tools.ask_user{questions={{question=\"Which db?\"," ++
+    "options={{label=\"SQLite\",recommended=true},{label=\"Postgres\"}}}}}";
+
+const LedgerAsk = struct {
+    const Mode = enum { immediate, delayed, stop };
+
+    fn run_script(
+        session: *SessionCatalog,
+        arena: Allocator,
+        stop: *std.atomic.Value(bool),
+        done: *Io.Event,
+    ) Allocator.Error!catalog_module.Result {
+        defer done.set(testing.io);
+        return codemode_module.run(testing.allocator, arena, session.codemode.catalog, ledger_ask_script, .{
+            .stop = stop,
+            .io = testing.io,
+            .timeout_ms = 3000,
+            .coordination = session.codemode.coordination,
+        });
+    }
+
+    fn run(mode: Mode) !void {
+        const io = testing.io;
+        var project: ReferenceProject = undefined;
+        try project.init(.auto);
+        defer project.deinit();
+        var coordination: Coordination = undefined;
+        try ledger_lua_coordination(&project, &coordination, .main, "sup:s1", "s1");
+        defer coordination.deinit();
+        var card: ask_card.Card = .init(testing.allocator, io);
+        defer card.deinit();
+        coordination.ask_card = &card;
+        try project.start_with(.{ .session = "s1" }, null, &coordination);
+        defer project.session.deinit();
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = project.memory.allocator();
+        var done: Io.Event = .unset;
+        var job = try io.concurrent(run_script, .{
+            &project.session, memory.allocator(), &project.stop, &done,
+        });
+        defer _ = job.cancel(io) catch |err| std.log.debug("ask script: {t}", .{err});
+        defer project.stop.store(true, .release);
+        const publish_wait_ms_max = 30_000;
+        const posted = for (0..publish_wait_ms_max) |_| {
+            if (try card.take_posted(arena)) |posted| break posted;
+            if (done.isSet()) break null;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        } else null;
+        try testing.expect(posted != null);
+        if (mode == .stop) {
+            project.stop.store(true, .release);
+            try done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+        } else {
+            if (mode == .delayed) try io.sleep(.fromMilliseconds(3500), .awake);
+            try card.resolve("{\"answers\":[{\"picked\":[0]}]}");
+        }
+        const result = try job.await(io);
+        errdefer std.debug.print("ask script output:\n{s}\n", .{result.text});
+        if (mode == .stop) {
+            try testing.expect(std.mem.find(u8, result.text, "The user answered:") == null);
+        } else {
+            try testing.expect(!result.failed);
+            try testing.expect(std.mem.find(u8, result.text, "The user answered:") != null);
+            try testing.expect(std.mem.find(u8, result.text, "SQLite") != null);
+        }
+    }
+};
+
+// reference: src/agent_core/lua_owner_test.odin:159
+test "ledger Lua owner: ask answers before and after the script deadline" {
+    try LedgerAsk.run(.immediate);
+    try LedgerAsk.run(.delayed);
+}
+
+// reference: src/agent_core/lua_owner_test.odin:182
+test "ledger Lua owner: stop ends an open ask without an answer" {
+    try LedgerAsk.run(.stop);
 }
 
 fn ledger_schema(schemas: []const types.ToolSchema, name: []const u8) !types.ToolSchema {

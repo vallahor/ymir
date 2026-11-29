@@ -842,7 +842,7 @@ pub fn long_slip(s: []const u8, body: usize, n: usize) ?Span {
 }
 
 /// The hint for an unfinished long string: the line and the closer to write; "": none found.
-fn long_hint(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
+pub fn long_hint(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
     const open = try long_unfinished(arena, code) orelse return "";
     if (open.comment) return "";
     const eq = try equals(arena, open.level);

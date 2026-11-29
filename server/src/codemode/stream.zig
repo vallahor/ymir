@@ -26,7 +26,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Parser = @import("../lua/parser.zig");
 const Lexer = @import("../lua/lexer.zig");
-const prerun_module = @import("../policy/prerun.zig");
+const prefetch_module = @import("prefetch.zig");
 const catalog_module = @import("catalog.zig");
 const codemode = @import("codemode.zig");
 const trace_module = @import("trace.zig");
@@ -95,7 +95,7 @@ pub const PREFETCH_MAX: u32 = 32;
 /// Prefix parses per call at most: past it the rest of the script waits for the end.
 pub const PARSES_MAX: u32 = 64;
 /// A script past this many bytes starts nothing more early (the parse of each prefix grows).
-pub const PREFETCH_SOURCE_MAX: u32 = 64 << 10;
+pub const PREFETCH_SOURCE_MAX: u32 = prefetch_module.SOURCE_BYTES_MAX;
 /// The longest key text the decoder reads.
 const KEY_MAX: u32 = 16;
 /// The longest escape: a surrogate pair, `\uD83D\uDE00`.
@@ -797,7 +797,7 @@ pub fn feed(stream: *Stream, delta: []const u8) Allocator.Error!void {
         return;
     }
     if (stream.code.items.len == before) return;
-    try stream.prefetch();
+    try stream.prefetch(before);
 }
 
 /// `on` mode: publish complete lines from incomplete arguments. The closing delta waits
@@ -828,10 +828,13 @@ fn feed_run(stream: *Stream, delta: []const u8) Allocator.Error!void {
     stream.changed.broadcast(io);
 }
 
-/// Starts the literal reads of the script up to its last line end.
-fn prefetch(stream: *Stream) Allocator.Error!void {
+/// Starts literal reads up to the latest complete line, if this delta added one.
+fn prefetch(stream: *Stream, before: usize) Allocator.Error!void {
     if (stream.parses >= PARSES_MAX or stream.prefetched.items.len >= PREFETCH_MAX) return;
-    const end = std.mem.findScalarLast(u8, stream.code.items, '\n') orelse return;
+    if (before > PREFETCH_SOURCE_MAX) return;
+    const delta = stream.code.items[before..];
+    const line_end = std.mem.findScalarLast(u8, delta, '\n') orelse return;
+    const end = before + line_end;
     if (end <= stream.parsed_len or end > PREFETCH_SOURCE_MAX) return;
     stream.parsed_len = @intCast(end);
     stream.parses += 1;
@@ -840,25 +843,22 @@ fn prefetch(stream: *Stream) Allocator.Error!void {
 
 /// Parses `prefix`; when it parses, starts its literal read calls not started yet.
 fn start_reads(stream: *Stream, prefix: []const u8) Allocator.Error!void {
+    if (prefix.len > PREFETCH_SOURCE_MAX) return;
     var parser: Parser = undefined;
     parser.init(stream.gpa);
     defer parser.deinit();
     // A prefix that ends inside a statement or a block does not parse: it waits for more.
-    if (!try parser.parse(prefix, .{})) return;
+    if (!try parser.parse(prefix, .{ .preserve_expressions = true })) return;
     var scratch: std.heap.ArenaAllocator = .init(stream.gpa);
     defer scratch.deinit();
-    const calls = try prerun_module.literal_calls(scratch.allocator(), &parser.ast);
+    const calls = try prefetch_module.sites(scratch.allocator(), &parser.ast, stream.catalog);
     const arena = stream.memory.allocator();
     for (calls) |call| {
-        if (!call.native) continue;
         if (stream.prefetched.items.len >= PREFETCH_MAX) return;
-        const tool = stream.catalog.find(call.name) orelse continue;
-        if (tool.effect != .read or tool.nested_refusal != null) continue;
-        if (!try prefetch_fields(scratch.allocator(), tool, call.args)) continue;
-        if (stream.started(call.name, call.args)) continue;
-        if (!stream.config.gate.allows_early(.{ .id = "", .name = call.name, .args = call.args }))
+        const name = @tagName(call.tool);
+        if (stream.started(name, call.args)) continue;
+        if (!stream.config.gate.allows_early(.{ .id = "", .name = name, .args = call.args }))
             continue;
-        const name = try arena.dupe(u8, tool.name);
         const args = try arena.dupe(u8, call.args);
         try stream.prefetched.ensureUnusedCapacity(arena, 1);
         const id = stream.catalog.start(name, args, true, &stream.stop) catch |e| switch (e) {
@@ -867,29 +867,6 @@ fn start_reads(stream: *Stream, prefix: []const u8) Allocator.Error!void {
         };
         stream.prefetched.appendAssumeCapacity(.{ .name = name, .args_json = args, .id = id });
     }
-}
-
-/// Do not start a call that needs field repair. The normal call will check it when it runs.
-fn prefetch_fields(
-    arena: Allocator,
-    tool: catalog_module.Tool,
-    args: []const u8,
-) Allocator.Error!bool {
-    if (!tool.strict) return true;
-    const schema = try helpers.schema_fields(arena, tool.schema_json) orelse return false;
-    const parsed = @import("host_json.zig").parse(arena, args) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    if (parsed != .object) return false;
-    for (parsed.object.keys()) |key| {
-        if (!schema.properties.contains(key)) return false;
-    }
-    for (schema.required) |key| {
-        const field = parsed.object.get(key) orelse return false;
-        if (field == .null) return false;
-    }
-    return true;
 }
 
 fn started(stream: *const Stream, name: []const u8, args: []const u8) bool {
@@ -912,10 +889,10 @@ test "reference contract: parse the prefetch workload" {
     const start = std.Io.Timestamp.now(testing.io, .awake);
     var count: usize = 0;
     for (0..rounds) |_| {
-        try testing.expect(try parser.parse(source, .{}));
+        try testing.expect(try parser.parse(source, .{ .preserve_expressions = true }));
         var memory: std.heap.ArenaAllocator = .init(gpa);
         defer memory.deinit();
-        count += (try prerun_module.literal_calls(memory.allocator(), &parser.ast)).len;
+        count += (try prefetch_module.sites(memory.allocator(), &parser.ast, null)).len;
     }
     const elapsed = start.durationTo(std.Io.Timestamp.now(testing.io, .awake));
     try @import("../metric.zig").line(
@@ -1028,5 +1005,62 @@ test "reference contract: prefetch schema misses" {
         try stream.start_reads(source);
         errdefer std.debug.print("prefetched from {s}: {any}\n", .{ source, stream.reads() });
         try testing.expectEqual(0, fixture.starts);
+    }
+}
+
+// reference: src/codemode/prefetch_test.odin:8
+test "ledger prefetch: literal reads before the edit have canonical arguments" {
+    const source =
+        "local x = \"a\"\n-- tools.edit{path=\"in a comment\"}\n" ++
+        "local s = \"tools.bash{}\"\n" ++
+        "text(tools.read{path = \"src/a.odin\", offset = 10, limit = -1})\n" ++
+        "local h = async.grep({pattern = [=[a\\.b]=], path = 'src', " ++
+        "[\"in\"] = {\"x\", 'y'}, ignoreCase = true})\n" ++
+        \\tools.read{path = x}
+        \\tools.read({path = "q"}, {structured = true})
+        \\read_all("b.txt")
+        \\outline "c.odin"
+        \\around{path = "d.odin", pattern = "p", max = 5}
+        \\git{}
+        \\git_data{log = 3}
+        \\tools.ls{path = "a" .. "b"}
+        \\tools.edit{path = "e"}
+        \\tools.read{path = "after"}
+        ;
+    const tools = [_]catalog_module.Tool{
+        .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read },
+        .{ .name = "grep", .description = "", .schema_json = "{}", .effect = .read },
+        .{ .name = "git_state", .description = "", .schema_json = "{}", .effect = .read },
+        .{ .name = "ls", .description = "", .schema_json = "{}", .effect = .read },
+        .{ .name = "edit", .description = "", .schema_json = "{}", .effect = .write },
+    };
+    var fixture: PrefetchFixture = .{ .tools = &tools };
+    const stream = try Stream.create(testing.allocator, testing.io, fixture.catalog(), .{
+        .mode = .reads,
+    });
+    defer stream.destroy();
+    try stream.start_reads(source);
+    const want = [_][]const u8{
+        "read {\"limit\":-1,\"offset\":10,\"path\":\"src/a.odin\"}",
+        "grep {\"ignoreCase\":true,\"in\":[\"x\",\"y\"],\"path\":\"src\",\"pattern\":\"a\\\\.b\"}",
+        "read {\"path\":\"a\"}",
+        "read {\"path\":\"q\",\"raw\":true}",
+        "read {\"byte\":0,\"bytes\":true,\"path\":\"b.txt\",\"whole\":true}",
+        "read {\"outline\":true,\"path\":\"c.odin\"}",
+        "grep {\"expand\":\"none\",\"limit\":5,\"list\":true," ++
+            "\"path\":\"d.odin\",\"pattern\":\"p\"}",
+        "git_state {}",
+        "git_state {\"log\":3}",
+        "ls {\"path\":\"ab\"}",
+    };
+    const calls = stream.reads();
+    errdefer std.debug.print("prefetch calls: {any}\n", .{calls});
+    try testing.expectEqual(want.len, calls.len);
+    for (want, calls) |expected, got| {
+        var buffer: [256]u8 = undefined;
+        try testing.expectEqualStrings(
+            expected,
+            try std.mem.print(&buffer, "{s} {s}", .{ got.name, got.args_json }),
+        );
     }
 }

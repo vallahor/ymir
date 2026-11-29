@@ -301,17 +301,15 @@ test "nesting and variable limits match the VM" {
     }
 }
 
-// The one Lua 5.5 rule (manual 5.5 section 3.3.5): for-loop control variables are read-only.
-test "loop variables are read-only" {
+// Keep numeric loop variables read-only. Generic loop variables follow Lua 5.4 section 3.3.5.
+// reference: src/lua_parse/lua_parse_test.odin:122
+test "numeric loop variables are read-only" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{
             "for i = 1, 3 do i = 2 end",
             "[string \"codemode\"]:1: attempt to assign to const variable 'i'",
         },
-        .{
-            "for k, v in pairs(t) do\n  v = 1\nend",
-            "[string \"codemode\"]:2: attempt to assign to const variable 'v'",
-        },
+        .{ "for k, v in pairs(t) do\n  v = 1\nend", "" },
         .{
             "for i = 1, 2 do x, i = 1, 2 end",
             "[string \"codemode\"]:1: attempt to assign to const variable 'i'",

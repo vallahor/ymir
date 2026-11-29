@@ -145,7 +145,8 @@ e,kinds={\"code\"}},{insert=\"#include <new.h>\",after=\"^[#]include \",last=tru
  string.format. No io, os, require or setmetatable. Also string.lines(s), json.encode,
  store(key,value), load(key).\n  Lua, not JS/Python/Go: not x, a ~= b, if c then ... elseif d then
  ... end, for _,v in ipairs(t) do ... end, for l in string.lines(s) do (one value per line), x = x
- + 1 (no +=), #t is a length, .. joins text (tostring(v) for a boolean or nil), nil (no null), no
+ + 1 (no +=), #t is a length, .. joins text (+ is only for numbers;
+ tostring(v) for a boolean or nil), nil (no null), no
  continue (goto next ... ::next::), local a, b = f(). A field of a result goes inside the call:
  text(f(x).text), never text(f(x)).text.\nHelpers (\"-> a, b\": several values, not a table):
  pick, read_lines, around, outline, region, refs, where, check, claim, git, git_data, search,

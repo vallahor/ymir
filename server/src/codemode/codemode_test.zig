@@ -642,6 +642,23 @@ test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool
     }
 }
 
+test "codemode: addition of text suggests concatenation" {
+    // no reference test: git grep -n -F 'attempt to add a ' a0301b53d -- '*test*'
+    // lua-causes.md:482 (census-zig.tsv:61):  --summary all > '+''
+    const source = "return ' --summary all > '+''";
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(source, r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(
+        "[script error]\n[string \"codemode\"]:1: attempt to add a 'string' with a 'string'; " ++
+            "use .. to join text\n>    1 | " ++ source,
+        r.result.text,
+    );
+    try r.go("return (2 + 3) .. ('x' .. 'y')", r.opts());
+    try testing.expectEqualStrings("5xy", r.result.text);
+}
+
 test "codemode: a script error and a syntax error quote their line" {
     var r: Run = .init();
     defer r.deinit();
@@ -1372,7 +1389,75 @@ test "codemode: a refused nested test runner never reaches its handler" {
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
-test "codemode: the options table takes structured=boolean only" {
+test "codemode: a string literal can receive a method call" {
+    // no reference test: git grep -n -F "]=]:gsub" a0301b53d -- '*test*'
+    // lua-causes.md:154 (census-zig.tsv:1183): ]=]:gsub('\\n','\n')
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local v, count = [=[X\nY]=]:gsub('\\n','\n')
+        \\return v .. ' ' .. "%s=%d":format('count', count)
+    , r.opts());
+    try testing.expectEqualStrings("X\nY count=1", r.result.text);
+
+    try r.go("local t = {}; [[x]]:gsub('x', function(s) t[1]=s end); return t[1]", r.opts());
+    try testing.expectEqualStrings("x", r.result.text);
+}
+
+test "codemode: a generic for variable is a local of each iteration" {
+    // no reference test: git grep -n -F 'l = l:gsub' a0301b53d -- '*test*'
+    // lua-causes.md:89 (census-odin-bench.tsv:10):
+    // l = l:gsub("^%s+",""):gsub("%s+$","")
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local out = {}
+        \\for l in string.lines(" a \n  b ") do
+        \\    l = l:gsub("^%s+",""):gsub("%s+$","")
+        \\    out[#out+1] = function() return l end
+        \\end
+        \\return out[1]() .. out[2]()
+    , r.opts());
+    try testing.expectEqualStrings("ab", r.result.text);
+
+    // Writes to the visible first variable must not change the iterator's control value.
+    try r.go("local n = 0; for i, v in ipairs({'a', 'b'}) do " ++
+        "n = n + i; i = 100; v = '' end; return n", r.opts());
+    try testing.expectEqualStrings("3", r.result.text);
+}
+
+test "codemode: expect in the result options uses the call outcome" {
+    // no reference test: git grep -n -F "expect is not a field" a0301b53d -- '*test*'
+    // lua-causes.md:895 (census-zig.tsv:1240):
+    // tools.bash({job='b1',wait=1200},{structured=true,expect='any'})
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.bash({job='b1',wait=1200},{structured=true,expect='any'})", r.opts());
+    try testing.expectEqualStrings("(no output)", r.result.text);
+    try testing.expectEqualStrings("bash {\"job\":\"b1\",\"wait\":1200}", r.fake.calls.items[0]);
+
+    try r.go("print(tools.bash({fail=true}, {expect='any'}))", r.opts());
+    try testing.expectEqualStrings("bash {\"fail\":true}", r.result.text);
+    try r.go("print(tools.bash({fail=true, expect='fail'}, {expect='fail'}))", r.opts());
+    try testing.expectEqualStrings("bash {\"fail\":true}", r.result.text);
+
+    const conflict = "expect=\"ok\" in the argument table conflicts with expect=\"any\" " ++
+        "in the result options table";
+    try r.go("tools.bash({expect='ok'}, {expect='any'})", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(
+        "[script error]\n[string \"codemode\"]:1:1: tools.bash: " ++ conflict ++
+            "\nno code ran: the argument check before the run found 1 problem",
+        r.result.text,
+    );
+    try r.go("local a = {expect='ok'}; tools.bash(a, {expect='any'})", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, conflict) != null);
+    try testing.expectEqual(3, r.fake.calls.items.len);
+}
+
+// reference: src/native_eval/cm_lua_test.odin:840
+test "codemode: the options table refuses other fields" {
     var r: Run = .init();
     defer r.deinit();
     const pre = "[script error]\n[string \"codemode\"]:1:1: tools.read: options must be " ++
@@ -1380,7 +1465,7 @@ test "codemode: the options table takes structured=boolean only" {
     const ran_none = "\nno code ran: the argument check before the run found 1 problem";
     const refused = [_]struct { source: []const u8, text: []const u8 }{
         .{
-            .source = "tools.read({path='a'}, {expect='any'})",
+            .source = "tools.read({path='a'}, {expect=true})",
             .text = pre ++ "; expect is not a field of tools.read" ++ ran_none,
         },
         .{
@@ -1399,7 +1484,7 @@ test "codemode: the options table takes structured=boolean only" {
         },
         // A value known only at run time: the call refuses it.
         .{
-            .source = "local o = {expect='any'}\ntools.read({path='a'}, o)",
+            .source = "local o = {expect=true}\ntools.read({path='a'}, o)",
             .text = "[script error]\noptions must be {structured=boolean}; expect is not a " ++
                 "field of tools.read",
         },
@@ -2200,7 +2285,8 @@ test "codemode: edit_files names what its paths are when they are not a list of 
     }
 }
 
-test "codemode stream: reads start while the arguments stream; effects wait; a read after a write runs again" {
+// no reference test: git grep -n -E 'stream.*prefetch|prefetch.*stream' a0301b53d -- src
+test "codemode stream prefetch: a write stops later reads from starting early" {
     var r: Run = .init();
     defer r.deinit();
     var tool: AgentTool = .{
@@ -2211,9 +2297,9 @@ test "codemode stream: reads start while the arguments stream; effects wait; a r
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args =
-        \\{"code":"local a = tools.read{path=\"a.txt\"}\ntools.write{path=\"b.txt\", content=\"x\"}\nlocal c = tools.read{path=\"c.txt\"}\nprint(a)\nprint(c)\n"}
-    ;
+    const args = "{\"code\":\"local a = tools.read{path=\\\"a.txt\\\"}\\n" ++
+        "tools.write{path=\\\"a.txt\\\", content=\\\"x\\\"}\\n" ++
+        "local c = tools.read{path=\\\"a.txt\\\", limit=2}\\nprint(a)\\nprint(c)\\n\"}";
     var index: usize = 0;
     while (index < args.len) : (index += 4) {
         _ = tools.stream(
@@ -2224,10 +2310,9 @@ test "codemode stream: reads start while the arguments stream; effects wait; a r
             },
         );
     }
-    // Both literal reads started early; the write waits for the run.
-    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    // The first read starts early. The write and the next read wait for the run.
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expectEqualStrings("read {\"path\":\"a.txt\"}", r.fake.calls.items[0]);
-    try testing.expectEqualStrings("read {\"path\":\"c.txt\"}", r.fake.calls.items[1]);
     const result = tools.run(
         r.arena.allocator(),
         .{ .id = "s1", .name = "codemode", .args_json = args },
@@ -2235,16 +2320,16 @@ test "codemode stream: reads start while the arguments stream; effects wait; a r
     );
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings(
-        "read {\"path\":\"a.txt\"}\nread {\"path\":\"c.txt\"}",
+        "read {\"path\":\"a.txt\"}\nread {\"limit\":2,\"path\":\"a.txt\"}",
         result.text,
     );
-    // The first read came from the stream; the write ran; the read after the write ran again.
-    try testing.expectEqual(@as(usize, 4), r.fake.calls.items.len);
+    // The first read came from the stream; the write and second read ran in order.
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
     try testing.expectEqualStrings(
-        "write {\"content\":\"x\",\"path\":\"b.txt\"}",
-        r.fake.calls.items[2],
+        "write {\"content\":\"x\",\"path\":\"a.txt\"}",
+        r.fake.calls.items[1],
     );
-    try testing.expectEqualStrings("read {\"path\":\"c.txt\"}", r.fake.calls.items[3]);
+    try testing.expectEqualStrings("read {\"limit\":2,\"path\":\"a.txt\"}", r.fake.calls.items[2]);
 }
 
 test "codemode stream: a script that does not parse at its end names the reads that ran early" {
@@ -2925,6 +3010,105 @@ test "codemode stream on: a local function before a syntax error ran no code" {
             ">    4 | local a, b, c = pcall(search, {in = \"x\"})",
         result.text,
     );
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
+test "codemode: a mismatched delimiter names the opener" {
+    // The old headline is also pinned by src/native_eval/cm_lua_test.odin:344.
+    // no reference test: git grep -n -F 'ls "..Q}})' a0301b53d -- '*test*'
+    // lua-causes.md:63 (census-zig.tsv:758): ls "..Q}})
+    // lua-causes.md:73 (census-zig.tsv:41): ... SSH agent socket" {]=]});
+    const cases = [_]struct { source: []const u8, headline: []const u8, hint: []const u8 }{
+        .{
+            .source = "local Q='-a'\ntools.bash({command=\"ls \"..Q}})",
+            .headline = ":2: ')' expected near '}'",
+            .hint = "the '(' opened at line 2 is still open at '}' (expected ')')",
+        },
+        .{
+            .source = "tools.edit(\n{newText=[=[test \"sandbox denies the runner's SSH " ++
+                "agent socket\" {]=],);",
+            .headline = ":2: unexpected symbol near ')'",
+            .hint = "the '{' opened at line 2 is still open at ')' (expected '}')",
+        },
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    for (cases) |case| {
+        try r.go(case.source, r.opts());
+        errdefer std.debug.print("{s}\n", .{r.result.text});
+        try testing.expect(r.result.failed);
+        try testing.expect(std.mem.find(u8, r.result.text, case.headline) != null);
+        const hint = try r.arena.allocator().print("\nhint: {s}\n", .{case.hint});
+        try testing.expect(std.mem.find(u8, r.result.text, hint) != null);
+    }
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
+test "codemode: long literal hint gives the closer after a streamed effect" {
+    // The reference has whole-run cases at src/native_eval/cm_lua_test.odin:352-365.
+    // no reference test: git grep -n -F 'the streamed run stopped' a0301b53d -- '*test*'
+    // lua-causes.md:116 (census-zig.tsv:93): newText=[=[test
+    // lua-causes.md:127 (census-zig.tsv:1324): df -m "$HOME"] =]
+    const cases = [_]struct { suffix: []const u8, hint: []const u8 }{
+        .{
+            .suffix = "tools.edit{newText=[=[test",
+            .hint = "line 2 opens a [=[ long string that no ]=] closes, so the code ends " ++
+                "inside it: end its text with ]=] (if the text holds ]=], use one more = " ++
+                "on both sides).",
+        },
+        .{
+            .suffix = "tools.bash{command=[=[df -m \"$HOME\"] =]",
+            .hint = "line 2: =] does not close the [=[ string of line 2: close it with ]=] " ++
+                "(the same number of = on both sides).",
+        },
+    };
+    for (cases) |case| {
+        var r: Run = .init();
+        defer r.deinit();
+        var tool: AgentTool = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .catalog = r.fake.catalog(),
+        };
+        defer tool.deinit();
+        const tools = tool.tools();
+        const code = try std.mem.concat(r.arena.allocator(), u8, &.{
+            "tools.write{path='b.txt', content='x'}\n", case.suffix,
+        });
+        const args = try std.json.Stringify.valueAlloc(r.arena.allocator(), .{ .code = code }, .{});
+        stream_in_pieces(tools, "long", args);
+        const result = tools.run(
+            r.arena.allocator(),
+            .{ .id = "long", .name = "codemode", .args_json = args },
+            &r.stop,
+        );
+        errdefer std.debug.print("{s}\n", .{result.text});
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.find(u8, result.text, "unfinished long string (starting at " ++
+            "line 2) near <eof>") != null);
+        const hint = try r.arena.allocator().print("\nhint: {s}\n", .{case.hint});
+        try testing.expect(std.mem.find(u8, result.text, hint) != null);
+        try testing.expectEqual(1, r.fake.calls.items.len);
+        try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
+    }
+}
+
+test "codemode: long literal hint names the early close that exposes an unfinished quote" {
+    // no reference test: git grep -n -F 'command=[[cd' a0301b53d -- '*test*'
+    // lua-causes.md:181 and :185 (census-zig.tsv:1910): command=[[cd
+    // [string "codemode"]:2: unfinished string near <eof>
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("text(tools.bash({command=[[cd\n]]'path]]}))", r.opts());
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "unfinished string near <eof>") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        r.result.text,
+        "\nhint: line 2: the [[ string of line 1 ends at the ]] on line 2, which its own " ++
+            "text holds: open and close it one level up, [=[ ... ]=]\n",
+    ) != null);
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
@@ -4630,6 +4814,7 @@ const SlowWaits = struct {
         _: helpers_module.Helper,
         args_json: []const u8,
         _: *const std.atomic.Value(bool),
+        _: ?i64,
     ) std.mem.Allocator.Error!Result {
         const slow: *SlowWaits = @ptrCast(@alignCast(context));
         _ = arena;
@@ -4644,6 +4829,7 @@ const SlowWaits = struct {
 };
 const helpers_module = @import("helpers.zig");
 
+// reference: testdata/native_eval/vm_golden.jsonl:35
 test "codemode case 35: the transcript page keeps its continuation flag and refuses a bad field" {
     // The source page is 65c4b63, vm_golden.jsonl:35, result 50. The public call takes last=1.
     const Page = struct {
@@ -4654,6 +4840,7 @@ test "codemode case 35: the transcript page keeps its continuation flag and refu
             helper: helpers_module.Helper,
             args: []const u8,
             _: *const std.atomic.Value(bool),
+            _: ?i64,
         ) std.mem.Allocator.Error!Result {
             const page: *@This() = @ptrCast(@alignCast(context));
             page.calls += 1;

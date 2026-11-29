@@ -100,7 +100,9 @@ pub const NodeKind = enum(u8) {
 pub const NodeFlags = packed struct(u8) {
     /// A constant the parser computed (lcode.c folding, or `..` of two string constants).
     folded: bool = false,
-    padding: u7 = 0,
+    /// An integer token outside the decimal i64 literal language.
+    non_decimal: bool = false,
+    padding: u6 = 0,
 };
 
 /// A node's fields as `full` gives them (0: the kind has no such field). Field use by kind (line:
@@ -299,7 +301,7 @@ pub const Attrib = enum(u8) {
     constant, // <const> kept in a slot
     close, // <close>
     compile_const, // <const> with a constant value: every use is the value (lparser.c RDKCTC)
-    loop, // a for-loop control variable: read-only (Lua 5.5 rule, Options.loop_const)
+    loop, // a numeric for-loop variable: read-only under Options.loop_const
 };
 
 pub const VarFlags = packed struct(u8) {
@@ -364,8 +366,10 @@ pub const Error = struct {
 
 pub const Options = struct {
     chunk: []const u8 = "codemode", // the chunk name as luaL_loadbuffer gets it
-    loop_const: bool = true, // reject assignments of for-loop control variables (Lua 5.5)
+    loop_const: bool = true, // reject assignments of numeric for-loop variables
     top_empty: bool = false, // keep top-level empty statements in the stream record
+    /// Keep parentheses, operators, and constant references for syntax-only analysis.
+    preserve_expressions: bool = false,
 };
 
 /// The parse of one chunk. Every list is allocated in the parse's arena.

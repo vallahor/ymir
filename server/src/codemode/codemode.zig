@@ -124,7 +124,7 @@ pub const OUTCOME_FIELDS = [_][]const u8{
     "results",
 };
 
-pub const Expect = enum { ok, fail, any };
+pub const Expect = catalog_module.Expect;
 
 /// The pre-run check: the refusal text for the literal calls of the parse ("": the script may
 /// run). The policy check of the agent lives behind it (policy/prerun.zig).
@@ -1834,12 +1834,20 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.stop,
     );
     try entry_helpers(ev, table);
-    // tools.wait and tools.read_mail route a call by its fields (lua_wait_any).
+    // Mail and run waits share the router. Only tools.wait can end a worker's turn.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
-    const wait_vals = try ev.arena.alloc(Value, 1);
-    wait_vals[0] = mail_wait;
-    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_vals;
-    try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait_any);
+    const wait_values = try ev.arena.dupe(Value, &.{ mail_wait, NIL });
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_values;
+    var wait = wait_any;
+    if (runner.options.coordination) |coordination| {
+        if (coordination.worker_wait) {
+            const turn_wait = value.raw_get_str(&ev.o, helper_tools, "wait");
+            wait = try lib.builtin(ev, "wait", lua_wait_any);
+            const worker_values = try ev.arena.dupe(Value, &.{ mail_wait, turn_wait });
+            ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait.u.func))] = worker_values;
+        }
+    }
+    try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait);
     try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
@@ -2242,7 +2250,9 @@ fn lua_wait_mail(ev: *Eval, args: []const Value, function: FuncId) LuaFailure![]
 /// global wait_workers{}; else the next mail through the wait helper without a trace row,
 /// because a mail wait changes no file. A number is the seconds; nil gives no fields.
 fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const mail_wait = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
+    const captures = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
+    const mail_wait = captures[0];
+    const turn_wait = captures[1];
     var given = lib.arg(args, 0);
     switch (given.kind) {
         .int, .float => {
@@ -2265,6 +2275,11 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     var ids = Field.get(ev, fields, "ids");
     if (!value.truthy(ids)) ids = Field.get(ev, fields, "id");
     if (!value.truthy(ids)) ids = Field.get(ev, fields, "run");
+    if (ids.kind == .nil and turn_wait.kind == .function) {
+        if (Field.get(ev, fields, "for").kind == .string) {
+            return eval.call_function(ev, turn_wait.u.func, &.{given});
+        }
+    }
     var seconds = Field.get(ev, fields, "seconds");
     if (!value.truthy(seconds)) seconds = Field.get(ev, fields, "timeout");
     const q = try value.new_table(&ev.o, ev.arena, 0, .none);
@@ -2701,9 +2716,10 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     if (runner.helper_call and options.kind == .table) {
         // A helper's own call: tools.NAME(args, {structured=true, expect="any"}).
         structured = value.truthy(value.raw_get_str(&ev.o, options.u.t, "structured"));
-        try read_expect(ev, tool.name, options.u.t, &form);
+        const expect_value = value.raw_get_str(&ev.o, options.u.t, "expect");
+        try read_expect(ev, tool.name, expect_value, &form);
     } else {
-        structured = try call_options(ev, tool.name, options, more);
+        structured = try call_options(ev, tool.name, options, more, &form);
     }
     // tools.NAME{{structured=true}}: the one list item is the options table.
     if (structured == null and options.kind == .nil and object_table(ev, fields) and
@@ -2791,10 +2807,15 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     return out;
 }
 
-/// The options of tools.NAME(args, options, more): structured=boolean is the one field; a
-/// non-nil `more` adds the keys `options` lacks, and both must then be tables. The structured
-/// value; null: not given.
-fn call_options(ev: *Eval, name: []const u8, options: Value, more: Value) LuaFailure!?bool {
+/// A non-nil `more` adds the keys `options` lacks, and both must then be tables.
+/// Returns the structured value, or null when not given.
+fn call_options(
+    ev: *Eval,
+    name: []const u8,
+    options: Value,
+    more: Value,
+    form: *CallForm,
+) LuaFailure!?bool {
     if (more.kind != .nil) {
         if (!object_table(ev, options) or !object_table(ev, more)) {
             return options_error(ev, name, "");
@@ -2812,13 +2833,18 @@ fn call_options(ev: *Eval, name: []const u8, options: Value, more: Value) LuaFai
             // A key of `more` that `options` has is the value of `options`.
             if (i == 1 and value.raw_get(&ev.o, options.u.t, next.k).kind != .nil) continue;
             const text = if (next.k.kind == .string) value.as_str(&ev.o, next.k) else "";
-            const is_structured = next.k.kind == .string and std.mem.eql(u8, text, "structured");
-            if (is_structured and next.v.kind == .bool) {
-                structured = next.v.u.b;
-                continue;
+            const field = std.meta.stringToEnum(catalog_module.ResultOption, text) orelse
+                return options_error(ev, name, text);
+            switch (field) {
+                .structured => {
+                    if (next.v.kind != .bool) return options_error(ev, name, "");
+                    structured = next.v.u.b;
+                },
+                .expect => {
+                    if (next.v.kind != .string) return options_error(ev, name, text);
+                    try read_expect(ev, name, next.v, form);
+                },
             }
-            if (next.k.kind != .string or is_structured) return options_error(ev, name, "");
-            return options_error(ev, name, text);
         }
     }
     return structured;
@@ -3044,6 +3070,15 @@ fn nested_with_targets(
     return recorded;
 }
 
+/// A pending message stops the run at its next tool call, not at a Lua instruction.
+fn check_call_stop(ev: *Eval, runner: *Runner) LuaFailure!void {
+    try eval.check_stop(ev, 0);
+    if (runner.options.steered) |steered| {
+        if (steered.load(.acquire)) runner.stop = .steered;
+    }
+    try eval.check_stop(ev, 0);
+}
+
 /// Check stop, limits and policy before dispatching a catalog call.
 fn begin_nested(
     ev: *Eval,
@@ -3060,12 +3095,8 @@ fn begin_nested(
         try refuse_after_read_error(ev, runner);
         runner.effect_ran = true;
     }
-    try eval.check_stop(ev, 0);
-    // A steer reaches a running script at its next call: the run stops with its output so far.
-    if (runner.options.steered) |steered| {
-        if (steered.load(.acquire)) runner.stop = .steered;
-    }
-    if (runner.stop == null and runner.observed >= runner.options.calls_max) {
+    try check_call_stop(ev, runner);
+    if (runner.observed >= runner.options.calls_max) {
         try drain_handles(runner, runner.handles.len);
         runner.limit_err = try runner.arena.print(
             "tool call limit ({d})",
@@ -4310,10 +4341,18 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);
+    try check_call_stop(ev, runner);
     const result = if (native_wait)
         try call_wait_tools(ev, runner, call_json)
     else if (link) |coord|
-        try coord.call(coord.context, ev.arena, helper, call_json, runner.options.stop)
+        try coord.call(
+            coord.context,
+            ev.arena,
+            helper,
+            call_json,
+            runner.options.stop,
+            if (runner.clock.io != null) runner.clock.deadline else null,
+        )
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
     else if (helper == .wait_workers and runner.catalog.find("wait") != null)
@@ -4937,9 +4976,8 @@ fn claim_failure(arena: Allocator, result: catalog_module.Result) Allocator.Erro
     return if (busy.items.len > 0) busy.items else result.text;
 }
 
-/// expect="ok"|"fail"|"any" of a table.
-fn read_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFailure!void {
-    const e = value.raw_get_str(&ev.o, t, "expect");
+/// Decode a text expect. Other types in the argument table belong to the tool.
+fn read_expect(ev: *Eval, name: []const u8, e: Value, form: *CallForm) LuaFailure!void {
     if (e.kind != .string) return;
     const text = value.as_str(&ev.o, e);
     form.expect = std.meta.stringToEnum(Expect, text) orelse {
@@ -4967,7 +5005,18 @@ fn call_args(
     if (fields.kind == .nil) return if (scout_json) "{\"json\":true}" else "{}";
     const t = fields.u.t;
     const name = tool.name;
-    try read_expect(ev, name, t, form);
+    var argument_form: CallForm = .{};
+    try read_expect(ev, name, value.raw_get_str(&ev.o, t, "expect"), &argument_form);
+    if (argument_form.explicit) {
+        if (!runner_of(ev).helper_call and form.explicit and form.expect != argument_form.expect) {
+            return eval.throw_at_caller(ev, try ev.arena.print(
+                "tools.{s}: " ++ catalog_module.EXPECT_CONFLICT,
+                .{ name, argument_form.expect, form.expect },
+            ));
+        }
+        form.expect = argument_form.expect;
+        form.explicit = true;
+    }
     var copy = try value.new_table(&ev.o, ev.arena, 0, .object);
     var key = NIL;
     var count: u32 = 0;
@@ -6534,9 +6583,10 @@ test "codemode: an accepted report keeps its receipt after the deadline" {
             helper: helpers.Helper,
             _: []const u8,
             _: *const std.atomic.Value(bool),
+            deadline_ms: ?i64,
         ) Allocator.Error!Result {
             const fixture: *@This() = @ptrCast(@alignCast(context));
-            if (helper != .report or fixture.now_ms >= timeout_ms) {
+            if (helper != .report or deadline_ms != timeout_ms or fixture.now_ms >= timeout_ms) {
                 return .{ .text = "unexpected owner call", .failed = true };
             }
             fixture.reports += 1;
@@ -6617,6 +6667,7 @@ test "codemode: admitted owner timeout blocks later effects" {
             _: helpers.Helper,
             _: []const u8,
             _: *const std.atomic.Value(bool),
+            _: ?i64,
         ) Allocator.Error!Result {
             const runner: *Runner = @ptrCast(@alignCast(context));
             const owner: *@This() = @ptrCast(@alignCast(runner.catalog.context));

@@ -915,21 +915,36 @@ fn primary_exp(p: *Parser) Fail!Exp {
             const e = try p.expr();
             try p.check_match(ch(')'), ch('('), line);
             if (e.k == .call or e.k == .vararg) {
-                const n = try p.new_node(.paren, p.get(e.node, .line));
-                p.set(n, .a, e.node);
-                return .{ .node = n };
+                return p.parenthesized(e);
             }
+            if (p.options.preserve_expressions) return p.parenthesized(e);
             return .{ .node = e.node };
         },
         .name => return p.single_var(),
+        .string => {
+            if (try p.lookahead() != ch(':')) return p.syntax_error("unexpected symbol");
+            const n = try p.str_node(p.t);
+            try p.next();
+            return .{ .node = n };
+        },
         else => return p.syntax_error("unexpected symbol"),
     }
 }
 
+fn parenthesized(p: *Parser, e: Exp) Allocator.Error!Exp {
+    const n = try p.new_node(.paren, p.get(e.node, .line));
+    p.set(n, .a, e.node);
+    return .{ .node = n };
+}
+
 fn suffixed_exp(p: *Parser) Fail!Exp {
-    // lparser.c: the call's line and check_match's line are where the expression starts.
-    const line = p.lx.line;
-    var e = try p.primary_exp();
+    // The call's line is where the expression starts.
+    const line = if (p.t.kind == .string) p.t.line else p.lx.line;
+    return p.exp_suffix(try p.primary_exp(), line);
+}
+
+fn exp_suffix(p: *Parser, base: Exp, line: i32) Fail!Exp {
+    var e = base;
     // Each turn consumes a token: bounded by the source.
     while (true) {
         switch (p.t.kind) {
@@ -970,8 +985,20 @@ fn simple_exp(p: *Parser) Fail!Exp {
         .int => {
             n = try p.new_node(.int, t.line);
             p.set(n, .v, t.value);
+            if (p.options.preserve_expressions) {
+                const token = p.ast.source[t.start..t.end];
+                const hex = token.len >= 2 and token[0] == '0' and
+                    (token[1] == 'x' or token[1] == 'X');
+                p.set(n, .flags, .{ .non_decimal = hex or t.value > std.math.maxInt(i64) });
+            }
         },
-        .string => n = try p.str_node(t),
+        .string => {
+            const e: Exp = .{ .node = try p.str_node(t) };
+            try p.next();
+            // Only a method call can start a suffix on an unparenthesized string.
+            if (p.t.kind == ch(':')) return p.exp_suffix(e, t.line);
+            return e;
+        },
         .kw_nil => n = try p.new_node(.nil, t.line),
         .kw_true => n = try p.new_node(.true, t.line),
         .kw_false => n = try p.new_node(.false, t.line),
@@ -1347,9 +1374,9 @@ fn for_stat(p: *Parser, line: i32, tline: i32) Fail!void {
     try p.enter_block(true);
     try p.next();
     const tok = try p.check_name();
-    const attrib: Attrib = if (p.options.loop_const) .loop else .regular;
     switch (p.t.kind) {
         ch('=') => {
+            const attrib: Attrib = if (p.options.loop_const) .loop else .regular;
             // lparser.c fornum: 3 internal slots.
             for (0..3) |_| try p.new_hidden();
             const v = try p.new_localvar(@intCast(tok.value), tok.line);
@@ -1371,16 +1398,15 @@ fn for_stat(p: *Parser, line: i32, tline: i32) Fail!void {
             try p.push(n);
         },
         ch(','), .kw_in => {
+            // The iterator has its own control slot; its results are ordinary locals.
             // lparser.c forlist: 4 internal slots.
             for (0..4) |_| try p.new_hidden();
             const mark = p.stack.items.len;
             const v = try p.new_localvar(@intCast(tok.value), tok.line);
-            p.ast.vars.items[v].attrib = attrib;
             try p.push(v);
             while (try p.test_next(ch(','))) {
                 const nt = try p.check_name();
                 const w = try p.new_localvar(@intCast(nt.value), nt.line);
-                p.ast.vars.items[w].attrib = attrib;
                 try p.push(w);
             }
             const nvars: u32 = @intCast(p.stack.items.len - mark);
@@ -1403,7 +1429,7 @@ fn for_stat(p: *Parser, line: i32, tline: i32) Fail!void {
     try p.leave_block();
 }
 
-/// lparser.c check_readonly; loop variables are read-only under Options.loop_const.
+/// lparser.c check_readonly; numeric loop variables are read-only under Options.loop_const.
 fn check_readonly(p: *Parser, e: Exp) Fail!void {
     var name: NameId = 0;
     var attrib: Attrib = .regular;
@@ -1532,7 +1558,8 @@ fn local_stat(p: *Parser, tline: i32) Fail!void {
         last = list.last;
         nexps = list.n;
     }
-    if (nvars == nexps and p.ast.vars.items[last_var].attrib == .constant and
+    if (!p.options.preserve_expressions and nvars == nexps and
+        p.ast.vars.items[last_var].attrib == .constant and
         p.is_lua_const(last.node))
     {
         p.ast.vars.items[last_var].attrib = .compile_const;
@@ -1638,7 +1665,7 @@ fn num_node(p: *Parser, r: Num, line: i32) Allocator.Error!NodeId {
 
 /// lcode.c luaK_prefix.
 fn prefix(p: *Parser, op: Op, e: Exp, line: i32) Allocator.Error!Exp {
-    switch (op) {
+    if (!p.options.preserve_expressions) switch (op) {
         .neg, .bnot => {
             if (p.numeral(e.node)) |a| {
                 if (arith(op, a, .{ .is_int = true })) |r| {
@@ -1652,7 +1679,7 @@ fn prefix(p: *Parser, op: Op, e: Exp, line: i32) Allocator.Error!Exp {
             else => {},
         },
         else => {},
-    }
+    };
     const n = try p.new_node(.unary, line);
     p.set(n, .op, op);
     p.set(n, .a, e.node);
@@ -1661,7 +1688,7 @@ fn prefix(p: *Parser, op: Op, e: Exp, line: i32) Allocator.Error!Exp {
 
 /// lcode.c luaK_posfix.
 fn posfix(p: *Parser, op: Op, e1: Exp, e2: Exp, line: i32) Allocator.Error!Exp {
-    switch (op) {
+    if (!p.options.preserve_expressions) switch (op) {
         .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr => {
             if (p.numeral(e1.node)) |a| {
                 if (p.numeral(e2.node)) |b| {
@@ -1690,7 +1717,7 @@ fn posfix(p: *Parser, op: Op, e1: Exp, e2: Exp, line: i32) Allocator.Error!Exp {
             }
         },
         else => {},
-    }
+    };
     const n = try p.new_node(.binary, line);
     p.set(n, .op, op);
     p.set(n, .a, e1.node);

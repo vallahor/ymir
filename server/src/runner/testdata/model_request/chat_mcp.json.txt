@@ -130,7 +130,8 @@ ning ]=] needs [==[...]==]. re.find/match/gmatch/gsub take regex (RE2-like: \\d 
  No io, os, require or setmetatable. Also string.lines(s), json.encode, store(key,value), load(k
 ey).\n  Lua, not JS/Python/Go: not x, a ~= b, if c then ... elseif d then ... end, for _,v in ip
 airs(t) do ... end, for l in string.lines(s) do (one value per line), x = x + 1 (no +=), #t is a
- length, .. joins text (tostring(v) for a boolean or nil), nil (no null), no continue (goto next
+ length, .. joins text (+ is only for numbers;
+ tostring(v) for a boolean or nil), nil (no null), no continue (goto next
  ... ::next::), local a, b = f(). A field of a result goes inside the call: text(f(x).text), nev
 er text(f(x)).text.\nHelpers (\"-> a, b\": several values, not a table): pick, read_lines, aroun
 d, outline, region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail,
