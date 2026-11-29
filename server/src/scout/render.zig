@@ -748,7 +748,7 @@ fn render_query(
         }
         if (q.unsearched.items.len > 0) try w.writeByte('.');
         try w.writeAll(" Next: ");
-        if (q.stop.read_scope and !q.stop.entries and !q.stop.source_size and
+        if (q.stop.read_scope and !q.stop.deadline and !q.stop.entries and !q.stop.source_size and
             !q.stop.parses and !q.stop.output)
         {
             try w.writeAll("denied paths stay unread; no rerun reaches them");

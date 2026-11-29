@@ -36,7 +36,11 @@ test "reference scout render: occurrence receiver paths" {
         .{ .path = events, .first = 195, .last = 195, .text = "source /absolute/path must stay" },
     });
     try packet.queries.append(arena, result);
-    const shown = try packet_module.display_packet(arena, &packet, .{ .checkout = cwd, .roots = &.{} });
+    const shown = try packet_module.display_packet(
+        arena,
+        &packet,
+        .{ .checkout = cwd, .roots = &.{} },
+    );
     const actual = try render.render(arena, &shown, .null, cwd);
     try testing.expectEqualStrings(
         "native (occurrences): ok; partial\n" ++
@@ -116,10 +120,19 @@ test "reference scout render: fixed packet" {
         .{ .path = "/work/src/d.odin", .hits = 1 },
     });
     try packet.queries.appendSlice(arena, &.{ symbols, body, hits });
-    const asked = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"path\":\"src\",\"queries\":[{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"alpha\"}," ++
-        "{\"id\":\"b\",\"op\":\"body\",\"from\":\"s\"}," ++
-        "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"marker\"}]}", .{});
-    const shown = try packet_module.display_packet(arena, &packet, .{ .checkout = "/work", .roots = &.{} });
+    const asked = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"alpha\"}," ++
+            "{\"id\":\"b\",\"op\":\"body\",\"from\":\"s\"}," ++
+            "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"marker\"}]}",
+        .{},
+    );
+    const shown = try packet_module.display_packet(
+        arena,
+        &packet,
+        .{ .checkout = "/work", .roots = &.{} },
+    );
     const actual = try render.render(arena, &shown, asked, "/work");
     try testing.expectEqualStrings(
         "s (symbols): ok\n  src/a.odin\n    function alpha:2-4\n" ++
@@ -157,8 +170,13 @@ test "reference scout render: partial empty" {
         try contains(actual, "does not prove absence");
     }
     const parse = std.json.parseFromSliceLeaky;
-    const paging = try parse(std.json.Value, arena, "{\"path\":\".\",\"queries\":[{\"id\":\"amb\",\"op\":\"body\",\"symbol\":\"x\"}," ++
-        "{\"id\":\"page\",\"op\":\"occurrences\",\"pattern\":\"y\"}]}", .{});
+    const paging = try parse(
+        std.json.Value,
+        arena,
+        "{\"path\":\".\",\"queries\":[{\"id\":\"amb\",\"op\":\"body\",\"symbol\":\"x\"}," ++
+            "{\"id\":\"page\",\"op\":\"occurrences\",\"pattern\":\"y\"}]}",
+        .{},
+    );
     var states: packet_module.Packet = .{ .retention = .{ .unavailable = "unavailable" } };
     var page: packet_module.QueryResult = .{
         .id = "page",
@@ -208,7 +226,12 @@ test "reference scout render: partial empty" {
     const unicode = try render.render(arena, &packet, .null, "");
     try testing.expect(std.mem.find(u8, unicode, "\u{2028}") == null);
 
-    const expansion = try parse(std.json.Value, arena, "{\"expand\":{\"result_id\":\"scout:exact\",\"targets\":[\"target\"]}}", .{});
+    const expansion = try parse(
+        std.json.Value,
+        arena,
+        "{\"expand\":{\"result_id\":\"scout:exact\",\"targets\":[\"target\"]}}",
+        .{},
+    );
     packet.queries.items[0] = .{ .id = "expand_1", .op = .occurrences, .more = true, .next = 7 };
     const continued = try render.render(arena, &packet, expansion, "");
     try contains(continued, "Continuation: tools.scout{expand={offset=7," ++

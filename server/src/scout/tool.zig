@@ -416,6 +416,7 @@ pub const Scout = struct {
         }
         var result = switch (try query.run(
             arena,
+            context.io,
             tree,
             scout.finder,
             parsed,

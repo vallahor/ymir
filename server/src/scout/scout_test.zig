@@ -713,6 +713,7 @@ fn run_seam(
     };
     const result = switch (try query.run(
         arena,
+        testing.io,
         memory.tree(),
         finder_state.finder(),
         parsed,

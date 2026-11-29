@@ -431,7 +431,11 @@ test "reference scout inventory: metadata guard and pre-cancellation" {
     try expect(contains(stopped.text, "cancelled"));
 }
 
-fn expect_cancelled_inventory(receiver: *scout_tool.Scout, arena: Allocator, args: []const u8) !void {
+fn expect_cancelled_inventory(
+    receiver: *scout_tool.Scout,
+    arena: Allocator,
+    args: []const u8,
+) !void {
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{});
     var source = receiver.tree;
     source.read_scope = receiver.read_scope;
@@ -477,6 +481,66 @@ fn expect_link_refused(receiver: *scout_tool.Scout, arena: Allocator, args: []co
     const denied = try receiver.call(arena, args, false);
     try expect(denied.failed);
     try expect(contains(denied.text, "non-symlink"));
+}
+
+// reference: src/harness/scout_query_fit_test.odin:90
+test "reference scout query: complete misses and literal note" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    const code = "package fixture\nalpha :: 1\n";
+    try fixture.files(&.{ .{ "src/f_0.odin", code }, .{ "src/f_1.odin", code } });
+    const arena = fixture.arena();
+    var receiver = try fixture.scout();
+    const miss = try receiver.call(arena, "{\"path\":\"src\",\"queries\":[" ++
+        "{\"id\":\"r\",\"op\":\"occurrences\",\"pattern\":\"alpha|beta_zz\"}," ++
+        "{\"id\":\"p\",\"op\":\"occurrences\",\"pattern\":\"beta_zz\"}]}", false);
+    try expect(!miss.failed);
+    try strings(
+        "Retention: unavailable\nr (occurrences): no_match\n  Complete: 2 files searched.\n" ++
+            "  Note: pattern is literal, not a regex; search each alternative separately.\n" ++
+            "p (occurrences): no_match\n  Complete: 2 files searched.\n",
+        miss.text,
+    );
+    const none = try receiver.call(arena, "{\"path\":\"src\",\"queries\":[" ++
+        "{\"id\":\"s\",\"op\":\"symbols\",\"symbol\":\"gamma_zz\"}," ++
+        "{\"id\":\"f\",\"op\":\"files\",\"pattern\":\"zz_none\"}]}", false);
+    try expect(!none.failed);
+    try equal(2, std.mem.count(u8, none.text, "Complete: 2 files searched"));
+
+    const packet_module = @import("packet.zig");
+    var packet: packet_module.Packet = .{ .usage = .{ .metadata_entries = 9 } };
+    try packet.queries.appendSlice(arena, &.{
+        .{
+            .id = "s",
+            .op = .symbols,
+            .status = .no_match,
+            .partial = true,
+            .coverage = .lsp,
+            .detail = "syntax",
+            .stop = .{ .deadline = true, .parses = true },
+            .searched = 4,
+        },
+        .{
+            .id = "b",
+            .op = .files,
+            .status = .budget_exhausted,
+            .partial = true,
+            .coverage = .none,
+            .stop = .{ .output = true },
+            .searched = 7,
+        },
+    });
+    const stopped = try @import("render.zig").render(arena, &packet, .null, "");
+    try strings(
+        "s (symbols): no_match; partial\n" ++
+            "  Stopped: deadline 15s, parse budget; 4 files searched; " ++
+            "no match here does not establish absence. Next: rerun query s with a narrower path\n" ++
+            "  syntax\nb (files): budget_exhausted; partial\n" ++
+            "  Stopped: output budget; 7 files searched; unlisted matches may exist. " ++
+            "Next: rerun query b with a narrower path\n",
+        stopped,
+    );
 }
 
 // reference: src/harness/scout_render.odin:399

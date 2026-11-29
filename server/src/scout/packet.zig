@@ -86,8 +86,11 @@ pub const Note = enum {
     }
 };
 
+pub const DEADLINE_SECONDS_MAX = 15;
+
 /// The bounds that stopped a scan.
 pub const Stop = packed struct {
+    deadline: bool = false,
     entries: bool = false,
     source_size: bool = false,
     parses: bool = false,
@@ -97,13 +100,17 @@ pub const Stop = packed struct {
     other: bool = false,
 
     pub fn any(stop: Stop) bool {
-        return stop.entries or stop.source_size or stop.parses or stop.output or
+        return stop.deadline or stop.entries or stop.source_size or stop.parses or stop.output or
             stop.read_scope or stop.other;
     }
 
     /// The bounds as one line ("" when none).
     pub fn text(stop: Stop, arena: Allocator) Allocator.Error![]const u8 {
         var parts: std.ArrayList([]const u8) = .empty;
+        if (stop.deadline) try parts.append(arena, std.fmt.comptimePrint(
+            "deadline {d}s",
+            .{DEADLINE_SECONDS_MAX},
+        ));
         if (stop.entries) try parts.append(arena, "entry bound");
         if (stop.source_size) try parts.append(arena, "source size bound");
         if (stop.parses) try parts.append(arena, "parse budget");
