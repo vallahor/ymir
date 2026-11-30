@@ -1124,6 +1124,7 @@ pub const App = struct {
         if (worker_view or card_row != null or grammars_shown or app.palette.shown) {
             if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
+            if (app.palette.shown) app.model_picker_dismiss(ctx);
         } else if (app.status.more.card != .none) {
             app.more_input(ctx);
         } else if (app.skills.shown) {
@@ -1499,6 +1500,26 @@ pub const App = struct {
             if (sub) |box| if (box.contains(mouse.position)) continue;
             ctx.drop_presses(@src());
             app.skills.close();
+            ctx.refresh(@src());
+            return;
+        }
+    }
+
+    /// A press outside the model picker's card closes it, and nothing under it takes the
+    /// press. A press on the model chip also closes it, so the chip does not open it again.
+    fn model_picker_dismiss(app: *App, ctx: *Context) void {
+        if (ctx.metrics.unit != .pixel or app.popup_style != .modal) return;
+        if (!app.palette.shown or app.palette.level != .models) return;
+        const card = ctx.box_of(app.palette.model_card) orelse return;
+        for (ctx.frame_events()) |event| {
+            if (event.handled) continue;
+            const mouse = switch (event.data) {
+                .mouse => |mouse| mouse,
+                else => continue,
+            };
+            if (mouse.action != .press or card.contains(mouse.position)) continue;
+            ctx.drop_presses(@src());
+            app.palette.close();
             ctx.refresh(@src());
             return;
         }
