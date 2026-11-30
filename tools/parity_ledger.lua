@@ -254,6 +254,58 @@ local function cites_commit(evidence)
   return false
 end
 
+-- The GUI ledgers keep their own formats: a row per reference procedure or wire use, not per
+-- reference test case. Each is checked with its own header, field count, status set and
+-- "<file>:<line>" reference, and its counts print apart from the areas.
+local GUI_LEDGERS = {
+  ["ledger_gui.tsv"] = {
+    header = "ref_file:line\tref_proc\twhat_it_does\ti18n_keys\tzig_where\tstatus\tlane\tnote",
+    status = 6, statuses = { "done", "partial", "missing", "out" },
+  },
+  ["ledger_gui_wire.tsv"] = {
+    header = "ref_gui_file:line\tref_method_or_event\tfields_used\tzig_status\tzig_where\tgui_lane\tnote",
+    status = 4, statuses = { "present", "missing" },
+  },
+}
+local function check_gui_ledger(file, spec)
+  local text, err = fs.read(file)
+  if not text then
+    problem(file .. ": " .. tostring(err))
+    return
+  end
+  local width = select(2, spec.header:gsub("\t", "\t")) + 1
+  local known, counts, n = {}, {}, 0
+  for _, s in ipairs(spec.statuses) do known[s], counts[s] = true, 0 end
+  for raw in (text .. "\n"):gmatch("([^\n]*)\n") do
+    n = n + 1
+    if n > ROWS_MAX then
+      problem(file .. ": more than " .. ROWS_MAX .. " lines")
+      break
+    end
+    local line = raw:gsub("\r$", "")
+    if n == 1 then
+      if line ~= spec.header then problem(file .. ":1: the header is not: " .. spec.header) end
+    elseif line ~= "" then
+      local f = {}
+      for field in (line .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = field end
+      local where = ("%s:%d"):format(file, n)
+      if #f ~= width then
+        problem(("%s: %d fields, not %d"):format(where, #f, width))
+      else
+        if not f[1]:match("^[^%s:]+:%d+") then problem(where .. ": no reference file:line") end
+        if known[f[spec.status]] then
+          counts[f[spec.status]] = counts[f[spec.status]] + 1
+        else
+          problem(where .. ": unknown status " .. f[spec.status])
+        end
+      end
+    end
+  end
+  local parts = {}
+  for _, s in ipairs(spec.statuses) do parts[#parts + 1] = s .. " " .. counts[s] end
+  print(("%s: %s"):format(file, table.concat(parts, ", ")))
+end
+
 local names = fs.list(DIR)
 if not names then
   io.stderr:write("parity_ledger: no folder " .. DIR .. "\n")
@@ -262,7 +314,9 @@ end
 local ledger, discovered = {}, {}
 local seen, area_of = {}, {}
 for _, name in ipairs(names) do
-  if name:match("%.tsv$") and name:match("^ledger") then
+  if GUI_LEDGERS[name] then
+    check_gui_ledger(path.join(DIR, name), GUI_LEDGERS[name])
+  elseif name:match("%.tsv$") and name:match("^ledger") then
     for _, row in ipairs(rows_of(path.join(DIR, name))) do
       local where = ("%s:%d"):format(row.file, row.line)
       if seen[row.id] then problem(where .. ": the id " .. row.id .. " is also at " .. seen[row.id]) end
