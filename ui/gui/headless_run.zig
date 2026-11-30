@@ -1284,6 +1284,8 @@ const Runner = struct {
             .grammars_status,
             .grammars_install,
             .grammars_never,
+            .end_request,
+            .end_session,
             => return .{},
         }
     }
@@ -1400,6 +1402,8 @@ const Runner = struct {
         _ = app.grammars.take_census_wanted();
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
+            // The scripted host does not serve `session/close`.
+            .end_request, .end_session => app.end_taken = null,
             // The scripted host, as the server, does not serve `skills/set`.
             .interrupt, .compact, .trust, .remove_skill, .inject_skill, .more_sessions => {},
             .load_diff => if (runner.project_patch) |bytes| {

@@ -33,6 +33,7 @@ const crumb_menu_file = @import("crumb_menu.zig");
 const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
 const toasts_file = @import("toasts.zig");
+const EndSession = @import("EndSession.zig");
 const worker_tabs = @import("worker_tabs.zig");
 const session_views = @import("session_views.zig");
 const start_view = @import("start_view.zig");
@@ -127,6 +128,11 @@ pub const Intent = union(enum) {
     grammars_install,
     /// The grammar card's `never`: `grammar_offer` at the project scope.
     grammars_never,
+    /// The row menu's End session of the session at this index: `session/close`, which asks
+    /// first when the host says why it is busy.
+    end_request: u32,
+    /// The End session dialog's choice (`end_taken`): `session/close` with force.
+    end_session,
 };
 
 /// What a key does in the app.
@@ -280,6 +286,9 @@ pub const App = struct {
     paths: @import("PathCache.zig") = .{},
     pulls: @import("PullRequests.zig") = .{},
     toasts: toasts_file.Toasts = .{},
+    end_session: EndSession = .{},
+    /// The session that the End session dialog chose, for the `end_session` intent.
+    end_taken: ?EndSession.Taken = null,
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
     worker_bar_bottom: bool = false,
@@ -1074,6 +1083,20 @@ pub const App = struct {
         return true;
     }
 
+    /// The row menu's End session (src/gui/app_end_session.odin:85): the session open in this
+    /// window asks first, and says why; another goes to the host, which closes an idle runner.
+    pub fn request_end(app: *App, index: u32) void {
+        if (app.is_current(index)) {
+            const why = EndSession.why_open(.{
+                .waiting = app.card.request_len > 0,
+                .running = app.turn_running(),
+            });
+            _ = app.end_session.ask(app.session_id(index), EndSession.why_text(why), false);
+            return;
+        }
+        app.ask(.{ .end_request = index });
+    }
+
     pub fn turn_running(app: *const App) bool {
         if (app.current() == null) return false;
         return app.timeline.busy();
@@ -1532,6 +1555,11 @@ pub const App = struct {
         try app.files.draw_finder(ctx);
         // The storage view comes with the settings.
         _ = try toasts_file.draw(&app.toasts, ctx);
+        try app.end_session.draw(ctx);
+        if (app.end_session.take()) |taken| {
+            app.end_taken = taken;
+            app.ask(.end_session);
+        }
         frame_layout.frame_end(ctx);
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
