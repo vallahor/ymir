@@ -462,6 +462,30 @@ fn box_of(ctx: *const Context, tag: []const u8) !ymui.metrics.Rect {
     return ctx.box_of(id) orelse error.TagNotFound;
 }
 
+// no reference test: the user's trial on main d173faac showed the composer cut at the window's
+// bottom while the host strip showed; `rg host_status` finds no layout test.
+test "app frame: the host status strip keeps the composer inside the window" {
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const size: ymui.metrics.Size = .{ .width = 960, .height = 525 };
+    var t: Testing = .init(gpa, .pixels(size, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const plain = try box_of(ctx, "composer_area");
+    app.host_status.state = .failed;
+    app.host_status.set_detail("FileNotFound");
+    _ = try t.settle(ctx, &app);
+    const strip = try box_of(ctx, "host_status");
+    const area = try box_of(ctx, "composer_area");
+    // The strip takes its height from the timeline: the composer keeps its bottom edge.
+    try testing.expect(strip.height > 0);
+    try testing.expectEqual(plain.y + plain.height, area.y + area.height);
+    try testing.expect(area.y + area.height <= size.height);
+}
+
 fn command_key(codepoint: u21) ymui.event.Data {
     return .{ .key = .{ .code = .codepoint, .codepoint = codepoint, .mods = .{ .super = true } } };
 }
