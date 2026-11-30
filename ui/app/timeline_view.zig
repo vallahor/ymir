@@ -2307,13 +2307,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         const since = view.working_since_ms.?;
         const elapsed = ctx.now_ms -| since;
         var buffer: [64]u8 = undefined;
+        var clock_bytes: [CLOCK_BYTES_MAX]u8 = undefined;
         const caption = if (timeline.running_compactions > 0)
             "Compacting context"
         else if (options.stopping)
-            std.mem.print(&buffer, "Working for {d}s · Stopping…", .{elapsed / 1000}) catch
-                unreachable
+            std.mem.print(&buffer, "Working for {s} · Stopping…", .{
+                clock(&clock_bytes, elapsed / 1000),
+            }) catch unreachable
         else
-            std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch unreachable;
+            std.mem.print(&buffer, "Working for {s}", .{
+                clock(&clock_bytes, elapsed / 1000),
+            }) catch unreachable;
         if (cells) {
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
         } else {
@@ -2912,6 +2916,26 @@ fn lead_width(ctx: *Context, line: Line, row: RowView) f32 {
     };
 }
 
+/// The width of the solid bar at the left edge of a diff line, in logical px (lesson 127).
+const DIFF_BAR_WIDTH: f32 = 2;
+
+/// The lead of a diff line: in pixels, a bar in `solid` at the line's left edge (none: an
+/// empty bar of the same width), then the indent and a gap less the bar, so that the code
+/// starts where the code of the other block lines starts.
+fn diff_lead(ctx: *Context, row: RowView, solid: ColorToken) Error!void {
+    if (ctx.metrics.unit != .pixel) return code_lead(ctx, row);
+    const width = DIFF_BAR_WIDTH * rich_scale(ctx);
+    _ = try ymui.element.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = width },
+        .height = .grow,
+        .fill = solid,
+    });
+    ctx.close();
+    try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    try horizontal_gap(ctx, @src(), @max(gap - width, 0));
+}
+
 /// The indent of a block line of `row` and the gap after it, before the line's code spans.
 fn code_lead(ctx: *Context, row: RowView) Error!void {
     try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -3403,14 +3427,31 @@ fn draw_line(
             }
         },
         .diff_add, .diff_remove, .diff_context => {
-            try code_lead(ctx, row);
+            const text = clip(part);
+            const skipped: u32 = @intCast(text.len - visible.len);
+            const solid: ColorToken = switch (line.kind) {
+                .diff_add => .success,
+                .diff_remove => .danger,
+                else => .none,
+            };
+            try diff_lead(ctx, row, solid);
+            // The sign in the solid color, while the line shows its start (lesson 127).
+            const signed = solid != .none and skipped == 0 and visible.len > 0;
+            if (signed) {
+                _ = try ymui.label(ctx, @src(), visible[0..1], .{
+                    .role = .mono,
+                    .color = solid,
+                    .wrap = .none,
+                });
+            }
+            const from = skipped + @intFromBool(signed);
             const spans = code_of(line, row);
             if (spans.len == 0) {
-                try code_label(.{}, ctx, visible, .{ .role = .mono, .wrap = .none });
+                if (from < text.len) {
+                    try code_label(.{}, ctx, text[from..], .{ .role = .mono, .wrap = .none });
+                }
             } else {
-                const text = clip(part);
-                const skipped: u32 = @intCast(text.len - visible.len);
-                try draw_code(.{}, ctx, text, skipped, line.start, spans, .text);
+                try draw_code(.{}, ctx, text, from, line.start, spans, .text);
             }
         },
         .diff_meta => {
@@ -3547,6 +3588,22 @@ fn draw_line(
             _ = try ymui.label(ctx, @src(), shown, options);
         },
     }
+}
+
+/// The bytes of the longest `clock` text: hours of a u64 of seconds, then ":mm:ss".
+pub const CLOCK_BYTES_MAX = 26;
+
+/// A running time as "0:12", "12:05" or "1:02:03".
+/// reference: src/gui/app_working.odin:98-102 (`clock`)
+pub fn clock(buffer: *[CLOCK_BYTES_MAX]u8, seconds: u64) []const u8 {
+    const minute = seconds / 60 % 60;
+    const second = seconds % 60;
+    if (seconds >= 3600) {
+        const hour = seconds / 3600;
+        return std.mem.print(buffer, "{d}:{d:0>2}:{d:0>2}", .{ hour, minute, second }) catch
+            unreachable;
+    }
+    return std.mem.print(buffer, "{d}:{d:0>2}", .{ seconds / 60, second }) catch unreachable;
 }
 
 /// A small text that acts as a button: faint, in the text color under the pointer.

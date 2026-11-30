@@ -719,7 +719,8 @@ test "center: tabs, bubble and working line" {
     try testing.expect(tab.y < bubble.y);
     try testing.expect(bubble.x > list.x + list.width / 2);
     try testing.expectEqual(list.x + list.width, bubble.x + bubble.width);
-    try testing.expect(std.mem.find(u8, t.recorded(), "Working for 0s") != null);
+    // reference: src/gui/app_working.odin:19 ("Working for %s" of the clock, i18n.odin:840)
+    try testing.expect(std.mem.find(u8, t.recorded(), "Working for 0:00") != null);
     try expect_golden("center_turn_cells.txt", t.recorded());
     app.timeline.turn_status = .completed;
     _ = try t.settle(ctx, &app);
@@ -974,7 +975,9 @@ fn diff_frames(
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(@as(?u32, 1), app.view.cursor);
-    try testing.expect(std.mem.find(u8, t.recorded(), "+fn third() void {}") != null);
+    // The sign is its own label in the add color (lesson 127).
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=success \"+\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"fn third() void {}\"") != null);
     try expect_golden(open_name, t.recorded());
 }
 
@@ -1091,8 +1094,11 @@ fn patch_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     // The final call uses the argument fallback, so the work group folds it by default.
     app.view.toggle_group(4);
     _ = try t.settle(ctx, &app);
-    try testing.expect(std.mem.find(u8, t.recorded(), "\"-x\"") != null);
-    try testing.expect(std.mem.find(u8, t.recorded(), "\"+y\"") != null);
+    // The sign is its own label in the remove or add color (lesson 127).
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=danger \"-\"\n") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=text \"x\"\n") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=success \"+\"\n") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=text \"y\"\n") != null);
     try expect_golden(name, t.recorded());
 }
 

@@ -38,7 +38,7 @@ rectangle 28,1 6x1 color=surface radius=round tag=main_tab
 text 29,1 4x1 role=small color=text "Main"
 text 35,1 1x1 role=ui color=muted "+" icon=plus
 scissor_start 29,2 70x13
-text 29,2 14x1 role=ui color=muted "Working for 0s"
+text 29,2 16x1 role=ui color=muted "Working for 0:00"
 scissor_end 0,0 0x0
 scissor_start 29,15 70x4
 rectangle 29,15 70x4 color=background radius=pill tag=prompt_card

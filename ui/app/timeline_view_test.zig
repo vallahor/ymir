@@ -1058,6 +1058,47 @@ test "script card: a tall output shows its end, Show all shows the rest, Copy co
     _ = try text_at(try f.record(), "\"Copied\"");
 }
 
+// no reference test: lesson 127 (user decision 2026-11-29: a solid '+'/'-' sign and a 2-3 px
+// left bar on the tinted line); `git grep -n add_bar a0301b53d -- src/gui` finds no chat bar
+test "tool row: a diff line has its sign and a left bar in the solid add or remove color" {
+    var f = try MarkdownFrame.init_tool(
+        "edit",
+        "\"args\":{\"path\":\"src/a.zig\"}," ++
+            "\"result\":{\"patch\":\"@@ -1,2 +1,2 @@\\n-a\\n+b\\n d\\n\"}",
+        "completed",
+    );
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "color=success \"+\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=danger \"-\"") != null);
+    for ([_][]const u8{ "diff_add", "diff_remove" }, [_][]const u8{ "success", "danger" }) |
+        fill,
+        solid,
+    | {
+        var line_buffer: [64]u8 = undefined;
+        const line_key = try std.mem.print(&line_buffer, "color={s} radius=none", .{fill});
+        const line_at = try text_at(recorded, line_key);
+        const line_start = std.mem.findLast(u8, recorded[0..line_at], "rectangle ").?;
+        const line_x = recorded[line_start + "rectangle ".len ..][0..4];
+        var bar_buffer: [64]u8 = undefined;
+        const bar_key = try std.mem.print(&bar_buffer, "x21.5 color={s} radius=none", .{solid});
+        const bar_at = try text_at(recorded, bar_key);
+        const bar_start = std.mem.findLast(u8, recorded[0..bar_at], "rectangle ").?;
+        const bar = recorded[bar_start + "rectangle ".len .. bar_at];
+        // The bar starts at the line's left edge and is 2 px wide.
+        try testing.expectEqualStrings(line_x, bar[0..4]);
+        try testing.expect(std.mem.endsWith(u8, bar, " 2"));
+    }
+}
+
+// reference: src/gui/app_tool_groups_test.odin:153-155 (clock: 0:12, 12:05, 1:02:03)
+test "working line: the clock reads minutes and seconds, and hours past one hour" {
+    var buffer: [timeline_view.CLOCK_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("0:12", timeline_view.clock(&buffer, 12));
+    try testing.expectEqualStrings("12:05", timeline_view.clock(&buffer, 725));
+    try testing.expectEqualStrings("1:02:03", timeline_view.clock(&buffer, 3723));
+}
+
 // reference: src/gui/app_queue.odin:554-570 (ghost_button takes the click: no row gets selected)
 test "markdown: a click on a Copy button copies and selects nothing" {
     var f = try MarkdownFrame.init("Intro paragraph.\n\n```sh\nls -la\n```\n\nLast paragraph.");
