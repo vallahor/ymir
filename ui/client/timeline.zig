@@ -126,7 +126,7 @@ const PatchTool = enum { edit, write };
 /// The status of a record of `result.nestedCalls`.
 const NestedStatus = enum { ok, @"error" };
 
-pub const ToolVerb = enum { read, edit, write, bash, list, shell_list, codemode, other };
+pub const ToolVerb = enum { read, edit, write, bash, ls, shell_list, codemode, other };
 
 pub const Tool = struct {
     verb: ToolVerb = .other,
@@ -566,7 +566,7 @@ pub const Timeline = struct {
                 if (fields.args == .object) {
                     const object = fields.args.object;
                     subject = switch (tool.verb) {
-                        .read, .edit, .write, .list => string_field(object, "path") orelse "",
+                        .read, .edit, .write, .ls => string_field(object, "path") orelse "",
                         .bash, .shell_list => string_field(object, "command") orelse "",
                         .codemode => string_field(object, "code") orelse "",
                         .other => "",

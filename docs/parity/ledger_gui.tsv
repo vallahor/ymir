@@ -548,19 +548,19 @@ src/gui/app_extra_rows.odin:58	layout_extra	Draw compacted, branch, and custom r
 src/gui/app_tools.odin:50	tool_outs_find	Find cached tool output for an item	-	ui/app/timeline_view.zig:589	partial	G7	Uses the timeline row cache, not a separate output lookup.
 src/gui/app_tools.odin:57	tool_outs_clear	Clear cached output when the view resets	-	ui/app/timeline_view.zig:320	done	G7	-
 src/gui/app_tools.odin:65	tool_outs_destroy	Release cached output with the view	-	ui/app/timeline_view.zig:309	done	G7	-
-src/gui/app_tools.odin:73	exit_code	Separate a command exit status from its output	-	ui/client/timeline.zig:608; ui/app/timeline_view.zig:2694	partial	G7	Command rows use a structured exit field. No tool-output trailer parser found.
+src/gui/app_tools.odin:73	exit_code	Separate a command exit status from its output	-	ui/app/tool_row.zig:308	partial	C1	The header shows exit N; the expanded output still keeps the status line.
 src/gui/app_tools.odin:88	tool_out	Cache tool output lines for display	-	ui/app/timeline_view.zig:589; ui/app/timeline_view.zig:1054	partial	G7	No ANSI span cache or per-tool output wrap.
 src/gui/app_tools.odin:118	tool_plain	Prepare output text and color spans	-	ui/app/timeline_view.zig:1054; ui/client/timeline.zig:601	partial	G7	Consumes wire highlights. No ANSI decode, tab remap, or bash trailer cleanup found.
-src/gui/app_tools.odin:139	tool_icon	Choose the icon for a known tool	-	ui/app/timeline_view.zig:2638	partial	G7	Covers fewer tool kinds.
-src/gui/app_tools.odin:194	tool_label	Use a readable label for the tool	-	ui/app/timeline_view.zig:2661	partial	G7	Other tools retain the original title.
-src/gui/app_tools.odin:249	tool_icon_color	Color the tool icon by state and hover	-	ui/app/timeline_view.zig:2651; ui/app/timeline_view.zig:3225	partial	G7	Tool header uses danger or muted. It does not use every state color.
-src/gui/app_tools.odin:270	tool_row_icon	Choose the icon for a tool row or shell command	-	ui/app/timeline_view.zig:2634	partial	G7	No command-purpose icon set.
-src/gui/app_tools.odin:280	cmd_icon	Classify a command by program and subcommand to choose its icon	-	-	missing	G7	-
-src/gui/app_tools.odin:329	bash_kind	Recognize simple shell read, search, and list commands	-	ui/client/timeline.zig:547	partial	G7	The wire timeline has a shell-list verb, not the full classification.
-src/gui/app_tools.odin:359	tool_verb	Show a verb that matches the tool and its state	-	ui/app/timeline_view.zig:2928	partial	G0	Failed to edit/write/read done; fewer tool cases.
+src/gui/app_tools.odin:139	tool_icon	Choose the icon for a known tool	-	ui/app/tool_row.zig:45	done	C1	-
+src/gui/app_tools.odin:194	tool_label	Use a readable label for the tool	-	ui/app/tool_row.zig:75	done	C1	-
+src/gui/app_tools.odin:249	tool_icon_color	Color the tool icon by state and hover	-	ui/app/timeline_view.zig:3292	done	C1	Rest color is muted: the theme has no faint_ui token; no hover state on the row.
+src/gui/app_tools.odin:270	tool_row_icon	Choose the icon for a tool row or shell command	-	ui/app/tool_row.zig:257	done	C1	-
+src/gui/app_tools.odin:280	cmd_icon	Classify a command by program and subcommand to choose its icon	-	ui/app/tool_row.zig:192	done	C1	Test runners and toolchains are the default languages.json lists; wire gap: the languages setting.
+src/gui/app_tools.odin:329	bash_kind	Recognize simple shell read, search, and list commands	-	ui/app/tool_row.zig:110	done	C1	-
+src/gui/app_tools.odin:359	tool_verb	Show a verb that matches the tool and its state	-	ui/app/tool_row.zig:277	partial	C1	Wire gap: the server's own tool verb (it.tool_verb) of ymir tools.
 src/gui/app_tools.odin:412	is_delegate_ref	Recognize tool rows that refer to a delegated run	-	-	missing	G7	-
 src/gui/app_tools.odin:417	worker_name	Name a worker in a tool row	-	ui/app/app.zig:298	partial	G7	Zig labels worker views but does not format the agent and task for this row.
-src/gui/app_tools.odin:422	tool_as	Present a simple shell action as a read, search, or list	-	ui/client/timeline.zig:547; ui/app/timeline_view.zig:2661	partial	G7	Covers shell-list captions, not all categories.
+src/gui/app_tools.odin:422	tool_as	Present a simple shell action as a read, search, or list	-	ui/app/tool_row.zig:244	done	C1	-
 src/gui/app_tools.odin:437	tool_counts	Count changed lines for the patch of a successful edit	-	ui/client/diff.zig:LineCounts patch_counts	done	G0	-
 src/gui/app_tools.odin:445	tool_worker_link	Resolve a clickable worker from a tool row	-	-	missing	G7	-
 src/gui/app_tools.odin:457	tool_header	Draw the tool header with action, target, and state	tool_count_tip, tool_more_lines, worker_open_tip	ui/app/timeline_view.zig:2902	partial	G0	Patch +N -M done; no tool_count_tip tooltip, elapsed clock or worker link.
