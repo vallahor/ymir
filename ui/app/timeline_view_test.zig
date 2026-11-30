@@ -447,6 +447,9 @@ const MarkdownFrame = struct {
     changes: @import("diff_view.zig").DiffView = .{ .gpa = gpa },
     renderer: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1)),
     ctx: *Context,
+    queued: u32 = 0,
+    focused: bool = false,
+    lines: u16 = 24,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -459,11 +462,31 @@ const MarkdownFrame = struct {
                 "\"data\":{{\"text\":{f}}}}}]}}",
             .{std.json.fmt(body, .{})},
         );
+        try f.load(json);
+        return f;
+    }
+
+    /// A frame of one tool call: `fields` are the JSON fields of its data after `tool`.
+    fn init_tool(tool: []const u8, fields: []const u8, status: []const u8) !MarkdownFrame {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+        errdefer f.deinit();
+        const json = try f.arena.allocator().print(
+            "{{\"snapshot_seq\":1," ++
+                "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+                "\"items\":[{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"{s}\"," ++
+                "\"data\":{{\"tool\":\"{s}\",{s}}}}}]}}",
+            .{ status, tool, fields },
+        );
+        try f.load(json);
+        return f;
+    }
+
+    fn load(f: *MarkdownFrame, json: []const u8) !void {
+        const arena = f.arena.allocator();
         const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, .{
             .ignore_unknown_fields = true,
         });
         try f.timeline.load(arena, snapshot);
-        return f;
     }
 
     fn deinit(f: *MarkdownFrame) void {
@@ -477,12 +500,17 @@ const MarkdownFrame = struct {
 
     pub fn run(f: *MarkdownFrame, ctx: *Context) !void {
         try timeline_view.draw(&f.view, gpa, &f.timeline, ctx, .{
-            .lines = 24,
+            .lines = f.lines,
             .diff = &f.changes,
             .open = true,
-            .focused = false,
+            .focused = f.focused,
             .width = ctx.metrics.size.width,
+            .queued = f.queued,
         });
+    }
+
+    fn frame(f: *MarkdownFrame) !ymui.Frame {
+        return ymui.renderer.run_frame(f.ctx, &f.renderer, f);
     }
 
     fn record(f: *MarkdownFrame) ![]const u8 {
@@ -558,6 +586,317 @@ test "markdown: copy the fence source and show a timed check for that fence" {
     try testing.expect(std.mem.find(u8, expired, "icon=check") == null);
     try testing.expect(std.mem.find(u8, expired, "\"Copied\"") == null);
     try testing.expect(std.mem.find(u8, expired, "icon=copy") != null);
+    // reference: app_queue.odin:554-570 (ghost_button: the button takes the click; no row
+    // and no text gets selected)
+    try testing.expectEqual(null, f.view.cursor);
+}
+
+// reference: app_tools.odin:458-462 and 249-257 (the tool's own icon in the danger color) and
+// app_tools.odin:527-530 (an X in danger at the right of a failed row)
+test "tool card: a failed row keeps its tool icon in red and shows an X at the right" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"local script=[=[\\nx\"},\"error\":\"syntax error\"",
+        "failed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    const closed = try f.record();
+    try testing.expect(std.mem.find(u8, closed, "icon=circle_x") == null);
+    try testing.expect(std.mem.find(u8, closed, "color=danger \">\" icon=terminal") != null);
+    try testing.expect(std.mem.find(u8, closed, "color=danger \"×\" icon=close") != null);
+    const result = try f.frame();
+    const x = try label_box(&result, "×");
+    try testing.expect(x.x > (try label_box(&result, "local script=[=[")).x);
+}
+
+fn open_group(f: *MarkdownFrame) !void {
+    const group = "Show Work · 1 tools · 0 retained calls · 0 running shown";
+    // A failed call is not folded into a group.
+    const at = label_center(&try f.frame(), group) catch |err| switch (err) {
+        error.LabelNotShown => return,
+    };
+    try click(f, at);
+}
+
+// no reference test: git grep -n "fnamemodify\|span gap" a0301b53d -- src/gui finds none; the
+// reference draws each span at the end of the one before (app_tools.odin:810-822 `out_piece`).
+test "tool card: the code spans of an output line touch, with no gap between them" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"args\":{\"path\":\"a.lua\"},\"output\":\"local f = vim.fn.fnamemodify\"," ++
+            "\"x-ymir/highlight\":[{\"field\":\"output\",\"spans\":" ++
+            "[[0,5,1],[10,3,8],[13,1,14],[14,2,8],[16,1,14],[17,11,5]]}]",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    try click(&f, try label_center(&try f.frame(), "Read"));
+    const result = try f.frame();
+    const pieces = [_][]const u8{ " f = ", "vim", ".", "fn" };
+    var end = (try label_box(&result, "local")).x + (try label_box(&result, "local")).width;
+    for (pieces) |piece| {
+        const box = try label_box(&result, piece);
+        try testing.expectEqual(end, box.x);
+        end = box.x + box.width;
+    }
+}
+
+// reference: app_markdown.odin:585 (TAB_COLUMNS: a tab is 4 columns of a code line)
+test "tool card: a tab in an output line and in a diff line is four columns wide" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"args\":{\"path\":\"a.lua\"},\"output\":\"\\tlocal x\\nlocal y\"," ++
+            "\"x-ymir/highlight\":[{\"field\":\"output\",\"spans\":[[1,5,1],[9,5,1]]}]",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    try click(&f, try label_center(&try f.frame(), "Read"));
+    const result = try f.frame();
+    // A mono column: the advance of one letter of "local".
+    const column = (try label_box(&result, "local")).width / 5;
+    var found: [2]f32 = undefined;
+    var count: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text or count == 2) continue;
+        if (!std.mem.eql(u8, result.bytes(cmd.kind.text.text), "local")) continue;
+        found[count] = cmd.box.x;
+        count += 1;
+    }
+    try testing.expectEqual(2, count);
+    try testing.expectEqual(found[1] + 4 * column, found[0]);
+
+    var edit = try MarkdownFrame.init_tool(
+        "edit",
+        "\"args\":{\"path\":\"a.lua\",\"oldText\":\"a\",\"newText\":\"\\tb\"}",
+        "completed",
+    );
+    defer edit.deinit();
+    try open_group(&edit);
+    const diff = try edit.frame();
+    const plus = try label_box(&diff, "+");
+    try testing.expectEqual(plus.x + 5 * plus.width, (try label_box(&diff, "b")).x);
+}
+
+fn wheel_up(f: *MarkdownFrame) !void {
+    const point = try Testing.center_of(f.ctx, "timeline");
+    try f.renderer.push(.{ .wheel = .{ .position = point, .delta = .{ .x = 0, .y = -10 } } });
+    _ = try f.record();
+}
+
+fn shows(f: *MarkdownFrame, text: []const u8) !bool {
+    return std.mem.find(u8, try f.record(), text) != null;
+}
+
+// reference: headless jump_bottom.txt:12-34 (scrolled up, streamed text does not move the view;
+// the pill goes to the end and follows it again), app_layout.odin:914-920 (a sent prompt
+// follows the end).
+test "timeline follow: scrolled up, new text stays below; Scroll to end and a prompt follow" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    _ = try f.record();
+    try testing.expect(try shows(&f, "Streamed paragraph 40."));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+    try wheel_up(&f);
+    try testing.expect(!try shows(&f, "Streamed paragraph 40."));
+    try testing.expect(try shows(&f, "Scroll to end"));
+    const arena = f.arena.allocator();
+    try apply(&f.timeline, arena, try arena.print(
+        "{{\"session\":\"s\",\"type\":\"item.delta\",\"data\":{{\"item\":\"a\"," ++
+            "\"field\":\"text\",\"offset\":{d},\"text\":\"More text arrived.\"}}}}",
+        .{body.items.len},
+    ));
+    try testing.expect(!try shows(&f, "More text arrived."));
+    try click(&f, try label_center(&try f.frame(), "Scroll to end"));
+    try testing.expect(try shows(&f, "More text arrived."));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+    try wheel_up(&f);
+    try testing.expect(try shows(&f, "Scroll to end"));
+    try apply(&f.timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.started","data":{"id":"u2",
+        \\ "kind":"user_message","status":"completed","data":{"text":"next prompt"}}}
+    );
+    try testing.expect(try shows(&f, "next prompt"));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+}
+
+// reference: app_center.odin:343-348 (a new composer height draws the frame again with the
+// timeline pinned to its end)
+test "timeline follow: the end stays at the bottom while the composer grows and shrinks" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    _ = try f.record();
+    var gap: ?f32 = null;
+    for ([_]u16{ 24, 23, 21, 19, 21, 23, 24 }) |lines| {
+        f.lines = lines;
+        const result = try f.frame();
+        const list_id = f.ctx.find_tag("timeline") orelse return error.TagNotFound;
+        const list = f.ctx.box_of(list_id) orelse return error.TagNotFound;
+        const last = try label_box(&result, "Streamed paragraph 40.");
+        const below = list.y + list.height - (last.y + last.height);
+        // The gap under the last line is the same at every height: the end stays pinned.
+        try testing.expectEqual(gap orelse below, below);
+        gap = below;
+        try testing.expect(!try shows(&f, "Scroll to end"));
+    }
+}
+
+// reference: app_center.odin:216-266 (center_floats, draw_float: the arrow-down icon, the Small
+// label in dim, the surface fill with a border, " · %d queued"; i18n.odin:1805, 1810)
+test "timeline follow: the Scroll to end pill has its arrow, outline and queued count" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    _ = try f.record();
+    try wheel_up(&f);
+    const pill = try f.record();
+    const card = "color=surface radius=pill tag=scroll_to_end";
+    try testing.expect(std.mem.find(u8, pill, card) != null);
+    try testing.expect(std.mem.find(u8, pill, "icon=arrow_down") != null);
+    try testing.expect(std.mem.find(u8, pill, "role=small color=muted \"Scroll to end\"") != null);
+    f.queued = 2;
+    try testing.expect(try shows(&f, "\"Scroll to end · 2 queued\""));
+}
+
+fn click(f: *MarkdownFrame, point: ymui.event.Point) !void {
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+    _ = try f.record();
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
+    _ = try f.record();
+}
+
+// reference: app_tools.odin:518 (the collapsed title's "+%d lines", i18n.odin:2330) and
+// app_layout.odin:688 (a click on the row opens and closes it; open: tool_input_block)
+test "tool card: a click opens a script row into a fence with Copy and closes it again" {
+    const code = "local a = 1\nlocal b = 2\ntext(a + b)";
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"local a = 1\\nlocal b = 2\\ntext(a + b)\"},\"output\":\"3\"",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    const closed = try f.record();
+    try testing.expect(std.mem.find(u8, closed, "\"+2 lines\"") != null);
+    try testing.expect(std.mem.find(u8, closed, "local b") == null);
+    try testing.expect(std.mem.find(u8, closed, "more line") == null);
+    const header = try label_center(&try f.frame(), "Script");
+    try click(&f, header);
+    const open = try f.record();
+    try testing.expect(std.mem.find(u8, open, "local b") != null);
+    try testing.expect(std.mem.find(u8, open, "\"+2 lines\"") == null);
+    try testing.expect(f.ctx.find_tag("markdown_fence") != null);
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
+    try testing.expectEqualStrings(code, f.renderer.clipboard_text());
+    try click(&f, header);
+    const again = try f.record();
+    try testing.expect(std.mem.find(u8, again, "local b") == null);
+    try testing.expect(std.mem.find(u8, again, "\"+2 lines\"") != null);
+}
+
+// reference: app_queue.odin:554-570 (ghost_button takes the click: no row gets selected)
+test "markdown: a click on a Copy button copies and selects nothing" {
+    var f = try MarkdownFrame.init("Intro paragraph.\n\n```sh\nls -la\n```\n\nLast paragraph.");
+    defer f.deinit();
+    f.focused = true;
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
+    try testing.expectEqualStrings("ls -la", f.renderer.clipboard_text());
+    // The Wrap button's on state is a selection fill too: check the rows, not the buttons.
+    try testing.expect(std.mem.find(u8, try f.record(), "color=selection radius=none") == null);
+    try testing.expectEqual(null, f.view.cursor);
+    try f.renderer.move_to(f.ctx, "copy_message");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "copy_message"));
+    try testing.expect(std.mem.find(u8, f.renderer.clipboard_text(), "Last paragraph.") != null);
+    try testing.expect(std.mem.find(u8, try f.record(), "color=selection radius=none") == null);
+    try testing.expectEqual(null, f.view.cursor);
+}
+
+// no reference test: git grep -n "wrap" a0301b53d -- src/gui/app_markdown_test.odin finds no
+// width check; the reference wraps every line of a message to the column (app_markdown.odin:25)
+test "markdown: list items, bold and inline code wrap inside the column" {
+    var f = try MarkdownFrame.init(
+        "1. **Numbered** item with `inline_code_value` that keeps going far past the right " ++
+            "edge of the column so it has to wrap = true and the next words follow\n" ++
+            "2. second\n\n" ++
+            "O que vazava: depois de **qualquer** resize os eventos ficavam presos em `true`. " ++
+            "Com isso, cada redraw remontava a linha inteira e a largura nao era refeita.",
+    );
+    defer f.deinit();
+    f.renderer.frame_metrics.size.width = 420;
+    _ = try f.record();
+    const result = try f.frame();
+    const list_id = f.ctx.find_tag("timeline") orelse return error.TagNotFound;
+    const list = f.ctx.box_of(list_id) orelse return error.TagNotFound;
+    var texts: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        texts += 1;
+        if (cmd.box.x + cmd.box.width > list.x + list.width + 0.5) {
+            std.debug.print("PAST {s} {d} > {d}\n", .{
+                result.bytes(cmd.kind.text.text), cmd.box.x + cmd.box.width, list.x + list.width,
+            });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(texts > 6);
+}
+
+/// The tooltip text over the element with `tag`, after the hover delay.
+fn tip_of(f: *MarkdownFrame, tag: []const u8) ![]const u8 {
+    try f.renderer.move_to(f.ctx, tag);
+    _ = try f.record();
+    f.renderer.clock_ms += 500;
+    _ = try f.record();
+    _ = try f.record();
+    for (f.ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        return f.ctx.event_text(cmd.kind.text.text);
+    }
+    return error.MissingTooltip;
+}
+
+// reference: app_markdown.odin:1037-1100 (md_code_buttons: Wrap, Run for shell fences, Copy;
+// tips i18n.odin:2352-2355), app_term.odin:120-150 (shell_command, shell_lang)
+test "markdown: a shell fence has Run, its tips name each button, other fences have no Run" {
+    var f = try MarkdownFrame.init(
+        "```sh\n$ ls -la\nfile.txt\n$ pwd\n```\n\n```python\nprint(1)\n```",
+    );
+    defer f.deinit();
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "run_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "run_fence"));
+    try testing.expectEqualStrings("ls -la\npwd", f.view.take_run() orelse return error.NoRun);
+    try testing.expectEqual(null, f.view.take_run());
+    // A click mutes the tip of its button until another one is hovered.
+    try testing.expectEqualStrings("Copy code", try tip_of(&f, "copy_fence"));
+    try testing.expectEqualStrings("Disable line wrap", try tip_of(&f, "wrap_fence"));
+    try testing.expectEqualStrings("Run in terminal", try tip_of(&f, "run_fence"));
+    // The second fence: hovered, it has Copy and Wrap but no Run.
+    const result = try f.frame();
+    const python = try label_box(&result, "print(1)");
+    try f.renderer.push(.{ .motion = .{ .position = python.center() } });
+    _ = try f.record();
+    const hovered = try f.record();
+    try testing.expectEqual(1, std.mem.count(u8, hovered, "icon=wrap"));
+    try testing.expect(std.mem.find(u8, hovered, "icon=play") == null);
 }
 
 test "markdown: task boxes replace list markers and dim only completed items" {

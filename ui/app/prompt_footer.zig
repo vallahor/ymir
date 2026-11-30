@@ -26,7 +26,7 @@ pub const Submission = enum(u8) {
             .send => "Send prompt",
             .queue => "Queue prompt for the running turn",
             .command => "Run shell command",
-            .stop => "Interrupt the running turn",
+            .stop => "Stop",
         };
     }
 };
@@ -93,6 +93,8 @@ pub fn draw(
     submission: Submission,
     recalled: bool,
     attach_open: ?*bool,
+    /// Stop sent the abort and the run has not ended: Stop is off until then.
+    stopping: bool,
 ) Error!Action {
     const d = diameter(&ctx.metrics);
     const pixels = ctx.metrics.unit == .pixel;
@@ -175,8 +177,11 @@ pub fn draw(
         _ = try control(ctx, .mic, .mic, "", d, false, "Voice input is unavailable");
         if (pixels) try gap(ctx, .mic_send, scale);
         if (submission == .stop) {
-            const tip = submission.tip();
-            if (try control(ctx, .stop, .square, "", d, true, tip) != null) action = .stop;
+            const tip = if (stopping)
+                "Stopping — waiting for the agent to end the run"
+            else
+                submission.tip();
+            if (try control(ctx, .stop, .square, "", d, !stopping, tip) != null) action = .stop;
         } else {
             const enabled = submission != .empty and submission != .missing_command;
             if (try control(ctx, .send, .arrow_up, "", d, enabled, submission.tip())) |mods| {

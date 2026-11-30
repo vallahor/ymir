@@ -53,10 +53,10 @@ border 276,80 458x59 color=border kind=thin radius=bubble width=1,1,1,1 tag=user
 text 148,171.5 304x16 role=ui color=text "The view gives each line one row, so a"
 text 460,171.5 32x16 role=bold color=strong "long"
 text 492,171.5 80x16 role=ui color=text " line with"
-rectangle 580,173.5 90x17.5 color=text radius=chip
+rectangle 580,173.5 98x17.5 color=text radius=chip
 text 585,174.25 88x16 role=mono color=text "inline code"
-text 670,171.5 64x16 role=ui color=text " ends at"
-text 148,193 376x16 role=ui color=text "the edge of the pane and the last word is lost."
+text 678,171.5 40x16 role=ui color=text " ends"
+text 148,193 400x16 role=ui color=text "at the edge of the pane and the last word is lost."
 text 152,227.25 8x16 role=ui color=muted "•"
 text 172,224.5 536x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines under"
 text 172,246 64x16 role=ui color=text "its text"

@@ -998,6 +998,10 @@ fn script_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     app.view.toggle_group(0);
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work") != null);
+    // A closed script row shows its first line; open, the whole script.
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"+9 lines\"") != null);
+    app.view.set_open(0, true);
+    _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "code=keyword") != null);
     // The footer leaves less room for the script. Follow the turn to see its nested edit.
     app.view.key(&app.timeline, .follow);
@@ -1258,6 +1262,37 @@ fn wrap_frames(
     }
     // The last word of the paragraph shows.
     try testing.expect(std.mem.find(u8, t.recorded(), "lost.") != null);
+}
+
+// reference: app_term.odin:96-118 (term_run: the command typed into the last terminal, as if
+// Enter was pressed)
+test "app timeline: Run on a shell block types its command into a terminal" {
+    const json =
+        \\{"session":{"id":"s_beta","status":"idle","last_seq":2},"snapshot_seq":2,"items":[
+        \\{"id":"a","kind":"agent_message","status":"completed",
+        \\ "data":{"text":"```sh\n$ ls -la\nout\n```"}}]}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    app.terminals.available = true;
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{});
+    try app.timeline.load(arena.allocator(), snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.move_to(ctx, "markdown_fence");
+    _ = try t.settle(ctx, &app);
+    try t.move_to(ctx, "run_fence");
+    _ = try t.settle(ctx, &app);
+    try t.click((try box_of(ctx, "run_fence")).center());
+    _ = try t.settle(ctx, &app);
+    const tab = app.terminals.active() orelse return error.NoTerminal;
+    try testing.expectEqualStrings("ls -la\r", tab.input.items);
 }
 
 test "app timeline: long messages wrap at the width and again after a resize, in cells" {

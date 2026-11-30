@@ -7,8 +7,9 @@
 //! and for a script the path of each file before its lines; the first
 //! `PATCH_LINES_COLLAPSED` lines until Enter. A nested call under a parent that shows the patch
 //! shows no diff of its own. An edit call with no patch (an older server) and a file change
-//! show their diff the same way, the first `BLOCK_LINES_COLLAPSED` lines until Enter. A codemode
-//! call shows its Lua script the same way. The code spans the server sends for a text (a
+//! show their diff the same way, the first `BLOCK_LINES_COLLAPSED` lines until Enter. A closed
+//! codemode or bash call shows its input's first line and "+N lines" for the others; open, the
+//! whole input is a code block with Copy and Wrap. The code spans the server sends for a text (a
 //! script, a read's output, a patch, a fenced code block) color its parts in the theme's
 //! colors of their roles; a text with no spans shows plain.
 //!
@@ -31,8 +32,9 @@
 //! The sideways wheel over the list (a horizontal wheel, a trackpad swipe, Shift with the
 //! wheel) moves these lines too: a wheel unit is one Left or Right.
 //!
-//! The pointer: a press on a line puts the cursor on its row; a double press, or a press on a
-//! tool row's chevron, opens or closes the row's output. The wheel scrolls the list.
+//! The pointer: a press on a line puts the cursor on its row; a press on a tool row's line, on
+//! the count of its hidden lines or on its chevron, or a double press on its other lines, opens
+//! or closes the row's output. The wheel scrolls the list.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -67,8 +69,7 @@ const assert = std.debug.assert;
 pub const LINES_MAX: u32 = 1 << 20;
 /// The bytes of one drawn line; a longer line shows its start.
 pub const LINE_BYTES_MAX: u32 = 1024;
-/// The block lines a closed tool row shows (an edit's diff, a codemode script); Enter shows
-/// the rest.
+/// The block lines a closed tool row shows (an edit's diff); Enter shows the rest.
 pub const BLOCK_LINES_COLLAPSED: u32 = 8;
 /// The patch lines a closed tool row shows; Enter shows the rest.
 pub const PATCH_LINES_COLLAPSED: u32 = 24;
@@ -78,6 +79,8 @@ pub const CODE_PARTS_MAX: u32 = 64;
 pub const INLINE_SPANS_MAX: u32 = 64;
 /// The stale lines of the wrap cache before it starts again, if they are half of it.
 pub const WRAP_STALE_MIN: u32 = 4096;
+/// The bytes of a code block's Run command; a longer one does not run.
+pub const RUN_BYTES_MAX: u32 = 4096;
 /// The bytes `c` copies of a row; a longer text copies its start.
 pub const COPY_BYTES_MAX: u32 = 1 << 18;
 /// The columns one Left or Right moves the cursor row's blocks sideways.
@@ -116,8 +119,6 @@ pub const LineKind = enum(u8) {
     diff_meta,
     /// The path of a file of a script's patch.
     patch_path,
-    /// A line of a codemode script.
-    script,
     /// How many block lines a closed row hides, in `len`.
     more,
 };
@@ -133,6 +134,8 @@ pub const Line = struct {
     first: bool = false,
     /// A part of the row's patch, not of its block.
     patch: bool = false,
+    /// A `language` or `code` line of an open tool row's input (`input_of`), not of its body.
+    input: bool = false,
     /// A wrapped line (`user`, `text`, `heading`, `list`, `failure`): its piece of the
     /// line's content (the text, the heading's text, or the list item's text after its
     /// marker), as offsets in the content.
@@ -260,6 +263,12 @@ pub const View = struct {
     stats: FrameStats = .{},
     working_since_ms: ?u64 = null,
     follow_requested: bool = false,
+    run_bytes: [RUN_BYTES_MAX]u8 = undefined,
+    run_len: u32 = 0,
+    /// The user scrolled the list away from its end: a new last line does not pull the view.
+    away: bool = false,
+    /// The rows of the last frame: a new user message follows the end.
+    rows_seen: u32 = 0,
     last_list: ymui.Id = .none,
     last_first: u32 = 0,
     drawn_origin: f32 = 0,
@@ -299,6 +308,25 @@ pub const View = struct {
         view.source_line = target.line;
     }
 
+    /// The command of a code block's Run, once after the frame: the app types it into a
+    /// terminal.
+    pub fn take_run(view: *View) ?[]const u8 {
+        const len = view.run_len;
+        if (len == 0) return null;
+        view.run_len = 0;
+        return view.run_bytes[0..len];
+    }
+
+    /// Keeps the command of a shell block's text for `take_run`; a longer one does not run.
+    fn request_run(view: *View, text: []const u8) void {
+        var writer: std.Io.Writer = .fixed(&view.run_bytes);
+        shell_command(text, &writer) catch {
+            view.run_len = 0;
+            return;
+        };
+        view.run_len = @intCast(writer.buffered().len);
+    }
+
     /// Consume once after the frame, before its text is released.
     pub fn take_rich_export(view: *View) ?rich_view.ExportRequest {
         const request = view.rich_export;
@@ -326,6 +354,8 @@ pub const View = struct {
         view.groups_open = .empty;
         view.working_since_ms = null;
         view.follow_requested = false;
+        view.away = false;
+        view.rows_seen = 0;
         view.copy_pending = false;
         view.copied_fence = null;
         view.link_epoch +%= 1;
@@ -443,7 +473,6 @@ pub const View = struct {
             .diff_context,
             .diff_meta,
             .patch_path,
-            .script,
             => true,
             .blank,
             .user,
@@ -683,6 +712,9 @@ pub const View = struct {
                 if (!entry.covered) {
                     if (!try view.add_patch(gpa, row, entry.open)) return;
                 }
+                if (entry.open) {
+                    if (!try view.add_input(gpa, row, layout)) return;
+                }
                 if (!try view.add_block(gpa, row, entry.open, entry.covered)) return;
                 // A file change's body is its diff: the block shows it.
                 if (!entry.open or row.kind == .file_change) return;
@@ -901,7 +933,7 @@ pub const View = struct {
                     base.len -= 2;
                     content = part[2..];
                     width -= measure_width(layout.measure, "│ ");
-                    break :runs inline_runs(content, &runs_buffer);
+                    break :runs inline_runs(layout, content, &runs_buffer);
                 },
                 .table_head, .table_body => {
                     if (line.kind == .table_head) {
@@ -980,10 +1012,10 @@ pub const View = struct {
                         rich.LIST_INDENT * layout.pixel_scale
                     else
                         measure_width(layout.measure, bullet_of(item, &bullet_buffer));
-                    break :runs inline_runs(content, &runs_buffer);
+                    break :runs inline_runs(layout, content, &runs_buffer);
                 },
                 .text => runs: {
-                    if (!user) break :runs inline_runs(content, &runs_buffer);
+                    if (!user) break :runs inline_runs(layout, content, &runs_buffer);
                     width -= layout.user_mark;
                     if (layout.pixel_scale > 0) {
                         break :runs bubble_runs(layout, content, &image_runs);
@@ -1110,7 +1142,8 @@ pub const View = struct {
     ) Allocator.Error!bool {
         const kind = block_kind_of(row);
         if (covered and kind == .diff) return true;
-        if (kind == .none) return true;
+        // A script shows as the open row's input (`add_input`).
+        if (kind != .diff) return true;
         var lines: markdown.Lines = .init(block_of(row), false);
         var shown: u32 = 0;
         var hidden: u32 = 0;
@@ -1120,22 +1153,55 @@ pub const View = struct {
                 continue;
             }
             const bytes = lines.bytes(line);
-            var block_line: Line = .{
+            const block_line: Line = .{
                 .row = row.index,
-                .kind = .script,
+                .kind = diff_line_kind(bytes, row.kind == .file_change),
                 .start = line.start,
                 .len = line.len,
             };
-            switch (kind) {
-                .none => unreachable,
-                .diff => block_line.kind = diff_line_kind(bytes, row.kind == .file_change),
-                .script => {},
-            }
             if (!try view.add(gpa, block_line)) return false;
             shown += 1;
         }
         if (hidden == 0) return true;
         return view.add(gpa, .{ .row = row.index, .kind = .more, .len = hidden });
+    }
+
+    /// The input of an open tool row as a fence: its language line, then its lines, wrapped
+    /// to the fence's inner width unless the fence's Wrap is off.
+    fn add_input(view: *View, gpa: Allocator, row: RowView, layout: Layout) Allocator.Error!bool {
+        const input = input_of(row);
+        if (input.len == 0) return true;
+        const header: Line = .{
+            .row = row.index,
+            .kind = .language,
+            .input = true,
+            .fence_icon = fence_icon(input_language(row)),
+        };
+        if (!try view.add(gpa, header)) return false;
+        const fence: BlockKey = .{ .row = row.index, .start = 0 };
+        const wrapped = layout.pixel_scale > 0 and !view.unwrapped.contains(fence);
+        const inner = layout.width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
+        var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        var lines: markdown.Lines = .init(input, false);
+        while (lines.next()) |line| {
+            if (view.cached.items.len - view.row_start >= LINES_MAX) return false;
+            const content = lines.bytes(line);
+            var base: Line = .{
+                .row = row.index,
+                .kind = .code,
+                .input = true,
+                .start = line.start,
+                .len = line.len,
+            };
+            if (wrapped) {
+                const runs = plain_runs(content, .mono, &runs_buffer);
+                try view.add_pieces(gpa, layout.measure, base, content, runs, inner);
+                continue;
+            }
+            base.piece_end = line.len;
+            if (!try view.add(gpa, base)) return false;
+        }
+        return true;
     }
 
     /// Appends a line of the row from `row_start`; false at `LINES_MAX` lines of the row.
@@ -1180,6 +1246,31 @@ fn block_of(row: RowView) []const u8 {
     return switch (row.detail) {
         .tool => row.block,
         .file_change => row.body,
+        else => "",
+    };
+}
+
+/// The input an open tool row shows as a code block: a codemode call's script or a bash
+/// call's command; empty for other rows.
+fn input_of(row: RowView) []const u8 {
+    return switch (row.detail) {
+        .tool => |tool| switch (tool.verb) {
+            .codemode => if (tool.block_kind == .script) row.block else row.subject,
+            .bash, .shell_list => row.subject,
+            .read, .edit, .write, .list, .other => "",
+        },
+        else => "",
+    };
+}
+
+/// The fence language of a tool row's input: Lua for a script, sh for a command.
+fn input_language(row: RowView) []const u8 {
+    return switch (row.detail) {
+        .tool => |tool| switch (tool.verb) {
+            .codemode => "lua",
+            .bash, .shell_list => "sh",
+            .read, .edit, .write, .list, .other => "",
+        },
         else => "",
     };
 }
@@ -1284,7 +1375,13 @@ fn plain_runs(
 }
 
 /// The parts of a markdown line that show, in the roles `draw_inline` gives them.
-fn inline_runs(bytes: []const u8, buffer: *[INLINE_SPANS_MAX]text_wrap.Run) []const text_wrap.Run {
+/// In pixels an inline code or path span is a chip: its padding and a path's icon slot are a
+/// part of its width, so the wrap leaves room for them.
+fn inline_runs(
+    layout: Layout,
+    bytes: []const u8,
+    buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
+) []const text_wrap.Run {
     var parts: markdown.Inline = .init(bytes);
     var count: u32 = 0;
     var start: u32 = 0;
@@ -1300,6 +1397,18 @@ fn inline_runs(bytes: []const u8, buffer: *[INLINE_SPANS_MAX]text_wrap.Run) []co
             .text, .link, .italic, .strike, .path => .ui,
         };
         buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
+        const scale = layout.pixel_scale;
+        if (scale > 0) {
+            const text = bytes[span.start..][0..span.len];
+            const measure = layout.measure;
+            buffer[count].box_width = switch (span.kind) {
+                .code => measure.function(measure.renderer, .mono, text).width +
+                    2 * rich.CODE_PAD * scale,
+                .path => measure_width(measure, std.fs.path.basenamePosix(text)) +
+                    (rich.FILE_ICON_SLOT + 2 * rich.FILE_PAD) * scale,
+                .text, .link, .italic, .strike, .bold => null,
+            };
+        }
         count += 1;
     }
     return buffer[0..count];
@@ -1351,6 +1460,10 @@ pub const DrawOptions = struct {
     open: bool,
     /// The width of the timeline in the frame's unit: the messages wrap to it.
     width: f32,
+    /// The prompts that wait to be sent: the Scroll to end pill counts them.
+    queued: u32 = 0,
+    /// Stop sent the abort and the run has not ended: the working line says so.
+    stopping: bool = false,
 };
 
 const Band = struct {
@@ -1442,11 +1555,14 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         }
         if ((line.kind == .code or line.kind == .language) and
             (last or next.?.kind != .code)) b.after += rich.FENCE_PAD_Y * scale;
-        if (last) {
+        // An input fence ends a tool row, not a message: no message footer under it.
+        if (last and !line.input) {
             b.after += s.reply;
             b.action = s.action_line;
         }
-    } else if (last and (view.rows.items[line.row].foldable or line.kind == .tool) and
+    }
+    if ((!message or line.input) and last and
+        (view.rows.items[line.row].foldable or line.kind == .tool or line.input) and
         (next == null or (next.?.kind != .work and next.?.kind != .tool)))
     {
         // A working indicator hangs one tool pitch below the last row.
@@ -1576,9 +1692,23 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ymui.box_end(ctx);
         return;
     }
+    const rows_now = timeline.row_count();
+    if (rows_now > view.rows_seen) {
+        // A sent prompt shows: the view goes to the end and follows it again.
+        for (view.rows_seen..rows_now) |index| {
+            if (timeline.row(@intCast(index)).kind != .user_message) continue;
+            view.cursor = null;
+            view.follow_requested = true;
+            break;
+        }
+    }
+    view.rows_seen = rows_now;
+    if (view.follow_requested) view.away = false;
     const finding = view.find.shown;
     const force = finding and view.find.go;
     const reveal = if (force) view.find.reveal(view, ctx, timeline) else if (finding)
+        null
+    else if (view.cursor == null and view.away)
         null
     else
         view.reveal(count);
@@ -1600,13 +1730,33 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             },
         });
     };
-    const measured = view.content_offset(ctx, window.first);
     const density = ctx.metrics.density;
     const snap = !cells and density > 0;
-    const drawn = if (snap) @round(measured * density) / density else measured;
+    // Following the end, the last line ends at the bottom whatever the height: a line above
+    // the window shows in part. The list offset counts whole lines, so without this the end
+    // moves by up to a line when the height changes (the composer grows or shrinks).
+    var pin: f32 = 0;
+    const following = reveal != null and reveal.? + 1 == count and view.cursor == null;
+    if (!cells and measured_rows and following) {
+        var used: f32 = 0;
+        var index = window.first;
+        while (index < count and used <= height) : (index += 1)
+            used += band(view, ctx, index).height();
+        if (index == count) {
+            while (window.first > 0 and used < height) {
+                window.first -= 1;
+                used += band(view, ctx, window.first).height();
+            }
+            if (used > height) pin = height - used;
+        }
+    }
+    const measured = view.content_offset(ctx, window.first);
+    const view_top = measured - pin;
+    const drawn = if (snap) @round(view_top * density) / density else view_top;
     ctx.scroll_viewport = .{ .id = window.id, .offset_y = drawn };
     view.drawn_origin = measured - drawn;
-    if (snap) {
+    const shifted_rows = snap or pin != 0;
+    if (shifted_rows) {
         // Recycling already moved the rows by `measured`. Apply only the residual to
         // their layout, not to the list's hit box, viewport clip or sticky button.
         // Allow a device pixel of overdraw below the outer clip for fractional origins.
@@ -1620,12 +1770,21 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         try ctx.open(try ctx.make_id(@src(), .none), content, .{});
     }
     view.follow_requested = false;
+    var below: f32 = 0;
     if (measured_rows) {
         window.end = window.first;
         var used = view.drawn_origin;
         while (window.end < count and used < height) : (window.end += 1)
             used += band(view, ctx, window.end).height();
+        // How far the content goes past the view, up to the distance that still follows.
+        below = used - height;
+        var next = window.end;
+        while (next < count and below < FOLLOW_NEAR * rich_scale(ctx)) : (next += 1)
+            below += band(view, ctx, next).height();
     }
+    // Scrolled to near the end, the view follows the end again; farther up it stays.
+    if (view.cursor == null) view.away = window.end < count and
+        (!measured_rows or below >= FOLLOW_NEAR * rich_scale(ctx));
     const end = @min(window.end, message_count);
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
@@ -1741,8 +1900,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .height = .{ .fixed = b.body },
                 // A script line and a markdown line are their parts side by side.
                 .gap = switch (line.kind) {
-                    .script, .text, .heading, .list, .quote => .none,
+                    .text, .heading, .list, .quote => .none,
                     .table_head, .table_body, .code => .none,
+                    // Code spans side by side; `code_lead` keeps the gap after the indent.
+                    .output, .diff_add, .diff_remove, .diff_context => .none,
                     else => .sm,
                 },
                 .align_y = switch (line.kind) {
@@ -1787,6 +1948,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         var buffer: [64]u8 = undefined;
         const caption = if (timeline.running_compactions > 0)
             "Compacting context"
+        else if (options.stopping)
+            std.mem.print(&buffer, "Working for {d}s · Stopping…", .{elapsed / 1000}) catch
+                unreachable
         else
             std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch unreachable;
         if (cells) {
@@ -1800,18 +1964,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
     }
-    if (snap) ctx.close();
+    if (shifted_rows) ctx.close();
     if (window.end < count) {
-        _ = try ymui.layer.layer_begin(ctx, @src(), .{
-            .placement = .parent_bottom,
-            .card = .{ .fill = .raised, .radius = .round },
-        });
-        if (try ymui.button(ctx, @src(), "Scroll to end", .{})) {
+        if (try scroll_to_end(ctx, options.queued)) {
             view.cursor = null;
             view.follow_requested = true;
             ctx.refresh(@src());
         }
-        ymui.layer.layer_end(ctx);
     }
     ymui.scroll.scroll_list_end(ctx);
     view.last_first = window.first;
@@ -1859,7 +2018,9 @@ fn list_press(
             continue;
         }
         view.point(line.row);
-        if (mouse.clicks == 2 and openable(timeline.row(line.row).kind)) {
+        const header = line.kind == .tool or line.kind == .more;
+        const clicks: u8 = if (header) 1 else 2;
+        if (mouse.clicks == clicks and openable(timeline.row(line.row).kind)) {
             view.set_open(line.row, !view.open.isSet(line.row));
         }
         ctx.refresh(@src());
@@ -1883,6 +2044,81 @@ fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
         ctx.refresh(@src());
     }
 }
+
+/// The pill over the bottom of the list while the view is not at its end: an arrow down and
+/// "Scroll to end", with " · N queued" while prompts wait. True on a click.
+fn scroll_to_end(ctx: *Context, queued: u32) Error!bool {
+    var buffer: [64]u8 = undefined;
+    const text = if (queued > 0)
+        std.mem.print(&buffer, "Scroll to end · {d} queued", .{queued}) catch unreachable
+    else
+        "Scroll to end";
+    const pixels = ctx.metrics.unit == .pixel;
+    _ = try ymui.layer.layer_begin(ctx, @src(), .{
+        .placement = .parent_bottom,
+        .shadow = false,
+        .card = .{ .padding = .none, .padding_bottom = if (pixels) .md else .none },
+    });
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "scroll_to_end",
+        .semantic = .button,
+        .accessible_label = text,
+        .height = if (pixels) .{ .fixed = 28 * ctx.metrics.line / 20 } else .fit,
+        .padding_left = if (pixels) .md else .none,
+        .padding_right = if (pixels) .lg else .none,
+        .gap = if (pixels) .sm else .none,
+        .align_y = .center,
+        .fill = if (hit.hovered) .hover else .surface,
+        .border = if (pixels) .thin else .none,
+        .border_color = .border,
+        .popup_shadow = pixels,
+        .radius = .pill,
+    });
+    const color: ColorToken = if (hit.hovered) .strong else .muted;
+    const arrow: ymui.command.Icon = .arrow_down;
+    _ = try ymui.label(ctx, @src(), arrow.glyph(), .{
+        .icon = arrow,
+        .color = color,
+        .wrap = .none,
+    });
+    _ = try ymui.label(ctx, @src(), text, .{ .role = .small, .color = color, .wrap = .none });
+    ymui.element.box_end(ctx);
+    ymui.layer.layer_end(ctx);
+    return hit.fired();
+}
+
+/// The fence languages whose code Run types into a terminal.
+fn shell_language(language: []const u8) bool {
+    const Shell = enum { sh, bash, zsh, shell, console, shellsession, terminal };
+    var lower: [16]u8 = undefined;
+    if (language.len > lower.len) return false;
+    return std.meta.stringToEnum(Shell, std.ascii.lowerString(&lower, language)) != null;
+}
+
+/// The command of a shell block: the lines after a `$ ` or `% ` prompt, without it (the
+/// other lines are output); with no prompt, the whole text without the spaces around it.
+fn shell_command(text: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    var prompted = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimStart(u8, std.mem.trimEnd(u8, raw, "\r"), " \t");
+        const prompt = std.mem.startsWith(u8, line, "$ ") or std.mem.startsWith(u8, line, "% ");
+        if (!prompt) continue;
+        if (prompted) try out.writeByte('\n');
+        try out.writeAll(line[2..]);
+        prompted = true;
+    }
+    if (!prompted) try out.writeAll(std.mem.trim(u8, text, " \t\r\n"));
+}
+
+fn first_word(text: []const u8) []const u8 {
+    return text[0 .. std.mem.findAny(u8, text, " \t") orelse text.len];
+}
+
+/// Logical pixels: scrolled down to this close to the end, the view follows the end again.
+const FOLLOW_NEAR: f32 = 48;
 
 const BlockKey = struct { row: u32, start: u32 };
 const COPIED_MS = 1200;
@@ -1983,26 +2219,51 @@ fn draw_fence(
             const copied = if (feedback) |f| std.meta.eql(f.key, key) and
                 ctx.now_ms < f.until_ms else false;
             const copy_src = @src();
-            // A press can hold the copy button while the card itself is not hovered.
-            const held = ctx.capture == ymui.id.make(lane, copy_src, .none);
+            const wrap_src = @src();
+            const run_src = @src();
+            // A press can hold a button while the card itself is not hovered.
+            const held = ctx.capture != .none and
+                (ctx.capture == ymui.id.make(lane, copy_src, .none) or
+                    ctx.capture == ymui.id.make(lane, wrap_src, .none) or
+                    ctx.capture == ymui.id.make(lane, run_src, .none));
             if (hovered or copied or held) {
                 try ymui.spacer(ctx, @src(), .none);
+                const body = if (initial.input) input_of(row) else fence_body(row.body, key.start);
+                const wrapped = !view.unwrapped.contains(key);
+                if (try ymui.icon_button(ctx, wrap_src, .wrap, .{
+                    .tag = "wrap_fence",
+                    .on = wrapped,
+                    .tip = if (wrapped) "Disable line wrap" else "Wrap lines",
+                })) {
+                    if (!view.unwrapped.remove(key)) try view.unwrapped.put(gpa, key, {});
+                    view.check_from = @min(view.check_from, row.index);
+                    view.rows.items[row.index].fence_changed = true;
+                    ctx.refresh(@src());
+                }
+                const language = if (initial.input)
+                    input_language(row)
+                else
+                    first_word(part_of(line, row));
+                if (shell_language(language)) {
+                    if (try ymui.icon_button(ctx, run_src, .play, .{
+                        .tag = "run_fence",
+                        .tip = "Run in terminal",
+                    })) {
+                        view.request_run(body);
+                        ctx.refresh(@src());
+                    }
+                }
                 if (copied) {
                     _ = try ymui.label(ctx, @src(), "Copied", .{ .role = .small, .wrap = .none });
                     ctx.wake_at(feedback.?.until_ms, @src());
                 }
                 const icon: ymui.command.Icon = if (copied) .check else .copy;
-                if (try ymui.icon_button(ctx, copy_src, icon, .{ .tag = "copy_fence" })) {
-                    try ctx.copy(fence_body(row.body, key.start));
-                    view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
-                    ctx.refresh(@src());
-                }
-                if (try ymui.icon_button(ctx, @src(), .wrap, .{
-                    .on = !view.unwrapped.contains(key),
+                if (try ymui.icon_button(ctx, copy_src, icon, .{
+                    .tag = "copy_fence",
+                    .tip = if (copied) "" else "Copy code",
                 })) {
-                    if (!view.unwrapped.remove(key)) try view.unwrapped.put(gpa, key, {});
-                    view.check_from = @min(view.check_from, row.index);
-                    view.rows.items[row.index].fence_changed = true;
+                    try ctx.copy(body);
+                    view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
                     ctx.refresh(@src());
                 }
             }
@@ -2011,11 +2272,11 @@ fn draw_fence(
             const offset = if (view.shifted(line) and view.unwrapped.contains(key)) shift else 0;
             const visible = cut(ctx, .mono, piece, offset);
             try draw_fence_code(
-                Marks.of(&view.find, row),
+                if (line.input) .{} else Marks.of(&view.find, row),
                 ctx,
                 visible,
                 line.start + line.piece_start + @as(u32, @intCast(piece.len - visible.len)),
-                row.body_code,
+                code_of(line, row),
             );
         }
         ymui.row_end(ctx);
@@ -2237,7 +2498,7 @@ fn fill_of(kind: LineKind, ctx: *const Context) ColorToken {
     const inset = ctx.options.theme.title_fill;
     return switch (kind) {
         .code, .language => if (cells) .raised else inset,
-        .script, .output => if (cells) .none else inset,
+        .output => if (cells) .none else inset,
         .diff_add => .diff_add,
         .diff_remove => .diff_remove,
         else => .none,
@@ -2254,13 +2515,13 @@ fn keeps_fill(kind: LineKind) bool {
 
 /// The part of the row's text that a line shows.
 fn part_of(line: Line, row: RowView) []const u8 {
+    if (line.input) return input_of(row)[line.start..][0..line.len];
     return if (line.patch) row.patch[line.start..][0..line.len] else switch (line.kind) {
         .diff_add,
         .diff_remove,
         .diff_context,
         .diff_meta,
         .patch_path,
-        .script,
         => block_of(row)[line.start..][0..line.len],
         .failure => row.extra[line.start..][0..line.len],
         // A count, not a part of a text.
@@ -2278,7 +2539,6 @@ fn block_role(kind: LineKind) ymui.metrics.TextRole {
 fn lead_width(ctx: *Context, line: Line, row: RowView) f32 {
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     return switch (line.kind) {
-        .script => ctx.text_size(.ui, indent_and_space(depth_of(row) + 1)).width,
         .output,
         .diff_add,
         .diff_remove,
@@ -2288,6 +2548,12 @@ fn lead_width(ctx: *Context, line: Line, row: RowView) f32 {
         => ctx.text_size(.ui, indent(depth_of(row) + 1)).width + gap,
         else => 0,
     };
+}
+
+/// The indent of a block line of `row` and the gap after it, before the line's code spans.
+fn code_lead(ctx: *Context, row: RowView) Error!void {
+    try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+    try horizontal_gap(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
 }
 
 /// The text of a line `offset` to the right of its start, from a grapheme start.
@@ -2493,7 +2759,8 @@ fn draw_line(
     offset: f32,
 ) Error!void {
     const part = part_of(line, row);
-    const marks = Marks.of(&view.find, row);
+    // Find marks offsets in the row's body; an input line is not a part of it.
+    const marks: Marks = if (line.input) .{} else Marks.of(&view.find, row);
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
     const site: LinkSite = .{ .view = view, .row = &row };
     switch (line.kind) {
@@ -2616,7 +2883,7 @@ fn draw_line(
         .code => {
             const spans = code_of(line, row);
             if (spans.len == 0) {
-                try marks.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
+                try code_label(marks, ctx, visible, .{ .role = .mono, .wrap = .none });
             } else {
                 const text = clip(part);
                 const skipped: u32 = @intCast(text.len - visible.len);
@@ -2633,9 +2900,8 @@ fn draw_line(
         },
         .tool => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
-            const icon: ymui.command.Icon = if (row.state == .failed)
-                .circle_x
-            else switch (row.detail) {
+            const failed = row.state == .failed;
+            const icon: ymui.command.Icon = switch (row.detail) {
                 .tool => |tool| switch (tool.verb) {
                     .read => .eye,
                     .bash, .shell_list => .terminal,
@@ -2674,8 +2940,19 @@ fn draw_line(
                 try shimmer_label(ctx, caption, step);
                 const file = verb == .read or verb == .edit or verb == .write;
                 const subject = first_line(row.subject);
+                // The title is the input's first line: a closed row counts the others.
+                const hidden = if (view.open.isSet(row.index))
+                    0
+                else
+                    std.mem.count(u8, input_of(row), "\n");
+                // The marks at the right: an X for a failed call, then the hidden lines.
+                const marks_right = hidden > 0 or failed;
                 if (subject.len > 0) {
+                    // A file chip keeps its size: a spacer takes the room after it.
+                    const grow = marks_right and !file;
                     _ = try ymui.row_begin(ctx, @src(), .{
+                        .width = if (grow) .grow else .fit,
+                        .clip_x = grow,
                         .align_y = .center,
                         .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
                         .gap = if (file) .file_icon_gap else .none,
@@ -2689,6 +2966,25 @@ fn draw_line(
                     });
                     ymui.row_end(ctx);
                 }
+                if (marks_right and (subject.len == 0 or file)) try ymui.spacer(ctx, @src(), .none);
+                if (failed) {
+                    const x: ymui.command.Icon = .close;
+                    _ = try ymui.label(ctx, @src(), x.glyph(), .{
+                        .icon = x,
+                        .color = .danger,
+                        .wrap = .none,
+                    });
+                }
+                if (hidden > 0) {
+                    var buffer: [32]u8 = undefined;
+                    const count = std.mem.print(&buffer, "+{d} lines", .{hidden}) catch
+                        unreachable;
+                    _ = try ymui.label(ctx, @src(), count, .{
+                        .role = .small,
+                        .color = .faint_text,
+                        .wrap = .none,
+                    });
+                }
             } else {
                 _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
                 if (row.detail == .command) if (row.detail.command.exit) |exit| {
@@ -2701,7 +2997,7 @@ fn draw_line(
             }
         },
         .output => {
-            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            try code_lead(ctx, row);
             const width = view.wrap_width - lead_width(ctx, line, row);
             const first = marks.output_start(ctx, part, width);
             const shown = if (first > 0) clip(part[first..]) else visible;
@@ -2712,7 +3008,7 @@ fn draw_line(
                     .color = .muted,
                     .wrap = .none,
                 };
-                try marks.label(ctx, @src(), shown, options);
+                try code_label(marks, ctx, shown, options);
             } else {
                 const skipped: u32 = @intCast(shown.ptr - part.ptr);
                 try draw_code(
@@ -2727,10 +3023,10 @@ fn draw_line(
             }
         },
         .diff_add, .diff_remove, .diff_context => {
-            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            try code_lead(ctx, row);
             const spans = code_of(line, row);
             if (spans.len == 0) {
-                _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
+                try code_label(.{}, ctx, visible, .{ .role = .mono, .wrap = .none });
             } else {
                 const text = clip(part);
                 const skipped: u32 = @intCast(text.len - visible.len);
@@ -2754,20 +3050,6 @@ fn draw_line(
                 .wrap = .none,
             };
             _ = try ymui.label(ctx, @src(), visible, options);
-        },
-        .script => {
-            // The gap the other block lines have after their indent, as a space.
-            try app_file.blank(ctx, @src(), indent_and_space(depth_of(row) + 1));
-            const text = clip(part);
-            try draw_code(
-                .{},
-                ctx,
-                text,
-                @intCast(text.len - visible.len),
-                line.start,
-                code_of(line, row),
-                .text,
-            );
         },
         .more => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -3117,9 +3399,12 @@ fn file_chip_action(
 
 /// The code spans of the text a line shows: its row's spans of that text.
 fn code_of(line: Line, row: RowView) []const CodeSpan {
+    if (line.input) {
+        const script = row.detail == .tool and row.detail.tool.block_kind == .script;
+        return if (script) row.block_code else &.{};
+    }
     if (line.patch) return row.patch_code;
     return switch (line.kind) {
-        .script => row.block_code,
         .code, .output => row.body_code,
         else => &.{},
     };
@@ -3157,7 +3442,7 @@ pub fn draw_code(
         };
         if (count == CODE_PARTS_MAX or index == spans.len or spans[index].start >= end) {
             // The rest of the line is one plain part.
-            try marks.label(ctx, @src(), text[position..], options);
+            try code_label(marks, ctx, text[position..], options);
             return;
         }
         const span = spans[index];
@@ -3165,14 +3450,54 @@ pub fn draw_code(
         const span_end = @min(span.start + span.len, end) - offset;
         const gap = text[position..span_start];
         if (std.mem.trimStart(u8, gap, " ").len > 0) {
-            try marks.label(ctx, @src(), gap, options);
+            try code_label(marks, ctx, gap, options);
             position = span_start;
             continue;
         }
         options.code = code_role(span.role);
-        try marks.label(ctx, @src(), text[position..span_end], options);
+        try code_label(marks, ctx, text[position..span_end], options);
         position = span_end;
     }
+}
+
+/// The tab runs of one code label; after the last one the rest of the label is one part.
+const LABEL_TABS_MAX: u32 = 64;
+
+/// A part of a code line as labels: a tab is `TAB_COLUMNS` mono columns wide, a box between
+/// the labels of the text around it, so the label text keeps the source bytes.
+fn code_label(
+    marks: Marks,
+    ctx: *Context,
+    text: []const u8,
+    options: ymui.element.LabelOptions,
+) ymui.context.Error!void {
+    const base: usize = switch (options.key) {
+        .number => |number| number * (2 * LABEL_TABS_MAX + 2),
+        else => 0,
+    };
+    var part = options;
+    var rest = text;
+    var index: usize = 0;
+    for (0..LABEL_TABS_MAX) |_| {
+        const tab = std.mem.findScalar(u8, rest, '\t') orelse break;
+        if (tab > 0) {
+            part.key = .{ .number = base + index };
+            try marks.label(ctx, @src(), rest[0..tab], part);
+        }
+        var end = tab;
+        while (end < rest.len and rest[end] == '\t') end += 1;
+        const columns: f32 = @floatFromInt((end - tab) * rich.TAB_COLUMNS);
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .key = .{ .number = base + index + 1 },
+            .width = .{ .fixed = columns * ctx.text_advance(.mono, " ") },
+        });
+        ymui.box_end(ctx);
+        index += 2;
+        rest = rest[end..];
+    }
+    if (rest.len == 0) return;
+    part.key = .{ .number = base + index };
+    try marks.label(ctx, @src(), rest, part);
 }
 
 fn ends_at_or_before(offset: u32, span: CodeSpan) bool {
