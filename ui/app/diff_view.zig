@@ -12,6 +12,7 @@ const ymui = @import("ymui");
 const view_key = @import("view_key.zig");
 const patch = @import("diff_patch.zig");
 const body_file = @import("diff_body.zig");
+const DiffFind = @import("diff_find.zig");
 const App = @import("app.zig").App;
 const frame_layout = @import("frame_layout.zig");
 
@@ -203,6 +204,9 @@ pub const DiffView = struct {
     gpa: std.mem.Allocator,
     rows: patch.Store = .{},
     body: body_file.Body = .{},
+    find: DiffFind = .{},
+    /// A diff load waits: Refresh spins (src/gui/app_panel.odin:387).
+    loading: bool = false,
     wants_refresh: bool = false,
     surface: Surface = .diff,
     launcher_choice: ?LauncherChoice = null,
@@ -235,6 +239,8 @@ pub const DiffView = struct {
     /// Show whitespace-only changes. Pilcrow selects the inverse (ignore whitespace).
     whitespace: bool = false,
     tree: bool = false,
+    /// The toolbar's controls, kept while its retained view replays: their tooltips.
+    tool_ids: std.enums.EnumArray(Tool, ymui.Id) = .initFill(.none),
     /// The file whose path was copied last, and when.
     copied: ?u32 = null,
     copied_at_ms: u64 = 0,
@@ -274,6 +280,7 @@ pub const DiffView = struct {
         for (files) |file| bytes += file.path.len;
         if (bytes > PATH_BYTES_MAX) return error.PathsTooLong;
         try view.rows.load(view.gpa, files);
+        view.find.invalidate();
         view.source = .git;
         view.jump = null;
         view.body = .{};
@@ -347,6 +354,17 @@ pub const DiffView = struct {
         return true;
     }
 
+    /// Scroll the list so that the file's header row is a third down the view.
+    pub fn jump_to(view: *DiffView, file: u32) void {
+        assert(file < view.count);
+        var first: u32 = 0;
+        for (view.files[0..file], 0..) |other, i| {
+            first += 1;
+            if (other.open) first += view.rows.section(@intCast(i)).count;
+        }
+        view.jump = first;
+    }
+
     fn reveal_tint(view: *DiffView, ctx: *Context) Error!?RevealTint {
         const reveal = view.reveal orelse return null;
         const value = try ymui.animation.animation_value(ctx, @src(), reveal.chip, 0) orelse 0;
@@ -396,6 +414,45 @@ pub const DiffView = struct {
     }
 };
 
+/// A toolbar control with a tooltip.
+const Tool = enum { source, counts, refresh, all, stacked, split, wrap, ws, tree };
+
+/// The tooltip of a toolbar control in the view's state: the EN strings of the reference
+/// (src/gui/app_panel.odin:346 toolbar_items, :405 toolbar_views).
+fn tool_tip(view: *const DiffView, control: Tool) []const u8 {
+    return switch (control) {
+        .source => if (view.pick.recorded()) "Exact recorded edit/write patches only, " ++
+            "not all worktree changes. Repeated edits count again. Shell commands and " ++
+            "missing patches are not included." else "",
+        .counts => if (view.pick.recorded()) "Recorded patch totals for all visible files " ++
+            "in the selected session or turn, not just the selected file. Repeated edits " ++
+            "count again. Hidden test files and unrecorded changes are excluded. Git " ++
+            "worktree totals are net changes." else "Net Git changes for all visible files " ++
+            "in this source, not just the selected file. Hidden test files are excluded. " ++
+            "Transcript edit totals can count repeated edits and omit command-produced changes.",
+        .refresh => if (view.loading) "Refreshing diff…" else "Refresh diff",
+        .all => if (view.any_open()) "Collapse all files" else "Expand all files",
+        .stacked => "Stacked view",
+        .split => "Split view",
+        .wrap => if (view.wrap) "Disable line wrapping" else "Enable line wrapping",
+        .ws => if (view.pick != .changes)
+            "Hiding whitespace works on the Branch source only (staging needs exact patches)"
+        else if (view.whitespace)
+            "Hide whitespace changes"
+        else
+            "Show whitespace changes",
+        .tree => if (view.tree) "Hide file tree" else "Show file tree",
+    };
+}
+
+/// The hovered control's tooltip, also while the toolbar's view replays.
+fn tool_tips(view: *const DiffView, ctx: *Context) Error!void {
+    for (std.enums.values(Tool)) |control| {
+        const id = view.tool_ids.get(control);
+        if (id != .none) try ymui.tooltip(ctx, id, tool_tip(view, control), .below);
+    }
+}
+
 pub const DrawOptions = struct {
     width: f32,
     code_font: i32,
@@ -403,6 +460,8 @@ pub const DrawOptions = struct {
     terminals: ?*TerminalTabs = null,
     /// The turns with recorded changes, newest first: the picker's Runs rows.
     turns: []const TurnRef = &.{},
+    /// A diff load waits.
+    loading: bool = false,
 };
 
 /// The pane: the tab strip, then the Changes view. `maxed`: the pane covers the frame, and the
@@ -410,6 +469,7 @@ pub const DrawOptions = struct {
 pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) Error!Action {
     const width = options.width;
     const sizes: Sizes = .of(&ctx.metrics);
+    view.loading = options.loading;
     const pane = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_view",
         .width = .grow,
@@ -968,6 +1028,7 @@ fn draw_toolbar(
     width: f32,
 ) Error!bool {
     const before: [5]bool = .{ view.split, view.wrap, view.whitespace, view.tree, view.any_open() };
+
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "diff_toolbar",
         .width = .grow,
@@ -995,11 +1056,14 @@ fn draw_toolbar(
         .added = totals.add,
         .deleted = totals.del,
         .controls = before,
+        .spin_ms = if (view.loading) ctx.now_ms else 0,
     } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         const picker = try label_button(ctx, @src(), sizes, "source", source, .ui);
         view.source_button = picker.id;
+        view.tool_ids.set(.source, picker.id);
+        view.tool_ids.set(.counts, .none);
         if (picker.fired) {
             view.source_menu = !view.source_menu;
             ctx.refresh(@src());
@@ -1007,20 +1071,33 @@ fn draw_toolbar(
         if (view.head_len > 0) try draw_branches(view, ctx, sizes, pane_width);
         try ymui.spacer(ctx, @src(), .none);
         if (view.count > 0) {
-            _ = try ymui.row_begin(ctx, @src(), .{
+            const counts_id = try ymui.row_begin(ctx, @src(), .{
                 .tag = "diff_counts",
                 .align_y = .center,
             });
             try counts(ctx, totals.add, totals.del, ctx.metrics.gap(.sm));
             ymui.row_end(ctx);
+            view.tool_ids.set(.counts, counts_id);
             try space(ctx, @src(), ctx.metrics.gap(.xs));
         }
         const button = sizes.tool_button;
-        view.wants_refresh = try square(ctx, @src(), .refresh, button, false, false, "refresh");
+        const ids = &view.tool_ids;
+        const refresh = if (view.loading)
+            try square_with(ctx, @src(), .none, .loader_circle, .medium, button, .{
+                .tag = "refresh",
+                .spin = true,
+            })
+        else
+            try tool(ctx, @src(), .refresh, button, false, false, "refresh");
+        ids.set(.refresh, refresh.id);
+        view.wants_refresh = refresh.fired;
+        ids.set(.all, .none);
         if (view.count > 0) {
             const open = view.any_open();
             const icon: Icon = if (open) .collapse_all else .expand_all;
-            if (try square(ctx, @src(), icon, sizes.tool_button, false, false, "all")) {
+            const all = try tool(ctx, @src(), icon, sizes.tool_button, false, false, "all");
+            ids.set(.all, all.id);
+            if (all.fired) {
                 for (view.files[0..view.count]) |*file| file.open = !open;
                 view.body.clear_selection();
             }
@@ -1033,28 +1110,33 @@ fn draw_toolbar(
             .radius = .card,
             .align_y = .center,
         });
-        if (try square(ctx, @src(), .stacked, sizes.segment, !view.split, false, "stacked")) {
-            view.split = false;
-        }
-        if (try square(ctx, @src(), .split, sizes.segment, view.split, false, "split")) {
-            view.split = true;
-        }
+        const segment = sizes.segment;
+        const stacked = try tool(ctx, @src(), .stacked, segment, !view.split, false, "stacked");
+        ids.set(.stacked, stacked.id);
+        if (stacked.fired) view.split = false;
+        const split = try tool(ctx, @src(), .split, sizes.segment, view.split, false, "split");
+        ids.set(.split, split.id);
+        if (split.fired) view.split = true;
         ymui.row_end(ctx);
-        if (try square(ctx, @src(), .wrap, sizes.tool_button, view.wrap, false, "wrap")) {
-            view.wrap = !view.wrap;
-        }
-        const ws_on = !view.whitespace;
-        if (try square(ctx, @src(), .whitespace, sizes.tool_button, ws_on, false, "ws")) {
-            view.whitespace = !view.whitespace;
-        }
-        if (try square(ctx, @src(), .tree, sizes.tool_button, view.tree, false, "tree")) {
-            view.tree = !view.tree;
-        }
+        const wrap = try tool(ctx, @src(), .wrap, sizes.tool_button, view.wrap, false, "wrap");
+        ids.set(.wrap, wrap.id);
+        if (wrap.fired) view.wrap = !view.wrap;
+        // Whitespace is a Git flag of the Branch source: recorded patches are what they are.
+        const branch = view.pick == .changes;
+        const ws_on = !view.whitespace and branch;
+        const ws = try tool(ctx, @src(), .whitespace, sizes.tool_button, ws_on, !branch, "ws");
+        ids.set(.ws, ws.id);
+        if (ws.fired) view.whitespace = !view.whitespace;
+        const tree = try tool(ctx, @src(), .tree, sizes.tool_button, view.tree, false, "tree");
+        ids.set(.tree, tree.id);
+        if (tree.fired) view.tree = !view.tree;
     } else {
         ymui.row_end(ctx);
+        try tool_tips(view, ctx);
         return false;
     }
     ymui.row_end(ctx);
+    try tool_tips(view, ctx);
     const after: [5]bool = .{ view.split, view.wrap, view.whitespace, view.tree, view.any_open() };
     return !std.meta.eql(before, after);
 }
@@ -1144,6 +1226,14 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
             left -= sizes.row;
         }
     }
+    // A find hit opens its file and marks its row (src/gui/app_diff.odin:722).
+    if (view.find.take()) |hit| {
+        if (!view.files[hit.file].open) total += view.rows.section(hit.file).count;
+        view.files[hit.file].open = true;
+        view.body.revealed_row = hit.row;
+        view.jump_to(hit.file);
+        view.jump.? += 1 + hit.row - view.rows.section(hit.file).first;
+    }
     if (view.jump) |index| {
         if (ctx.box_of(list) != null) {
             const above: u32 = @intFromFloat(@max(0, @floor(height / (3 * g.pitch))));
@@ -1178,11 +1268,15 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         skip -= skipped;
         for (section.first + skipped..section.first + section.count) |row_index| {
             if (y >= height) break;
-            try body.draw_line(&view.rows, ctx, g, index, @intCast(row_index), y);
+            const row: u32 = @intCast(row_index);
+            try body.draw_line(&view.rows, ctx, g, index, row, y, view.find.marks(row));
             y += g.pitch;
         }
     }
     ymui.column_end(ctx);
+    if (ctx.box_of(list)) |area| {
+        try view.find.bar(ctx, &view.rows, area);
+    } else if (view.find.shown) ctx.refresh(@src());
     if (open_file) |file| return .{ .open_file = file };
     return if (add_selection) .add_selection else .none;
 }
@@ -1309,7 +1403,7 @@ fn header_hover(ctx: *Context, height: f32) Error!void {
 }
 
 /// The file tree beside the list: `Files N`, then the file names.
-fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
+fn draw_tree(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
     _ = try ymui.column_begin(ctx, @src(), .{
         .tag = "files_tree",
         .width = .{ .fixed = sizes.tree },
@@ -1320,18 +1414,56 @@ fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
         .border_sides = .{ .right = false, .top = false, .bottom = false },
         .clip_x = true,
     });
-    _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm });
-    _ = try ymui.label(ctx, @src(), "Files", .{ .role = .bold, .wrap = .none });
+    // reference: src/gui/app_panel.odin:563 tree_layout: "Files", a spacer, the count.
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+    _ = try ymui.label(ctx, @src(), "Files", .{ .color = .strong, .wrap = .none });
+    try ymui.spacer(ctx, @src(), .none);
     var count_buffer: [COUNT_BYTES_MAX]u8 = undefined;
     const count_text = std.mem.print(&count_buffer, "{d}", .{view.count}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), count_text, .{ .color = .muted, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), count_text, .{
+        .role = .small,
+        .color = .faint_text,
+        .wrap = .none,
+    });
     ymui.row_end(ctx);
     for (0..view.count) |index_usize| {
         const index: u32 = @intCast(index_usize);
         const full = view.path(index);
         const cut = std.mem.findScalarLast(u8, full, '/');
         const name = if (cut) |at| full[at + 1 ..] else full;
-        _ = try ymui.label(ctx, @src(), name, .{ .key = .{ .number = index }, .wrap = .none });
+        const file = view.files[index];
+        var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
+        const row = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = index },
+            .tag = std.mem.print(&tag_buffer, "tree_{d}", .{index}) catch unreachable,
+            .width = .grow,
+            .gap = .sm,
+            .align_y = .center,
+        });
+        _ = try ymui.label(ctx, @src(), name, .{ .role = .small, .wrap = .none });
+        try ymui.spacer(ctx, @src(), .none);
+        // tree_line_counts (:674): both counts, or none when the file has no line counts.
+        if (file.add > 0 or file.del > 0) {
+            var add_buffer: [COUNT_BYTES_MAX]u8 = undefined;
+            var del_buffer: [COUNT_BYTES_MAX]u8 = undefined;
+            var line_buffer: [2 * COUNT_BYTES_MAX + 3]u8 = undefined;
+            const line = std.mem.print(&line_buffer, "+{s} -{s}", .{
+                compact_count(&add_buffer, file.add),
+                compact_count(&del_buffer, file.del),
+            }) catch unreachable;
+            _ = try ymui.label(ctx, @src(), line, .{
+                .role = .mono,
+                .color = .muted,
+                .wrap = .none,
+            });
+        }
+        ymui.row_end(ctx);
+        // draw_tree (:591): a file row scrolls the list to its section; again on a second click.
+        const hit = try ymui.element.interact(ctx, @src(), row, .{ .tab = null });
+        if (hit.clicked) {
+            view.jump_to(index);
+            ctx.refresh(@src());
+        }
     }
     ymui.column_end(ctx);
 }
@@ -1560,8 +1692,25 @@ fn square(
     disabled: bool,
     tag: []const u8,
 ) Error!bool {
+    return (try tool(ctx, src, icon, size, on, disabled, tag)).fired;
+}
+
+/// A square toolbar button: its id (for its tooltip) and its click.
+fn tool(
+    ctx: *Context,
+    src: SourceLocation,
+    icon: Icon,
+    size: f32,
+    on: bool,
+    disabled: bool,
+    tag: []const u8,
+) Error!LabelButton {
     const face: ymui.command.IconSize = if (icon == .close) .small else .medium;
-    return square_with(ctx, src, .none, icon, face, size, on, disabled, tag);
+    return square_with(ctx, src, .none, icon, face, size, .{
+        .on = on,
+        .disabled = disabled,
+        .tag = tag,
+    });
 }
 
 /// A square button of a list row: the row's index keeps its id apart.
@@ -1574,7 +1723,9 @@ fn square_keyed(
     on: bool,
     tag: []const u8,
 ) Error!bool {
-    return square_with(ctx, src, .{ .number = index }, icon, .small, size, on, false, tag);
+    const key: Key = .{ .number = index };
+    const button = try square_with(ctx, src, key, icon, .small, size, .{ .on = on, .tag = tag });
+    return button.fired;
 }
 
 fn square_with(
@@ -1584,11 +1735,12 @@ fn square_with(
     icon: Icon,
     icon_size: ymui.command.IconSize,
     size: f32,
-    on: bool,
-    disabled: bool,
-    tag: []const u8,
-) Error!bool {
+    state: SquareState,
+) Error!LabelButton {
     assert(icon != .none);
+    const on = state.on;
+    const disabled = state.disabled;
+    const tag = state.tag;
     const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null, .disabled = disabled });
     const row_action = key == .number;
@@ -1611,15 +1763,26 @@ fn square_with(
         .align_x = icon_align(ctx),
         .align_y = .center,
     });
-    _ = try ymui.label(ctx, src, icon.glyph(), .{
+    // spin: the loader turns in place of the icon (src/gui/app_panel.odin:153).
+    const progress = ymui.progress;
+    const face: ?progress.SpinFace = if (state.spin) progress.spin_face(ctx, src) else null;
+    _ = try ymui.label(ctx, src, if (face) |f| f.glyph else icon.glyph(), .{
         .color = resolved.text(),
         .icon_size = icon_size,
         .icon = icon,
+        .rotation = if (face) |f| f.rotation else 0,
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    return hit.fired();
+    return .{ .id = id, .fired = hit.fired() };
 }
+
+const SquareState = struct {
+    on: bool = false,
+    disabled: bool = false,
+    tag: []const u8 = "",
+    spin: bool = false,
+};
 
 /// An icon in the middle of its box; in a terminal at its start, on a whole cell.
 fn icon_align(ctx: *const Context) ymui.element.Align {

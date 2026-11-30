@@ -5,6 +5,7 @@ const ymui = @import("ymui");
 const patch = @import("diff_patch.zig");
 const sel = @import("diff_selection.zig");
 const timeline_view = @import("timeline_view.zig");
+const Marks = @import("diff_find.zig").Marks;
 
 const Error = ymui.context.Error;
 const Color = ymui.command.ColorToken;
@@ -269,6 +270,7 @@ pub const Body = struct {
         file: u32,
         i: u32,
         y: f32,
+        marks: Marks,
     ) Error!void {
         const row = store.row(i);
         if (row.kind == .gap and ctx.metrics.unit == .pixel) {
@@ -291,6 +293,9 @@ pub const Body = struct {
         const tag = std.mem.print(&tag_buf, "diff_line_{d}", .{i}) catch unreachable;
         const theme = &ctx.options.theme;
         const row_fill: Color = if (marked) .selection else fill;
+        // A row is no clip container (the list clips): Clay keeps at most 100 clip containers,
+        // also those of the last frame, and a far jump gives each row a new id. The reference
+        // clips only scrolled text (src/gui/app_diff.odin:1093).
         // The fill is a light tint and the bar the solid ink: the syntax colors stay readable
         // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md).
         try tinted_box(ctx, @src(), null, .{
@@ -299,7 +304,6 @@ pub const Body = struct {
             .width = .{ .percent = 1 },
             .height = height,
             .fill = row_fill,
-            .clip_x = true,
         });
         const gutter_color = if (marked and pixels) theme.diff_selection_gutter else null;
         if (gutter_color) |color| {
@@ -313,7 +317,12 @@ pub const Body = struct {
             .added, .removed => ink,
             else => .none,
         };
-        try stripe(ctx, @src(), g.bar, g.pitch, bar, null);
+        // A 2 px sign bar as in the chat (lesson 127), then the rest of the gutter's lead:
+        // the number and the code keep their x.
+        const pixel_bar = @min(g.bar, 2 * ctx.metrics.line / 20);
+        const solid = if (ctx.metrics.unit == .pixel) pixel_bar else g.bar;
+        try stripe(ctx, @src(), solid, g.pitch, bar, null);
+        try stripe(ctx, @src(), g.bar - solid, g.pitch, .none, null);
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .{ .fixed = gutter - g.bar - g.number_pad },
             .align_x = .end,
@@ -349,7 +358,7 @@ pub const Body = struct {
             const label = std.mem.print(&buffer, "{d} unmodified lines", .{row.gap}) catch
                 unreachable;
             _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .faint });
-        } else try code(ctx, line, 0, spans, .none);
+        } else try marked_code(ctx, line, spans, marks);
         ymui.row_end(ctx);
         if (body.count < VISIBLE_MAX and row.kind != .gap and row.kind != .note) {
             body.hits[body.count] = .{
@@ -372,8 +381,6 @@ fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
         .width = .{ .percent = 1 },
         .height = .{ .fixed = pitch },
         .fill = .code,
-        .clip_x = true,
-        .clip_y = true,
     });
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
@@ -425,6 +432,27 @@ fn code(
     _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .fill = fill });
     try timeline_view.draw_code(.{}, ctx, bytes, 0, at, spans, .text);
     ymui.row_end(ctx);
+}
+
+/// The row's code with the find hits tinted; the current hit has the stronger fill, as the
+/// conversation's find bar marks it (timeline_find.zig Marks.label).
+fn marked_code(
+    ctx: *Context,
+    line: []const u8,
+    spans: []const patch.Span,
+    marks: Marks,
+) Error!void {
+    var at: u32 = 0;
+    for (marks.hits, 0..) |hit, n| {
+        const start = @min(hit.start, line.len);
+        const end = @min(hit.end, line.len);
+        if (start < at or end <= start) continue;
+        try code(ctx, line[at..start], at, spans, .none);
+        const current = if (marks.current) |c| c == n else false;
+        try code(ctx, line[start..end], start, spans, if (current) .text_selection else .selection);
+        at = end;
+    }
+    try code(ctx, line[at..], at, spans, .none);
 }
 
 fn new_selection(file: u32, point: sel.Position, x: f32, clicks: u8) sel.Selection {

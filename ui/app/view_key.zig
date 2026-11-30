@@ -23,6 +23,8 @@ pub const Toolbar = struct {
     added: u64,
     deleted: u64,
     controls: [5]bool,
+    /// The time while Refresh spins: each frame draws its next step.
+    spin_ms: u64,
 };
 
 pub const Composer = struct {
