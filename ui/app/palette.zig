@@ -26,6 +26,7 @@ const markdown = @import("markdown.zig");
 const providers_file = @import("settings_providers.zig");
 const App = @import("app.zig").App;
 const sidebar = @import("sidebar.zig");
+const HostStatus = @import("HostStatus.zig");
 
 pub const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -225,6 +226,8 @@ pub const Palette = struct {
     access_layer: ymui.layer.Layer = .page,
     /// The lists of the open session came.
     loaded: bool = false,
+    /// The host's state: the models level says why no list comes.
+    host: HostStatus.State = .hidden,
     /// The skills are top rows (`skill:NAME`); false in the window, whose skills menu lists
     /// them.
     skill_rows: bool = true,
@@ -278,6 +281,14 @@ pub const Palette = struct {
         palette.level = .command;
         palette.command_focus = true;
         palette.command_reveal = true;
+    }
+
+    /// What the models level says while it has no rows.
+    fn models_empty(palette: *const Palette) []const u8 {
+        if (palette.loaded) {
+            return if (palette.has_models()) "No matching models" else NO_MODEL_TEXT;
+        }
+        return HostStatus.unavailable(palette.host) orelse "Loading models…";
     }
 
     /// Open the session's models even while the catalog is loading.
@@ -1263,10 +1274,7 @@ pub const Palette = struct {
         try ctx.open(id, declaration, .{ .tag = tag });
         defer ctx.close();
         if (rows_now.len == 0) {
-            const empty = if (!palette.loaded) "Loading models…" else if (palette.has_models())
-                "No matching models"
-            else
-                NO_MODEL_TEXT;
+            const empty = palette.models_empty();
             _ = try ymui.row_begin(ctx, @src(), .{
                 .height = .{ .fixed = row_height },
                 .padding_x = .row_gap,
@@ -1756,12 +1764,7 @@ pub const Palette = struct {
             _ = try ymui.label(ctx, @src(), about, .{ .color = .muted, .wrap = .none });
         } else if (listed.len == 0) {
             const empty = switch (palette.level) {
-                .models => if (!palette.loaded)
-                    "Loading models…"
-                else if (palette.has_models())
-                    "No matching models"
-                else
-                    NO_MODEL_TEXT,
+                .models => palette.models_empty(),
                 .root, .settings, .access, .themes, .values, .edit, .command => "No match",
             };
             _ = try ymui.label(ctx, @src(), empty, .{ .color = .muted, .wrap = .none });

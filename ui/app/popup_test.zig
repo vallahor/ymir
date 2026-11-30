@@ -569,6 +569,27 @@ test "model picker receiver: anchor, bands, and live choices" {
     try testing.expect(!app.palette.shown);
 }
 
+// no reference test: the reference reads its models in process and has no host to lose
+// (`git grep -n model_loading a0301b53d -- src/gui`); the user's trial saw "Loading models…"
+// forever with an incompatible host.
+test "model picker: a host that serves no models says why instead of loading" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.host_status.state = .incompatible;
+    app.take_setting(.{ .key = "model", .value = .null });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    const recorded = screen.t.recorded();
+    try testing.expect(std.mem.find(u8, recorded, "Loading models") == null);
+    // The strip above the composer and the picker's list both say it.
+    const why = "\"The session host uses an incompatible wire protocol\"";
+    try testing.expectEqual(2, std.mem.count(u8, recorded, why));
+}
+
 fn picker_box(screen: *const Screen, tag: []const u8) !ymui.metrics.Rect {
     const id = screen.ctx.find_tag(tag) orelse return error.PickerTagMissing;
     return screen.ctx.box_of(id) orelse error.PickerBoxMissing;
