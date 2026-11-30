@@ -71,4 +71,5 @@ test {
     _ = @import("sidebar_plan_test.zig");
     _ = @import("workers_test.zig");
     _ = @import("pull_requests_test.zig");
+    _ = @import("plan_popup_test.zig");
 }

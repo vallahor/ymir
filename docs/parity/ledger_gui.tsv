@@ -442,8 +442,8 @@ src/gui/app_plan_popup.odin:78	worker_plan_selected	Validate the selected plan p
 src/gui/app_plan_popup.odin:103	plan_popup_pitch	Calculate the plan step row height	-	-	missing	G5	-
 src/gui/app_plan_popup.odin:107	plan_popup_facts	Key popup text by worker facts	-	-	missing	G5	-
 src/gui/app_plan_popup.odin:123	plan_popup_own	Check whether the worker owns a plan	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:130	plan_popup_skills	Format the skills for a plan step	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:136	plan_popup_step_tip	Format the detail tooltip for a plan step	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:130	plan_popup_skills	Format the skills for a plan step	-	ui/app/plan_popup.zig:31	done	G5	-
+src/gui/app_plan_popup.odin:136	plan_popup_step_tip	Format the detail tooltip for a plan step	-	ui/app/plan_popup.zig:42	done	G5	Text only; no plan data on the wire yet.
 src/gui/app_plan_popup.odin:154	plan_popup_measure	Measure and cache the plan or task page	worker_no_own_plan, worker_plan_loading, worker_plan_task, worker_plan_unavailable, worker_plan_untracked	-	missing	G5	-
 src/gui/app_plan_popup.odin:230	plan_owner	Key the popup by worker identity	-	-	missing	G5	-
 src/gui/app_plan_popup.odin:235	plan_anchor_publish	Publish the active worker's popup anchor	-	-	missing	G5	-
