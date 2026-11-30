@@ -44,6 +44,7 @@ pub const session_index = @import("session_index.zig");
 const plans = @import("plans.zig");
 const project_settings = @import("project_settings.zig");
 pub const model_catalog = @import("model_catalog.zig");
+pub const provider_settings = @import("provider_settings.zig");
 const Bell = @import("../workers/bell.zig");
 const Prep = @import("../workers/prep.zig");
 
@@ -118,6 +119,8 @@ pub const Kind = enum(u5) {
     worker_delete,
     model_catalog,
     runner_launch,
+    /// `x-ymir/providers/list` or `x-ymir/providers/key` with no session.
+    provider_settings,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -321,6 +324,7 @@ pub const Host = struct {
     jobs: [work.SNAPSHOT_JOBS]work.SnapshotJob = @splat(.{}),
     forks: [work.FORK_JOBS]work.ForkJob = @splat(.{}),
     catalog_job: ?model_catalog.Job = null,
+    provider_job: ?provider_settings.Job = null,
     /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
     workers: []workers.Project = &.{},
     reaper: records.Reaper = .{},
@@ -1230,6 +1234,12 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
             const project_index = project_settings.project_index(h, params, known) orelse
                 return reply_error(h, ref, id, .not_found, "no such project");
             return model_catalog.submit(h, ref, id, project_index);
+        },
+        .@"x-ymir/providers/list", .@"x-ymir/providers/key" => if (session.len == 0) {
+            const project_index = project_settings.project_index(h, params, known) orelse
+                return reply_error(h, ref, id, .not_found, "no such project");
+            const raw = members_module.find(list, "params").?.value;
+            return provider_settings.submit(h, ref, id, known_index, raw, project_index);
         },
         .@"settings/read", .@"settings/write" => if (session.len == 0) {
             const raw = members_module.find(list, "params").?.value;

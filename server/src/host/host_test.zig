@@ -1858,6 +1858,36 @@ test "host: pre-session project settings and catalog before create" {
         }
     }
     try testing.expect(found);
+    // no reference test: the reference GUI reads its env file in process
+    // (src/gui/app_providers.odin:286-309); git grep -n providers a0301b53d -- 'src/*_test.odin'
+    // finds no wire route. Settings > Providers fills with no session: the host answers.
+    var providers_line: [16 * 1024]u8 = undefined;
+    const providers_read = try arena.print(
+        "{{\"session\":\"\",\"project\":\"{s}\"}}",
+        .{&resolved.id},
+    );
+    const listed = try send_request(
+        &view,
+        &providers_line,
+        50,
+        "x-ymir/providers/list",
+        providers_read,
+    );
+    const env_path = try arena.print("{s}/env", .{state});
+    const before = try codec.decode(protocol.XProvidersResult, arena, try result_of(listed), null);
+    try testing.expectEqualStrings(env_path, before.env_file);
+    try testing.expectEqualStrings("anthropic", before.providers[0].id);
+    try testing.expectEqualStrings("Anthropic", before.providers[0].name);
+    try testing.expectEqual(protocol.XKeySource.none, before.providers[0].key);
+    const key_save = try arena.print(
+        "{{\"session\":\"\",\"project\":\"{s}\",\"provider\":\"anthropic\",\"key\":\"sk-test\"}}",
+        .{&resolved.id},
+    );
+    const keyed = try send_request(&client, &providers_line, 51, "x-ymir/providers/key", key_save);
+    const after = try codec.decode(protocol.XProvidersResult, arena, try result_of(keyed), null);
+    try testing.expectEqual(protocol.XKeySource.file, after.providers[0].key);
+    const env_text = try cwd.readFileAlloc(io, env_path, arena, .limited(4096));
+    try testing.expect(std.mem.find(u8, env_text, "ANTHROPIC_API_KEY") != null);
     const draft_save = try arena.print(
         "{{\"session\":\"\",\"project\":\"{s}\",\"scope\":\"project\",\"values\":{{" ++
             "\"model\":\"fixture/draft\",\"thinking\":\"high\"}}}}",

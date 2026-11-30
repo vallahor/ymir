@@ -452,6 +452,11 @@ pub const Window = struct {
                             window.cursor = 0;
                         } else if (focused) {
                             ctx.focus = .none;
+                        } else if (window.schema_page == .providers and
+                            palette.providers.escape())
+                        {
+                            // A provider's form goes back to the list first.
+                            ctx.refresh(@src());
                         } else window.close(ctx, palette),
                         .codepoint => {
                             if (focused or page_input_focused) continue;
@@ -771,6 +776,10 @@ pub const Window = struct {
         if (page == .github) {
             try @import("settings_github.zig").draw(pulls, ctx);
             return null;
+        }
+        // The host answers the Providers page with no session (`x-ymir/providers/list`).
+        if (page == .providers) {
+            return try @import("settings_providers.zig").draw(ctx, palette, status);
         }
         if (!main_session) {
             const note = switch (page) {
