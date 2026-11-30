@@ -108,6 +108,62 @@ test "read image: a PNG becomes its text and its base64 part; the details stay" 
     try testing.expectEqualStrings(details, result.details);
 }
 
+// reference: src/agent_core/read_image_test.odin:17
+// The model and wire part (lines 26-69): which models take the image, and the image in the
+// tool result on the Chat Completions, Responses and Anthropic bodies.
+test "reference test_read_image: the models that take the image and the three wire bodies" {
+    const chat = @import("../providers/chat.zig");
+    const descriptor = @import("../providers/descriptor.zig");
+    const adapter = @import("../providers/adapter.zig");
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // A text-only model and a GLM model without vision keep the refusal.
+    try testing.expect(!chat.takes_images(descriptor.find("deepseek").?, "deepseek-chat"));
+    try testing.expect(!chat.takes_images(descriptor.find("zai").?, "glm-4.6"));
+    try testing.expect(chat.takes_images(descriptor.find("zai").?, "glm-4.5v"));
+    try testing.expect(chat.takes_images(descriptor.find("openai").?, "gpt-x"));
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shot.png", .data = PNG_HEAD });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "shot.png", arena);
+    var result = try refusal(arena, path, PNG_HEAD.len);
+    const image = (try convert(arena, testing.io, &result)).?;
+    const parts = [_]types.ResultPart{ .{ .text = result.text }, .{ .image = image } };
+    const messages = [_]types.Message{
+        .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+            .id = "c1",
+            .name = "read",
+            .args_json = "{\"path\":\"shot.png\"}",
+        } }} },
+        .{ .role = .user, .blocks = &.{.{ .tool_result = .{ .call_id = "c1", .parts = &parts } }} },
+    };
+    const request: types.Request = .{ .model = "m", .messages = &messages };
+    const data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+    const cases = [_]struct { descriptor: *const descriptor.Descriptor, wants: []const []const u8 }{
+        .{
+            .descriptor = descriptor.find("openai").?,
+            .wants = &.{"\"url\":\"" ++ data_url ++ "\""},
+        },
+        .{
+            .descriptor = &descriptor.test_chatgpt_direct,
+            .wants = &.{"\"input_image\",\"image_url\":\"" ++ data_url ++ "\""},
+        },
+        .{ .descriptor = descriptor.find("anthropic").?, .wants = &.{
+            "\"tool_result\",\"tool_use_id\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":",
+            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\"," ++
+                "\"data\":\"iVBORw0KGgoAAAANSUhEUg==\"}}]",
+        } },
+    };
+    for (cases) |case| {
+        const body = try adapter.body_alloc(arena, &request, case.descriptor);
+        for (case.wants) |want| {
+            errdefer std.debug.print("{s}: {s} not in\n{s}\n", .{ case.descriptor.id, want, body });
+            try testing.expect(std.mem.find(u8, body, want) != null);
+        }
+    }
+}
+
 /// Appends the bytes that stb_image_write gives to the list behind `context`.
 fn collect(context: ?*anyopaque, data: ?*anyopaque, size: c_int) callconv(.c) void {
     const png: *std.ArrayList(u8) = @ptrCast(@alignCast(context.?));

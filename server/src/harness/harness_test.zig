@@ -3353,6 +3353,52 @@ test "harness: a read of an image names its type and size; the details name the 
     try testing.expect(std.mem.find(u8, whole.text, "is an image") == null);
 }
 
+// reference: src/agent_core/read_image_test.odin:17
+// The harness part (lines 21-41): the refusal of shot.png, then read_all's whole bytes.
+test "reference test_read_image: the refusal, the whole bytes and a binary without bytes" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+    try put_file(fixture.root, "shot.png", png);
+    const refused = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"shot.png\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    errdefer std.debug.print("refused: {s}\n", .{refused.text});
+    try testing.expect(refused.failed);
+    const image = "is an image (image/png, 16 bytes), not text";
+    try testing.expect(std.mem.find(u8, refused.text, image) != null);
+    try testing.expect(std.mem.find(u8, refused.text, "shot F x y w h") != null);
+    const whole = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"shot.png\",\"whole\":true,\"byte\":0,\"bytes\":true}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    errdefer std.debug.print("whole: {s}\n", .{whole.text});
+    try testing.expect(!whole.failed);
+    try testing.expectEqualStrings("16\n" ++ png, whole.text);
+    const text_only = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"shot.png\",\"whole\":true,\"byte\":0}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    errdefer std.debug.print("text only: {s}\n", .{text_only.text});
+    try testing.expect(text_only.failed);
+    try testing.expect(std.mem.find(u8, text_only.text, "is a binary file (16 bytes)") != null);
+}
+
 test "harness: the scratch folder and ymir's state stay out of find and grep" {
     var fixture: Fixture = undefined;
     try fixture.init();
