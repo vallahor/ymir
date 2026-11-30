@@ -1375,6 +1375,7 @@ pub const App = struct {
                         .project_open = app.project_root_len > 0,
                         .terminals = &app.terminals,
                         .turns = turns,
+                        .loading = app.diff_pending,
                     });
                 },
                 .files => files: {

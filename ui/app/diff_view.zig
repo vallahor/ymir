@@ -205,6 +205,8 @@ pub const DiffView = struct {
     rows: patch.Store = .{},
     body: body_file.Body = .{},
     find: DiffFind = .{},
+    /// A diff load waits: Refresh spins (src/gui/app_panel.odin:387).
+    loading: bool = false,
     wants_refresh: bool = false,
     surface: Surface = .diff,
     launcher_choice: ?LauncherChoice = null,
@@ -428,7 +430,7 @@ fn tool_tip(view: *const DiffView, control: Tool) []const u8 {
             "worktree totals are net changes." else "Net Git changes for all visible files " ++
             "in this source, not just the selected file. Hidden test files are excluded. " ++
             "Transcript edit totals can count repeated edits and omit command-produced changes.",
-        .refresh => "Refresh diff",
+        .refresh => if (view.loading) "Refreshing diff…" else "Refresh diff",
         .all => if (view.any_open()) "Collapse all files" else "Expand all files",
         .stacked => "Stacked view",
         .split => "Split view",
@@ -458,6 +460,8 @@ pub const DrawOptions = struct {
     terminals: ?*TerminalTabs = null,
     /// The turns with recorded changes, newest first: the picker's Runs rows.
     turns: []const TurnRef = &.{},
+    /// A diff load waits.
+    loading: bool = false,
 };
 
 /// The pane: the tab strip, then the Changes view. `maxed`: the pane covers the frame, and the
@@ -465,6 +469,7 @@ pub const DrawOptions = struct {
 pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) Error!Action {
     const width = options.width;
     const sizes: Sizes = .of(&ctx.metrics);
+    view.loading = options.loading;
     const pane = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_view",
         .width = .grow,
@@ -1051,6 +1056,7 @@ fn draw_toolbar(
         .added = totals.add,
         .deleted = totals.del,
         .controls = before,
+        .spin_ms = if (view.loading) ctx.now_ms else 0,
     } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
@@ -1076,7 +1082,13 @@ fn draw_toolbar(
         }
         const button = sizes.tool_button;
         const ids = &view.tool_ids;
-        const refresh = try tool(ctx, @src(), .refresh, button, false, false, "refresh");
+        const refresh = if (view.loading)
+            try square_with(ctx, @src(), .none, .loader_circle, .medium, button, .{
+                .tag = "refresh",
+                .spin = true,
+            })
+        else
+            try tool(ctx, @src(), .refresh, button, false, false, "refresh");
         ids.set(.refresh, refresh.id);
         view.wants_refresh = refresh.fired;
         ids.set(.all, .none);
@@ -1694,7 +1706,11 @@ fn tool(
     tag: []const u8,
 ) Error!LabelButton {
     const face: ymui.command.IconSize = if (icon == .close) .small else .medium;
-    return square_with(ctx, src, .none, icon, face, size, on, disabled, tag);
+    return square_with(ctx, src, .none, icon, face, size, .{
+        .on = on,
+        .disabled = disabled,
+        .tag = tag,
+    });
 }
 
 /// A square button of a list row: the row's index keeps its id apart.
@@ -1708,7 +1724,7 @@ fn square_keyed(
     tag: []const u8,
 ) Error!bool {
     const key: Key = .{ .number = index };
-    const button = try square_with(ctx, src, key, icon, .small, size, on, false, tag);
+    const button = try square_with(ctx, src, key, icon, .small, size, .{ .on = on, .tag = tag });
     return button.fired;
 }
 
@@ -1719,11 +1735,12 @@ fn square_with(
     icon: Icon,
     icon_size: ymui.command.IconSize,
     size: f32,
-    on: bool,
-    disabled: bool,
-    tag: []const u8,
+    state: SquareState,
 ) Error!LabelButton {
     assert(icon != .none);
+    const on = state.on;
+    const disabled = state.disabled;
+    const tag = state.tag;
     const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null, .disabled = disabled });
     const row_action = key == .number;
@@ -1746,15 +1763,26 @@ fn square_with(
         .align_x = icon_align(ctx),
         .align_y = .center,
     });
-    _ = try ymui.label(ctx, src, icon.glyph(), .{
+    // spin: the loader turns in place of the icon (src/gui/app_panel.odin:153).
+    const progress = ymui.progress;
+    const face: ?progress.SpinFace = if (state.spin) progress.spin_face(ctx, src) else null;
+    _ = try ymui.label(ctx, src, if (face) |f| f.glyph else icon.glyph(), .{
         .color = resolved.text(),
         .icon_size = icon_size,
         .icon = icon,
+        .rotation = if (face) |f| f.rotation else 0,
         .wrap = .none,
     });
     ymui.box_end(ctx);
     return .{ .id = id, .fired = hit.fired() };
 }
+
+const SquareState = struct {
+    on: bool = false,
+    disabled: bool = false,
+    tag: []const u8 = "",
+    spin: bool = false,
+};
 
 /// An icon in the middle of its box; in a terminal at its start, on a whole cell.
 fn icon_align(ctx: *const Context) ymui.element.Align {

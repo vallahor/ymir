@@ -1945,6 +1945,35 @@ test "app Diff find: Cmd+F in the pane finds in every file; Enter steps and the 
     try testing.expect(ctx.find_tag("diff_find") == null);
 }
 
+// no reference test: git grep "spin" in src/gui/*_test.odin at a0301b53d finds no toolbar test;
+// the row follows src/gui/app_panel.odin:387 (Refresh spins while loading).
+test "app Diff toolbar: Refresh spins while the diff load waits" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const inputs = [_]@import("diff_view.zig").FileInput{.{
+        .path = "a.txt",
+        .add = 1,
+        .patch = "@@ -0,0 +1 @@\n+a\n",
+    }};
+    try app.diff.load_ordered(&inputs, "feat", "main");
+    for ([_]Metrics{ .cells(150, 20), .pixels(.{ .width = 1400, .height = 500 }, 1) }) |metrics| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, metrics);
+        defer t.deinit();
+        app.diff_pending = true;
+        _ = try t.settle(ctx, &app);
+        try expect_recorded(&t, "icon=loader_circle", true);
+        try expect_recorded(&t, "icon=refresh", false);
+        app.diff_pending = false;
+        ctx.refresh(@src());
+        _ = try t.settle(ctx, &app);
+        try expect_recorded(&t, "icon=loader_circle", false);
+        try expect_recorded(&t, "icon=refresh", true);
+    }
+}
+
 // no reference test: the DF1 repro (12 files of 8 lines, one frame, then a jump to file 10);
 // grep "test" in src/gui/app_diff.odin and app_panel.odin at a0301b53d finds no list test.
 test "app Diff list: a far jump after the first frame draws the file's section" {
