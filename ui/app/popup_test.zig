@@ -185,6 +185,26 @@ test "settings plugins: with no session, Trust and the switch ask for their chan
     try testing.expectEqual(@as(?Call, .{ .enable = 0 }), plugins.take_wanted());
 }
 
+// no reference test: git grep -n "'/'" a0301b53d -- 'src/gui/app_settings*.odin' finds no
+// search shortcut; a focused page field keeps its keys, as the Skills page's folder field.
+test "settings plugins: a slash typed in the folder field stays in the field" {
+    var screen: Screen = .{};
+    const wide: Metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    try screen.init_draft(wide);
+    defer screen.deinit();
+    screen.app.settings_window.open_page(.plugins);
+    const plugins = &screen.app.settings_window.plugins;
+    plugins.fill(.{ .value = .{} }, .list);
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "plugin_path");
+    try screen.settle();
+    for ("/opt/p") |byte| {
+        try screen.t.type_char(byte);
+        try screen.settle();
+    }
+    try testing.expectEqualStrings("/opt/p", plugins.path());
+}
+
 test "settings shortcut: Command comma toggles the page unless a card owns the keys" {
     var screen: Screen = .{};
     try screen.init(pixels);
