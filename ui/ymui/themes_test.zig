@@ -270,6 +270,28 @@ test "themes: the window renderer separates ink, edges and fills on Mocha" {
     try testing.expect(luminance(theme.rgba(.focus)) > luminance(theme.rgba(.border_focus)));
 }
 
+// no reference test: user decision 2026-11-29, docs/lessons/decision/
+// gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md (approved difference from the
+// reference): the line fill is the theme's green or red at 10 % over the panel fill, and every
+// syntax color keeps a WCAG ratio of 4.5 or more on both fills.
+test "themes: Mocha diff lines are a light tint that keeps every syntax color readable" {
+    const theme = themes.theme(.catppuccin_mocha);
+    const panel = theme.rgba(theme.panel_fill);
+    const fills = [_]struct { ColorToken, ColorToken }{
+        .{ .diff_add, .success },
+        .{ .diff_remove, .danger },
+    };
+    for (fills) |pair| {
+        const fill = theme.rgba(pair[0]);
+        try testing.expectEqual(themes.mix(panel, theme.rgba(pair[1]), 10), fill);
+        for (std.enums.values(CodeRole)) |role| {
+            if (role == .none) continue;
+            errdefer std.debug.print("{t} on {t}\n", .{ role, pair[0] });
+            try testing.expect(contrast(theme.code.get(role), fill) >= TEXT_CONTRAST_MIN);
+        }
+    }
+}
+
 test "themes: all presets supply chrome roles and contrast keeps unset edges and fills" {
     for (std.enums.values(themes.ThemeId)) |id| {
         const base = themes.theme(id);

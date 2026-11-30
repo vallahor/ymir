@@ -2053,7 +2053,8 @@ test "app right pane: refresh requests the open session diff once" {
 }
 
 // reference: src/gui/app_diff.odin:393 (diff_menu: Changes, All session, Uncommitted rows),
-// src/gui/app_panel.odin:349 (the source button toggles the menu), src/i18n/i18n.odin:1511,1517,1520
+// src/gui/app_panel.odin:349 (the source button toggles the menu),
+// src/i18n/i18n.odin:1511,1517,1520
 test "diff source picker: Changes opens the menu; All recorded edits switches the source" {
     var app: App = undefined;
     try diff_app(&app);
