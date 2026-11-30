@@ -93,6 +93,12 @@ local docs = {
   { path = "SECURITY.md", headings = { "Supported versions", "Report a problem", "What ymir protects", "What ymir does not protect" } },
   { path = "THIRD_PARTY.md", headings = { "Shipped in the binaries or beside them", "Used by the build only", "Flags" } },
   {
+    path = "docs/nets.md",
+    headings = { "What a net is", "When to use a net", "The Markdown format", "Refusals", "The Lua table form",
+      "Semantics", "Handlers", "Limits", "Durability and recovery", "Concurrent edits", "The whole process",
+      "Policy", "Examples" },
+  },
+  {
     path = "docs/backlog.md",
     headings = { "User interface", "Server", "Release and platforms", "Tooling and housekeeping",
       "Validation that decides done" },
