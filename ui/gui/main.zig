@@ -489,6 +489,9 @@ const Fixture = struct {
     /// The error toasts, oldest first, and the disk's free bytes.
     errors: []const []const u8 = &.{},
     disk_free: ?u64 = null,
+    /// A worker of the snapshot's roster whose tab is on screen, and its own snapshot.
+    worker_open: ?[]const u8 = null,
+    worker_snapshot: ?wire.Snapshot = null,
 };
 
 fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u8) !void {
@@ -514,6 +517,13 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     if (fixture.diff) |diff| try app.diff.load(diff.files, diff.head, diff.base);
     for (fixture.errors) |text| app.toasts.push_error(text, 0);
     if (fixture.disk_free) |free| app.toasts.observe_disk(free);
+    const worker = fixture.worker_open orelse return;
+    const index = app.workers.find(worker) orelse return error.UnknownWorker;
+    app.open_worker(@backingInt(index));
+    if (fixture.worker_snapshot) |snapshot| {
+        try app.worker_timeline.load(arena, snapshot);
+        app.set_worker_load(worker, .ready);
+    }
 }
 
 fn load_draft_image(app: *App, arena: std.mem.Allocator, encoded: []const u8) !void {
