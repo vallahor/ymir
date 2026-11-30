@@ -37,13 +37,9 @@ rectangle 1,13 78x1 color=diff_add radius=none
 text 4,13 3x1 role=mono color=text "+x2"
 text 4,14 35x1 role=mono color=faint "\\ patch cut: 3 more lines not shown"
 text 4,15 25x1 role=mono color=faint "\\ 1 more change not shown"
-text 4,16 1x1 role=ui color=muted "✎" icon=square_pen
-text 6,16 6x1 role=ui color=muted "Edited"
-rectangle 13,16 6x1 color=raised radius=round
-text 13,16 1x1 role=ui color=muted "▯" icon=file
-text 14,16 5x1 role=ui color=text "a.zig"
-text 72,16 2x1 role=mono color=success "+1"
-text 77,16 2x1 role=mono color=danger "-1"
+text 4,16 1x1 role=ui color=faint "●" icon=circle_dot
+text 6,16 6x1 role=small color=muted "Edited"
+text 13,16 5x1 role=small color=faint_text "a.zig"
 text 1,17 1x1 role=ui color=muted "✎" icon=square_pen
 text 3,17 6x1 role=ui color=muted "Edited"
 rectangle 10,17 6x1 color=raised radius=round

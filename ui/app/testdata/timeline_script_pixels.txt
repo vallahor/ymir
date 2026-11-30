@@ -90,18 +90,22 @@ text 234,323 8x16 role=mono color=text "("
 text 242,323 48x16 role=mono color=text "\"done\"" code=string
 text 290,323 8x16 role=mono color=text ")"
 scissor_end 0,0 0x0
-rectangle 188,354.5 586x21.5 color=code radius=none
-text 208,354.5 32x16 role=mono color=muted "done"
-text 212,378.75 16x16 role=ui color=muted "✎" icon=square_pen
-text 236,378.75 48x16 role=ui color=muted "Edited"
-text 292,378.75 16x16 role=ui color=muted "▯" icon=file
-text 314,378.75 40x16 role=ui color=text "a.zig"
-rectangle 188,399.5 586x21.5 color=diff_remove radius=none
-text 224,399.5 16x16 role=mono color=text "-x"
-rectangle 188,421 586x21.5 color=diff_add radius=none
-text 224,421 16x16 role=mono color=text "+y"
-rectangle 188,442.5 586x21.5 color=diff_add radius=none
-text 224,442.5 16x16 role=mono color=text "+z"
+text 208,357.25 8x16 role=ui color=muted "▾"
+text 218,357.25 144x16 role=ui color=muted "Executed calls (1)"
+text 208,386.75 16x16 role=ui color=faint "●" icon=circle_dot
+text 228,387.75 42x14 role=small color=muted "Edited"
+text 274,387.75 35x14 role=small color=faint_text "a.zig"
+rectangle 188,405.5 586x21.5 color=diff_remove radius=none
+text 224,405.5 16x16 role=mono color=text "-x"
+rectangle 188,427 586x21.5 color=diff_add radius=none
+text 224,427 16x16 role=mono color=text "+y"
+rectangle 188,448.5 586x21.5 color=diff_add radius=none
+text 224,448.5 16x16 role=mono color=text "+z"
+text 208,480.75 8x16 role=ui color=muted "▾"
+text 218,480.75 48x16 role=ui color=muted "Output"
+rectangle 188,499.5 586x21.5 color=code radius=none
+text 208,499.5 32x16 role=mono color=muted "done"
+text 746,524.75 28x14 role=small color=faint_text "Copy"
 scissor_end 0,0 0x0
 composer_hill 465,592 32x18
 text 474,596 14x14 role=ui color=muted "⋯" icon=more tag=more_dots

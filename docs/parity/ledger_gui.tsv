@@ -570,12 +570,12 @@ src/gui/app_tools.odin:631	quiet_since_start	Check whether a running tool has be
 src/gui/app_tools.odin:636	tool_last_line	Show the last output line under a folded running tool	-	-	missing	G7	-
 src/gui/app_tools.odin:645	tool_input_block	Show the full command or script with syntax colors	tool_show_executed, tool_show_script	ui/app/timeline_view.zig:1104; ui/app/timeline_view.zig:3132	partial	G7	No switch between script and executed structure. No matching input toolbar.
 src/gui/app_tools.odin:680	tool_lua_display	Prepare a bounded highlighted Lua display	-	ui/client/timeline.zig:547; ui/app/timeline_view.zig:1104	partial	G7	Shows wire script and highlights, not the richer local display preparation.
-src/gui/app_tools.odin:705	tool_output_block	Draw expanded tool output	no_output	ui/app/timeline_view.zig:681; ui/app/timeline_view.zig:1054	partial	G7	Output uses timeline lines, not a bounded tail-first scroll box.
+src/gui/app_tools.odin:705	tool_output_block	Draw expanded tool output	no_output	ui/app/timeline_view.zig:1016; ui/app/timeline_view.zig:3528	partial	G0b	A script's Output section shows the last 16 lines until Show all; other tools keep timeline lines.
 src/gui/app_tools.odin:837	out_link	Open a URL or source path from tool output with a modifier click	-	-	missing	G7	-
 src/gui/app_tools.odin:871	out_wraps	Resolve word wrap for this tool's output	-	-	missing	G7	-
 src/gui/app_tools.odin:878	tool_out_full	Check whether to show the full output outside its scroll box	-	-	missing	G7	-
-src/gui/app_tools.odin:886	tool_out_bar	Draw Copy, Show all, and Wrap for tool output	copied, copy_btn, out_unwrap, out_wrap, show_all, show_less	-	missing	G7	-
-src/gui/app_tools.odin:891	tool_out_bar.btn	Lay out a right-aligned tool output action	-	-	missing	G7	-
+src/gui/app_tools.odin:886	tool_out_bar	Draw Copy, Show all, and Wrap for tool output	copied, copy_btn, out_unwrap, out_wrap, show_all, show_less	ui/app/timeline_view.zig:3506	partial	G0b	Script output: Copy and Show all or Show less. No Wrap button.
+src/gui/app_tools.odin:891	tool_out_bar.btn	Lay out a right-aligned tool output action	-	ui/app/timeline_view.zig:3554	done	G0b	-
 src/gui/app_tools.odin:927	out_piece	Draw a styled span of tool output	-	ui/app/timeline_view.zig:3132	partial	G7	Supports wire highlights, not terminal color spans.
 src/gui/app_mention_chips.odin:16	bubble_user_tokens	Keep only trusted context hidden in user bubbles	-	ui/app/timeline_view.zig:817; ui/app/timeline_view.zig:2989	partial	G7	Zig renders inline file chips. No matching validated mention envelope path found.
 src/gui/app_mention_chips.odin:26	bubble_mention_tokens	Make selector mentions into chips with source ranges and status	mention_deferred, mention_eager, mention_failed, mention_included, mention_no_source, mention_open, mention_repo, mention_requested	ui/app/mention.zig:102; ui/app/timeline_view.zig:2989	partial	G7	Has mention parsing and file chips, but no eager or deferred result chips.
@@ -854,7 +854,7 @@ src/gui/app_layout.odin:1080	wrapped	Wrap text and return its height, with optio
 src/gui/app_layout.odin:1090	card	Draw a wrapped text card with selection, chips and an optional fold fade	-	ui/app/timeline_view.zig:2365; ui/app/timeline_view.zig:2466	partial	G7	Zig draws selectable bubbles and inline markers. It does not draw the reference fold fade.
 src/gui/app_layout.odin:1125	user_images	Draw expanded image previews under a user message	-	ui/app/timeline_view.zig:2466	partial	G7	Sent images have inline markers. No matching expanded image row was found below the user bubble.
 src/gui/app_layout.odin:1138	image_chips	Draw one chip per attachment and offer to show the image	image_chip, image_chip_n	ui/app/Images.zig:255; ui/app/timeline_view.zig:2466	partial	G7	Zig draws numbered inline markers. It does not offer the reference right-click action on an attachment chip.
-src/gui/app_layout.odin:1155	tool_dot	Choose a tool marker color from its status	-	ui/app/timeline_view.zig:3225	partial	G7	Zig colors a status icon and does not distinguish aborted tools in this helper.
+src/gui/app_layout.odin:1155	tool_dot	Choose a tool marker color from its status	-	ui/app/timeline_view.zig:3578	partial	G0b	The wire has no aborted state: it takes the faint color of a pending or completed call.
 src/gui/app_layout.odin:1165	draw_debug	Draw the debug overlay with tile, frame and item counts	-	-	missing	G7	Renderer counters exist, but no matching F1 overlay was found.
 src/gui/app_layout.odin:1178	frames_text	Format frame and wakeup counts by redraw reason	-	-	missing	G7	No matching breakdown by redraw reason was found.
 src/gui/app_turn_card.odin:43	card_data	Build the changed files of a turn from its recorded patches	-	ui/app/turn_card.zig:70	done	G0	Derived on the client: the wire has no changes item.

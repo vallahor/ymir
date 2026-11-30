@@ -87,6 +87,18 @@ pub const RUN_BYTES_MAX: u32 = 4096;
 pub const COPY_BYTES_MAX: u32 = 1 << 18;
 /// The columns one Left or Right moves the cursor row's blocks sideways.
 pub const SHIFT_STEP_COLUMNS: u32 = 8;
+/// The calls a closed script row lists, its newest: NESTED_SHOWN of the reference
+/// (src/gui/app_layout.odin:28).
+pub const NESTED_SHOWN: u32 = 8;
+/// The output lines an open script shows until Show all: the end of the output, as the
+/// reference's box of TOOL_OUT_MAX_H (320 logical px, src/gui/app_tools.odin:24) starts at its
+/// end; at the 20 px mono line that is 16 lines.
+pub const OUTPUT_LINES_SHOWN: u32 = 16;
+/// The `start` of the fence key that marks a script's output as copied.
+const OUTPUT_COPY_START: u32 = std.math.maxInt(u32);
+
+/// A part of an open script row after its code (lessons 126 and 132).
+pub const Section = enum(u8) { calls, output };
 
 pub const LineKind = enum(u8) {
     /// The space before a message.
@@ -127,6 +139,16 @@ pub const LineKind = enum(u8) {
     card_head,
     /// A row of that card's folder tree: the node at `start`.
     card_node,
+    /// The title of a section of an open script (`Line.section`; the call count in `len`).
+    section,
+    /// The line of a call of a script: a dot in the color of its state, its verb and subject.
+    nested,
+    /// How many calls a closed script does not list, in `len`.
+    earlier,
+    /// Copy and Show all under a script's output (`len` 1: the output is longer than it shows).
+    output_bar,
+    /// A script's empty output.
+    no_output,
 };
 
 /// A line: its row, and its part of the row's body (of its extra for `failure`, of its block
@@ -150,6 +172,7 @@ pub const Line = struct {
     /// A wrapped line after the first piece of its line.
     continued: bool = false,
     heading_level: u8 = 0,
+    section: Section = .calls,
     fence_icon: ymui.command.FileIcon = .default,
     cell_width: f32 = 0,
     /// Source offset of the opening fence or the table header.
@@ -193,12 +216,15 @@ const RowLines = struct {
     /// The lines are set.
     laid: bool = false,
     foldable: bool = false,
-    /// An assistant item with no prose between tool batches in the same turn.
+    /// The row shows no lines: an assistant item with no prose between tool batches in the
+    /// same turn, or a call of a script that the script does not list.
     empty_message: bool = false,
     /// A user message steered into the running turn: a "Steer" tag over its bubble.
     steer: bool = false,
     /// The row ends a turn that changed files: the turn's card follows its lines.
     card: bool = false,
+    /// What the lines take from the other rows of a script (`View.script_key`).
+    script: u64 = 0,
     /// A fold of the card changed: the row lays out again.
     card_changed: bool = false,
     group: timeline_file.RowIndex = .none,
@@ -229,6 +255,11 @@ pub const View = struct {
     /// The rows whose output shows; `set_open` changes it.
     groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// The scripts whose 'Executed calls' or 'Output' section the user closed, and the
+    /// scripts whose whole output shows (Show all).
+    calls_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// The width of the cached lines.
     wrap_width: f32 = 0,
     /// The user mark's width of the cached lines: a user line wraps to the width less it.
@@ -447,6 +478,72 @@ pub const View = struct {
         view.check_from = @min(view.check_from, row);
     }
 
+    const ScriptFlag = enum { calls_closed, output_closed, output_full };
+
+    /// Opens or closes a section of script `row`, or shows all or less of its output.
+    fn toggle_script(view: *View, row: u32, flag: ScriptFlag) void {
+        assert(row < timeline_file.ROWS_MAX);
+        switch (flag) {
+            .calls_closed => view.calls_closed.toggle(row),
+            .output_closed => view.output_closed.toggle(row),
+            .output_full => view.output_full.toggle(row),
+        }
+        view.check_from = @min(view.check_from, row);
+    }
+
+    fn script_flags(view: *const View, row: u32) [4]u8 {
+        return .{
+            @intFromBool(view.open.isSet(row)),
+            @intFromBool(view.calls_closed.isSet(row)),
+            @intFromBool(view.output_closed.isSet(row)),
+            @intFromBool(view.output_full.isSet(row)),
+        };
+    }
+
+    /// Whether call `index` of script `script` shows its line: open, while the script's
+    /// 'Executed calls' section is open; closed, when it is one of the newest NESTED_SHOWN.
+    fn call_shown(view: *const View, timeline: *const Timeline, script: u32, index: u32) bool {
+        if (view.open.isSet(script)) return !view.calls_closed.isSet(script);
+        const depth = depth_of(timeline.row(script));
+        var later: u32 = 0;
+        var next = index + 1;
+        while (next < timeline.row_count() and later < NESTED_SHOWN) : (next += 1) {
+            const row = timeline.row(next);
+            if (depth_of(row) <= depth) break;
+            if (script_of(timeline, row) == script) later += 1;
+        }
+        return later < NESTED_SHOWN;
+    }
+
+    /// What the lines of a row take from the other rows of its script: for a script, the
+    /// revisions of its calls and its folds; for a call, whether its line shows and, for the
+    /// last call, the script's output and folds. 0: the row is neither.
+    fn script_key(view: *const View, timeline: *const Timeline, row: RowView) u64 {
+        if (is_script(row)) {
+            var hasher: std.hash.Wyhash = .init(1);
+            const end = calls_end(timeline, row.index);
+            for (row.index + 1..end) |call| {
+                const revision = timeline.row_revision(@intCast(call));
+                hasher.update(std.mem.asBytes(&revision));
+            }
+            hasher.update(&view.script_flags(row.index));
+            return hasher.final();
+        }
+        const script = script_of(timeline, row) orelse return 0;
+        var hasher: std.hash.Wyhash = .init(2);
+        const last = calls_end(timeline, script) == row.index + 1;
+        hasher.update(&.{
+            @intFromBool(view.call_shown(timeline, script, row.index)),
+            @intFromBool(last),
+        });
+        if (last) {
+            const revision = timeline.row_revision(script);
+            hasher.update(std.mem.asBytes(&revision));
+            hasher.update(&view.script_flags(script));
+        }
+        return hasher.final();
+    }
+
     pub fn key(view: *View, timeline: *const Timeline, key_command: KeyCommand) void {
         const count = timeline.row_count();
         if (count == 0) {
@@ -532,6 +629,11 @@ pub const View = struct {
             .diff_meta,
             .patch_path,
             => true,
+            .section,
+            .nested,
+            .earlier,
+            .output_bar,
+            .no_output,
             .blank,
             .user,
             .text,
@@ -698,11 +800,16 @@ pub const View = struct {
             .patch = row.patch.len > 0,
             .laid = true,
             .card = turn_card.ends_turn(timeline, index),
+            .script = view.script_key(timeline, row),
         };
         if (old.laid and !old.fence_changed and !old.card_changed and
             old.revision == fresh_key.revision and
             old.open == fresh_key.open and old.card == fresh_key.card and
-            old.covered == fresh_key.covered) return;
+            old.covered == fresh_key.covered and old.script == fresh_key.script) return;
+        // A script lists its calls and its last call ends with its output: the other rows
+        // of the script check their lines.
+        if (script_of(timeline, row)) |script| view.check_from = @min(view.check_from, script);
+        if (is_script(row)) view.check_from = @min(view.check_from, index + 1);
         if (index < view.starts_valid) view.invalidate_offset(view.line_starts.items[index]);
         view.stats.rows_laid_out += 1;
         view.rows.items[index] = .{};
@@ -725,7 +832,7 @@ pub const View = struct {
         view.row_start = start;
         const empty_message = row.kind == .agent_message and row.body.len == 0 and
             row.extra.len == 0;
-        if (!empty_message) try view.add_row(gpa, row, layout, fresh_key);
+        if (!empty_message) try view.add_row(gpa, timeline, row, layout, fresh_key);
         if (fresh_key.card) try view.add_card(gpa, timeline, index, layout.root);
         if (view.cached.items.len - start > LINES_MAX) {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
@@ -743,7 +850,9 @@ pub const View = struct {
         // A folded group or an empty message shows no lines: a card keeps its row apart.
         entry.foldable = row.kind == .tool_call and row.state != .failed and
             row.patch.len == 0 and !has_card;
-        entry.empty_message = empty_message and !has_card;
+        entry.empty_message = view.cached.items.len == start;
+        // A row with no lines heads no group.
+        if (entry.empty_message) entry.foldable = false;
         entry.steer = row.kind == .user_message and row.steer;
         entry.group = old.group;
         entry.start = start;
@@ -807,6 +916,7 @@ pub const View = struct {
     fn add_row(
         view: *View,
         gpa: Allocator,
+        timeline: *const Timeline,
         row: RowView,
         layout: Layout,
         entry: RowLines,
@@ -817,17 +927,19 @@ pub const View = struct {
                 try view.wrap_message(gpa, row, layout);
             },
             .tool_call, .command, .file_change => {
-                if (!try view.add(gpa, .{ .row = row.index, .kind = .tool, .first = true })) return;
-                if (!entry.covered) {
-                    if (!try view.add_patch(gpa, row, entry.open)) return;
+                const script = script_of(timeline, row);
+                if (script) |parent| {
+                    if (view.call_shown(timeline, parent, row.index)) {
+                        if (!try view.add_tool(gpa, timeline, row, layout, entry, .nested)) return;
+                    }
+                    // The last call of an open script with calls ends with its output.
+                    const last = calls_end(timeline, parent) == row.index + 1;
+                    if (last and view.open.isSet(parent)) {
+                        try view.add_output(gpa, timeline.row(parent));
+                    }
+                    return;
                 }
-                if (entry.open) {
-                    if (!try view.add_input(gpa, row, layout)) return;
-                }
-                if (!try view.add_block(gpa, row, entry.open, entry.covered)) return;
-                // A file change's body is its diff: the block shows it.
-                if (!entry.open or row.kind == .file_change) return;
-                _ = try view.add_lines(gpa, row, .output, false);
+                _ = try view.add_tool(gpa, timeline, row, layout, entry, .tool);
             },
             .reasoning,
             .request,
@@ -844,6 +956,84 @@ pub const View = struct {
                 .first = true,
             }),
         }
+    }
+
+    /// A tool row's line (`kind`: `tool`, or `nested` for a call of a script), patch, block
+    /// and open output; false at `LINES_MAX` lines of the row.
+    fn add_tool(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        row: RowView,
+        layout: Layout,
+        entry: RowLines,
+        kind: LineKind,
+    ) Allocator.Error!bool {
+        if (!try view.add(gpa, .{ .row = row.index, .kind = kind, .first = true })) return false;
+        if (!entry.covered) {
+            if (!try view.add_patch(gpa, row, entry.open)) return false;
+        }
+        if (entry.open) {
+            if (!try view.add_input(gpa, row, layout)) return false;
+        }
+        if (!try view.add_block(gpa, row, entry.open, entry.covered)) return false;
+        if (is_script(row)) {
+            try view.add_script(gpa, timeline, row, entry.open);
+            return true;
+        }
+        // A file change's body is its diff: the block shows it.
+        if (!entry.open or row.kind == .file_change) return true;
+        return view.add_lines(gpa, row, .output, false);
+    }
+
+    /// A script's lines after its code. Closed: the count of the calls its newest
+    /// NESTED_SHOWN do not list. Open: the 'Executed calls (N)' title, or with no call the
+    /// 'Output' section (with calls, the last call's lines end with it).
+    fn add_script(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        row: RowView,
+        open: bool,
+    ) Allocator.Error!void {
+        const calls = calls_of(timeline, row.index);
+        if (!open) {
+            if (calls <= NESTED_SHOWN) return;
+            const earlier = calls - NESTED_SHOWN;
+            _ = try view.add(gpa, .{ .row = row.index, .kind = .earlier, .len = earlier });
+            return;
+        }
+        if (calls > 0) {
+            _ = try view.add(gpa, .{ .row = row.index, .kind = .section, .len = calls });
+            return;
+        }
+        try view.add_output(gpa, row);
+    }
+
+    /// The 'Output' section of script `row`: its title, and while it is open the output's
+    /// lines (its last OUTPUT_LINES_SHOWN until Show all) with Copy and Show all under them,
+    /// or "(no output)".
+    fn add_output(view: *View, gpa: Allocator, row: RowView) Allocator.Error!void {
+        const title: Line = .{ .row = row.index, .kind = .section, .section = .output };
+        if (!try view.add(gpa, title)) return;
+        if (view.output_closed.isSet(row.index)) return;
+        if (row.body.len == 0) {
+            _ = try view.add(gpa, .{ .row = row.index, .kind = .no_output });
+            return;
+        }
+        const first = view.cached.items.len;
+        if (!try view.add_lines(gpa, row, .output, false)) return;
+        const count = view.cached.items.len - first;
+        const tall = count > OUTPUT_LINES_SHOWN;
+        if (tall and !view.output_full.isSet(row.index)) {
+            const lines = view.cached.items;
+            const hidden = count - OUTPUT_LINES_SHOWN;
+            const shown = lines[first + hidden ..][0..OUTPUT_LINES_SHOWN];
+            @memmove(lines[first..][0..OUTPUT_LINES_SHOWN], shown);
+            view.cached.shrinkRetainingCapacity(first + OUTPUT_LINES_SHOWN);
+        }
+        const bar: Line = .{ .row = row.index, .kind = .output_bar, .len = @intFromBool(tall) };
+        _ = try view.add(gpa, bar);
     }
 
     fn invalidate_offset(view: *View, line: u32) void {
@@ -1409,6 +1599,44 @@ fn patch_line_kind(bytes: []const u8) LineKind {
         '-' => .diff_remove,
         else => .diff_context,
     };
+}
+
+fn is_script(row: RowView) bool {
+    return switch (row.detail) {
+        .tool => |tool| tool.verb == .codemode,
+        else => false,
+    };
+}
+
+/// The script row that runs `row` as one of its calls: its parent, when that is a codemode call.
+fn script_of(timeline: *const Timeline, row: RowView) ?u32 {
+    const tool = switch (row.detail) {
+        .tool => |tool| tool,
+        else => return null,
+    };
+    const parent = tool.parent.get() orelse return null;
+    if (parent >= row.index) return null;
+    if (!is_script(timeline.row(parent))) return null;
+    return parent;
+}
+
+/// The row after the calls of script `index` and their own calls: they follow it deeper.
+fn calls_end(timeline: *const Timeline, index: u32) u32 {
+    const depth = depth_of(timeline.row(index));
+    var end = index + 1;
+    while (end < timeline.row_count()) : (end += 1) {
+        if (depth_of(timeline.row(end)) <= depth) break;
+    }
+    return end;
+}
+
+/// The calls of script `index`.
+fn calls_of(timeline: *const Timeline, index: u32) u32 {
+    var calls: u32 = 0;
+    for (index + 1..calls_end(timeline, index)) |call| {
+        if (script_of(timeline, timeline.row(@intCast(call))) == index) calls += 1;
+    }
+    return calls;
 }
 
 /// A nested call whose parent row shows a patch: the parent's patch has the call's change.
@@ -2039,7 +2267,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     else => .sm,
                 },
                 .align_y = switch (line.kind) {
-                    .work, .tool, .rule => .center,
+                    .work, .tool, .rule, .section, .nested, .earlier, .output_bar => .center,
                     else => .start,
                 },
                 .fill = if (selected and !keeps_fill(line.kind))
@@ -2631,7 +2859,7 @@ fn fill_of(kind: LineKind, ctx: *const Context) ColorToken {
     const inset = ctx.options.theme.title_fill;
     return switch (kind) {
         .code, .language => if (cells) .raised else inset,
-        .output => if (cells) .none else inset,
+        .output, .no_output => if (cells) .none else inset,
         .diff_add => .diff_add,
         .diff_remove => .diff_remove,
         else => .none,
@@ -2659,6 +2887,7 @@ fn part_of(line: Line, row: RowView) []const u8 {
         .failure => row.extra[line.start..][0..line.len],
         // A count, not a part of a text.
         .more, .rich_failure, .card_head, .card_node => "",
+        .section, .nested, .earlier, .output_bar, .no_output => "",
         else => row.body[line.start..][0..line.len],
     };
 }
@@ -3202,6 +3431,108 @@ fn draw_line(
             };
             _ = try ymui.label(ctx, @src(), visible, options);
         },
+        // reference: lessons 126 and 132 (the titles and the folds of a script's sections)
+        .section => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            const closed = switch (line.section) {
+                .calls => view.calls_closed.isSet(line.row),
+                .output => view.output_closed.isSet(line.row),
+            };
+            var bytes: [48]u8 = undefined;
+            const title = switch (line.section) {
+                .calls => std.mem.print(&bytes, "Executed calls ({d})", .{line.len}) catch
+                    unreachable,
+                .output => "Output",
+            };
+            const id = try ctx.make_id(@src(), .none);
+            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+            try ymui.element.box_open(ctx, id, .{
+                .tag = "script_section",
+                .semantic = .button,
+                .height = .grow,
+                .align_y = .center,
+            });
+            _ = try ymui.label(ctx, @src(), if (closed) "▸" else "▾", .{
+                .color = .muted,
+                .wrap = .none,
+            });
+            const pixels = ctx.metrics.unit == .pixel;
+            try horizontal_gap(ctx, @src(), if (pixels) 2 * rich_scale(ctx) else 1);
+            _ = try ymui.label(ctx, @src(), title, .{ .color = .muted, .wrap = .none });
+            ymui.element.box_end(ctx);
+            if (hit.fired()) {
+                view.toggle_script(line.row, switch (line.section) {
+                    .calls => .calls_closed,
+                    .output => .output_closed,
+                });
+                ctx.refresh(@src());
+            }
+        },
+        // reference: src/gui/app_layout.odin:717-725 (the dot, the verb, the title)
+        .nested => {
+            if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
+            const dot: ymui.command.Icon = .circle_dot;
+            _ = try ymui.label(ctx, @src(), dot.glyph(), .{
+                .icon = dot,
+                .color = dot_color(row.state),
+                .wrap = .none,
+            });
+            _ = try ymui.label(ctx, @src(), call_label(row), .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            const subject = first_line(row.subject);
+            if (subject.len > 0) _ = try ymui.label(ctx, @src(), clip(subject), .{
+                .role = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+        },
+        // reference: src/gui/app_layout.odin:713-715, src/i18n/i18n.odin:824
+        .earlier => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            var bytes: [48]u8 = undefined;
+            const caption = std.mem.print(&bytes, "{d} earlier calls", .{line.len}) catch
+                unreachable;
+            _ = try ymui.label(ctx, @src(), caption, .{
+                .role = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+        },
+        // reference: src/gui/app_tools.odin:886-915 (right-aligned: Copy, then Show all to its
+        // left; i18n.odin:862, 874, 2328, 2331)
+        .output_bar => {
+            try ymui.spacer(ctx, @src(), .none);
+            if (line.len > 0) {
+                const full = view.output_full.isSet(line.row);
+                const caption = if (full) "Show less" else "Show all";
+                if (try text_button(ctx, @src(), caption, "output_all")) {
+                    view.toggle_script(line.row, .output_full);
+                    ctx.refresh(@src());
+                }
+            }
+            const key: BlockKey = .{ .row = line.row, .start = OUTPUT_COPY_START };
+            const feedback = view.copied_fence;
+            const copied = if (feedback) |f| std.meta.eql(f.key, key) and
+                ctx.now_ms < f.until_ms else false;
+            if (copied) ctx.wake_at(feedback.?.until_ms, @src());
+            if (try text_button(ctx, @src(), if (copied) "Copied" else "Copy", "output_copy")) {
+                try ctx.copy(row.body);
+                view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
+                ctx.refresh(@src());
+            }
+        },
+        // reference: src/gui/app_tools.odin:732-741, src/i18n/i18n.odin:817
+        .no_output => {
+            try code_lead(ctx, row);
+            _ = try ymui.label(ctx, @src(), "(no output)", .{
+                .role = .mono,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+        },
         .more => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             var buffer: [64]u8 = undefined;
@@ -3217,6 +3548,73 @@ fn draw_line(
         },
     }
 }
+
+/// A small text that acts as a button: faint, in the text color under the pointer.
+/// reference: src/gui/app_tools.odin:890-902 (`btn` of `tool_out_bar`)
+fn text_button(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    caption: []const u8,
+    tag: []const u8,
+) Error!bool {
+    const id = try ctx.make_id(src, .none);
+    const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
+    try ymui.element.box_open(ctx, id, .{
+        .tag = tag,
+        .semantic = .button,
+        .height = .grow,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), caption, .{
+        .role = .small,
+        .color = if (hit.hovered) .text else .faint_text,
+        .wrap = .none,
+    });
+    ymui.element.box_end(ctx);
+    return hit.fired();
+}
+
+/// The dot of a script's call. reference: src/gui/app_layout.odin:1155-1162 (`tool_dot`)
+fn dot_color(state: timeline_file.State) ColorToken {
+    return switch (state) {
+        .running => .accent,
+        .failed => .danger,
+        .pending, .completed => .faint,
+    };
+}
+
+/// The verb of a script's call. reference: src/gui/app_tools.odin:194-232 (`tool_label`)
+fn call_label(row: RowView) []const u8 {
+    const verb = switch (row.detail) {
+        .tool => |tool| tool.verb,
+        else => return clip(row.title),
+    };
+    return switch (verb) {
+        .read => "Read",
+        .edit => "Edited",
+        .write => "Wrote",
+        .bash, .shell_list => "Ran",
+        .list => "List",
+        .codemode => "Script",
+        .other => CALL_LABELS.get(row.title) orelse clip(row.title),
+    };
+}
+
+const CALL_LABELS: std.StaticStringMap([]const u8) = .initComptime(.{
+    .{ "ffgrep", "Searched" },               .{ "grep", "Searched" },
+    .{ "fffind", "Found" },                  .{ "find", "Found" },
+    .{ "ls", "Listed" },                     .{ "ask_user", "Asked" },
+    .{ "acp_delegate", "Delegated" },        .{ "acp_delegate_wait", "Waited for" },
+    .{ "acp_delegate_cancel", "Cancelled" }, .{ "ymir_plan", "Plan" },
+    .{ "plan", "Plan" },                     .{ "ymir_msg", "Sent to" },
+    .{ "msg", "Sent to" },                   .{ "ymir_wait", "Waited for" },
+    .{ "wait", "Waited for" },               .{ "ymir_worker", "Worker" },
+    .{ "worker", "Worker" },                 .{ "ymir_claim", "Claimed" },
+    .{ "claim", "Claimed" },                 .{ "ymir_link", "Read link" },
+    .{ "read_link", "Read link" },           .{ "check", "Checked" },
+    .{ "lsp", "Looked up" },                 .{ "ymir_decisions", "Decisions" },
+    .{ "decisions", "Decisions" },
+});
 
 const SWEEP_MS: u32 = 2000;
 
