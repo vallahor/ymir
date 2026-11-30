@@ -390,7 +390,7 @@ src/gui/app_workers.odin:287	model_window.find	Find a model by provider and mode
 src/gui/app_workers.odin:301	worker_reason_text	Name the reason a worker needs attention	activity_retry, wk_limit, wk_needs_answer, wk_no_report, wk_provider_failed, wk_report_nudge, wk_reported_blocked, wk_stalled, wk_waiting_lock	-	missing	G5	-
 src/gui/app_workers.odin:318	worker_status_text	Show a worker state and its reason	-	ui/app/worker_tabs.zig:28; ui/app/app.zig:1596	partial	G5	No reason text.
 src/gui/app_workers.odin:325	worker_state_text	Name worker lifecycle and cleanup state	wbar_status, wk_awaiting_you, wk_cleaning_up, wk_cleanup_pending, wk_paused, wk_queued, wk_waiting	ui/app/worker_tabs.zig:28	partial	G5	No paused, cleanup, or needs-attention variants.
-src/gui/app_workers.odin:339	worker_empty_text	Explain why the worker timeline is empty	empty_session, gh_loading, wk_queued_extra_note, wk_queued_note, wk_queued_session_extra_note, wk_queued_session_note, wk_starting, worker_missing, worker_read_error, worker_unavailable	-	missing	G5	The center shows a worker bar without a timeline or an empty-state reason.
+src/gui/app_workers.odin:339	worker_empty_text	Explain why the worker timeline is empty	empty_session, gh_loading, wk_queued_extra_note, wk_queued_note, wk_queued_session_extra_note, wk_queued_session_note, wk_starting, worker_missing, worker_read_error, worker_unavailable	ui/app/worker_tabs.zig empty_text; ui/app/app.zig worker_empty_text	done	W1	held_session/held_extra/held_max not on the wire: queued note names workers_max
 src/gui/app_workers.odin:369	ymir_workers_dir	Resolve the current project's local worker directory	-	-	out	G5	Host owns this path.
 src/gui/app_workers.odin:377	session_workers_dir	Resolve the local worker directory for a session	-	-	out	G5	Host owns this path.
 src/gui/app_workers.odin:383	poll_other	Check whether a poll read a different worker directory	-	-	out	G5	Host rosters replace disk polling.
@@ -398,7 +398,7 @@ src/gui/app_workers.odin:389	app_workers_dir	Resolve the fallback local worker d
 src/gui/app_workers.odin:402	subs_wait	Schedule or drain the local worker scan	-	-	out	G5	Host events replace this scan.
 src/gui/app_workers.odin:420	subs_wait_live	Set the local poll interval from live activity	-	-	out	G5	Host events replace this scan.
 src/gui/app_workers.odin:435	viewing	Resolve the active worker by identity	-	ui/app/app.zig:450; ui/app/app.zig:434	done	G5	-
-src/gui/app_workers.odin:444	view	Use the selected worker as the timeline and file source	-	ui/app/app.zig:1637; ui/app/app.zig:289; ui/app/link.zig:440	partial	G5	Files use the worker ID. The center draws the worker bar, not its transcript.
+src/gui/app_workers.odin:444	view	Use the selected worker as the timeline and file source	-	ui/app/app.zig draw_worker; ui/app/link.zig load_worker	done	W1	Files use the worker ID. The center draws the worker bar, not its transcript.
 src/gui/app_workers.odin:449	expanded	Keep expanded blocks for the active worker view	-	-	missing	G5	No worker timeline is drawn.
 src/gui/app_workers.odin:454	worker_running	Check whether the active worker runs	-	ui/app/worker_tabs.zig:28; ui/app/app.zig:1596	partial	G5	Displays state, but no worker timeline uses it.
 src/gui/app_workers.odin:460	worker_ticking	Decide whether to poll the local worker transcript	-	-	out	G5	Reads through the host wire.
@@ -406,10 +406,10 @@ src/gui/app_workers.odin:465	open_worker	Open a worker view and restore its pane
 src/gui/app_workers.odin:513	worker_stamp	Read transcript and WAL stamps	-	-	out	G5	The host supplies transcript rows.
 src/gui/app_workers.odin:535	wcache_free	Release a cached local worker transcript	-	-	out	G5	No local transcript cache.
 src/gui/app_workers.odin:544	wcache_clear	Clear the local worker view cache	-	-	out	G5	No local transcript cache.
-src/gui/app_workers.odin:550	wcache_put	Retain a worker view for a fast return	-	-	missing	G5	No equivalent retained worker timeline and panel cache found.
+src/gui/app_workers.odin:550	wcache_put	Retain a worker view for a fast return	-	ui/app/link.zig load_worker	partial	W1	one view kept (the last worker), not 4
 src/gui/app_workers.odin:585	worker_view_weight	Count retained worker view bytes	-	-	out	G5	No equivalent local cache.
-src/gui/app_workers.odin:594	worker_view_enter	Enter the worker timeline view	-	ui/app/app.zig:454; ui/app/link.zig:440	partial	G5	Selects the worker and reads metadata, but does not restore timeline content.
-src/gui/app_workers.odin:603	wcache_take	Restore a cached worker view after a stamp check	-	-	missing	G5	-
+src/gui/app_workers.odin:594	worker_view_enter	Enter the worker timeline view	-	ui/app/link.zig load_worker, leave_worker	done	W1	Selects the worker and reads metadata, but does not restore timeline content.
+src/gui/app_workers.odin:603	wcache_take	Restore a cached worker view after a stamp check	-	ui/app/link.zig load_worker	partial	W1	one view kept (the last worker), not 4
 src/gui/app_workers.odin:633	worker_tabs	List worker tabs for the current session	-	ui/app/app.zig:429; ui/app/diff_view.zig:591	partial	G5	user decision zig-gui-tabs; supports preview and pin, but still adds running workers automatically.
 src/gui/app_workers.odin:639	ymir_worker_tabs	Restore the tab set for a specified session	-	ui/app/app.zig:683; ui/app/worker_tabs.zig:344	partial	G5	user decision zig-gui-tabs; saves order and pins, but still restores automatic tabs.
 src/gui/app_workers.odin:662	wtabs_adopt	Add a tab for a running worker	-	ui/app/worker_tabs.zig:386; ui/app/app.zig:382	partial	G5	user decision zig-gui-tabs; automatic adoption still runs and conflicts with click-only opening.
@@ -429,9 +429,9 @@ src/gui/app_workers.odin:784	ymir_worker_by_id	Find a worker in the current rost
 src/gui/app_workers.odin:790	workers_sweep	Hide finished workers after a delay	-	ui/app/app.zig:399	partial	G5	Only sweeps open tabs of the current session and skips unconfirmed failures.
 src/gui/app_workers.odin:828	has_listed_workers	Check whether the session has workers to dismiss	-	ui/app/app.zig:341; ui/app/sidebar.zig:1018	done	G5	-
 src/gui/app_workers.odin:833	close_worker	Leave the worker view and return to Main	-	ui/app/app.zig:454; ui/app/app.zig:1604	done	G5	-
-src/gui/app_workers.odin:854	worker_publish	Install the selected worker's full transcript snapshot	-	-	missing	G5	The worker read uses title and settings only.
-src/gui/app_workers.odin:867	load_worker	Load the selected worker's transcript	-	ui/app/link.zig:440	partial	G5	The host read supplies worker metadata to the GUI, not transcript rows.
-src/gui/app_workers.odin:902	worker_tick	Refresh the selected worker while it runs	-	ui/app/link.zig:1299	partial	G5	Updates state, not the worker transcript.
+src/gui/app_workers.odin:854	worker_publish	Install the selected worker's full transcript snapshot	-	ui/app/link.zig load_worker (set_worker_load ready/failed/missing)	done	W1	The worker read uses title and settings only.
+src/gui/app_workers.odin:867	load_worker	Load the selected worker's transcript	-	ui/app/link.zig load_worker	done	W1	session/subscribe full snapshot instead of a file read
+src/gui/app_workers.odin:902	worker_tick	Refresh the selected worker while it runs	-	ui/app/link.zig apply_worker	done	W1	live events of the subscription instead of a poll
 src/gui/app_workers.odin:908	refresh_projects	Refresh project sessions and their worker rosters	-	ui/app/link.zig:104; ui/app/link.zig:148	partial	G5	Uses host pages, not a scan of all local projects.
 src/gui/app_workers.odin:917	projects_drop_old	Release replaced session list storage	-	ui/app/app.zig:573	done	G5	-
 src/gui/app_workers.odin:927	reload_projects	Reload project session lists	-	ui/app/link.zig:83; ui/app/link.zig:148	partial	G5	Loads host pages instead of scanning local session file times.

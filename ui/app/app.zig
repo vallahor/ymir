@@ -164,6 +164,11 @@ pub const SessionEntry = struct {
     unread: bool = false,
 };
 
+pub const WorkerLoad = struct {
+    id: ?worker_tabs.RunId = null,
+    state: worker_tabs.Load = .loading,
+};
+
 pub const App = struct {
     gpa: Allocator,
     host_status: @import("HostStatus.zig") = .{},
@@ -187,6 +192,13 @@ pub const App = struct {
     terminals: @import("TerminalTabs.zig") = .{},
     storage_page: @import("StoragePage.zig") = .{},
     workers_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).workers_cleanup_s,
+    /// At most this many workers run at once: the note of a queued worker names it.
+    workers_max: i32 = @as(@import("state.zig").Settings, .{}).workers_max,
+    /// The worker whose own session fills `worker_timeline`, and how far its read came.
+    worker_load: WorkerLoad = .{},
+    /// The timeline of the worker on screen, read only.
+    worker_timeline: Timeline,
+    worker_view: timeline_view.View = .{},
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
     panels: frame_layout.Panels = .{},
     /// The project folder's name for the breadcrumb.
@@ -269,6 +281,7 @@ pub const App = struct {
         return .{
             .gpa = gpa,
             .timeline = .init(gpa),
+            .worker_timeline = .init(gpa),
             .diff = .{ .gpa = gpa },
             .worker_profiles = .init(gpa),
         };
@@ -282,6 +295,8 @@ pub const App = struct {
         app.sessions.deinit(app.gpa);
         app.store.deinit(app.gpa);
         app.timeline.deinit();
+        app.worker_timeline.deinit();
+        app.worker_view.deinit(app.gpa);
         app.card.deinit();
         app.view.deinit(app.gpa);
         app.queues.deinit(app.gpa);
@@ -436,6 +451,35 @@ pub const App = struct {
             app.workers.close(tab);
             deadline.* = null;
         }
+    }
+
+    pub fn set_worker_load(app: *App, id: []const u8, state: worker_tabs.Load) void {
+        // The id comes from the roster, which checked its length.
+        app.worker_load = .{ .id = worker_tabs.RunId.from(id) catch unreachable, .state = state };
+    }
+
+    /// The worker whose timeline `worker_timeline` holds; null: none.
+    pub fn worker_loaded(app: *const App) ?[]const u8 {
+        if (app.worker_load.id) |*id| return id.get();
+        return null;
+    }
+
+    /// The timeline of worker tab `tab` is the one in `worker_timeline`.
+    fn worker_shown(app: *const App, tab: u32) bool {
+        const loaded = app.worker_loaded() orelse return false;
+        return std.mem.eql(u8, loaded, app.worker_tab_id(tab));
+    }
+
+    /// Why the worker on screen shows no rows.
+    pub fn worker_empty_text(
+        app: *const App,
+        buffer: *[worker_tabs.EMPTY_TEXT_BYTES_MAX]u8,
+    ) []const u8 {
+        const tab = app.active_worker_tab() orelse
+            return worker_tabs.empty_text(buffer, null, .loading, app.workers_max);
+        const load = if (app.worker_shown(tab)) app.worker_load.state else .loading;
+        const state = app.workers.states[app.workers.index_at(tab)];
+        return worker_tabs.empty_text(buffer, state, load, app.workers_max);
     }
 
     pub fn worker_tab_count(app: *const App) u32 {
@@ -1617,6 +1661,36 @@ pub const App = struct {
         card_row: ?u32,
     };
 
+    /// A worker's view: its bar and its own timeline, read only. A worker not read yet, or one
+    /// with no rows, names why (src/gui/app_layout.odin:960-963).
+    fn draw_worker(app: *App, ctx: *Context, tab: u32, center: Center) Error!void {
+        if (!app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
+        if (center.timeline_lines > 0) {
+            var buffer: [worker_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+            const shown = app.worker_shown(tab);
+            const ready = shown and app.worker_load.state == .ready;
+            var none: Timeline = .init(app.gpa);
+            defer none.deinit();
+            try timeline_view.draw(
+                &app.worker_view,
+                app.gpa,
+                if (shown) &app.worker_timeline else &none,
+                ctx,
+                .{
+                    .lines = center.timeline_lines,
+                    .height = if (ctx.metrics.unit == .pixel) center.timeline_height else null,
+                    .focused = false,
+                    .open = true,
+                    .spacing = app.spacing,
+                    .width = center.width,
+                    .root = app.project_root(),
+                    .empty = if (ready) "" else app.worker_empty_text(&buffer),
+                },
+            );
+        }
+        if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
+    }
+
     fn draw_worker_bar(app: *App, ctx: *Context, tab: u32, width: f32) Error!void {
         if (app.worker_bar_bottom) {
             _ = try ymui.box_begin(ctx, @src(), .{ .height = .grow });
@@ -1691,7 +1765,7 @@ pub const App = struct {
         // Main owns the writable connection and draft. A worker shows its real run state,
         // never Main's composer or request card. On return, input resumes next frame.
         if (app.active_worker_tab() != null or before != null) {
-            if (app.active_worker_tab()) |tab| try app.draw_worker_bar(ctx, tab, center.width);
+            if (app.active_worker_tab()) |tab| try app.draw_worker(ctx, tab, center);
             if (pixels) {
                 ymui.column_end(ctx);
                 ymui.column_end(ctx);
