@@ -2691,7 +2691,7 @@ fn draw_line(
         .code => {
             const spans = code_of(line, row);
             if (spans.len == 0) {
-                try marks.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
+                try code_label(marks, ctx, visible, .{ .role = .mono, .wrap = .none });
             } else {
                 const text = clip(part);
                 const skipped: u32 = @intCast(text.len - visible.len);
@@ -2804,7 +2804,7 @@ fn draw_line(
                     .color = .muted,
                     .wrap = .none,
                 };
-                try marks.label(ctx, @src(), shown, options);
+                try code_label(marks, ctx, shown, options);
             } else {
                 const skipped: u32 = @intCast(shown.ptr - part.ptr);
                 try draw_code(
@@ -2822,7 +2822,7 @@ fn draw_line(
             try code_lead(ctx, row);
             const spans = code_of(line, row);
             if (spans.len == 0) {
-                _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
+                try code_label(.{}, ctx, visible, .{ .role = .mono, .wrap = .none });
             } else {
                 const text = clip(part);
                 const skipped: u32 = @intCast(text.len - visible.len);
@@ -3238,7 +3238,7 @@ pub fn draw_code(
         };
         if (count == CODE_PARTS_MAX or index == spans.len or spans[index].start >= end) {
             // The rest of the line is one plain part.
-            try marks.label(ctx, @src(), text[position..], options);
+            try code_label(marks, ctx, text[position..], options);
             return;
         }
         const span = spans[index];
@@ -3246,14 +3246,54 @@ pub fn draw_code(
         const span_end = @min(span.start + span.len, end) - offset;
         const gap = text[position..span_start];
         if (std.mem.trimStart(u8, gap, " ").len > 0) {
-            try marks.label(ctx, @src(), gap, options);
+            try code_label(marks, ctx, gap, options);
             position = span_start;
             continue;
         }
         options.code = code_role(span.role);
-        try marks.label(ctx, @src(), text[position..span_end], options);
+        try code_label(marks, ctx, text[position..span_end], options);
         position = span_end;
     }
+}
+
+/// The tab runs of one code label; after the last one the rest of the label is one part.
+const LABEL_TABS_MAX: u32 = 64;
+
+/// A part of a code line as labels: a tab is `TAB_COLUMNS` mono columns wide, a box between
+/// the labels of the text around it, so the label text keeps the source bytes.
+fn code_label(
+    marks: Marks,
+    ctx: *Context,
+    text: []const u8,
+    options: ymui.element.LabelOptions,
+) ymui.context.Error!void {
+    const base: usize = switch (options.key) {
+        .number => |number| number * (2 * LABEL_TABS_MAX + 2),
+        else => 0,
+    };
+    var part = options;
+    var rest = text;
+    var index: usize = 0;
+    for (0..LABEL_TABS_MAX) |_| {
+        const tab = std.mem.findScalar(u8, rest, '\t') orelse break;
+        if (tab > 0) {
+            part.key = .{ .number = base + index };
+            try marks.label(ctx, @src(), rest[0..tab], part);
+        }
+        var end = tab;
+        while (end < rest.len and rest[end] == '\t') end += 1;
+        const columns: f32 = @floatFromInt((end - tab) * rich.TAB_COLUMNS);
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .key = .{ .number = base + index + 1 },
+            .width = .{ .fixed = columns * ctx.text_advance(.mono, " ") },
+        });
+        ymui.box_end(ctx);
+        index += 2;
+        rest = rest[end..];
+    }
+    if (rest.len == 0) return;
+    part.key = .{ .number = base + index };
+    try marks.label(ctx, @src(), rest, part);
 }
 
 fn ends_at_or_before(offset: u32, span: CodeSpan) bool {
