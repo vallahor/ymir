@@ -742,6 +742,7 @@ fn text_y(record: []const u8, needle: []const u8) !f32 {
     return error.MissingLabel;
 }
 
+// reference: src/gui/app_tools.odin:208 (the directory tool is "ls"; its row reads "Listed").
 test "timeline: pixel rhythm between messages, work rows and headings" {
     const json =
         \\{"session":{"id":"s_beta","status":"idle","last_seq":5},"snapshot_seq":5,"items":[
