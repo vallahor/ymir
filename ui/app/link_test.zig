@@ -291,6 +291,53 @@ test "link: an error reply to project/sessions and to session/create is a notice
     try testing.expect(lost == error.Closed or lost == error.NotConnected);
 }
 
+// no reference test: the reference GUI reads its env file in process
+// (src/gui/app_providers.odin:286-309); git grep -n providers a0301b53d -- 'src/gui/*_test.odin'
+// has no case for a page with no session.
+test "link: Settings > Providers with no session asks the host for the project's list" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "link-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    const reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"providers\":[" ++
+        "{\"id\":\"anthropic\",\"name\":\"Anthropic\",\"key_env\":\"ANTHROPIC_API_KEY\"," ++
+        "\"key\":\"none\"}]," ++
+        "\"env_file\":\"/state/env\"}}\n";
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(reply);
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(120, 40));
+    defer t.deinit();
+    app.settings_window.open_page(.providers);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.current() == null);
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    var buffer: [4096]u8 = undefined;
+    var reader = peer.reader(io, &buffer);
+    const request = (try reader.interface.takeDelimiter('\n')).?;
+    try testing.expect(std.mem.find(u8, request, "\"x-ymir/providers/list\"") != null);
+    try testing.expect(std.mem.find(u8, request, "\"session\":\"\"") != null);
+    try testing.expect(std.mem.find(u8, request, "\"project\":\"p_1\"") != null);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Anthropic") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Connect") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Open a main session") == null);
+}
+
 test "link: a host that does not list project/sessions or settings/read gets neither; a new session is listed" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

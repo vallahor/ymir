@@ -692,6 +692,16 @@ pub const ProviderKeyParams = struct {
     provider: []const u8,
     /// Null removes the key of ymir's env file.
     key: ?[]const u8 = null,
+    /// With no session, the project whose host answers.
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const ProvidersListParams = struct {
+    session: []const u8,
+    /// With no session, the project whose host answers.
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
 };
 
 pub const GrammarProgressState = enum { running, installed, failed };
@@ -826,7 +836,8 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/plugin/command" => PluginCommandParams,
         .@"x-ymir/grammars/status" => SessionParams,
         .@"x-ymir/grammars/install" => GrammarsInstallParams,
-        .@"x-ymir/usage", .@"x-ymir/providers/list" => SessionParams,
+        .@"x-ymir/usage" => SessionParams,
+        .@"x-ymir/providers/list" => ProvidersListParams,
         .@"x-ymir/providers/key" => ProviderKeyParams,
         .@"x-ymir/providers/signin" => ProviderSigninParams,
     };
