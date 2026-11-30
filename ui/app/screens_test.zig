@@ -1772,6 +1772,40 @@ test "app Diff gap centers three dots above the bottom border in each theme" {
     }
 }
 
+// no reference test: the reference bar is DIFF_BAR :: 3 (src/gui/app_diff.odin:28); lesson 127
+// (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md)
+// makes it 2 px in the chat and the panel. The code keeps its x.
+test "app Diff pixels: a changed line has a 2 px sign bar and the code does not move" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try with_hunks(&app);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const theme = &ctx.options.theme;
+    const rows = [_][]const u8{ "diff_line_1", "diff_line_2" };
+    const inks = [_]ymui.command.Rgba{ theme.rgba(.danger), theme.rgba(.success) };
+    for (rows, inks) |tag, ink| {
+        const row = try box_of(ctx, tag);
+        var bar: ?ymui.metrics.Rect = null;
+        for (frame.commands) |command| switch (command.kind) {
+            .rectangle => |rect| {
+                if (command.box.x != row.x or command.box.y != row.y) continue;
+                if (std.meta.eql(rect.color, ink)) bar = command.box;
+            },
+            else => {},
+        };
+        const found = bar orelse return error.MissingBar;
+        try testing.expectEqual(2, found.width);
+        try testing.expectEqual(row.height, found.height);
+    }
+    try testing.expectEqual(3 + 8 + 8 + 8 + 2 + 8, app.diff.body.hits[0].text_x);
+}
+
 test "app right pane: mono geometry, semantic colors and stable disclosure" {
     var app: App = undefined;
     try frame_app(&app);

@@ -313,7 +313,12 @@ pub const Body = struct {
             .added, .removed => ink,
             else => .none,
         };
-        try stripe(ctx, @src(), g.bar, g.pitch, bar, null);
+        // A 2 px sign bar as in the chat (lesson 127), then the rest of the gutter's lead:
+        // the number and the code keep their x.
+        const pixel_bar = @min(g.bar, 2 * ctx.metrics.line / 20);
+        const solid = if (ctx.metrics.unit == .pixel) pixel_bar else g.bar;
+        try stripe(ctx, @src(), solid, g.pitch, bar, null);
+        try stripe(ctx, @src(), g.bar - solid, g.pitch, .none, null);
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .{ .fixed = gutter - g.bar - g.number_pad },
             .align_x = .end,
