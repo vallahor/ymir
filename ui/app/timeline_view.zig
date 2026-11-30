@@ -2896,9 +2896,8 @@ fn draw_line(
         },
         .tool => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
-            const icon: ymui.command.Icon = if (row.state == .failed)
-                .circle_x
-            else switch (row.detail) {
+            const failed = row.state == .failed;
+            const icon: ymui.command.Icon = switch (row.detail) {
                 .tool => |tool| switch (tool.verb) {
                     .read => .eye,
                     .bash, .shell_list => .terminal,
@@ -2942,10 +2941,14 @@ fn draw_line(
                     0
                 else
                     std.mem.count(u8, input_of(row), "\n");
+                // The marks at the right: an X for a failed call, then the hidden lines.
+                const marks_right = hidden > 0 or failed;
                 if (subject.len > 0) {
+                    // A file chip keeps its size: a spacer takes the room after it.
+                    const grow = marks_right and !file;
                     _ = try ymui.row_begin(ctx, @src(), .{
-                        .width = if (hidden > 0) .grow else .fit,
-                        .clip_x = hidden > 0,
+                        .width = if (grow) .grow else .fit,
+                        .clip_x = grow,
                         .align_y = .center,
                         .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
                         .gap = if (file) .file_icon_gap else .none,
@@ -2958,6 +2961,15 @@ fn draw_line(
                         .wrap = .none,
                     });
                     ymui.row_end(ctx);
+                }
+                if (marks_right and (subject.len == 0 or file)) try ymui.spacer(ctx, @src(), .none);
+                if (failed) {
+                    const x: ymui.command.Icon = .close;
+                    _ = try ymui.label(ctx, @src(), x.glyph(), .{
+                        .icon = x,
+                        .color = .danger,
+                        .wrap = .none,
+                    });
                 }
                 if (hidden > 0) {
                     var buffer: [32]u8 = undefined;

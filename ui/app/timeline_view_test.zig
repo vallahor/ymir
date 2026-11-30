@@ -591,9 +591,32 @@ test "markdown: copy the fence source and show a timed check for that fence" {
     try testing.expectEqual(null, f.view.cursor);
 }
 
+// reference: app_tools.odin:458-462 and 249-257 (the tool's own icon in the danger color) and
+// app_tools.odin:527-530 (an X in danger at the right of a failed row)
+test "tool card: a failed row keeps its tool icon in red and shows an X at the right" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"local script=[=[\\nx\"},\"error\":\"syntax error\"",
+        "failed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    const closed = try f.record();
+    try testing.expect(std.mem.find(u8, closed, "icon=circle_x") == null);
+    try testing.expect(std.mem.find(u8, closed, "color=danger \">\" icon=terminal") != null);
+    try testing.expect(std.mem.find(u8, closed, "color=danger \"×\" icon=close") != null);
+    const result = try f.frame();
+    const x = try label_box(&result, "×");
+    try testing.expect(x.x > (try label_box(&result, "local script=[=[")).x);
+}
+
 fn open_group(f: *MarkdownFrame) !void {
     const group = "Show Work · 1 tools · 0 retained calls · 0 running shown";
-    try click(f, try label_center(&try f.frame(), group));
+    // A failed call is not folded into a group.
+    const at = label_center(&try f.frame(), group) catch |err| switch (err) {
+        error.LabelNotShown => return,
+    };
+    try click(f, at);
 }
 
 // no reference test: git grep -n "fnamemodify\|span gap" a0301b53d -- src/gui finds none; the

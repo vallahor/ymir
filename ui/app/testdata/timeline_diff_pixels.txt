@@ -78,10 +78,11 @@ rectangle 188,349.5 586x21.5 color=diff_add radius=none
 text 208,349.5 160x16 role=mono color=text "+fn second() void {}"
 rectangle 188,371 586x21.5 color=selection radius=none
 text 208,371 104x16 role=mono color=faint "… 1 more line"
-text 192,395.25 16x16 role=ui color=danger "✗" icon=circle_x
+text 192,395.25 16x16 role=ui color=danger "✎" icon=square_pen
 text 216,395.25 48x16 role=ui color=muted "Edited"
 text 272,395.25 16x16 role=ui color=muted "▯" icon=file
 text 294,395.25 40x16 role=ui color=text "b.zig"
+text 758,395.25 16x16 role=ui color=danger "×" icon=close
 text 192,418.75 16x16 role=ui color=muted "±" icon=file_diff
 text 216,418.75 40x16 role=bold color=text "c.zig"
 text 208,439.5 88x16 role=mono color=text "--- a/c.zig"
