@@ -782,6 +782,36 @@ test "settings window: page edits keep boolean number text model theme and choic
     try testing.expect(s.has("settings_window") and !s.has("palette_body"));
 }
 
+// reference: src/gui/app_settings_nav.odin:436 (settings_confirm): Restore defaults first names the
+// changed settings, "Restore the defaults of: %s?" (src/i18n/i18n.odin:2413), then Cancel or Restore.
+test "settings window: Restore defaults asks first and lists the changed settings" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    screen.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    screen.app.settings_window.open_page(.appearance);
+    try screen.settle();
+    try screen.click("reduce_motion");
+    try testing.expect(screen.ctx.reduce_motion);
+    try screen.click("spacing_more");
+    try screen.click("settings_restore");
+    try testing.expect(screen.ctx.reduce_motion);
+    try testing.expect(screen.shows(
+        "\"Restore the defaults of: Reduce motion, Code font size?\"",
+    ));
+    try testing.expect(!screen.has("settings_restore"));
+    try screen.click("restore_cancel");
+    try testing.expect(!screen.has("restore_ok"));
+    try testing.expect(screen.ctx.reduce_motion);
+    try testing.expectEqual(14, screen.app.code_font);
+    // reference: src/gui/app_settings_nav.odin:436 (settings_confirm asks before it resets)
+    try screen.click("settings_restore");
+    try screen.click("restore_ok");
+    try testing.expect(!screen.ctx.reduce_motion);
+    try testing.expectEqual(13, screen.app.code_font);
+    try testing.expect(!screen.has("restore_ok"));
+}
+
 test "settings window: Models lists the session's models; picks and resets write at once" {
     var s: Screen = undefined;
     try s.init();
@@ -829,8 +859,10 @@ test "settings window: Models lists the session's models; picks and resets write
     try testing.expectEqualStrings("model", reset.key);
     try testing.expect(reset.value == .null);
     try testing.expectEqual(.project, reset.scope);
-    // Restore defaults resets the dirty rows of the page the same way.
+    // Restore defaults resets the dirty rows of the page the same way, after its confirmation
+    // (src/gui/app_settings_nav.odin:436).
     try s.click("settings_restore");
+    try s.click("restore_ok");
     const restored = try s.take_write();
     try testing.expect(restored.value == .null);
     try testing.expectEqual(.project, restored.scope);
@@ -872,7 +904,9 @@ test "settings window: Reduce motion changes the live context without a host wri
     try screen.click("side_settings");
     screen.app.settings_window.open_page(.appearance);
     try screen.settle();
+    // reference: src/gui/app_settings_nav.odin:436 (settings_confirm asks before it resets)
     try screen.click("settings_restore");
+    try screen.click("restore_ok");
     try testing.expect(!screen.ctx.reduce_motion);
 }
 
@@ -887,7 +921,9 @@ test "app settings window: Shadows is on by default and does not send a host wri
     try screen.click("shadows");
     try testing.expect(!screen.app.shadows);
     try testing.expectEqual(.none, screen.app.take_intent());
+    // reference: src/gui/app_settings_nav.odin:436 (settings_confirm asks before it resets)
     try screen.click("settings_restore");
+    try screen.click("restore_ok");
     try testing.expect(screen.app.shadows);
 }
 
@@ -914,7 +950,9 @@ test "GUI spacing: edit the scale and individual sizes, then restore defaults" {
     try screen.settle();
     try testing.expectEqual(9, screen.app.spacing.message);
     try testing.expectEqual(8, screen.app.spacing.run);
+    // reference: src/gui/app_settings_nav.odin:436 (settings_confirm asks before it resets)
     try screen.click("settings_restore");
+    try screen.click("restore_ok");
     try testing.expectEqual(@as(@TypeOf(screen.app.spacing), .{}), screen.app.spacing);
     try testing.expectEqual(13, screen.app.code_font);
     try testing.expectEqual(.none, screen.app.take_intent());
