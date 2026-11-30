@@ -1883,6 +1883,45 @@ test "app Diff tree: a click on a file scrolls the list to its section" {
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("file_1") != null);
     try testing.expect(ctx.find_tag("file_0") == null);
+    // A far jump: the list draws the section of file 10 in one frame.
+    try t.click_tag(ctx, "tree_10");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("file_10") != null);
+    try testing.expect(ctx.find_tag("file_1") == null);
+}
+
+// no reference test: the DF1 repro (12 files of 8 lines, one frame, then a jump to file 10);
+// grep "test" in src/gui/app_diff.odin and app_panel.odin at a0301b53d finds no list test.
+test "app Diff list: a far jump after the first frame draws the file's section" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    var inputs: [12]@import("diff_view.zig").FileInput = undefined;
+    var names: [12][8]u8 = undefined;
+    for (&inputs, &names, 0..) |*input, *name, i| {
+        const path = std.mem.print(name, "f{d:0>2}.txt", .{i}) catch unreachable;
+        input.* = .{ .path = path, .add = 8, .patch = "@@ -0,0 +1,8 @@\n" ++
+            "+a\n+b\n+c\n+d\n+e\n+f\n+g\n+h\n" };
+    }
+    try app.diff.load_ordered(&inputs, "feat", "main");
+    app.diff.tree = true;
+    const sizes = [_]ymui.Metrics{
+        .cells(150, 40),
+        .pixels(.{ .width = 1400, .height = 900 }, 1),
+    };
+    for (sizes) |metrics| {
+        app.diff.body.first = 0;
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, metrics);
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        try testing.expect(ctx.find_tag("file_0") != null);
+        try t.click_tag(ctx, "tree_10");
+        _ = try t.settle(ctx, &app);
+        try testing.expect(ctx.find_tag("file_10") != null);
+        try testing.expect(ctx.find_tag("file_0") == null);
+    }
 }
 
 // no reference test: the reference bar is DIFF_BAR :: 3 (src/gui/app_diff.odin:28); lesson 127
