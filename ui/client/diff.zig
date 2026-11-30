@@ -90,6 +90,17 @@ pub fn recorded_files(
     root: []const u8,
     limit: usize,
 ) Error![]const FileInput {
+    return recorded_turn_files(arena, source, root, limit, "");
+}
+
+/// `recorded_files` of the rows of one turn; an empty `turn` takes every row.
+pub fn recorded_turn_files(
+    arena: std.mem.Allocator,
+    source: *const timeline.Timeline,
+    root: []const u8,
+    limit: usize,
+    turn: []const u8,
+) Error![]const FileInput {
     var collected: Recorded = .{
         .arena = arena,
         .root = root,
@@ -97,6 +108,7 @@ pub fn recorded_files(
     };
     for (0..source.row_count()) |index| {
         const row = source.row(@intCast(index));
+        if (turn.len > 0 and !std.mem.eql(u8, row.turn, turn)) continue;
         switch (row.detail) {
             .tool => |tool| switch (tool.verb) {
                 .codemode => {
@@ -127,6 +139,74 @@ pub fn recorded_files(
         }
     }
     return collected.finish();
+}
+
+/// The most turns the source picker lists under Runs.
+pub const TURNS_MAX = 200;
+
+/// A turn with recorded changes: its number (1 = the first turn of the timeline), its id
+/// and the first line of its prompt. The texts borrow the timeline until its next change.
+pub const TurnRef = struct {
+    number: u32,
+    id: []const u8,
+    prompt: []const u8 = "",
+};
+
+/// The turns that recorded a change, newest first, at most `out.len` (the newest ones).
+pub fn changed_turns(source: *const timeline.Timeline, out: []TurnRef) []TurnRef {
+    std.debug.assert(out.len <= TURNS_MAX);
+    var count: usize = 0;
+    var current: ?TurnRef = null;
+    var changed = false;
+    for (0..source.row_count()) |index| {
+        const row = source.row(@intCast(index));
+        if (row.turn.len == 0) continue;
+        const same = if (current) |turn| std.mem.eql(u8, turn.id, row.turn) else false;
+        if (!same) {
+            if (current) |turn| if (changed) push_turn(out, &count, turn);
+            const number = if (current) |turn| turn.number + 1 else 1;
+            current = .{ .number = number, .id = row.turn };
+            changed = false;
+        }
+        const prompt = row.kind == .user_message and !row.automatic and !row.steer;
+        if (prompt and current.?.prompt.len == 0) current.?.prompt = first_line(row.body);
+        if (records_change(row)) changed = true;
+    }
+    if (current) |turn| if (changed) push_turn(out, &count, turn);
+    const turns = out[0..count];
+    std.mem.reverse(TurnRef, turns);
+    return turns;
+}
+
+/// Appends `turn`; when `out` is full, the oldest turn makes room.
+fn push_turn(out: []TurnRef, count: *usize, turn: TurnRef) void {
+    if (out.len == 0) return;
+    if (count.* == out.len) {
+        @memmove(out[0 .. out.len - 1], out[1..]);
+        count.* -= 1;
+    }
+    out[count.*] = turn;
+    count.* += 1;
+}
+
+fn first_line(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const end = std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len;
+    return std.mem.trimEnd(u8, trimmed[0..end], " \t\r");
+}
+
+/// The rows `recorded_turn_files` takes a patch from.
+fn records_change(row: timeline.RowView) bool {
+    return switch (row.detail) {
+        .tool => |tool| switch (tool.verb) {
+            .codemode => (row.state == .completed or row.state == .failed) and row.patch.len != 0,
+            .edit, .write => row.state == .completed and row.subject.len != 0 and
+                row.patch.len != 0,
+            else => false,
+        },
+        .file_change => row.state == .completed and row.title.len != 0 and row.body.len != 0,
+        else => false,
+    };
 }
 
 /// The display spelling of a path in the project.
@@ -411,4 +491,50 @@ test "recorded changes: file order, grouped parts, and only recorded successes" 
     try testing.expectEqualStrings("+++ text", result[2].parts[0].text);
     try testing.expectEqual(1, result[2].add);
     try testing.expectError(error.TooManyFiles, recorded_files(arena, &source, "/work", 2));
+}
+
+// reference: src/diff/diff_test.odin:73 (turns: the turns that changed something, newest first);
+// the Zig input is the timeline, so the fixture is timeline items, not change records.
+test "recorded changes: changed turns newest first with their prompts; one turn's files" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var source: timeline.Timeline = .init(testing.allocator);
+    defer source.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":9,"session":{"id":"s","status":"idle","last_seq":9},"items":[
+        \\ {"id":"p1","turn":"t1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"fix the parser\nsecond line"}},
+        \\ {"id":"e1","turn":"t1","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\  "args":{"path":"/work/z"},"result":{"patch":"@@ -9 +9 @@\n-old\n+new"}}},
+        \\ {"id":"p2","turn":"t2","kind":"user_message","status":"completed",
+        \\  "data":{"text":"just a question"}},
+        \\ {"id":"a2","turn":"t2","kind":"agent_message","status":"completed",
+        \\  "data":{"text":"an answer"}},
+        \\ {"id":"p3","turn":"t3","kind":"user_message","status":"completed",
+        \\  "data":{"text":"rename"}},
+        \\ {"id":"c3","turn":"t3","kind":"file_change","status":"completed","data":{"path":"a",
+        \\  "kind":"modify","diff":"--- a/a\n+++ b/a\n@@ -2 +2 @@\n-old\n+new"}}
+        \\ ]}
+    , .{});
+    try source.load(arena, snapshot);
+
+    var buffer: [TURNS_MAX]TurnRef = undefined;
+    const turns = changed_turns(&source, &buffer);
+    try testing.expectEqual(2, turns.len);
+    try testing.expectEqual(3, turns[0].number);
+    try testing.expectEqualStrings("t3", turns[0].id);
+    try testing.expectEqualStrings("rename", turns[0].prompt);
+    try testing.expectEqual(1, turns[1].number);
+    try testing.expectEqualStrings("fix the parser", turns[1].prompt);
+    // A full buffer keeps the newest turn.
+    const newest = changed_turns(&source, buffer[0..1]);
+    try testing.expectEqual(1, newest.len);
+    try testing.expectEqual(3, newest[0].number);
+    const one = try recorded_turn_files(arena, &source, "/work", 8, "t1");
+    try testing.expectEqual(1, one.len);
+    try testing.expectEqualStrings("z", one[0].path);
+    const all = try recorded_turn_files(arena, &source, "/work", 8, "");
+    try testing.expectEqual(2, all.len);
 }
