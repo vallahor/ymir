@@ -683,7 +683,7 @@ src/gui/app_context_settings.odin:26	ctx_settings_rows	Set the global context su
 src/gui/app_context_settings.odin:31	ctx_settings_rows.pick	Pick a context token limit with an unset default	set_is_default	ui/app/settings_window.zig:849	done	G6	-
 src/gui/app_context_settings.odin:32	ctx_settings_rows.pick.tok	Show a context limit in thousands of tokens or show the default	-	ui/app/settings_window.zig:867	done	G6	-
 src/gui/app_fonts.odin:28	font_menu_destroy	Free the font list and its control state	-	-	missing	G6	-
-src/gui/app_fonts.odin:35	settings_fonts	Set interface and code font families and sizes	sec_fonts, set_code_font, set_code_font_note, set_font_code, set_font_ui, set_ui_font, set_ui_font_note	ui/app/spacing_settings.zig:17	partial	G6	Size controls exist. No family controls found.
+src/gui/app_fonts.odin:35	settings_fonts	Set interface and code font families and sizes	sec_fonts, set_code_font, set_code_font_note, set_font_code, set_font_ui, set_ui_font, set_ui_font_note	ui/app/spacing_settings.zig:17	partial	ST1	sizes with notes done; the family fields (font_field, settings_fonts_menu) need the installed font list
 src/gui/app_fonts.odin:72	font_field	Draw the font family field with a reset action	set_font_note	-	missing	G6	-
 src/gui/app_fonts.odin:85	font_field_draw	Draw the family name, warn if missing, and open its list	font_not_found, font_system_mono, font_system_ui	-	missing	G6	-
 src/gui/app_fonts.odin:117	settings_fonts_menu	Filter installed families and save the selected family	font_filter, font_system_mono, font_system_ui	-	missing	G6	-

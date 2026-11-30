@@ -972,6 +972,22 @@ test "GUI spacing: edit the scale and individual sizes, then restore defaults" {
     try testing.expectEqual(.none, screen.app.take_intent());
 }
 
+// reference: src/gui/app_fonts.odin:43 and :53 (set_row with set_ui_font_note,
+// set_code_font_note); EN strings src/i18n/i18n.odin:2447-2448.
+test "settings fonts: the size rows explain what they change" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    s.app.settings_window.open_page(.appearance);
+    try s.settle();
+    try testing.expect(try s.shows_wrapped("Text size in the sidebar, the chat and the menus, " ++
+        "in points. Interface size scales everything at once"));
+    try testing.expect(try s.shows_wrapped(
+        "Text size of code blocks, diffs and file views, in points",
+    ));
+}
+
 test "GUI status format: End and typing keep the field on one line" {
     var screen: Screen = undefined;
     try screen.init();
