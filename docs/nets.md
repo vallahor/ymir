@@ -203,7 +203,8 @@ Each net has exactly one canonical text. The printer writes it from the Lua tabl
 - the file ends with one LF.
 
 The parser accepts some text that is not canonical: extra spaces in a table cell, a column
-separator like `|:---|`, a limit row with its default value. It never accepts other headings, other
+separator like `|:---|`, a limit row with its default value, extra blank lines between parts, a
+file with no LF at its end. It never accepts other headings, other
 columns, or the parts in another order. `net{check}` returns the canonical text. The store keeps
 only canonical text, and the digest is the digest of the canonical text.
 
