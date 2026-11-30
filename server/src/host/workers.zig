@@ -21,6 +21,7 @@ const run_module = @import("../workers/run.zig");
 const Actor = @import("../workers/actor.zig");
 const wire = @import("../workers/wire.zig");
 const Child = @import("../process/child.zig");
+const proc_tree = @import("../process/proc_tree.zig");
 const paths = @import("../platform/paths.zig");
 const pin_module = @import("../workers/pin.zig");
 const cleanup_module = @import("../workers/cleanup.zig");
@@ -231,6 +232,7 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .notice = risk_review.hook(),
         .cleaner = &project.cleaner,
         .state_root = h.config.state_root,
+        .probe = .{ .context = project, .cpu_fn = tool_cpu },
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
     if (h.bell) |*bell| db_module.bell_put(
@@ -896,6 +898,17 @@ fn ring(context: *anyopaque, who: []const u8) void {
     }
 }
 
+/// The CPU time of the processes under `run`'s live runner: its tool calls' trees.
+fn tool_cpu(context: *anyopaque, run: *const Run) ?u64 {
+    const project: *Project = @ptrCast(@alignCast(context));
+    for (project.h.worker_procs) |*proc| {
+        if (proc.state != .running or proc.project != project.index or
+            !std.mem.eql(u8, proc.id(), run.id)) continue;
+        return proc_tree.descendants_cpu(project.h.io, @intCast(proc.child.os.pid));
+    }
+    return null;
+}
+
 fn spawn(context: *anyopaque, run: *const Run) void {
     const project: *Project = @ptrCast(@alignCast(context));
     const h = project.h;
@@ -1222,8 +1235,15 @@ fn take_usage(h: *Host, proc: *Proc, seen_bytes: usize) void {
                 );
             };
         }
-        pub fn tool_snapshot(sink: @This(), tool: bool) void {
-            const msg: Actor.Msg = .{ .activity = .{ .run = sink.run, .tool = tool } };
+        pub fn tool_snapshot(sink: @This(), tool: wire.Tool) void {
+            const msg: Actor.Msg = .{ .activity = .{
+                .run = sink.run,
+                .tool = tool.name.len > 0,
+                .name = tool.name,
+                .call = tool.call,
+                .bytes = tool.bytes,
+                .wait = tool.wait,
+            } };
             sink.project.scheduler.send(msg) catch |err| {
                 std.log.warn("workers: activity of run {d} was not taken: {t}", .{ sink.run, err });
             };

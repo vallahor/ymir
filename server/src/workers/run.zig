@@ -515,6 +515,12 @@ pub const Activity = enum {
 };
 
 /// The focus signal a running worker's agent reported (`agent/focus.zig`); none: on its task.
+/// The last check of a long running tool call (`Run.long_running`).
+pub const LongCheck = enum { none, progress, waiting, no_progress };
+
+/// What a long tool call says it waits for; none: it says nothing.
+pub const LongWait = enum { none, slot, disk, lock, worker };
+
 pub const Drift = enum {
     none,
     idle,
@@ -737,6 +743,17 @@ pub const Run = struct {
     /// Its turn ended without a report and the host asked once for it.
     nudged: bool = false,
     stalled: bool = false,
+    /// The tool call in flight as the runner's last snapshot names it: its name, the short
+    /// form of its call, and when it began (ms; 0: none).
+    tool_name: []const u8 = "",
+    tool_call: []const u8 = "",
+    tool_since_ms: i64 = 0,
+    /// The call passed `Actor.LONG_RUNNING_MS`: the host checks its progress without a model.
+    long_running: bool = false,
+    long_check: LongCheck = .none,
+    long_wait: LongWait = .none,
+    /// The last check that saw progress, or the start of the long running state (ms).
+    long_progress_ms: i64 = 0,
     /// Running: the focus signal its agent reported. A new process starts with none.
     drift: Drift = .none,
     /// 1: the signal was noted to the agent; 2: its parent was told.

@@ -855,6 +855,8 @@ const Slot = struct {
     err_output: Output = .{},
     /// A worker's masked stdout and stderr in the order they arrived.
     recovery_tail: std.ArrayList(u8) = .empty,
+    /// The bytes of a worker's stdout and stderr so far, before the mask.
+    recovery_bytes: u64 = 0,
     recovery_mask: secret_mask.FileMask = .{},
     recovery_failed: bool = false,
     /// The folder the command ended in, as the shell wrote it; at most CWD_MAX bytes.
@@ -1083,6 +1085,7 @@ const Slot = struct {
 
     /// Keeps bytes that came on `channel`. The caller holds the mutex.
     fn keep(slot: *Slot, procs: *Procs, channel: Channel, bytes: []const u8) void {
+        if (procs.worker_output and channel != .cwd and !slot.job) slot.recovery_bytes += bytes.len;
         if (procs.worker_output and channel != .cwd and !slot.job and !slot.recovery_failed) {
             var scratch: std.heap.ArenaAllocator = .init(procs.gpa);
             defer scratch.deinit();
@@ -1868,9 +1871,13 @@ pub fn job_number(procs: *Procs, id: SlotId) u32 {
     return procs.slots[@backingInt(id)].job_number;
 }
 
-/// Copies the end of the output of a live foreground command to `buffer`.
-/// Null means no foreground command is running.
-pub fn command_tail(procs: *Procs, buffer: []u8) ?[]const u8 {
+/// A live foreground command as a worker's tool snapshot shows it: the end of its output, the
+/// start of its command and the bytes of its output so far.
+pub const CommandTail = struct { output: []const u8, command: []const u8, bytes: u64 };
+
+/// Copies the end of the output of a live foreground command to `buffer` and the start of
+/// its command to `command_buffer`. Null means no foreground command is running.
+pub fn command_tail(procs: *Procs, buffer: []u8, command_buffer: []u8) ?CommandTail {
     assert(procs.worker_output);
     assert(buffer.len <= TAIL_MAX);
     procs.mutex.lockUncancelable(procs.io);
@@ -1883,7 +1890,14 @@ pub fn command_tail(procs: *Procs, buffer: []u8) ?[]const u8 {
         while (first < tail.len and tail[first] & 0xc0 == 0x80) first += 1;
         const kept = tail[first..];
         @memcpy(buffer[0..kept.len], kept);
-        return buffer[0..kept.len];
+        // A cut character is dropped by the snapshot's short form (`wire.short_call`).
+        const command = slot.command.items[0..@min(slot.command.items.len, command_buffer.len)];
+        @memcpy(command_buffer[0..command.len], command);
+        return .{
+            .output = buffer[0..kept.len],
+            .command = command_buffer[0..command.len],
+            .bytes = slot.recovery_bytes,
+        };
     }
     return null;
 }
@@ -2773,6 +2787,7 @@ fn release(procs: *Procs, index: usize) void {
     // `release` can replace a warm shell while its command is marked running.
     procs.mutex.lockUncancelable(procs.io);
     slot.recovery_tail.clearAndFree(procs.gpa);
+    slot.recovery_bytes = 0;
     slot.recovery_mask.deinit(procs.gpa);
     slot.recovery_mask = .{};
     slot.recovery_failed = false;
@@ -2879,6 +2894,7 @@ fn pool_rest(procs: *Procs, index: usize) void {
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
     slot.recovery_tail.clearRetainingCapacity();
+    slot.recovery_bytes = 0;
     slot.recovery_mask.deinit(procs.gpa);
     slot.recovery_mask = .{};
     slot.recovery_failed = false;

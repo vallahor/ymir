@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const db_module = @import("db.zig");
 const planner = @import("planner.zig");
 const Run = @import("run.zig").Run;
+const Status = @import("status.zig");
 
 const Db = db_module.Db;
 
@@ -70,7 +71,17 @@ pub fn child_status(
         try text.print(arena, " · asks you #{d} (msg reply id={d})", .{ open_call, open_call });
     const idle = run.state == .running and (run.stalled or (run.heard_ms > 0 and
         now_ms - run.heard_ms > IDLE_MS));
-    if (idle) {
+    const long = run.state == .running and run.long_running;
+    if (long) {
+        try text.print(arena, " · long running · {s}", .{run.tool_name});
+        if (run.tool_call.len > 0) try text.print(arena, " ({s})", .{run.tool_call});
+        const minutes = @divFloor(@max(now_ms - run.tool_since_ms, 0), MS_PER_MIN);
+        try text.print(arena, " · {d} min · ", .{minutes});
+        var check_buffer: [64]u8 = undefined;
+        var check: std.Io.Writer = .fixed(&check_buffer);
+        Status.write_long_check(&check, run) catch unreachable; // 64 bytes fit each text
+        try text.appendSlice(arena, check.buffered());
+    } else if (idle) {
         if (run.heard_ms > 0) {
             try text.print(
                 arena,
@@ -94,6 +105,8 @@ pub fn child_status(
     }
     hasher.update(std.mem.asBytes(&open_call));
     hasher.update(&.{@intFromBool(idle)});
+    const check = @backingInt(run.long_check);
+    hasher.update(&.{ @intFromBool(long), check, @backingInt(run.long_wait) });
     return .{ .text = text.items, .signature = hasher.final() };
 }
 
@@ -358,4 +371,43 @@ test "status push: a long line is cut at a character boundary; a run id is shown
     const line = try status_line(arena_state.allocator(), &.{ .id = "yw_1" }, &long);
     try testing.expectEqual(LINE_MAX + "…".len, line.len);
     try testing.expect(std.mem.endsWith(u8, line, "x…"));
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "status push: a long running call shows its tool, its time and its last check" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const since = 1_000;
+    var run: Run = .{
+        .id = "yw_l",
+        .state = .running,
+        .heard_ms = since,
+        .tool_name = "bash",
+        .tool_call = "zig build test",
+        .tool_since_ms = since,
+        .long_running = true,
+        .long_check = .progress,
+    };
+    const now = since + 7 * MS_PER_MIN;
+    const progress = try child_status(arena, &run, null, 0, now);
+    try testing.expectEqualStrings("[ymir status] yw_l: running · long running · bash " ++
+        "(zig build test) · 7 min · progress", try status_line(arena, &run, progress.text));
+    run.long_check = .waiting;
+    run.long_wait = .slot;
+    try testing.expectEqualStrings("running · long running · bash (zig build test) · " ++
+        "7 min · waits for slot", (try child_status(arena, &run, null, 0, now)).text);
+    run.long_check = .no_progress;
+    run.long_progress_ms = (14 * 60 + 5) * MS_PER_MIN;
+    const quiet = try child_status(arena, &run, null, 0, now);
+    try testing.expectEqualStrings("running · long running · bash (zig build test) · " ++
+        "7 min · no progress since 14:05 UTC", quiet.text);
+    try testing.expect(quiet.signature != progress.signature);
+    // The worker status says the same.
+    var buffer: [160]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try Status.write_text(&w, &run, Status.status_of(&run, .{}));
+    try testing.expectEqualStrings("running: long_running (bash zig build test · no progress " ++
+        "since 14:05 UTC)", w.buffered());
 }

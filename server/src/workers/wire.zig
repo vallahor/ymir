@@ -53,13 +53,22 @@ const TOOL_HEAD = "{\"type\":\"active_tool\"";
 const TOOL_IDLE = TOOL_HEAD ++ ",\"name\":\"\"";
 pub const TOOL_NAME_BYTES_MAX = 128;
 pub const TOOL_TAIL_BYTES_MAX = 600;
-// Each source byte can take up to six bytes after JSON escaping.
-pub const TOOL_SNAPSHOT_BYTES_MAX = 6 * (TOOL_NAME_BYTES_MAX + TOOL_TAIL_BYTES_MAX) + 64;
+/// The short form of a call: its first line, at most this long.
+pub const TOOL_CALL_BYTES_MAX = 120;
+// Each source byte can take up to six bytes after JSON escaping; the rest: the keys, the byte
+// count and the wait name.
+pub const TOOL_SNAPSHOT_BYTES_MAX =
+    6 * (TOOL_NAME_BYTES_MAX + TOOL_TAIL_BYTES_MAX + TOOL_CALL_BYTES_MAX) + 128;
 
 /// A worker's last tool still in flight. An empty name clears a previous snapshot.
+/// `call`: the short form of the call; `bytes`: the output bytes of the call so far (0:
+/// unknown); `wait`: what the call says it waits for.
 pub const Tool = struct {
     name: []const u8 = "",
     output: []const u8 = "",
+    call: []const u8 = "",
+    bytes: u64 = 0,
+    wait: run_module.LongWait = .none,
 };
 
 pub fn write_tool(out: *std.Io.Writer, tool: Tool) std.Io.Writer.Error!void {
@@ -67,7 +76,36 @@ pub fn write_tool(out: *std.Io.Writer, tool: Tool) std.Io.Writer.Error!void {
     try codec.write_string(out, tool.name);
     try out.writeAll(",\"output\":");
     try codec.write_string(out, tool.output);
+    if (tool.call.len > 0) {
+        try out.writeAll(",\"call\":");
+        try codec.write_string(out, tool.call);
+    }
+    if (tool.bytes > 0) try out.print(",\"bytes\":{d}", .{tool.bytes});
+    if (tool.wait != .none) try out.print(",\"wait\":\"{t}\"", .{tool.wait});
     try out.writeAll("}\n");
+}
+
+/// The head of `text` up to its first line end, at most `TOOL_CALL_BYTES_MAX` bytes, cut at a
+/// character boundary.
+pub fn short_call(text: []const u8) []const u8 {
+    const first = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+    const line = std.mem.trim(u8, first, " \t\r");
+    if (line.len <= TOOL_CALL_BYTES_MAX) return line;
+    var cut: usize = TOOL_CALL_BYTES_MAX;
+    while (cut > 0 and line[cut] & 0xC0 == 0x80) cut -= 1;
+    return line[0..cut];
+}
+
+/// The snapshot of a tool line, its strings in `buffer`. A line that does not parse still
+/// tells whether a tool runs.
+fn parse_tool(line: []const u8, buffer: []u8) Tool {
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    return std.json.parseFromSliceLeaky(
+        Tool,
+        fixed.allocator(),
+        line,
+        .{ .ignore_unknown_fields = true },
+    ) catch .{ .name = if (std.mem.startsWith(u8, line, TOOL_IDLE)) "" else "tool" };
 }
 
 pub fn last_tool(arena: std.mem.Allocator, output: []const u8) ?Tool {
@@ -200,6 +238,7 @@ pub fn take_usage(
     var tool_at: usize = 0;
     var tool_len: usize = 0;
     var drift_buffer: [2 * DRIFT_LINE_BYTES_MAX]u8 = undefined;
+    var tool_buffer: [2 * TOOL_SNAPSHOT_BYTES_MAX]u8 = undefined;
     // Each pass takes one line: `complete` bounds the passes.
     while (at < complete) {
         const line_end = (std.mem.findScalarPos(
@@ -223,8 +262,9 @@ pub fn take_usage(
             continue;
         }
         if (is_tool_line(line)) {
-            const running = !std.mem.startsWith(u8, line, TOOL_IDLE);
-            if (line_end > seen_bytes) sink.tool_snapshot(running);
+            if (line_end > seen_bytes) {
+                sink.tool_snapshot(parse_tool(line[0 .. line.len - 1], &tool_buffer));
+            }
             const after = tool_at + tool_len;
             @memmove(data[tool_at..][0 .. kept - after], data[after..kept]);
             kept -= tool_len;
@@ -359,9 +399,9 @@ test "workers wire: only the last complete tool snapshot stays for the exit" {
         fn call(_: *@This(), _: run_module.Usage) void {}
         snapshots: u32 = 0,
         running: u32 = 0,
-        fn tool_snapshot(sink: *@This(), running: bool) void {
+        fn tool_snapshot(sink: *@This(), tool: Tool) void {
             sink.snapshots += 1;
-            if (running) sink.running += 1;
+            if (tool.name.len > 0) sink.running += 1;
         }
         fn drift(_: *@This(), _: Drift) void {}
     };
@@ -412,7 +452,7 @@ test "workers wire: usage and drift lines go to the sink in order; other lines a
         drifts: [2]Drift = undefined,
         texts: [2][16]u8 = undefined,
         drift_count: u32 = 0,
-        fn tool_snapshot(_: *@This(), _: bool) void {}
+        fn tool_snapshot(_: *@This(), _: Tool) void {}
         fn call(sink: *@This(), usage: run_module.Usage) void {
             sink.calls[sink.count] = usage;
             sink.count += 1;
@@ -454,4 +494,38 @@ test "workers wire: usage and drift lines go to the sink in order; other lines a
     try testing.expectEqualStrings("next\n", rest[0..take_usage(*Sink, &rest, &skip, 0, &sink)]);
     try testing.expect(!skip);
     try testing.expectEqual(@as(u32, 2), sink.count);
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers wire: a tool snapshot carries the call, its output bytes and its wait" {
+    const Sink = struct {
+        calls: [16]u8 = undefined,
+        calls_len: usize = 0,
+        bytes: u64 = 0,
+        wait: run_module.LongWait = .none,
+        fn call(_: *@This(), _: run_module.Usage) void {}
+        fn tool_snapshot(sink: *@This(), tool: Tool) void {
+            @memcpy(sink.calls[0..tool.call.len], tool.call);
+            sink.calls_len = tool.call.len;
+            sink.bytes = tool.bytes;
+            sink.wait = tool.wait;
+        }
+        fn drift(_: *@This(), _: Drift) void {}
+    };
+    var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buffer.deinit();
+    try write_tool(&buffer.writer, .{
+        .name = "bash",
+        .output = "x",
+        .call = short_call("zig build test\nmore"),
+        .bytes = 4096,
+        .wait = .slot,
+    });
+    var skip = false;
+    var sink: Sink = .{};
+    _ = take_usage(*Sink, buffer.written(), &skip, 0, &sink);
+    try testing.expectEqualStrings("zig build test", sink.calls[0..sink.calls_len]);
+    try testing.expectEqual(4096, sink.bytes);
+    try testing.expectEqual(run_module.LongWait.slot, sink.wait);
 }

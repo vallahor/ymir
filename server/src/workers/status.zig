@@ -35,6 +35,8 @@ pub const Reason = enum {
     retrying_provider,
     /// Nothing heard while no tool runs.
     stalled,
+    /// One tool call runs past `Actor.LONG_RUNNING_MS`; the host checks its progress.
+    long_running,
     /// Its agent reports a focus signal (`Run.drift`): rounds without progress, reads off its
     /// task, rereads or uses outside the project.
     drifting,
@@ -106,6 +108,8 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
             .stalled
         else if (run.lock_wait)
             .waiting_lock
+        else if (run.long_running)
+            .long_running
         else if (run.activity == .retry)
             .retrying_provider
         else if (run.nudged)
@@ -194,7 +198,33 @@ pub fn write_text(
             try w.print(" (attempt {d} of {d})", .{ run.retry_n, run.retry_of }),
         .no_report => if (run.nudged) try w.writeAll(" (nudged once)"),
         .drifting => try w.print(" ({t})", .{run.drift}),
+        .long_running => {
+            try w.print(" ({s}", .{run.tool_name});
+            if (run.tool_call.len > 0) try w.print(" {s}", .{run.tool_call});
+            try w.writeAll(" · ");
+            try write_long_check(w, run);
+            try w.writeAll(")");
+        },
         else => {},
+    }
+}
+
+/// The last check of a long running call: "progress", "waits for <reason>", "no progress
+/// since HH:MM UTC" or "not checked yet".
+pub fn write_long_check(w: *std.Io.Writer, run: *const Run) std.Io.Writer.Error!void {
+    switch (run.long_check) {
+        .none => try w.writeAll("not checked yet"),
+        .progress => try w.writeAll("progress"),
+        .waiting => try w.print("waits for {t}", .{run.long_wait}),
+        .no_progress => {
+            const seconds = @divFloor(run.long_progress_ms, std.time.ms_per_s);
+            // Unsigned, so that the clock time prints with no sign.
+            const day_s: u32 = @intCast(@mod(seconds, std.time.s_per_day));
+            try w.print("no progress since {d:0>2}:{d:0>2} UTC", .{
+                day_s / std.time.s_per_hour,
+                day_s % std.time.s_per_hour / std.time.s_per_min,
+            });
+        },
     }
 }
 
@@ -208,6 +238,8 @@ pub fn next(reason: Reason) []const u8 {
             "frees it",
         .retrying_provider => "its runner retries the provider; steer or cancel it if this lasts",
         .stalled => "steer it (worker steer) or cancel it",
+        .long_running => "its tool call runs long; the host checks its progress and tells " ++
+            "you when it stops; steer or cancel it if it should not take this long",
         .drifting => "read its activity; steer it back to its task (worker steer) or cancel it",
         .waiting_message => "a message wakes it (msg send)",
         .paused => "resume it (worker resume)",

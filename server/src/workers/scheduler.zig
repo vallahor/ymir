@@ -125,6 +125,17 @@ pub const UpdateSink = struct {
     }
 };
 
+/// Measures the tool process tree of a running run for its long running checks: the CPU time
+/// of the runner's descendants, in the OS's own unit; null: not measured.
+pub const Probe = struct {
+    context: *anyopaque,
+    cpu_fn: *const fn (context: *anyopaque, run: *const Run) ?u64,
+
+    fn cpu(probe: Probe, run: *const Run) ?u64 {
+        return probe.cpu_fn(probe.context, run);
+    }
+};
+
 pub const Options = struct {
     config: actor_module.Config = .{},
     runners: Runners,
@@ -141,6 +152,9 @@ pub const Options = struct {
     cleaner: ?*const cleanup_module.Cleaner = null,
     /// The folder of planner.db, for the plan progress of an end notice; empty: none.
     state_root: []const u8 = "",
+    /// The process probe of the long running checks. Null: no check runs and no long running
+    /// notice goes.
+    probe: ?Probe = null,
 };
 
 /// A running run's row is written at most this often (ms) while its state stays running:
@@ -520,6 +534,7 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
         scheduler.save_unsaved(.due);
         scheduler.adopt_due();
         scheduler.check_typed_waits();
+        try scheduler.long_samples();
     }
     // The full last answer goes on the row before the end notice reads it.
     // A failed write keeps the answer for a later tick (`answer_put`): the run still takes
@@ -548,6 +563,21 @@ fn run_effects(scheduler: *Scheduler, effects: *const Effects, save_now: ?u32) E
             if (effect == .persist) continue;
             return err;
         };
+    }
+}
+
+/// Samples the process tree of each long running call whose check is due, and gives the
+/// actor the sample: the check runs there, with no model.
+fn long_samples(scheduler: *Scheduler) Error!void {
+    const probe = scheduler.options.probe orelse return;
+    const now_ms = scheduler.clock.wall_ms();
+    const count: u32 = @intCast(scheduler.actor.entries.items.len);
+    assert(count <= actor_module.RUNS_MAX);
+    for (0..count) |i| {
+        const index: u32 = @intCast(i);
+        if (!scheduler.actor.long_due(index, now_ms)) continue;
+        const cpu = probe.cpu(scheduler.actor.get(index));
+        try scheduler.send(.{ .long_sample = .{ .run = index, .cpu = cpu } });
     }
 }
 
@@ -772,6 +802,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
         .nudge_notice => |index| try scheduler.tell_nudge(index),
         .idle_notice => |idle| try scheduler.tell_idle(idle.run, idle.minutes),
         .stall_notice => |index| try scheduler.tell_stall(index),
+        .long_notice => |index| try scheduler.tell_long(index),
         .usage => |u| try scheduler.usage(u.run, u.point),
         .drift_notice => |d| try scheduler.tell_drift(d.run, d.text),
     }
@@ -1193,6 +1224,25 @@ fn tell_stall(scheduler: *Scheduler, index: u32) Error!void {
         .text = notice,
         .urgent = true,
     }, scheduler.clock.wall_ms());
+    if (scheduler.options.ring) |r| r.ring(run.parent);
+}
+
+/// Tells the parent of `index` that the checks of its long running call showed no progress for
+/// `LONG_QUIET_MS`, with the evidence, as urgent mail from `ymir` (as `tell_stall`).
+fn tell_long(scheduler: *Scheduler, index: u32) Error!void {
+    const gpa = scheduler.gpa;
+    const now_ms = scheduler.clock.wall_ms();
+    const notice = try scheduler.actor.long_notice_text(gpa, index, now_ms);
+    defer gpa.free(notice);
+    const run = scheduler.actor.get(index);
+    _ = try db_module.mail_send(scheduler.db, .{
+        .event_kind = .urgent,
+        .priority = .interrupt,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = run.parent,
+        .text = notice,
+        .urgent = true,
+    }, now_ms);
     if (scheduler.options.ring) |r| r.ring(run.parent);
 }
 
@@ -2962,4 +3012,37 @@ test "workers scheduler: cancel and reload after a restart" {
 test {
     // The housekeeping tests: no other test file imports it.
     _ = @import("housekeeping.zig");
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers scheduler: a long call with no progress gets one urgent mail with the evidence" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    s.actor.config.idle_alarm_min = 0;
+    const FixedCpu = struct {
+        cpu: ?u64 = 7,
+        fn sample(context: *anyopaque, _: *const Run) ?u64 {
+            const probe: *@This() = @ptrCast(@alignCast(context));
+            return probe.cpu;
+        }
+    };
+    var fixed: FixedCpu = .{};
+    s.options.probe = .{ .context = &fixed, .cpu_fn = FixedCpu.sample };
+    const run = try s.start(try new_run("yw_h", "sup:s1", false));
+    try s.send(.{ .activity = .{ .run = run, .tool = true, .name = "bash", .call = "make" } });
+    // A tick each 30 s for 16 min.
+    for (0..32) |_| {
+        rig.fake_clock.wall += 30_000;
+        try s.send(.tick);
+    }
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expect(mails[0].urgent);
+    try testing.expectEqualStrings("[ymir] worker yw_h shows no progress in one long tool call " ++
+        "(bash: make, 15 min): CPU 0 for 10 min, no output for 10 min, no wait reason: check on " ++
+        "it (worker status), steer or cancel it.", mails[0].text);
 }

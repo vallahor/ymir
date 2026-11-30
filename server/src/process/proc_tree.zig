@@ -43,6 +43,7 @@ extern "c" fn proc_pidfdinfo(
 
 const PROC_PIDLISTFDS = 1;
 const PROC_PIDTBSDINFO = 3;
+const PROC_PIDTASKINFO = 4;
 const PROC_PIDFDSOCKETINFO = 3;
 const PROC_PIDFDPIPEINFO = 6;
 const PROX_FDTYPE_SOCKET = 2;
@@ -80,7 +81,20 @@ const BsdInfo = extern struct {
     rest: [116]u8,
 };
 
+/// `struct proc_taskinfo` of <sys/proc_info.h>: the sizes, the user and system time of the
+/// process (Mach time units), then the counters.
+const TaskInfo = extern struct {
+    virtual_size: u64,
+    resident_size: u64,
+    total_user: u64,
+    total_system: u64,
+    threads_user: u64,
+    threads_system: u64,
+    counters: [12]i32,
+};
+
 comptime {
+    std.debug.assert(@sizeOf(TaskInfo) == 96);
     std.debug.assert(@sizeOf(PipeInfo) == 184);
     std.debug.assert(@sizeOf(BsdInfo) == 136);
     std.debug.assert(@offsetOf(SocketInfo, "handle") == 160);
@@ -287,6 +301,66 @@ pub fn kill_descendants(io: Io, root: i32) u32 {
         level = level_buffer[0..found];
     }
     return count;
+}
+
+/// The CPU time of the descendants of `root` (not `root` itself), summed in the OS's own unit
+/// (macOS: Mach time of `proc_taskinfo`; Linux: clock ticks of `/proc/PID/stat`). Only a
+/// change between two sums means something. Null: no descendant, or no process list here
+/// (Windows). A process that ends between two sums takes its time with it.
+pub fn descendants_cpu(io: Io, root: i32) ?u64 {
+    if (root <= 1) return null;
+    var links_buffer: [PIDS_MAX]Link = undefined;
+    const links = links_buffer[0..list(io, &links_buffer)];
+    var tree: [PIDS_MAX]i32 = undefined;
+    tree[0] = root;
+    var count: usize = 1;
+    var level_start: usize = 0;
+    // Each pass adds the children of the last level.
+    for (0..DEPTH_MAX) |_| {
+        const level_end = count;
+        if (level_start == level_end) break;
+        for (links) |link| {
+            if (count == tree.len) break;
+            const level = tree[level_start..level_end];
+            if (std.mem.findScalar(i32, level, link.parent) == null) continue;
+            tree[count] = link.pid;
+            count += 1;
+        }
+        level_start = level_end;
+    }
+    if (count == 1) return null;
+    var sum: u64 = 0;
+    for (tree[1..count]) |pid| sum +%= cpu_of(io, pid) orelse 0;
+    return sum;
+}
+
+/// The user and system CPU time of `pid`; null: gone or unknown.
+fn cpu_of(io: Io, pid: i32) ?u64 {
+    switch (builtin.os.tag) {
+        .macos => {
+            var info: TaskInfo = undefined;
+            const size = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, @sizeOf(TaskInfo));
+            if (size != @sizeOf(TaskInfo)) return null;
+            return info.total_user +% info.total_system;
+        },
+        .linux => {
+            var path_buffer: [32]u8 = undefined;
+            // "/proc/" + an i32 (at most 11 bytes) + "/stat" fits in 32 bytes.
+            const path = std.mem.print(&path_buffer, "/proc/{d}/stat", .{pid}) catch unreachable;
+            var buffer: [1024]u8 = undefined;
+            const text = Io.Dir.cwd().readFile(io, path, &buffer) catch return null;
+            const close = std.mem.findScalarLast(u8, text, ')') orelse return null;
+            // After the name: state (field 3) ... utime (field 14), stime (field 15).
+            var fields = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
+            for (0..11) |_| _ = fields.next() orelse return null;
+            const user = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch
+                return null;
+            const system = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch
+                return null;
+            return user +% system;
+        },
+        else => return null,
+    }
 }
 
 /// The live processes with their parents, at most `buffer.len`: their count.

@@ -1672,15 +1672,22 @@ const ToolSnapshot = struct {
 
     fn send(snapshot: *ToolSnapshot, runner: *const Runner, out: *std.Io.Writer) !void {
         var tail: [worker_wire.TOOL_TAIL_BYTES_MAX]u8 = undefined;
+        var command: [4 * worker_wire.TOOL_CALL_BYTES_MAX]u8 = undefined;
         // Codemode can run a shell before it publishes the nested tool item.
-        const output = if (runner.shells) |shells| shells.command_tail(&tail) else null;
-        const tool: worker_wire.Tool = if (output) |bytes|
-            .{ .name = "bash", .output = bytes }
-        else find: {
+        const shell = if (runner.shells) |shells| shells.command_tail(&tail, &command) else null;
+        const tool: worker_wire.Tool = if (shell) |live| .{
+            .name = "bash",
+            .output = live.output,
+            .call = worker_wire.short_call(live.command),
+            .bytes = live.bytes,
+        } else find: {
             var open = std.mem.reverseIterator(runner.open_tools.items);
             while (open.next()) |call| {
                 if (call.pending) continue;
-                if (call.name.len <= worker_wire.TOOL_NAME_BYTES_MAX) break :find .{ .name = call.name };
+                if (call.name.len <= worker_wire.TOOL_NAME_BYTES_MAX) break :find .{
+                    .name = call.name,
+                    .call = worker_wire.short_call(call.args),
+                };
                 break;
             }
             break :find .{};
@@ -7997,7 +8004,8 @@ test "runner process: first request gets receiver git; resumed request gets the 
     };
     var first = try std.process.spawn(io, options);
     defer first.kill(io);
-    const output = try read_worker_output(first.stdout.?, "last line");
+    // The tool line's call also holds the command: wait for its output.
+    const output = try read_worker_output(first.stdout.?, "\"output\":\"  first\\nlast line");
     defer gpa.free(output);
     const tool = worker_wire.last_tool(arena, output) orelse return error.MissingTool;
     try testing.expectEqualStrings("bash", tool.name);

@@ -37,6 +37,21 @@ pub const STALL_MS: i64 = 10 * 60 * 1000;
 const STALL_MIN = @divExact(STALL_MS, std.time.ms_per_min);
 const NEVER_ANSWERED = std.fmt.comptimePrint("the agent never answered its prompt in {d} min " ++
     "(hung before its turn: an expired login, a request that never returns?)", .{STALL_MIN});
+/// One tool call that runs this long puts the run in the long running state. The same time
+/// as `status_push.IDLE_MS`: past it the owner saw the run as idle; now the line says why.
+pub const LONG_RUNNING_MS: i64 = 5 * 60 * 1000;
+/// A long running call whose checks show no progress this long is told to the parent once:
+/// the same patience as `STALL_MS` for a silent run.
+pub const LONG_QUIET_MS: i64 = STALL_MS;
+/// The first check of a long running call comes this long after the last; each next one
+/// comes after half the time, down to `LONG_CHECK_MIN_MS`: the checks get denser with time.
+pub const LONG_CHECK_FIRST_MS: i64 = 4 * 60 * 1000;
+pub const LONG_CHECK_MIN_MS: i64 = 30 * 1000;
+/// The halvings of `LONG_CHECK_FIRST_MS` at most (4 min to 30 s).
+const LONG_CHECK_HALVINGS_MAX: u6 = 3;
+comptime {
+    assert(LONG_CHECK_FIRST_MS >> LONG_CHECK_HALVINGS_MAX == LONG_CHECK_MIN_MS);
+}
 /// The deepest parent chain walked (session lookup, cancel of a tree).
 pub const DEPTH_MAX: u32 = 32;
 /// The parent prefix of a run that a session started.
@@ -177,8 +192,12 @@ pub const Msg = union(enum) {
     told: struct { run: u32 },
     /// The time passed: timers and wait timeouts end.
     tick,
-    /// A new tool snapshot arrived; `tool`: it names a tool in flight.
-    activity: struct { run: u32, tool: bool },
+    /// A new tool snapshot arrived; `tool`: it names a tool in flight, `name` and `call` (the
+    /// short form of the call), its output `bytes` so far and its `wait` (wire.Tool).
+    activity: Activity,
+    /// The CPU time of the run's tool process tree at a due long running check (`long_due`);
+    /// null: not measured. Only a change between two samples means something.
+    long_sample: struct { run: u32, cpu: ?u64 },
     /// A check of the run's tree ended (cleanup.zig). `from`: the cleanup state as the
     /// check began; a run that changed since then keeps its new state.
     cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8 },
@@ -193,6 +212,15 @@ pub const Msg = union(enum) {
     /// The runner's agent reported a focus signal at `level`, or none: back on its task.
     /// `text` names the signal and the task.
     drift: struct { run: u32, signal: run_module.Drift, level: u8, text: []const u8 = "" },
+};
+
+pub const Activity = struct {
+    run: u32,
+    tool: bool,
+    name: []const u8 = "",
+    call: []const u8 = "",
+    bytes: u64 = 0,
+    wait: run_module.LongWait = .none,
 };
 
 pub const Exit = struct {
@@ -228,6 +256,9 @@ pub const Effect = union(enum) {
     idle_notice: struct { run: u32, minutes: i64 },
     /// The run said nothing for `STALL_MS` while no tool ran: tell its parent once.
     stall_notice: u32,
+    /// The checks of the run's long running call showed no progress for `LONG_QUIET_MS`:
+    /// tell its parent once, with the evidence (`long_notice_text`).
+    long_notice: u32,
     /// Publish a usage event with the run's and its tree's totals (and its last call).
     usage: struct { run: u32, point: UsagePoint },
     /// Tell the parent the run drifts past twice a focus limit; `text` is the message's.
@@ -250,6 +281,17 @@ pub const Entry = struct {
     spoke: bool = false,
     /// Its last tool snapshot names a tool: a silence is that tool's work, not a stall.
     tool_running: bool = false,
+    /// The output bytes of the tool call in flight, as its last snapshot counts them.
+    tool_bytes: u64 = 0,
+    /// The checks of a long running call: the output bytes and the CPU sample of the last one
+    /// (null: not measured), when each last grew, the checks so far and when the next is due.
+    long_bytes: u64 = 0,
+    long_cpu: ?u64 = null,
+    long_cpu_ms: i64 = 0,
+    long_output_ms: i64 = 0,
+    long_checks: u32 = 0,
+    long_next_ms: i64 = 0,
+    long_notice_sent: bool = false,
     child_history: enum { unknown, none, some } = .unknown,
     /// The last model call the runner reported.
     last_call: run_module.Usage = .{},
@@ -585,10 +627,14 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
         .activity => |a| {
             actor.mark_activity(a.run, now_ms);
             const entry = &actor.entries.items[a.run];
-            if (entry.run.state == .running) entry.tool_running = a.tool;
+            if (entry.run.state == .running) {
+                entry.tool_running = a.tool;
+                try actor.tool_seen(a, now_ms, out);
+            }
             try actor.heard(a.run, now_ms, out);
             return;
         },
+        .long_sample => |s| return actor.long_check(s.run, s.cpu, now_ms, out),
         .usage => |u| {
             actor.mark_activity(u.run, now_ms);
             try actor.heard(u.run, now_ms, out);
@@ -599,6 +645,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
     try actor.fill_slots(now_ms, out);
     if (msg == .tick) {
         try actor.stalls(now_ms, out);
+        try actor.long_calls(now_ms, out);
         try actor.idle_alarms(now_ms, out);
     }
 }
@@ -633,6 +680,150 @@ fn stalls(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
             try out.add(.{ .stall_notice = index });
         }
     }
+}
+
+/// A tool snapshot of a running run. Another call (another name or call, or none) ends the
+/// long running state of the last one.
+fn tool_seen(actor: *Actor, a: Activity, now_ms: i64, out: *Effects) Error!void {
+    const entry = &actor.entries.items[a.run];
+    const run = &entry.run;
+    assert(run.state == .running);
+    const same = a.tool and run.tool_since_ms > 0 and
+        std.mem.eql(u8, run.tool_name, a.name) and std.mem.eql(u8, run.tool_call, a.call);
+    if (!same) {
+        if (run.long_running) try out.add(.{ .persist = a.run });
+        long_end(run);
+        try run.set(actor.gpa, "tool_name", if (a.tool) a.name else "");
+        try run.set(actor.gpa, "tool_call", if (a.tool) a.call else "");
+        run.tool_since_ms = if (a.tool) now_ms else 0;
+    }
+    entry.tool_bytes = a.bytes;
+    if (run.long_wait != a.wait) {
+        run.long_wait = a.wait;
+        if (run.long_running) try out.add(.{ .persist = a.run });
+    }
+}
+
+/// Clears the long running state of `run`'s last call.
+fn long_end(run: *Run) void {
+    run.long_running = false;
+    run.long_check = .none;
+    run.long_wait = .none;
+    run.long_progress_ms = 0;
+}
+
+/// A tool call in flight for `LONG_RUNNING_MS` puts its run in the long running state; its
+/// first check is due at once.
+fn long_calls(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
+    for (actor.entries.items, 0..) |*entry, i| {
+        // A due start can wait for the next tick.
+        if (out.len == EFFECTS_MAX) return;
+        const run = &entry.run;
+        if (run.state != .running or !entry.tool_running or run.long_running) continue;
+        if (run.tool_since_ms == 0 or now_ms - run.tool_since_ms < LONG_RUNNING_MS) continue;
+        run.long_running = true;
+        run.long_check = .none;
+        run.long_progress_ms = now_ms;
+        entry.long_bytes = entry.tool_bytes;
+        entry.long_cpu = null;
+        entry.long_cpu_ms = now_ms;
+        entry.long_output_ms = now_ms;
+        entry.long_checks = 0;
+        entry.long_next_ms = now_ms;
+        entry.long_notice_sent = false;
+        try out.add(.{ .persist = @intCast(i) });
+    }
+}
+
+/// Whether the long running call of run `index` waits for its next check at `now_ms`.
+pub fn long_due(actor: *const Actor, index: u32, now_ms: i64) bool {
+    const entry = &actor.entries.items[index];
+    if (entry.run.state != .running or !entry.run.long_running) return false;
+    return now_ms >= entry.long_next_ms;
+}
+
+/// The time from check `checks` (from 1) to the next one.
+fn long_interval(checks: u32) i64 {
+    assert(checks > 0);
+    const halvings: u6 = @intCast(@min(checks - 1, LONG_CHECK_HALVINGS_MAX));
+    return LONG_CHECK_FIRST_MS >> halvings;
+}
+
+/// One check of run `index`'s long running call, with no model: its tool tree's CPU grew,
+/// its output grew, or it names a wait (a running child is a worker wait). The first check
+/// is a baseline for the CPU. No progress for `LONG_QUIET_MS` tells the parent once.
+fn long_check(actor: *Actor, index: u32, cpu: ?u64, now_ms: i64, out: *Effects) Error!void {
+    const entry = &actor.entries.items[index];
+    const run = &entry.run;
+    if (run.state != .running or !run.long_running) return;
+    entry.long_checks += 1;
+    entry.long_next_ms = now_ms + long_interval(entry.long_checks);
+    const cpu_grew = if (cpu) |sample|
+        (if (entry.long_cpu) |last| sample != last else false)
+    else
+        false;
+    entry.long_cpu = cpu;
+    if (cpu_grew) entry.long_cpu_ms = now_ms;
+    const output_grew = entry.tool_bytes > entry.long_bytes;
+    entry.long_bytes = entry.tool_bytes;
+    if (output_grew) entry.long_output_ms = now_ms;
+    if (run.long_wait == .none and actor.has_running_child(run.id)) run.long_wait = .worker;
+    const check: run_module.LongCheck = if (cpu_grew or output_grew)
+        .progress
+    else if (run.long_wait != .none)
+        .waiting
+    else if (entry.long_checks == 1)
+        .none
+    else
+        .no_progress;
+    run.long_check = check;
+    try out.add(.{ .persist = index });
+    switch (check) {
+        .progress, .waiting => {
+            run.long_progress_ms = now_ms;
+            entry.long_notice_sent = false;
+        },
+        .none => {},
+        .no_progress => {
+            if (entry.long_notice_sent or now_ms - run.long_progress_ms < LONG_QUIET_MS) return;
+            entry.long_notice_sent = true;
+            try out.add(.{ .long_notice = index });
+        },
+    }
+}
+
+/// The parent's notice of run `index`'s long running call with no progress, in the words of
+/// the stall notice, with the evidence of the checks. Owned by `gpa`.
+pub fn long_notice_text(
+    actor: *Actor,
+    gpa: std.mem.Allocator,
+    index: u32,
+    now_ms: i64,
+) error{OutOfMemory}![]u8 {
+    const entry = &actor.entries.items[index];
+    assert(entry.run.long_running);
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    errdefer text.deinit();
+    write_long_notice(&text.writer, entry, now_ms) catch return error.OutOfMemory;
+    return text.toOwnedSlice();
+}
+
+fn write_long_notice(w: *std.Io.Writer, entry: *const Entry, now_ms: i64) std.Io.Writer.Error!void {
+    const minute = std.time.ms_per_min;
+    const run = &entry.run;
+    try w.print("[ymir] worker {s} shows no progress in one long tool call ({s}", .{
+        run.id,
+        run.tool_name,
+    });
+    if (run.tool_call.len > 0) try w.print(": {s}", .{run.tool_call});
+    try w.print(", {d} min): ", .{@divFloor(now_ms - run.tool_since_ms, minute)});
+    if (entry.long_cpu != null) {
+        try w.print("CPU 0 for {d} min", .{@divFloor(now_ms - entry.long_cpu_ms, minute)});
+    } else {
+        try w.writeAll("CPU not measured");
+    }
+    try w.print(", no output for {d} min, no wait reason: check on it (worker status), " ++
+        "steer or cancel it.", .{@divFloor(now_ms - entry.long_output_ms, minute)});
 }
 
 fn mark_activity(actor: *Actor, index: u32, now_ms: i64) void {
@@ -1209,6 +1400,9 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         run.stalled = false;
         entry.spoke = false;
         entry.tool_running = false;
+        entry.tool_bytes = 0;
+        run.tool_since_ms = 0;
+        long_end(run);
         // Sleep and time in the queue do not count toward the new process's idle period.
         entry.activity_ms = null;
         entry.idle_notice_sent = false;
@@ -1830,4 +2024,191 @@ test "workers actor: a quiet run is stalled; its next line clears it" {
     try testing.expect(!f.actor.get(w).stalled);
     try testing.expectEqual(State.running, f.state(w));
     try testing.expectEqualStrings("", f.actor.get(w).@"error");
+}
+
+/// A running run whose bash call began at 2000 and became long running at
+/// 2000 + LONG_RUNNING_MS (now).
+fn long_run(f: *Fixture, id: []const u8) !u32 {
+    const w = try f.admit(id, "sup:s1", .{});
+    f.now_ms = 2000;
+    const call = "zig build test";
+    try f.send(.{ .activity = .{ .run = w, .tool = true, .name = "bash", .call = call } });
+    f.now_ms = 2000 + LONG_RUNNING_MS;
+    try f.send(.tick);
+    try testing.expect(f.actor.get(w).long_running);
+    return w;
+}
+
+/// Sends each due check with the CPU sample `cpu(n)` until `until_ms`; counts the notices.
+fn long_checks_until(f: *Fixture, w: u32, until_ms: i64, cpu_step: u64) !u32 {
+    var notices: u32 = 0;
+    var cpu: u64 = 7;
+    for (0..100) |_| {
+        const next = f.actor.entries.items[w].long_next_ms;
+        if (next > until_ms) break;
+        f.now_ms = next;
+        cpu += cpu_step;
+        try f.send(.{ .long_sample = .{ .run = w, .cpu = cpu } });
+        if (f.has(.{ .long_notice = w })) notices += 1;
+    }
+    return notices;
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers actor: a tool call past its limit is long running; another call ends it" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try f.admit("yw_long", "sup:s1", .{});
+    const call: Activity = .{ .run = w, .tool = true, .name = "bash", .call = "zig build test" };
+    f.now_ms = 2000;
+    try f.send(.{ .activity = call });
+    f.now_ms = 2000 + LONG_RUNNING_MS - 1;
+    try f.send(.tick);
+    try testing.expect(!f.actor.get(w).long_running);
+    try testing.expect(!f.actor.long_due(w, f.now_ms));
+    // A new snapshot of the same call keeps its start.
+    var more = call;
+    more.bytes = 10;
+    try f.send(.{ .activity = more });
+    f.now_ms = 2000 + LONG_RUNNING_MS;
+    try f.send(.tick);
+    const run = f.actor.get(w);
+    try testing.expect(run.long_running);
+    try testing.expect(f.has(.{ .persist = w }));
+    try testing.expectEqualStrings("bash", run.tool_name);
+    try testing.expectEqualStrings("zig build test", run.tool_call);
+    try testing.expectEqual(2000, run.tool_since_ms);
+    try testing.expectEqual(run_module.LongCheck.none, run.long_check);
+    try testing.expect(f.actor.long_due(w, f.now_ms));
+    // Another call ends the state and starts its own time.
+    try f.send(.{ .activity = .{ .run = w, .tool = true, .name = "bash", .call = "ls" } });
+    try testing.expect(!f.actor.get(w).long_running);
+    try testing.expectEqual(f.now_ms, f.actor.get(w).tool_since_ms);
+    try testing.expect(!f.actor.long_due(w, f.now_ms));
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers actor: a long call whose tool tree uses CPU shows progress; checks get denser" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try long_run(&f, "yw_cpu");
+    const run = f.actor.get(w);
+    try f.send(.{ .long_sample = .{ .run = w, .cpu = 100 } });
+    // The first sample is the baseline of the CPU.
+    try testing.expectEqual(run_module.LongCheck.none, run.long_check);
+    try testing.expectEqual(f.now_ms + LONG_CHECK_FIRST_MS, f.actor.entries.items[w].long_next_ms);
+    f.now_ms += LONG_CHECK_FIRST_MS;
+    try f.send(.{ .long_sample = .{ .run = w, .cpu = 150 } });
+    try testing.expectEqual(run_module.LongCheck.progress, run.long_check);
+    try testing.expectEqual(f.now_ms, run.long_progress_ms);
+    try testing.expect(f.has(.{ .persist = w }));
+    const half = @divExact(LONG_CHECK_FIRST_MS, 2);
+    try testing.expectEqual(f.now_ms + half, f.actor.entries.items[w].long_next_ms);
+    f.now_ms += half;
+    try f.send(.{ .long_sample = .{ .run = w, .cpu = 150 } });
+    try testing.expectEqual(run_module.LongCheck.no_progress, run.long_check);
+    try testing.expectEqual(f.now_ms - half, run.long_progress_ms);
+    // The interval stops at its floor.
+    _ = try long_checks_until(&f, w, f.now_ms + 10 * LONG_CHECK_MIN_MS, 1);
+    const entry = &f.actor.entries.items[w];
+    try testing.expectEqual(f.now_ms + LONG_CHECK_MIN_MS, entry.long_next_ms);
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers actor: a long call whose output grows shows progress" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try long_run(&f, "yw_out");
+    const run = f.actor.get(w);
+    try f.send(.{ .long_sample = .{ .run = w, .cpu = null } });
+    try testing.expectEqual(run_module.LongCheck.none, run.long_check);
+    f.now_ms += 60_000;
+    try f.send(.{ .activity = .{
+        .run = w,
+        .tool = true,
+        .name = "bash",
+        .call = "zig build test",
+        .bytes = 4096,
+    } });
+    try testing.expect(run.long_running); // the same call
+    f.now_ms = f.actor.entries.items[w].long_next_ms;
+    try f.send(.{ .long_sample = .{ .run = w, .cpu = null } });
+    try testing.expectEqual(run_module.LongCheck.progress, run.long_check);
+    try testing.expectEqual(f.now_ms, run.long_progress_ms);
+    f.now_ms = f.actor.entries.items[w].long_next_ms;
+    try f.send(.{ .long_sample = .{ .run = w, .cpu = null } });
+    try testing.expectEqual(run_module.LongCheck.no_progress, run.long_check);
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers actor: a long call that names a wait is waiting, never told" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try long_run(&f, "yw_wait");
+    try f.send(.{ .activity = .{
+        .run = w,
+        .tool = true,
+        .name = "bash",
+        .call = "zig build test",
+        .wait = .slot,
+    } });
+    const start = f.now_ms;
+    try testing.expectEqual(0, try long_checks_until(&f, w, start + 3 * LONG_QUIET_MS, 0));
+    try testing.expectEqual(run_module.LongCheck.waiting, f.actor.get(w).long_check);
+    try testing.expectEqual(run_module.LongWait.slot, f.actor.get(w).long_wait);
+    try testing.expectEqual(f.now_ms, f.actor.get(w).long_progress_ms);
+    // A run with a running child waits for a worker.
+    const p = try long_run(&f, "yw_parent");
+    const c = try f.admit("yw_child", "yw_parent", .{});
+    try testing.expectEqual(State.running, f.state(c));
+    try testing.expectEqual(0, try long_checks_until(&f, p, f.now_ms + 3 * LONG_QUIET_MS, 0));
+    try testing.expectEqual(run_module.LongCheck.waiting, f.actor.get(p).long_check);
+    try testing.expectEqual(run_module.LongWait.worker, f.actor.get(p).long_wait);
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers actor: a long call with no progress is told once, with the evidence" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try long_run(&f, "yw_hung");
+    const start = f.now_ms;
+    var notices: u32 = 0;
+    for (0..100) |_| {
+        const next = f.actor.entries.items[w].long_next_ms;
+        if (next > start + 3 * LONG_QUIET_MS) break;
+        f.now_ms = next;
+        try f.send(.{ .long_sample = .{ .run = w, .cpu = 7 } });
+        if (!f.has(.{ .long_notice = w })) continue;
+        notices += 1;
+        try testing.expectEqual(start + LONG_QUIET_MS, f.now_ms);
+        const text = try f.actor.long_notice_text(testing.allocator, w, f.now_ms);
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings("[ymir] worker yw_hung shows no progress in one long " ++
+            "tool call (bash: zig build test, 15 min): CPU 0 for 10 min, no output for 10 min, " ++
+            "no wait reason: check on it (worker status), steer or cancel it.", text);
+    }
+    try testing.expectEqual(1, notices);
+    try testing.expectEqual(run_module.LongCheck.no_progress, f.actor.get(w).long_check);
+    // A call with no child process says that its CPU is not measured.
+    const q = try long_run(&f, "yw_nochild");
+    const text = try f.actor.long_notice_text(testing.allocator, q, f.now_ms + LONG_QUIET_MS);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, ": CPU not measured, no output for 10 min") != null);
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers actor: a long call that keeps progress is never told" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try long_run(&f, "yw_busy");
+    try testing.expectEqual(0, try long_checks_until(&f, w, f.now_ms + 6 * LONG_QUIET_MS, 3));
+    try testing.expectEqual(run_module.LongCheck.progress, f.actor.get(w).long_check);
+    try testing.expect(f.actor.get(w).long_running);
+    try testing.expect(!f.actor.get(w).stalled);
 }
