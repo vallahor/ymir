@@ -23,6 +23,7 @@ const plugins_file = @import("settings_plugins.zig");
 
 const wire = ymir_client.wire;
 const queue_link = @import("queue_link.zig");
+const toasts_file = @import("toasts.zig");
 const Allocator = std.mem.Allocator;
 const Client = ymir_client.Client;
 const App = app_file.App;
@@ -538,6 +539,15 @@ fn perform_intent(
         .grammars_status => |reason| try grammars_status(app, client, arena, reason),
         .grammars_install => try grammars_install(app, client, arena),
         .grammars_never => try grammars_never(app, client, arena),
+        .end_request => |index| {
+            if (index >= app.session_count()) return;
+            try end_request(app, client, arena, try arena.dupe(u8, app.session_id(index)));
+        },
+        .end_session => {
+            const taken = app.end_taken orelse return;
+            app.end_taken = null;
+            try end_session(app, client, arena, taken.session(), taken.trash);
+        },
     }
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
     try paths_exist(app, client, arena);
@@ -732,6 +742,49 @@ fn interrupt(app: *App, client: *Client, arena: Allocator) Error!void {
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
     };
+}
+
+/// The row menu's End session of a session that is not open here
+/// (src/gui/app_end_session.odin:85): the host closes an idle runner at once; for a busy one it
+/// says why, and the dialog asks before an end with force.
+fn end_request(app: *App, client: *Client, arena: Allocator, session: []const u8) Error!void {
+    _ = client.call(arena, .@"session/close", .{ .session = session }) catch |err| switch (err) {
+        error.Remote => {
+            const remote = &client.last_error;
+            if (remote.kind != .conflict) return err;
+            _ = app.end_session.ask(session, remote.message(), false);
+            return;
+        },
+        else => |other| return other,
+    };
+    app.toasts.push(.info, "Session ended", (app.toasts.live_ms orelse 0) +| toasts_file.ERROR_MS);
+}
+
+/// The dialog's End session (src/gui/app_end_session.odin:108): the host ends the runner with
+/// force; a refusal says why in a toast.
+fn end_session(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    trash: bool,
+) Error!void {
+    // No caller asks for the Trash: the wire has no method that moves a session there.
+    std.debug.assert(!trash);
+    const params: wire.Params(.@"session/close") = .{ .session = session, .force = true };
+    const now = app.toasts.live_ms orelse 0;
+    _ = client.call(arena, .@"session/close", params) catch |err| switch (err) {
+        error.Remote => {
+            var buffer: [ymir_client.client.ERROR_MESSAGE_BYTES_MAX + 96]u8 = undefined;
+            const text = std.mem.print(&buffer, "This session is in use ({s}): stop its " ++
+                "agent or close it, then try again", .{client.last_error.message()}) catch
+                unreachable; // The buffer holds the longest message.
+            app.toasts.push_error(text, now);
+            return;
+        },
+        else => |other| return other,
+    };
+    app.toasts.push(.info, "Session ended", now +| toasts_file.ERROR_MS);
 }
 
 /// `request/respond` with the card's answer. The card hides until `request.resolved` comes; a
