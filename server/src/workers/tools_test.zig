@@ -210,6 +210,56 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     try testing.expectEqual(run_module.State.running, run.state);
 }
 
+// no reference test: git grep -n -i 'request_id\|idempot' a0301b53d -- src/worker_host
+test "workers tools: a start with a request id starts once and returns the first result" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const args = "{\"task\":\"build it\",\"name\":\"builder\",\"scout_skip\":\"no files\"}";
+    const first = try rig.coordinator.worker_start(arena, args, .{ .request_id = "nr_1.3" });
+    try testing.expect(!first.failed);
+    const again = try rig.coordinator.worker_start(arena, args, .{ .request_id = "nr_1.3" });
+    try testing.expect(!again.failed);
+    try testing.expectEqualStrings(first.text, again.text);
+    try testing.expectEqualStrings(first.details_json, again.details_json);
+    try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);
+    // The run id comes from the request id: a recovery finds the run by it.
+    var buffer: [19]u8 = undefined;
+    const id = run_module.request_run_id(&buffer, "sup:s1", "nr_1.3");
+    try testing.expectEqualStrings(id, rig.scheduler.actor.get(0).id);
+    const other = try rig.coordinator.worker_start(arena, args, .{ .request_id = "nr_1.4" });
+    try testing.expect(!other.failed);
+    try testing.expectEqual(2, rig.scheduler.actor.entries.items.len);
+    const bad = try rig.coordinator.worker_start(arena, args, .{ .request_id = "a b" });
+    try testing.expect(bad.failed);
+    try testing.expectEqual(2, rig.scheduler.actor.entries.items.len);
+}
+
+// no reference test: git grep -n -i 'request_id\|idempot' a0301b53d -- src/worker_host
+test "workers tools: a msg with a request id sends once and returns the first result" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    _ = try rig.go("return start{task='build it', name='builder', scout_skip='no files'}");
+    const id = try arena.dupe(u8, rig.scheduler.actor.get(0).id);
+    const args: Coordinator.MsgArgs = .{
+        .to = id,
+        .text = "one more line",
+        .direct = true,
+        .request_id = "nr_1.5",
+    };
+    const first = try rig.coordinator.helper_msg(arena, args);
+    try testing.expect(!first.failed);
+    const again = try rig.coordinator.helper_msg(arena, args);
+    try testing.expectEqualStrings(first.text, again.text);
+    var count = try rig.db.prepare("SELECT count(*) FROM mail WHERE text = 'one more line'");
+    defer count.finalize();
+    try testing.expect(try count.step());
+    try testing.expectEqual(1, count.column_int(0));
+}
+
 // no reference test: git grep -inE 'first two mail|mail numbers' a0301b53d -- '*_test.odin'
 test "workers requests: start leaves the first two mail numbers for the worker and its end" {
     var rig: Rig = undefined;
