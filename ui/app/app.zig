@@ -197,6 +197,8 @@ pub const App = struct {
     /// The open session's timeline.
     timeline: Timeline,
     view: timeline_view.View = .{},
+    /// The queued and steering prompts of the last frame: a new one follows the timeline's end.
+    queue_seen: u32 = 0,
     composer: composer_file.Composer = .{},
     queues: queue_file.Sessions = .{},
     pending: queue_file.Queue = .{},
@@ -1648,6 +1650,12 @@ pub const App = struct {
         const local = app.local_queue();
         const rows = if (local) |q| try q.prepare(app.gpa, ctx, center.width) else 0;
         const steers = try app.pending.prepare(app.gpa, ctx, center.width);
+        const queued = (if (local) |q| q.count else 0) + app.pending.count;
+        if (queued > app.queue_seen) {
+            app.view.cursor = null;
+            app.view.follow_requested = true;
+        }
+        app.queue_seen = queued;
         const restore = if (local) |q|
             q.recovered.items.len != 0 or q.hold.kind != .none
         else
@@ -1675,6 +1683,7 @@ pub const App = struct {
                 .open = app.current() != null,
                 .spacing = app.spacing,
                 .width = center.width,
+                .queued = queued,
             });
             if (app.view.take_source()) |target| app.open_source(ctx, target);
         }
