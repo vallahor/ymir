@@ -173,6 +173,15 @@ pub const StartOptions = struct {
 
 pub const StartError = std.process.SpawnError || WaitLineError || error{ TooManyArgs, SocketPathTooLong };
 
+/// The error name alone does not say which file is missing: the diagnostics name it.
+fn note_missing(diagnostics: *StartDiagnostics, server_path: []const u8) void {
+    const name = std.fs.path.basename(server_path);
+    const text = std.mem.print(&diagnostics.bytes, "{s} not found next to ymir ({s})", .{
+        name, server_path,
+    }) catch "";
+    diagnostics.len = @intCast(text.len);
+}
+
 /// Starts `ymir-server --host ARGS` and waits for its ready line.
 pub fn start_host(io: Io, options: StartOptions) StartError!Host {
     if (options.args.len > HOST_ARGS_MAX) return error.TooManyArgs;
@@ -181,7 +190,7 @@ pub fn start_host(io: Io, options: StartOptions) StartError!Host {
     argv_buffer[1] = "--host";
     @memcpy(argv_buffer[2..][0..options.args.len], options.args);
     var host: Host = .{
-        .child = try std.process.spawn(io, .{
+        .child = std.process.spawn(io, .{
             .argv = argv_buffer[0 .. options.args.len + 2],
             .environ_map = options.environ_map,
             .cwd = if (options.cwd) |cwd| .{ .path = cwd } else .inherit,
@@ -191,7 +200,13 @@ pub fn start_host(io: Io, options: StartOptions) StartError!Host {
             // Its own process group: the hang-up of the client's terminal goes to the terminal's
             // foreground group, and the host outlives the client that started it.
             .pgid = if (builtin.os.tag == .windows) null else 0,
-        }),
+        }) catch |err| switch (err) {
+            error.FileNotFound => {
+                if (options.diagnostics) |diagnostics| note_missing(diagnostics, options.server_path);
+                return err;
+            },
+            else => |other| return other,
+        },
     };
     errdefer host.child.kill(io);
     var line_buffer: [LINE_BYTES_MAX]u8 = undefined;
@@ -298,6 +313,28 @@ test "discover: a failed cold start retains the stderr tail" {
         .diagnostics = &diagnostics,
     }));
     try std.testing.expectEqualStrings("startup failed", diagnostics.tail());
+}
+
+// no reference test: the reference starts no host process (`git grep -n "next to" a0301b53d --
+// src/gui` names no missing server); the user's trial showed only "FileNotFound".
+test "discover: a missing server names its file in the diagnostics" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [ROOT_BYTES_MAX]u8 = undefined;
+    const folder = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var path_buffer: [ROOT_BYTES_MAX + 16]u8 = undefined;
+    const path = try std.mem.print(&path_buffer, "{s}/ymir-server", .{folder});
+    var diagnostics: StartDiagnostics = .{};
+    try std.testing.expectError(error.FileNotFound, start_host(io, .{
+        .server_path = path,
+        .diagnostics = &diagnostics,
+    }));
+    var expected_buffer: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const format = "ymir-server not found next to ymir ({s})";
+    const expected = try std.mem.print(&expected_buffer, format, .{path});
+    try std.testing.expectEqualStrings(expected, diagnostics.tail());
 }
 
 test "discover: a missing folder, a file and a folder" {
