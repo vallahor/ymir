@@ -910,7 +910,7 @@ pub const View = struct {
                     base.len -= 2;
                     content = part[2..];
                     width -= measure_width(layout.measure, "│ ");
-                    break :runs inline_runs(content, &runs_buffer);
+                    break :runs inline_runs(layout, content, &runs_buffer);
                 },
                 .table_head, .table_body => {
                     if (line.kind == .table_head) {
@@ -989,10 +989,10 @@ pub const View = struct {
                         rich.LIST_INDENT * layout.pixel_scale
                     else
                         measure_width(layout.measure, bullet_of(item, &bullet_buffer));
-                    break :runs inline_runs(content, &runs_buffer);
+                    break :runs inline_runs(layout, content, &runs_buffer);
                 },
                 .text => runs: {
-                    if (!user) break :runs inline_runs(content, &runs_buffer);
+                    if (!user) break :runs inline_runs(layout, content, &runs_buffer);
                     width -= layout.user_mark;
                     if (layout.pixel_scale > 0) {
                         break :runs bubble_runs(layout, content, &image_runs);
@@ -1352,7 +1352,13 @@ fn plain_runs(
 }
 
 /// The parts of a markdown line that show, in the roles `draw_inline` gives them.
-fn inline_runs(bytes: []const u8, buffer: *[INLINE_SPANS_MAX]text_wrap.Run) []const text_wrap.Run {
+/// In pixels an inline code or path span is a chip: its padding and a path's icon slot are a
+/// part of its width, so the wrap leaves room for them.
+fn inline_runs(
+    layout: Layout,
+    bytes: []const u8,
+    buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
+) []const text_wrap.Run {
     var parts: markdown.Inline = .init(bytes);
     var count: u32 = 0;
     var start: u32 = 0;
@@ -1368,6 +1374,18 @@ fn inline_runs(bytes: []const u8, buffer: *[INLINE_SPANS_MAX]text_wrap.Run) []co
             .text, .link, .italic, .strike, .path => .ui,
         };
         buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
+        const scale = layout.pixel_scale;
+        if (scale > 0) {
+            const text = bytes[span.start..][0..span.len];
+            const measure = layout.measure;
+            buffer[count].box_width = switch (span.kind) {
+                .code => measure.function(measure.renderer, .mono, text).width +
+                    2 * rich.CODE_PAD * scale,
+                .path => measure_width(measure, std.fs.path.basenamePosix(text)) +
+                    (rich.FILE_ICON_SLOT + 2 * rich.FILE_PAD) * scale,
+                .text, .link, .italic, .strike, .bold => null,
+            };
+        }
         count += 1;
     }
     return buffer[0..count];
