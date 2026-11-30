@@ -569,6 +569,7 @@ fn image_refusal(
             size,
         }),
         .failed = true,
+        .image = true,
         .details_json = try arena.print("{{\"image\":{f},\"mime\":\"{s}\",\"bytes\":{d}}}", .{
             std.json.fmt(full, .{}),
             image.mime(),

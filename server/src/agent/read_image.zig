@@ -3,16 +3,23 @@
 //! The harness read refuses an image: its text names the type and size, and its details name
 //! the file (`{"image":ABS,"mime":M,"bytes":N}`). When the model takes images, the agent turns
 //! that refusal into a success: a text that names the file and an image part with its bytes.
-//! A file over `READ_IMAGE_MAX` bytes, or one that does not read, keeps the refusal.
-//! A PNG goes as it is: the server has no image codec to scale one down.
+//! A PNG larger than `image_shrink.MAX_SIDE` goes scaled down first (the model scales it
+//! anyway). A file that does not read, or one over `READ_IMAGE_MAX` bytes after the scale,
+//! keeps the refusal.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("../providers/types.zig");
 const tools_module = @import("tools.zig");
+const image_shrink = @import("image_shrink.zig");
+const stb = @import("stb_png");
 
 /// The most bytes of a file sent as an image (Anthropic: 5 MB of base64).
 pub const READ_IMAGE_MAX: u32 = 3_750_000;
+
+/// The most bytes of a file read: a bigger PNG may still scale down under `READ_IMAGE_MAX`.
+/// The bound of a pasted image in the reference (8 times 5 MiB).
+const READ_FILE_MAX: u32 = 41_943_040;
 
 /// The fields of the read's details that name an image.
 const Details = struct { image: []const u8 = "", mime: []const u8 = "" };
@@ -36,20 +43,28 @@ pub fn convert(
         io,
         details.image,
         arena,
-        .limited(READ_IMAGE_MAX + 1),
+        .limited(READ_FILE_MAX + 1),
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     if (data.len == 0) return null;
-    std.debug.assert(data.len <= READ_IMAGE_MAX);
+    std.debug.assert(data.len <= READ_FILE_MAX);
+    var sent: []const u8 = data;
+    var note: []const u8 = "";
+    if (try image_shrink.shrink(arena, data)) |small| {
+        sent = small;
+        note = try arena.print(", scaled to {d} px on the long side", .{image_shrink.MAX_SIDE});
+    }
+    if (sent.len > READ_IMAGE_MAX) return null;
     const encoder = std.base64.standard.Encoder;
-    const encoded = try arena.alloc(u8, encoder.calcSize(data.len));
-    _ = encoder.encode(encoded, data);
-    const text = try arena.print("{s} ({s}, {d} bytes): the image follows.", .{
+    const encoded = try arena.alloc(u8, encoder.calcSize(sent.len));
+    _ = encoder.encode(encoded, sent);
+    const text = try arena.print("{s} ({s}, {d} bytes{s}): the image follows.", .{
         details.image,
         details.mime,
         data.len,
+        note,
     });
     result.text = text;
     result.is_error = false;
@@ -91,6 +106,53 @@ test "read image: a PNG becomes its text and its base64 part; the details stay" 
         result.text,
     );
     try testing.expectEqualStrings(details, result.details);
+}
+
+/// Appends the bytes that stb_image_write gives to the list behind `context`.
+fn collect(context: ?*anyopaque, data: ?*anyopaque, size: c_int) callconv(.c) void {
+    const png: *std.ArrayList(u8) = @ptrCast(@alignCast(context.?));
+    const bytes: [*]const u8 = @ptrCast(data.?);
+    png.appendSlice(testing.allocator, bytes[0..@intCast(size)]) catch |err| switch (err) {
+        error.OutOfMemory => @panic("out of memory in the test PNG"),
+    };
+}
+
+// reference: src/agent_core/read_image_test.odin:72
+test "read image: a PNG wider than MAX_SIDE goes scaled down; the text keeps the file's size" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const w: c_int = 3200;
+    const h: c_int = 40;
+    const pixels = try arena.alloc(u8, w * h * 4);
+    var x: u32 = 2463534242;
+    for (pixels) |*pixel| { // noise (xorshift): the PNG does not compress away
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        pixel.* = @truncate(x);
+    }
+    var png: std.ArrayList(u8) = .empty;
+    defer png.deinit(testing.allocator);
+    try testing.expect(stb.stbi_write_png_to_func(collect, &png, w, h, 4, pixels.ptr, w * 4) != 0);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "wide.png", .data = png.items });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "wide.png", arena);
+    var result = try refusal(arena, path, png.items.len);
+    const image = (try convert(arena, testing.io, &result)).?;
+    const note = "scaled to 1568 px on the long side): the image follows.";
+    try testing.expect(std.mem.find(u8, result.text, note) != null);
+    const decoder = std.base64.standard.Decoder;
+    const data = try arena.alloc(u8, try decoder.calcSizeForSlice(image.data));
+    try decoder.decode(data, image.data);
+    var iw: c_int = 0;
+    var ih: c_int = 0;
+    var comp: c_int = 0;
+    const length: c_int = @intCast(data.len);
+    try testing.expect(stb.stbi_info_from_memory(data.ptr, length, &iw, &ih, &comp) != 0);
+    try testing.expectEqual(1568, iw);
+    try testing.expectEqual(20, ih);
 }
 
 test "read image: a file at the limit goes; one byte over keeps the refusal" {

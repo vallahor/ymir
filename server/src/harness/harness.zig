@@ -681,6 +681,7 @@ fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error
         .details_json = try arena.dupe(u8, result.details_json),
         .wire_details = try arena.dupe(u8, result.wire_details),
         .failed = result.failed,
+        .image = result.image,
         .outline_read = result.outline_read,
         .nav = try arena.dupe(u8, result.nav),
     };

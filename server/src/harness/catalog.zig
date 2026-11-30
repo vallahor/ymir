@@ -45,6 +45,9 @@ pub const Result = struct {
     wire_details: []const u8 = "",
     /// The tool failed (an error, a nonzero exit, a refusal): `text` says why.
     failed: bool = false,
+    /// A read refused an image: `details_json` names the file, and a direct read gives it to
+    /// the agent, which sends the image to a model that takes one.
+    image: bool = false,
     /// Structured grep annotated a nonempty set of hits.
     outline_read: bool = false,
     /// A foreground shell exited successfully by itself. Not sent over the wire.
