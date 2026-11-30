@@ -72,4 +72,5 @@ test {
     _ = @import("workers_test.zig");
     _ = @import("pull_requests_test.zig");
     _ = @import("start_view_test.zig");
+    _ = @import("plan_popup_test.zig");
 }
