@@ -50,6 +50,8 @@ pub const SESSIONS_MAX: u32 = 1024;
 pub const SESSION_ID_BYTES_MAX: u32 = ymir_client.client.SESSION_ID_BYTES_MAX;
 /// A longer title shows its start.
 pub const TITLE_BYTES_MAX: u32 = 256;
+pub const WINDOW_TITLE_BYTES_MAX = "ymir — ".len + PROJECT_NAME_BYTES_MAX + " — ".len +
+    TITLE_BYTES_MAX;
 /// A longer item id of a shell line is not kept: Escape does not interrupt that line.
 pub const ITEM_ID_BYTES_MAX: u32 = 128;
 /// A longer theme name in a notice shows its start.
@@ -550,12 +552,18 @@ pub const App = struct {
         };
     }
 
-    /// The open session's title (its id when it has none), else the program's name.
-    pub fn window_title(app: *const App) []const u8 {
-        const id = app.current() orelse return "ymir";
-        const index = app.find_session(id) orelse return id;
-        const title = app.session_title(index);
-        return if (title.len > 0) title else id;
+    /// "ymir — project", and " — title" when the open session has a title.
+    /// reference: src/gui/app_queue.odin:937 (refresh_title)
+    pub fn window_title(app: *const App, buffer: *[WINDOW_TITLE_BYTES_MAX]u8) []const u8 {
+        const project = app.project_name();
+        var title: []const u8 = "";
+        if (app.current()) |id| {
+            if (app.find_session(id)) |index| title = app.session_title(index);
+        }
+        return if (title.len == 0)
+            std.mem.print(buffer, "ymir — {s}", .{project}) catch unreachable
+        else
+            std.mem.print(buffer, "ymir — {s} — {s}", .{ project, title }) catch unreachable;
     }
 
     pub fn find_session(app: *const App, id: []const u8) ?u32 {
@@ -1057,7 +1065,8 @@ pub const App = struct {
         }
         var sizes = app.panels.sizes_for(frame_metrics);
         app.panels.fit(sizes, frame_metrics.size.width);
-        try ctx.set_title(app.window_title());
+        var title_buffer: [WINDOW_TITLE_BYTES_MAX]u8 = undefined;
+        try ctx.set_title(app.window_title(&title_buffer));
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
         if (app.diff.terminal_requested) {

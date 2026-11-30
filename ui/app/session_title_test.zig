@@ -2,7 +2,8 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const client = @import("ymir_client");
-const App = @import("app.zig").App;
+const app_file = @import("app.zig");
+const App = app_file.App;
 const link = @import("link.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -54,12 +55,31 @@ test "session breadcrumb title: an explicit name takes priority over the first l
     var snapshot = try std.json.parseFromSliceLeaky(client.wire.Snapshot, scratch, history, .{});
     try s.app.load_current(scratch, "a", &snapshot, .existing);
     try s.expect_title("First prompt");
-    try testing.expectEqualStrings("a", s.app.window_title());
+    var window: [app_file.WINDOW_TITLE_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("ymir — ", s.app.window_title(&window));
     snapshot.session.title = "Snapshot name";
     try s.app.load_current(scratch, "a", &snapshot, .existing);
     try s.expect_title("Snapshot name");
     try s.app.set_sessions(&.{.{ .id = "a", .title = "Listed name", .status = .idle }});
     try s.expect_title("Listed name");
+}
+
+// reference: src/gui/app_queue.odin:937 (refresh_title: "ymir — project", and " — title" when
+// the open session has one).
+test "window title: ymir, the project, and the open session's title" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    var window: [app_file.WINDOW_TITLE_BYTES_MAX]u8 = undefined;
+    s.app.set_project("repo");
+    try testing.expectEqualStrings("ymir — repo", s.app.window_title(&window));
+    try s.app.set_sessions(&.{.{ .id = "a", .status = .idle }});
+    try s.app.set_current("a");
+    try testing.expectEqualStrings("ymir — repo", s.app.window_title(&window));
+    try s.app.set_sessions(&.{.{ .id = "a", .title = "Fix the build", .status = .idle }});
+    try testing.expectEqualStrings("ymir — repo — Fix the build", s.app.window_title(&window));
+    try s.app.leave_session();
+    try testing.expectEqualStrings("ymir — repo", s.app.window_title(&window));
 }
 
 test "session breadcrumb title: a switch drops the old prompt and ignores foreign input" {

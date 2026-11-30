@@ -190,7 +190,7 @@ src/gui/app_queue.odin:832	skill_card	Show a skill's description and context sta
 src/gui/app_queue.odin:882	inject_skill	Load a skill into context or insert a command fallback	-	ui/app/link.zig:666	partial	G1	Host setter exists; reference fallback is missing.
 src/gui/app_queue.odin:904	remove_skill	Remove a skill and disable its project auto-load	-	ui/app/link.zig:666; ui/app/state.zig:639	partial	G1	Host toggle and local state helper exist; no linked GUI update found.
 src/gui/app_queue.odin:920	consume_editor_text	Replace composer text from an agent editor event	-	-	missing	G1	-
-src/gui/app_queue.odin:937	refresh_title	Update the window title from the project and session	-	ui/app/app.zig:542	done	G1	-
+src/gui/app_queue.odin:937	refresh_title	Update the window title from the project and session	-	ui/app/app.zig:window_title	done	SS1	"ymir — project — title" as the reference; was the session title only.
 src/gui/app_images.odin:51	img_retry_ms	Back off and retry failed image loads	-	-	missing	G1	-
 src/gui/app_images.odin:56	img_from_transcript	Identify image sources that need transcript lookup	-	-	out	G1	Zig UI consumes the host wire instead of looking through transcript files.
 src/gui/app_images.odin:99	img_destroy	Dispose of image loaders, textures and source references	-	ui/app/Images.zig:71	partial	G1	Releases attachment storage; no equivalent transcript image pipeline.
