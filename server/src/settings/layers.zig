@@ -2121,6 +2121,7 @@ test "settings shared file: drops env, secrets, both grant lists and roots_file"
     }
 }
 
+// reference: src/settings_layers/files_test.odin:98
 test "settings shared file: mode and the sandbox keys only narrow" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

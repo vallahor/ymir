@@ -3179,6 +3179,8 @@ const COMPACT_PROMPT = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",
 // private fixture's admission (native_fixture_test.odin:254). Expected: the reference folds
 // now when idle and answers `{"disposition":"handled"}` (src/agent_core/agent_core.odin:949),
 // which its runner sends as turn/start item "" (src/agent/api_events.odin:742).
+// no reference test: git grep '/compact' a0301b53d -- '*_test.odin':
+// native_fixture_test.odin:313 compacts a fixture agent; no idle fold check.
 test "runner: turn/start /compact folds when idle and starts no turn" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -3297,6 +3299,8 @@ test "runner: a login note reaches the client as a notify notice at its level" {
     try testing.expect(std.mem.find(u8, lines, @"error") != null);
 }
 
+// no reference test: git grep -i 'nestedCalls' a0301b53d -- '*_test.odin'
+// finds client parse tests (src/agent/nested_test.odin), not runner items.
 test "runner: nested script call: a script's call is its own tool item under the script's item" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -3448,6 +3452,8 @@ test "runner: highlight: a streaming message gets item.updated spans at most eve
     );
 }
 
+// no reference test: git grep -i 'tool.*patch' a0301b53d -- '*_test.odin'
+// finds nested diff tests only (src/agent_lines/nested_diff_test.odin).
 test "runner: a direct edit's completed tool item has its patch in the result" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

@@ -586,12 +586,13 @@ test "markdown: copy the fence source and show a timed check for that fence" {
     try testing.expect(std.mem.find(u8, expired, "icon=check") == null);
     try testing.expect(std.mem.find(u8, expired, "\"Copied\"") == null);
     try testing.expect(std.mem.find(u8, expired, "icon=copy") != null);
-    // reference: app_queue.odin:554-570 (ghost_button: the button takes the click; no row
+    // reference: src/gui/app_queue.odin:554-570 (ghost_button: the button takes the click; no row
     // and no text gets selected)
     try testing.expectEqual(null, f.view.cursor);
 }
 
-// reference: app_tools.odin:458-462 and 249-257 (the tool's own icon in the danger color) and
+// reference: src/gui/app_tools.odin:458-462 and 249-257
+// (the tool's own icon in the danger color) and
 // app_tools.odin:527-530 (an X in danger at the right of a failed row)
 test "tool card: a failed row keeps its tool icon in red and shows an X at the right" {
     var f = try MarkdownFrame.init_tool(
@@ -642,7 +643,7 @@ test "tool card: the code spans of an output line touch, with no gap between the
     }
 }
 
-// reference: app_markdown.odin:585 (TAB_COLUMNS: a tab is 4 columns of a code line)
+// reference: src/gui/app_markdown.odin:585 (TAB_COLUMNS: a tab is 4 columns of a code line)
 test "tool card: a tab in an output line and in a diff line is four columns wide" {
     var f = try MarkdownFrame.init_tool(
         "read",
@@ -692,6 +693,8 @@ fn shows(f: *MarkdownFrame, text: []const u8) !bool {
 // reference: headless jump_bottom.txt:12-34 (scrolled up, streamed text does not move the view;
 // the pill goes to the end and follows it again), app_layout.odin:914-920 (a sent prompt
 // follows the end).
+// no reference test: git ls-tree -r a0301b53d | grep jump_bottom finds no
+// file: the headless script above is not in the reference tree.
 test "timeline follow: scrolled up, new text stays below; Scroll to end and a prompt follow" {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
@@ -724,7 +727,7 @@ test "timeline follow: scrolled up, new text stays below; Scroll to end and a pr
     try testing.expect(!try shows(&f, "Scroll to end"));
 }
 
-// reference: app_center.odin:343-348 (a new composer height draws the frame again with the
+// reference: src/gui/app_center.odin:343-348 (a new composer height draws the frame again with the
 // timeline pinned to its end)
 test "timeline follow: the end stays at the bottom while the composer grows and shrinks" {
     var body: std.ArrayList(u8) = .empty;
@@ -748,7 +751,8 @@ test "timeline follow: the end stays at the bottom while the composer grows and 
     }
 }
 
-// reference: app_center.odin:216-266 (center_floats, draw_float: the arrow-down icon, the Small
+// reference: src/gui/app_center.odin:216-266 (center_floats, draw_float: the arrow-down icon,
+// the Small
 // label in dim, the surface fill with a border, " · %d queued"; i18n.odin:1805, 1810)
 test "timeline follow: the Scroll to end pill has its arrow, outline and queued count" {
     var body: std.ArrayList(u8) = .empty;
@@ -774,7 +778,8 @@ fn click(f: *MarkdownFrame, point: ymui.event.Point) !void {
     _ = try f.record();
 }
 
-// reference: app_tools.odin:518 (the collapsed title's "+%d lines", i18n.odin:2330) and
+// reference: src/gui/app_tools.odin:518 (the collapsed title's "+%d lines",
+// src/i18n/i18n.odin:2330) and
 // app_layout.odin:688 (a click on the row opens and closes it; open: tool_input_block)
 test "tool card: a click opens a script row into a fence with Copy and closes it again" {
     const code = "local a = 1\nlocal b = 2\ntext(a + b)";
@@ -805,7 +810,7 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     try testing.expect(std.mem.find(u8, again, "\"+2 lines\"") != null);
 }
 
-// reference: app_queue.odin:554-570 (ghost_button takes the click: no row gets selected)
+// reference: src/gui/app_queue.odin:554-570 (ghost_button takes the click: no row gets selected)
 test "markdown: a click on a Copy button copies and selects nothing" {
     var f = try MarkdownFrame.init("Intro paragraph.\n\n```sh\nls -la\n```\n\nLast paragraph.");
     defer f.deinit();
@@ -870,7 +875,8 @@ fn tip_of(f: *MarkdownFrame, tag: []const u8) ![]const u8 {
     return error.MissingTooltip;
 }
 
-// reference: app_markdown.odin:1037-1100 (md_code_buttons: Wrap, Run for shell fences, Copy;
+// reference: src/gui/app_markdown.odin:1037-1100 (md_code_buttons: Wrap, Run for shell fences,
+// Copy;
 // tips i18n.odin:2352-2355), app_term.odin:120-150 (shell_command, shell_lang)
 test "markdown: a shell fence has Run, its tips name each button, other fences have no Run" {
     var f = try MarkdownFrame.init(

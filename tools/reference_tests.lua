@@ -5,7 +5,8 @@
 --
 -- BIN (the binary path that `zig build reference_tests` passes) is not used. Run it from the
 -- repository root. It reads the added lines of `git diff BASE...HEAD` in the .zig files under
--- server/ and ui/. Each `test "..."` block that holds an added line needs, inside the block or
+-- server/ and ui/, without server/vendor (third-party sources, not tests). Each `test "..."`
+-- block that holds an added line needs, inside the block or
 -- in the 3 lines above it, `reference: <path>:<line>` (the file at REV) or
 -- `no reference test: <text>`. With REFERENCE_REPO (default DEFAULT_REPO when it exists) each
 -- reference must name a file at REV that has the line (read only: git cat-file and git show).
@@ -52,6 +53,8 @@ end
 -- The added lines of each changed file (new side numbers), from a diff without context.
 local diff_argv = { "diff", "--no-color", "--no-ext-diff", "-U0", base .. "...HEAD", "--" }
 for _, r in ipairs(ROOTS) do diff_argv[#diff_argv + 1] = r end
+-- Third-party sources hold no tests, and their headers make the diff larger than one match call.
+diff_argv[#diff_argv + 1] = ":(exclude)server/vendor"
 local diff = git(diff_argv)
 if diff.exit ~= 0 then
   io.stderr:write("reference_tests: git diff " .. base .. "...HEAD: " .. (diff.stderr or "")

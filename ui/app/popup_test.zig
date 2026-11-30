@@ -1430,6 +1430,8 @@ test "status More: empty Skills gives a reason and accepts neither click nor Ent
     try testing.expectEqual(Intent.none, screen.app.take_intent());
 }
 
+// no reference test: git grep -i 'more_menu\|status_more' a0301b53d
+// -- '*_test.odin' finds none.
 test "status More: the menu follows its opener and leaves status and prompt regions in place" {
     var screen: Screen = .{};
     try more_screen(&screen, pixels, &MORE_COMMANDS);
@@ -1998,6 +2000,8 @@ test "usage chip: the window's label, bar and percent; nothing without windows" 
 // chip, its x clamped into the status row; head "%s usage" and "updated %s ago"; per window its
 // name, "%.0f%% used", the bar, the pace and "resets in %s"); strings: src/i18n/i18n.odin:1220,
 // 1228, 1230, 1238, 1239, 1240
+// no reference test: git grep -i 'usage_popup' a0301b53d -- '*_test.odin'
+// finds none (app_usage_test.odin tests the reads).
 test "usage popup: anchored above its chip with the reference rows" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));

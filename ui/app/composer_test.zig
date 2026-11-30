@@ -650,7 +650,8 @@ test "prompt footer: explain unavailable controls and distinguish queue, stop an
     try testing.expect(screen.ctx.find_tag("prompt_hint") == null);
     app.composer.set_text("");
     try screen.settle();
-    // reference: i18n.odin:1804-1806, app_center.odin:409-411 (Stop; off while stopping),
+    // reference: src/i18n/i18n.odin:1804-1806, src/gui/app_center.odin:409-411
+    // (Stop; off while stopping),
     // app_working.odin:25 and i18n.odin:850 ("Stopping…"), app_queue.odin:263-270 (5 s)
     try expect_tip(&screen, "stop", "Stop");
     try screen.t.click_tag(screen.ctx, "stop");

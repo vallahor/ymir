@@ -1452,6 +1452,8 @@ test "sandbox profile: a level's network cap over sandbox_net" {
     try testing.expectEqual(NetMode.off, level_net(.closed, .on));
 }
 
+// no reference test: git grep -i 'sandbox_level\|guarded\|locked' a0301b53d
+// -- '*_test.odin' finds no sandbox level.
 test "sandbox profile: open writes go everywhere but the rules and denials" {
     const profile: Profile = .{
         .writes_open = true,

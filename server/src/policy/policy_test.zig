@@ -539,6 +539,8 @@ test "policy floor: each sandbox level keeps its floor locks, in full mode too" 
         "login; only the user changes them", startup.why);
 }
 
+// no reference test: git grep -i 'sandbox_level\|guarded\|locked' a0301b53d
+// -- '*_test.odin' finds no sandbox level.
 test "policy floor: sandbox level off lowers no floor path to the OS sandbox" {
     var policy = try load(&.{});
     defer policy.deinit();

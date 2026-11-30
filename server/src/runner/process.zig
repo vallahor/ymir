@@ -6507,6 +6507,8 @@ fn http_serve(server: *std.Io.net.Server, io: std.Io, count: u32) void {
     }
 }
 
+// no reference test: git grep -i 'settings.json.*sandbox' a0301b53d
+// -- '*_test.odin' finds none (sandbox_test.odin:145 writes db rows).
 test "runner process: the sandbox switch reads the settings files again after each change" {
     const testing = std.testing;
     const io = testing.io;
@@ -6536,6 +6538,8 @@ test "runner process: the sandbox switch reads the settings files again after ea
     try testing.expect(setting.on());
 }
 
+// no reference test: git grep -i 'settings.json.*sandbox' a0301b53d
+// -- '*_test.odin' finds none (sandbox_test.odin:145 writes db rows).
 test "runner process: the sandbox switch of an untrusted tree skips the local file's sandbox off until the trust" {
     const testing = std.testing;
     const io = testing.io;
@@ -14057,6 +14061,8 @@ test "workspace trust: a trusted worker takes the parent's accepted hosts and th
     }
 }
 
+// reference: src/agent_core/workspace_trust_test.odin:17 (untrusted: no repo
+// instructions; trusted: the whole payload)
 test "runner process: the trust feed loads the tree's instructions, project checks and notes and trusts the secrets, the sandbox switch and the Claude child" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -14284,6 +14290,8 @@ test "runner process: the user's checks.json is YMIR_CHECKS_FILE, else HOME/.ymi
     );
 }
 
+// no reference test: workspace_trust_test.odin at a0301b53d has the payload (:17)
+// and the worker (:50) tests; none resolves the launch tree again.
 test "runner process: the trust feed resolves the launch tree again and loads only admitted trees" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

@@ -3887,6 +3887,8 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
 // Expected from the reference host: a `root` member registers its project before the
 // session lookup, and that project is the one searched (src/host/host.odin:339,381); the
 // app's resume handshake sends it (src/host_conn/host_conn_unix.odin:73).
+// no reference test: git grep '"root"' a0301b53d -- 'src/host/*_test.odin':
+// only session/create takes a root there.
 test "host: session/read with root opens a session of a project the host did not know" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

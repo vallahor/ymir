@@ -179,6 +179,8 @@ test "sandbox level: off keeps no floor lock and no OS sandbox" {
     try testing.expectEqual(NetCap.open, Level.off.shape().net);
 }
 
+// no reference test: git grep -i 'sandbox_level\|guarded\|locked' a0301b53d
+// -- '*_test.odin' finds no sandbox level.
 test "sandbox level: the floor steps add the floor locks one by one" {
     try testing.expect(Level.floor_state.floor().eql(.initOne(.ymir_state)));
     try testing.expect(Level.floor_secrets.floor().eql(.initMany(&.{ .ymir_state, .secrets })));
@@ -193,6 +195,8 @@ test "sandbox level: the floor steps add the floor locks one by one" {
     }
 }
 
+// no reference test: git grep -i 'sandbox_level\|guarded\|locked' a0301b53d
+// -- '*_test.odin' finds no sandbox level.
 test "sandbox level: open keeps the whole floor, writes anywhere and opens the network" {
     try testing.expect(Level.open.floor().eql(.full));
     try testing.expectEqual(
@@ -201,6 +205,8 @@ test "sandbox level: open keeps the whole floor, writes anywhere and opens the n
     );
 }
 
+// no reference test: git grep -i 'sandbox_level\|guarded\|locked' a0301b53d
+// -- '*_test.odin' finds no sandbox level.
 test "sandbox level: standard is the default and the sandbox as before levels" {
     try testing.expectEqual(Level.standard, Level.default);
     try testing.expect(Level.standard.floor().eql(.full));
@@ -212,6 +218,8 @@ test "sandbox level: standard is the default and the sandbox as before levels" {
     try testing.expectEqual(Level.standard, of_switch(try from_settings(null), "\"on\""));
 }
 
+// no reference test: git grep -i 'sandbox_level\|guarded\|locked' a0301b53d
+// -- '*_test.odin' finds no sandbox level.
 test "sandbox level: guarded writes in the project, no caches, allowlist at most, short env" {
     try testing.expect(Level.guarded.floor().eql(.full));
     try testing.expectEqual(Shape{
@@ -223,6 +231,8 @@ test "sandbox level: guarded writes in the project, no caches, allowlist at most
     }, Level.guarded.shape());
 }
 
+// no reference test: git grep -i 'sandbox_level\|guarded\|locked' a0301b53d
+// -- '*_test.odin' finds no sandbox level.
 test "sandbox level: locked writes in the scratch folder only and closes the network" {
     try testing.expect(Level.locked.floor().eql(.full));
     try testing.expectEqual(Shape{
@@ -234,6 +244,8 @@ test "sandbox level: locked writes in the scratch folder only and closes the net
     }, Level.locked.shape());
 }
 
+// no reference test: git grep -i 'sandbox_level\|guarded\|locked' a0301b53d
+// -- '*_test.odin' finds no sandbox level.
 test "sandbox level: words, order, the sandbox switch, an unknown word is an error" {
     for (WORDS, 0..) |word, index| {
         const level = Level.parse(word).?;
