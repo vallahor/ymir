@@ -120,7 +120,7 @@ fn read(
     if (usage.clock.monotonic_ns() >= deadline_ns) return error.Unavailable;
     if (@backingInt(key.credential) != usage.keys.generation) return error.Unavailable;
     if (response.status == 429) return .{ .retry_after_ms = response.retry_after_ms orelse 0 };
-    if (response.status != 200) return error.Unavailable;
+    if (response.status != 200) return .{ .refused = response.status };
     if (response.body.len > Snapshot.RESPONSE_BYTES_MAX) return error.Unavailable;
     const len = switch (source) {
         .public => |provider| public.map(arena, provider, response.body, buffer) catch

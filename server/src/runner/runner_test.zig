@@ -4415,6 +4415,27 @@ test "plugin provider usage: 429 keeps the last good snapshot and delays the nex
     try testing.expectEqual(3, http.sends);
 }
 
+test "plugin provider usage: a refused read gives its HTTP status" {
+    // reference: src/gui/app_usage_test.odin:80-89 (codes 401, 403, 429, 503 give "HTTP %d")
+    for ([_]u16{ 401, 403, 429, 503 }) |status| {
+        var fake: FakeUsagePlugin = .{};
+        var http: FakeUsageHttp = .{};
+        const fixture = try UsageFixture.init(http.transport(), "usage-fake/model");
+        defer fixture.deinit();
+        try fake.publish(fixture);
+        var runner = try fixture.open();
+        defer runner.close();
+        try testing.expectEqual(1, count(try fixture.pull(&runner), USAGE_CREDITS));
+        fixture.advance(UsageCache.TTL_MS);
+        http.response = .{ .status = status, .body = "credential details must not appear" };
+        const failed = try fixture.pull(&runner);
+        var expected: [32]u8 = undefined;
+        const text = try std.mem.print(&expected, "\"error\":\"HTTP {d}\"", .{status});
+        try testing.expectEqual(1, count(failed, text));
+        try testing.expectEqual(0, count(failed, "credential details"));
+    }
+}
+
 test "plugin provider usage: a reload during HTTP drops old data and refuses the response" {
     var fake: FakeUsagePlugin = .{};
     var http: FakeUsageHttp = .{};

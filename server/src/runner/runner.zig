@@ -4018,6 +4018,9 @@ const ProviderUsageReply = struct {
     provider: ?[]const u8 = null,
     updated_at_ms: ?i64 = null,
     windows: ?[]const UsageSnapshot.WireRow = null,
+    /// "HTTP <status>" of the last failed read, as the reference's usage line
+    /// (src/gui/app_usage.odin:247); absent when no status came.
+    @"error": ?[]const u8 = null,
     /// Why the last read failed; absent after a good read.
     failure: ?UsageCache.Failure = null,
     /// The hold's time left before the next read; absent when none is held.
@@ -4056,6 +4059,7 @@ fn provider_usage(
         .failure = if (view.failure == .none) null else view.failure,
         .retry_in_ms = if (view.retry_in_ms == 0) null else view.retry_in_ms,
     };
+    if (view.status != 0) value.@"error" = try arena.print("HTTP {d}", .{view.status});
     var rows: [UsageSnapshot.ROWS_MAX]UsageSnapshot.WireRow = undefined;
     if (view.snapshot) |*snapshot| {
         value.updated_at_ms = snapshot.updated_at_ms;

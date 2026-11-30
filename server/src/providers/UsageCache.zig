@@ -30,6 +30,8 @@ pub const ReadResult = union(enum) {
     /// Number of JSON bytes in the caller's buffer.
     snapshot: u32,
     retry_after_ms: u32,
+    /// The HTTP status of an answer that is not 200 and not 429.
+    refused: u16,
 };
 
 /// Trusted host seam. The resolver returns null for a disabled or unauthorized source.
@@ -53,8 +55,8 @@ pub const Reader = struct {
 
 pub const State = enum { unavailable, fresh, stale };
 /// Why the last read failed: the provider held the reads (a retry-after answer, as a 429 or a
-/// 5xx), or no answer came. `none` after a good read.
-pub const Failure = enum { none, limited, no_answer };
+/// 5xx), refused them with another status, or no answer came. `none` after a good read.
+pub const Failure = enum { none, limited, refused, no_answer };
 pub const View = struct {
     authorized: bool = false,
     state: State = .unavailable,
@@ -62,10 +64,13 @@ pub const View = struct {
     failure: Failure = .none,
     /// The time left before the next read may go out; 0: none is held.
     retry_in_ms: u32 = 0,
+    /// The HTTP status of the last failed read; 0: none came.
+    status: u16 = 0,
 };
 
 const Flight = struct { serial: u64, deadline_ns: u64 };
-const Outcome = union(enum) { ready: Snapshot, failed: u32, canceled };
+const Failed = struct { retry_after_ms: u32 = 0, status: u16 = 0 };
+const Outcome = union(enum) { ready: Snapshot, failed: Failed, canceled };
 const Entry = struct {
     key: Key,
     last_good: ?Snapshot = null,
@@ -74,6 +79,7 @@ const Entry = struct {
     backoff_ms: u32 = BACKOFF_MS_MIN,
     flight: ?Flight = null,
     failure: Failure = .none,
+    status: u16 = 0,
 };
 
 entry: ?Entry,
@@ -111,7 +117,7 @@ fn finish(cache: *UsageCache, flight: Flight, now_ns: u64, result: Outcome) void
     if (active.serial != flight.serial) return;
     entry.flight = null;
     if (result == .canceled) return;
-    const outcome = if (now_ns >= active.deadline_ns) Outcome{ .failed = 0 } else result;
+    const outcome = if (now_ns >= active.deadline_ns) Outcome{ .failed = .{} } else result;
     switch (outcome) {
         .ready => |snapshot| {
             entry.last_good = snapshot;
@@ -119,10 +125,14 @@ fn finish(cache: *UsageCache, flight: Flight, now_ns: u64, result: Outcome) void
             entry.retry_at_ns = 0;
             entry.backoff_ms = BACKOFF_MS_MIN;
             entry.failure = .none;
+            entry.status = 0;
         },
-        .failed => |retry_after_ms| {
-            entry.failure = if (retry_after_ms > 0) .limited else .no_answer;
-            const delay_ms = @min(BACKOFF_MS_MAX, @max(entry.backoff_ms, retry_after_ms));
+        .failed => |failed| {
+            entry.status = failed.status;
+            entry.failure = if (failed.retry_after_ms > 0 or failed.status == 429)
+                .limited
+            else if (failed.status != 0) .refused else .no_answer;
+            const delay_ms = @min(BACKOFF_MS_MAX, @max(entry.backoff_ms, failed.retry_after_ms));
             entry.retry_at_ns = after_ms(now_ns, delay_ms);
             entry.backoff_ms = @min(BACKOFF_MS_MAX, entry.backoff_ms * 2);
         },
@@ -142,6 +152,7 @@ fn view(cache: *const UsageCache, now_ns: u64) View {
         .authorized = true,
         .failure = entry.failure,
         .retry_in_ms = retry_in_ms,
+        .status = entry.status,
     };
     return .{
         .authorized = true,
@@ -149,6 +160,7 @@ fn view(cache: *const UsageCache, now_ns: u64) View {
         .snapshot = snapshot,
         .failure = entry.failure,
         .retry_in_ms = retry_in_ms,
+        .status = entry.status,
     };
 }
 
@@ -182,16 +194,17 @@ fn read(
     const result = reader.vtable.read(reader.context, key, deadline_ns, &bytes) catch |err|
         return switch (err) {
             error.Canceled => .canceled,
-            error.Unavailable => .{ .failed = 0 },
+            error.Unavailable => .{ .failed = .{} },
         };
     return switch (result) {
         .snapshot => |len| blk: {
-            if (len > bytes.len) break :blk .{ .failed = 0 };
+            if (len > bytes.len) break :blk .{ .failed = .{} };
             const snapshot = Snapshot.decode(arena, bytes[0..len], clock.wall_ms()) catch
-                break :blk .{ .failed = 0 };
+                break :blk .{ .failed = .{} };
             break :blk .{ .ready = snapshot };
         },
-        .retry_after_ms => |delay| .{ .failed = delay },
+        .retry_after_ms => |delay| .{ .failed = .{ .retry_after_ms = delay, .status = 429 } },
+        .refused => |status| .{ .failed = .{ .status = status } },
     };
 }
 
