@@ -650,10 +650,29 @@ test "prompt footer: explain unavailable controls and distinguish queue, stop an
     try testing.expect(screen.ctx.find_tag("prompt_hint") == null);
     app.composer.set_text("");
     try screen.settle();
-    try expect_tip(&screen, "stop", "Interrupt the running turn");
+    // reference: i18n.odin:1804-1806, app_center.odin:409-411 (Stop; off while stopping),
+    // app_working.odin:25 and i18n.odin:850 ("Stopping…"), app_queue.odin:263-270 (5 s)
+    try expect_tip(&screen, "stop", "Stop");
     try screen.t.click_tag(screen.ctx, "stop");
     try screen.settle();
     try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
+    try expect_tip(&screen, "stop", "Stopping — waiting for the agent to end the run");
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Stopping…") != null);
+    try screen.t.click_tag(screen.ctx, "stop");
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    screen.t.clock_ms += 5000;
+    try screen.settle();
+    try expect_tip(&screen, "stop", "Stop");
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Stopping…") == null);
+    try screen.t.click_tag(screen.ctx, "stop");
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
+    app.timeline.turn_status = .completed;
+    try screen.settle();
+    app.timeline.turn_status = .running;
+    try screen.settle();
+    try expect_tip(&screen, "stop", "Stop");
 }
 
 test "prompt footer: only clipped model and access chips explain their full label" {

@@ -53,6 +53,8 @@ pub const TITLE_BYTES_MAX: u32 = 256;
 pub const ITEM_ID_BYTES_MAX: u32 = 128;
 /// A longer theme name in a notice shows its start.
 const THEME_NAME_BYTES_MAX = 64;
+/// "Stopping…" waits this long for the run to end; then Stop sends the abort again.
+const STOP_WAIT_MS: u64 = 5000;
 /// A longer project name in the breadcrumb shows its start.
 pub const PROJECT_NAME_BYTES_MAX: u32 = 128;
 
@@ -199,6 +201,9 @@ pub const App = struct {
     view: timeline_view.View = .{},
     /// The queued and steering prompts of the last frame: a new one follows the timeline's end.
     queue_seen: u32 = 0,
+    /// When Stop sent the abort; null: none. "Stopping…" shows until the run ends or
+    /// `STOP_WAIT_MS` pass.
+    stopping_ms: ?u64 = null,
     composer: composer_file.Composer = .{},
     queues: queue_file.Sessions = .{},
     pending: queue_file.Queue = .{},
@@ -961,6 +966,18 @@ pub const App = struct {
     }
 
     /// The open session runs a turn or compacts its context.
+    /// Stop sent the abort and the run has not ended, for at most `STOP_WAIT_MS`.
+    fn stop_pending(app: *App, ctx: *Context) bool {
+        const since = app.stopping_ms orelse return false;
+        if (!app.turn_running()) {
+            app.stopping_ms = null;
+            return false;
+        }
+        if (ctx.now_ms >= since +| STOP_WAIT_MS) return false;
+        ctx.wake_at(since +| STOP_WAIT_MS, @src());
+        return true;
+    }
+
     pub fn turn_running(app: *const App) bool {
         if (app.current() == null) return false;
         return app.timeline.busy();
@@ -1650,6 +1667,7 @@ pub const App = struct {
         const local = app.local_queue();
         const rows = if (local) |q| try q.prepare(app.gpa, ctx, center.width) else 0;
         const steers = try app.pending.prepare(app.gpa, ctx, center.width);
+        const stopping = app.stop_pending(ctx);
         const queued = (if (local) |q| q.count else 0) + app.pending.count;
         if (queued > app.queue_seen) {
             app.view.cursor = null;
@@ -1684,6 +1702,7 @@ pub const App = struct {
                 .spacing = app.spacing,
                 .width = center.width,
                 .queued = queued,
+                .stopping = stopping,
             });
             if (app.view.take_source()) |target| app.open_source(ctx, target);
         }
@@ -1817,6 +1836,7 @@ pub const App = struct {
             .status = &app.status,
             .width = width,
             .running = app.turn_running(),
+            .stopping = stopping,
         });
         // The model picker needs the chip ID declared by the composer footer.
         if (model_popup or (caret_menu and typed.focused)) try app.draw_popup(ctx, popup, card_row);
@@ -1837,7 +1857,12 @@ pub const App = struct {
             .pick_files => app.composer.pick_files = true,
             .send => app.ask(.{ .submit = .queue }),
             .steer => app.ask(.{ .submit = .steer }),
-            .stop => app.ask(.interrupt),
+            .stop => if (!stopping) {
+                // One abort per Stop: Stop is off until the run ends or the wait passes.
+                app.stopping_ms = @max(ctx.now_ms, 1);
+                app.ask(.interrupt);
+                ctx.refresh(@src());
+            },
         }
         if (typed.focused) app.focus = .composer;
         if (typed.submitted) |mode| app.ask(.{ .submit = mode });
