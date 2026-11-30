@@ -109,6 +109,22 @@ const Screen = struct {
         return found orelse error.IconNotFound;
     }
 
+    /// The box of the text command `text` drawn inside the row `tag`.
+    fn text_box(s: *const Screen, tag: []const u8, text: []const u8) !ymui.metrics.Rect {
+        const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+        const row = s.ctx.box_of(id) orelse return error.TagNotFound;
+        for (s.ctx.commands.items) |c| {
+            if (c.kind != .text) continue;
+            if (!std.mem.eql(u8, text, s.ctx.event_text(c.kind.text.text))) continue;
+            const center: ymui.metrics.Point = .{
+                .x = c.box.x + c.box.width / 2,
+                .y = c.box.y + c.box.height / 2,
+            };
+            if (row.contains(center)) return c.box;
+        }
+        return error.TextNotFound;
+    }
+
     fn owner(s: *Screen) !void {
         try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
         try s.app.set_current("root");
@@ -164,6 +180,28 @@ test "GUI spacing: sidebar worker rows use their own height" {
     try s.frame();
     const edited = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
     try T.expectEqual(original.height + 6, edited.height);
+}
+
+// reference: src/gui/app_sidebar.odin:862-878 (arrow, title, then worker_detail) and
+// docs/lessons/decision/gui-sidebar-session-row-then-worker-rows-with-an-arrow-super.md
+test "sidebar worker tree: a default worker row is arrow, name, then status and counts" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    // A default worker has no role icon: the arrow is the one icon, in the faint UI color.
+    const arrow = try s.row_icon("child_0_0");
+    try T.expectEqual(.corner_down_right, arrow.icon);
+    try T.expectEqual(.faint, arrow.color);
+    // Title on the first line; status (i18n wbar_status) under it at the same left edge.
+    const title = try s.text_box("child_0_0", "Unnamed worker");
+    const status = try s.text_box("child_0_0", "Failed");
+    try T.expectEqual(title.x, status.x);
+    try T.expect(status.y >= title.y + title.height);
+    // An unknown diff shows the reference's "—" at the right edge (padding 8).
+    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    const counts = try s.text_box("child_0_0", "—");
+    try T.expectApproxEqAbs(row.x + row.width - 8, counts.x + counts.width, 1);
+    try T.expect(counts.y > title.y);
 }
 
 test "sidebar children: fold and expand without selecting a row" {

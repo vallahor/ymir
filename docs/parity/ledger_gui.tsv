@@ -33,9 +33,9 @@ src/gui/app_sidebar.odin:575	side_text	Draw a fitted sidebar label	-	ui/app/side
 src/gui/app_sidebar.odin:577	side_text.<callback>	Draw the ellipsized row label	-	ui/app/sidebar.zig:1190	done	G2	Anonymous procedure in side_text.
 src/gui/app_sidebar.odin:584	side_icon	Draw a centered sidebar icon tile	-	ui/app/sidebar.zig:1150	partial	G2	No broom or per-font branches here.
 src/gui/app_sidebar.odin:590	side_icon.<callback>	Draw the broom in its custom painter	-	-	missing	G2	Anonymous procedure in side_icon.
-src/gui/app_sidebar.odin:599	worker_arrow_icon	Draw the optically centered nesting arrow	-	-	missing	G2	-
-src/gui/app_sidebar.odin:600	worker_arrow_icon.<callback>	Align the nesting arrow to its ink center	-	-	missing	G2	Anonymous procedure in worker_arrow_icon.
-src/gui/app_sidebar.odin:616	worker_square_icon	Draw a centered square worker badge	-	ui/app/sidebar.zig:963; ui/app/sidebar.zig:1150	done	G2	-
+src/gui/app_sidebar.odin:599	worker_arrow_icon	Draw the optically centered nesting arrow	-	ui/app/sidebar.zig:974	partial	G2	Arrow icon in a 14 px slot; no ink-center correction.
+src/gui/app_sidebar.odin:600	worker_arrow_icon.<callback>	Align the nesting arrow to its ink center	-	-	missing	G2	No ink measure in ymui. Anonymous procedure in worker_arrow_icon.
+src/gui/app_sidebar.odin:616	worker_square_icon	Draw a centered square worker badge	-	-	missing	G2	Lesson 129: a default worker has no icon; the wire has no role (gap).
 src/gui/app_sidebar.odin:619	worker_square_icon.<callback>	Correct the square glyph optical center	-	ui/app/sidebar.zig:1150	partial	G2	Anonymous procedure in worker_square_icon.
 src/gui/app_sidebar.odin:629	side_dot	Draw the folded project's colored status dot	-	ui/app/sidebar.zig:744	done	G2	-
 src/gui/app_sidebar.odin:643	side_name	Fit a project title and show full text on hover	-	ui/app/sidebar.zig:744; ui/app/sidebar.zig:1190	partial	G2	Not all reference name affordances on live path.
@@ -46,7 +46,7 @@ src/gui/app_sidebar.odin:712	row_bg	Prefer selected fill to hover fill	-	ui/app/
 src/gui/app_sidebar.odin:717	draw_session	Draw and open a session row with status, fold and trailing controls	pin_session, unpin_session	ui/app/sidebar.zig:815	partial	G2	No inline rename, reason line, hover pin or shortcut swap.
 src/gui/app_sidebar.odin:797	side_rename_field	Edit an inline name with save and cancel keys	-	-	missing	G2	-
 src/gui/app_sidebar.odin:798	side_rename_field.<callback>	Handle focus and submit or cancel inline rename	-	-	missing	G2	Anonymous procedure in side_rename_field.
-src/gui/app_sidebar.odin:828	draw_worker	Draw and open a worker row with title and lifecycle detail	-	ui/app/sidebar.zig:963	partial	G2	No hierarchy arrow, target menu, attention or rich detail.
+src/gui/app_sidebar.odin:828	draw_worker	Draw and open a worker row with title and lifecycle detail	-	ui/app/sidebar.zig:974	partial	G2	Arrow, title, status and counts (lesson 129). Wire gaps: role, diff counts, run times, review/spawn parent. No target menu.
 src/gui/app_sidebar.odin:882	side_target_button	Draw the Oracle row's hover actions button	-	-	missing	G2	-
 src/gui/app_sidebar.odin:889	side_target_row	Open the target menu without activating its row	target_actions	-	missing	G2	-
 src/gui/app_sidebar.odin:909	draw_btw	Draw and open a Btw or Oracle child conversation	tab_btw	-	missing	G2	-
@@ -72,8 +72,8 @@ src/gui/app_sidebar_card.odin:152	side_card	Render a bounded hover card beside t
 src/gui/app_sidebar_detail.odin:13	worker_detail_progress	Return display text for an available worker plan	-	-	missing	G2	-
 src/gui/app_sidebar_detail.odin:18	worker_plan_done	Require complete plan and clean review state before reporting done	-	-	missing	G2	-
 src/gui/app_sidebar_detail.odin:33	worker_shared_counts	Mark shared patch totals in the first present count	diff_shared_count	-	missing	G2	-
-src/gui/app_sidebar_detail.odin:40	worker_detail	Show lifecycle, plan hover and verified patch counts	wbar_status, wk_awaiting_you, wk_cleanup_pending, wk_paused, wk_queued, wk_waiting	ui/app/sidebar.zig:963	partial	G2	Draws a status caption only; no counts or planner hover.
-src/gui/app_sidebar_detail.odin:67	worker_detail.<callback>	Fit status around patch totals and show detailed tooltips	wk_waiting, worker_count_tip, worker_unavailable	ui/app/sidebar.zig:963	partial	G2	Anonymous procedure in worker_detail.
+src/gui/app_sidebar_detail.odin:40	worker_detail	Show lifecycle, plan hover and verified patch counts	wbar_status, wk_awaiting_you, wk_cleanup_pending, wk_paused, wk_queued, wk_waiting	ui/app/sidebar.zig:1047	partial	G2	Status and counts lane; counts stay "—" (wire has no diff counts); no planner hover.
+src/gui/app_sidebar_detail.odin:67	worker_detail.<callback>	Fit status around patch totals and show detailed tooltips	wk_waiting, worker_count_tip, worker_unavailable	ui/app/sidebar.zig:1047	partial	G2	Anonymous procedure in worker_detail. No count tooltips.
 src/gui/app_sidebar_actions.odin:19	side_target_clear	Release the menu's owned target identity	-	-	missing	G2	-
 src/gui/app_sidebar_actions.odin:25	side_target_resolve	Resolve stable owner and target IDs against live rows	-	-	missing	G2	-
 src/gui/app_sidebar_actions.odin:42	ctxm_open_target	Replace the row tooltip with a target context menu	-	-	missing	G2	-
