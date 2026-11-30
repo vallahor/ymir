@@ -5,6 +5,7 @@ const ymui = @import("ymui");
 const patch = @import("diff_patch.zig");
 const sel = @import("diff_selection.zig");
 const timeline_view = @import("timeline_view.zig");
+const Marks = @import("diff_find.zig").Marks;
 
 const Error = ymui.context.Error;
 const Color = ymui.command.ColorToken;
@@ -269,6 +270,7 @@ pub const Body = struct {
         file: u32,
         i: u32,
         y: f32,
+        marks: Marks,
     ) Error!void {
         const row = store.row(i);
         if (row.kind == .gap and ctx.metrics.unit == .pixel) {
@@ -356,7 +358,7 @@ pub const Body = struct {
             const label = std.mem.print(&buffer, "{d} unmodified lines", .{row.gap}) catch
                 unreachable;
             _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .faint });
-        } else try code(ctx, line, 0, spans, .none);
+        } else try marked_code(ctx, line, spans, marks);
         ymui.row_end(ctx);
         if (body.count < VISIBLE_MAX and row.kind != .gap and row.kind != .note) {
             body.hits[body.count] = .{
@@ -430,6 +432,27 @@ fn code(
     _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .fill = fill });
     try timeline_view.draw_code(.{}, ctx, bytes, 0, at, spans, .text);
     ymui.row_end(ctx);
+}
+
+/// The row's code with the find hits tinted; the current hit has the stronger fill, as the
+/// conversation's find bar marks it (timeline_find.zig Marks.label).
+fn marked_code(
+    ctx: *Context,
+    line: []const u8,
+    spans: []const patch.Span,
+    marks: Marks,
+) Error!void {
+    var at: u32 = 0;
+    for (marks.hits, 0..) |hit, n| {
+        const start = @min(hit.start, line.len);
+        const end = @min(hit.end, line.len);
+        if (start < at or end <= start) continue;
+        try code(ctx, line[at..start], at, spans, .none);
+        const current = if (marks.current) |c| c == n else false;
+        try code(ctx, line[start..end], start, spans, if (current) .text_selection else .selection);
+        at = end;
+    }
+    try code(ctx, line[at..], at, spans, .none);
 }
 
 fn new_selection(file: u32, point: sel.Position, x: f32, clicks: u8) sel.Selection {
