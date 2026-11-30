@@ -1467,7 +1467,7 @@ pub const App = struct {
             .closed => app.skills.close(),
             .subscription => app.open_subscription_settings(ctx),
             .none => {},
-            .opened, .trust => unreachable,
+            .opened, .trust, .compact => unreachable,
         }
     }
 
@@ -1919,6 +1919,7 @@ pub const App = struct {
             .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
             .subscription => unreachable,
+            .compact => app.compact_now(),
             .trust => {
                 // Hidden until the agent reports the trust again: one click, one command.
                 app.status.untrusted = false;
@@ -2300,14 +2301,17 @@ pub const App = struct {
             .copy_session_path => if (app.session_path_len > 0) {
                 try ctx.copy(app.session_path[0..app.session_path_len]);
             },
-            .compact => {
-                if (app.turn_running() or app.command_running()) {
-                    app.composer.set_notice(.info, "Wait for the current turn to finish", .{});
-                } else if (app.current() != null) app.ask(.compact);
-            },
+            .compact => app.compact_now(),
             // The navigation opens its own levels; the top rows are the menu's.
             .settings, .themes, .open, .builtin, .insert, .grammars, .models => {},
         }
+    }
+
+    /// The palette's Compact and the context popover's: one compaction, after the turn.
+    fn compact_now(app: *App) void {
+        if (app.turn_running() or app.command_running()) {
+            app.composer.set_notice(.info, "Wait for the current turn to finish", .{});
+        } else if (app.current() != null) app.ask(.compact);
     }
 
     fn toggle_changes(app: *App, ctx: *Context) void {

@@ -110,9 +110,25 @@ test "status cost: switching sessions clears the price and ignores late updates"
 const FormatScreen = struct {
     status: Status = .{},
     format: []const u8,
+    running: bool = false,
+    action: Status.Action = .none,
+    /// Room above the row, for a card that opens upward.
+    top: f32 = 0,
 
     pub fn run(screen: *FormatScreen, ctx: *ymui.Context) @import("usage_view.zig").Error!void {
-        _ = try screen.status.draw_format(ctx, false, null, 600, .empty, screen.format);
+        _ = try ymui.column_begin(ctx, @src(), .{});
+        defer ymui.column_end(ctx);
+        _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = screen.top } });
+        ymui.box_end(ctx);
+        const action = try screen.status.draw_format(
+            ctx,
+            screen.running,
+            null,
+            600,
+            .empty,
+            screen.format,
+        );
+        if (action != .none) screen.action = action;
     }
 };
 
@@ -174,6 +190,76 @@ test "status ctx: the GUI row draws the ring and the percent only" {
         _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
         try testing.expect(std.mem.find(u8, renderer.recorded(), "color=danger \"95%\"") != null);
     }
+}
+
+// reference: src/gui/app_ctxmeter.odin:46-104 (draw_ctx_popup: 240 px wide, 4 px above the row,
+// rows Context, Tokens in, Tokens out, Cache read / write, Cost, then Compact; Compact waits for
+// the run) and src/gui/app_statusrow.odin:180-185 (a click on the meter toggles it); strings:
+// src/i18n/i18n.odin:1251-1257
+test "status ctx: a click on the ring opens the popover with the counts and Compact" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    var screen: FormatScreen = .{ .format = "", .running = true, .top = 300 };
+    screen.status.set_stats(.{
+        .context_window = 200_000,
+        .context_tokens = 84_000,
+        .input = 678,
+        .output = 1500,
+        .cache_read = 2000,
+        .cost = 1.37,
+    });
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("status_ctx_popover") == null);
+    try renderer.click_tag(ctx, "status_ctx");
+    _ = try renderer.settle(ctx, &screen);
+    const card = ctx.box_of(ctx.find_tag("status_ctx_popover") orelse return error.MissingRegion) orelse
+        return error.MissingBox;
+    const row = ctx.box_of(screen.status.row_id) orelse return error.MissingBox;
+    try testing.expectEqual(240, card.width);
+    try testing.expectEqual(row.y - 4, card.y + card.height);
+    const texts = [_][]const u8{
+        "\"Context\"",
+        "\"42% · 84k/200k\"",
+        "\"Tokens in\"",
+        "\"678\"",
+        "\"Tokens out\"",
+        "\"1.5k\"",
+        "\"Cost\"",
+        "\"$1.37\"",
+        "\"Cache read / write\"",
+        "\"2k / 0\"",
+        "\"Compact\"",
+    };
+    for (texts) |text| {
+        if (std.mem.find(u8, renderer.recorded(), text) != null) continue;
+        std.debug.print("missing {s} in\n{s}\n", .{ text, renderer.recorded() });
+        return error.MissingText;
+    }
+    // While the run goes on, Compact does nothing.
+    try renderer.click_tag(ctx, "status_ctx_compact");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expectEqual(.none, screen.action);
+    screen.running = false;
+    try renderer.click_tag(ctx, "status_ctx_compact");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expectEqual(.compact, screen.action);
+    try testing.expect(ctx.find_tag("status_ctx_popover") == null);
+    // A second click on the ring closes it again.
+    try renderer.click_tag(ctx, "status_ctx");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("status_ctx_popover") != null);
+    try renderer.click_tag(ctx, "status_ctx");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("status_ctx_popover") == null);
+    // A press outside the ring and the card closes it.
+    try renderer.click_tag(ctx, "status_ctx");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("status_ctx_popover") != null);
+    try renderer.click_tag(ctx, "status_more");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("status_ctx_popover") == null);
 }
 
 test "status format: the live fields use the configured order" {
