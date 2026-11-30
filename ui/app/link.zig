@@ -500,22 +500,16 @@ fn perform_intent(
 /// no other session can become current until this reply has been copied into the view.
 fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = app.current() orelse return;
+    if (app.diff.pick.recorded()) return load_recorded(app, arena);
     const result = client.call(arena, .@"vcs/diff", .{
         .session = session,
         .against = "HEAD",
     }) catch |err| switch (err) {
         error.Remote => {
             if (client.last_error.kind == .unsupported and client.last_error.missing_git_worktree) {
-                const recorded = try ymir_client.diff.recorded_files(
-                    arena,
-                    &app.timeline,
-                    app.project_root(),
-                    @import("diff_view.zig").FILES_MAX,
-                );
-                try app.diff.load_ordered(recorded, "", "");
-                app.diff.source = .recorded;
-                app.use_recorded_source();
-                return;
+                app.diff.no_git = true;
+                app.diff.pick = .all;
+                return load_recorded(app, arena);
             }
             return error.Remote;
         },
@@ -528,6 +522,34 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     );
     app.take_diff(files);
     app.diff.probe_source = false;
+}
+
+/// The session's recorded edits for the picked source: all of them, the newest turn's
+/// (Last run) or one turn's. A turn that has no changes now lists nothing.
+fn load_recorded(app: *App, arena: Allocator) Error!void {
+    const changes = ymir_client.diff;
+    var turn_buffer: [changes.TURNS_MAX]changes.TurnRef = undefined;
+    const turn: ?[]const u8 = switch (app.diff.pick) {
+        .changes, .uncommitted, .all => "",
+        .last, .turn => turn: {
+            for (changes.changed_turns(&app.timeline, &turn_buffer)) |candidate| {
+                if (app.diff.pick == .last or candidate.number == app.diff.turn) {
+                    break :turn candidate.id;
+                }
+            }
+            break :turn null;
+        },
+    };
+    const recorded = if (turn) |id| try changes.recorded_turn_files(
+        arena,
+        &app.timeline,
+        app.project_root(),
+        @import("diff_view.zig").FILES_MAX,
+        id,
+    ) else &.{};
+    try app.diff.load_ordered(recorded, "", "");
+    app.diff.source = .recorded;
+    app.use_recorded_source();
 }
 
 /// `/ymir-trust` as a whole `turn/start` text: the agent trusts the session's working tree.

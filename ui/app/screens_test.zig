@@ -2052,6 +2052,33 @@ test "app right pane: refresh requests the open session diff once" {
     try testing.expect(ctx.find_tag("diff_list") != null);
 }
 
+// reference: src/gui/app_diff.odin:393 (diff_menu: Changes, All session, Uncommitted rows),
+// src/gui/app_panel.odin:349 (the source button toggles the menu), src/i18n/i18n.odin:1511,1517,1520
+test "diff source picker: Changes opens the menu; All recorded edits switches the source" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Uncommitted\"") == null);
+    try t.click_tag(ctx, "source");
+    _ = try t.settle(ctx, &app);
+    for ([_][]const u8{ "source_changes", "source_all", "source_uncommitted" }) |tag| {
+        try testing.expect(ctx.find_tag(tag) != null);
+    }
+    for ([_][]const u8{ "\"Changes\"", "\"All recorded edits\"", "\"Uncommitted\"" }) |label| {
+        try testing.expect(std.mem.find(u8, t.recorded(), label) != null);
+    }
+    try t.click_tag(ctx, "source_all");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("source_all") == null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"All recorded edits\"") != null);
+    try testing.expectEqual(app_file.Intent.load_diff, app.take_intent());
+}
+
 test "app right pane: an untrusted tree reads no diff until one Trust click" {
     var app: App = undefined;
     try diff_app(&app);
