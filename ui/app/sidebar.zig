@@ -14,6 +14,7 @@ const view_key = @import("view_key.zig");
 const app_file = @import("app.zig");
 const markdown = @import("markdown.zig");
 const workers = @import("worker_tabs.zig");
+const sidebar_card = @import("sidebar_card.zig");
 
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
@@ -1008,7 +1009,6 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
         .radius = .round,
         .clip_x = true,
     });
-    if (hit.hovered) try ymui.tooltip(ctx, id, "Click to open its transcript", .below);
     // The reference row (src/gui/app_sidebar.odin:855-878): the arrow and the title on the
     // first line, the status and the git counts on the second (worker_detail). A default or
     // review worker has no role icon (lesson 129); the wire has no role, no diff counts and no
@@ -1040,6 +1040,28 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
     ymui.column_end(ctx);
     try space(ctx, @src(), sizes.row_right);
     ymui.box_end(ctx);
+    // The hovered row's card, beside the sidebar (src/gui/app_sidebar.odin:1243-1252).
+    if (!hit.hovered or hit.pressed) return;
+    const row = ctx.box_of(id) orelse return;
+    var worker: sidebar_card.Worker = .{
+        .title = if (title.len > 0) title else "Unnamed worker",
+        .id = run,
+        .state = state,
+    };
+    if (current) {
+        const identity = &app.workers.identities[i];
+        worker.display = identity.display_len > 0;
+        if (identity.name_len) |len| worker.name = identity.name[0..len];
+        worker.description = app.workers.description(i);
+    }
+    var identity_buffer: [sidebar_card.IDENTITY_BYTES_MAX]u8 = undefined;
+    try sidebar_card.draw(
+        ctx,
+        row,
+        sidebar_card.worker_view(worker, &identity_buffer),
+        app.spacing.pixels(&ctx.metrics, .run),
+        app.spacing.pixels(&ctx.metrics, .reply),
+    );
 }
 
 /// The second line of a worker row (src/gui/app_sidebar_detail.odin:40-89): the status under
@@ -1241,10 +1263,11 @@ pub fn fit_text(
     role: ymui.metrics.TextRole,
     text: []const u8,
     width: f32,
-    buffer: *[TEXT_BYTES_MAX]u8,
+    buffer: []u8,
 ) []const u8 {
     if (ctx.text_size(role, text).width <= width) return text;
     const ellipsis = "…";
+    assert(buffer.len >= ellipsis.len);
     const kept_max = @min(text.len, buffer.len - ellipsis.len);
     // The longest start that fits: a binary search over the byte count, at codepoint starts.
     var low: usize = 0;
