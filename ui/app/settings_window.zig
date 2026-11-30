@@ -8,6 +8,7 @@ const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
 const Spacing = @import("spacing.zig");
 const settings_fff = @import("settings_fff.zig");
+const settings_plugins = @import("settings_plugins.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
@@ -118,6 +119,7 @@ pub const Window = struct {
     field_menu: FieldMenu = .{ .prompt = false },
     search_undo: ymui.text_input.Undo = .{},
     fff: settings_fff.State = .{},
+    plugins: settings_plugins.Plugins = .{},
 
     pub fn shortcut(key: ymui.event.Key) bool {
         const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
@@ -781,12 +783,18 @@ pub const Window = struct {
         if (page == .providers) {
             return try @import("settings_providers.zig").draw(ctx, palette, status);
         }
+        // The host answers the Plugins page with no session (`x-ymir/plugin/inspect`).
+        if (page == .plugins) {
+            try settings_plugins.draw(ctx, &window.plugins);
+            if (!main_session) return null;
+            return window.schema_rows(ctx, palette, status, page);
+        }
         if (!main_session) {
             const note = switch (page) {
                 // src/i18n/i18n.odin:2050
                 .models => "The lists are the models of the session on screen: " ++
                     "open a session to fill them.",
-                .chat, .keyboard, .plugins, .voice => EMPTY_PAGE,
+                .chat, .keyboard, .voice => EMPTY_PAGE,
                 else => "Open a main session to change its settings",
             };
             _ = try ymui.label(ctx, @src(), note, .{

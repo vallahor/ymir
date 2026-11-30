@@ -128,6 +128,8 @@ pub const Method = enum {
     @"x-ymir/files/find",
     @"x-ymir/symbols/find",
     @"x-ymir/plugin/command",
+    @"x-ymir/plugin/inspect",
+    @"x-ymir/plugin/set",
     @"x-ymir/grammars/status",
     @"x-ymir/grammars/install",
     @"x-ymir/usage",
@@ -799,6 +801,45 @@ pub const PluginCommandParams = struct {
 
 pub const PluginCommandResult = struct { value: Value };
 
+/// `x-ymir/plugin/inspect`; with no session, the project whose host answers.
+pub const PluginsParams = struct {
+    session: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+/// The user's plugin controls of `ymir-server plugin`.
+pub const PluginAction = enum { install, trust, enable, disable };
+
+pub const PluginSetParams = struct {
+    session: []const u8,
+    action: PluginAction,
+    /// The package folder (an absolute path) for `install`, else the plugin id.
+    plugin: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const PluginRuntime = enum { lua, native };
+pub const PluginRoles = enum { client, server, both };
+
+/// An installed plugin: its consent and state, never its configuration.
+pub const PluginInfo = struct {
+    id: []const u8,
+    version: []const u8 = "",
+    runtime: ?PluginRuntime = null,
+    roles: ?PluginRoles = null,
+    trusted: bool = false,
+    enabled: bool = false,
+    active: bool = false,
+    @"error": []const u8 = "",
+};
+
+/// The reply of `x-ymir/plugin/inspect` and `x-ymir/plugin/set`: the installed plugins.
+pub const PluginsResult = struct {
+    value: struct { plugins: []const PluginInfo = &.{} },
+};
+
 /// The params type of a method.
 pub fn Params(comptime method: Method) type {
     return switch (method) {
@@ -834,6 +875,8 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/files/find" => FilesFindParams,
         .@"x-ymir/symbols/find" => SymbolsFindParams,
         .@"x-ymir/plugin/command" => PluginCommandParams,
+        .@"x-ymir/plugin/inspect" => PluginsParams,
+        .@"x-ymir/plugin/set" => PluginSetParams,
         .@"x-ymir/grammars/status" => SessionParams,
         .@"x-ymir/grammars/install" => GrammarsInstallParams,
         .@"x-ymir/usage" => SessionParams,
@@ -873,6 +916,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/files/find" => FilesFindResult,
         .@"x-ymir/symbols/find" => SymbolsFindResult,
         .@"x-ymir/plugin/command" => PluginCommandResult,
+        .@"x-ymir/plugin/inspect", .@"x-ymir/plugin/set" => PluginsResult,
         .@"x-ymir/grammars/status" => GrammarsStatusResult,
         .@"x-ymir/grammars/install" => GrammarsInstallResult,
         .@"x-ymir/providers/list", .@"x-ymir/providers/key" => ProvidersResult,
