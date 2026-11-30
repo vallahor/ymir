@@ -73,6 +73,8 @@ ymir --gallery --capture new.png --scale 2
 ymir --diff old.png new.png --out diff.png
 ```
 
+`ymir -p PROMPT` runs the one-shot client without opening a window.
+
 A flag that does not go with the mode, a size under 64 logical pixels or a scale out of range is a usage error:
 `ymir` writes the usage and exits 2. When `ymir` is built, `zig build smoke` (`tools/smoke.lua`) checks that
 exit, 3 frames of the gallery and of the app screen, the captures against their goldens in `ui/gui/testdata`, and

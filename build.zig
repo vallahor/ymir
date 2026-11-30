@@ -5,10 +5,11 @@ pub fn build(b: *std.Build) void {
     // Debug is the default because it compiles fastest. Use -Doptimize=ReleaseFast for
     // benchmarks and profiling only.
     const optimize = b.standardOptimizeOption(.{});
+    const gui_enabled = b.option(bool, "gui", "Build ymir with SDL3 and its fonts") orelse false;
     const build_id = b.option([]const u8, "build_id", "Build id that the server reports") orelse
         "dev";
     const release_repo = b.option([]const u8, "release_repo", "GitHub repository (OWNER/REPO) " ++
-        "whose releases `ymir-server update --check` reads") orelse "";
+        "for update --check (release script default: vallahor/ymir)") orelse "";
     const test_filters = b.option([]const []const u8, "filter", "Run only tests whose name " ++
         "contains this text (repeatable)") orelse &.{};
 
@@ -360,6 +361,7 @@ pub fn build(b: *std.Build) void {
         check,
         exe,
         conformance_exe,
+        gui_enabled,
         build_id,
         server,
         state_db,
@@ -405,6 +407,7 @@ fn add_ui(
     check: *std.Build.Step,
     server_exe: *std.Build.Step.Compile,
     conformance_exe: *std.Build.Step.Compile,
+    gui_enabled: bool,
     build_id: []const u8,
     server: *std.Build.Module,
     state_db: *std.Build.Module,
@@ -525,6 +528,8 @@ fn add_ui(
         ui_test,
         check,
         ui_modules,
+        oneshot,
+        gui_enabled,
         server_exe,
         state_store,
         pty,
@@ -532,6 +537,18 @@ fn add_ui(
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;
+    // The GUI step owns bin/ymir when enabled. Never register both installers.
+    if (!gui_enabled) {
+        const print_main = b.createModule(.{
+            .root_source_file = b.path("ui/print_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "oneshot", .module = oneshot }},
+        });
+        b.installArtifact(b.addExecutable(.{ .name = "ymir", .root_module = print_main }));
+        const check_print = b.addExecutable(.{ .name = "ymir", .root_module = print_main });
+        check.dependOn(&check_print.step);
+    }
     // The terminal core of Ghostty: its VT parser, its Unicode width and its terminal model.
     // Without SIMD it has no C++ dependencies; the TUI parses a few bytes per key.
     const ghostty = b.dependency(
@@ -668,6 +685,8 @@ fn add_gui(
     ui_test: *std.Build.Step,
     check: *std.Build.Step,
     modules: UiModules,
+    oneshot: *std.Build.Module,
+    gui_enabled: bool,
     server_exe: *std.Build.Step.Compile,
     state_store: *std.Build.Module,
     pty: *std.Build.Module,
@@ -679,10 +698,7 @@ fn add_gui(
         "(with -Dgui; SCRIPT... after -- limits them)";
     const headless_step = b.step("headless", headless_text);
     const cache_step = b.step("gui_cache_test", "Compare cached and full SDL frames (with -Dgui)");
-    const option_text = "Fetch SDL3, stb_truetype and the fonts, and build ymir, the GUI, " ++
-        "with its check and tests";
-    const wanted = b.option(bool, "gui", option_text) orelse false;
-    if (!wanted) {
+    if (!gui_enabled) {
         const fail = b.addFail("ymir (the GUI) needs SDL3, stb_truetype and its fonts, " ++
             "which only -Dgui fetches: zig build gui -Dgui");
         gui_step.dependOn(&fail.step);
@@ -779,6 +795,7 @@ fn add_gui(
             .{ .name = "ymui", .module = modules.ymui },
             .{ .name = "ymir_app", .module = modules.app },
             .{ .name = "ymir_client", .module = modules.client },
+            .{ .name = "oneshot", .module = oneshot },
             .{ .name = "sdl", .module = sdl },
         },
     };

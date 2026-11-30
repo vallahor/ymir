@@ -4,11 +4,11 @@ This page tells how to get ymir, check it, start it, update it and remove it.
 
 ## Systems
 
-| System | ymir-server | ymir-tui |
-|---|---|---|
-| macOS (arm64, x86_64) | yes | yes |
-| Linux (x86_64, aarch64) | yes | yes |
-| Windows (x86_64) | `script` and the other command line tools; no host yet | not yet |
+| System | ymir-server | ymir-tui | Default `ymir` |
+|---|---|---|---|
+| macOS (arm64, x86_64) | yes | yes | print client |
+| Linux (x86_64, aarch64) | yes | yes | print client |
+| Windows (x86_64) | `script` and the other command line tools; no host yet | not yet | none |
 
 The OS sandbox needs `/usr/bin/sandbox-exec` on macOS (part of the system) and `/usr/bin/bwrap` on Linux.
 
@@ -27,7 +27,7 @@ archive. `tools/release.lua` makes them. The archive holds one folder, `ymir-VER
 |---|---|
 | `ymir-server` | the server: the host, the runners and the command line tools |
 | `ymir-tui` | the terminal client (not on Windows yet) |
-| `ymir` | the GUI, in a release built with `--gui`; `licenses/` then also holds the licences of SDL, stb_truetype and the fonts ([gui.md](gui.md)) |
+| `ymir` | runs `ymir -p PROMPT` without a screen; on POSIX it ships by default. A `--gui` release ships the GUI variant and its licences ([gui.md](gui.md)). |
 | `libfff_c.dylib`, `libfff_c.so` | the file search library; the server loads it from the folder of its binary |
 | `libfff_c-LICENSE` | the licence of the file search library |
 | `LICENSE`, `THIRD_PARTY.md`, `licenses/` | ymir's licence and the licences of the packages in the binaries |
@@ -71,12 +71,12 @@ The binaries are not signed yet. Signing is a later item. Each system warns befo
 
 ## Put it on PATH
 
-Keep `ymir-server`, `ymir-tui` and `libfff_c.*` in one folder: the client starts the server beside its own binary,
+Keep `ymir-server`, `ymir`, `ymir-tui` and `libfff_c.*` in one folder: the client starts the server beside its own binary,
 and the server loads the library beside its own binary.
 
 ```
 mkdir -p ~/.local/bin
-cp ymir-server ymir-tui libfff_c.* ~/.local/bin/
+cp ymir-server ymir ymir-tui libfff_c.* ~/.local/bin/
 ymir-server --version
 ```
 
@@ -102,7 +102,9 @@ ymir-server update --check
 
 It reads the latest release of the repository that the build names (the build option `-Drelease_repo`) from GitHub
 and compares its tag with this build's version (`server/src/update.zig`). It only reports. A build with no
-repository says so and stops. The check waits at most 30 s for GitHub.
+repository says so and stops. Source builds name no repository by default. Releases made with
+`tools/release.lua` use `vallahor/ymir` unless `--repo OWNER/REPO` overrides it. The check waits
+at most 30 s for GitHub.
 
 To install the latest release over this one, run:
 

@@ -1244,6 +1244,7 @@ test "workspace trust flags: process consent leaves existing store files and row
     try testing.expect((try check(arena, io, store_path, other, .{})).trusted);
 }
 
+// no reference test: git grep -n probe a0301b53d -- 'src/server_main/*_test.odin'
 test "workspace trust flags: invalid server arguments print full usage on stderr" {
     if (IS_WINDOWS) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
@@ -1262,11 +1263,12 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
     try env.put("TMPDIR", fixture.base);
     try fixture.tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "not a folder" });
     const usage = @embedFile("trust_usage.txt");
-    // Only the two trust rows differ from the pin (00-phases.md:135).
+    // Only the two trust rows differ from the pin (00-phases.md:135); the --probe rows are gone:
+    // that command is not callable (decision: release CLI contract).
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(usage, &digest, .{});
     try testing.expectEqualStrings(
-        "9c8f0b243ccc0d5da2dbbc1ef18d009c7ee43fc1a54a98dbed6429b6e5e3a258",
+        "57682c2625680339b7b81d6b876d192662d1b71eb27932a15aef5860658463ae",
         &std.fmt.bytesToHex(digest, .lower),
     );
     const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
@@ -1342,6 +1344,41 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
         );
         try testing.expectEqualSlices(u8, before, after);
     }
+}
+
+// no reference test: git grep -nE 'dispatch|--help' a0301b53d -- src/server_main
+test "P11 CLI: process trust can dispatch help" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", fixture.base);
+    try env.put(paths.STATE_ENV, try fixture.path(arena, "state"));
+    try env.put("TMPDIR", fixture.base);
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
+    const output_bytes_max = 4096;
+    const result = try std.process.run(arena, io, .{
+        .argv = &.{ binary, "--trust", "repo", "--help" },
+        .environ_map = &env,
+        .cwd = .{ .path = fixture.base },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+        .stdout_limit = .limited(output_bytes_max),
+        .stderr_limit = .limited(output_bytes_max),
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    try testing.expect(std.mem.startsWith(u8, result.stdout, "usage: ymir-server --version\n"));
+    const trusted = try arena.print(
+        "ymir-server: trusted {s}\n",
+        .{try fixture.path(arena, "repo")},
+    );
+    try testing.expectEqualStrings(trusted, result.stderr);
 }
 
 test "workspace trust flags: a suffix argv error exits 2 before the save; no store file changes" {

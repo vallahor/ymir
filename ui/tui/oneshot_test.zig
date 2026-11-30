@@ -839,11 +839,22 @@ test "one-shot invocation trust: only the matching new session is trusted; the k
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, store, .{}));
 }
 
+// reference: src/cli/one_shot_test.odin:6
+test "oneshot: select print mode before the option terminator" {
+    try testing.expect(oneshot.wanted(&.{ "-p", "hi" }));
+    try testing.expect(oneshot.wanted(&.{ "/x", "--print", "hi" }));
+    try testing.expect(!oneshot.wanted(&.{"/x"}));
+    try testing.expect(!oneshot.wanted(&.{ "--", "-p" }));
+}
+
+// no reference test: git grep -n help a0301b53d -- src/cli/one_shot_test.odin (only parse -h)
 test "oneshot: the command line" {
     try testing.expect(oneshot.wanted(&.{ "-p", "hi" }));
     try testing.expect(oneshot.wanted(&.{ "--mode", "ask", "--print", "hi" }));
     try testing.expect(!oneshot.wanted(&.{ "--", "-p" }));
     try testing.expect(!oneshot.wanted(&.{"--gallery"}));
+    try testing.expect(!oneshot.wanted(&.{"--help"}));
+    try testing.expect(oneshot.wanted(&.{ "-p", "x", "--help" }));
 
     const options = try oneshot.parse(&.{ "-p", "-", "--output-format", "stream-json", "--mode", "read-only", "--model", "fake/m", "--max-cost", "0.5", "work" });
     try testing.expectEqualStrings("-", options.prompt);

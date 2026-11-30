@@ -32,6 +32,8 @@ const Command = enum {
     @"net-relay",
     update,
     @"--version",
+    @"--help",
+    @"-h",
     @"--trust",
     @"--trust-save",
 };
@@ -81,7 +83,7 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
     const providers = ymir_server.providers.cli;
     switch (command) {
         .@"--trust", .@"--trust-save" => return null,
-        .@"--version" => if (rest.len != 0) return null,
+        .@"--version", .@"--help", .@"-h" => if (rest.len != 0) return null,
         .script => {
             if (rest.len == 0) return null;
             const source_max = ymir_server.script.SOURCE_MAX;
@@ -123,6 +125,14 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
     return .{};
 }
 
+/// The commands that print one text, take no argument and open no store.
+fn prints_only(command: Command) bool {
+    return switch (command) {
+        .@"--version", .@"--help", .@"-h" => true,
+        else => false,
+    };
+}
+
 pub fn main(os_init: std.process.Init) !u8 {
     // First: no core files, no loader injection variables for children, no debugger in release.
     var hardened_io: ?std.Io.Threaded = null;
@@ -140,11 +150,11 @@ pub fn main(os_init: std.process.Init) !u8 {
     var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
     const err = &stderr_file.interface;
     defer err.flush() catch |flush_err| std.log.debug("main: stderr: {t}", .{flush_err});
-    // Every command but --version opens a store; --version still reports the library.
+    // Every command but --version, --help and -h opens a store; these three need none.
     var command = if (args.len > 1) std.meta.stringToEnum(Command, args[1]) else null;
-    const asks_version = args.len == 2 and command == .@"--version";
+    const needs_no_store = args.len == 2 and command != null and prints_only(command.?);
     const sqlite = ymir_server.sqlite;
-    if (!asks_version and !sqlite.library_supported()) {
+    if (!needs_no_store and !sqlite.library_supported()) {
         try err.print("ymir-server: SQLite {s} is too old: " ++
             "ymir-server needs SQLite {s} or later. " ++
             "Update the system SQLite, or use a build that compiles SQLite in.\n", .{
@@ -176,10 +186,11 @@ pub fn main(os_init: std.process.Init) !u8 {
     if (command == null and @import("oneshot").wanted(args[first..])) {
         return @import("oneshot").main_run_granted(init, args[first..], granted);
     }
+    // A usage error goes to stderr; only an explicit `--help` or `-h` prints on stdout.
     if (command == null or command == .@"--trust" or command == .@"--trust-save" or
-        (command == .@"--version" and args.len != first + 1))
+        (args.len != first + 1 and prints_only(command.?)))
     {
-        try out.writeAll(USAGE);
+        try err.writeAll(USAGE);
         return 2;
     }
     const rest = args[first + 1 ..];
@@ -199,11 +210,14 @@ pub fn main(os_init: std.process.Init) !u8 {
             const repo = ymir_server.release_repo;
             return ymir_server.update.run(init, rest, out, err, repo, ymir_server.build_id);
         },
+        .@"--help", .@"-h" => {
+            try out.writeAll(USAGE);
+            return 0;
+        },
         .@"--version" => {
-            try out.print("ymir-server {s} build {s}\nsqlite_version {s}\n", .{
+            try out.print("ymir-server {s} build {s}\n", .{
                 ymir_server.host.host.VERSION,
                 ymir_server.build_id,
-                sqlite.library_version(),
             });
             return 0;
         },
