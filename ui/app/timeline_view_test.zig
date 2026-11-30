@@ -449,6 +449,7 @@ const MarkdownFrame = struct {
     ctx: *Context,
     queued: u32 = 0,
     focused: bool = false,
+    lines: u16 = 24,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -499,7 +500,7 @@ const MarkdownFrame = struct {
 
     pub fn run(f: *MarkdownFrame, ctx: *Context) !void {
         try timeline_view.draw(&f.view, gpa, &f.timeline, ctx, .{
-            .lines = 24,
+            .lines = f.lines,
             .diff = &f.changes,
             .open = true,
             .focused = f.focused,
@@ -697,6 +698,30 @@ test "timeline follow: scrolled up, new text stays below; Scroll to end and a pr
     );
     try testing.expect(try shows(&f, "next prompt"));
     try testing.expect(!try shows(&f, "Scroll to end"));
+}
+
+// reference: app_center.odin:343-348 (a new composer height draws the frame again with the
+// timeline pinned to its end)
+test "timeline follow: the end stays at the bottom while the composer grows and shrinks" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    _ = try f.record();
+    var gap: ?f32 = null;
+    for ([_]u16{ 24, 23, 21, 19, 21, 23, 24 }) |lines| {
+        f.lines = lines;
+        const result = try f.frame();
+        const list_id = f.ctx.find_tag("timeline") orelse return error.TagNotFound;
+        const list = f.ctx.box_of(list_id) orelse return error.TagNotFound;
+        const last = try label_box(&result, "Streamed paragraph 40.");
+        const below = list.y + list.height - (last.y + last.height);
+        // The gap under the last line is the same at every height: the end stays pinned.
+        try testing.expectEqual(gap orelse below, below);
+        gap = below;
+        try testing.expect(!try shows(&f, "Scroll to end"));
+    }
 }
 
 // reference: app_center.odin:216-266 (center_floats, draw_float: the arrow-down icon, the Small
