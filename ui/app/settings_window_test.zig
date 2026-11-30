@@ -71,6 +71,19 @@ const Screen = struct {
         return std.mem.find(u8, s.renderer.recorded(), text) != null;
     }
 
+    /// `text` drawn as one run of wrapped lines: the text commands joined with spaces.
+    fn shows_wrapped(s: *const Screen, text: []const u8) !bool {
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(gpa);
+        for (s.ctx.commands.items) |command| {
+            if (command.kind != .text) continue;
+            const span = command.kind.text.text;
+            try joined.appendSlice(gpa, s.ctx.text.items[span.start..][0..span.len]);
+            try joined.append(gpa, ' ');
+        }
+        return std.mem.find(u8, joined.items, text) != null;
+    }
+
     fn rect(s: *const Screen, tag: []const u8) !ymui.metrics.Rect {
         const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
         if (s.ctx.box_of(id)) |box| return box;
@@ -782,8 +795,9 @@ test "settings window: page edits keep boolean number text model theme and choic
     try testing.expect(s.has("settings_window") and !s.has("palette_body"));
 }
 
-// reference: src/gui/app_settings_nav.odin:436 (settings_confirm): Restore defaults first names the
-// changed settings, "Restore the defaults of: %s?" (src/i18n/i18n.odin:2413), then Cancel or Restore.
+// reference: src/gui/app_settings_nav.odin:436 (settings_confirm): Restore defaults first names
+// the changed settings, "Restore the defaults of: %s?" (src/i18n/i18n.odin:2413), then Cancel or
+// Restore.
 test "settings window: Restore defaults asks first and lists the changed settings" {
     var screen: Screen = undefined;
     try screen.init();
@@ -1141,6 +1155,7 @@ test "Settings text controls: button widths and painted side insets at both dens
     }
 }
 
+// reference: src/gui/app_storage.odin:125 ("None" for a missing folder), :132 (Refresh sizes)
 test "Settings text controls: Storage requests new sizes when Refresh sizes fires" {
     var s: Screen = undefined;
     try s.init();
@@ -1153,10 +1168,48 @@ test "Settings text controls: Storage requests new sizes when Refresh sizes fire
         .pastes = .missing,
     } };
     try s.settle();
-    try testing.expect(s.shows("Not on disk"));
+    try testing.expect(s.shows("\"None\""));
     try s.click("storage_refresh");
     try testing.expect(s.app.storage_page.state == .requested);
     try testing.expect(s.shows("Measuring"));
+}
+
+// reference: src/gui/app_storage.odin:105 (page_storage), sizes by src/gui/app_files.odin:233
+// (size_text); EN strings src/i18n/i18n.odin:2382-2390.
+test "settings storage: the page note, Sessions and Pasted texts with Show and Delete" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.settings_window.open_page(.storage);
+    try s.settle();
+    s.app.storage_page.state = .{ .ready = .{
+        .state = .{ .bytes = 3 * 1024 * 1024 },
+        .pastes = .{ .bytes = 1500 },
+    } };
+    try s.settle();
+    for ([_][]const u8{
+        "What ymir and its helpers keep on this Mac. Every session is kept whole, " ++
+            "with its pictures and tool outputs.",
+        "Sessions",
+        "Your chats. ymir never deletes them; delete old ones in Finder.",
+        "Pasted texts",
+        "Long pastes saved as files for the agent to read. Delete keeps the last day's.",
+        "3.0 MB",
+        "2 KB",
+        "Refresh sizes",
+    }) |text| {
+        errdefer std.debug.print("not shown: {s}\n", .{text});
+        try testing.expect(try s.shows_wrapped(text));
+    }
+    try s.click("storage_show_sessions");
+    try testing.expectEqual(.sessions, s.app.storage_page.take_show().?);
+    try s.click("storage_delete");
+    try testing.expect(s.app.storage_page.take_drop());
+    s.app.storage_page.state = .{ .ready = .{ .state = .{ .bytes = 0 }, .pastes = .missing } };
+    try s.settle();
+    try testing.expect(s.shows("\"None\""));
+    try testing.expect(!s.has("storage_delete") and !s.has("storage_show_pastes"));
+    try testing.expect(s.has("storage_show_sessions"));
 }
 
 // reference: src/gui/app_settings_nav.odin:33 (Set_Page order); :59 (set_page_head);

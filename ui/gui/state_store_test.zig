@@ -468,6 +468,30 @@ test "Settings text controls: refresh reads new paste sizes without following li
     try testing.expectEqual(4, app.storage_page.state.ready.pastes.bytes);
 }
 
+// reference: src/gui/app_storage.odin:44 (storage_drop_pastes): Delete keeps the last day's
+// pasted texts (i18n.odin:2386) and removes the older ones.
+test "settings storage: Delete removes the pasted texts older than a day" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try Persistence.open(gpa, io, &f.env, true);
+    defer p.close(io);
+    const dir = p.directory().?;
+    const pastes = try dir.createDirPathOpen(io, "pastes", .{});
+    defer pastes.close(io);
+    try pastes.writeFile(io, .{ .sub_path = "old.txt", .data = "old" });
+    try pastes.writeFile(io, .{ .sub_path = "new.txt", .data = "new" });
+    const now = std.Io.Timestamp.now(io, .real);
+    const two_days: std.Io.Timestamp = .{
+        .nanoseconds = now.nanoseconds - 2 * std.time.ns_per_day,
+    };
+    try pastes.setTimestamps(io, "old.txt", .{ .modify_timestamp = .{ .new = two_days } });
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try Persistence.drop_pastes(io, arena.allocator(), dir, now);
+    try testing.expectError(error.FileNotFound, pastes.statFile(io, "old.txt", .{}));
+    _ = try pastes.statFile(io, "new.txt", .{});
+}
+
 test "Settings text controls: save a changed profile in the pinned state folder" {
     var f = try Fixture.init();
     defer f.deinit();
