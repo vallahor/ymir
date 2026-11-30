@@ -355,6 +355,7 @@ fn open_session(
         const watched = if (app.queues.slot_for(before)) |slot| slot.watching else false;
         if (!watched) try client.unsubscribe(arena, before);
     }
+    try leave_worker(app, client, arena, null);
     // The roster is optional. A refused list does not prevent the root session from opening.
     var workers = snapshot.workers;
     if (workers.len == 0 and client.serves(.@"workers/list")) {
@@ -363,6 +364,60 @@ fn open_session(
         workers = list.workers;
     }
     if (app.load_workers(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
+}
+
+/// Leaves the worker whose timeline shows, unless it is `next`: its timeline empties and its
+/// subscription ends (the open session keeps its own).
+fn leave_worker(app: *App, client: *Client, arena: Allocator, next: ?[]const u8) Error!void {
+    const shown = app.worker_loaded() orelse return;
+    if (next) |id| if (std.mem.eql(u8, id, shown)) return;
+    const old = try arena.dupe(u8, shown);
+    app.worker_load = .{};
+    app.worker_timeline.clear();
+    app.worker_view.reset();
+    if (app.current()) |root| if (std.mem.eql(u8, root, old)) return;
+    if (client.delivered_seq(old) == null) return;
+    try client.unsubscribe(arena, old);
+}
+
+/// Subscribes to the worker on screen with a full snapshot into its own timeline; its events
+/// follow while it runs (src/gui/app_workers.odin:867 load_worker, 902 worker_tick). A
+/// timeline already read stays: the events kept it current.
+fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+    if (app.worker_loaded()) |shown| {
+        if (std.mem.eql(u8, shown, id) and app.worker_load.state == .ready) return;
+    }
+    app.set_worker_load(id, .loading);
+    const params: wire.SubscribeParams = .{ .session = id, .snapshot = .full };
+    const subscribed = client.subscribe(arena, params) catch |err| {
+        if (err == error.Remote and client.last_error.kind == .not_found) {
+            return app.set_worker_load(id, .missing);
+        }
+        app.set_worker_load(id, .failed);
+        return err;
+    };
+    const snapshot = subscribed.snapshot orelse {
+        app.set_worker_load(id, .failed);
+        return error.NoSnapshot;
+    };
+    if (!std.mem.eql(u8, snapshot.session.id, id)) {
+        app.set_worker_load(id, .failed);
+        return error.BadMessage;
+    }
+    try app.worker_timeline.load(arena, snapshot);
+    app.worker_view.reset();
+    app.set_worker_load(id, .ready);
+}
+
+/// An event of the worker on screen goes into its own timeline. A gap reads it again.
+fn apply_worker(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
+    if (event.type == .resync) {
+        app.worker_load.state = .loading;
+        if (app.intent == .none and app.active_worker_tab() != null) app.intent = .worker_read;
+        return .applied;
+    }
+    if (event.seq) |seq| if (seq <= app.worker_timeline.last_seq) return .ignored;
+    return app.worker_timeline.apply(scratch, event);
 }
 
 /// After a gap, a missing pending ID is not proof of either delivery or withdrawal.
@@ -456,9 +511,13 @@ fn perform_intent(
             const tab = app.active_worker_tab() orelse return;
             const worker = app.workers.opened[tab];
             const id = app.worker_tab_id(tab);
+            try leave_worker(app, client, arena, id);
             const read = client.call(arena, .@"session/read", .{ .session = id }) catch |err| {
                 // A roster entry can outlive an addressable session.
-                if (err == error.Remote and client.last_error.kind == .not_found) return;
+                if (err == error.Remote and client.last_error.kind == .not_found) {
+                    if (app.worker_loaded() == null) app.set_worker_load(id, .missing);
+                    return;
+                }
                 return err;
             };
             if (!std.mem.eql(u8, read.session.id, id)) return error.BadMessage;
@@ -470,6 +529,7 @@ fn perform_intent(
                     break;
                 }
             }
+            try load_worker(app, client, arena, id);
         },
         .more_sessions => try more_sessions(app, client, arena, project),
         .create => try create(app, client, arena, project),
@@ -1361,19 +1421,24 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     if (!std.mem.eql(u8, event.session, id)) {
         const worker = app.workers.find(event.session) orelse
             return apply_parked(app, scratch, event);
+        const loaded = if (app.worker_loaded()) |shown|
+            std.mem.eql(u8, shown, event.session)
+        else
+            false;
+        const shown: Change = if (loaded) try apply_worker(app, scratch, event) else .ignored;
         switch (event.type) {
             .@"session.updated" => {
                 const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
-                    return .ignored;
-                app.workers.set_name(worker, data.title orelse return .ignored);
+                    return shown;
+                app.workers.set_name(worker, data.title orelse return shown);
             },
             .@"settings.updated" => {
                 const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse
-                    return .ignored;
-                if (!std.mem.eql(u8, data.key, "x-ymir/state")) return .ignored;
+                    return shown;
+                if (!std.mem.eql(u8, data.key, "x-ymir/state")) return shown;
                 app.workers.set_display(worker, data.value);
             },
-            else => return .ignored,
+            else => return shown,
         }
         return .applied;
     }

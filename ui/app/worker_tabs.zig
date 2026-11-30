@@ -48,6 +48,36 @@ pub const State = enum(u8) {
 };
 pub const Error = error{ TooManyWorkers, InvalidWorker };
 
+/// How far the read of a worker's own timeline came.
+pub const Load = enum { loading, ready, failed, missing };
+
+const QUEUED_NOTE = "Queued: at most {d} workers run at once; it starts when one of them ends";
+pub const EMPTY_TEXT_BYTES_MAX = QUEUED_NOTE.len + 16;
+
+/// Why the timeline of the worker on screen has no rows; `state` null: no worker is on screen.
+/// The texts are src/i18n/i18n.odin:800-909 (EN). The wire does not give the held slots
+/// (held_session, held_extra, held_max): a queued worker names the `workers_max` setting.
+// reference: src/gui/app_workers.odin:339 (worker_empty_text)
+pub fn empty_text(
+    buffer: *[EMPTY_TEXT_BYTES_MAX]u8,
+    state: ?State,
+    load: Load,
+    workers_max: i32,
+) []const u8 {
+    const worker = state orelse return "Transcript unavailable";
+    if (worker == .queued) return std.mem.print(buffer, QUEUED_NOTE, .{workers_max}) catch
+        unreachable;
+    return switch (load) {
+        .loading => "Loading…",
+        .missing => switch (worker) {
+            .running, .sleeping => "Starting… its transcript shows once it writes",
+            .queued, .done, .failed, .cancelled, .died => "Transcript file not found",
+        },
+        .failed => "Transcript could not be read",
+        .ready => "(empty)",
+    };
+}
+
 const TITLE_BYTES_MAX = @import("app.zig").TITLE_BYTES_MAX;
 const DISPLAY_BYTES_MAX = 96;
 /// The host's limit of `display_description` (server/src/workers/tools.zig: "≤320 bytes").
@@ -94,7 +124,7 @@ pub const RunId = struct {
     bytes: [ID_MAX]u8 = undefined,
     len: u8,
 
-    fn from(id: []const u8) Error!RunId {
+    pub fn from(id: []const u8) Error!RunId {
         if (id.len == 0 or id.len > ID_MAX) return error.InvalidWorker;
         var result: RunId = .{ .len = @intCast(id.len) };
         @memcpy(result.bytes[0..id.len], id);

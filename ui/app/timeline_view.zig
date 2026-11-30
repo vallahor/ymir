@@ -1803,6 +1803,8 @@ pub const DrawOptions = struct {
     stopping: bool = false,
     /// The project folder: the turn cards show paths relative to it.
     root: []const u8 = "",
+    /// The text of a timeline with no rows; null: the prompt hint; "": none.
+    empty: ?[]const u8 = null,
 };
 
 const Band = struct {
@@ -1948,14 +1950,15 @@ fn vertical_gap(ctx: *Context, src: std.lang.SourceLocation, index: u32, height:
     ymui.box_end(ctx);
 }
 
-fn empty_hint(ctx: *Context, open: bool, height: f32) Error!void {
+fn empty_hint(ctx: *Context, open: bool, height: f32, text: ?[]const u8) Error!void {
     const cells = ctx.metrics.unit == .cell;
+    if (text) |shown| if (shown.len == 0) return;
     if (!cells) {
         const gap = @min(2 * ctx.metrics.line, @max(0, height - ctx.metrics.line));
         _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = gap } });
         ymui.box_end(ctx);
     }
-    const hint = if (cells and !open)
+    const hint = text orelse if (cells and !open)
         "Open a session, or press n for a new one"
     else
         "Send a prompt to start";
@@ -2044,7 +2047,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .height = .{ .fixed = height },
             .direction = .column,
         });
-        try empty_hint(ctx, options.open, height);
+        try empty_hint(ctx, options.open, height, options.empty);
         ymui.box_end(ctx);
         return;
     }
