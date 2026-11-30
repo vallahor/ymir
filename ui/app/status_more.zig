@@ -17,7 +17,7 @@ viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 plugins_open: bool = false,
 requested: bool = false,
 
-pub const Action = enum { none, opened, closed, skills, subscription, trust };
+pub const Action = enum { none, opened, closed, skills, subscription, trust, compact };
 pub const Choice = union(enum) { skill: skills_menu.Choice, subscription };
 pub const Skills = enum { loading, empty, ready };
 

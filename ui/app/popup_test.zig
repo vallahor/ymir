@@ -569,6 +569,100 @@ test "model picker receiver: anchor, bands, and live choices" {
     try testing.expect(!app.palette.shown);
 }
 
+// no reference test: the reference reads its models in process and has no host to lose
+// (`git grep -n model_loading a0301b53d -- src/gui`); the user's trial saw "Loading models…"
+// forever with an incompatible host.
+test "model picker: a host that serves no models says why instead of loading" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.host_status.state = .incompatible;
+    app.take_setting(.{ .key = "model", .value = .null });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    const recorded = screen.t.recorded();
+    try testing.expect(std.mem.find(u8, recorded, "Loading models") == null);
+    // The strip above the composer and the picker's list both say it.
+    const why = "\"The session host uses an incompatible wire protocol\"";
+    try testing.expectEqual(2, std.mem.count(u8, recorded, why));
+}
+
+/// The app at 1400x900 with no model chosen and the model picker opened from its chip.
+fn open_model_picker(screen: *Screen) !void {
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    errdefer screen.deinit();
+    screen.app.take_setting(.{ .key = "model", .value = .null });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expect(screen.app.palette.shown);
+    try testing.expect(screen.ctx.find_tag("palette") != null);
+}
+
+// reference: src/gui/app_header.odin:605 (menu_frame: a press outside the card and its chip
+// closes the menu)
+test "model picker: a press outside the card and the chip closes it" {
+    var screen: Screen = .{};
+    try open_model_picker(&screen);
+    defer screen.deinit();
+    try screen.t.click(.{ .x = 700, .y = 200 });
+    try screen.settle();
+    try testing.expect(!screen.app.palette.shown);
+    try testing.expect(screen.ctx.find_tag("palette") == null);
+}
+
+// reference: src/gui/app_header.odin:154 (draw_header_menu: Escape closes the menu)
+test "model picker: Escape closes it" {
+    var screen: Screen = .{};
+    try open_model_picker(&screen);
+    defer screen.deinit();
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!screen.app.palette.shown);
+    try testing.expect(screen.ctx.find_tag("palette") == null);
+}
+
+// reference: src/gui/app_header.odin:104 (header_action: its own chip again closes the menu)
+test "model picker: its chip again closes it" {
+    var screen: Screen = .{};
+    try open_model_picker(&screen);
+    defer screen.deinit();
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expect(!screen.app.palette.shown);
+    try testing.expect(screen.ctx.find_tag("palette") == null);
+}
+
+// reference: src/gui/app_header.odin:231-238 (draw_model_menu sizes the card from the models
+// of each frame, at most MODEL_ROWS rows of MODEL_ROW_H)
+test "model picker: models that come after it opens fill its list" {
+    var screen: Screen = .{};
+    try open_model_picker(&screen);
+    defer screen.deinit();
+    const app = &screen.app;
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Loading models") != null);
+    try app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "anthropic", .id = "claude-a", .name = "Model A" },
+        .{ .provider = "anthropic", .id = "claude-b", .name = "Model B" },
+        .{ .provider = "anthropic", .id = "claude-c", .name = "Model C" },
+        .{ .provider = "anthropic", .id = "claude-d", .name = "Model D" },
+        .{ .provider = "anthropic", .id = "claude-e", .name = "Model E" },
+        .{ .provider = "anthropic", .id = "claude-f", .name = "Model F" },
+    } }, &.{});
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    const list = try picker_box(&screen, "model_list");
+    // Six rows of 32 and one provider heading of 24.
+    try testing.expectEqual(6 * 32 + 24, list.height);
+    inline for (.{ "A", "B", "C", "D", "E", "F" }) |letter| {
+        const name = "\"Model " ++ letter ++ "\"";
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), name) != null);
+    }
+}
+
 fn picker_box(screen: *const Screen, tag: []const u8) !ymui.metrics.Rect {
     const id = screen.ctx.find_tag(tag) orelse return error.PickerTagMissing;
     return screen.ctx.box_of(id) orelse error.PickerBoxMissing;
@@ -1353,7 +1447,7 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     const tags = [_][]const u8{ "timeline", "status", "status_more", "prompt" };
     var centers: [tags.len]ymui.metrics.Point = undefined;
     for (tags, &centers) |tag, *center| center.* = try Testing.center_of(screen.ctx, tag);
-    for ([_][]const u8{ "10/100", "↑30", "↓20", "$1.00", "Skills (1)", "wk", "42%" }) |field| {
+    for ([_][]const u8{ "10%", "↑30", "↓20", "$1.00", "Skills (1)", "wk", "42%" }) |field| {
         try testing.expect(std.mem.find(u8, screen.t.recorded(), field) != null);
     }
     try screen.t.press_key(.escape, .{});
@@ -1501,7 +1595,7 @@ fn more_pixels(scale: f32, theme: ymui.themes.ThemeId) !void {
     try screen.t.press_key(.escape, .{});
     try screen.settle();
     // The test font advance is fixed, even when icon and spacing metrics double.
-    screen.t.frame_metrics.size.width = 560;
+    screen.t.frame_metrics.size.width = 500;
     screen.app.status.no_key = true;
     screen.app.status.context_tokens = 123456;
     screen.app.status.context_window = 200000;
@@ -1549,7 +1643,8 @@ fn more_composition(width: f32, density: f32) !void {
         const bytes = frame.bytes(cmd.kind.text.text);
         if (std.mem.eql(u8, bytes, "⋯")) continue;
         if (fields == 0) {
-            try testing.expectEqual(row.x, cmd.box.x);
+            // The context ring (13 px) and its 5 px gap come before the first text.
+            try testing.expectEqual(row.x + 18, cmd.box.x);
             const timeline = ctx.box_of(ctx.find_tag("timeline").?).?;
             const end = timeline.y + timeline.height;
             // The recorder supplies centered font boxes; a fractional line must not become
@@ -1837,6 +1932,72 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     const default_model = "\"default ▾\"";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), default_model) != null);
     try testing.expect(screen.ctx.find_tag("status_no_key") == null);
+}
+
+/// The usage of one weekly window at 97 %, read 13 s ago, that resets in 1d 7h.
+fn usage_at_97(screen: *Screen) !void {
+    const usage = &screen.app.status.usage;
+    const clock: @import("ProviderUsage.zig").Clock = .{
+        .elapsed_ms = 0,
+        .unix_ms = 1_795_435_213_000,
+    };
+    const reply =
+        \\{"jsonrpc":"2.0","id":2,"result":{"value":{"version":1,"state":"fresh",
+        \\"provider":"anthropic","updated_at_ms":1795435200000,"windows":[{"kind":"quota",
+        \\"label":"wk","used_fraction":0.97,"resets_at_ms":1795546813000,"period_ms":604800000}]}}}
+    ;
+    var request: ymir_client.provider_usage.Request = .{};
+    usage.connected(true);
+    usage.sent(clock);
+    request.begin(2);
+    try testing.expect(request.receive(2, screen.arena.allocator(), reply));
+    _ = usage.advance(&request, clock, true);
+    try testing.expect(usage.snapshot != null);
+}
+
+// reference: src/gui/app_statusrow.odin:209 (no windows: the usage part draws nothing) and
+// :213-216 (pen_meter per window: "wk", the bar, "97%")
+test "usage chip: the window's label, bar and percent; nothing without windows" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    screen.app.status.usage.connected(true);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("provider_usage") == null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Usage\"") == null);
+    try usage_at_97(&screen);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("usage_meter") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"wk\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"97%\"") != null);
+}
+
+// reference: src/gui/app_usage.odin:413-516 (draw_usage_popup: 280 px wide, 6 px above the
+// chip, its x clamped into the status row; head "%s usage" and "updated %s ago"; per window its
+// name, "%.0f%% used", the bar, the pace and "resets in %s"); strings: src/i18n/i18n.odin:1220,
+// 1228, 1230, 1238, 1239, 1240
+test "usage popup: anchored above its chip with the reference rows" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    try usage_at_97(&screen);
+    try screen.settle();
+    try screen.t.move_to(screen.ctx, "provider_usage");
+    try screen.settle();
+    const chip = try picker_box(&screen, "provider_usage");
+    const card = try picker_box(&screen, "provider_usage_popover");
+    const row = screen.ctx.box_of(screen.app.status.row_id) orelse return error.NoStatusRow;
+    try testing.expectEqual(280, card.width);
+    try testing.expectEqual(chip.y - 6, card.y + card.height);
+    const x = std.math.clamp(chip.x - 12, row.x, @max(row.x + row.width - card.width, row.x));
+    try testing.expectEqual(x, card.x);
+    const recorded = screen.t.recorded();
+    inline for (.{
+        "\"Claude usage\"", "\"updated 13 s ago\"", "\"Weekly limit\"",
+        "\"97% used\"",     "\"Ahead of pace\"",    "\"resets in 1d 7h\"",
+    }) |expected| {
+        try testing.expect(std.mem.find(u8, recorded, expected) != null);
+    }
 }
 
 test "direct ChatGPT usage: do not send quota reads or publish a previous reply" {

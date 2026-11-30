@@ -1143,6 +1143,7 @@ pub const App = struct {
         if (worker_view or card_row != null or grammars_shown or app.palette.shown) {
             if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
+            if (app.palette.shown) app.model_picker_dismiss(ctx);
         } else if (app.status.more.card != .none) {
             app.more_input(ctx);
         } else if (app.skills.shown) {
@@ -1229,6 +1230,7 @@ pub const App = struct {
             .grammars
         else
             .none;
+        app.palette.host = app.host_status.state;
         // The popups that float above the composer leave it the keys.
         const footer_menu = popup == .palette and app.palette.from_footer;
         const above = footer_menu or popup == .menu or popup == .mention or popup == .skills or
@@ -1260,7 +1262,8 @@ pub const App = struct {
             @floatFromInt(@intFromBool(cell_tab));
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
         const pane_height = @max(0, cards_height - tab_height);
-        const available = @max(0, pane_height - bottom);
+        // The host strip sits above the composer: the timeline gives up its height.
+        const available = @max(0, pane_height - bottom - app.host_status.height(ctx));
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
         // In the window the notice is one line above the status row.
@@ -1483,7 +1486,7 @@ pub const App = struct {
             .closed => app.skills.close(),
             .subscription => app.open_subscription_settings(ctx),
             .none => {},
-            .opened, .trust => unreachable,
+            .opened, .trust, .compact => unreachable,
         }
     }
 
@@ -1516,6 +1519,26 @@ pub const App = struct {
             if (sub) |box| if (box.contains(mouse.position)) continue;
             ctx.drop_presses(@src());
             app.skills.close();
+            ctx.refresh(@src());
+            return;
+        }
+    }
+
+    /// A press outside the model picker's card closes it, and nothing under it takes the
+    /// press. A press on the model chip also closes it, so the chip does not open it again.
+    fn model_picker_dismiss(app: *App, ctx: *Context) void {
+        if (ctx.metrics.unit != .pixel or app.popup_style != .modal) return;
+        if (!app.palette.shown or app.palette.level != .models) return;
+        const card = ctx.box_of(app.palette.model_card) orelse return;
+        for (ctx.frame_events()) |event| {
+            if (event.handled) continue;
+            const mouse = switch (event.data) {
+                .mouse => |mouse| mouse,
+                else => continue,
+            };
+            if (mouse.action != .press or card.contains(mouse.position)) continue;
+            ctx.drop_presses(@src());
+            app.palette.close();
             ctx.refresh(@src());
             return;
         }
@@ -1931,6 +1954,7 @@ pub const App = struct {
             .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
             .subscription => unreachable,
+            .compact => app.compact_now(),
             .trust => {
                 // Hidden until the agent reports the trust again: one click, one command.
                 app.status.untrusted = false;
@@ -2312,14 +2336,17 @@ pub const App = struct {
             .copy_session_path => if (app.session_path_len > 0) {
                 try ctx.copy(app.session_path[0..app.session_path_len]);
             },
-            .compact => {
-                if (app.turn_running() or app.command_running()) {
-                    app.composer.set_notice(.info, "Wait for the current turn to finish", .{});
-                } else if (app.current() != null) app.ask(.compact);
-            },
+            .compact => app.compact_now(),
             // The navigation opens its own levels; the top rows are the menu's.
             .settings, .themes, .open, .builtin, .insert, .grammars, .models => {},
         }
+    }
+
+    /// The palette's Compact and the context popover's: one compaction, after the turn.
+    fn compact_now(app: *App) void {
+        if (app.turn_running() or app.command_running()) {
+            app.composer.set_notice(.info, "Wait for the current turn to finish", .{});
+        } else if (app.current() != null) app.ask(.compact);
     }
 
     fn toggle_changes(app: *App, ctx: *Context) void {

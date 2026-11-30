@@ -110,9 +110,25 @@ test "status cost: switching sessions clears the price and ignores late updates"
 const FormatScreen = struct {
     status: Status = .{},
     format: []const u8,
+    running: bool = false,
+    action: Status.Action = .none,
+    /// Room above the row, for a card that opens upward.
+    top: f32 = 0,
 
     pub fn run(screen: *FormatScreen, ctx: *ymui.Context) @import("usage_view.zig").Error!void {
-        _ = try screen.status.draw_format(ctx, false, null, 600, .empty, screen.format);
+        _ = try ymui.column_begin(ctx, @src(), .{});
+        defer ymui.column_end(ctx);
+        _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = screen.top } });
+        ymui.box_end(ctx);
+        const action = try screen.status.draw_format(
+            ctx,
+            screen.running,
+            null,
+            600,
+            .empty,
+            screen.format,
+        );
+        if (action != .none) screen.action = action;
     }
 };
 
@@ -148,6 +164,104 @@ test "status format: the GUI row draws an edited prefix and its live cost" {
     try testing.expect(ctx.find_tag("status_more") != null);
 }
 
+// reference: src/gui/app_ctxmeter.odin:37-44 (pen_ring: a 13 px ring, its text 5 px after it,
+// dim under 70 %, warn under 90 %, danger above) and src/gui/app_statusrow.odin:178-179 (the
+// {ctx} field). The text is the percent only (user request #8394); the counts go to the popover.
+test "status ctx: the GUI row draws the ring and the percent only" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    for ([_][]const u8{ "", "{ctx} {cost}" }) |format| {
+        var screen: FormatScreen = .{ .format = format };
+        screen.status.set_stats(.{ .context_window = 100, .context_tokens = 42 });
+        const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        const percent = try label_box(&frame, "42%");
+        try testing.expectError(error.MissingLabel, label_box(&frame, "◔ 42% · 42/100"));
+        const ring_id = ctx.find_tag("status_ctx_ring") orelse return error.MissingRegion;
+        const ring = ctx.box_of(ring_id) orelse return error.MissingBox;
+        try testing.expectEqual(13, ring.width);
+        try testing.expectEqual(ring.x + 13 + 5, percent.x);
+        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=muted \"42%\"") != null);
+        screen.status.set_stats(.{ .context_window = 100, .context_tokens = 80 });
+        _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=warning \"80%\"") != null);
+        screen.status.set_stats(.{ .context_window = 100, .context_tokens = 95 });
+        _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=danger \"95%\"") != null);
+    }
+}
+
+// reference: src/gui/app_ctxmeter.odin:46-104 (draw_ctx_popup: 240 px wide, 4 px above the row,
+// rows Context, Tokens in, Tokens out, Cache read / write, Cost, then Compact; Compact waits for
+// the run) and src/gui/app_statusrow.odin:180-185 (a click on the meter toggles it); strings:
+// src/i18n/i18n.odin:1251-1257
+test "status ctx: a click on the ring opens the popover with the counts and Compact" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    var screen: FormatScreen = .{ .format = "", .running = true, .top = 300 };
+    screen.status.set_stats(.{
+        .context_window = 200_000,
+        .context_tokens = 84_000,
+        .input = 678,
+        .output = 1500,
+        .cache_read = 2000,
+        .cost = 1.37,
+    });
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("status_ctx_popover") == null);
+    try renderer.click_tag(ctx, "status_ctx");
+    _ = try renderer.settle(ctx, &screen);
+    const card_id = ctx.find_tag("status_ctx_popover") orelse return error.MissingRegion;
+    const card = ctx.box_of(card_id) orelse return error.MissingBox;
+    const row = ctx.box_of(screen.status.row_id) orelse return error.MissingBox;
+    try testing.expectEqual(240, card.width);
+    try testing.expectEqual(row.y - 4, card.y + card.height);
+    const texts = [_][]const u8{
+        "\"Context\"",
+        "\"42% · 84k/200k\"",
+        "\"Tokens in\"",
+        "\"678\"",
+        "\"Tokens out\"",
+        "\"1.5k\"",
+        "\"Cost\"",
+        "\"$1.37\"",
+        "\"Cache read / write\"",
+        "\"2k / 0\"",
+        "\"Compact\"",
+    };
+    for (texts) |text| {
+        if (std.mem.find(u8, renderer.recorded(), text) != null) continue;
+        std.debug.print("missing {s} in\n{s}\n", .{ text, renderer.recorded() });
+        return error.MissingText;
+    }
+    // While the run goes on, Compact does nothing.
+    try renderer.click_tag(ctx, "status_ctx_compact");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expectEqual(.none, screen.action);
+    screen.running = false;
+    try renderer.click_tag(ctx, "status_ctx_compact");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expectEqual(.compact, screen.action);
+    try testing.expect(ctx.find_tag("status_ctx_popover") == null);
+    // A second click on the ring closes it again.
+    try renderer.click_tag(ctx, "status_ctx");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("status_ctx_popover") != null);
+    try renderer.click_tag(ctx, "status_ctx");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("status_ctx_popover") == null);
+    // A press outside the ring and the card closes it.
+    try renderer.click_tag(ctx, "status_ctx");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("status_ctx_popover") != null);
+    try renderer.click_tag(ctx, "status_more");
+    _ = try renderer.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("status_ctx_popover") == null);
+}
+
 test "status format: the live fields use the configured order" {
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -172,7 +286,7 @@ test "status format: the live fields use the configured order" {
     const usage = try label_box(&frame, "9%");
     const cost = try label_box(&frame, "$1.25");
     const totals = try label_box(&frame, "↑32 ↓16");
-    const context = try label_box(&frame, "◔ 42% · 42/100");
+    const context = try label_box(&frame, "42%");
     const more_id = ctx.find_tag("status_more") orelse return error.MissingRegion;
     const more = ctx.box_of(more_id) orelse return error.MissingBox;
     try testing.expect(usage.x + usage.width < cost.x);
