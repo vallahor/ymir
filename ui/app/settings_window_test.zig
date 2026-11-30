@@ -826,6 +826,7 @@ test "settings window: Restore defaults asks first and lists the changed setting
     try testing.expect(!screen.has("restore_ok"));
 }
 
+// reference: src/gui/app_settings_nav.odin:436 (settings_confirm before Restore defaults).
 test "settings window: Models lists the session's models; picks and resets write at once" {
     var s: Screen = undefined;
     try s.init();

@@ -44,6 +44,7 @@ const Screen = struct {
     }
 };
 
+// reference: src/gui/app_queue.odin:937 (refresh_title: "ymir — " and the project base name).
 test "session breadcrumb title: an explicit name takes priority over the first loaded prompt" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
