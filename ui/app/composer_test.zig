@@ -748,6 +748,31 @@ test "app composer: the window's notice sits above the status row, clear of the 
     try testing.expectApproxEqAbs(row.x + row.width, close.x + close.width, 0.01);
 }
 
+fn composer_height(screen: *Screen) !f32 {
+    const id = screen.ctx.find_tag("composer") orelse return error.TagNotFound;
+    const box = screen.ctx.box_of(id) orelse return error.TagNotFound;
+    return box.height;
+}
+
+// reference: src/gui/app_center.odin:343-348 (typing changed the line count after the height was
+// chosen: that frame is not painted and is drawn again at once) and src/gui/main.odin:805-808
+test "app composer: the frame that types new lines already has their height" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1000, .height = 900 }, 1));
+    defer screen.deinit();
+    const t = &screen.t;
+    const before = try composer_height(&screen);
+    for (0..6) |_| {
+        try t.write_text("line");
+        try t.press_key(.enter, .{ .shift = true });
+    }
+    _ = try ymui.renderer.run_frame(screen.ctx, t, &screen.app);
+    const typed = try composer_height(&screen);
+    try testing.expect(typed > before);
+    try screen.settle();
+    try testing.expectEqual(try composer_height(&screen), typed);
+}
+
 /// Three lines typed with Shift+Enter and Alt+Enter, then a refused send with its reason.
 fn composer_frames(
     frame_metrics: Metrics,

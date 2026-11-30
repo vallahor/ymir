@@ -297,6 +297,9 @@ pub const Context = struct {
     drag: @import("drag.zig").State = .{},
     pointer: Point = .{ .x = -1, .y = -1 },
     pointer_down: bool = false,
+    /// This frame is wrong (a size chosen before its input changed it): `run_frame` builds it
+    /// again at once and does not paint it.
+    redo: bool = false,
     /// The modifier keys of the last key or pointer event: those held now.
     mods: event_file.Modifiers = .none,
     window_focused: bool = true,
@@ -939,6 +942,13 @@ pub const Context = struct {
         if (ctx.refresh_source == null) ctx.refresh_source = src;
     }
 
+    /// This frame is wrong: build it again at once, before it is painted. A second redo in a
+    /// row is a refresh: the next frame fixes it. reference: src/gui/app_center.odin:343-348
+    pub fn redo_frame(ctx: *Context, src: SourceLocation) void {
+        ctx.redo = true;
+        ctx.refresh(src);
+    }
+
     /// Asks for a frame at `time_ms` on the renderer's clock (G5).
     pub fn wake_at(ctx: *Context, time_ms: u64, src: SourceLocation) void {
         ctx.views.wake_at(time_ms, src);
@@ -1052,6 +1062,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.scroll_viewport = null;
     ctx.caret_owner = .none;
     ctx.refresh_source = null;
+    ctx.redo = false;
     ctx.wake_at_ms = null;
     ctx.clay_error = null;
     ctx.clay_error_count = 0;

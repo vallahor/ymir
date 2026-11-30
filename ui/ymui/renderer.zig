@@ -9,6 +9,7 @@ const std = @import("std");
 const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const command = @import("command.zig");
+const event = @import("event.zig");
 
 pub const required = [_][]const u8{
     "metrics",
@@ -86,7 +87,9 @@ pub fn support(comptime R: type) metrics.Support {
 }
 
 /// One frame on `renderer`: its metrics, events and text measure in, `build.run(ctx)` for the
-/// elements, the commands out to `end_frame`.
+/// elements, the commands out to `end_frame`. A build that knows its frame is wrong
+/// (`Context.redo_frame`) runs again at once with no new input, and only that second build goes
+/// to the renderer: never two redos in a row. reference: src/gui/main.odin:805-808
 pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !command.Frame {
     comptime check(@TypeOf(renderer.*));
     try renderer.begin_frame();
@@ -97,25 +100,36 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
     defer if (memory) {
         ctx.clipboard = previous;
     };
-    try context.begin(ctx, .{
-        .metrics = renderer.metrics(),
-        .events = renderer.events(),
-        .support_hover = comptime support(@TypeOf(renderer.*)).hover,
-        .measure = .of(renderer),
-        .now_ms = if (@hasDecl(@TypeOf(renderer.*), "now_ms")) renderer.now_ms() else 0,
-    });
-    const observed = @hasDecl(@TypeOf(renderer.*), "zone_start");
-    const start = if (observed) renderer.zone_start() else {};
-    build.run(ctx) catch |err| {
-        context.cancel(ctx);
-        return err;
-    };
-    if (observed) renderer.zone_end(.app, start);
-    const frame = try context.end_observed(ctx, if (observed) renderer else {});
-    if (frame.extras.clipboard) |span| renderer.clipboard_set(frame.bytes(span));
-    if (frame.extras.title) |span| renderer.title_set(frame.bytes(span));
-    try renderer.end_frame(&frame);
-    return frame;
+    const no_input: event.EventList = .empty;
+    var events = renderer.events();
+    const passes_max = 2;
+    for (0..passes_max) |pass| {
+        try context.begin(ctx, .{
+            .metrics = renderer.metrics(),
+            .events = events,
+            .support_hover = comptime support(@TypeOf(renderer.*)).hover,
+            .measure = .of(renderer),
+            .now_ms = if (@hasDecl(@TypeOf(renderer.*), "now_ms")) renderer.now_ms() else 0,
+        });
+        const observed = @hasDecl(@TypeOf(renderer.*), "zone_start");
+        const start = if (observed) renderer.zone_start() else {};
+        build.run(ctx) catch |err| {
+            context.cancel(ctx);
+            return err;
+        };
+        if (observed) renderer.zone_end(.app, start);
+        const frame = try context.end_observed(ctx, if (observed) renderer else {});
+        // The first build's copy and title stand: the second one has no input.
+        if (frame.extras.clipboard) |span| renderer.clipboard_set(frame.bytes(span));
+        if (frame.extras.title) |span| renderer.title_set(frame.bytes(span));
+        if (ctx.redo and pass + 1 < passes_max) {
+            events = &no_input;
+            continue;
+        }
+        try renderer.end_frame(&frame);
+        return frame;
+    }
+    unreachable;
 }
 
 pub const ImageFallback = struct {
