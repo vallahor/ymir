@@ -196,7 +196,7 @@ fn first_line(text: []const u8) []const u8 {
 }
 
 /// The rows `recorded_turn_files` takes a patch from.
-fn records_change(row: timeline.RowView) bool {
+pub fn records_change(row: timeline.RowView) bool {
     return switch (row.detail) {
         .tool => |tool| switch (tool.verb) {
             .codemode => (row.state == .completed or row.state == .failed) and row.patch.len != 0,

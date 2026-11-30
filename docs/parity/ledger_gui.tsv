@@ -857,3 +857,8 @@ src/gui/app_layout.odin:1138	image_chips	Draw one chip per attachment and offer 
 src/gui/app_layout.odin:1155	tool_dot	Choose a tool marker color from its status	-	ui/app/timeline_view.zig:3225	partial	G7	Zig colors a status icon and does not distinguish aborted tools in this helper.
 src/gui/app_layout.odin:1165	draw_debug	Draw the debug overlay with tile, frame and item counts	-	-	missing	G7	Renderer counters exist, but no matching F1 overlay was found.
 src/gui/app_layout.odin:1178	frames_text	Format frame and wakeup counts by redraw reason	-	-	missing	G7	No matching breakdown by redraw reason was found.
+src/gui/app_turn_card.odin:43	card_data	Build the changed files of a turn from its recorded patches	-	ui/app/turn_card.zig:70	done	G0	Derived on the client: the wire has no changes item.
+src/gui/app_turn_card.odin:58	card_state	Read the fold of a card or a folder row	-	ui/app/timeline_view.zig:326	done	G0	
+src/gui/app_turn_card.odin:64	card_toggle	Toggle the fold of a card or a folder row	-	ui/app/timeline_view.zig:330	done	G0	
+src/gui/app_turn_card.odin:71	layout_card	Lay out the card: head with N changed files +A -D and Open diff, then the tree	card_title_one card_title open_diff	ui/app/timeline_view.zig:3312	partial	G0	Open diff opens the turn; a file row does not focus its file. No count tooltip.
+src/gui/app_turn_card.odin:135	card_shown	Close the card when it has more than 6 top rows	-	ui/app/turn_card.zig:136	done	G0	
