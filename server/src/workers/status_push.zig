@@ -397,7 +397,10 @@ test "status push: a long running call shows its tool, its time and its last che
     run.long_check = .waiting;
     run.long_wait = .slot;
     try testing.expectEqualStrings("running · long running · bash (zig build test) · " ++
-        "7 min · waits for slot", (try child_status(arena, &run, null, 0, now)).text);
+        "7 min · waits for build slot", (try child_status(arena, &run, null, 0, now)).text);
+    run.long_wait = .disk;
+    try testing.expectEqualStrings("running · long running · bash (zig build test) · " ++
+        "7 min · waits for disk", (try child_status(arena, &run, null, 0, now)).text);
     run.long_check = .no_progress;
     run.long_progress_ms = (14 * 60 + 5) * MS_PER_MIN;
     const quiet = try child_status(arena, &run, null, 0, now);

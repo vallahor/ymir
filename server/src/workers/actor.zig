@@ -2172,6 +2172,32 @@ test "workers actor: a long call that names a wait is waiting, never told" {
 
 // no reference test: approved difference,
 // docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers actor: a live disk wait never fires the notice; its end re-arms it" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try long_run(&f, "yw_disk");
+    const activity: Activity = .{
+        .run = w,
+        .tool = true,
+        .name = "bash",
+        .call = "zig build test",
+        .wait = .disk,
+    };
+    try f.send(.{ .activity = activity });
+    try testing.expectEqual(0, try long_checks_until(&f, w, f.now_ms + 3 * LONG_QUIET_MS, 0));
+    try testing.expectEqual(run_module.LongCheck.waiting, f.actor.get(w).long_check);
+    try testing.expectEqual(run_module.LongWait.disk, f.actor.get(w).long_wait);
+    // Other output ends the wait: the same call with no progress is told once.
+    var cleared = activity;
+    cleared.wait = .none;
+    try f.send(.{ .activity = cleared });
+    try testing.expect(f.actor.get(w).long_running);
+    try testing.expectEqual(1, try long_checks_until(&f, w, f.now_ms + 3 * LONG_QUIET_MS, 0));
+    try testing.expectEqual(run_module.LongCheck.no_progress, f.actor.get(w).long_check);
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
 test "workers actor: a long call with no progress is told once, with the evidence" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();

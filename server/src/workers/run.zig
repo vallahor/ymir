@@ -519,7 +519,24 @@ pub const Activity = enum {
 pub const LongCheck = enum { none, progress, waiting, no_progress };
 
 /// What a long tool call says it waits for; none: it says nothing.
-pub const LongWait = enum { none, slot, disk, lock, worker };
+pub const LongWait = enum {
+    none,
+    slot,
+    disk,
+    lock,
+    worker,
+
+    /// The reason as a command names it (`ymir-wait: <reason>`) and as the status shows it.
+    pub fn reason(wait: LongWait) []const u8 {
+        return switch (wait) {
+            .none => "nothing",
+            .slot => "build slot",
+            .disk => "disk",
+            .lock => "lock",
+            .worker => "worker",
+        };
+    }
+};
 
 pub const Drift = enum {
     none,

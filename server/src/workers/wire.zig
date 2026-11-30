@@ -85,6 +85,26 @@ pub fn write_tool(out: *std.Io.Writer, tool: Tool) std.Io.Writer.Error!void {
     try out.writeAll("}\n");
 }
 
+/// The line head with which a command names what it waits for, on stderr:
+/// `ymir-wait: <reason>`; the reasons are `LongWait.reason`.
+pub const WAIT_LINE_HEAD = "ymir-wait: ";
+const WAIT_REASONS = std.StaticStringMap(run_module.LongWait).initComptime(.{
+    .{ run_module.LongWait.slot.reason(), .slot },
+    .{ run_module.LongWait.disk.reason(), .disk },
+    .{ run_module.LongWait.lock.reason(), .lock },
+});
+
+/// The wait that a command names: the last line of its output so far is
+/// `ymir-wait: <reason>` with a known reason. Other output after that line clears the wait.
+pub fn output_wait(output: []const u8) run_module.LongWait {
+    var body = output;
+    if (std.mem.endsWith(u8, body, "\n")) body = body[0 .. body.len - 1];
+    if (std.mem.endsWith(u8, body, "\r")) body = body[0 .. body.len - 1];
+    const start = if (std.mem.findScalarLast(u8, body, '\n')) |end| end + 1 else 0;
+    const reason = std.mem.cutPrefix(u8, body[start..], WAIT_LINE_HEAD) orelse return .none;
+    return WAIT_REASONS.get(reason) orelse .none;
+}
+
 /// The head of `text` up to its first line end, at most `TOOL_CALL_BYTES_MAX` bytes, cut at a
 /// character boundary.
 pub fn short_call(text: []const u8) []const u8 {
@@ -528,4 +548,40 @@ test "workers wire: a tool snapshot carries the call, its output bytes and its w
     try testing.expectEqualStrings("zig build test", sink.calls[0..sink.calls_len]);
     try testing.expectEqual(4096, sink.bytes);
     try testing.expectEqual(run_module.LongWait.slot, sink.wait);
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers wire: a command that prints a build slot wait line waits for a build slot" {
+    try testing.expectEqual(run_module.LongWait.slot, output_wait("ymir-wait: build slot\n"));
+    try testing.expectEqual(
+        run_module.LongWait.slot,
+        output_wait("compile\nymir-wait: disk\nymir-wait: build slot\r\n"),
+    );
+    // Other output after the line clears the wait, also a partial line.
+    try testing.expectEqual(
+        run_module.LongWait.none,
+        output_wait("ymir-wait: build slot\nzb-slot: slot taken after 65 s\n"),
+    );
+    try testing.expectEqual(run_module.LongWait.none, output_wait("ymir-wait: build slot\nBuild"));
+    try testing.expectEqual(run_module.LongWait.none, output_wait("ymir-wait: build slot\n\n"));
+    // Only a known reason at the head of a line names a wait.
+    try testing.expectEqual(run_module.LongWait.none, output_wait("ymir-wait: coffee\n"));
+    try testing.expectEqual(run_module.LongWait.none, output_wait("x ymir-wait: build slot\n"));
+    try testing.expectEqual(run_module.LongWait.none, output_wait(""));
+}
+
+// no reference test: approved difference,
+// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+test "workers wire: a command that prints a disk wait line waits for disk" {
+    try testing.expectEqual(run_module.LongWait.disk, output_wait("ymir-wait: disk\n"));
+    const after_slot = "ymir-wait: build slot\nymir-wait: disk";
+    try testing.expectEqual(run_module.LongWait.disk, output_wait(after_slot));
+    try testing.expectEqual(run_module.LongWait.none, output_wait("ymir-wait: disk\nok\n"));
+    // Each named reason reads back as its wait.
+    for ([_]run_module.LongWait{ .slot, .disk, .lock }) |wait| {
+        var buffer: [64]u8 = undefined;
+        const line = try std.mem.print(&buffer, WAIT_LINE_HEAD ++ "{s}\n", .{wait.reason()});
+        try testing.expectEqual(wait, output_wait(line));
+    }
 }

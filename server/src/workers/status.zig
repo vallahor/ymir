@@ -215,7 +215,7 @@ pub fn write_long_check(w: *std.Io.Writer, run: *const Run) std.Io.Writer.Error!
     switch (run.long_check) {
         .none => try w.writeAll("not checked yet"),
         .progress => try w.writeAll("progress"),
-        .waiting => try w.print("waits for {t}", .{run.long_wait}),
+        .waiting => try w.print("waits for {s}", .{run.long_wait.reason()}),
         .no_progress => {
             const seconds = @divFloor(run.long_progress_ms, std.time.ms_per_s);
             // Unsigned, so that the clock time prints with no sign.
