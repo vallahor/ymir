@@ -229,6 +229,11 @@ coordinator: ?*@import("../workers/tools.zig") = null,
 /// The process loop gates automatic turns while it owns a saved wait.
 holds_mail_wait: bool = false,
 mail_wait_cancelled: bool = false,
+/// Main's mail waits unread for the user from the open: a user's prompt, Continue or a
+/// continuation's grant ends the hold.
+mail_hold: bool = false,
+/// The held count the app heard last (`inbox.updated`).
+mail_held: u32 = 0,
 continuation: Continuation = .{},
 /// The agent's totals at the last usage report.
 calls_seen: agent_module.Stats = .{},
@@ -366,6 +371,14 @@ const SKILL_OFF_COMMAND = "/ymir-skill-off ";
 /// `/ymir-trust` as a whole `turn/start` text: the user trusts the session's working tree
 /// (settings/trust.zig). No turn and no user item; the reply has item "".
 const TRUST_COMMAND = "/ymir-trust";
+/// The app's Continue: the held mail starts its turn, as the mail watch would have.
+const CONTINUE_COMMAND = "/ymir-continue";
+/// The app's Compress (`/ymir-vault fold`: an app before 11/13): the fold now when idle,
+/// else before the next request.
+const COMPACT_COMMAND = "/compact";
+const FOLD_COMMAND = "/ymir-vault fold";
+/// The app's tooltip names this many held messages.
+const HELD_NAMED_MAX: u32 = 8;
 /// `/reload_settings` as a whole `turn/start` text, idle only: the settings files and
 /// checks.json are read again, as `x-ymir/settings/reload` does. No turn and no user item.
 const RELOAD_COMMAND = "/reload_settings";
@@ -824,6 +837,7 @@ pub fn open(
     runner.home = try gpa.dupe(u8, options.home);
     errdefer gpa.free(runner.home);
     runner.backend = try runner.settle_backend(options.backend);
+    runner.mail_hold = !options.worker;
     if (runner.backend == .ymir and !options.worker) {
         runner.saved_usage = MessageLog.restore_usage(gpa, runner.writer.db) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1387,7 +1401,17 @@ fn oracle_answer(runner: *Runner) !void {
 /// while an oracle cycle is open (an ask or a handler row), the calls wait for its end:
 /// the oracle check ends it first. A failed read changes nothing.
 pub fn mail_watch(runner: *Runner) !void {
-    if (runner.oracle_source.len > 0 or runner.busy() or runner.oracle_open) return;
+    if (runner.oracle_source.len > 0) return;
+    if (runner.mail_hold) {
+        const held_ms = runner.clock.wall_ms();
+        const recent = held_ms - runner.mail_checked_ms < ORACLE_CHECK_MS;
+        if (runner.mail_checked_ms != 0 and recent) return;
+        runner.mail_checked_ms = held_ms;
+        return runner.held_tell();
+    }
+    // Released: the app hides Continue.
+    if (runner.mail_held != 0) try runner.held_tell();
+    if (runner.busy() or runner.oracle_open) return;
     if (runner.user_command != null) return;
     if (runner.oracle_cycle.asked_ms != 0) return;
     const now = runner.clock.wall_ms();
@@ -1418,6 +1442,93 @@ pub fn mail_watch(runner: *Runner) !void {
     defer arena_state.deinit();
     const text = try NoteSources.mail_delivery(arena_state.allocator(), runner.io, mails);
     try runner.begin_mail_turn(text);
+}
+
+/// The user acts (a prompt, Continue, a continuation's grant): held mail goes with it, and
+/// later mail starts turns again. The next watch runs at once.
+fn mail_release(runner: *Runner) void {
+    if (!runner.mail_hold) return;
+    runner.mail_hold = false;
+    runner.mail_checked_ms = 0;
+}
+
+/// Main's held mail as the app's inbox: the unread count, and one entry per line of
+/// `who: kind` for the first `HELD_NAMED_MAX` rows (then `… N more`). Released: zero. Told
+/// only when the count changes. A failed read changes nothing.
+fn held_tell(runner: *Runner) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var lines: std.Io.Writer.Allocating = .init(arena);
+    var count: u32 = 0;
+    if (runner.mail_hold) {
+        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        const recipient = recipient_of(&recipient_buffer, runner.session_id);
+        const db = runner.project_db;
+        const heads = worker_db.mail_unread_heads(db, arena, recipient, HELD_NAMED_MAX) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return,
+            };
+        count = worker_db.mail_unread(db, recipient) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        for (heads, 0..) |*mail, index| {
+            const separator: []const u8 = if (index > 0) "\n" else "";
+            lines.writer.print("{s}{s}: {s}", .{
+                separator, who_name(mail.sender), held_kind(mail),
+            }) catch return error.OutOfMemory;
+        }
+        if (count > HELD_NAMED_MAX) lines.writer.print(
+            "\n… {d} more",
+            .{count - HELD_NAMED_MAX},
+        ) catch return error.OutOfMemory;
+    }
+    if (count == runner.mail_held) return;
+    runner.mail_held = count;
+    var entries: std.ArrayList(protocol.MailEntry) = .empty;
+    if (count > 0) {
+        var time_buffer: [24]u8 = undefined;
+        const at = runner.now_text(&time_buffer);
+        var split = std.mem.splitScalar(u8, lines.written(), '\n');
+        while (split.next()) |line| {
+            try entries.append(arena, .{
+                .id = try arena.print("held-{d}", .{entries.items.len + 1}),
+                .from = "",
+                .text = std.mem.trimEnd(u8, line, "\r"),
+                .at = at,
+            });
+        }
+    }
+    _ = try runner.publish(
+        .@"inbox.updated",
+        runner.turn_or_null(),
+        null,
+        null,
+        protocol.InboxUpdatedData{ .count = count, .items = entries.items },
+        null,
+    );
+}
+
+/// Who a mail is from, read: "everyone" for `*`, "supervisor" for `supervisor` and the
+/// `sup:<session>` ids.
+fn who_name(sender: []const u8) []const u8 {
+    if (std.mem.eql(u8, sender, "*")) return "everyone";
+    if (std.mem.eql(u8, sender, "supervisor")) return "supervisor";
+    if (std.mem.startsWith(u8, sender, SESSION_PREFIX)) return "supervisor";
+    return sender;
+}
+
+/// A held mail's kind: the tag of a `[tag] …` text (`[ymir_worker completed] …`), else call
+/// or message.
+fn held_kind(mail: *const worker_db.Mail) []const u8 {
+    if (std.mem.startsWith(u8, mail.text, "[")) {
+        if (std.mem.findScalar(u8, mail.text, ']')) |end| {
+            if (end > 1) return mail.text[1..end];
+        }
+    }
+    return if (mail.call) "call" else "message";
 }
 
 pub const MailTurnError = @typeInfo(@typeInfo(
@@ -3995,6 +4106,24 @@ fn context_compact(runner: *Runner, arena: std.mem.Allocator, message: envelope.
     try runner.reply(message.id, protocol.ItemResult{ .item = "", .seq = runner.last_seq() });
 }
 
+/// `/compact` (the app's Compress): the fold of `context/compact`, now when idle, else before
+/// the next request; no turn and no user item.
+fn compact_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const compacted = runner.agent.compact(arena) catch |err| switch (err) {
+        error.OutOfMemory => return runner.reply_kind(message.id, .internal, "out of memory"),
+    };
+    switch (compacted) {
+        .none => {},
+        .changed => |compaction| try runner.publish_compaction(compaction),
+        .failed => |reason| return runner.reply_kind(message.id, .internal, reason),
+    }
+    return runner.reply(message.id, protocol.TurnStartResult{
+        .item = "",
+        .queued = false,
+        .seq = runner.writer.last_seq,
+    });
+}
+
 /// The rename is the runner's own event: its author is `LOCAL_AUTHOR`, whoever asked.
 fn session_update(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.SessionUpdateParams, arena, message) orelse return;
@@ -4143,6 +4272,19 @@ fn turn_start(
         if (command_rest(input.text, "/ymir-workers")) |routes| {
             if (runner.coordinator) |coordinator| try coordinator.workers_routes(arena, routes);
         }
+        if (std.mem.eql(u8, input.text, CONTINUE_COMMAND)) {
+            runner.mail_release();
+            return runner.reply(message.id, protocol.TurnStartResult{
+                .item = "",
+                .queued = false,
+                .seq = runner.writer.last_seq,
+            });
+        }
+        if (std.mem.eql(u8, input.text, COMPACT_COMMAND) or
+            std.mem.eql(u8, input.text, FOLD_COMMAND))
+        {
+            return runner.compact_command(arena, message);
+        }
         if (std.mem.startsWith(u8, input.text, CLIENT_COMMAND)) {
             return runner.reply(message.id, protocol.TurnStartResult{
                 .item = "",
@@ -4158,6 +4300,8 @@ fn turn_start(
         rpc_error.data.?.retry_after_ms = RETRY_AFTER_MS;
         return runner.reply_error(message.id, rpc_error);
     }
+    // The user acts: held mail goes with this message.
+    runner.mail_release();
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
     runner.continuation.invalidate(.User_Input);
@@ -4270,6 +4414,8 @@ pub fn continuation_poll(runner: *Runner) !void {
         var id_buffer: [ID_BYTES]u8 = undefined;
         const id = runner.new_id(&id_buffer, "u");
         errdefer runner.continuation.invalidate(.Provider_Error);
+        // The user's grant: held mail goes with its first request.
+        runner.mail_release();
         return runner.begin_prompt(id, .{ .text = text }, .steer, LOCAL_AUTHOR, .continuation);
     }
     if (before != runner.continuation.state) {

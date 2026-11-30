@@ -8885,6 +8885,9 @@ test "runner restart delivers a saved worker completion once to the parent provi
     options.agent = h.native.agent();
     var runner = try Runner.open(gpa, io, &out.writer, options);
     defer runner.close();
+    // This mail must start its turn: the hold at the open keeps it for the user
+    // (reference: src/agent_core/host_routing_test.odin:266).
+    runner.mail_hold = false;
     try runner.mail_watch();
     try testing.expect(runner.busy());
     for (0..10_000) |_| {

@@ -982,6 +982,32 @@ pub fn mail_unread(db: Db, recipient: []const u8) Error!u32 {
     return @intCast(statement.column_int(0));
 }
 
+/// The oldest unread rows of `recipient`, at most `limit`, with their sender, text and call
+/// mark only: the app's list of held mail. Nothing is marked read.
+pub fn mail_unread_heads(
+    db: Db,
+    arena: std.mem.Allocator,
+    recipient: []const u8,
+    limit: u32,
+) Error![]Mail {
+    var statement = try db.prepare("SELECT sender, text, call FROM mail " ++
+        "WHERE recipient = ?1 AND read = 0 ORDER BY id LIMIT ?2");
+    defer statement.finalize();
+    try statement.bind_text(1, recipient);
+    try statement.bind_int(2, limit);
+    var rows: std.ArrayList(Mail) = try .initCapacity(arena, limit);
+    while (try statement.step()) {
+        if (rows.items.len == limit) break;
+        rows.appendAssumeCapacity(.{
+            .event_kind = .notice,
+            .sender = try arena.dupe(u8, statement.column_text(0)),
+            .text = try arena.dupe(u8, statement.column_text(1)),
+            .call = statement.column_int(2) != 0,
+        });
+    }
+    return rows.items;
+}
+
 /// Answers whether an unread row waits for `recipient`: from `sender` (empty: anyone),
 /// or the reply to call `reply_to` (0: not a reply wait). Returns the sender of the row.
 pub fn mail_pending(

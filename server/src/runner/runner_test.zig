@@ -3172,6 +3172,61 @@ test "runner: context/compact returns Internal without publishing a failed fold"
     try testing.expectEqual(seq, runner.last_seq());
 }
 
+const COMPACT_PROMPT = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+    "\"session\":\"s_1\",\"input\":{\"text\":\"/compact\"}}}";
+
+// no reference test: `git grep -n '/compact' a0301b53d -- '*_test.odin'` finds only the
+// private fixture's admission (native_fixture_test.odin:254). Expected: the reference folds
+// now when idle and answers `{"disposition":"handled"}` (src/agent_core/agent_core.odin:949),
+// which its runner sends as turn/start item "" (src/agent/api_events.odin:742).
+test "runner: turn/start /compact folds when idle and starts no turn" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var script_agent: ScriptCallsAgent = .{
+        .fake = &fixture.fake,
+        .compact_result = .{ .changed = COMPACTION },
+    };
+    var runner = try open_script_agent(fixture, &script_agent);
+    defer runner.close();
+    const seq = runner.last_seq();
+    const output = try send(fixture, &runner, COMPACT_PROMPT);
+    defer testing.allocator.free(output);
+    try testing.expect(!runner.busy());
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, output, "\n"), '\n');
+    try expect_compaction_events(&lines, seq, null);
+    var buffer: [96]u8 = undefined;
+    const expected = try std.mem.print(
+        &buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"item\":\"\",\"queued\":false," ++
+            "\"seq\":{d}}}}}",
+        .{seq + 2},
+    );
+    try testing.expectEqualStrings(expected, lines.next().?);
+    try testing.expectEqual(null, lines.next());
+}
+
+// no reference test: as above. Mid-run the reference sets the fold for the next request and
+// answers handled; the text is neither a queued prompt nor a model message.
+test "runner: turn/start /compact mid-run is handled, not queued" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .compact_result = .none };
+    var runner = try open_script_agent(fixture, &script_agent);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try testing.expect(runner.busy());
+    const output = try send(fixture, &runner, COMPACT_PROMPT);
+    defer testing.allocator.free(output);
+    try testing.expectEqual(1, count(
+        output,
+        "\"id\":2,\"result\":{\"item\":\"\",\"queued\":false,",
+    ));
+    try testing.expectEqual(0, runner.queue.len());
+    try testing.expectEqual(0, count(output, "/compact"));
+    try run_turn(&runner);
+}
+
 test "runner: context/compact rejects missing and wrong sessions before folding" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6299,6 +6354,9 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
     defer fixture.deinit();
     var main = try fixture.open();
     defer main.close();
+    // This mail must start its turn: the hold at the open keeps it for the user
+    // (reference: src/agent_core/host_routing_test.odin:266).
+    main.mail_hold = false;
     // Idle with no mail: no turn.
     try main.mail_watch();
     try testing.expect(!main.busy());
@@ -6388,6 +6446,104 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expect(!main.busy());
+}
+
+const CONTINUE_LINE = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"turn/start\",\"params\":{" ++
+    "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-continue\"}}}";
+
+// Mail that waited for a session does not start a turn when its runner opens: the app hears
+// the count, the mail stays unread, and Continue starts exactly one turn with it. Mail after
+// that starts turns as before. The held entries are the runner's `held_updated` of the
+// agent's `held_tell` lines (reference: src/runner/translate.odin:360,
+// src/agent_core/workers.odin:1407).
+// reference: src/agent_core/continuation_test.odin:351
+test "runner mail: mail held at the open waits for Continue; later mail starts turns" {
+    const worker_db = @import("../workers/db.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var main = try fixture.open();
+    defer main.close();
+    _ = try worker_db.mail_send(main.project_db, .{
+        .event_kind = .notice,
+        .sender = "worker",
+        .recipient = "sup:s_1",
+        .text = "[ymir_worker completed] HELD_ONE",
+    }, T0);
+    try main.mail_watch();
+    try testing.expect(!main.busy());
+    try testing.expectEqual(@as(u32, 1), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    var buffer: [160]u8 = undefined;
+    const held = try std.mem.print(
+        &buffer,
+        "\"data\":{{\"count\":1,\"items\":[{{\"id\":\"held-1\"," ++
+            "\"from\":\"\",\"text\":\"worker: ymir_worker completed\",\"at\":\"{s}\"}}]}}",
+        .{"2026-01-02T03:05:00.000Z"},
+    );
+    try testing.expectEqual(1, count(fixture.out.written(), "\"type\":\"inbox.updated\""));
+    try testing.expectEqual(1, count(fixture.out.written(), held));
+    // The same count is not told again.
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expectEqual(1, count(fixture.out.written(), "\"type\":\"inbox.updated\""));
+    try testing.expect(!main.busy());
+    // Continue: handled, no turn of its own; the watch then takes the held mail.
+    fixture.out.clearRetainingCapacity();
+    try main.handle_line(CONTINUE_LINE);
+    try testing.expect(!main.busy());
+    try testing.expectEqual(1, count(
+        fixture.out.written(),
+        "\"id\":7,\"result\":{\"item\":\"\",\"queued\":false,",
+    ));
+    try main.mail_watch();
+    try testing.expect(main.busy());
+    try testing.expectEqual(1, count(fixture.out.written(), "\"type\":\"inbox.updated\""));
+    try testing.expectEqual(1, count(fixture.out.written(), "\"data\":{\"count\":0}}"));
+    try testing.expect(count(fixture.out.written(), "HELD_ONE") > 0);
+    try testing.expectEqual(@as(u32, 0), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    try run_turn(&main);
+    // Continue again: nothing held, nothing starts.
+    fixture.out.clearRetainingCapacity();
+    try main.handle_line(CONTINUE_LINE);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(!main.busy());
+    try testing.expectEqual(0, count(fixture.out.written(), "\"type\":\"inbox.updated\""));
+    // Released: new mail starts its turn when idle, as before.
+    _ = try worker_db.mail_send(main.project_db, .{
+        .event_kind = .notice,
+        .sender = "worker",
+        .recipient = "sup:s_1",
+        .text = "AFTER_ONE",
+    }, T0);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(main.busy());
+    try testing.expect(count(fixture.out.written(), "AFTER_ONE") > 0);
+    try run_turn(&main);
+}
+
+// no reference test: `git grep -n 'held_release\|w.hold' a0301b53d -- '*_test.odin'` finds
+// no prompt case. The reference's begin ends the hold for a user prompt, steer or follow-up
+// (src/agent_core/agent_core.odin:1419).
+test "runner mail: a user prompt ends the hold" {
+    const worker_db = @import("../workers/db.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var main = try fixture.open();
+    defer main.close();
+    try testing.expect(main.mail_hold);
+    try start_turn(&main, 1);
+    try testing.expect(!main.mail_hold);
+    _ = try worker_db.mail_send(main.project_db, .{
+        .event_kind = .notice,
+        .sender = "worker",
+        .recipient = "sup:s_1",
+        .text = "AFTER_PROMPT",
+    }, T0);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(main.busy());
+    try run_turn(&main);
 }
 
 // reference: src/agent_core/oracle_test.odin:21
