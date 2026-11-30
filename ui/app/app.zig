@@ -1241,7 +1241,8 @@ pub const App = struct {
             @floatFromInt(@intFromBool(cell_tab));
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
         const pane_height = @max(0, cards_height - tab_height);
-        const available = @max(0, pane_height - bottom);
+        // The host strip sits above the composer: the timeline gives up its height.
+        const available = @max(0, pane_height - bottom - app.host_status.height(ctx));
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
         // In the window the notice is one line above the status row.

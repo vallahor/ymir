@@ -30,9 +30,9 @@ pub fn set_detail(status: *HostStatus, message: []const u8) void {
     status.detail_len = @intCast(tail.len);
 }
 
-pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
-    const title: []const u8 = switch (status.state) {
-        .hidden, .online => return,
+fn title(state: State) ?[]const u8 {
+    return switch (state) {
+        .hidden, .online => null,
         .starting => "Connecting to the session host…",
         .failed => "Could not connect to the session host",
         .retrying => "Session host disconnected. Retrying…",
@@ -40,6 +40,30 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
         .incompatible => "The session host uses an incompatible wire protocol",
         .stopping => "Restarting host…",
     };
+}
+
+fn has_button(state: State) bool {
+    return switch (state) {
+        .failed, .retrying, .stale, .incompatible => true,
+        .hidden, .online, .starting, .stopping => false,
+    };
+}
+
+/// The height that `draw` takes in a pixel frame, with its space below: the frame takes it
+/// from the timeline, so the composer under the strip stays inside the window.
+pub fn height(status: *const HostStatus, ctx: *const ymui.Context) f32 {
+    const metrics = &ctx.metrics;
+    if (metrics.unit != .pixel) return 0;
+    const heading = title(status.state) orelse return 0;
+    var text = ctx.label_size(.{}, heading).height;
+    const detail = status.detail[0..status.detail_len];
+    if (detail.len > 0) text += ctx.label_size(.{}, detail).height;
+    const button = if (has_button(status.state)) metrics.control_height(.medium) else 0;
+    return @max(text, button) + 2 * metrics.gap(.xs) + metrics.gap(.sm);
+}
+
+pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
+    const heading = title(status.state) orelse return;
     _ = try ymui.column_begin(ctx, @src(), .{
         .width = .grow,
         .padding_bottom = .sm,
@@ -62,13 +86,13 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
         .clip_x = true,
         .padding_left = .sm,
     });
-    _ = try ymui.label(ctx, @src(), title, .{ .wrap = .none });
+    _ = try ymui.label(ctx, @src(), heading, .{ .wrap = .none });
     const detail = status.detail[0..status.detail_len];
     if (detail.len > 0) {
         _ = try ymui.label(ctx, @src(), detail, .{ .wrap = .none, .color = .muted });
     }
     ymui.column_end(ctx);
-    try ymui.tooltip(ctx, text_slot, if (detail.len > 0) detail else title, .above);
+    try ymui.tooltip(ctx, text_slot, if (detail.len > 0) detail else heading, .above);
     switch (status.state) {
         .failed, .retrying => if (try ymui.button(ctx, @src(), "Retry", .{
             .tag = "host_retry",
