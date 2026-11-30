@@ -122,22 +122,34 @@ pub const Comment = struct {
     known: bool = false,
 };
 
+/// The language table entry of `path` by its extension, or null.
+pub fn entry_of(
+    arena: Allocator,
+    table: *const languages.Table,
+    path: []const u8,
+) Allocator.Error!?*const languages.Entry {
+    const slash = if (std.mem.findScalarLast(u8, path, '/')) |at| at + 1 else 0;
+    const dot = std.mem.findScalarLast(u8, path[slash..], '.') orelse return null;
+    const ext = path[slash + dot ..];
+    if (ext.len > 16) return null;
+    var lower: [16]u8 = undefined;
+    const quoted = try arena.print("\"{s}\"", .{std.ascii.lowerString(&lower, ext)});
+    for (table.entries) |*entry| {
+        const exts = entry.get("extensions") orelse continue;
+        if (std.mem.find(u8, exts, quoted) != null) return entry;
+    }
+    return null;
+}
+
 /// The comment tokens of `path` by its extension in the language table.
 pub fn comment_of(
     arena: Allocator,
     table: *const languages.Table,
     path: []const u8,
 ) Allocator.Error!Comment {
-    const slash = if (std.mem.findScalarLast(u8, path, '/')) |at| at + 1 else 0;
-    const dot = std.mem.findScalarLast(u8, path[slash..], '.') orelse return .{};
-    const ext = path[slash + dot ..];
-    if (ext.len > 16) return .{};
-    var lower: [16]u8 = undefined;
-    const quoted = try arena.print("\"{s}\"", .{std.ascii.lowerString(&lower, ext)});
-    for (table.entries) |*entry| {
-        const exts = entry.get("extensions") orelse continue;
-        if (std.mem.find(u8, exts, quoted) == null) continue;
-        var comment: Comment = .{ .known = true };
+    const entry = try entry_of(arena, table, path) orelse return .{};
+    var comment: Comment = .{ .known = true };
+    {
         if (entry.get("comment")) |text| {
             // A value of another type names no token.
             comment.line = std.json.parseFromSliceLeaky(
@@ -164,7 +176,6 @@ pub fn comment_of(
         }
         return comment;
     }
-    return .{};
 }
 
 /// The kind at byte `column` of `line`: a comment by the language's tokens, a string inside

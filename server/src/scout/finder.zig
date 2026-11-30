@@ -94,6 +94,9 @@ pub const VTable = struct {
     /// failed, a library that did not load), so the line finder answered; null otherwise.
     /// The text lives as long as the finder.
     note: ?*const fn (context: *anyopaque, path: []const u8) ?[]const u8 = null,
+    /// The install hint of the file when a known grammar with an outline query reads it and
+    /// that grammar is not installed; null otherwise. The text is static.
+    missing_install: ?*const fn (context: *anyopaque, path: []const u8) ?[]const u8 = null,
     /// The uses of each of `names`, one list per name in the same order, from one read of
     /// the file; null as `refs`. A finder without it answers name by name.
     refs_many: ?*const fn (
@@ -163,6 +166,11 @@ pub fn refs(
 pub fn note(finder: Finder, path: []const u8) ?[]const u8 {
     const note_fn = finder.vtable.note orelse return null;
     return note_fn(finder.context, path);
+}
+
+pub fn missing_install(finder: Finder, path: []const u8) ?[]const u8 {
+    const missing_fn = finder.vtable.missing_install orelse return null;
+    return missing_fn(finder.context, path);
 }
 
 pub fn refs_many(

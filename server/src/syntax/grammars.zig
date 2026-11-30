@@ -818,6 +818,22 @@ pub fn outline_of(known: Known) []const u8 {
     };
 }
 
+/// The hint of a downloaded grammar with an outline query that is not installed, or null for a
+/// grammar with no outline query (reference: code_tags/outline_support.odin:65, Missing_Install).
+pub fn missing_install_hint(download: Download) ?[]const u8 {
+    switch (download) {
+        inline else => |tag| {
+            if (comptime DOWNLOADS.get(tag).outline.len == 0) return null;
+            return comptime std.fmt.comptimePrint(
+                "{s} grammar is not installed; fix: ask the user to press Install for {s} on " ++
+                    "the grammar notice above the composer; line-based guesses do not establish " ++
+                    "symbol absence",
+                .{ @tagName(tag), @tagName(tag) },
+            );
+        },
+    }
+}
+
 /// The kind of an outline item from the type name of its declaration node (an open set: each
 /// grammar names its nodes). `method_declaration` gives method, `class_specifier` class.
 pub fn kind_of_node_type(node_type: []const u8) DefKind {

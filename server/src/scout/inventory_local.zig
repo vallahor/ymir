@@ -312,8 +312,7 @@ fn file(
         .description_basis = .inferred,
         .description = "path candidate; responsibility not established",
     };
-    const fallback = @import("line_finder.zig").language_of(path);
-    row.language = ctx.finder.language(path) orelse if (fallback) |lang| @tagName(lang) else null;
+    row.language = try s.generated.language_of(arena, ctx.finder, path);
     if (row.language) |lang| {
         row.languages = .{ .object = .empty };
         try row.languages.?.object.put(arena, lang, .{ .integer = 1 });

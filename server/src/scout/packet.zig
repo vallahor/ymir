@@ -4,11 +4,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Finder = @import("finder.zig");
 const tree_module = @import("tree.zig");
-const line_finder = @import("line_finder.zig");
 const LibraryRoots = @import("../harness/library_roots.zig");
 
 const DefKind = Finder.DefKind;
-const Language = line_finder.Language;
 
 pub const Op = enum { orient, files, symbols, body, occurrences, references, definition };
 
@@ -45,6 +43,9 @@ pub const Coverage = enum {
     semantic_spent,
     unresolved,
     unavailable,
+    /// Unavailable, and a selected file's grammar is not installed: the install hint is
+    /// `QueryResult.detail`.
+    missing_grammar,
 
     pub fn message(coverage: Coverage) []const u8 {
         return switch (coverage) {
@@ -54,7 +55,7 @@ pub const Coverage = enum {
                 "not executed; ancestor instructions outside roots are not read",
             .files => "bounded file metadata; pattern is a literal path substring, not a glob",
             .text => "text; literal line occurrences, not semantic references",
-            .none, .lsp => "",
+            .none, .lsp, .missing_grammar => "",
             .semantic_unavailable => "semantic references unavailable; use explicit occurrences " ++
                 "for literal text coverage",
             .semantic_spent => "semantic fanout or deadline exhausted; narrow queries",
@@ -143,7 +144,8 @@ pub const Range = struct {
 pub const Group = struct {
     path: []const u8,
     kind: tree_module.Kind = .file,
-    language: ?Language = null,
+    /// The language id the row names (Generated.language_of); null: none.
+    language: ?[]const u8 = null,
     symbols: std.ArrayList(Symbol) = .empty,
     ranges: std.ArrayList(Range) = .empty,
 };
@@ -172,7 +174,7 @@ pub const QueryResult = struct {
     /// Files searched (shown for a stop and a complete no_match).
     searched: u32 = 0,
     note: Note = .none,
-    /// Coverage lsp: the language server's detail.
+    /// Coverage lsp: the language server's detail; missing_grammar: the install hint.
     detail: []const u8 = "",
     /// Occurrences: hits counted and files with hits.
     hits: u32 = 0,
@@ -201,7 +203,10 @@ pub const QueryResult = struct {
     /// incomplete scan suffix.
     pub fn coverage_text(result: *const QueryResult, arena: Allocator) Allocator.Error![]const u8 {
         if (result.coverage == .lsp) return result.detail;
-        const message = result.coverage.message();
+        const message = if (result.coverage == .missing_grammar)
+            try arena.print("partial syntax coverage; {s}", .{result.detail})
+        else
+            result.coverage.message();
         if (!result.incomplete) return message;
         return arena.print("{s}{s}", .{ message, INCOMPLETE_SCAN });
     }
@@ -513,7 +518,7 @@ fn group_shell(g: Group, op: Op) GroupOut {
     return .{
         .path = g.path,
         .kind = if (typed) @tagName(g.kind) else "",
-        .language = if (g.language) |lang| if (typed) @tagName(lang) else "" else "",
+        .language = if (typed) g.language orelse "" else "",
         .symbols = &.{},
         .ranges = &.{},
     };

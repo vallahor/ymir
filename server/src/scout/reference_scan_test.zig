@@ -77,6 +77,7 @@ const Item = struct {
     symbols: []const struct { name: []const u8 } = &.{},
     measured_files: u32 = 0,
     @"error": []const u8 = "",
+    language: []const u8 = "",
 };
 const Page = struct {
     path: []const u8,
@@ -279,7 +280,7 @@ test "reference scout: ignore semantics and shared total IO" {
 }
 
 // reference: src/harness/explore_test.odin:189
-// This is the direct scan (lines 203–208), not the public query or Kotlin cases.
+// The direct scan and the scout queries (lines 203-217), not the explore block.
 test "reference scout: direct scan finds Go and Rust definitions" {
     var fixture: Fixture = undefined;
     fixture.init();
@@ -306,6 +307,27 @@ test "reference scout: direct scan finds Go and Rust definitions" {
         errdefer std.debug.print("wanted {q} in:\n{s}\n", .{ case.name, page.text });
         try testing.expect(found);
     }
+    const missing = "kotlin grammar is not installed; fix: ";
+    const kt = try fixture.page("{\"path\":\"app\",\"json\":true}");
+    errdefer std.debug.print("kotlin page:\n{s}\n", .{kt.text});
+    try testing.expectEqual(1, kt.items.len);
+    try testing.expect(contains(kt.items[0].@"error", missing));
+    // no reference test: the reference binary names "kotlin" for app/App.kt (ledger_harness.tsv
+    // row harness/test_explore_go_rust_and_missing_grammar).
+    try testing.expectEqualStrings("kotlin", kt.items[0].language);
+    var receiver = try fixture.scout();
+    const q = try receiver.call(fixture.arena(), "{\"path\":\".\",\"queries\":[" ++
+        "{\"id\":\"g\",\"op\":\"symbols\",\"path\":\"cmd\"}," ++
+        "{\"id\":\"r\",\"op\":\"definition\",\"symbol\":\"parse_flags\"}," ++
+        "{\"id\":\"k\",\"op\":\"symbols\",\"path\":\"app\"}],\"view\":\"full\"}", false);
+    errdefer std.debug.print("queries:\n{s}\n", .{q.text});
+    const wanted = [_][]const u8{
+        "function,run_search",
+        "src/lib.rs",
+        "function,parse_flags",
+        "partial syntax coverage; " ++ missing,
+    };
+    for (wanted) |s| try testing.expect(contains(q.text, s));
 }
 // reference: src/harness/scout_query_boundary_test.odin:71
 // Composed queries have no inventory grant in this receiver; vary the real read scope.

@@ -24,7 +24,7 @@ pub fn fill(
         return;
     }
     const defs = try finder.defs_with_metadata(arena, path, data) orelse {
-        row.@"error" = finder.note(path) orelse UNKNOWN;
+        row.@"error" = finder.missing_install(path) orelse finder.note(path) orelse UNKNOWN;
         return;
     };
     var kept: std.ArrayList(pages.Symbol) = .empty;

@@ -94,6 +94,7 @@ const VTABLE: Finder.VTable = .{
     .refs = refs_entry,
     .refs_many = refs_many_entry,
     .note = note_entry,
+    .missing_install = missing_install_entry,
     .language = language_entry,
     .knows = knows_entry,
     .parses = parses_entry,
@@ -621,6 +622,18 @@ fn note_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
     const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
     const store = tree_finder.store orelse return null;
     return store.note_of(grammars.extension_of(path));
+}
+
+/// A downloaded grammar with an outline query reads the file, and it is not installed.
+fn missing_install_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
+    const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+    const known = grammars.known_of_path(path) orelse return null;
+    const download = switch (known) {
+        .builtin => return null,
+        .download => |download| download,
+    };
+    if (tree_finder.grammar_of(path) != null) return null;
+    return grammars.missing_install_hint(download);
 }
 
 /// The stop of a parse and an outline query, read by tree-sitter's progress callbacks; `ended`

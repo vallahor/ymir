@@ -606,6 +606,12 @@ const Scan = struct {
         return @intCast(total - spent);
     }
 
+    /// The language a group names for a source; a folder names none.
+    fn language_of(scan: *Scan, source: *const Source) Allocator.Error!?[]const u8 {
+        if (source.kind != .file) return null;
+        return scan.generated.language_of(scan.arena, scan.finder, source.path);
+    }
+
     fn cancelled(scan: *const Scan) bool {
         scan.io.checkCancel() catch |err| switch (err) {
             error.Canceled => {
@@ -1267,6 +1273,8 @@ fn run_query(
     var parse_skipped = false;
     // A selected file with no definitions read (no finder, a parse bound, unmeasured).
     var unavailable = false;
+    // The install hint of the first such file whose grammar is not installed.
+    var gap: ?[]const u8 = null;
     if (q.from.len > 0) {
         const old = find_result(previous, q.from).?;
         r.partial = r.partial or old.partial;
@@ -1369,7 +1377,7 @@ fn run_query(
                 if (count >= q.offset and count - q.offset < q.limit) {
                     const g = try r.group(arena, source.path);
                     g.kind = source.kind;
-                    g.language = source.language;
+                    g.language = try scan.language_of(source);
                     if (q.op == .orient and source.data.len > 0 and declaration(source.path)) {
                         const head = try excerpt(
                             arena,
@@ -1410,7 +1418,7 @@ fn run_query(
                     if (hidden) continue;
                     if (count >= q.offset and count - q.offset < q.limit) {
                         const g = try r.group(arena, source.path);
-                        g.language = source.language;
+                        g.language = try scan.language_of(source);
                         const text = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
                         try g.ranges.append(
                             arena,
@@ -1468,6 +1476,9 @@ fn run_query(
         const defs = source.defs orelse {
             unavailable = true;
             r.partial = true;
+            if (gap == null and source.kind == .file) {
+                gap = scan.finder.missing_install(source.path);
+            }
             continue;
         };
         searched += 1;
@@ -1490,7 +1501,7 @@ fn run_query(
             const paged = count >= q.offset and count - q.offset < q.limit;
             if (q.op == .references or q.op == .definition or paged) {
                 const g = try r.group(arena, source.path);
-                g.language = source.language;
+                g.language = try scan.language_of(source);
                 try g.symbols.append(
                     arena,
                     .{
@@ -1549,6 +1560,10 @@ fn run_query(
     }
     if (count == 0) r.status = if (unavailable) .unavailable else .no_match;
     if (unavailable) r.coverage = .unavailable;
+    if (gap) |hint| {
+        r.coverage = .missing_grammar;
+        r.detail = hint;
+    }
     if (((q.op == .body and !from_hits) or q.op == .definition or q.op == .references) and
         count > 1)
     {

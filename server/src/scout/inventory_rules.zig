@@ -6,6 +6,7 @@ const Ignore = @import("../search/ignore.zig");
 const Tree = @import("tree.zig").Tree;
 const languages = @import("../settings/languages.zig");
 const comments = @import("../codemode/file_helpers.zig");
+const Finder = @import("finder.zig");
 
 pub const Levels = Ignore.Levels;
 pub const NONE = Ignore.LEVELS_NONE;
@@ -157,6 +158,35 @@ pub const Generated = struct {
 
     const SNIFF_BYTES_MAX = 8000;
 
+    fn table(generated: *Generated, arena: Allocator) Allocator.Error!*const languages.Table {
+        if (generated.languages == null) generated.languages = try languages.merge(arena, &.{});
+        return &generated.languages.?;
+    }
+
+    /// The language a scout row names for a file: the table's grammar of the file, else the
+    /// grammar the finder reads it with, else the table's id when the table knows its comments
+    /// (code or markup); null: none (reference: src/harness/scout_scan.odin:302).
+    pub fn language_of(
+        generated: *Generated,
+        arena: Allocator,
+        finder: Finder,
+        path: []const u8,
+    ) Allocator.Error!?[]const u8 {
+        const entry = try comments.entry_of(arena, try generated.table(arena), path);
+        if (entry) |known| if (known.get("grammar")) |text| {
+            const grammar = std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => "",
+                };
+            if (grammar.len > 0) return grammar;
+        };
+        if (finder.language(path)) |name| return name;
+        const known = entry orelse return null;
+        if (known.get("comment") == null and known.get("block") == null) return null;
+        return known.id;
+    }
+
     pub fn detect(
         generated: *Generated,
         arena: Allocator,
@@ -165,8 +195,7 @@ pub const Generated = struct {
     ) Allocator.Error!bool {
         const head = data[0..@min(SNIFF_BYTES_MAX, data.len)];
         if (std.ascii.findIgnoreCase(head, "do not edit") == null) return false;
-        if (generated.languages == null) generated.languages = try languages.merge(arena, &.{});
-        const syntax = try comments.comment_of(arena, &generated.languages.?, path);
+        const syntax = try comments.comment_of(arena, try generated.table(arena), path);
         const open = syntax.block[0];
         const close = if (syntax.block[2].len > 0) syntax.block[2] else syntax.block[1];
         var block = false;
