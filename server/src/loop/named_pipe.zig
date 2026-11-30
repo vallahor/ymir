@@ -88,7 +88,12 @@ pub fn name_for(state_root: []const u8) Error!Name {
     var sid_text: ?[*:0]u16 = null;
     if (win32.ConvertSidToStringSidW(own.sid(), &sid_text) == 0) return error.SystemResources;
     defer _ = win32.LocalFree(sid_text);
-    const sid = std.mem.span(sid_text.?);
+    return format_name(std.mem.span(sid_text.?), state_root);
+}
+
+/// The pipe name for the SID text `sid` (UTF-16) and `state_root`. It calls no Windows API, so
+/// it runs on every host.
+fn format_name(sid: []const u16, state_root: []const u8) Error!Name {
     if (sid.len > SID_TEXT_MAX) return error.NameTooLong;
 
     var digest: [32]u8 = undefined;
@@ -239,6 +244,19 @@ pub fn connect(name: [:0]const u16) Error!HANDLE {
 
 pub fn close(handle: HANDLE) void {
     _ = win32.CloseHandle(handle);
+}
+
+test "named pipe: the name holds the user SID and 16 hex digits of the state root hash" {
+    // no reference test: `git grep -n -i 'named pipe\|pipe_name' a0301b53d -- src` finds only
+    // library_roots.odin:238 (a stat comment); the hex is from `shasum -a 256` of the root.
+    const sid = std.unicode.utf8ToUtf16LeStringLiteral("S-1-5-21-1-2-3-1001");
+    const name = try format_name(sid, "C:\\Users\\dev\\.ymir");
+    const want = std.unicode.utf8ToUtf16LeStringLiteral(
+        "\\\\.\\pipe\\ymir-S-1-5-21-1-2-3-1001-d1d8c2a6f28ec06d",
+    );
+    try std.testing.expectEqualSlices(u16, want, name.slice());
+    const long: [SID_TEXT_MAX + 1]u16 = @splat('1');
+    try std.testing.expectError(error.NameTooLong, format_name(&long, "/state"));
 }
 
 test "named pipe: the Windows code is analyzed by a Windows build" {
