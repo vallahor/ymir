@@ -153,7 +153,8 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Proj
     if (page) |rows| try install_sessions(app, rows);
 }
 
-/// Open the newest session of a chosen folder, or make its first session on this host.
+/// Open the newest session of a chosen folder. A folder with none opens the start view, with
+/// no session and no runner until Start (lesson 128), when no session is open.
 /// A null path is a cancelled chooser; it does not call the host or change the app.
 pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const u8) bool {
     const picked = path orelse return false;
@@ -178,6 +179,14 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     const draft_key = try app.gpa.print("new:{s}", .{root});
     var adopted = false;
     defer if (!adopted) app.gpa.free(draft_key);
+    // No chat before a session (lesson 128): Start chat on the start view makes the first one.
+    if (sessions.len == 0 and app.current() == null) {
+        if (app.new_draft_key.len != 0) try app.composer.leave(app.gpa, app.new_draft_key);
+        try app.set_sessions(sessions);
+        enter_folder(app, root, draft_key);
+        adopted = true;
+        return;
+    }
     const kind: app_file.SessionKind = if (sessions.len == 0) .created else .existing;
     const id = if (kind == .existing) sessions[0].id else create: {
         const created = try client.call(arena, .@"session/create", .{ .root = root });
@@ -189,16 +198,8 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     }
     const opened = open_session(app, client, arena, id, kind);
     if (app.current()) |current| if (std.mem.eql(u8, current, id)) {
-        app.set_project_root(root);
-        app.set_project(std.fs.path.basename(root));
-        app.gpa.free(app.new_draft_key);
-        app.new_draft_key = draft_key;
+        enter_folder(app, root, draft_key);
         adopted = true;
-        app.side.projects[0] = .{};
-        app.side.first = 0;
-        app.side.wheeled = false;
-        app.side.pending = null;
-        app.side.background = .{};
         try app.set_sessions(sessions);
         try app.add_session(id);
         try opened;
@@ -212,6 +213,19 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
         return;
     };
     try opened;
+}
+
+/// The app takes `root` as its project and owns `draft_key`; the sidebar starts again.
+fn enter_folder(app: *App, root: []const u8, draft_key: []u8) void {
+    app.set_project_root(root);
+    app.set_project(std.fs.path.basename(root));
+    app.gpa.free(app.new_draft_key);
+    app.new_draft_key = draft_key;
+    app.side.projects[0] = .{};
+    app.side.first = 0;
+    app.side.wheeled = false;
+    app.side.pending = null;
+    app.side.background = .{};
 }
 
 /// The first page of the sessions when the app starts. A failure shows as a notice and the
