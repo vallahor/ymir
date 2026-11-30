@@ -259,6 +259,8 @@ pub const SkillsButton = struct { loaded: u32, open: bool };
 pub const StatusMore = @import("status_more.zig");
 
 pub const Status = struct {
+    pub const Action = StatusMore.Action;
+
     more: StatusMore = .{},
     row_id: ymui.Id = .none,
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
@@ -281,6 +283,11 @@ pub const Status = struct {
     context_window: i64 = 0,
     input: i64 = 0,
     output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    /// The context popover above the ring shows; `context_card` is its card.
+    context_open: bool = false,
+    context_card: ymui.Id = .none,
     usage: Usage = .{},
     usage_popover: usage_view.Popover = .{},
     cost: ?f64 = null,
@@ -470,6 +477,8 @@ pub const Status = struct {
     pub fn set_stats(status: *Status, stats: wire.SessionStats) void {
         status.input = stats.input;
         status.output = stats.output;
+        status.cache_read = stats.cache_read;
+        status.cache_write = stats.cache_write;
         status.context_tokens = stats.context_tokens;
         status.context_window = stats.context_window;
         // A zero subtotal does not price calls the agent could not account for.
@@ -540,8 +549,9 @@ pub const Status = struct {
             .color = if (pixels) .faint_text else .muted,
             .wrap = .none,
         };
+        var ring_action: StatusMore.Action = .none;
         if (status.context_window > 0 and pixels) {
-            try status.draw_ring_part(ctx, .none);
+            ring_action = try status.draw_ring_part(ctx, .none, running);
             if (more_skills != null) leading += status.ring_part_width(ctx) + gap;
         } else if (status.context_window > 0) {
             var buffer: [PART_BYTES_MAX]u8 = undefined;
@@ -617,7 +627,7 @@ pub const Status = struct {
             status.row_id,
         );
         ymui.row_end(ctx);
-        return action;
+        return if (action == .none) ring_action else action;
     }
 
     /// Use an edited format in the GUI. Empty or built-in text takes the existing fixed path.
@@ -650,7 +660,7 @@ pub const Status = struct {
             .clip_x = true,
         });
         defer ymui.row_end(ctx);
-        return status.draw_format_parts(ctx, &line, widths, width, skills);
+        return status.draw_format_parts(ctx, &line, widths, width, skills, running);
     }
 
     fn measure_format(
@@ -702,6 +712,7 @@ pub const Status = struct {
         widths: []const f32,
         row_width: f32,
         skills: ?SkillsButton,
+        running: bool,
     ) Error!StatusMore.Action {
         const small: ymui.element.LabelOptions = .{
             .role = .small,
@@ -755,7 +766,8 @@ pub const Status = struct {
             } else if (kind == .skills) {
                 if (try draw_skills_chip(ctx, skills.?)) action = .skills;
             } else if (kind == .ctx) {
-                try status.draw_ring_part(ctx, .{ .number = index });
+                const ring = try status.draw_ring_part(ctx, .{ .number = index }, running);
+                if (ring != .none) action = ring;
             } else {
                 var label = small;
                 label.key = .{ .number = index };
@@ -803,20 +815,190 @@ pub const Status = struct {
     }
 
     /// The {ctx} part in pixels: a ring filled clockwise from 12 o'clock by the context use,
-    /// then its text.
-    fn draw_ring_part(status: *const Status, ctx: *Context, key: ymui.id.Key) Error!void {
+    /// then its text. A click opens the context popover; its Compact gives `.compact`.
+    fn draw_ring_part(
+        status: *Status,
+        ctx: *Context,
+        key: ymui.id.Key,
+        running: bool,
+    ) Error!StatusMore.Action {
+        const id = try ctx.make_id(@src(), key);
+        const hit = try ymui.element.interact(ctx, @src(), id, .{});
+        if (hit.fired()) {
+            status.context_open = !status.context_open;
+            ctx.refresh(@src());
+        } else if (status.context_open) status.close_on_press_outside(ctx, id);
+        try ymui.element.box_open(ctx, id, .{
+            .tag = "status_ctx",
+            .semantic = .button,
+            .accessible_label = "Context",
+            .states = hit.states(status.context_open, false),
+            .direction = .row,
+            .height = .{ .fixed = ctx.metrics.line },
+            .align_y = .center,
+        });
+        defer ymui.box_end(ctx);
+        try status.draw_ring(ctx);
+        status.context_card = .none;
+        if (!status.context_open) return .none;
+        const chip = ctx.box_of(id) orelse {
+            ctx.refresh(@src());
+            return .none;
+        };
+        const row = ctx.box_of(status.row_id) orelse chip;
+        return status.draw_context_popup(ctx, chip, row, running);
+    }
+
+    /// A press outside the ring and its card closes the card.
+    fn close_on_press_outside(status: *Status, ctx: *Context, ring: ymui.Id) void {
+        const chip = ctx.box_of(ring) orelse return;
+        const card = ctx.box_of(status.context_card) orelse return;
+        for (ctx.frame_events()) |event| {
+            if (event.handled) continue;
+            const mouse = switch (event.data) {
+                .mouse => |mouse| mouse,
+                else => continue,
+            };
+            if (mouse.action != .press) continue;
+            if (card.contains(mouse.position) or chip.contains(mouse.position)) continue;
+            status.context_open = false;
+            ctx.refresh(@src());
+            return;
+        }
+    }
+
+    /// The card above the status row, left-aligned to the ring: the context, the tokens in
+    /// and out, the cache reads and writes when any, the known cost, then Compact, which
+    /// waits for the run to end.
+    fn draw_context_popup(
+        status: *Status,
+        ctx: *Context,
+        chip: ymui.metrics.Rect,
+        row: ymui.metrics.Rect,
+        running: bool,
+    ) Error!StatusMore.Action {
+        const scale = ctx.metrics.line / 20;
+        const pad = 10 * scale;
+        const row_height = ctx.label_size(.{}, "").height + 4 * scale;
+        const button_height = ctx.metrics.control_height(.medium);
+        var buffers: [CONTEXT_ROWS_MAX][PART_BYTES_MAX]u8 = undefined;
+        var labels: [CONTEXT_ROWS_MAX][]const u8 = undefined;
+        var values: [CONTEXT_ROWS_MAX][]const u8 = undefined;
+        const count = status.context_rows(&buffers, &labels, &values);
+        const width = @min(CONTEXT_POPUP_PX * scale, row.width);
+        const rows_height = @as(f32, @floatFromInt(count)) * row_height;
+        const height = rows_height + button_height + 3 * pad;
+        const x = std.math.clamp(chip.x - pad, row.x, @max(row.x + row.width - width, row.x));
+        status.context_card = try ymui.layer_begin(ctx, @src(), .{
+            .layer = .menu,
+            .origin = .{ .x = x, .y = row.y - 4 * scale - height },
+            .card = .{
+                .tag = "status_ctx_popover",
+                .direction = .column,
+                .width = .{ .fixed = width },
+                .height = .{ .fixed = height },
+                // row_gap is 10 px: the card's inner margin.
+                .padding = .row_gap,
+                .clip_x = true,
+                .clip_y = true,
+                .border = .thin,
+                .border_color = .border_focus,
+                .overlay_border = true,
+                .radius = .card,
+                .fill = .surface,
+            },
+        });
+        defer ymui.layer_end(ctx);
+        for (labels[0..count], values[0..count], 0..) |label, value, index| {
+            const key: ymui.id.Key = .{ .number = index };
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .key = key,
+                .width = .grow,
+                .height = .{ .fixed = row_height },
+                .align_y = .center,
+            });
+            defer ymui.row_end(ctx);
+            _ = try ymui.label(ctx, @src(), label, .{
+                .key = key,
+                .role = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+            try ymui.spacer(ctx, @src(), .none);
+            _ = try ymui.label(ctx, @src(), value, .{ .key = key, .color = .text, .wrap = .none });
+        }
+        _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = pad } });
+        ymui.box_end(ctx);
+        const compact = try ymui.buttons.button(ctx, @src(), "Compact", .{
+            .tag = "status_ctx_compact",
+            .size = .medium,
+            .disabled = running,
+            .full_width = true,
+        });
+        if (running) {
+            if (ctx.find_tag("status_ctx_compact")) |button| {
+                try ymui.tooltip(ctx, button, "Wait until the run has finished", .above);
+            }
+        }
+        if (!compact) return .none;
+        status.context_open = false;
+        ctx.refresh(@src());
+        return .compact;
+    }
+
+    /// The popover's rows; the cache row only when a cache count is known.
+    fn context_rows(
+        status: *const Status,
+        buffers: *[CONTEXT_ROWS_MAX][PART_BYTES_MAX]u8,
+        labels: *[CONTEXT_ROWS_MAX][]const u8,
+        values: *[CONTEXT_ROWS_MAX][]const u8,
+    ) u8 {
+        var count: u8 = 0;
+        labels[count] = "Context";
+        values[count] = status.context_text(&buffers[count]);
+        count += 1;
+        labels[count] = "Tokens in";
+        values[count] = count_text(&buffers[count], status.input);
+        count += 1;
+        labels[count] = "Tokens out";
+        values[count] = count_text(&buffers[count], status.output);
+        count += 1;
+        if (status.cache_read > 0 or status.cache_write > 0) {
+            var w: std.Io.Writer = .fixed(&buffers[count]);
+            write_count(&w, status.cache_read) catch unreachable;
+            w.writeAll(" / ") catch unreachable;
+            write_count(&w, status.cache_write) catch unreachable;
+            labels[count] = "Cache read / write";
+            values[count] = w.buffered();
+            count += 1;
+        }
+        if (status.cost) |amount| {
+            labels[count] = "Cost";
+            values[count] = std.mem.print(&buffers[count], "${d:.2}", .{amount}) catch "$?";
+            count += 1;
+        }
+        assert(count <= CONTEXT_ROWS_MAX);
+        return count;
+    }
+
+    /// "42% · 84k/200k"; "–/200k" while the agent has no count.
+    fn context_text(status: *const Status, buffer: *[PART_BYTES_MAX]u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buffer);
+        if (status.context_percent()) |percent| {
+            w.print("{d}% · ", .{percent}) catch unreachable;
+            write_count(&w, status.context_tokens) catch unreachable;
+        } else w.writeAll("–") catch unreachable;
+        w.writeByte('/') catch unreachable;
+        write_count(&w, status.context_window) catch unreachable;
+        return w.buffered();
+    }
+
+    fn draw_ring(status: *const Status, ctx: *Context) Error!void {
         var buffer: [PART_BYTES_MAX]u8 = undefined;
         const scale = ctx.metrics.line / 20;
         const diameter = RING_PX * scale;
         const percent = status.context_percent();
         const color = ring_color(percent);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = key,
-            .tag = "status_ctx",
-            .height = .{ .fixed = ctx.metrics.line },
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
         {
             const canvas = try ymui.canvas_begin(ctx, @src(), .{
                 .tag = "status_ctx_ring",
@@ -848,6 +1030,15 @@ pub const Status = struct {
 /// The ring's diameter and the gap before its text, in logical px at a 20 px line.
 const RING_PX = 13;
 const RING_GAP_PX = 5;
+/// The context popover's width at a 20 px line, and its rows at most.
+const CONTEXT_POPUP_PX = 240;
+const CONTEXT_ROWS_MAX = 5;
+
+fn count_text(buffer: *[PART_BYTES_MAX]u8, count: i64) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    write_count(&w, count) catch unreachable;
+    return w.buffered();
+}
 
 /// Dim under 70 %, warning under 90 %, danger above.
 fn ring_color(percent: ?i128) ymui.command.ColorToken {
