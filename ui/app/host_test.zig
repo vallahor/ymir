@@ -411,6 +411,55 @@ test "app: a real host: two clients for two folders; the second folder is regist
     try testing.expectEqual(1, first_app.session_count());
 }
 
+// no reference test: the reference makes a new session for a folder with none
+// (src/gui/app_palette_test.odin:15); lesson 128 replaces it: no session and no runner
+// until Start.
+test "app: a real host: a folder with no session opens the start view and spawns no runner" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var path_buffer: [256]u8 = undefined;
+    const other_folder = try std.mem.print(&path_buffer, "{s}/q", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), other_folder);
+    var folder_buffer: [256]u8 = undefined;
+    const other = try ymir_client.discover.real_folder(io, other_folder, &folder_buffer);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client: Client = try .init(gpa, io, .{ .name = "app-test-s", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try link.start_sessions(&app, &client, arena, project);
+    try testing.expectEqual(0, app.session_count());
+
+    try testing.expect(link.open_folder(&app, &client, arena, other));
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqualStrings(other, app.project_root());
+    try testing.expect(app.current() == null);
+    try testing.expectEqual(0, app.session_count());
+
+    // The host has no session for the folder: nothing was created.
+    var check: App = .init(gpa);
+    defer check.deinit();
+    try link.start_sessions(&check, &client, arena, .{ .root = other });
+    try testing.expectEqualStrings("", check.composer.notice());
+    try testing.expectEqual(0, check.session_count());
+
+    // Start chat makes the first session there.
+    app.intent = .start_chat;
+    try link.perform(&app, &client, arena, .{ .root = other });
+    try testing.expect(app.current() != null);
+    try testing.expectEqual(1, app.session_count());
+}
+
 const ShellCase = struct {
     draft: []const u8,
     output: []const u8,
