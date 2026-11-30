@@ -16,6 +16,8 @@ const Error = ymui.context.Error;
 const Timeline = ymir_client.timeline.Timeline;
 const RowView = ymir_client.timeline.RowView;
 const assert = std.debug.assert;
+const ask_card = @import("ask_card.zig");
+const AskCard = ask_card.AskCard;
 
 /// A longer request id is not shown as a card.
 pub const REQUEST_BYTES_MAX = 128;
@@ -36,6 +38,8 @@ pub const Answer = union(enum) {
     /// The text of the card's input.
     text,
     cancelled,
+    /// The ask card's reply: one answer per question.
+    ask,
 };
 
 pub const Choice = struct {
@@ -57,6 +61,8 @@ const SELECT_KEYS = "123456789";
 
 test {
     _ = @import("card_arm_test.zig");
+    _ = @import("ask_test.zig");
+    _ = @import("ask_card_test.zig");
 }
 
 pub const Card = struct {
@@ -68,6 +74,12 @@ pub const Card = struct {
     answered: bool = false,
     input_bytes: [INPUT_BYTES_MAX]u8 = undefined,
     input_len: u32 = 0,
+    /// The questions of an ask_user select: the card shows them in place of the options.
+    ask: AskCard = .{},
+
+    pub fn deinit(card: *Card) void {
+        card.ask.deinit();
+    }
 
     pub fn request(card: *const Card) []const u8 {
         return card.request_bytes[0..card.request_len];
@@ -78,9 +90,16 @@ pub const Card = struct {
     }
 
     /// The row of the request the card shows, or null. A new request starts the card again.
-    pub fn sync(card: *Card, ctx: *Context, timeline: *const Timeline, interrupted: bool) ?u32 {
+    pub fn sync(
+        card: *Card,
+        gpa: std.mem.Allocator,
+        ctx: *Context,
+        timeline: *const Timeline,
+        interrupted: bool,
+    ) std.mem.Allocator.Error!?u32 {
         const index = open_request(timeline) orelse {
             card.request_len = 0;
+            card.ask.deinit();
             return null;
         };
         const id = timeline.row(index).id;
@@ -105,6 +124,10 @@ pub const Card = struct {
             card.cursor = 0;
             card.answered = false;
             card.input_len = 0;
+            const view = timeline.row(index);
+            if (request_kind(view) == .select) {
+                try card.ask.load(gpa, view.title);
+            } else card.ask.deinit();
         }
         if (card.answered) return null;
         return index;
@@ -113,6 +136,7 @@ pub const Card = struct {
     /// The keys of the card, before the frame's elements see them. A choice kind takes every
     /// key; an input takes Escape here, and its box the keys that type.
     pub fn take_keys(card: *Card, ctx: *Context, view: RowView) ?Answer {
+        if (card.ask.active()) return ask_answer(card.ask.take_keys(ctx));
         var buffer: [CHOICES_MAX]Choice = undefined;
         const listed = choices(view, &buffer);
         const typed = is_typed(request_kind(view));
@@ -157,6 +181,7 @@ pub const Card = struct {
     /// The card's elements: the kind, the reason, the message, then the choices or the input,
     /// and a line of the keys. Returns the answer of a click or of the input's Enter.
     pub fn draw(card: *Card, ctx: *Context, view: RowView) Error!?Answer {
+        if (card.ask.active()) return ask_answer(try card.ask.draw(ctx, card.request()));
         const kind = request_kind(view);
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
@@ -264,6 +289,13 @@ pub fn open_request(timeline: *const Timeline) ?u32 {
         }
     }
     return null;
+}
+
+fn ask_answer(outcome: ?ask_card.Outcome) ?Answer {
+    return switch (outcome orelse return null) {
+        .submit => .ask,
+        .cancel => .cancelled,
+    };
 }
 
 fn request_kind(view: RowView) wire.RequestKind {
@@ -383,6 +415,7 @@ pub fn decision_json(
         .option => |index| .{ .string = try arena.dupe(u8, option_text(view, index)) },
         .confirm => |yes| .{ .bool = yes },
         .text => .{ .string = try arena.dupe(u8, card.input()) },
+        .ask => .{ .string = try card.ask.reply(arena) },
     };
     var object: std.json.ObjectMap = .empty;
     try object.put(arena, "value", value);
