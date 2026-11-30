@@ -856,6 +856,10 @@ pub const Window = struct {
             try settings_plugins.draw(ctx, &window.plugins);
             return null;
         }
+        if (page == .keyboard) {
+            try @import("settings_keyboard.zig").draw(ctx);
+            return null;
+        }
         if (!main_session) {
             const note = switch (page) {
                 // src/i18n/i18n.odin:2050
