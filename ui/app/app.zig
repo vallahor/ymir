@@ -743,22 +743,7 @@ pub const App = struct {
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
         if (!same) {
-            app.pin_draft_settings = false;
-            if (app.intent == .queue_action) app.intent = .none;
-            try app.keep_queue_edit();
-            if (app.current()) |old| {
-                if (app.pending.count != 0) _ = try app.queues.get(app.gpa, old);
-                try app.composer.leave(app.gpa, old);
-                if (app.queues.slot_for(old)) |slot| {
-                    slot.watching = slot.queue.count != 0 or app.pending.count != 0 or
-                        slot.queue.awaiting_steer;
-                    slot.last_seq = app.timeline.last_seq;
-                    slot.shell_len = @intCast(app.shell_item().len);
-                    @memcpy(slot.shell[0..slot.shell_len], app.shell_item());
-                    std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
-                }
-            }
-            app.pending.reset();
+            try app.put_away();
             const at = app.view_index(id);
             if (at == null) try app.views.ensureUnusedCapacity(app.gpa, 1);
             if (app.current() != null) {
@@ -782,19 +767,66 @@ pub const App = struct {
                 std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
                 app.composer.restore(&slot.queue.recovered, &slot.queue.continuation);
             }
-            app.diff.clear();
-            app.diff_pending = false;
-            app.session_path_len = 0;
-            app.session_path_checked = false;
-            app.files.result = .loading;
-            app.files.open_len = 0;
-            app.crumb_title_len = 0;
-            app.workers = .{};
-            app.crumb_menu = .{};
+            app.clear_session_view();
         }
         @memcpy(app.current_bytes[0..id.len], id);
         app.current_len = @intCast(id.len);
         if (app.find_session(id)) |index| app.selected = index;
+        app.reset_panels();
+    }
+
+    /// Leaves the open session for the project's start view (lesson 134): the session keeps
+    /// its draft, its queue and its worker order as a switch keeps them, and goes on at the
+    /// host. No session is open after it.
+    pub fn leave_session(app: *App) queue_file.Error!void {
+        if (app.current() == null) return;
+        try app.put_away();
+        if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
+        errdefer comptime unreachable;
+        app.order_pending = false;
+        app.shell_item_len = 0;
+        app.current_len = 0;
+        app.timeline.clear();
+        app.clear_session_view();
+        app.reset_panels();
+    }
+
+    /// The open session goes to the background: its draft, its edited queue row, its
+    /// pending steers and its shell line wait in its slot; the box empties.
+    fn put_away(app: *App) queue_file.Error!void {
+        app.pin_draft_settings = false;
+        if (app.intent == .queue_action) app.intent = .none;
+        try app.keep_queue_edit();
+        if (app.current()) |old| {
+            if (app.pending.count != 0) _ = try app.queues.get(app.gpa, old);
+            try app.composer.leave(app.gpa, old);
+            if (app.queues.slot_for(old)) |slot| {
+                slot.watching = slot.queue.count != 0 or app.pending.count != 0 or
+                    slot.queue.awaiting_steer;
+                slot.last_seq = app.timeline.last_seq;
+                slot.shell_len = @intCast(app.shell_item().len);
+                @memcpy(slot.shell[0..slot.shell_len], app.shell_item());
+                std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
+            }
+        }
+        app.pending.reset();
+    }
+
+    /// The views of the left session go: its diff, files, title and workers.
+    fn clear_session_view(app: *App) void {
+        app.diff.clear();
+        app.diff_pending = false;
+        app.session_path_len = 0;
+        app.session_path_checked = false;
+        app.files.result = .loading;
+        app.files.open_len = 0;
+        app.crumb_title_len = 0;
+        app.workers = .{};
+        app.crumb_menu = .{};
+    }
+
+    /// The panels of a session start again at every session change.
+    fn reset_panels(app: *App) void {
         if (app.view.find.shown) app.focus = app.view.find.saved_pane;
         app.view.reset();
         app.status.usage.select(.quota);
@@ -1861,7 +1893,7 @@ pub const App = struct {
         if (above and !caret_menu and !model_popup) try app.draw_popup(ctx, popup, card_row);
         // No chat before a session (lesson 128): the start view takes the composer's place.
         if (pixels and app.current() == null) {
-            const picked = try start_view.draw(ctx, &app.status, width);
+            const picked = try start_view.draw(ctx, app, width);
             if (model_popup) try app.draw_popup(ctx, popup, card_row);
             ymui.column_end(ctx);
             ymui.row_end(ctx);
@@ -1873,6 +1905,7 @@ pub const App = struct {
                     ctx.refresh(@src());
                 },
                 .start_chat => app.ask(.start_chat),
+                .open => |index| app.ask(.{ .open = index }),
             }
             ymui.column_end(ctx);
             frame_layout.card_end(ctx);
