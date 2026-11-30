@@ -1210,6 +1210,7 @@ pub const App = struct {
             .grammars
         else
             .none;
+        app.palette.host = app.host_status.state;
         // The popups that float above the composer leave it the keys.
         const footer_menu = popup == .palette and app.palette.from_footer;
         const above = footer_menu or popup == .menu or popup == .mention or popup == .skills or

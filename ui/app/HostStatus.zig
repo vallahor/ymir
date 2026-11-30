@@ -42,6 +42,14 @@ fn title(state: State) ?[]const u8 {
     };
 }
 
+/// Why a list the host fills stays empty: null while the host serves or is coming.
+pub fn unavailable(state: State) ?[]const u8 {
+    return switch (state) {
+        .failed, .retrying, .incompatible, .stopping => title(state),
+        .hidden, .online, .stale, .starting => null,
+    };
+}
+
 fn has_button(state: State) bool {
     return switch (state) {
         .failed, .retrying, .stale, .incompatible => true,
