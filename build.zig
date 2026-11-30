@@ -222,6 +222,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
+    const fff_install = fff_library(b, target.result);
+    if (fff_install) |step| b.getInstallStep().dependOn(step);
     fixture_options.addOptionPath("runner_exe", exe.getEmittedBin());
     no_fixture_options.addOption([]const u8, "runner_exe", "");
 
@@ -367,7 +369,42 @@ pub fn build(b: *std.Build) void {
         safe_root,
         native_subscription,
         pty,
+        fff_install,
     );
+}
+
+/// The step that installs fff, the file finder library that ymir-server loads from beside its
+/// binary (server/src/search/fff.zig LIBRARY_NAME), from the npm package of the target. Null:
+/// the target has no package (the server then searches without fff), or the package is not
+/// fetched yet (the build fetches it and configures again).
+fn fff_library(b: *std.Build, target: std.Target) ?*std.Build.Step {
+    const musl = target.abi.isMusl();
+    const package: []const u8 = switch (target.os.tag) {
+        .macos => switch (target.cpu.arch) {
+            .aarch64 => "fff_darwin_arm64",
+            .x86_64 => "fff_darwin_x64",
+            else => return null,
+        },
+        .linux => switch (target.cpu.arch) {
+            .aarch64 => if (musl) "fff_linux_arm64_musl" else "fff_linux_arm64_gnu",
+            .x86_64 => if (musl) "fff_linux_x64_musl" else "fff_linux_x64_gnu",
+            else => return null,
+        },
+        .windows => switch (target.cpu.arch) {
+            .aarch64 => "fff_win32_arm64",
+            .x86_64 => "fff_win32_x64",
+            else => return null,
+        },
+        else => return null,
+    };
+    // The Windows package names its library fff_c.dll; the server loads libfff_c.dll.
+    const source: []const u8, const installed: []const u8 = switch (target.os.tag) {
+        .macos => .{ "libfff_c.dylib", "libfff_c.dylib" },
+        .windows => .{ "fff_c.dll", "libfff_c.dll" },
+        else => .{ "libfff_c.so", "libfff_c.so" },
+    };
+    const fff = b.lazyDependency(package, .{}) orelse return null;
+    return &b.addInstallBinFile(fff.path(source), installed).step;
 }
 
 fn settings_store(
@@ -412,6 +449,7 @@ fn add_ui(
     safe_root: *std.Build.Module,
     native_subscription: *std.Build.Module,
     pty: *std.Build.Module,
+    fff_install: ?*std.Build.Step,
 ) void {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
@@ -528,6 +566,7 @@ fn add_ui(
         server_exe,
         state_store,
         pty,
+        fff_install,
     );
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
@@ -656,7 +695,8 @@ const UiModules = struct {
 };
 
 /// The GUI client (`ui/gui`, binary `ymir`) on SDL3, which its Zig package builds from source
-/// (build.zig.zon). `zig build gui -Dgui` installs it; the default install does not, until it is
+/// (build.zig.zon). `zig build gui -Dgui` installs it, with the ymir-server and the fff library
+/// that it starts and that server loads; the default install does not install ymir, until it is
 /// complete. SDL is a lazy package: only `-Dgui` fetches it, so the server and the TUI build
 /// without it, and `check` and the tests cover the GUI with `-Dgui` only. The tests and
 /// `check` need the SDL headers only, not the library.
@@ -671,6 +711,7 @@ fn add_gui(
     server_exe: *std.Build.Step.Compile,
     state_store: *std.Build.Module,
     pty: *std.Build.Module,
+    fff_install: ?*std.Build.Step,
 ) void {
     const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target only for now)";
     const gui_step = b.step("gui", gui_text);
@@ -892,6 +933,9 @@ fn add_gui(
     main.linkLibrary(sdl_host.artifact("SDL3"));
     const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
     gui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    // ymir starts the ymir-server beside it, and that server loads fff beside it.
+    gui_step.dependOn(&b.addInstallArtifact(server_exe, .{}).step);
+    if (fff_install) |step| gui_step.dependOn(step);
     // The licences of SDL (zlib), stb_truetype (MIT or public domain) and the fonts (SIL Open
     // Font License 1.1) go with the binary.
     const licences = [_]struct { std.Build.LazyPath, []const u8 }{
