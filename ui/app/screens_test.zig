@@ -1857,6 +1857,34 @@ test "app Diff tree: the header and the line counts of each file" {
     }
 }
 
+// reference: src/gui/app_panel.odin:591 (draw_tree: a file row sets the reveal, and the list
+// scrolls to its section).
+test "app Diff tree: a click on a file scrolls the list to its section" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    var inputs: [12]@import("diff_view.zig").FileInput = undefined;
+    var names: [12][8]u8 = undefined;
+    for (&inputs, &names, 0..) |*input, *name, i| {
+        const path = std.mem.print(name, "f{d:0>2}.txt", .{i}) catch unreachable;
+        input.* = .{ .path = path, .add = 8, .patch = "@@ -0,0 +1,8 @@\n" ++
+            "+a\n+b\n+c\n+d\n+e\n+f\n+g\n+h\n" };
+    }
+    try app.diff.load_ordered(&inputs, "feat", "main");
+    app.diff.tree = true;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(150, 14));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("file_0") != null);
+    try testing.expectEqual(0, app.diff.body.first);
+    try t.click_tag(ctx, "tree_1");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("file_1") != null);
+    try testing.expect(ctx.find_tag("file_0") == null);
+}
+
 // no reference test: the reference bar is DIFF_BAR :: 3 (src/gui/app_diff.odin:28); lesson 127
 // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md)
 // makes it 2 px in the chat and the panel. The code keeps its x.
