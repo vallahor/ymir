@@ -292,8 +292,24 @@ test "settings plugins: the state of each plugin is its consent, then active" {
     const listed = [_]wire.PluginInfo{
         .{ .id = "new", .version = "1", .runtime = .lua, .roles = .server },
         .{ .id = "off", .version = "2", .runtime = .native, .roles = .both, .trusted = true },
-        .{ .id = "on", .version = "3", .runtime = .lua, .roles = .server, .trusted = true, .enabled = true },
-        .{ .id = "live", .version = "4", .runtime = .lua, .roles = .client, .trusted = true, .enabled = true, .active = true, .@"error" = "plugin live: failed" },
+        .{
+            .id = "on",
+            .version = "3",
+            .runtime = .lua,
+            .roles = .server,
+            .trusted = true,
+            .enabled = true,
+        },
+        .{
+            .id = "live",
+            .version = "4",
+            .runtime = .lua,
+            .roles = .client,
+            .trusted = true,
+            .enabled = true,
+            .active = true,
+            .@"error" = "plugin live: failed",
+        },
     };
     plugins.fill(.{ .value = .{ .plugins = &listed } }, .list);
     try testing.expectEqual(4, plugins.count);

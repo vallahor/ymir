@@ -1651,7 +1651,8 @@ fn plugins_with_no_session(
     );
     try testing.expect(std.mem.find(u8, enabled, "\"trusted\":true,\"enabled\":true") != null);
     const providers = try send_request(view, &line, 66, "x-ymir/providers/list", read);
-    const listed = try codec.decode(protocol.XProvidersResult, arena, try result_of(providers), null);
+    const listed_json = try result_of(providers);
+    const listed = try codec.decode(protocol.XProvidersResult, arena, listed_json, null);
     var found = false;
     for (listed.providers) |provider| {
         if (std.mem.eql(u8, provider.id, "claude-subscription")) found = true;
