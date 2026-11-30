@@ -69,3 +69,4 @@ src/gui/app_mic.odin:72	mic cmd=cancel	cmd	missing	-	later	Private helper; also 
 src/gui/app_mic.odin:173	mic cmd=start	cmd, family, files, language	missing	-	later	Private --mic helper JSON lines, not host RPC.
 src/gui/app_mic.odin:150	mic cmd=stop	cmd	missing	-	later	Private helper; stop leads to transcription.
 src/gui/app_mic.odin:247	mic ev=recording,loaded,level,partial,transcribing,text,error	ev, v (level), fixed/live (partial), text (text/error)	missing	-	later	Private helper stream. Ready is parsed but ignored by GUI.
+src/gui/app_providers.odin:821	x-ymir/providers/key [verify]	session, provider, key -> providers[].verify, message; error "The provider refused it (%s)"	present	server/src/runner/provider_check.zig:74	S3b	GET of the reference verify URL before the save (provider check tests; red: row2-red.log, green: row2-green.log).

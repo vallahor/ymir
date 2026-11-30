@@ -1883,11 +1883,31 @@ test "host: pre-session project settings and catalog before create" {
         "{{\"session\":\"\",\"project\":\"{s}\",\"provider\":\"anthropic\",\"key\":\"sk-test\"}}",
         .{&resolved.id},
     );
-    const keyed = try send_request(&client, &providers_line, 51, "x-ymir/providers/key", key_save);
+    // A test build sends no key to a real provider: the check has no answer, so the key of a
+    // provider with a check is refused and not saved.
+    // reference: src/gui/app_providers.odin:451-456
+    const refused_key =
+        try send_request(&client, &providers_line, 51, "x-ymir/providers/key", key_save);
+    try testing.expect(std.mem.find(
+        u8,
+        refused_key,
+        "\"message\":\"The provider refused it (000)\"",
+    ) != null);
+    try testing.expect(before.providers[0].verify);
+    const zai_save = try arena.print(
+        "{{\"session\":\"\",\"project\":\"{s}\",\"provider\":\"zai\",\"key\":\"zai-test\"}}",
+        .{&resolved.id},
+    );
+    const keyed = try send_request(&client, &providers_line, 52, "x-ymir/providers/key", zai_save);
     const after = try codec.decode(protocol.XProvidersResult, arena, try result_of(keyed), null);
-    try testing.expectEqual(protocol.XKeySource.file, after.providers[0].key);
+    try testing.expectEqual(protocol.XKeySource.none, after.providers[0].key);
+    try testing.expectEqualStrings(
+        "Saved (this provider has nothing ymir can check it with)",
+        after.message,
+    );
     const env_text = try cwd.readFileAlloc(io, env_path, arena, .limited(4096));
-    try testing.expect(std.mem.find(u8, env_text, "ANTHROPIC_API_KEY") != null);
+    try testing.expect(std.mem.find(u8, env_text, "ANTHROPIC_API_KEY") == null);
+    try testing.expect(std.mem.find(u8, env_text, "ZAI_API_KEY=zai-test") != null);
     const draft_save = try arena.print(
         "{{\"session\":\"\",\"project\":\"{s}\",\"scope\":\"project\",\"values\":{{" ++
             "\"model\":\"fixture/draft\",\"thinking\":\"high\"}}}}",

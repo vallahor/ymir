@@ -1464,6 +1464,8 @@ pub fn run(
     models.set_log(log);
     runner.keys = &keys;
     runner.signin = &chatgpt_signin;
+    // A test build sends no key to a real provider.
+    runner.key_check = if (builtin.is_test) null else service_http.transport();
     try runner.write_ready();
     try out.flush();
 
@@ -2291,7 +2293,13 @@ pub fn project_providers(
         error.OutOfMemory => return error.OutOfMemory,
         else => loaded = null,
     };
-    const sources: Runner.ProviderSources = .{ .keys = &keys, .plugins = loaded, .sign_in = true };
+    const sources: Runner.ProviderSources = .{
+        .keys = &keys,
+        .plugins = loaded,
+        .sign_in = true,
+        // A test build sends no key to a real provider.
+        .transport = if (builtin.is_test) null else service_http.transport(),
+    };
     const wanted = change orelse return .{ .list = try Runner.providers_of(arena, sources) };
     return try Runner.provider_key_set(arena, sources, wanted.provider, wanted.key);
 }

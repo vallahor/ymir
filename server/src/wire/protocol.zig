@@ -1193,6 +1193,8 @@ pub const XProvider = struct {
     key: XKeySource,
     /// It signs in in the browser (`x-ymir/providers/signin`).
     sign_in: bool = false,
+    /// The provider checks a key before it is saved ("Verify & save").
+    verify: bool = false,
 };
 
 /// The state of the browser sign-in (`x-ymir/providers/signin`).
@@ -1211,6 +1213,9 @@ pub const XProvidersResult = struct {
     env_file: []const u8,
     /// The ChatGPT sign-in.
     signin: XSignin = .{},
+    /// After `x-ymir/providers/key`: "Checked and saved", "Saved (this provider has nothing
+    /// ymir can check it with)" or "Key removed"; empty otherwise.
+    message: []const u8 = "",
 };
 
 /// `sign_in` starts the browser sign-in, `cancel` stops its wait, `sign_out` removes the login.

@@ -69,6 +69,7 @@ const Finds = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
 const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
+const provider_check = @import("provider_check.zig");
 const UsageSnapshot = @import("../providers/UsageSnapshot.zig");
 const UsageCache = @import("../providers/UsageCache.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
@@ -284,6 +285,9 @@ grammar_jobs: ?*GrammarJobs = null,
 keys: ?*provider_keys.Keys = null,
 /// The ChatGPT sign-in of the Providers page. Null: none here.
 signin: ?*ChatgptSignin = null,
+/// Sends the check of a key before ymir's env file keeps it. Null: no check can go out, so
+/// a key of a provider with a check URL is refused.
+key_check: ?provider_check.Transport = null,
 usage_reader: ?UsageCache.Reader = null,
 usage_cache: UsageCache = .empty,
 
@@ -7053,6 +7057,8 @@ pub const ProviderSources = struct {
     signin: ?*ChatgptSignin = null,
     /// The ChatGPT row signs in in the browser (`x-ymir/providers/signin`).
     sign_in: bool,
+    /// Sends the check of a key; null: no check can go out.
+    transport: ?provider_check.Transport = null,
 };
 
 /// How a key change of `x-ymir/providers/key` ends.
@@ -7081,16 +7087,35 @@ pub fn provider_key_set(
     if (key_env.len == 0) {
         return .{ .refused = .{ .path = "provider", .text = "this provider takes no key" } };
     }
+    var message: []const u8 = provider_check.REMOVED;
     if (key) |text| {
         if (!provider_keys.valid_key(text)) return .{ .refused = .{
             .path = "key",
             .text = "one line of printable ASCII with no space or quote",
         } };
+        message = provider_check.UNCHECKED;
+        // The provider answers first: a key it refuses is not saved.
+        if (provider_check.verify_of(provider)) |verify| {
+            const code = try provider_check.check(
+                arena,
+                sources.transport,
+                verify.url,
+                text,
+                verify.header,
+            );
+            if (!provider_check.passed(code)) return .{ .refused = .{
+                .path = "key",
+                .text = try arena.print(provider_check.REFUSED, .{&code}),
+            } };
+            message = provider_check.CHECKED;
+        }
     }
     sources.keys.set(arena, key_env, key) catch |err| {
         return .{ .failed = try key_error_text(arena, sources.keys, err) };
     };
-    return .{ .list = try providers_of(arena, sources) };
+    var list = try providers_of(arena, sources);
+    list.message = message;
+    return .{ .list = list };
 }
 
 fn provider_sources(runner: *Runner, keys: *provider_keys.Keys) ProviderSources {
@@ -7099,6 +7124,7 @@ fn provider_sources(runner: *Runner, keys: *provider_keys.Keys) ProviderSources 
         .plugins = runner.plugins,
         .signin = runner.signin,
         .sign_in = runner.signin != null,
+        .transport = runner.key_check,
     };
 }
 
@@ -7237,6 +7263,7 @@ fn provider_setting(
             .file => .file,
         },
         .sign_in = sign_in,
+        .verify = provider_check.verify_of(id) != null,
     };
 }
 

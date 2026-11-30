@@ -1,0 +1,236 @@
+//! The check of a provider key before ymir's env file keeps it: one GET with the key, and a
+//! 2xx answer means that the key works.
+
+const std = @import("std");
+const service = @import("../plugin/service.zig");
+
+pub const Transport = service.Transport;
+
+/// How the key goes in the check request.
+pub const Header = enum { bearer, x_api_key, goog };
+
+pub const Verify = struct {
+    /// A built-in provider id.
+    id: []const u8,
+    /// GET this with the key.
+    url: []const u8,
+    header: Header = .bearer,
+};
+
+/// The check URL of each built-in provider that has one. The URLs and headers are the
+/// reference's provider table (odin/ymir a0301b53d, src/provider_meta/providers.odin:33-50):
+/// Settings > Providers shows the same outcome for the same key. Z.ai has none: its key is
+/// saved unchecked.
+pub const VERIFY = [_]Verify{
+    .{ .id = "anthropic", .url = "https://api.anthropic.com/v1/models", .header = .x_api_key },
+    .{ .id = "openai", .url = "https://api.openai.com/v1/models" },
+    .{ .id = "openrouter", .url = "https://openrouter.ai/api/v1/key" },
+    .{
+        .id = "google",
+        .url = "https://generativelanguage.googleapis.com/v1beta/models",
+        .header = .goog,
+    },
+    .{ .id = "deepseek", .url = "https://api.deepseek.com/models" },
+    .{ .id = "mistral", .url = "https://api.mistral.ai/v1/models" },
+    .{ .id = "groq", .url = "https://api.groq.com/openai/v1/models" },
+    .{ .id = "cerebras", .url = "https://api.cerebras.ai/v1/models" },
+    .{ .id = "fireworks", .url = "https://api.fireworks.ai/inference/v1/models" },
+    .{ .id = "together", .url = "https://api.together.xyz/v1/models" },
+    .{ .id = "xai", .url = "https://api.x.ai/v1/models" },
+    .{ .id = "nvidia", .url = "https://integrate.api.nvidia.com/v1/models" },
+    .{ .id = "vercel-ai-gateway", .url = "https://ai-gateway.vercel.sh/v1/models" },
+    .{ .id = "moonshotai", .url = "https://api.moonshot.ai/v1/models" },
+};
+
+/// The outcome texts of a key change; the reference texts (src/i18n/i18n.odin:2005-2013).
+pub const CHECKED = "Checked and saved";
+pub const UNCHECKED = "Saved (this provider has nothing ymir can check it with)";
+pub const REMOVED = "Key removed";
+pub const REFUSED = @import("chatgpt_signin.zig").REFUSED;
+
+/// The reference check runs curl with `max-time = 20`.
+const TIMEOUT_MS: u32 = 20_000;
+
+/// The HTTP status of the answer as three digits; "000" when no answer came, as curl's
+/// `%{http_code}` gives it.
+pub const Code = [3]u8;
+
+const NO_ANSWER: Code = "000".*;
+
+pub fn verify_of(id: []const u8) ?Verify {
+    for (VERIFY) |verify| {
+        if (std.mem.eql(u8, verify.id, id)) return verify;
+    }
+    return null;
+}
+
+/// A 2xx code: the key works.
+pub fn passed(code: Code) bool {
+    return code[0] == '2';
+}
+
+/// One GET of `url` with `key` in `header`; null `transport`: no request can go out, so no
+/// answer.
+pub fn check(
+    arena: std.mem.Allocator,
+    transport: ?service.Transport,
+    url: []const u8,
+    key: []const u8,
+    header: Header,
+) error{OutOfMemory}!Code {
+    const http = transport orelse return NO_ANSWER;
+    const origin = origin: {
+        const after_scheme = (std.mem.find(u8, url, "://") orelse return NO_ANSWER) + 3;
+        const end = std.mem.findScalarPos(u8, url, after_scheme, '/') orelse url.len;
+        break :origin service.origin_of(url[0..end]) orelse return NO_ANSWER;
+    };
+    var headers: [2]service.Header = undefined;
+    var count: usize = 0;
+    var authorization: []const u8 = "";
+    switch (header) {
+        .bearer => if (key.len > 0) {
+            authorization = try std.mem.concat(arena, u8, &.{ "Bearer ", key });
+        },
+        .x_api_key => {
+            headers[0] = .{ .name = "x-api-key", .value = key };
+            headers[1] = .{ .name = "anthropic-version", .value = "2023-06-01" };
+            count = 2;
+        },
+        .goog => {
+            headers[0] = .{ .name = "x-goog-api-key", .value = key };
+            count = 1;
+        },
+    }
+    const response = http.send(arena, .{
+        .method = .GET,
+        .origin = origin,
+        .url = url,
+        .headers = headers[0..count],
+        .body = null,
+        .authorization = authorization,
+        .timeout_ms = TIMEOUT_MS,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Setup, error.Transport, error.Timeout, error.Limit => return NO_ANSWER,
+    };
+    if (response.status > 999) return NO_ANSWER;
+    var code: Code = undefined;
+    _ = std.mem.print(&code, "{d:0>3}", .{response.status}) catch unreachable;
+    return code;
+}
+
+const testing = std.testing;
+const Runner = @import("runner.zig");
+const provider_keys = @import("provider_keys.zig");
+
+/// Records the one request of a check and gives back `status`.
+const FakeCheck = struct {
+    status: u16,
+    sends: u32 = 0,
+    url: []const u8 = "",
+    authorization: []const u8 = "",
+    headers: []const service.Header = &.{},
+
+    fn transport(fake: *FakeCheck) service.Transport {
+        return .{ .context = fake, .send_fn = send, .exchange_fn = exchange };
+    }
+
+    fn send(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        request: service.Send,
+    ) service.Transport.Error!service.Response {
+        const fake: *FakeCheck = @ptrCast(@alignCast(context));
+        fake.sends += 1;
+        if (request.method != .GET or request.body != null) return error.Setup;
+        fake.url = try arena.dupe(u8, request.url);
+        fake.authorization = try arena.dupe(u8, request.authorization);
+        fake.headers = try arena.dupe(service.Header, request.headers);
+        return .{ .status = fake.status, .body = "" };
+    }
+
+    fn exchange(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: service.WebSocket,
+    ) service.Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
+    }
+};
+
+fn header_value(headers: []const service.Header, name: []const u8) ?[]const u8 {
+    for (headers) |header| {
+        if (std.mem.eql(u8, header.name, name)) return header.value;
+    }
+    return null;
+}
+
+test "provider check: one GET with the provider's header; a 2xx code is a working key" {
+    // reference: src/agent/providers_test.odin:200
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: FakeCheck = .{ .status = 200 };
+    const anthropic = verify_of("anthropic").?;
+    try testing.expectEqualStrings("https://api.anthropic.com/v1/models", anthropic.url);
+    const code = try check(arena, fake.transport(), anthropic.url, "k1", anthropic.header);
+    try testing.expectEqualStrings("https://api.anthropic.com/v1/models", fake.url);
+    try testing.expectEqualStrings("k1", header_value(fake.headers, "x-api-key").?);
+    try testing.expectEqualStrings("2023-06-01", header_value(fake.headers, "anthropic-version").?);
+    try testing.expectEqualStrings("", fake.authorization);
+    try testing.expect(passed(code));
+    try testing.expectEqualStrings("200", &code);
+    fake.status = 401;
+    const refused = try check(arena, fake.transport(), "https://u.test/models", "k", .bearer);
+    try testing.expectEqualStrings("Bearer k", fake.authorization);
+    try testing.expect(!passed(refused));
+    try testing.expectEqualStrings("401", &refused);
+    // No answer: curl's write-out code.
+    try testing.expectEqualStrings("000", &(try check(arena, null, "https://u.test/models", "k", .bearer)));
+    // Z.ai has no check URL: its key is saved unchecked.
+    try testing.expect(verify_of("zai") == null);
+}
+
+test "provider check: a key is saved only after the provider takes it" {
+    // reference: src/gui/app_providers.odin:451-460, 821-830 and src/i18n/i18n.odin:2005, 2011-2013
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ base, "env" });
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    var keys: provider_keys.Keys = try .init(gpa, io, &shell, path);
+    defer keys.deinit();
+    var fake: FakeCheck = .{ .status = 401 };
+    const sources: Runner.ProviderSources = .{
+        .keys = &keys,
+        .plugins = null,
+        .sign_in = false,
+        .transport = fake.transport(),
+    };
+    const refused = try Runner.provider_key_set(arena, sources, "openai", "sk-fake");
+    try testing.expectEqualStrings("key", refused.refused.path);
+    try testing.expectEqualStrings("The provider refused it (401)", refused.refused.text);
+    try testing.expectEqual(provider_keys.Source.none, keys.source("OPENAI_API_KEY"));
+    fake.status = 200;
+    const saved = try Runner.provider_key_set(arena, sources, "openai", "sk-fake");
+    try testing.expectEqualStrings("Checked and saved", saved.list.message);
+    try testing.expectEqualStrings("https://api.openai.com/v1/models", fake.url);
+    try testing.expectEqual(provider_keys.Source.file, keys.source("OPENAI_API_KEY"));
+    try testing.expect(saved.list.providers[1].verify);
+    const sends = fake.sends;
+    const unchecked = try Runner.provider_key_set(arena, sources, "zai", "zai-fake");
+    try testing.expectEqualStrings(
+        "Saved (this provider has nothing ymir can check it with)",
+        unchecked.list.message,
+    );
+    try testing.expectEqual(sends, fake.sends);
+    const removed = try Runner.provider_key_set(arena, sources, "openai", null);
+    try testing.expectEqualStrings("Key removed", removed.list.message);
+    try testing.expectEqual(provider_keys.Source.none, keys.source("OPENAI_API_KEY"));
+}

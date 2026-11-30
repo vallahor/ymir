@@ -318,6 +318,7 @@ test {
     _ = runner.note_sources;
     _ = @import("runner/env_file.zig");
     _ = @import("runner/provider_keys.zig");
+    _ = @import("runner/provider_check.zig");
     _ = @import("runner/chatgpt_login.zig");
     _ = @import("runner/claude_login.zig");
     _ = @import("runner/chatgpt_signin.zig");
