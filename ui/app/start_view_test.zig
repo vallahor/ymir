@@ -98,6 +98,42 @@ test "start view: an open session shows its composer and no start view" {
     try testing.expect(screen.ctx.find_tag("composer") != null);
 }
 
+// reference: src/gui/app_layout.odin:1014 (draw_empty_recent: "Continue last" opens the session
+// written last; "Recent sessions" lists at most EMPTY_RECENT = 5, a title or "(empty)").
+// Lesson 134 (user 2026-11-30) puts the list on the start view.
+test "start view: Continue last and the project's recent sessions; a click opens one" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try testing.expect(screen.ctx.find_tag("continue_last") == null);
+    const ten = "2026-11-30T10:00:00Z";
+    const eleven = "2026-11-30T11:00:00Z";
+    try screen.app.set_sessions(&.{
+        .{ .id = "s_a", .title = "Fix the build", .status = .idle, .last_active = ten },
+        .{ .id = "s_b", .title = "", .status = .idle, .last_active = eleven },
+        .{ .id = "s_c", .title = "Third", .status = .idle },
+        .{ .id = "s_d", .title = "Fourth", .status = .idle },
+        .{ .id = "s_e", .title = "Fifth", .status = .idle },
+        .{ .id = "s_f", .title = "Sixth", .status = .idle },
+    });
+    try screen.settle();
+    try testing.expect(try screen.in_start_view("continue_last"));
+    try testing.expect(try screen.in_start_view("start_session_0"));
+    try testing.expect(try screen.in_start_view("start_session_4"));
+    try testing.expect(screen.ctx.find_tag("start_session_5") == null);
+    try testing.expect(screen.has("\"Continue last\""));
+    try testing.expect(screen.has("\"Recent sessions\""));
+    try testing.expect(screen.has("\"Fix the build\""));
+    try testing.expect(screen.has("\"(empty)\""));
+    try testing.expect(!screen.has("\"Sixth\""));
+    try screen.t.click_tag(screen.ctx, "start_session_2");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .open = 2 }, screen.app.take_intent());
+    try screen.t.click_tag(screen.ctx, "continue_last");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .open = 1 }, screen.app.take_intent());
+}
+
 // reference: src/gui/app_security.odin:131 (mode_set: with no agent the mode is kept for the
 // next start). The start view's access chip opens the access menu of the project's draft.
 test "start view: the access chip opens the security choice before the start" {

@@ -401,14 +401,29 @@ test "app: a real host: two clients for two folders; the second folder is regist
     try testing.expectEqual(1, third_app.session_count());
     try testing.expectEqualStrings(session, third_app.session_id(0));
 
-    // The chooser continues the newest session of the exact folder on the existing link.
+    // The chooser shows the exact folder's sessions on the start view (lesson 134 replaces the
+    // reference's open of the newest one); the user opens one of them.
     // reference: src/gui/app_palette_test.odin:8–14 (the host supplies the exact folder's list)
     try testing.expect(!link.open_folder(&first_app, &first, arena, null));
     try testing.expect(first_app.current() == null);
     try testing.expect(link.open_folder(&first_app, &first, arena, other));
     try testing.expectEqualStrings(other, first_app.project_root());
-    try testing.expectEqualStrings(session, first_app.current() orelse return error.NoSession);
+    try testing.expect(first_app.current() == null);
     try testing.expectEqual(1, first_app.session_count());
+    try testing.expectEqualStrings(session, first_app.session_id(0));
+    first_app.intent = .{ .open = 0 };
+    try link.perform(&first_app, &first, arena, .{ .root = other });
+    try testing.expectEqualStrings(session, first_app.current() orelse return error.NoSession);
+
+    // A folder open with a session open also shows the start view: the session is left, and
+    // no session is made for the folder (lesson 134).
+    var root_buffer: [256]u8 = undefined;
+    const root = try ymir_client.discover.real_folder(io, fixture.root(), &root_buffer);
+    try testing.expect(link.open_folder(&first_app, &first, arena, root));
+    try testing.expectEqualStrings("", first_app.composer.notice());
+    try testing.expectEqualStrings(root, first_app.project_root());
+    try testing.expect(first_app.current() == null);
+    try testing.expectEqual(0, first_app.session_count());
 }
 
 // no reference test: the reference makes a new session for a folder with none

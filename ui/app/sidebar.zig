@@ -38,7 +38,7 @@ pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX +
 /// The bytes of a cut title.
 pub const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
-const TAG_BYTES_MAX = 24;
+pub const TAG_BYTES_MAX = 24;
 /// The wire cursor has up to 20 time digits, a colon and a session id.
 pub const CURSOR_BYTES_MAX = 21 + app_file.SESSION_ID_BYTES_MAX;
 
