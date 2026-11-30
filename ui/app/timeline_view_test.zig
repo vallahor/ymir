@@ -831,6 +831,47 @@ test "markdown: list items, bold and inline code wrap inside the column" {
     try testing.expect(texts > 6);
 }
 
+/// The tooltip text over the element with `tag`, after the hover delay.
+fn tip_of(f: *MarkdownFrame, tag: []const u8) ![]const u8 {
+    try f.renderer.move_to(f.ctx, tag);
+    _ = try f.record();
+    f.renderer.clock_ms += 500;
+    _ = try f.record();
+    _ = try f.record();
+    for (f.ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        return f.ctx.event_text(cmd.kind.text.text);
+    }
+    return error.MissingTooltip;
+}
+
+// reference: app_markdown.odin:1037-1100 (md_code_buttons: Wrap, Run for shell fences, Copy;
+// tips i18n.odin:2352-2355), app_term.odin:120-150 (shell_command, shell_lang)
+test "markdown: a shell fence has Run, its tips name each button, other fences have no Run" {
+    var f = try MarkdownFrame.init("```sh\n$ ls -la\nfile.txt\n$ pwd\n```\n\n```python\nprint(1)\n```");
+    defer f.deinit();
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "run_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "run_fence"));
+    try testing.expectEqualStrings("ls -la\npwd", f.view.take_run() orelse return error.NoRun);
+    try testing.expectEqual(null, f.view.take_run());
+    // A click mutes the tip of its button until another one is hovered.
+    try testing.expectEqualStrings("Copy code", try tip_of(&f, "copy_fence"));
+    try testing.expectEqualStrings("Disable line wrap", try tip_of(&f, "wrap_fence"));
+    try testing.expectEqualStrings("Run in terminal", try tip_of(&f, "run_fence"));
+    // The second fence: hovered, it has Copy and Wrap but no Run.
+    const result = try f.frame();
+    const python = try label_box(&result, "print(1)");
+    try f.renderer.push(.{ .motion = .{ .position = python.center() } });
+    _ = try f.record();
+    const hovered = try f.record();
+    try testing.expectEqual(1, std.mem.count(u8, hovered, "icon=wrap"));
+    try testing.expect(std.mem.find(u8, hovered, "icon=play") == null);
+}
+
 test "markdown: task boxes replace list markers and dim only completed items" {
     var f = try MarkdownFrame.init("- [ ] todo\n- [X] done\n- [q] ordinary\n- [x]literal");
     defer f.deinit();
