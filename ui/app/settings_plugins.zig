@@ -116,6 +116,9 @@ pub const Plugins = struct {
     path_len: u32 = 0,
     message_bytes: [MESSAGE_BYTES_MAX]u8 = undefined,
     message_len: u8 = 0,
+    /// The folder field's id from the last frame: while it has the focus, Settings leaves its
+    /// keys to it ("/" does not go to the search field).
+    field: ymui.Id = .none,
 
     /// The call the page asked for, once.
     pub fn take_wanted(plugins: *Plugins) ?Call {
@@ -271,6 +274,7 @@ fn install_row(ctx: *ymui.Context, plugins: *Plugins) Error!bool {
         .disabled = plugins.asked,
     });
     plugins.path_len = buffer.len;
+    plugins.field = typed.id;
     if (try ymui.button(ctx, @src(), "Choose…", .{
         .tag = "plugin_choose",
         .disabled = plugins.asked,

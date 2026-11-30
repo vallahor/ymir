@@ -258,8 +258,12 @@ pub const Window = struct {
             ctx.refresh(@src());
             return keyed;
         }
-        const page_input_focused = window.schema_page == .skills and
-            install_skills.field != .none and ctx.focus == install_skills.field;
+        const page_field: ymui.Id = switch (window.schema_page orelse .general) {
+            .skills => install_skills.field,
+            .plugins => window.plugins.field,
+            else => .none,
+        };
+        const page_input_focused = page_field != .none and ctx.focus == page_field;
         if (sizes.narrow) {
             // A fixed height: the body is the one box that Clay compresses, to the exact pixel.
             _ = try ymui.row_begin(ctx, @src(), .{
