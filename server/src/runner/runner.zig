@@ -7084,17 +7084,27 @@ pub fn provider_models_get(
     sources: ProviderSources,
     provider: []const u8,
 ) error{OutOfMemory}!KeyOutcome {
-    const descriptor = descriptor_module.find(provider) orelse
-        return .{ .refused = .{ .path = "provider", .text = "this provider has no model list" } };
-    if (!api_catalog.managed(provider)) {
-        return .{ .refused = .{ .path = "provider", .text = "this provider has no model list" } };
+    const no_list: KeyOutcome =
+        .{ .refused = .{ .path = "provider", .text = "this provider has no model list" } };
+    if (!api_catalog.managed(provider)) return no_list;
+    const login = api_catalog.Login.of(provider);
+    var key_env: []const u8 = undefined;
+    var url: []const u8 = undefined;
+    if (login) |route| {
+        key_env = route.key_env();
+        url = route.url();
+    } else {
+        const descriptor = descriptor_module.find(provider) orelse return no_list;
+        key_env = descriptor.key_env;
+        url = try api_catalog.models_url(arena, descriptor.base_url);
     }
-    const key = sources.keys.env.get(descriptor.key_env) orelse "";
+    const key = sources.keys.env.get(key_env) orelse "";
     if (key.len == 0 or !provider_check.secret_ok(key)) {
         return .{ .refused = .{ .path = "provider", .text = "this provider has no key" } };
     }
+    const headers = if (login) |route| try route.headers(arena, key) else &.{};
     var listed: []const api_catalog.Listed = &.{};
-    if (try api_catalog.fetch(arena, sources.transport, descriptor.base_url, key)) |body| {
+    if (try api_catalog.fetch(arena, sources.transport, url, key, headers)) |body| {
         listed = try api_catalog.parse(arena, provider, body);
     }
     var message: []const u8 = "";
