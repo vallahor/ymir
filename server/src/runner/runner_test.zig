@@ -3280,7 +3280,8 @@ test "runner: nested script call: a script's call is its own tool item under the
     // The nested call's started and completed events name the script's item as their parent.
     try testing.expectEqual(@as(usize, 2), count(lines, parent));
     try testing.expectEqual(@as(usize, 2), count(lines, "\"parent\":"));
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"alpha\",\"parent\":"));
+    const alpha = "\"output\":\"alpha\",\"result\":{},\"parent\":";
+    try testing.expectEqual(@as(usize, 1), count(lines, alpha));
 }
 
 // no reference test: git grep -n 'later failure' a0301b53d -- 'src/runner/*_test.odin'
@@ -3308,8 +3309,15 @@ test "runner: the script's retained patches are in its result" {
     try run_turn(&runner);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
-    // The completed item has the field as JSON; the started item has none.
-    try testing.expectEqual(1, count(lines, "\"result\":" ++ details));
+    // The completed item has the field as JSON, its keys sorted; the started item has none.
+    const sorted =
+        \\{"nestedCalls":{"calls":[{"arguments":{"path":"a"},
+    ++
+        \\"details":{"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"},"id":"c1/1","name":"edit","status":"ok"}],
+    ++
+        \\"complete":true,"omitted":0}}
+    ;
+    try testing.expectEqual(1, count(lines, "\"result\":" ++ sorted));
     try testing.expectEqual(0, count(lines, "\"x-ymir/nested\":"));
 }
 
@@ -3405,10 +3413,39 @@ test "runner: a direct edit's completed tool item has its patch in the result" {
     try run_turn(&runner);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
-    // The completed item has the details as its result; a direct call has no nested field.
-    const result = "\"output\":\"Edited a\",\"result\":" ++ details;
+    // The completed item has the details as its result, its keys sorted; a direct call has no
+    // nested field.
+    const sorted = "{\"edits\":1,\"line\":1,\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\\n\",\"path\":\"a\"}";
+    const result = "\"output\":\"Edited a\",\"result\":" ++ sorted;
     try testing.expectEqual(@as(usize, 1), count(lines, result));
     try testing.expectEqual(@as(usize, 0), count(lines, "\"x-ymir/nested\":"));
+}
+
+// reference: src/runner/translate.odin:244 (tool_complete publishes the details as a json.Value)
+// reference: src/api/codec_test.odin:177 (json.Value objects are written with sorted keys)
+// reference: src/agent_core/agent_core.odin:2358 (no details go out as {})
+test "runner: tool item result: keys sorted, and {} on a completed call with no details" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{ .call_id = "c1", .name = "grep", .args = "{\"pattern\":\"x\"}" } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "x1", .details = "{\"b\":1,\"a\":true}" } },
+        .{ .tool_start = .{ .call_id = "c2", .name = "read", .args = "{\"path\":\"a\"}" } },
+        .{ .tool_end = .{ .call_id = "c2", .output = "y2" } },
+    };
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var options = fixture.options(fixture.root, null);
+    options.agent = script_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+        "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    const sorted = "\"output\":\"x1\",\"result\":{\"a\":true,\"b\":1}";
+    try testing.expectEqual(@as(usize, 1), count(lines, sorted));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"y2\",\"result\":{},"));
 }
 
 test "runner: a failed call with no details has an empty object as its result, live and stored" {

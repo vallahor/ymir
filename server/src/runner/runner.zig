@@ -1823,6 +1823,11 @@ fn publish_tool_item(
     var time_buffer: [24]u8 = undefined;
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
+    // The result goes out with sorted keys, whatever order the tool wrote its details in.
+    const result = if (out.details.len == 0)
+        ""
+    else
+        try codec.sorted_json(arena_state.allocator(), out.details);
     const tool_item: highlight.ToolItem = .{
         .tool = tool.name,
         .args = tool.args,
@@ -1844,7 +1849,7 @@ fn publish_tool_item(
             .tool = tool.name,
             .args = .{ .json = if (tool.args.len > 0) tool.args else "{}" },
             .output = out.output,
-            .result = .{ .json = out.details },
+            .result = .{ .json = result },
             .@"error" = out.error_text,
             .parent = if (tool.parent.len > 0) tool.parent else null,
             .@"x-ymir/pending" = event_type == .@"item.started" and tool.pending,
@@ -1901,12 +1906,11 @@ fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
         var taken = runner.open_tools.orderedRemove(index);
         defer taken.free(runner.gpa);
         const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
-        // A failed call always has a result: its details, else an empty object.
-        const no_details = end.is_error and end.details.len == 0;
+        // An ended call always has a result: its details, else an empty object.
         return runner.publish_tool_item(.@"item.completed", &taken, status, .{
             .output = end.output,
             .error_text = if (end.is_error) end.output else null,
-            .details = if (no_details) "{}" else end.details,
+            .details = if (end.details.len == 0) "{}" else end.details,
         });
     }
 }

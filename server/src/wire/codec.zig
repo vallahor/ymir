@@ -324,6 +324,65 @@ pub fn write_float(w: *std.Io.Writer, value: f64) EncodeError!void {
     try w.writeAll(digits[split..digit_count]);
 }
 
+/// JSON text written again with the keys of each object sorted by their bytes, so an
+/// encoding is stable whatever order the producer wrote. Text that does not parse stays as
+/// it came, and so does a value nested deeper than `scan.DEPTH_MAX`.
+pub fn sorted_json(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{
+        .duplicate_field_behavior = .use_last,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return text,
+    };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    write_sorted(arena, &out.writer, value, 0) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+        error.TooDeep, error.NonFiniteFloat => return text,
+    };
+    return out.written();
+}
+
+fn write_sorted(
+    arena: std.mem.Allocator,
+    w: *std.Io.Writer,
+    value: std.json.Value,
+    depth: u32,
+) (EncodeError || std.mem.Allocator.Error)!void {
+    if (depth >= scan.DEPTH_MAX) return error.TooDeep;
+    switch (value) {
+        .null => try w.writeAll("null"),
+        .bool => |flag| try w.writeAll(if (flag) "true" else "false"),
+        .integer => |number| try w.print("{d}", .{number}),
+        .float => |number| try write_float(w, number),
+        .number_string => |number| try w.writeAll(number),
+        .string => |text| try write_string(w, text),
+        .array => |list| {
+            try w.writeByte('[');
+            for (list.items, 0..) |item, index| {
+                if (index > 0) try w.writeByte(',');
+                try write_sorted(arena, w, item, depth + 1);
+            }
+            try w.writeByte(']');
+        },
+        .object => |map| {
+            const keys = try arena.dupe([]const u8, map.keys());
+            std.mem.sort([]const u8, keys, {}, key_less);
+            try w.writeByte('{');
+            for (keys, 0..) |key, index| {
+                if (index > 0) try w.writeByte(',');
+                try write_string(w, key);
+                try w.writeByte(':');
+                try write_sorted(arena, w, map.get(key).?, depth + 1);
+            }
+            try w.writeByte('}');
+        },
+    }
+}
+
+fn key_less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
 // Decoding
 
 pub const DecodeError = error{
@@ -665,6 +724,16 @@ fn expect_encoded(
     defer out.deinit();
     try encode(&out.writer, value);
     try testing.expectEqualStrings(expected, out.written());
+}
+
+// reference: src/api/codec_test.odin:177
+test "codec: json.Value objects are written with sorted keys" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sorted = try sorted_json(arena, "{\"b\":1,\"a\":true}");
+    try testing.expectEqualStrings("{\"a\":true,\"b\":1}", sorted);
+    try testing.expectEqualStrings("{", try sorted_json(arena, "{"));
 }
 
 test "codec: member order, optionals and omit_empty" {
