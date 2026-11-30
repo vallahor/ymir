@@ -611,6 +611,7 @@ pub const Status = struct {
             ctx,
             more_skills != null and action == .none and status.more.card == .none,
             @max(0, StatusMore.flank(width, line / 20) - 2 * gap),
+            status.row_id,
         );
         ymui.row_end(ctx);
         return action;
@@ -739,7 +740,14 @@ pub const Status = struct {
                 gap = 0;
             }
             if (kind == .usage) {
-                try usage_view.draw(&status.usage_popover, &status.usage, ctx, true, width);
+                try usage_view.draw(
+                    &status.usage_popover,
+                    &status.usage,
+                    ctx,
+                    true,
+                    width,
+                    status.row_id,
+                );
             } else if (kind == .skills) {
                 if (try draw_skills_chip(ctx, skills.?)) action = .skills;
             } else {

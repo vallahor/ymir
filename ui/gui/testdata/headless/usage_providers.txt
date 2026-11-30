@@ -3,10 +3,10 @@ usage-host 1795435201000 "[]"
 expect-not "=Usage"
 usage-host 1795435201000 "[\"x-ymir/usage\"]"
 usage-reply usage_data/usage_providers_1.json
-move "=Usage"
-wait "=Usage unavailable"
+# An unavailable reply has no windows: the row shows no usage part
+# (reference app_statusrow.odin:209).
+expect-not "=Usage"
 expect-not "=0%"
-move 10 10
 fake-model openrouter test
 advance 1000
 usage-reply usage_data/usage_providers_2.json
