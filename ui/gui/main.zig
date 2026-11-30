@@ -705,6 +705,7 @@ fn app_screen(
         .report = report_or_null,
         .project_folder = project_folder,
         .state_dir = persistence.directory(),
+        .state_root = persistence.root,
         .environ = init.environ_map,
     });
     persistence.save_on_exit(io, gpa, &app, app.project_root());
@@ -717,6 +718,7 @@ const Loop = struct {
     report: ?*gui.frame_stats.Report,
     project_folder: []const u8,
     state_dir: ?std.Io.Dir,
+    state_root: ?[]const u8,
     environ: *const std.process.Environ.Map,
 };
 
@@ -726,6 +728,28 @@ fn reveal_file(io: std.Io, arena: std.mem.Allocator, root: []const u8, relative:
         std.log.warn("Cannot reveal project file: {t}", .{err});
         return;
     };
+    finder_reveal(io, arena, path);
+}
+
+/// Settings → Storage's Show: the state root, or its pasted texts.
+fn reveal_storage(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    item: @FieldType(App, "storage_page").Item,
+) void {
+    if (builtin.os.tag != .macos) return;
+    const path = switch (item) {
+        .sessions => root,
+        .pastes => std.fs.path.join(arena, &.{ root, "pastes" }) catch |err| {
+            std.log.warn("Cannot reveal the pasted texts: {t}", .{err});
+            return;
+        },
+    };
+    finder_reveal(io, arena, path);
+}
+
+fn finder_reveal(io: std.Io, arena: std.mem.Allocator, path: []const u8) void {
     const result = std.process.run(arena, io, .{
         .argv = &.{ "/usr/bin/open", "-R", "--", path },
         .stdout_limit = .limited(4096),
@@ -735,7 +759,7 @@ fn reveal_file(io: std.Io, arena: std.mem.Allocator, root: []const u8, relative:
         std.log.warn("Cannot start Finder: {t}", .{err});
         return;
     };
-    if (!result.term.success()) std.log.warn("Finder did not reveal the project file", .{});
+    if (!result.term.success()) std.log.warn("Finder did not reveal {s}", .{path});
 }
 
 /// The frame loop of the app screen. It draws when an event came, a timer is due or the host
@@ -840,8 +864,18 @@ fn app_loop(
             if (app.files.take_reveal()) |relative| {
                 reveal_file(renderer.io, arena, folder, relative);
             }
-            const storage_changed = @import("state_store").Persistence
-                .refresh_storage(renderer.io, app, loop.state_dir);
+            const Persistence = @import("state_store").Persistence;
+            if (app.storage_page.take_drop()) {
+                if (loop.state_dir) |dir| {
+                    const now = std.Io.Timestamp.now(renderer.io, .real);
+                    try Persistence.drop_pastes(renderer.io, arena, dir, now);
+                }
+                app.storage_page.state = .requested;
+            }
+            if (app.storage_page.take_show()) |item| {
+                if (loop.state_root) |root| reveal_storage(renderer.io, arena, root, item);
+            }
+            const storage_changed = Persistence.refresh_storage(renderer.io, app, loop.state_dir);
             const skill_added = @import("skill_install.zig").perform(app, renderer.io, home);
             pending = if (app.intent != .none or export_request != null or
                 image_opened or storage_changed or skill_added)
