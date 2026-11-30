@@ -124,7 +124,8 @@ test "start view: the model chip opens the picker with its thinking levels" {
     try app.palette.fill(gpa, .{}, .{ .models = &.{
         .{ .provider = "anthropic", .id = "claude-opus-4-6", .name = "Live Opus" },
     } }, &.{});
-    app.status.set_setting(.{ .key = "model", .value = .{ .string = "anthropic/claude-opus-4-6" } });
+    const model = "anthropic/claude-opus-4-6";
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = model } });
     try screen.settle();
     try testing.expect(try screen.in_start_view("model"));
     try screen.t.click_tag(screen.ctx, "model");
