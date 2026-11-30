@@ -760,12 +760,18 @@ fn app_loop(
     // A frame is due at once: the host or the last intent changed the app.
     var pending: ?gui.frame_stats.Reason = .initial;
     var frames: u32 = 0;
+    // The open folder chooser is for Settings > Plugins, not for a project.
+    var picking_plugin = false;
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!renderer.quit_requested) {
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
         if (renderer.take_picked_folder()) |path| {
-            if (connection.open_folder(app, arena, path)) {
+            if (picking_plugin) {
+                // Settings > Plugins asked for the folder: it installs.
+                picking_plugin = false;
+                app.settings_window.plugins.chosen(path);
+            } else if (connection.open_folder(app, arena, path)) {
                 const mode = github.source.mode;
                 github.deinit(renderer.io);
                 app.pulls.deinit();
@@ -786,7 +792,14 @@ fn app_loop(
             @import("session_path.zig").find(app, renderer.io, .{ .project = folder });
             const frame = try renderer.draw(ctx, app, loop.report, reason);
             const image_opened = @import("composer_image.zig").open(app, renderer);
-            if (app.take_folder_picker()) renderer.pick_folder(folder);
+            if (app.take_folder_picker()) {
+                picking_plugin = false;
+                renderer.pick_folder(folder);
+            }
+            if (app.settings_window.plugins.take_pick()) {
+                picking_plugin = true;
+                renderer.pick_folder(folder);
+            }
             if (app.composer.pick_files) {
                 app.composer.pick_files = false;
                 renderer.pick_files();

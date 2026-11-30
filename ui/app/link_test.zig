@@ -7,6 +7,7 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const link = @import("link.zig");
+const plugins_file = @import("settings_plugins.zig");
 
 const testing = std.testing;
 const Client = ymir_client.Client;
@@ -336,6 +337,94 @@ test "link: Settings > Providers with no session asks the host for the project's
     try testing.expect(std.mem.find(u8, t.recorded(), "Anthropic") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Connect") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Open a main session") == null);
+}
+
+// no reference test: the reference GUI runs plugin_host in process
+// (src/gui/app_plugin_runtime.odin:147-213); git grep -n plugin a0301b53d -- 'src/gui/*_test.odin'
+// has no case for the Plugins page. Install, Trust and the switch follow the decision
+// plugin-manager-ui-install-from-a-folder-or-file-enable-each-p.
+test "link: Settings > Plugins with no session lists, trusts and enables for the project" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "link-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    var writer = peer.writer(io, &.{});
+    var buffer: [4096]u8 = undefined;
+    var reader = peer.reader(io, &buffer);
+    const head = "{\"jsonrpc\":\"2.0\",\"id\":";
+    const item = "{\"value\":{\"generation\":0,\"plugins\":[{\"id\":\"claude-subscription\"," ++
+        "\"version\":\"0.1.0\",\"runtime\":\"native\",\"roles\":\"server\",";
+    const tail = "\"active\":false,\"error\":\"\"}]}}}\n";
+    try writer.interface.writeAll(head ++ "1,\"result\":" ++ item ++
+        "\"trusted\":false,\"enabled\":false," ++ tail);
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(120, 40));
+    defer t.deinit();
+    app.settings_window.open_page(.plugins);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.current() == null);
+    // Each read below follows a call that the link made: the peer never waits for a request
+    // that the page did not send.
+    const wanted = &app.settings_window.plugins.wanted;
+    try testing.expectEqual(@as(?plugins_file.Call, .list), wanted.*);
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(app.settings_window.plugins.loaded);
+    const listed = (try reader.interface.takeDelimiter('\n')).?;
+    try testing.expect(std.mem.find(u8, listed, "\"x-ymir/plugin/inspect\"") != null);
+    try testing.expect(std.mem.find(u8, listed, "\"session\":\"\"") != null);
+    try testing.expect(std.mem.find(u8, listed, "\"project\":\"p_1\"") != null);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "claude-subscription") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "0.1.0 · native · server · not trusted") !=
+        null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Open a main session") == null);
+
+    // Trust is the user's click on the plugin's row.
+    try writer.interface.writeAll(head ++ "2,\"result\":" ++ item ++
+        "\"trusted\":true,\"enabled\":false," ++ tail);
+    try t.click_tag(ctx, "plugin_trust");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(@as(?plugins_file.Call, .{ .trust = 0 }), wanted.*);
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(!app.settings_window.plugins.asked);
+    const trusted = (try reader.interface.takeDelimiter('\n')).?;
+    try testing.expect(std.mem.find(u8, trusted, "\"x-ymir/plugin/set\"") != null);
+    try testing.expect(std.mem.find(u8, trusted, "\"action\":\"trust\"") != null);
+    try testing.expect(std.mem.find(u8, trusted, "\"plugin\":\"claude-subscription\"") != null);
+    try testing.expect(std.mem.find(u8, trusted, "\"project\":\"p_1\"") != null);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "0.1.0 · native · server · disabled") !=
+        null);
+
+    // The switch enables it; Providers asks for its list again.
+    app.palette.providers.loaded = true;
+    try writer.interface.writeAll(head ++ "3,\"result\":" ++ item ++
+        "\"trusted\":true,\"enabled\":true," ++ tail);
+    try t.click_tag(ctx, "plugin_enable");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(@as(?plugins_file.Call, .{ .enable = 0 }), wanted.*);
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(!app.settings_window.plugins.asked);
+    const enabled = (try reader.interface.takeDelimiter('\n')).?;
+    try testing.expect(std.mem.find(u8, enabled, "\"action\":\"enable\"") != null);
+    try testing.expect(!app.palette.providers.loaded);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "0.1.0 · native · server · not active") !=
+        null);
 }
 
 test "link: a host that does not list project/sessions or settings/read gets neither; a new session is listed" {

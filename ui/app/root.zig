@@ -49,6 +49,7 @@ test {
     _ = @import("status.zig");
     _ = @import("card.zig");
     _ = @import("palette.zig");
+    _ = @import("settings_plugins.zig");
     _ = @import("schema.zig");
     _ = @import("mention.zig");
     _ = @import("skills_menu.zig");
