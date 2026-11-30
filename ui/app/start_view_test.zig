@@ -98,23 +98,38 @@ test "start view: an open session shows its composer and no start view" {
     try testing.expect(screen.ctx.find_tag("composer") != null);
 }
 
-// no reference test: git grep -n 'Start worktree' a0301b53d -- src/gui src/i18n finds none;
-// lesson 134 (user 2026-11-30): the start view lists the project's sessions; a click opens one.
-test "start view: the project's sessions show, and a click opens one" {
+// reference: src/gui/app_layout.odin:1014 (draw_empty_recent: "Continue last" opens the session
+// written last; "Recent sessions" lists at most EMPTY_RECENT = 5, a title or "(empty)").
+// Lesson 134 (user 2026-11-30) puts the list on the start view.
+test "start view: Continue last and the project's recent sessions; a click opens one" {
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
+    try testing.expect(screen.ctx.find_tag("continue_last") == null);
+    const ten = "2026-11-30T10:00:00Z";
+    const eleven = "2026-11-30T11:00:00Z";
     try screen.app.set_sessions(&.{
-        .{ .id = "s_alpha", .title = "Fix the build", .status = .idle },
-        .{ .id = "s_beta", .title = "", .status = .idle },
+        .{ .id = "s_a", .title = "Fix the build", .status = .idle, .last_active = ten },
+        .{ .id = "s_b", .title = "", .status = .idle, .last_active = eleven },
+        .{ .id = "s_c", .title = "Third", .status = .idle },
+        .{ .id = "s_d", .title = "Fourth", .status = .idle },
+        .{ .id = "s_e", .title = "Fifth", .status = .idle },
+        .{ .id = "s_f", .title = "Sixth", .status = .idle },
     });
     try screen.settle();
+    try testing.expect(try screen.in_start_view("continue_last"));
     try testing.expect(try screen.in_start_view("start_session_0"));
-    try testing.expect(try screen.in_start_view("start_session_1"));
+    try testing.expect(try screen.in_start_view("start_session_4"));
+    try testing.expect(screen.ctx.find_tag("start_session_5") == null);
+    try testing.expect(screen.has("\"Continue last\""));
+    try testing.expect(screen.has("\"Recent sessions\""));
     try testing.expect(screen.has("\"Fix the build\""));
-    // A session with no title shows its id, as its sidebar row does.
-    try testing.expect(screen.has("\"s_beta\""));
-    try screen.t.click_tag(screen.ctx, "start_session_1");
+    try testing.expect(screen.has("\"(empty)\""));
+    try testing.expect(!screen.has("\"Sixth\""));
+    try screen.t.click_tag(screen.ctx, "start_session_2");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .open = 2 }, screen.app.take_intent());
+    try screen.t.click_tag(screen.ctx, "continue_last");
     try screen.settle();
     try testing.expectEqual(Intent{ .open = 1 }, screen.app.take_intent());
 }
