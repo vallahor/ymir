@@ -892,3 +892,84 @@ test "worker tabs: only the root's fresh updates change the roster; worker input
     app.intent = .{ .submit = .queue };
     try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
 }
+
+// reference: src/gui/app_workers.odin:867 (load_worker reads the worker's own transcript into
+// its view; worker_tick reads it again while it runs) and app_worker_refresh_test.odin:136.
+test "worker timeline: the tab shows its own transcript and its live events" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-timeline",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{" ++
+        "\"session\":{\"id\":\"w\",\"title\":\"Run\",\"status\":\"running\",\"last_seq\":1}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+        "\"snapshot_seq\":1,\"session\":{\"id\":\"w\",\"status\":\"running\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Worker transcript\"}}]}}}\n");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "w", .state = "running" });
+    app.open_worker(0);
+    var buffer: [@import("worker_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("Loading…", app.worker_empty_text(&buffer));
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(1, app.worker_timeline.row_count());
+    try testing.expectEqual(0, app.timeline.row_count());
+    const event = try std.json.parseFromSliceLeaky(ymir_client.wire.Event, scratch,
+        \\{"session":"w","seq":2,"type":"item.started","item":"a_2",
+        \\"data":{"id":"a_2","kind":"agent_message","status":"completed",
+        \\"data":{"text":"Live line"}}}
+    , .{});
+    try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
+    try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
+    try testing.expectEqual(2, app.worker_timeline.row_count());
+    try testing.expectEqual(0, app.timeline.row_count());
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(100, 24));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Worker transcript") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Live line") != null);
+}
+
+// reference: src/gui/app_workers.odin:339 (worker_empty_text); the texts are
+// src/i18n/i18n.odin:800-802, 905 and 909 (EN).
+test "worker timeline: an empty view names why it has no rows" {
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_current("root");
+    var buffer: [@import("worker_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("Transcript unavailable", app.worker_empty_text(&buffer));
+    try app.workers.update(.{ .session = "q", .state = "queued" });
+    try app.workers.update(.{ .session = "r", .state = "running" });
+    try app.workers.update(.{ .session = "d", .state = "done" });
+    app.open_worker(0);
+    try testing.expectEqualStrings("Queued: at most 4 workers run at once; " ++
+        "it starts when one of them ends", app.worker_empty_text(&buffer));
+    app.open_worker(1);
+    try testing.expectEqualStrings("Loading…", app.worker_empty_text(&buffer));
+    app.set_worker_load("r", .missing);
+    try testing.expectEqualStrings("Starting… its transcript shows once it writes", app.worker_empty_text(&buffer));
+    app.set_worker_load("r", .failed);
+    try testing.expectEqualStrings("Transcript could not be read", app.worker_empty_text(&buffer));
+    app.set_worker_load("r", .ready);
+    try testing.expectEqualStrings("(empty)", app.worker_empty_text(&buffer));
+    app.open_worker(2);
+    try testing.expectEqualStrings("Loading…", app.worker_empty_text(&buffer));
+    app.set_worker_load("d", .missing);
+    try testing.expectEqualStrings("Transcript file not found", app.worker_empty_text(&buffer));
+}
