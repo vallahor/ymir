@@ -305,7 +305,9 @@ test "timeline find: reveal opens the work group and scrolls to the matched outp
     try s.open("ONE at end");
     try s.see("1/1");
     try s.see("role=mono color=muted \"ONE at end\"");
-    try t.expect(s.app.view.last_first > 20);
+    // no reference test: app_tools.odin:705-718 (a tall output shows its end: the hit there
+    // needs no Show all); `git grep -n tfind_out_line a0301b53d -- 'src/gui/*test*'` (none)
+    try s.see("\"Show all\"");
     try s.click("find_close");
     try t.expect(!s.app.view.open.isSet(2));
     try t.expect(!s.app.view.groups_open.isSet(2));
@@ -388,6 +390,22 @@ test "timeline find: Escape restores focus selection and wheel position; close c
     try s.click("find_close");
     try t.expectEqual(0, s.app.view.last_first);
     try t.expectEqual(focus, s.ctx.focus);
+}
+
+// no reference test: `git grep -n tfind_out_line a0301b53d -- 'src/gui/*test*'` (none);
+// reference: src/gui/app_tools.odin:733-738 (a find hit in a tall output: its line shows)
+test "timeline find: a hit in the hidden start of a tall output shows the whole output" {
+    const tall =
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"Read it"}},
+        \\{"id":"b","kind":"tool_call","status":"completed","data":{"tool":"read","output":"
+    ++ "ONE at start\\n" ++ repeat("line\\n", 45) ++ "end\"}}";
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ tall ++ "]}");
+    defer s.deinit();
+    try s.open("ONE at start");
+    try s.see("1/1");
+    try s.see("role=mono color=muted \"ONE at start\"");
+    try t.expect(s.app.view.output_full.isSet(1));
 }
 
 test "timeline find: a session switch forgets hits and cannot reopen the old output" {

@@ -71,6 +71,7 @@ text 7,15 1x1 role=mono color=text "z"
 text 4,16 1x1 role=ui color=muted "▾"
 text 6,16 6x1 role=ui color=muted "Output"
 text 4,17 4x1 role=mono color=muted "done"
+text 70,18 4x1 role=small color=faint_text "Wrap"
 text 75,18 4x1 role=small color=faint_text "Copy"
 scissor_end 0,0 0x0
 scissor_start 1,19 78x4

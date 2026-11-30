@@ -144,7 +144,9 @@ test "timeline_view: a frame at ROWS_BIG rows lays out the changed rows and draw
     view.key(&timeline, .enter);
     try frame(&t, ctx, probe);
     try testing.expectEqual(1, view.stats.rows_laid_out);
-    try testing.expectEqual(3, view.row_lines(2).len);
+    // no reference test: the row, its two output lines and the bar under them
+    // (app_tools.odin:886 tool_out_bar); `git grep -n ROWS_BIG a0301b53d` (none)
+    try testing.expectEqual(4, view.row_lines(2).len);
     try testing.expect(std.mem.find(u8, t.recorded(), "line two") != null);
 }
 
@@ -1072,6 +1074,67 @@ test "script card: a tall output shows its end, Show all shows the rest, Copy co
     const kept = @min(lines.items.len, ymui.testing.clipboard_bytes_max);
     try testing.expectEqualStrings(lines.items[0..kept], f.renderer.clipboard_text());
     _ = try text_at(try f.record(), "\"Copied\"");
+}
+
+// reference: src/gui/app_layout.odin:740-741 (every open tool draws tool_output_block),
+// app_tools.odin:705-731 (the last lines until Show all; empty: "(no output)", i18n.odin:817),
+// 886-915 (right-aligned Copy, Show all, then Wrap / No wrap; i18n.odin:862, 2331, 2248, 2249)
+test "tool output: every open tool has Copy, Show all and Wrap under its output" {
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(gpa);
+    for (1..40) |n| try output.print(gpa, "line {d}\n", .{n});
+    const long = comptime long: {
+        var bytes: []const u8 = "line 40";
+        for (0..40) |_| bytes = bytes ++ " word";
+        break :long bytes;
+    };
+    try output.appendSlice(gpa, long);
+    var fields: std.ArrayList(u8) = .empty;
+    defer fields.deinit(gpa);
+    try fields.print(gpa, "\"args\":{{\"command\":\"make\"}},\"output\":{f}", .{
+        std.json.fmt(output.items, .{}),
+    });
+    var f = try MarkdownFrame.init_tool("bash", fields.items, "completed");
+    defer f.deinit();
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 1400 }, 1));
+    f.lines = 80;
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const short = try f.record();
+    _ = try text_at(short, "\"line 25\"");
+    try testing.expect(std.mem.find(u8, short, "\"line 24\"") == null);
+    try testing.expect(std.mem.find(u8, short, "\"Output\"") == null);
+    const wrap = try text_at(short, "\"Wrap\"");
+    const all = try text_at(short, "\"Show all\"");
+    const copy = try text_at(short, "\"Copy\"");
+    try testing.expect(wrap < all and all < copy);
+    // Not wrapped: the long line is one label.
+    _ = try text_at(short, "\"" ++ long ++ "\"");
+    try click(&f, try label_center(&try f.frame(), "Show all"));
+    const full = try f.record();
+    _ = try text_at(full, "\"line 1\"");
+    _ = try text_at(full, "\"Show less\"");
+    try click(&f, try label_center(&try f.frame(), "Wrap"));
+    const wrapped = try f.record();
+    _ = try text_at(wrapped, "\"No wrap\"");
+    try testing.expect(std.mem.find(u8, wrapped, "\"" ++ long ++ "\"") == null);
+    _ = try text_at(wrapped, "\"line 40 word");
+    try click(&f, try label_center(&try f.frame(), "Copy"));
+    const kept = @min(output.items.len, ymui.testing.clipboard_bytes_max);
+    try testing.expectEqualStrings(output.items[0..kept], f.renderer.clipboard_text());
+
+    var empty = try MarkdownFrame.init_tool(
+        "bash",
+        "\"args\":{\"command\":\"true\"},\"output\":\"\"",
+        "completed",
+    );
+    defer empty.deinit();
+    try open_group(&empty);
+    empty.view.set_open(0, true);
+    const none = try empty.record();
+    _ = try text_at(none, "\"(no output)\"");
+    try testing.expect(std.mem.find(u8, none, "\"Copy\"") == null);
 }
 
 // no reference test: lesson 127 (user decision 2026-11-29: a solid '+'/'-' sign and a 2-3 px
