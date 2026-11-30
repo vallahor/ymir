@@ -459,11 +459,31 @@ const MarkdownFrame = struct {
                 "\"data\":{{\"text\":{f}}}}}]}}",
             .{std.json.fmt(body, .{})},
         );
+        try f.load(json);
+        return f;
+    }
+
+    /// A frame of one tool call of `tool` with `args` (JSON), its `output` and `status`.
+    fn init_tool(tool: []const u8, args: []const u8, output: []const u8, status: []const u8) !MarkdownFrame {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+        errdefer f.deinit();
+        const json = try f.arena.allocator().print(
+            "{{\"snapshot_seq\":1," ++
+                "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+                "\"items\":[{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"{s}\"," ++
+                "\"data\":{{\"tool\":\"{s}\",\"args\":{s},\"output\":{f}}}}}]}}",
+            .{ status, tool, args, std.json.fmt(output, .{}) },
+        );
+        try f.load(json);
+        return f;
+    }
+
+    fn load(f: *MarkdownFrame, json: []const u8) !void {
+        const arena = f.arena.allocator();
         const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, .{
             .ignore_unknown_fields = true,
         });
         try f.timeline.load(arena, snapshot);
-        return f;
     }
 
     fn deinit(f: *MarkdownFrame) void {
@@ -558,6 +578,46 @@ test "markdown: copy the fence source and show a timed check for that fence" {
     try testing.expect(std.mem.find(u8, expired, "icon=check") == null);
     try testing.expect(std.mem.find(u8, expired, "\"Copied\"") == null);
     try testing.expect(std.mem.find(u8, expired, "icon=copy") != null);
+}
+
+fn click(f: *MarkdownFrame, point: ymui.event.Point) !void {
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+    _ = try f.record();
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
+    _ = try f.record();
+}
+
+// reference: app_tools.odin:518 (the collapsed title's "+%d lines", i18n.odin:2330) and
+// app_layout.odin:688 (a click on the row opens and closes it; open: tool_input_block)
+test "tool card: a click opens a script row into a fence with Copy and closes it again" {
+    const code = "local a = 1\nlocal b = 2\ntext(a + b)";
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "{\"code\":\"local a = 1\\nlocal b = 2\\ntext(a + b)\"}",
+        "3",
+        "completed",
+    );
+    defer f.deinit();
+    const group = "Show Work · 1 tools · 0 retained calls · 0 running shown";
+    try click(&f, try label_center(&try ymui.renderer.run_frame(f.ctx, &f.renderer, &f), group));
+    const closed = try f.record();
+    try testing.expect(std.mem.find(u8, closed, "\"+2 lines\"") != null);
+    try testing.expect(std.mem.find(u8, closed, "local b") == null);
+    try testing.expect(std.mem.find(u8, closed, "more line") == null);
+    const header = try label_center(&try ymui.renderer.run_frame(f.ctx, &f.renderer, &f), "Script");
+    try click(&f, header);
+    const open = try f.record();
+    try testing.expect(std.mem.find(u8, open, "local b") != null);
+    try testing.expect(std.mem.find(u8, open, "\"+2 lines\"") == null);
+    try testing.expect(f.ctx.find_tag("markdown_fence") != null);
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
+    try testing.expectEqualStrings(code, f.renderer.clipboard_text());
+    try click(&f, header);
+    const again = try f.record();
+    try testing.expect(std.mem.find(u8, again, "local b") == null);
+    try testing.expect(std.mem.find(u8, again, "\"+2 lines\"") != null);
 }
 
 test "markdown: task boxes replace list markers and dim only completed items" {
