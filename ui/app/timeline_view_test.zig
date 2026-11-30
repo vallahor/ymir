@@ -463,16 +463,16 @@ const MarkdownFrame = struct {
         return f;
     }
 
-    /// A frame of one tool call of `tool` with `args` (JSON), its `output` and `status`.
-    fn init_tool(tool: []const u8, args: []const u8, output: []const u8, status: []const u8) !MarkdownFrame {
+    /// A frame of one tool call: `fields` are the JSON fields of its data after `tool`.
+    fn init_tool(tool: []const u8, fields: []const u8, status: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
         errdefer f.deinit();
         const json = try f.arena.allocator().print(
             "{{\"snapshot_seq\":1," ++
                 "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
                 "\"items\":[{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"{s}\"," ++
-                "\"data\":{{\"tool\":\"{s}\",\"args\":{s},\"output\":{f}}}}}]}}",
-            .{ status, tool, args, std.json.fmt(output, .{}) },
+                "\"data\":{{\"tool\":\"{s}\",{s}}}}}]}}",
+            .{ status, tool, fields },
         );
         try f.load(json);
         return f;
@@ -503,6 +503,10 @@ const MarkdownFrame = struct {
             .focused = false,
             .width = ctx.metrics.size.width,
         });
+    }
+
+    fn frame(f: *MarkdownFrame) !ymui.Frame {
+        return ymui.renderer.run_frame(f.ctx, &f.renderer, f);
     }
 
     fn record(f: *MarkdownFrame) ![]const u8 {
@@ -580,6 +584,34 @@ test "markdown: copy the fence source and show a timed check for that fence" {
     try testing.expect(std.mem.find(u8, expired, "icon=copy") != null);
 }
 
+fn open_group(f: *MarkdownFrame) !void {
+    const group = "Show Work · 1 tools · 0 retained calls · 0 running shown";
+    try click(f, try label_center(&try f.frame(), group));
+}
+
+// no reference test: git grep -n "fnamemodify\|span gap" a0301b53d -- src/gui finds none; the
+// reference draws each span at the end of the one before (app_tools.odin:810-822 `out_piece`).
+test "tool card: the code spans of an output line touch, with no gap between them" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"args\":{\"path\":\"a.lua\"},\"output\":\"local f = vim.fn.fnamemodify\"," ++
+            "\"x-ymir/highlight\":[{\"field\":\"output\",\"spans\":" ++
+            "[[0,5,1],[10,3,8],[13,1,14],[14,2,8],[16,1,14],[17,11,5]]}]",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    try click(&f, try label_center(&try f.frame(), "Read"));
+    const result = try f.frame();
+    const pieces = [_][]const u8{ " f = ", "vim", ".", "fn" };
+    var end = (try label_box(&result, "local")).x + (try label_box(&result, "local")).width;
+    for (pieces) |piece| {
+        const box = try label_box(&result, piece);
+        try testing.expectEqual(end, box.x);
+        end = box.x + box.width;
+    }
+}
+
 fn click(f: *MarkdownFrame, point: ymui.event.Point) !void {
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
     _ = try f.record();
@@ -593,18 +625,16 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     const code = "local a = 1\nlocal b = 2\ntext(a + b)";
     var f = try MarkdownFrame.init_tool(
         "codemode",
-        "{\"code\":\"local a = 1\\nlocal b = 2\\ntext(a + b)\"}",
-        "3",
+        "\"args\":{\"code\":\"local a = 1\\nlocal b = 2\\ntext(a + b)\"},\"output\":\"3\"",
         "completed",
     );
     defer f.deinit();
-    const group = "Show Work · 1 tools · 0 retained calls · 0 running shown";
-    try click(&f, try label_center(&try ymui.renderer.run_frame(f.ctx, &f.renderer, &f), group));
+    try open_group(&f);
     const closed = try f.record();
     try testing.expect(std.mem.find(u8, closed, "\"+2 lines\"") != null);
     try testing.expect(std.mem.find(u8, closed, "local b") == null);
     try testing.expect(std.mem.find(u8, closed, "more line") == null);
-    const header = try label_center(&try ymui.renderer.run_frame(f.ctx, &f.renderer, &f), "Script");
+    const header = try label_center(&try f.frame(), "Script");
     try click(&f, header);
     const open = try f.record();
     try testing.expect(std.mem.find(u8, open, "local b") != null);

@@ -49,18 +49,18 @@ text 10,17 1x1 role=ui color=muted "▯" icon=file
 text 11,17 5x1 role=ui color=text "c.zig"
 text 4,18 15x1 role=mono color=faint "@@ -3,3 +3,3 @@"
 text 4,19 3x1 role=mono color=text " fn" code=keyword
-text 8,19 2x1 role=mono color=text " f" code=function
-text 11,19 3x1 role=mono color=text "() "
-text 15,19 4x1 role=mono color=text "void" code=type
-text 20,19 2x1 role=mono color=text " {"
+text 7,19 2x1 role=mono color=text " f" code=function
+text 9,19 3x1 role=mono color=text "() "
+text 12,19 4x1 role=mono color=text "void" code=type
+text 16,19 2x1 role=mono color=text " {"
 rectangle 1,20 78x1 color=diff_remove radius=none
 text 4,20 5x1 role=mono color=text "-    "
-text 10,20 3x1 role=mono color=text "old" code=function
-text 14,20 3x1 role=mono color=text "();"
+text 9,20 3x1 role=mono color=text "old" code=function
+text 12,20 3x1 role=mono color=text "();"
 rectangle 1,21 78x1 color=diff_add radius=none
 text 4,21 5x1 role=mono color=text "+    "
-text 10,21 3x1 role=mono color=text "new" code=function
-text 14,21 3x1 role=mono color=text "();"
+text 9,21 3x1 role=mono color=text "new" code=function
+text 12,21 3x1 role=mono color=text "();"
 text 4,22 2x1 role=mono color=text " }"
 text 1,23 1x1 role=ui color=muted "‹" icon=chevron_left
 text 3,23 56x1 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"

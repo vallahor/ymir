@@ -83,18 +83,18 @@ text 272,461.75 16x16 role=ui color=muted "▯" icon=file
 text 294,461.75 40x16 role=ui color=text "c.zig"
 text 208,482.5 120x16 role=mono color=faint "@@ -3,3 +3,3 @@"
 text 208,504 24x16 role=mono color=text " fn" code=keyword
-text 236,504 16x16 role=mono color=text " f" code=function
-text 256,504 24x16 role=mono color=text "() "
-text 284,504 32x16 role=mono color=text "void" code=type
-text 320,504 16x16 role=mono color=text " {"
+text 232,504 16x16 role=mono color=text " f" code=function
+text 248,504 24x16 role=mono color=text "() "
+text 272,504 32x16 role=mono color=text "void" code=type
+text 304,504 16x16 role=mono color=text " {"
 rectangle 188,525.5 586x21.5 color=diff_remove radius=none
 text 208,525.5 40x16 role=mono color=text "-    "
-text 252,525.5 24x16 role=mono color=text "old" code=function
-text 280,525.5 24x16 role=mono color=text "();"
+text 248,525.5 24x16 role=mono color=text "old" code=function
+text 272,525.5 24x16 role=mono color=text "();"
 rectangle 188,547 586x21.5 color=diff_add radius=none
 text 208,547 40x16 role=mono color=text "+    "
-text 252,547 24x16 role=mono color=text "new" code=function
-text 280,547 24x16 role=mono color=text "();"
+text 248,547 24x16 role=mono color=text "new" code=function
+text 272,547 24x16 role=mono color=text "();"
 text 208,568.5 16x16 role=mono color=text " }"
 text 192,594.75 16x16 role=ui color=muted "‹" icon=chevron_left
 text 216,594.75 448x16 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
