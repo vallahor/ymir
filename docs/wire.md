@@ -146,6 +146,7 @@ later `initialize` replies.
 | `x-ymir/backlog/clear` | drive | runner | `session`, `state`, `id`, `confirm` | `{removed}` |
 | `x-ymir/files/find` | view | runner | `session`, `query`, `limit` | `{paths, backend}` |
 | `x-ymir/symbols/find` | view | runner | `session`, `path`, `query` | `{symbols, state, bind_path}` |
+| `x-ymir/fs/exists` | view | runner | `session`, `paths` | `{paths}` |
 | `x-ymir/grammars/status` | view | runner | `session` | `{languages, files, truncated}` |
 | `x-ymir/grammars/install` | drive | runner | `session`, `ids` | `{ids}` |
 | `x-ymir/providers/list` | view | runner | `session` | `{providers, env_file}` |
@@ -289,6 +290,15 @@ Notes on the served methods:
   It shares the find threads of `x-ymir/files/find`; a busy server returns `overloaded`. Test:
   `server/src/runner/runner_test.zig`
   "runner: x-ymir/symbols/find gives the definitions of a mention's file and checks its params".
+- `x-ymir/fs/exists` tells a client (the GUI's ask ref chips and chat path links) whether paths name files. The
+  runner answers it: it holds the session's project root and read policy. `paths` (at most 256, else
+  `invalid_params` with `path` `paths`) are each relative to the project root or absolute. Each answer in `paths`
+  has `path` (as sent), `exists` and `abs` (the absolute path, only when `exists`). A path exists when it is a
+  regular file inside the root, opened part by part with no symbolic link followed, and the read policy allows a
+  background read of it (no card, no audit row). A path outside the root, through a link, with `..`, or denied
+  answers `exists: false` with no `abs`: the reply tells nothing about it. Test:
+  `server/src/runner/runner_test.zig`
+  "runner: x-ymir/fs/exists: project files exist; denied, outside and folder paths do not".
 - `x-ymir/grammars/status` gives the census of the project's languages: the runner counts the files of the
   project root by extension when the session opens (at most 20000 files, 5 s, 32 languages; `truncated` says a
   limit stopped it). Each language has `name` (the grammar id; for an unknown extension, the extension),
@@ -394,7 +404,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/grammar.progress` | no | XGrammarProgressData: `id`, `state` (`running`, `installed`, `failed`), `note` (why it failed) of one grammar of an `x-ymir/grammars/install` |
 | `x-ymir/grammars.installed` | no | XGrammarsInstalledData: `installed` (ids), `failed` (`id`, `note` each) at the end of an `x-ymir/grammars/install` |
 
-`files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`,
+`files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress` and
 `x-ymir/grammars.installed` are not in the schema file. The schema includes `session/export`;
 the wire id identifies the current schema bytes.

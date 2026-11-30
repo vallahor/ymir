@@ -1103,6 +1103,26 @@ pub const XFilesFindResult = struct {
     backend: SearchBackend,
 };
 
+pub const XFsExistsParams = struct {
+    session: []const u8,
+    /// Each relative to the project root or absolute; at most 256.
+    paths: []const []const u8,
+};
+
+pub const XFsExistsAnswer = struct {
+    /// The path as the request gave it.
+    path: []const u8,
+    /// A regular file inside the project root that the read policy allows.
+    exists: bool,
+    /// The absolute path; null when `exists` is false.
+    abs: ?[]const u8 = null,
+};
+
+pub const XFsExistsResult = struct {
+    /// One answer per path, in the order of the request.
+    paths: []const XFsExistsAnswer,
+};
+
 pub const XSymbolsFindParams = struct {
     session: []const u8,
     /// The mention's path relative to the project root: a file, or a folder whose files are
@@ -1907,6 +1927,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/backlog/clear", XBacklogClearParams, XBacklogClearResult),
     types("x-ymir/files/find", XFilesFindParams, XFilesFindResult),
     types("x-ymir/symbols/find", XSymbolsFindParams, XSymbolsFindResult),
+    types("x-ymir/fs/exists", XFsExistsParams, XFsExistsResult),
     types("x-ymir/grammars/status", SessionParams, XGrammarsStatusResult),
     types("x-ymir/grammars/install", XGrammarsInstallParams, XGrammarsInstallResult),
     types("x-ymir/providers/list", SessionParams, XProvidersResult),

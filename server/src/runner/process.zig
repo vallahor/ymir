@@ -2705,7 +2705,21 @@ const PolicyFeed = struct {
     search: ?*Searcher = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
-        return .{ .context = feed, .swap_fn = swap, .roots_file_fn = allows_roots_file };
+        return .{
+            .context = feed,
+            .swap_fn = swap,
+            .roots_file_fn = allows_roots_file,
+            .read_fn = allows_read,
+        };
+    }
+
+    fn allows_read(
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        path: []const u8,
+    ) error{OutOfMemory}!bool {
+        const feed: *PolicyFeed = @ptrCast(@alignCast(context.?));
+        return feed.gate.allows_read(arena, path);
     }
 
     fn allows_roots_file(

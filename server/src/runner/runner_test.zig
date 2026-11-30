@@ -7717,6 +7717,84 @@ test "runner: x-ymir/files/find ranks the project's files for a query and checks
     defer testing.allocator.free(bad_query);
     try testing.expectEqual(@as(usize, 1), count(bad_query, "\"path\":\"query\""));
 }
+// no reference test: git grep -n 'fs/exists' a0301b53d finds no method (user decision:
+// lessons decision/the-gui-asks-the-host-whether-paths-exist-through-one-read-o.md).
+test "runner: x-ymir/fs/exists: project files exist; denied, outside and folder paths do not" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, "src");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "a" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/b.zig", .data = "b" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "secret.txt", .data = "s" });
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    try outside.dir.writeFile(testing.io, .{ .sub_path = "o.txt", .data = "o" });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const outside_root = try outside.dir.realPathFileAlloc(testing.io, ".", arena);
+    const rules = try arena.print(
+        "{{\"rules\":[{{\"deny\":\"file.read {s}/secret.txt\"}}]}}",
+        .{fixture.root},
+    );
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{rules},
+        .{ .project = fixture.root, .workspace = fixture.root },
+    );
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
+    defer gate.deinit();
+    gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
+    var options = fixture.options(fixture.root, null);
+    options.policy = gate.policy_sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const root = fixture.root;
+    const abs_a = try arena.print("{s}/a.txt", .{root});
+    const abs_secret = try arena.print("{s}/secret.txt", .{root});
+    const outside_file = try arena.print("{s}/o.txt", .{outside_root});
+    const escape = try arena.print("../{s}/o.txt", .{std.fs.path.basename(outside_root)});
+    const line = try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":1," ++
+        "\"method\":\"x-ymir/fs/exists\",\"params\":{{\"session\":\"s_1\",\"paths\":[\"a.txt\",\"./src/b.zig\",\"src\"," ++
+        "\"nope.txt\",\"secret.txt\",\"{s}\",\"{s}\",\"{s}\",\"{s}\"]}}}}", .{
+        abs_secret, outside_file, escape, abs_a,
+    });
+    const out = try send(fixture, &runner, line);
+    defer testing.allocator.free(out);
+    const expected = try arena.print("\"id\":1,\"result\":{{\"paths\":[" ++
+        "{{\"path\":\"a.txt\",\"exists\":true,\"abs\":\"{s}/a.txt\"}}," ++
+        "{{\"path\":\"./src/b.zig\",\"exists\":true,\"abs\":\"{s}/src/b.zig\"}}," ++
+        "{{\"path\":\"src\",\"exists\":false}},{{\"path\":\"nope.txt\",\"exists\":false}}," ++
+        "{{\"path\":\"secret.txt\",\"exists\":false}},{{\"path\":\"{s}\",\"exists\":false}}," ++
+        "{{\"path\":\"{s}\",\"exists\":false}},{{\"path\":\"{s}\",\"exists\":false}}," ++
+        "{{\"path\":\"{s}\",\"exists\":true,\"abs\":\"{s}\"}}]}}", .{
+        root, root, abs_secret, outside_file, escape, abs_a, abs_a,
+    });
+    try testing.expectEqual(@as(usize, 1), count(out, expected));
+    // No leak: a denied or outside path never comes back as an absolute path.
+    for ([_][]const u8{ abs_secret, outside_file }) |hidden| {
+        const leak = try arena.print("\"abs\":\"{s}\"", .{hidden});
+        try testing.expectEqual(@as(usize, 0), count(out, leak));
+    }
+    // 257 paths: one more than the limit is refused, and nothing is looked up.
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/fs/exists\"," ++
+        "\"params\":{\"session\":\"s_1\",\"paths\":[\"a.txt\"");
+    for (0..256) |_| try many.appendSlice(arena, ",\"a.txt\"");
+    try many.appendSlice(arena, "]}}");
+    const refused = try send(fixture, &runner, many.items);
+    defer testing.allocator.free(refused);
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":2,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"message\":\"paths: at most 256\""));
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"path\":\"paths\""));
+}
+
 test "runner: x-ymir/symbols/find gives the definitions of a mention's file and checks its params" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
