@@ -139,7 +139,11 @@ fn draw_recent(ctx: *Context, app: *const App) Error!?u32 {
         if (app.side.now_s > 0 and active_s > 0) {
             var age_buffer: [AGE_BYTES_MAX]u8 = undefined;
             const age = sidebar.age_short(app.side.now_s - active_s, &age_buffer);
-            _ = try ymui.label(ctx, @src(), age, .{ .role = .small, .color = .faint, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), age, .{
+                .role = .small,
+                .color = .faint,
+                .wrap = .none,
+            });
         }
         ymui.element.box_end(ctx);
     }
