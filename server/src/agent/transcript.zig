@@ -252,6 +252,7 @@ fn write_result(
         try w.writeAll(result.details);
     }
     if (result.script_calls > 0) try w.print(",\"ymirScriptCalls\":{d}", .{result.script_calls});
+    if (result.refused) try w.writeAll(",\"ymirRefused\":true");
     if (result.file_calls.len > 0) {
         try w.writeAll(",\"ymirFileCalls\":[");
         for (result.file_calls, 0..) |block, index| {
@@ -416,6 +417,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
     var details: []const u8 = "";
     var script_calls: u32 = 0;
     var file_calls: []const Block = &.{};
+    var refused = false;
     var apart = false;
     var fold_keep: ?i64 = null;
     var fold_bare: u32 = 0;
@@ -445,6 +447,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
                 file_calls = try reader.content();
                 for (file_calls) |block| if (block != .tool_call) return reader.fail(.not_json);
             },
+            .refused => refused = try reader.boolean(),
             .apart => apart = try reader.boolean(),
             .fold_keep => fold_keep = try reader.integer(),
             .fold_bare => fold_bare = std.math.cast(u32, try reader.integer()) orelse
@@ -485,6 +488,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
             .details = details,
             .script_calls = script_calls,
             .file_calls = file_calls,
+            .refused = refused,
         },
     };
     return .{ .kind = .tool_result, .blocks = result, .apart = apart };
@@ -505,6 +509,7 @@ const RowKey = enum {
     fold_skills,
     script_calls,
     file_calls,
+    refused,
 };
 
 const ROW_KEYS = std.StaticStringMap(RowKey).initComptime(.{
@@ -521,6 +526,7 @@ const ROW_KEYS = std.StaticStringMap(RowKey).initComptime(.{
     .{ "ymirFoldSkills", .fold_skills },
     .{ "ymirScriptCalls", .script_calls },
     .{ "ymirFileCalls", .file_calls },
+    .{ "ymirRefused", .refused },
 });
 
 const ROLES = std.StaticStringMap(Kind).initComptime(.{
@@ -1084,6 +1090,7 @@ test "agent transcript: a fold row keeps its kept rows; an older note goes; a ba
     );
 }
 
+// no reference test: git grep "ymirRefused\|ymirFileCalls" a0301b53d -- src finds nothing.
 test "agent transcript: a fold can recover codemode call counts and file calls" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1098,12 +1105,14 @@ test "agent transcript: a fold can recover codemode call counts and file calls" 
             .name = "read",
             .args_json = "{\"path\":\"abc\"}",
         } }},
+        .refused = true,
     } }} };
     const rows = try rows_of(arena, result, null, .{}, 0);
     const read = try parse_row(arena, rows[0], null);
     const loaded = read.blocks[0].tool_result;
     try testing.expectEqualStrings("{\"ms\":42}", loaded.details);
     try testing.expectEqual(@as(u32, 3), loaded.script_calls);
+    try testing.expect(loaded.refused);
     try testing.expectEqual(1, loaded.file_calls.len);
     try testing.expectEqualStrings("read", loaded.file_calls[0].tool_call.name);
     try testing.expectEqualStrings("{\"path\":\"abc\"}", loaded.file_calls[0].tool_call.args_json);

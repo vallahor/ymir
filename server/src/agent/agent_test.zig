@@ -1592,7 +1592,7 @@ fn payload_group(kind: payload_module.Kind) enum { tools, system, messages } {
     return switch (kind) {
         .tool => .tools,
         .base, .workdir, .instructions => .system,
-        .skill, .conversation, .tool_result => .messages,
+        .skill, .fold, .conversation, .tool_result => .messages,
     };
 }
 

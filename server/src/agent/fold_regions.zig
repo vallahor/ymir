@@ -422,3 +422,207 @@ test "fold regions: merge padded spans and find an unapplied edit by its first l
         try regions(io, arena, cwd, span, .{ .gate = &gate }),
     );
 }
+
+const REGION_SOURCE = "package a\n\nPoint :: struct {\n\tx, y: int,\n}\n\n" ++
+    "scale :: proc(p: Point, k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n\n" ++
+    "keep :: proc() {}\n";
+
+/// A call of the span: a codemode call (its Lua code) with the file call it ran, or a
+/// direct tool call. `failed` marks the result as an error; `refused`, as a policy refusal.
+const RegionCall = struct {
+    code: []const u8 = "",
+    name: []const u8,
+    args: []const u8,
+    failed: bool = false,
+    refused: bool = false,
+};
+
+/// Each call and its result, as the history holds them: the result of a codemode call keeps
+/// its file calls.
+fn region_span(arena: Allocator, calls: []const RegionCall) ![]const Message {
+    const out = try arena.alloc(Message, calls.len * 2);
+    for (calls, 0..) |call, index| {
+        const id = try arena.print("c{d}", .{index});
+        const blocks = try arena.alloc(ToolBlock, 1);
+        blocks[0] = if (call.code.len > 0) .{ .tool_call = .{
+            .id = id,
+            .name = "codemode",
+            .args_json = try std.json.Stringify.valueAlloc(arena, .{ .code = call.code }, .{}),
+        } } else .{ .tool_call = .{ .id = id, .name = call.name, .args_json = call.args } };
+        const nested = try arena.alloc(ToolBlock, 1);
+        nested[0] = .{ .tool_call = .{ .id = "", .name = call.name, .args_json = call.args } };
+        const results = try arena.alloc(ToolBlock, 1);
+        results[0] = .{ .tool_result = .{
+            .call_id = id,
+            .parts = &.{},
+            .is_error = call.failed,
+            .refused = call.refused,
+            .file_calls = if (call.code.len > 0) nested else &.{},
+        } };
+        out[index * 2] = .{ .role = .assistant, .blocks = blocks };
+        out[index * 2 + 1] = .{ .role = .user, .blocks = results };
+    }
+    return out;
+}
+
+// reference: src/agent_core/fold_regions_test.odin:28
+// The span holds each call's result, as the history does: a codemode call reports its file
+// calls there, and the failed direct edit has an error result.
+test "reference: fold regions" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock: @import("../clock.zig").FakeClock = .{};
+    const Policy = @import("../policy/layers.zig").Policy;
+    var gate: @import("../policy/gate.zig") = .init(
+        testing.allocator,
+        io,
+        try Policy.load(testing.allocator, &.{}, .{ .workspace = cwd, .project = cwd }),
+        .main,
+        clock.clock(),
+    );
+    defer gate.deinit();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.odin", .data = REGION_SOURCE });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/other.odin",
+        .data = "package a\n\nother :: proc() {}\n",
+    });
+    const access: files.Access = .{ .gate = &gate };
+    const span = try region_span(arena, &.{
+        .{
+            .code = "tools.read{path=\"src/other.odin\"}",
+            .name = "read",
+            .args = "{\"path\":\"src/other.odin\"}",
+        },
+        .{
+            .code = "tools.read{path=\"src/a.odin\", offset=3, limit=3}",
+            .name = "read",
+            .args = "{\"path\":\"src/a.odin\",\"offset\":3,\"limit\":3}",
+        },
+        .{
+            .code = "local p = \"src/a.odin\"\ntools.edit{path=p, oldText=[=[\treturn " ++
+                "{p.x * k, p.y * k}]=], newText=[=[\tq := p\n\treturn {q.x * k, q.y * k}]=]}",
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"\\treturn {p.x * k, p.y * k}\"," ++
+                "\"newText\":\"\\tq := p\\n\\treturn {q.x * k, q.y * k}\"}",
+        },
+    });
+    const got = try regions(io, arena, cwd, span, access);
+    try testing.expectEqualStrings(HEAD ++ "\n== src/a.odin lines 7-10:\n" ++
+        "scale :: proc(p: Point, k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n" ++
+        "== src/a.odin lines 3-5:\nPoint :: struct {\n\tx, y: int,\n}\n" ++ END, got);
+
+    // a failed edit (native tool): its first line is found, indentation ignored
+    const failed = try region_span(arena, &.{.{
+        .name = "edit",
+        .args = "{\"path\":\"src/a.odin\",\"edits\":[{\"oldText\":\"keep :: proc() {}\\n" ++
+            "not there\",\"newText\":\"not applied\"}]}",
+        .failed = true,
+    }});
+    try testing.expectEqualStrings(
+        HEAD ++ "\n== src/a.odin lines 12-12:\nkeep :: proc() {}\n" ++ END,
+        try regions(io, arena, cwd, failed, access),
+    );
+    try testing.expectEqualStrings("", try regions(io, arena, cwd, &.{}, access));
+    // An edit that the policy refused ran nothing: no region, unlike the reference.
+    const refused = try region_span(arena, &.{.{
+        .name = "edit",
+        .args = "{\"path\":\"src/a.odin\",\"oldText\":\"keep :: proc() {}\",\"newText\":\"x\"}",
+        .failed = true,
+        .refused = true,
+    }});
+    try testing.expectEqualStrings("", try regions(io, arena, cwd, refused, access));
+
+    const note = try std.mem.concat(arena, u8, &.{ "summary\n\n", got, "\n\nskill x was loaded" });
+    try testing.expectEqualStrings("summary\n\nskill x was loaded", try regions_cut(arena, note));
+}
+
+// The reference passes a budget of the head, the end and 60 bytes. Zig has one fixed limit
+// (BLOCK_BYTES_MAX, 6000 bytes), so three large definitions edited later fill the block: the
+// older failed edit does not fit, and the field edit, the newest, comes first as "lines 4-4".
+// reference: src/agent_core/fold_regions_test.odin:52
+test "reference: fold regions keep the newest regions under the block limit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock: @import("../clock.zig").FakeClock = .{};
+    const Policy = @import("../policy/layers.zig").Policy;
+    var gate: @import("../policy/gate.zig") = .init(
+        testing.allocator,
+        io,
+        try Policy.load(testing.allocator, &.{}, .{ .workspace = cwd, .project = cwd }),
+        .main,
+        clock.clock(),
+    );
+    defer gate.deinit();
+    const fill: [74]u8 = @splat('x');
+    const line_old = "\t// o" ++ fill[1..];
+    const line_a = "\t// a" ++ fill[1..];
+    const line_b = "\t// b" ++ fill[1..];
+    var old_body: std.ArrayList(u8) = .empty;
+    var a_body: std.ArrayList(u8) = .empty;
+    var b_body: std.ArrayList(u8) = .empty;
+    for (0..30) |_| try old_body.appendSlice(arena, line_old ++ "\n");
+    for (0..30) |_| try a_body.appendSlice(arena, line_a ++ "\n");
+    for (0..12) |_| try b_body.appendSlice(arena, line_b ++ "\n");
+    const a_region = try std.mem.concat(arena, u8, &.{ "a_big :: proc() {\n", a_body.items, "}" });
+    const b_region = try std.mem.concat(arena, u8, &.{ "b_big :: proc() {\n", b_body.items, "}" });
+    const source = try std.mem.concat(arena, u8, &.{
+        REGION_SOURCE,
+        "\nold_big :: proc() {\n",
+        old_body.items,
+        "}\n\n",
+        a_region,
+        "\n\n",
+        b_region,
+        "\n",
+    });
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.odin", .data = source });
+    const span = try region_span(arena, &.{
+        .{
+            .code = "tools.edit{path=\"src/a.odin\", oldText=\"old_big :: proc() {\\n" ++
+                "not there\", newText=\"not applied\"}",
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"old_big :: proc() {\\nnot there\"," ++
+                "\"newText\":\"not applied\"}",
+            .failed = true,
+        },
+        .{
+            .code = "tools.edit{path=\"src/a.odin\", oldText=\"x\", newText=\"" ++ line_a ++ "\"}",
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"x\",\"newText\":\"\\" ++ line_a[1..] ++
+                "\"}",
+        },
+        .{
+            .code = "tools.edit{path=\"src/a.odin\", oldText=\"x\", newText=\"" ++ line_b ++ "\"}",
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"x\",\"newText\":\"\\" ++ line_b[1..] ++
+                "\"}",
+        },
+        .{
+            .code = "tools.edit{path=\"src/a.odin\", oldText=\"x\", newText='\\tx, y: int,'}",
+            .name = "edit",
+            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"x\",\"newText\":\"\\tx, y: int,\"}",
+        },
+    });
+    const got = try regions(io, arena, cwd, span, .{ .gate = &gate });
+    const expected = try std.mem.concat(arena, u8, &.{
+        HEAD ++ "\n== src/a.odin lines 4-4:\n\tx, y: int,\n== src/a.odin lines 80-93:\n",
+        b_region,
+        "\n== src/a.odin lines 47-78:\n",
+        a_region,
+        "\n" ++ END,
+    });
+    try testing.expectEqualStrings(expected, got);
+    try testing.expect(got.len <= BLOCK_BYTES_MAX);
+}

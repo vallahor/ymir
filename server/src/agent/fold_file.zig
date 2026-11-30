@@ -146,7 +146,13 @@ pub fn uses(
             const call = block.tool_call;
             if (!unique_call(message.blocks, call.id)) continue;
             const result = unique_result(results, call.id) orelse continue;
-            if (!result.is_error) try add_use(arena, &list, call, purpose);
+            // The regions also show where a failed edit was aimed, but not a call that the
+            // policy refused.
+            const ran = switch (purpose) {
+                .outline => !result.is_error,
+                .regions => !result.refused,
+            };
+            if (ran) try add_use(arena, &list, call, purpose);
             for (result.file_calls) |nested| {
                 if (nested == .tool_call) try add_use(arena, &list, nested.tool_call, purpose);
             }

@@ -2491,12 +2491,28 @@ fn rule_cut(native: *Native, collect: *Collect, index: u8) TurnError!Answer {
     return .rule_cut;
 }
 
+/// The text of the summary message that a fold left first in the history, else empty.
+fn fold_note(native: *const Native) []const u8 {
+    const messages = native.history.items();
+    if (!native.history.has_fold or messages.len == 0) return "";
+    const blocks = messages[0].blocks;
+    return if (blocks.len == 1 and blocks[0] == .text) blocks[0].text else "";
+}
+
 /// Keeps the breakdown of `sent` for `x-ymir/payload`.
 fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) error{
     OutOfMemory,
 }!void {
     const ratio = native.context_ratio;
-    const list = try payload_module.segments(arena, sent, ratio);
+    // Outside the lock: the skill session has its own.
+    const removals: []const payload_module.Removal = if (native.config.skills) |session|
+        try session.removals(arena)
+    else
+        &.{};
+    const list = try payload_module.segments(arena, sent, ratio, .{
+        .fold = native.fold_note(),
+        .removals = removals,
+    });
     native.lock();
     defer native.unlock();
     _ = native.payload_arena.reset(.retain_capacity);
@@ -2533,7 +2549,8 @@ fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
         null;
     native.lock();
     defer native.unlock();
-    native.payload.usage = got;
+    // A call that reports no tokens keeps the usage of the last one that did.
+    if (got.input + got.output + got.cache_read + got.cache_write > 0) native.payload.usage = got;
     const t = &native.totals;
     t.input += @intCast(got.input);
     t.output += @intCast(got.output);
@@ -2912,6 +2929,8 @@ const Slot = struct {
     allowed: bool = false,
     /// The gate refused the call: for the guide it ran nothing.
     refused: bool = false,
+    /// The policy check refused the call (a deny, or an ask the user did not allow).
+    policy_refused: bool = false,
     /// A worker's ask that the gate posted; the batch waits for its answer after every
     /// call met the gate. Null: none.
     pending: ?*anyopaque = null,
@@ -2956,6 +2975,7 @@ const BatchResults = struct {
                 .details = result.details,
                 .completed_ms = if (result.streamed) native.stream_answer_ms else null,
                 .script_calls = @intCast(result.nested.len),
+                .refused = slot.policy_refused,
             } };
             states[index] = slot.arena.state;
             slot.arena.state = .init;
@@ -3249,6 +3269,7 @@ fn prepare_finished_batch(
             .completed_ms = if (slot.result.streamed) native.stream_answer_ms else null,
             .script_calls = @intCast(slot.result.nested.len),
             .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
+            .refused = slot.policy_refused,
         } };
     }
     var copied: u32 = 0;
@@ -3319,6 +3340,7 @@ fn keep_stream_result(native: *Native, slot: *Slot, arena: Allocator) TurnError!
             .completed_ms = if (result.streamed) native.stream_answer_ms else null,
             .script_calls = @intCast(result.nested.len),
             .file_calls = try script_file_calls(arena, result.nested, native.config.secrets),
+            .refused = slot.policy_refused,
         } else .{ .call_id = id, .parts = &not_started, .is_error = true } };
     }
     if (open.len > 0) try native.history.append(.{ .role = .user, .blocks = blocks[0..open.len] });
@@ -3709,6 +3731,7 @@ fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError
         .deny => |why| {
             slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
             slot.refused = true;
+            slot.policy_refused = true;
             return false;
         },
         .ask => |approval| {
@@ -3719,6 +3742,7 @@ fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError
             const text = try native.refusal_with_note(arena, refused);
             slot.result = .{ .text = text, .is_error = true };
             slot.refused = true;
+            slot.policy_refused = true;
             return false;
         },
     }
@@ -5135,6 +5159,384 @@ const OutputFixture = struct {
         project.fixture.cleanup();
     }
 };
+
+// reference: src/agent_core/payload_test.odin:163
+// The fixture adds the facts that the Zig route needs: a skill session supplies the skill
+// rows and the removal note (the history holds only the conversation).
+test "reference: payload dynamic rows and usage" {
+    const testing = std.testing;
+    const skills_module = @import("../runner/skills.zig");
+    const SkillSession = @import("../runner/skill_session.zig");
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const native = &project.native;
+    const io = testing.io;
+    const pdf_text: [800]u8 = @splat('p');
+    const web_text: [400]u8 = @splat('w');
+    const summary: [1200]u8 = @splat('f');
+    const result_text: [2000]u8 = @splat('r');
+    try project.fixture.dir.writeFile(io, .{ .sub_path = "pdf.md", .data = &pdf_text });
+    try project.fixture.dir.writeFile(io, .{ .sub_path = "web.md", .data = &web_text });
+    const entries = [_]skills_module.Entry{
+        .{
+            .info = .{
+                .name = "pdf",
+                .path = try project.fixture.dir.realPathFileAlloc(io, "pdf.md", arena),
+                .on = true,
+            },
+            .hidden = false,
+            .sub = false,
+        },
+        .{
+            .info = .{
+                .name = "web",
+                .path = try project.fixture.dir.realPathFileAlloc(io, "web.md", arena),
+                .on = true,
+            },
+            .hidden = false,
+            .sub = false,
+        },
+    };
+    var session: SkillSession = .init(testing.allocator, io, &entries);
+    defer session.deinit();
+    native.config.skills = &session;
+    defer native.config.skills = null;
+    try native.history.fold(&summary, 0, &.{});
+    try native.history.append_text(.user, "Synthetic task.");
+    try native.history.append(.{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+        .id = "c1",
+        .name = "read",
+        .args_json = "{}",
+    } }} });
+    try native.history.append(.{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = "c1",
+        .parts = &.{.{ .text = &result_text }},
+    } }} });
+    for ([_][]const u8{ "{\"load\":\"pdf\"}", "{\"load\":\"web\"}" }) |call| {
+        try testing.expect(!(try session.call(arena, call)).failed);
+    }
+    var sent = try native.request_of(arena, try native.prefix(arena), null);
+    try native.keep_payload(arena, &sent);
+    const rows = native.payload.segments;
+    const pdf_at = try test_payload_row(native.payload, .skill, "skill: pdf");
+    const web_at = try test_payload_row(native.payload, .skill, "skill: web");
+    const pdf = rows[pdf_at];
+    const web = rows[web_at];
+    try testing.expect(pdf.dynamic and web.dynamic);
+    try testing.expect(pdf.tokens > web.tokens and web.tokens > 0);
+    const fold_row = rows[try test_payload_row(native.payload, .fold, "")];
+    try testing.expect(fold_row.dynamic and fold_row.tokens >= 300);
+    const result_row = rows[try test_payload_row(native.payload, .tool_result, "")];
+    try testing.expect(result_row.dynamic and result_row.tokens >= 500);
+    _ = try test_payload_row(native.payload, .conversation, "");
+    // skills sort by size inside the group
+    try testing.expect(pdf_at < web_at);
+    // the usage of the last request, once it reports
+    try testing.expectEqual(null, native.payload.usage);
+    _ = native.count(.{});
+    try testing.expectEqual(null, native.payload.usage);
+    _ = native.count(.{ .input = 1000, .output = 50, .cache_read = 8000, .cache_write = 200 });
+    const usage = native.payload.usage orelse return error.MissingPayloadUsage;
+    try testing.expectEqual(8000, usage.cache_read);
+    const json = try native.agent().payload(arena);
+    try testing.expect(std.mem.find(u8, json, "\"usage\":{\"known\":true,\"input\":1000," ++
+        "\"output\":50,\"cacheRead\":8000,\"cacheWrite\":200}") != null);
+    const pdf_row = "\"kind\":\"skill\",\"name\":\"skill: pdf\"";
+    try testing.expect(std.mem.find(u8, json, pdf_row) != null);
+    try testing.expect(!pdf.pending and std.mem.find(u8, json, "\"pending\":false") != null);
+    // Remove: the off note joins the skill's row, which is pending until the next cache rewrite
+    try testing.expect(!(try session.call(arena, "{\"drop\":\"web\"}")).failed);
+    sent = try native.request_of(arena, try native.prefix(arena), null);
+    try native.keep_payload(arena, &sent);
+    const web_later = native.payload.segments[
+        try test_payload_row(native.payload, .skill, "skill: web")
+    ];
+    const pdf_later = native.payload.segments[
+        try test_payload_row(native.payload, .skill, "skill: pdf")
+    ];
+    try testing.expect(web_later.pending and !pdf_later.pending);
+    try testing.expect(web_later.tokens > web.tokens);
+    const later = try native.agent().payload(arena);
+    try testing.expect(std.mem.find(u8, later, "\"name\":\"skill: web\",\"tokens\":") != null);
+}
+
+// reference: src/agent_core/tooling_test.odin:91
+// The real route: the session catalog lists the git files and checks the language servers of
+// the trusted tree's .ymir/checks.json; the test binary stands in for the installed server.
+test "reference: tooling mid session" {
+    const testing = std.testing;
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const native = &project.native;
+    const io = testing.io;
+    const dir = project.fixture.dir;
+    const root = try dir.realPathFileAlloc(io, ".", arena);
+    try dir.writeFile(io, .{ .sub_path = "a.hs", .data = "main = 1\n" });
+    try dir.writeFile(io, .{ .sub_path = "b.hs", .data = "x = 2\n" });
+    for ([_][]const []const u8{
+        &.{ "git", "-C", root, "init", "-q" },
+        &.{ "git", "-C", root, "add", "a.hs", "b.hs" },
+    }) |argv| {
+        const run = try std.process.run(arena, io, .{ .argv = argv });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+    }
+    const checks = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
+    project.session.probe.checks_files = .{ checks, "" };
+    try native.set_tooling_block(try project.session.tooling_block(arena, root));
+    try project.session.describe(.{ .form = .main });
+    native.set_tooling_source(project.session.tooling_source());
+    try native.history.append_text(.user, "Synthetic task.");
+    const prepare = struct {
+        const Prepared = struct { system: []const u8, codemode: []const u8 };
+        fn run(subject: *Native, scratch: Allocator) !Prepared {
+            try subject.tooling_recheck(scratch);
+            const pin = try subject.prefix(scratch);
+            try subject.tooling_notice(scratch, pin);
+            const sent = try subject.request_of(scratch, pin, null);
+            var codemode: []const u8 = "";
+            for (sent.tools) |tool| {
+                if (std.mem.eql(u8, tool.name, CODEMODE_NAME)) codemode = tool.description;
+            }
+            return .{
+                .system = try std.mem.concat(scratch, u8, &.{ sent.system.head, sent.system.tail }),
+                .codemode = try scratch.dupe(u8, codemode),
+            };
+        }
+    }.run;
+    const notices = struct {
+        fn count(subject: *Native) usize {
+            var total: usize = 0;
+            for (subject.history.items()) |message| for (message.blocks) |block| {
+                if (block == .text and std.mem.startsWith(u8, block.text, "[ymir tooling]"))
+                    total += 1;
+            };
+            return total;
+        }
+    }.count;
+    const first = try prepare(native, arena);
+    try testing.expect(std.mem.find(u8, first.system, "<code_tooling>") == null);
+    const lsp_line = @import("../codemode/description.zig").LSP_LINE;
+    try testing.expect(std.mem.find(u8, first.codemode, lsp_line) == null);
+    try testing.expectEqual(0, notices(native));
+
+    try dir.createDirPath(io, ".ymir");
+    const program = try std.process.executablePathAlloc(io, arena);
+    try dir.writeFile(io, .{ .sub_path = ".ymir/checks.json", .data = try arena.print(
+        "{{\"servers\":[{{\"id\":\"fakels\",\"include\":[\"*.hs\"],\"command\":[{f}]}}]}}",
+        .{std.json.fmt(program, .{})},
+    ) });
+    project.clock.advance_ns(tooling_module.RECHECK_NS);
+    const second = try prepare(native, arena);
+    try testing.expectEqual(null, native.pin_why);
+    try testing.expectEqualStrings(first.system, second.system);
+    try testing.expectEqualStrings(first.codemode, second.codemode);
+    try testing.expectEqual(1, notices(native));
+    const last = native.history.items()[native.history.items().len - 1];
+    const text = for (last.blocks) |block| {
+        if (block == .text and std.mem.startsWith(u8, block.text, "[ymir tooling]"))
+            break block.text;
+    } else "";
+    try testing.expect(std.mem.find(u8, text, "LSP covers .hs:") != null);
+    try testing.expect(std.mem.find(u8, text, "tools.lsp{action=") != null);
+    try testing.expect(std.mem.find(u8, text, "Structure:") == null);
+    _ = try prepare(native, arena);
+    try testing.expectEqual(1, notices(native));
+
+    native.rewrite = .fold;
+    const folded = try prepare(native, arena);
+    try testing.expectEqual(.rewrite, native.pin_why);
+    try testing.expect(std.mem.find(u8, folded.system, "LSP covers .hs:") != null);
+    try testing.expect(std.mem.find(u8, folded.codemode, lsp_line) != null);
+    _ = try prepare(native, arena);
+    try testing.expectEqual(1, notices(native));
+
+    // the server goes away: one notice that the list no longer holds
+    try dir.deleteFile(io, ".ymir/checks.json");
+    project.clock.advance_ns(tooling_module.RECHECK_NS);
+    _ = try prepare(native, arena);
+    try testing.expectEqual(2, notices(native));
+    _ = try prepare(native, arena);
+    try testing.expectEqual(2, notices(native));
+}
+
+/// Runs one call as the model's answer and returns its result, as the history keeps it.
+fn test_output_call(
+    native: *Native,
+    name: []const u8,
+    args: []const u8,
+    id: []const u8,
+) !types.ToolResult {
+    try native.history.append(.{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+        .id = id,
+        .name = name,
+        .args_json = args,
+    } }} });
+    _ = try native.run_batch();
+    const messages = native.history.items();
+    const last = messages[messages.len - 1];
+    if (last.blocks.len != 1 or last.blocks[0] != .tool_result) return error.MissingResult;
+    return last.blocks[0].tool_result;
+}
+
+fn test_spill_path(preview: []const u8) ?[]const u8 {
+    const head = "; whole output: ";
+    const start = (std.mem.find(u8, preview, head) orelse return null) + head.len;
+    const end = std.mem.find(u8, preview[start..], " — read/grep it]") orelse return null;
+    return preview[start..][0..end];
+}
+
+// reference: src/agent_core/codemode_output_test.odin:192
+test "reference: codemode output native recovery and outbound projection" {
+    const testing = std.testing;
+    const cap = @import("../harness/cap.zig");
+    for ([_]bool{ false, true }) |fails| {
+        var project: OutputFixture = undefined;
+        try project.init();
+        defer project.deinit();
+        const arena = project.memory.allocator();
+        const native = &project.native;
+        const io = testing.io;
+        try project.fixture.dir.writeFile(io, .{
+            .sub_path = "child.txt",
+            .data = "CHILD_ONLY_NATIVE_OUTPUT_8451\n",
+        });
+        // The parent marker is computed, not present in the source/history. The child marker
+        // exists only in its file and live child result event.
+        const base =
+            \\local raw=tools.read{path='child.txt'}; assert(#raw>0)
+            \\text(string.char(80,65,82,69,78,84,95,80,82,69,86,73,69,87,95,56,52,53,49))
+            \\for i=1,1000 do text('ROW '..i..' '..string.rep('界',20)) end
+            \\text('SYNTHETIC OUTPUT END')
+        ;
+        const code = if (fails) base ++ "\nerror('SYNTHETIC ERROR TAIL')" else base;
+        const args = try std.json.Stringify.valueAlloc(arena, .{
+            .language = "lua",
+            .code = code,
+        }, .{});
+        const result = try test_output_call(native, AgentTool.NAME, args, "output-parent");
+        try testing.expectEqual(1, result.parts.len);
+        const preview = result.parts[0].text;
+        errdefer std.debug.print("preview: {s}\n", .{preview});
+        try testing.expectEqual(fails, result.is_error);
+        // No nested read result enters history.
+        try testing.expectEqual(2, native.history.items().len);
+        var nested_starts: usize = 0;
+        var child_frames: usize = 0;
+        // A nested call's items carry the parent's id: the start in `d`, the end in its own
+        // id ("output-parent/1").
+        for (native.queue.items) |*item| switch (item.kind) {
+            .tool_start => if (item.d.len > 0) {
+                nested_starts += 1;
+            },
+            .tool_end => if (std.mem.startsWith(u8, item.a, "output-parent/")) {
+                child_frames += 1;
+            },
+            else => {},
+        };
+        try testing.expectEqual(1, nested_starts);
+        try testing.expect(child_frames > 0);
+        try testing.expect(std.unicode.utf8ValidateSlice(preview));
+        try testing.expect(preview.len <= cap.CAP + 1024);
+        try testing.expect(std.mem.find(u8, preview, "bytes cut") != null);
+        const tail = if (fails) "SYNTHETIC ERROR TAIL" else "SYNTHETIC OUTPUT END";
+        try testing.expect(std.mem.find(u8, preview, tail) != null);
+        const path = test_spill_path(preview) orelse return error.MissingSpill;
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+        try testing.expect(raw.len > 40000 and std.unicode.utf8ValidateSlice(raw));
+        try testing.expectEqual(20000, std.mem.count(u8, raw, "界"));
+        const metadata = try std.json.parseFromSliceLeaky(struct {
+            code_bytes: usize,
+            output_bytes: usize,
+            preview_bytes: usize,
+            output_complete: bool,
+        }, arena, result.details, .{ .ignore_unknown_fields = true });
+        try testing.expectEqual(code.len, metadata.code_bytes);
+        try testing.expectEqual(raw.len, metadata.output_bytes);
+        try testing.expectEqual(preview.len, metadata.preview_bytes);
+        try testing.expect(!metadata.output_complete);
+        // This is the actual prepared provider body, not an observation from a model.
+        const projected = try fold.pair_calls(arena, try native.context_view(arena, true));
+        var projected_bytes: usize = 0;
+        for (projected) |message| for (message.blocks) |block| {
+            if (block != .tool_result) continue;
+            try testing.expectEqualStrings("output-parent", block.tool_result.call_id);
+            for (block.tool_result.parts) |part| {
+                if (part == .text) projected_bytes += part.text.len;
+            }
+        };
+        try testing.expectEqual(preview.len, projected_bytes);
+        const body = try excerpt_request_body(native, arena);
+        try testing.expectEqual(0, std.mem.count(u8, body, "code_bytes"));
+        try testing.expectEqual(1, std.mem.count(u8, body, "PARENT_PREVIEW_8451"));
+        try testing.expectEqual(0, std.mem.count(u8, body, "CHILD_ONLY_NATIVE_OUTPUT_8451"));
+        try testing.expectEqual(1, std.mem.count(u8, body, "\"type\":\"tool_result\""));
+        try testing.expect(body.len <= cap.CAP + args.len + 4096);
+        // Recover every raw line through bounded production read calls. Strip only read's
+        // framing (the page head, numbered rows), not content or UTF-8 bytes.
+        var recovered: std.ArrayList(u8) = .empty;
+        const ends_line = std.mem.endsWith(u8, raw, "\n");
+        const lines = std.mem.count(u8, raw, "\n") + @intFromBool(!ends_line);
+        var offset: usize = 1;
+        while (offset <= lines) : (offset += 200) {
+            const page = try test_output_call(native, "read", try arena.print(
+                "{{\"path\":{f},\"offset\":{d},\"limit\":200}}",
+                .{ std.json.fmt(path, .{}), offset },
+            ), try arena.print("recover-{d}", .{offset}));
+            const page_text = page.parts[0].text;
+            errdefer std.debug.print("page: {s}\n", .{page_text});
+            try testing.expect(!page.is_error);
+            try testing.expect(page_text.len < 16_384);
+            var shown: usize = 0;
+            var rows = std.mem.splitScalar(u8, page_text, '\n');
+            while (rows.next()) |line| {
+                const tab = std.mem.findScalar(u8, line, '\t') orelse continue;
+                // the page head and notes are not raw file content
+                if (!std.mem.startsWith(u8, line, "  ")) continue;
+                if (shown == 0) try testing.expect(std.mem.startsWith(
+                    u8,
+                    line,
+                    try arena.print("  {d}\t", .{offset}),
+                ));
+                try recovered.appendSlice(arena, line[tab + 1 ..]);
+                try recovered.append(arena, '\n');
+                shown += 1;
+            }
+            try testing.expectEqual(@min(200, lines - offset + 1), shown);
+        }
+        var got = recovered.items;
+        if (!ends_line and got.len > 0) got = got[0 .. got.len - 1];
+        try testing.expectEqualStrings(raw, got);
+        const grep = try test_output_call(native, "grep", try arena.print(
+            "{{\"path\":{f},\"pattern\":\"ROW 317 \"}}",
+            .{std.json.fmt(path, .{})},
+        ), "recover-grep");
+        try testing.expect(!grep.is_error);
+        try testing.expect(std.mem.find(u8, grep.parts[0].text, "ROW 317 ") != null);
+        // Stale recovery paths fail. No hidden universal store supplies content.
+        try std.Io.Dir.cwd().deleteFile(io, path);
+        const missing = try test_output_call(native, "read", try arena.print(
+            "{{\"path\":{f},\"offset\":1,\"limit\":2}}",
+            .{std.json.fmt(path, .{})},
+        ), "recover-stale");
+        try testing.expect(missing.is_error);
+        try testing.expect(std.mem.find(u8, missing.parts[0].text, "ROW 317 ") == null);
+    }
+}
+
+fn test_payload_row(
+    last: payload_module.Last,
+    kind: payload_module.Kind,
+    name: []const u8,
+) error{MissingPayloadRow}!usize {
+    for (last.segments, 0..) |row, index| {
+        if (row.kind == kind and std.mem.eql(u8, row.name, name)) return index;
+    }
+    return error.MissingPayloadRow;
+}
 
 // reference: src/agent_core/codemode_output_test.odin:341
 test "reference: a selected excerpt stays small in the provider request" {
