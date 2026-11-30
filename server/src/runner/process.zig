@@ -1680,6 +1680,7 @@ const ToolSnapshot = struct {
             .output = live.output,
             .call = worker_wire.short_call(live.command),
             .bytes = live.bytes,
+            .wait = worker_wire.output_wait(live.output),
         } else find: {
             var open = std.mem.reverseIterator(runner.open_tools.items);
             while (open.next()) |call| {
