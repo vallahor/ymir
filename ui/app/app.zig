@@ -1350,6 +1350,11 @@ pub const App = struct {
             .above = above,
             .card_row = card_row,
         });
+        // Typing changed the composer's lines after its height was chosen: this frame has the
+        // old height. reference: src/gui/app_center.odin:343-348
+        if (app.composer.extent(ctx, pane_height, width).height != prompt.height) {
+            ctx.redo_frame(@src());
+        }
         if (cards.right > 0) {
             const zone = ctx.zone_begin(@src());
             defer ctx.zone_end(zone);
