@@ -452,6 +452,9 @@ pub const Window = struct {
                             window.cursor = 0;
                         } else if (focused) {
                             ctx.focus = .none;
+                        } else if (window.schema_page == .providers and palette.providers.escape()) {
+                            // A provider's form goes back to the list first.
+                            ctx.refresh(@src());
                         } else window.close(ctx, palette),
                         .codepoint => {
                             if (focused or page_input_focused) continue;

@@ -310,7 +310,8 @@ test "link: Settings > Providers with no session asks the host for the project's
     var peer = try host.server.accept(io);
     defer peer.close(io);
     const reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"providers\":[" ++
-        "{\"id\":\"anthropic\",\"name\":\"Anthropic\",\"key_env\":\"ANTHROPIC_API_KEY\",\"key\":\"none\"}]," ++
+        "{\"id\":\"anthropic\",\"name\":\"Anthropic\",\"key_env\":\"ANTHROPIC_API_KEY\"," ++
+        "\"key\":\"none\"}]," ++
         "\"env_file\":\"/state/env\"}}\n";
     var writer = peer.writer(io, &.{});
     try writer.interface.writeAll(reply);
