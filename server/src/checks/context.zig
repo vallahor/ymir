@@ -168,6 +168,92 @@ fn read_source(scratch: Allocator, io: std.Io, file: []const u8) Allocator.Error
     return if (std.mem.endsWith(u8, data, "\n")) data[0 .. data.len - 1] else data;
 }
 
+const testing = std.testing;
+
+/// "PREFIX 1" to "PREFIX n", each line with `width` x bytes after it.
+fn numbered(arena: Allocator, prefix: []const u8, n: u32, width: u32) Allocator.Error![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (1..n + 1) |i| {
+        try text.print(arena, "{s} {d}", .{ prefix, i });
+        try text.appendNTimes(arena, 'x', width);
+        try text.append(arena, '\n');
+    }
+    return text.items;
+}
+
+// reference: src/harness/outcome_ctx_test.odin:22
+// The locations, the format, the merge and the cap through the one entry; the dedupe hook part
+// (lines 74-81) has no producer here: the dedupe piece is off by default (outcome_pieces.zig).
+test "reference test_ctx_block: locations, format, merge and the 2 KB cap" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    const files = [_][2][]const u8{
+        .{ "src/a.txt", try numbered(arena, "a", 30, 0) },
+        .{ "b.txt", try numbered(arena, "b", 30, 0) },
+        .{ "wide.txt", try numbered(arena, "w", 40, 190) },
+    };
+    for (files) |file| try tmp.dir.writeFile(testing.io, .{ .sub_path = file[0], .data = file[1] });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const Case = struct { text: []const u8, want: []const u8 };
+    const want = "Source at the failures:\nsrc/a.txt:1-7\n" ++
+        "     1\ta 1\n     2\ta 2\n     3\ta 3\n" ++
+        "     4\ta 4\n     5\ta 5\n     6\ta 6\n     7\ta 7";
+    const exact = [_]Case{
+        .{ .text = "nope.txt:3: error: x\nsrc:4: x\n/etc/hosts:1 x\nsrc/a.txt: x", .want = "" },
+        .{ .text = "src/a.txt:2:5: error: bad", .want = want },
+        .{ .text = try arena.print("{s}/src/a.txt:2 x", .{root}), .want = want },
+        .{ .text = "(src/a.txt(2:5)) Error", .want = want },
+        .{ .text = "\"src/a.txt:2\"", .want = want },
+        .{ .text = "src/a.txt:99", .want = "" },
+    };
+    for (exact) |case| {
+        const got = try of_text(arena, testing.io, root, null, case.text);
+        errdefer std.debug.print("{s}\n---\n{s}\n", .{ case.text, got });
+        try testing.expectEqualStrings(case.want, got);
+    }
+    const has = struct {
+        fn f(text: []const u8, part: []const u8) bool {
+            return std.mem.find(u8, text, part) != null;
+        }
+    }.f;
+    const Parts = struct { text: []const u8, in: []const []const u8, out: []const []const u8 };
+    const cases = [_]Parts{
+        // More than 3 locations: the first 3 distinct ones.
+        .{
+            .text = "src/a.txt:3 b.txt:20 src/a.txt:3 src/a.txt:25:4 b.txt:2",
+            .in = &.{ "\nsrc/a.txt:1-8\n", "\nb.txt:15-25\n", "\nsrc/a.txt:20-30\n" },
+            .out = &.{ "b 2\n", "b.txt:1-" },
+        },
+        // Windows of one file that overlap or touch are one window.
+        .{ .text = "src/a.txt:10 src/a.txt:14", .in = &.{"\nsrc/a.txt:5-19\n"}, .out = &.{"a 20"} },
+        .{ .text = "src/a.txt:20 src/a.txt:9", .in = &.{"\nsrc/a.txt:4-25\n"}, .out = &.{"a 3\n"} },
+        .{
+            .text = "src/a.txt:3 src/a.txt:20",
+            .in = &.{ "\nsrc/a.txt:1-8\n", "\nsrc/a.txt:15-25\n" },
+            .out = &.{},
+        },
+        // The cap: the first window is cut and names the lines it shows; the next does not show.
+        .{
+            .text = "wide.txt:6 wide.txt:30",
+            .in = &.{"\nwide.txt:1-"},
+            .out = &.{ "\nwide.txt:1-11\n", "wide.txt:25-" },
+        },
+    };
+    for (cases) |case| {
+        const got = try of_text(arena, testing.io, root, null, case.text);
+        errdefer std.debug.print("{s}\n---\n{s}\n", .{ case.text, got });
+        try testing.expect(got.len > 0 and got.len <= BYTES_MAX);
+        for (case.in) |part| try testing.expect(has(got, part));
+        for (case.out) |part| try testing.expect(!has(got, part));
+    }
+    const merged = try of_text(arena, testing.io, root, null, "src/a.txt:10 src/a.txt:14");
+    try testing.expect(std.mem.endsWith(u8, merged, "    19\ta 19"));
+}
+
 fn render(scratch: Allocator, block: *std.ArrayList(u8), window: Window) Allocator.Error!bool {
     var lines = std.mem.splitScalar(u8, window.source, '\n');
     for (1..window.first) |_| _ = lines.next();
