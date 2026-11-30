@@ -50,6 +50,8 @@ pub const SESSIONS_MAX: u32 = 1024;
 pub const SESSION_ID_BYTES_MAX: u32 = ymir_client.client.SESSION_ID_BYTES_MAX;
 /// A longer title shows its start.
 pub const TITLE_BYTES_MAX: u32 = 256;
+pub const WINDOW_TITLE_BYTES_MAX = "ymir — ".len + PROJECT_NAME_BYTES_MAX + " — ".len +
+    TITLE_BYTES_MAX;
 /// A longer item id of a shell line is not kept: Escape does not interrupt that line.
 pub const ITEM_ID_BYTES_MAX: u32 = 128;
 /// A longer theme name in a notice shows its start.
@@ -556,12 +558,18 @@ pub const App = struct {
         };
     }
 
-    /// The open session's title (its id when it has none), else the program's name.
-    pub fn window_title(app: *const App) []const u8 {
-        const id = app.current() orelse return "ymir";
-        const index = app.find_session(id) orelse return id;
-        const title = app.session_title(index);
-        return if (title.len > 0) title else id;
+    /// "ymir — project", and " — title" when the open session has a title.
+    /// reference: src/gui/app_queue.odin:937 (refresh_title)
+    pub fn window_title(app: *const App, buffer: *[WINDOW_TITLE_BYTES_MAX]u8) []const u8 {
+        const project = app.project_name();
+        var title: []const u8 = "";
+        if (app.current()) |id| {
+            if (app.find_session(id)) |index| title = app.session_title(index);
+        }
+        return if (title.len == 0)
+            std.mem.print(buffer, "ymir — {s}", .{project}) catch unreachable
+        else
+            std.mem.print(buffer, "ymir — {s} — {s}", .{ project, title }) catch unreachable;
     }
 
     pub fn find_session(app: *const App, id: []const u8) ?u32 {
@@ -749,22 +757,7 @@ pub const App = struct {
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
         if (!same) {
-            app.pin_draft_settings = false;
-            if (app.intent == .queue_action) app.intent = .none;
-            try app.keep_queue_edit();
-            if (app.current()) |old| {
-                if (app.pending.count != 0) _ = try app.queues.get(app.gpa, old);
-                try app.composer.leave(app.gpa, old);
-                if (app.queues.slot_for(old)) |slot| {
-                    slot.watching = slot.queue.count != 0 or app.pending.count != 0 or
-                        slot.queue.awaiting_steer;
-                    slot.last_seq = app.timeline.last_seq;
-                    slot.shell_len = @intCast(app.shell_item().len);
-                    @memcpy(slot.shell[0..slot.shell_len], app.shell_item());
-                    std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
-                }
-            }
-            app.pending.reset();
+            try app.put_away();
             const at = app.view_index(id);
             if (at == null) try app.views.ensureUnusedCapacity(app.gpa, 1);
             if (app.current() != null) {
@@ -788,20 +781,67 @@ pub const App = struct {
                 std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
                 app.composer.restore(&slot.queue.recovered, &slot.queue.continuation);
             }
-            app.diff.clear();
-            app.diff_pending = false;
-            app.turn_reveal_len = 0;
-            app.session_path_len = 0;
-            app.session_path_checked = false;
-            app.files.result = .loading;
-            app.files.open_len = 0;
-            app.crumb_title_len = 0;
-            app.workers = .{};
-            app.crumb_menu = .{};
+            app.clear_session_view();
         }
         @memcpy(app.current_bytes[0..id.len], id);
         app.current_len = @intCast(id.len);
         if (app.find_session(id)) |index| app.selected = index;
+        app.reset_panels();
+    }
+
+    /// Leaves the open session for the project's start view (lesson 134): the session keeps
+    /// its draft, its queue and its worker order as a switch keeps them, and goes on at the
+    /// host. No session is open after it.
+    pub fn leave_session(app: *App) queue_file.Error!void {
+        if (app.current() == null) return;
+        try app.put_away();
+        if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
+        errdefer comptime unreachable;
+        app.order_pending = false;
+        app.shell_item_len = 0;
+        app.current_len = 0;
+        app.timeline.clear();
+        app.clear_session_view();
+        app.reset_panels();
+    }
+
+    /// The open session goes to the background: its draft, its edited queue row, its
+    /// pending steers and its shell line wait in its slot; the box empties.
+    fn put_away(app: *App) queue_file.Error!void {
+        app.pin_draft_settings = false;
+        if (app.intent == .queue_action) app.intent = .none;
+        try app.keep_queue_edit();
+        if (app.current()) |old| {
+            if (app.pending.count != 0) _ = try app.queues.get(app.gpa, old);
+            try app.composer.leave(app.gpa, old);
+            if (app.queues.slot_for(old)) |slot| {
+                slot.watching = slot.queue.count != 0 or app.pending.count != 0 or
+                    slot.queue.awaiting_steer;
+                slot.last_seq = app.timeline.last_seq;
+                slot.shell_len = @intCast(app.shell_item().len);
+                @memcpy(slot.shell[0..slot.shell_len], app.shell_item());
+                std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
+            }
+        }
+        app.pending.reset();
+    }
+
+    /// The views of the left session go: its diff, files, title and workers.
+    fn clear_session_view(app: *App) void {
+        app.diff.clear();
+        app.diff_pending = false;
+        app.turn_reveal_len = 0;
+        app.session_path_len = 0;
+        app.session_path_checked = false;
+        app.files.result = .loading;
+        app.files.open_len = 0;
+        app.crumb_title_len = 0;
+        app.workers = .{};
+        app.crumb_menu = .{};
+    }
+
+    /// The panels of a session start again at every session change.
+    fn reset_panels(app: *App) void {
         if (app.view.find.shown) app.focus = app.view.find.saved_pane;
         app.view.reset();
         app.status.usage.select(.quota);
@@ -1032,7 +1072,8 @@ pub const App = struct {
         }
         var sizes = app.panels.sizes_for(frame_metrics);
         app.panels.fit(sizes, frame_metrics.size.width);
-        try ctx.set_title(app.window_title());
+        var title_buffer: [WINDOW_TITLE_BYTES_MAX]u8 = undefined;
+        try ctx.set_title(app.window_title(&title_buffer));
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
         if (app.diff.terminal_requested) {
@@ -1882,7 +1923,7 @@ pub const App = struct {
         if (above and !caret_menu and !model_popup) try app.draw_popup(ctx, popup, card_row);
         // No chat before a session (lesson 128): the start view takes the composer's place.
         if (pixels and app.current() == null) {
-            const picked = try start_view.draw(ctx, &app.status, width);
+            const picked = try start_view.draw(ctx, app, width);
             if (model_popup) try app.draw_popup(ctx, popup, card_row);
             ymui.column_end(ctx);
             ymui.row_end(ctx);
@@ -1894,6 +1935,7 @@ pub const App = struct {
                     ctx.refresh(@src());
                 },
                 .start_chat => app.ask(.start_chat),
+                .open => |index| app.ask(.{ .open = index }),
             }
             ymui.column_end(ctx);
             frame_layout.card_end(ctx);
