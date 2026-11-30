@@ -1707,13 +1707,33 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             },
         });
     };
-    const measured = view.content_offset(ctx, window.first);
     const density = ctx.metrics.density;
     const snap = !cells and density > 0;
-    const drawn = if (snap) @round(measured * density) / density else measured;
+    // Following the end, the last line ends at the bottom whatever the height: a line above
+    // the window shows in part. The list offset counts whole lines, so without this the end
+    // moves by up to a line when the height changes (the composer grows or shrinks).
+    var pin: f32 = 0;
+    const following = reveal != null and reveal.? + 1 == count and view.cursor == null;
+    if (!cells and measured_rows and following) {
+        var used: f32 = 0;
+        var index = window.first;
+        while (index < count and used <= height) : (index += 1)
+            used += band(view, ctx, index).height();
+        if (index == count) {
+            while (window.first > 0 and used < height) {
+                window.first -= 1;
+                used += band(view, ctx, window.first).height();
+            }
+            if (used > height) pin = height - used;
+        }
+    }
+    const measured = view.content_offset(ctx, window.first);
+    const view_top = measured - pin;
+    const drawn = if (snap) @round(view_top * density) / density else view_top;
     ctx.scroll_viewport = .{ .id = window.id, .offset_y = drawn };
     view.drawn_origin = measured - drawn;
-    if (snap) {
+    const shifted_rows = snap or pin != 0;
+    if (shifted_rows) {
         // Recycling already moved the rows by `measured`. Apply only the residual to
         // their layout, not to the list's hit box, viewport clip or sticky button.
         // Allow a device pixel of overdraw below the outer clip for fractional origins.
@@ -1921,7 +1941,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
     }
-    if (snap) ctx.close();
+    if (shifted_rows) ctx.close();
     if (window.end < count) {
         if (try scroll_to_end(ctx, options.queued)) {
             view.cursor = null;
