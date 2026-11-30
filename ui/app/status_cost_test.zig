@@ -214,8 +214,8 @@ test "status ctx: a click on the ring opens the popover with the counts and Comp
     try testing.expect(ctx.find_tag("status_ctx_popover") == null);
     try renderer.click_tag(ctx, "status_ctx");
     _ = try renderer.settle(ctx, &screen);
-    const card = ctx.box_of(ctx.find_tag("status_ctx_popover") orelse return error.MissingRegion) orelse
-        return error.MissingBox;
+    const card_id = ctx.find_tag("status_ctx_popover") orelse return error.MissingRegion;
+    const card = ctx.box_of(card_id) orelse return error.MissingBox;
     const row = ctx.box_of(screen.status.row_id) orelse return error.MissingBox;
     try testing.expectEqual(240, card.width);
     try testing.expectEqual(row.y - 4, card.y + card.height);
