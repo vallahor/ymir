@@ -348,9 +348,10 @@ from the next command.
 
 `/ymir-sandbox level LEVEL` writes the session's `sandbox_level` (and `sandbox: "on"` for a level that is not `off`).
 An agent's text that lowers the level gets `forbidden`: `only the user lowers the sandbox level`. An unknown level
-gets `invalid_params`. The tests: `server/src/sandbox/level.zig` "sandbox level: ...",
-`server/src/policy/policy_test.zig` "policy floor: ...", `server/src/runner/runner_test.zig` "runner: /ymir-sandbox
-level writes the session level; an agent may only go stricter".
+gets `invalid_params`. The tests: `server/src/sandbox/level.zig` "sandbox level: words, order, the sandbox
+switch, an unknown word is an error", `server/src/policy/policy_test.zig` "policy floor: each sandbox level keeps
+its floor locks, in full mode too", `server/src/runner/runner_test.zig` "runner: /ymir-sandbox level writes the
+session level; an agent may only go stricter".
 
 ## Network allowlist and proxy
 
