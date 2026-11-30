@@ -184,6 +184,7 @@ pub const Icon = enum(u8) {
     arrow_right,
 
     arrow_up,
+    arrow_down,
     circle,
     circle_dot,
     circle_x,
@@ -257,6 +258,7 @@ pub const Icon = enum(u8) {
     pub fn glyph(icon: Icon) []const u8 {
         return switch (icon) {
             .arrow_up => "↑",
+            .arrow_down => "↓",
             .circle => "○",
             .circle_dot => "●",
             .circle_x => "✗",

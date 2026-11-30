@@ -447,6 +447,7 @@ const MarkdownFrame = struct {
     changes: @import("diff_view.zig").DiffView = .{ .gpa = gpa },
     renderer: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1)),
     ctx: *Context,
+    queued: u32 = 0,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -502,6 +503,7 @@ const MarkdownFrame = struct {
             .open = true,
             .focused = false,
             .width = ctx.metrics.size.width,
+            .queued = f.queued,
         });
     }
 
@@ -647,6 +649,68 @@ test "tool card: a tab in an output line and in a diff line is four columns wide
     const diff = try edit.frame();
     const plus = try label_box(&diff, "+");
     try testing.expectEqual(plus.x + 5 * plus.width, (try label_box(&diff, "b")).x);
+}
+
+fn wheel_up(f: *MarkdownFrame) !void {
+    const point = try Testing.center_of(f.ctx, "timeline");
+    try f.renderer.push(.{ .wheel = .{ .position = point, .delta = .{ .x = 0, .y = -10 } } });
+    _ = try f.record();
+}
+
+fn shows(f: *MarkdownFrame, text: []const u8) !bool {
+    return std.mem.find(u8, try f.record(), text) != null;
+}
+
+// reference: headless jump_bottom.txt:12-34 (scrolled up, streamed text does not move the view;
+// the pill goes to the end and follows it again), app_layout.odin:914-920 (a sent prompt
+// follows the end).
+test "timeline follow: scrolled up, new text stays below; Scroll to end and a prompt follow" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    _ = try f.record();
+    try testing.expect(try shows(&f, "Streamed paragraph 40."));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+    try wheel_up(&f);
+    try testing.expect(!try shows(&f, "Streamed paragraph 40."));
+    try testing.expect(try shows(&f, "Scroll to end"));
+    const arena = f.arena.allocator();
+    try apply(&f.timeline, arena, try arena.print(
+        "{{\"session\":\"s\",\"type\":\"item.delta\",\"data\":{{\"item\":\"a\"," ++
+            "\"field\":\"text\",\"offset\":{d},\"text\":\"More text arrived.\"}}}}",
+        .{body.items.len},
+    ));
+    try testing.expect(!try shows(&f, "More text arrived."));
+    try click(&f, try label_center(&try f.frame(), "Scroll to end"));
+    try testing.expect(try shows(&f, "More text arrived."));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+    try wheel_up(&f);
+    try testing.expect(try shows(&f, "Scroll to end"));
+    try apply(&f.timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.started","data":{"id":"u2","kind":"user_message","status":"completed","data":{"text":"next prompt"}}}
+    );
+    try testing.expect(try shows(&f, "next prompt"));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+}
+
+// reference: app_center.odin:216-266 (center_floats, draw_float: the arrow-down icon, the Small
+// label in dim, the surface fill with a border, " · %d queued"; i18n.odin:1805, 1810)
+test "timeline follow: the Scroll to end pill has its arrow, outline and queued count" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    _ = try f.record();
+    try wheel_up(&f);
+    const pill = try f.record();
+    try testing.expect(std.mem.find(u8, pill, "color=surface radius=pill tag=scroll_to_end") != null);
+    try testing.expect(std.mem.find(u8, pill, "icon=arrow_down") != null);
+    try testing.expect(std.mem.find(u8, pill, "role=small color=muted \"Scroll to end\"") != null);
+    f.queued = 2;
+    try testing.expect(try shows(&f, "\"Scroll to end · 2 queued\""));
 }
 
 fn click(f: *MarkdownFrame, point: ymui.event.Point) !void {

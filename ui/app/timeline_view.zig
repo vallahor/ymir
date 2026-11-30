@@ -261,6 +261,10 @@ pub const View = struct {
     stats: FrameStats = .{},
     working_since_ms: ?u64 = null,
     follow_requested: bool = false,
+    /// The user scrolled the list away from its end: a new last line does not pull the view.
+    away: bool = false,
+    /// The rows of the last frame: a new user message follows the end.
+    rows_seen: u32 = 0,
     last_list: ymui.Id = .none,
     last_first: u32 = 0,
     drawn_origin: f32 = 0,
@@ -327,6 +331,8 @@ pub const View = struct {
         view.groups_open = .empty;
         view.working_since_ms = null;
         view.follow_requested = false;
+        view.away = false;
+        view.rows_seen = 0;
         view.copy_pending = false;
         view.copied_fence = null;
         view.link_epoch +%= 1;
@@ -1413,6 +1419,8 @@ pub const DrawOptions = struct {
     open: bool,
     /// The width of the timeline in the frame's unit: the messages wrap to it.
     width: f32,
+    /// The prompts that wait to be sent: the Scroll to end pill counts them.
+    queued: u32 = 0,
 };
 
 const Band = struct {
@@ -1641,9 +1649,23 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ymui.box_end(ctx);
         return;
     }
+    const rows_now = timeline.row_count();
+    if (rows_now > view.rows_seen) {
+        // A sent prompt shows: the view goes to the end and follows it again.
+        for (view.rows_seen..rows_now) |index| {
+            if (timeline.row(@intCast(index)).kind != .user_message) continue;
+            view.cursor = null;
+            view.follow_requested = true;
+            break;
+        }
+    }
+    view.rows_seen = rows_now;
+    if (view.follow_requested) view.away = false;
     const finding = view.find.shown;
     const force = finding and view.find.go;
     const reveal = if (force) view.find.reveal(view, ctx, timeline) else if (finding)
+        null
+    else if (view.cursor == null and view.away)
         null
     else
         view.reveal(count);
@@ -1685,12 +1707,21 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         try ctx.open(try ctx.make_id(@src(), .none), content, .{});
     }
     view.follow_requested = false;
+    var below: f32 = 0;
     if (measured_rows) {
         window.end = window.first;
         var used = view.drawn_origin;
         while (window.end < count and used < height) : (window.end += 1)
             used += band(view, ctx, window.end).height();
+        // How far the content goes past the view, up to the distance that still follows.
+        below = used - height;
+        var next = window.end;
+        while (next < count and below < FOLLOW_NEAR * rich_scale(ctx)) : (next += 1)
+            below += band(view, ctx, next).height();
     }
+    // Scrolled to near the end, the view follows the end again; farther up it stays.
+    if (view.cursor == null) view.away = window.end < count and
+        (!measured_rows or below >= FOLLOW_NEAR * rich_scale(ctx));
     const end = @min(window.end, message_count);
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
@@ -1869,16 +1900,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     if (snap) ctx.close();
     if (window.end < count) {
-        _ = try ymui.layer.layer_begin(ctx, @src(), .{
-            .placement = .parent_bottom,
-            .card = .{ .fill = .raised, .radius = .round },
-        });
-        if (try ymui.button(ctx, @src(), "Scroll to end", .{})) {
+        if (try scroll_to_end(ctx, options.queued)) {
             view.cursor = null;
             view.follow_requested = true;
             ctx.refresh(@src());
         }
-        ymui.layer.layer_end(ctx);
     }
     ymui.scroll.scroll_list_end(ctx);
     view.last_first = window.first;
@@ -1952,6 +1978,49 @@ fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
         ctx.refresh(@src());
     }
 }
+
+/// The pill over the bottom of the list while the view is not at its end: an arrow down and
+/// "Scroll to end", with " · N queued" while prompts wait. True on a click.
+fn scroll_to_end(ctx: *Context, queued: u32) Error!bool {
+    var buffer: [64]u8 = undefined;
+    const text = if (queued > 0)
+        std.mem.print(&buffer, "Scroll to end · {d} queued", .{queued}) catch unreachable
+    else
+        "Scroll to end";
+    const pixels = ctx.metrics.unit == .pixel;
+    _ = try ymui.layer.layer_begin(ctx, @src(), .{
+        .placement = .parent_bottom,
+        .shadow = false,
+        .card = .{ .padding = .none, .padding_bottom = if (pixels) .md else .none },
+    });
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "scroll_to_end",
+        .semantic = .button,
+        .accessible_label = text,
+        .height = if (pixels) .{ .fixed = 28 * ctx.metrics.line / 20 } else .fit,
+        .padding_left = if (pixels) .md else .none,
+        .padding_right = if (pixels) .lg else .none,
+        .gap = if (pixels) .sm else .none,
+        .align_y = .center,
+        .fill = if (hit.hovered) .hover else .surface,
+        .border = if (pixels) .thin else .none,
+        .border_color = .border,
+        .popup_shadow = pixels,
+        .radius = .pill,
+    });
+    const color: ColorToken = if (hit.hovered) .strong else .muted;
+    const arrow: ymui.command.Icon = .arrow_down;
+    _ = try ymui.label(ctx, @src(), arrow.glyph(), .{ .icon = arrow, .color = color, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), text, .{ .role = .small, .color = color, .wrap = .none });
+    ymui.element.box_end(ctx);
+    ymui.layer.layer_end(ctx);
+    return hit.fired();
+}
+
+/// Logical pixels: scrolled down to this close to the end, the view follows the end again.
+const FOLLOW_NEAR: f32 = 48;
 
 const BlockKey = struct { row: u32, start: u32 };
 const COPIED_MS = 1200;

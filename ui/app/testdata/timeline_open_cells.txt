@@ -57,6 +57,6 @@ scissor_start 0,15 80x1
 text 0,15 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-popup_shadow 33.5,10 13x1 z=10
-rectangle 33.5,10 13x1 z=10 color=raised radius=round
-text 33.5,10 13x1 z=10 role=ui color=text "Scroll to end"
+rectangle 33,10 14x1 z=10 color=surface radius=pill tag=scroll_to_end
+text 33,10 1x1 z=10 role=ui color=muted "↓" icon=arrow_down
+text 34,10 13x1 z=10 role=small color=muted "Scroll to end"
