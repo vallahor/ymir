@@ -611,6 +611,147 @@ test "tool card: a failed row keeps its tool icon in red and shows an X at the r
     try testing.expect(x.x > (try label_box(&result, "local script=[=[")).x);
 }
 
+// reference: src/gui/app_tools.odin:359-371 (tool_verb: a failed edit, write or read says so)
+test "tool row: a failed edit, write or read names the failure" {
+    const cases = [_]struct { tool: []const u8, verb: []const u8 }{
+        .{ .tool = "edit", .verb = "Failed to edit" },
+        .{ .tool = "write", .verb = "Failed to write" },
+        .{ .tool = "read", .verb = "Failed to read" },
+    };
+    for (cases) |case| {
+        var f = try MarkdownFrame.init_tool(
+            case.tool,
+            "\"args\":{\"path\":\"src/a.zig\"},\"error\":\"no match\"",
+            "failed",
+        );
+        defer f.deinit();
+        const recorded = try f.record();
+        const quoted = try f.arena.allocator().print("\"{s}\"", .{case.verb});
+        try testing.expect(std.mem.find(u8, recorded, quoted) != null);
+        try testing.expect(std.mem.find(u8, recorded, "\"src/a.zig\"") != null);
+    }
+}
+
+// reference: src/gui/app_tools.odin:483-491 and app_git.odin:351-361 (draw_counts: `+N` in
+// the add color, `-M` in the remove color, a zero side left out, only on a row that did not fail)
+test "tool row: an edit shows its patch counts at the right" {
+    var f = try MarkdownFrame.init_tool(
+        "edit",
+        "\"args\":{\"path\":\"src/a.zig\"}," ++
+            "\"result\":{\"patch\":\"@@ -1,2 +1,3 @@\\n-a\\n+b\\n+c\\n d\\n\"}",
+        "completed",
+    );
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Edited\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=success \"+2\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=danger \"-1\"") != null);
+    const result = try f.frame();
+    try testing.expect((try label_box(&result, "+2")).x > (try label_box(&result, "src/a.zig")).x);
+    try testing.expect((try label_box(&result, "-1")).x > (try label_box(&result, "+2")).x);
+
+    var added = try MarkdownFrame.init_tool(
+        "write",
+        "\"args\":{\"path\":\"b.zig\"},\"result\":{\"patch\":\"@@ -0,0 +1 @@\\n+x\\n\"}",
+        "completed",
+    );
+    defer added.deinit();
+    const only_add = try added.record();
+    try testing.expect(std.mem.find(u8, only_add, "color=success \"+1\"") != null);
+    try testing.expect(std.mem.find(u8, only_add, "\"-0\"") == null);
+}
+
+/// A closed turn `t1` (or a running one) that edits each of `paths` with `edits` lines.
+fn turn_frame(paths: []const []const u8, running: bool) !MarkdownFrame {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    errdefer f.deinit();
+    const arena = f.arena.allocator();
+    var items: std.ArrayList(u8) = .empty;
+    try items.appendSlice(arena, "{\"id\":\"u\",\"kind\":\"user_message\"," ++
+        "\"status\":\"completed\",\"turn\":\"t1\",\"data\":{\"text\":\"fix\"}}");
+    for (paths, 0..) |path, i| {
+        try items.print(arena, ",{{\"id\":\"e{d}\",\"kind\":\"tool_call\"," ++
+            "\"status\":\"completed\",\"turn\":\"t1\"," ++
+            "\"data\":{{\"tool\":\"edit\",\"args\":{{\"path\":\"{s}\"}}," ++
+            "\"result\":{{\"patch\":\"@@ -1,2 +1,2 @@\\n-a\\n+b\\n+c\\n\"}}}}}}", .{ i, path });
+    }
+    try items.appendSlice(arena, ",{\"id\":\"a\",\"kind\":\"agent_message\"," ++
+        "\"status\":\"completed\",\"turn\":\"t1\",\"data\":{\"text\":\"Done.\"}}");
+    const json = try arena.print(
+        "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"turn\":{{\"id\":\"t1\",\"status\":\"{s}\"}},\"items\":[{s}]}}",
+        .{ if (running) "running" else "completed", items.items },
+    );
+    try f.load(json);
+    f.lines = 40;
+    return f;
+}
+
+// reference: src/gui/app_turn_card.odin:90-97 (title, counts, Open diff) and 115-122 (rows);
+// src/diff/diff.odin:303-311 (folders first; a closed folder hides its children)
+test "turn card: a closed turn shows its changed files under one card" {
+    var f = try turn_frame(&.{ "src/a.zig", "src/b.zig" }, false);
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"2 changed files\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=success \"+4\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=danger \"-2\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"Open diff\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"▸\"") != null);
+    // The folder starts closed: its files do not show.
+    try testing.expect(std.mem.find(u8, recorded, "\"a.zig\"") == null);
+    const result = try f.frame();
+    const title = try label_box(&result, "2 changed files");
+    try testing.expect((try label_box(&result, "Open diff")).x > title.x);
+    try testing.expect((try label_box(&result, "src")).y > title.y);
+    try testing.expect(title.y > (try label_box(&result, "Done.")).y);
+
+    // A press on the folder row opens it.
+    try click(&f, try label_center(&result, "src"));
+    const opened = try f.record();
+    try testing.expect(std.mem.find(u8, opened, "\"▾\"") != null);
+    try testing.expect(std.mem.find(u8, opened, "\"a.zig\"") != null);
+    try testing.expect(std.mem.find(u8, opened, "\"b.zig\"") != null);
+
+    // Open diff names the turn and no file.
+    try click(&f, try label_center(&try f.frame(), "Open diff"));
+    const request = f.view.take_open_diff() orelse return error.NoOpenDiff;
+    try testing.expectEqual(1, request.turn);
+    try testing.expectEqualStrings("", request.path);
+}
+
+// reference: src/gui/app_turn_card.odin:90 (card_title_one) and src/i18n/i18n.odin:1668
+test "turn card: one file says 1 changed file" {
+    var f = try turn_frame(&.{"a.zig"}, false);
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"1 changed file\"") != null);
+    // The edit row and the open card's tree row.
+    try testing.expectEqual(2, std.mem.count(u8, recorded, "\"a.zig\""));
+}
+
+// reference: src/gui/app_turn_card.odin:15 and 136 (more than CARD_OPEN_ROWS top rows: closed)
+test "turn card: more than six top rows start closed" {
+    var f = try turn_frame(&.{ "a", "b", "c", "d", "e", "f", "g" }, false);
+    defer f.deinit();
+    // A view tall enough for the seven patches and the card.
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 1600 }, 1));
+    f.lines = 80;
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"7 changed files\"") != null);
+    // Only the edit row names the file: the closed card shows no tree row.
+    try testing.expectEqual(1, std.mem.count(u8, recorded, "\"g\""));
+}
+
+// reference: src/gui/app_turn_card.odin:10 (the card comes at the end of a turn)
+test "turn card: a running turn shows no card" {
+    var f = try turn_frame(&.{"a.zig"}, true);
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "changed file") == null);
+}
+
 fn open_group(f: *MarkdownFrame) !void {
     const group = "Show Work · 1 tools · 0 retained calls · 0 running shown";
     // A failed call is not folded into a group.

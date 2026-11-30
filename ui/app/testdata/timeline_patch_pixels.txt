@@ -77,10 +77,14 @@ text 212,438.25 16x16 role=ui color=muted "✎" icon=square_pen
 text 236,438.25 48x16 role=ui color=muted "Edited"
 text 292,438.25 16x16 role=ui color=muted "▯" icon=file
 text 314,438.25 40x16 role=ui color=text "a.zig"
+text 728,438.25 16x16 role=mono color=success "+1"
+text 758,438.25 16x16 role=mono color=danger "-1"
 text 192,461.75 16x16 role=ui color=muted "✎" icon=square_pen
 text 216,461.75 48x16 role=ui color=muted "Edited"
 text 272,461.75 16x16 role=ui color=muted "▯" icon=file
 text 294,461.75 40x16 role=ui color=text "c.zig"
+text 728,461.75 16x16 role=mono color=success "+1"
+text 758,461.75 16x16 role=mono color=danger "-1"
 text 208,482.5 120x16 role=mono color=faint "@@ -3,3 +3,3 @@"
 text 208,504 24x16 role=mono color=text " fn" code=keyword
 text 232,504 16x16 role=mono color=text " f" code=function

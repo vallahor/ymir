@@ -42,11 +42,15 @@ text 6,16 6x1 role=ui color=muted "Edited"
 rectangle 13,16 6x1 color=raised radius=round
 text 13,16 1x1 role=ui color=muted "▯" icon=file
 text 14,16 5x1 role=ui color=text "a.zig"
+text 72,16 2x1 role=mono color=success "+1"
+text 77,16 2x1 role=mono color=danger "-1"
 text 1,17 1x1 role=ui color=muted "✎" icon=square_pen
 text 3,17 6x1 role=ui color=muted "Edited"
 rectangle 10,17 6x1 color=raised radius=round
 text 10,17 1x1 role=ui color=muted "▯" icon=file
 text 11,17 5x1 role=ui color=text "c.zig"
+text 72,17 2x1 role=mono color=success "+1"
+text 77,17 2x1 role=mono color=danger "-1"
 text 4,18 15x1 role=mono color=faint "@@ -3,3 +3,3 @@"
 text 4,19 3x1 role=mono color=text " fn" code=keyword
 text 7,19 2x1 role=mono color=text " f" code=function

@@ -196,7 +196,7 @@ fn first_line(text: []const u8) []const u8 {
 }
 
 /// The rows `recorded_turn_files` takes a patch from.
-fn records_change(row: timeline.RowView) bool {
+pub fn records_change(row: timeline.RowView) bool {
     return switch (row.detail) {
         .tool => |tool| switch (tool.verb) {
             .codemode => (row.state == .completed or row.state == .failed) and row.patch.len != 0,
@@ -385,6 +385,14 @@ fn range_start(range: []const u8, side: u8) ?u64 {
     const end = std.mem.findScalar(u8, range, ',') orelse range.len;
     const first = std.fmt.parseInt(u32, range[1..end], 10) catch return null;
     return @as(u64, first) + @intFromBool(std.mem.eql(u8, range[end..], ",0"));
+}
+
+pub const LineCounts = struct { add: u32, del: u32 };
+
+/// The added and the removed lines of a unified patch, as `recorded_turn_files` counts them.
+pub fn patch_counts(text: []const u8) LineCounts {
+    const stats = patch_stats(text);
+    return .{ .add = stats.add, .del = stats.del };
 }
 
 const PatchStats = struct { line: u64 = std.math.maxInt(u64), add: u32 = 0, del: u32 = 0 };
