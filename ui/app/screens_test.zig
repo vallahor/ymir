@@ -1890,6 +1890,61 @@ test "app Diff tree: a click on a file scrolls the list to its section" {
     try testing.expect(ctx.find_tag("file_1") == null);
 }
 
+fn expect_recorded(t: *Testing, text: []const u8, shown: bool) !void {
+    try testing.expectEqual(shown, std.mem.find(u8, t.recorded(), text) != null);
+}
+
+// no reference test: git grep "find_" in src/gui/*_test.odin at a0301b53d finds only tfind_sync;
+// the bar follows src/gui/app_diff_find.odin:116 (find_bar) and :134 (find_box), strings from
+// src/i18n/i18n.odin:1564-1569.
+test "app Diff find: Cmd+F in the pane finds in every file; Enter steps and the list follows" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    var inputs: [12]@import("diff_view.zig").FileInput = undefined;
+    var names: [12][8]u8 = undefined;
+    for (&inputs, &names, 0..) |*input, *name, i| {
+        const path = std.mem.print(name, "f{d:0>2}.txt", .{i}) catch unreachable;
+        input.* = .{ .path = path, .add = 8, .patch = "@@ -0,0 +1,8 @@\n" ++
+            "+a\n+b\n+c\n+d\n+e\n+f\n+g\n+h\n" };
+    }
+    try app.diff.load_ordered(&inputs, "feat", "main");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 500 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    app.focus = .diff_view;
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'f', .mods = .{ .super = true } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("diff_find") != null);
+    try expect_recorded(&t, "\"Find in changes\"", true);
+    try t.write_text("C");
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "\"1/12\"", true);
+    try expect_recorded(&t, "color=text_selection", true);
+    try testing.expect(ctx.find_tag("file_0") != null);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "\"2/12\"", true);
+    try testing.expect(ctx.find_tag("file_1") != null);
+    try testing.expect(ctx.find_tag("file_0") == null);
+    try t.press_key(.up, .{});
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "\"1/12\"", true);
+    try t.press_key(.enter, .{ .shift = true });
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "\"12/12\"", true);
+    try testing.expect(ctx.find_tag("file_11") != null);
+    try t.write_text("z");
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "\"No results\"", true);
+    try expect_recorded(&t, "color=danger \"No results\"", true);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("diff_find") == null);
+}
+
 // no reference test: the DF1 repro (12 files of 8 lines, one frame, then a jump to file 10);
 // grep "test" in src/gui/app_diff.odin and app_panel.odin at a0301b53d finds no list test.
 test "app Diff list: a far jump after the first frame draws the file's section" {

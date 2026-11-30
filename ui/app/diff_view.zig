@@ -12,6 +12,7 @@ const ymui = @import("ymui");
 const view_key = @import("view_key.zig");
 const patch = @import("diff_patch.zig");
 const body_file = @import("diff_body.zig");
+const DiffFind = @import("diff_find.zig");
 const App = @import("app.zig").App;
 const frame_layout = @import("frame_layout.zig");
 
@@ -203,6 +204,7 @@ pub const DiffView = struct {
     gpa: std.mem.Allocator,
     rows: patch.Store = .{},
     body: body_file.Body = .{},
+    find: DiffFind = .{},
     wants_refresh: bool = false,
     surface: Surface = .diff,
     launcher_choice: ?LauncherChoice = null,
@@ -276,6 +278,7 @@ pub const DiffView = struct {
         for (files) |file| bytes += file.path.len;
         if (bytes > PATH_BYTES_MAX) return error.PathsTooLong;
         try view.rows.load(view.gpa, files);
+        view.find.invalidate();
         view.source = .git;
         view.jump = null;
         view.body = .{};
@@ -1211,6 +1214,14 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
             left -= sizes.row;
         }
     }
+    // A find hit opens its file and marks its row (src/gui/app_diff.odin:722).
+    if (view.find.take()) |hit| {
+        if (!view.files[hit.file].open) total += view.rows.section(hit.file).count;
+        view.files[hit.file].open = true;
+        view.body.revealed_row = hit.row;
+        view.jump_to(hit.file);
+        view.jump.? += 1 + hit.row - view.rows.section(hit.file).first;
+    }
     if (view.jump) |index| {
         if (ctx.box_of(list) != null) {
             const above: u32 = @intFromFloat(@max(0, @floor(height / (3 * g.pitch))));
@@ -1245,11 +1256,15 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         skip -= skipped;
         for (section.first + skipped..section.first + section.count) |row_index| {
             if (y >= height) break;
-            try body.draw_line(&view.rows, ctx, g, index, @intCast(row_index), y);
+            const row: u32 = @intCast(row_index);
+            try body.draw_line(&view.rows, ctx, g, index, row, y, view.find.marks(row));
             y += g.pitch;
         }
     }
     ymui.column_end(ctx);
+    if (ctx.box_of(list)) |area| {
+        try view.find.bar(ctx, &view.rows, area);
+    } else if (view.find.shown) ctx.refresh(@src());
     if (open_file) |file| return .{ .open_file = file };
     return if (add_selection) .add_selection else .none;
 }

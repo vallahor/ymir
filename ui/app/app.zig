@@ -1180,6 +1180,12 @@ pub const App = struct {
         } else if (app.palette.shown) {
             try app.palette_keys(ctx);
         } else {
+            // Cmd+F after a press in the Changes panel is its find (src/gui/app_state.odin:370).
+            if (app.focus == .diff_view and app.panels.shown(.right) and
+                app.terminals.selected == null and app.diff.surface == .diff)
+            {
+                app.diff.find.open_keys(ctx);
+            }
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
                 try timeline_view.Find.keys(&app.view, ctx, &app.focus);
             try app.view.selection.input(
