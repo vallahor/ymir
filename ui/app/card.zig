@@ -180,8 +180,15 @@ pub const Card = struct {
 
     /// The card's elements: the kind, the reason, the message, then the choices or the input,
     /// and a line of the keys. Returns the answer of a click or of the input's Enter.
-    pub fn draw(card: *Card, ctx: *Context, view: RowView) Error!?Answer {
-        if (card.ask.active()) return ask_answer(try card.ask.draw(ctx, card.request()));
+    pub fn draw(
+        card: *Card,
+        ctx: *Context,
+        view: RowView,
+        sources: *ask_card.Sources,
+    ) ask_card.Error!?Answer {
+        if (card.ask.active()) {
+            return ask_answer(try card.ask.draw(ctx, card.request(), sources));
+        }
         const kind = request_kind(view);
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);

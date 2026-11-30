@@ -2164,7 +2164,15 @@ pub const App = struct {
             .none => unreachable,
             .card => {
                 const view = app.timeline.row(card_row.?);
-                if (try app.card.draw(ctx, view)) |answer| app.ask(.{ .respond = answer });
+                var sources: @import("ask_card.zig").Sources = .{
+                    .gpa = app.gpa,
+                    .session = app.current(),
+                    .paths = &app.paths,
+                    .timeline = &app.timeline,
+                };
+                const answer = try app.card.draw(ctx, view, &sources);
+                if (sources.open) |target| app.open_source(ctx, target);
+                if (answer) |respond| app.ask(.{ .respond = respond });
             },
             .grammars => {
                 if (try app.grammars.draw(ctx)) |answer| app.grammar_answer(answer);
