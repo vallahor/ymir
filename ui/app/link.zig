@@ -486,6 +486,7 @@ fn perform_intent(
         .grammars_never => try grammars_never(app, client, arena),
     }
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
+    try paths_exist(app, client, arena);
     if (app.palette.providers.take_wanted()) |call| {
         try provider_call(app, client, arena, project, call);
     }
@@ -1096,6 +1097,22 @@ fn find_files(app: *App, client: *Client, arena: Allocator) Error!void {
     try app.mention.set_paths(app.gpa, query, found.paths);
 }
 
+/// `x-ymir/fs/exists` for the paths the last frame asked about: one batch per frame. A
+/// refusal or a server without the method makes them missing.
+pub fn paths_exist(app: *App, client: *Client, arena: Allocator) Error!void {
+    app.paths.sync_session(app.current());
+    const session = try arena.dupe(u8, app.current() orelse return);
+    const batch = try app.paths.take_batch(arena);
+    if (batch.len == 0) return;
+    if (!client.serves(.@"x-ymir/fs/exists")) return app.paths.refuse_asked();
+    const params: wire.Params(.@"x-ymir/fs/exists") = .{ .session = session, .paths = batch };
+    const found = client.call(arena, .@"x-ymir/fs/exists", params) catch |err| switch (err) {
+        error.Remote => return app.paths.refuse_asked(),
+        else => |other| return other,
+    };
+    try app.paths.receive(app.gpa, found.paths);
+}
+
 /// `x-ymir/symbols/find` for the selector of the composer's `@` mention. A refusal shows its
 /// reason; the popup asks again when the selector or the path changes.
 fn find_symbols(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -1406,6 +1423,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     }
     if (change == .applied and event.type == .@"turn.completed") {
         if (app.local_queue()) |q| q.due = true;
+        app.paths.forget_misses();
     }
     if (change == .applied and event.type == .@"item.completed") {
         if (was_compacting and !app.timeline.busy()) {

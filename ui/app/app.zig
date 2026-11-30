@@ -255,6 +255,8 @@ pub const App = struct {
     diff: diff_view.DiffView,
     diff_pending: bool = false,
     files: @import("files_view.zig") = .{},
+    /// Whether paths name files of the session's project (`x-ymir/fs/exists`).
+    paths: @import("PathCache.zig") = .{},
     pulls: @import("PullRequests.zig") = .{},
     toasts: toasts_file.Toasts = .{},
     /// The right pane covers the frame (its expand button, Shift+Escape).
@@ -283,6 +285,7 @@ pub const App = struct {
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
+        app.paths.deinit(app.gpa);
         app.files.deinit(app.gpa);
         app.pulls.deinit();
         app.settings_window.deinit(app.gpa);
