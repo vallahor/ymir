@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const service = @import("../plugin/service.zig");
+const adapter = @import("../providers/adapter.zig");
 
 pub const Listed = struct { id: []const u8, name: []const u8, window: u32 };
 
@@ -38,26 +39,80 @@ pub fn fallback(provider: []const u8) []const Listed {
     return &.{};
 }
 
-/// One GET of `<base>/models` with `key` as a bearer token. The body of a 2xx answer; null for
-/// another answer or none (a null `transport` sends nothing).
+/// The ChatGPT logins, which have no built-in route but a model list
+/// (src/provider_meta/endpoints.odin:20-22 and providers.odin:6-7).
+pub const Login = enum {
+    chatgpt,
+    codex,
+
+    pub fn of(provider: []const u8) ?Login {
+        if (std.mem.eql(u8, provider, "openai-chatgpt")) return .chatgpt;
+        if (std.mem.eql(u8, provider, "openai-codex")) return .codex;
+        return null;
+    }
+
+    pub fn key_env(login: Login) []const u8 {
+        return switch (login) {
+            .chatgpt => "CHATGPT_ACCESS_TOKEN",
+            .codex => "YMIR_CODEX_ACCESS_TOKEN",
+        };
+    }
+
+    /// The Codex list has its own URL (src/provider_meta/catalog.odin:12-13).
+    pub fn url(login: Login) []const u8 {
+        return switch (login) {
+            .chatgpt => "https://api.openai.com/v1/models",
+            .codex => "https://chatgpt.com/backend-api/codex/models?client_version=1.0.0",
+        };
+    }
+
+    /// The headers after Authorization (src/provider_meta/headers.odin:13-18). The list
+    /// request has no cache key, so no `session_id`.
+    pub fn headers(
+        login: Login,
+        arena: std.mem.Allocator,
+        key: []const u8,
+    ) error{OutOfMemory}![]const service.Header {
+        switch (login) {
+            .chatgpt => return &.{},
+            .codex => {
+                const out = try arena.alloc(service.Header, 3);
+                out[0] = .{ .name = "OpenAI-Beta", .value = "responses=experimental" };
+                out[1] = .{ .name = "originator", .value = "ymir" };
+                const account = try adapter.account_of(arena, key);
+                if (account.len == 0) return out[0..2];
+                out[2] = .{ .name = "ChatGPT-Account-Id", .value = account };
+                return out;
+            },
+        }
+    }
+};
+
+/// `<base>/models`, as the reference's `models_url`.
+pub fn models_url(arena: std.mem.Allocator, base: []const u8) error{OutOfMemory}![]const u8 {
+    return std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, base, "/"), "/models" });
+}
+
+/// One GET of `url` with `key` as a bearer token and `headers`. The body of a 2xx answer; null
+/// for another answer or none (a null `transport` sends nothing).
 pub fn fetch(
     arena: std.mem.Allocator,
     transport: ?service.Transport,
-    base: []const u8,
+    url: []const u8,
     key: []const u8,
+    headers: []const service.Header,
 ) error{OutOfMemory}!?[]const u8 {
     const http = transport orelse return null;
-    const trimmed = std.mem.trimEnd(u8, base, "/");
     const origin = origin: {
-        const after_scheme = (std.mem.find(u8, trimmed, "://") orelse return null) + 3;
-        const end = std.mem.findScalarPos(u8, trimmed, after_scheme, '/') orelse trimmed.len;
-        break :origin service.origin_of(trimmed[0..end]) orelse return null;
+        const after_scheme = (std.mem.find(u8, url, "://") orelse return null) + 3;
+        const end = std.mem.findAnyPos(u8, url, after_scheme, "/?") orelse url.len;
+        break :origin service.origin_of(url[0..end]) orelse return null;
     };
     const response = http.send(arena, .{
         .method = .GET,
         .origin = origin,
-        .url = try std.mem.concat(arena, u8, &.{ trimmed, "/models" }),
-        .headers = &.{},
+        .url = url,
+        .headers = headers,
         .body = null,
         .authorization = try std.mem.concat(arena, u8, &.{ "Bearer ", key }),
         .timeout_ms = TIMEOUT_MS,
@@ -259,6 +314,8 @@ const FakeListing = struct {
     body: []const u8,
     url: []const u8 = "",
     authorization: []const u8 = "",
+    /// The other headers, each as `name: value\n`.
+    headers: []const u8 = "",
 
     fn transport(fake: *FakeListing) service.Transport {
         return .{ .context = fake, .send_fn = send, .exchange_fn = exchange };
@@ -273,6 +330,11 @@ const FakeListing = struct {
         if (request.method != .GET) return error.Setup;
         fake.url = try arena.dupe(u8, request.url);
         fake.authorization = try arena.dupe(u8, request.authorization);
+        var joined: std.ArrayList(u8) = .empty;
+        for (request.headers) |header| {
+            try joined.print(arena, "{s}: {s}\n", .{ header.name, header.value });
+        }
+        fake.headers = joined.items;
         return .{ .status = fake.status, .body = fake.body };
     }
 
@@ -328,4 +390,58 @@ test "api catalog: Refresh models asks the provider's /models with its key" {
     try testing.expectEqualStrings("provider", no_key.refused.path);
     const unmanaged = try Runner.provider_models_get(arena, sources, "groq");
     try testing.expectEqualStrings("provider", unmanaged.refused.path);
+}
+
+test "api catalog: the ChatGPT logins list their models with the login headers" {
+    // reference: src/provider_meta/catalog.odin:9-18 and src/provider_meta/headers.odin:13-22
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const claims = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"fixture-account\"}}";
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const payload = try arena.alloc(u8, encoder.calcSize(claims.len));
+    const encoded = encoder.encode(payload, claims);
+    const token = try std.mem.concat(arena, u8, &.{ "e30.", encoded, ".sig" });
+    const env = try std.mem.concat(arena, u8, &.{
+        "CHATGPT_ACCESS_TOKEN=chatgpt-fake\nYMIR_CODEX_ACCESS_TOKEN=", token, "\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = env });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ base, "env" });
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    var keys: provider_keys.Keys = try .init(gpa, io, &shell, path);
+    defer keys.deinit();
+    var fake: FakeListing = .{
+        .status = 200,
+        .body = "{\"models\":[{\"slug\":\"gpt-5-codex\",\"display_name\":\"Codex\"," ++
+            "\"context_window\":272000}]}",
+    };
+    const sources: Runner.ProviderSources = .{
+        .keys = &keys,
+        .plugins = null,
+        .sign_in = false,
+        .transport = fake.transport(),
+    };
+    const direct = try Runner.provider_models_get(arena, sources, "openai-chatgpt");
+    try testing.expectEqualStrings("https://api.openai.com/v1/models", fake.url);
+    try testing.expectEqualStrings("Bearer chatgpt-fake", fake.authorization);
+    try testing.expectEqualStrings("", fake.headers);
+    try testing.expectEqualStrings("gpt-5-codex", direct.models.models[0].id);
+    try testing.expectEqual(272000, direct.models.models[0].context_window);
+    const codex = try Runner.provider_models_get(arena, sources, "openai-codex");
+    try testing.expectEqualStrings(
+        "https://chatgpt.com/backend-api/codex/models?client_version=1.0.0",
+        fake.url,
+    );
+    const bearer = try std.mem.concat(arena, u8, &.{ "Bearer ", token });
+    try testing.expectEqualStrings(bearer, fake.authorization);
+    try testing.expectEqualStrings("OpenAI-Beta: responses=experimental\noriginator: ymir\n" ++
+        "ChatGPT-Account-Id: fixture-account\n", fake.headers);
+    try testing.expectEqualStrings("Codex", codex.models.models[0].name);
+    try testing.expectEqualStrings("", codex.models.message);
 }

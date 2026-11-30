@@ -4018,6 +4018,9 @@ const ProviderUsageReply = struct {
     provider: ?[]const u8 = null,
     updated_at_ms: ?i64 = null,
     windows: ?[]const UsageSnapshot.WireRow = null,
+    /// "HTTP <status>" of the last failed read, as the reference's usage line
+    /// (src/gui/app_usage.odin:247); absent when no status came.
+    @"error": ?[]const u8 = null,
     /// Why the last read failed; absent after a good read.
     failure: ?UsageCache.Failure = null,
     /// The hold's time left before the next read; absent when none is held.
@@ -4056,6 +4059,7 @@ fn provider_usage(
         .failure = if (view.failure == .none) null else view.failure,
         .retry_in_ms = if (view.retry_in_ms == 0) null else view.retry_in_ms,
     };
+    if (view.status != 0) value.@"error" = try arena.print("HTTP {d}", .{view.status});
     var rows: [UsageSnapshot.ROWS_MAX]UsageSnapshot.WireRow = undefined;
     if (view.snapshot) |*snapshot| {
         value.updated_at_ms = snapshot.updated_at_ms;
@@ -7084,17 +7088,27 @@ pub fn provider_models_get(
     sources: ProviderSources,
     provider: []const u8,
 ) error{OutOfMemory}!KeyOutcome {
-    const descriptor = descriptor_module.find(provider) orelse
-        return .{ .refused = .{ .path = "provider", .text = "this provider has no model list" } };
-    if (!api_catalog.managed(provider)) {
-        return .{ .refused = .{ .path = "provider", .text = "this provider has no model list" } };
+    const no_list: KeyOutcome =
+        .{ .refused = .{ .path = "provider", .text = "this provider has no model list" } };
+    if (!api_catalog.managed(provider)) return no_list;
+    const login = api_catalog.Login.of(provider);
+    var key_env: []const u8 = undefined;
+    var url: []const u8 = undefined;
+    if (login) |route| {
+        key_env = route.key_env();
+        url = route.url();
+    } else {
+        const descriptor = descriptor_module.find(provider) orelse return no_list;
+        key_env = descriptor.key_env;
+        url = try api_catalog.models_url(arena, descriptor.base_url);
     }
-    const key = sources.keys.env.get(descriptor.key_env) orelse "";
+    const key = sources.keys.env.get(key_env) orelse "";
     if (key.len == 0 or !provider_check.secret_ok(key)) {
         return .{ .refused = .{ .path = "provider", .text = "this provider has no key" } };
     }
+    const headers = if (login) |route| try route.headers(arena, key) else &.{};
     var listed: []const api_catalog.Listed = &.{};
-    if (try api_catalog.fetch(arena, sources.transport, descriptor.base_url, key)) |body| {
+    if (try api_catalog.fetch(arena, sources.transport, url, key, headers)) |body| {
         listed = try api_catalog.parse(arena, provider, body);
     }
     var message: []const u8 = "";
