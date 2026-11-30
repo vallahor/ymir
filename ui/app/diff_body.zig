@@ -291,6 +291,9 @@ pub const Body = struct {
         const tag = std.mem.print(&tag_buf, "diff_line_{d}", .{i}) catch unreachable;
         const theme = &ctx.options.theme;
         const row_fill: Color = if (marked) .selection else fill;
+        // A row is no clip container (the list clips): Clay keeps at most 100 clip containers,
+        // also those of the last frame, and a far jump gives each row a new id. The reference
+        // clips only scrolled text (src/gui/app_diff.odin:1093).
         // The fill is a light tint and the bar the solid ink: the syntax colors stay readable
         // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md).
         try tinted_box(ctx, @src(), null, .{
@@ -299,7 +302,6 @@ pub const Body = struct {
             .width = .{ .percent = 1 },
             .height = height,
             .fill = row_fill,
-            .clip_x = true,
         });
         const gutter_color = if (marked and pixels) theme.diff_selection_gutter else null;
         if (gutter_color) |color| {
@@ -377,8 +379,6 @@ fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
         .width = .{ .percent = 1 },
         .height = .{ .fixed = pitch },
         .fill = .code,
-        .clip_x = true,
-        .clip_y = true,
     });
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
