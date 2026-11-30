@@ -13,6 +13,7 @@ const card_file = @import("card.zig");
 const status_file = @import("status.zig");
 const palette_file = @import("palette.zig");
 const mention_file = @import("mention.zig");
+const Call = @import("settings_plugins.zig").Call;
 
 const wire = ymir_client.wire;
 const testing = std.testing;
@@ -150,6 +151,58 @@ test "settings providers: Escape in a provider form goes back to the list, not o
     try testing.expect(screen.ctx.find_tag("settings_window") != null);
     try testing.expect(providers.view == .list);
     try testing.expect(screen.ctx.find_tag("providers_note") != null);
+}
+
+// no reference test: the reference page has no install or trust control (decision
+// plugin-manager-ui-install-from-a-folder-or-file-enable-each-p).
+test "settings plugins: with no session, Trust and the switch ask for their change in pixels" {
+    var screen: Screen = .{};
+    const wide: Metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    try screen.init_draft(wide);
+    defer screen.deinit();
+    screen.app.settings_window.open_page(.plugins);
+    const plugins = &screen.app.settings_window.plugins;
+    const listed = [_]wire.PluginInfo{
+        .{ .id = "claude-subscription", .version = "0.1.0", .runtime = .native, .roles = .both },
+    };
+    plugins.fill(.{ .value = .{ .plugins = &listed } }, .list);
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "plugin_trust");
+    try screen.settle();
+    try testing.expectEqual(@as(?Call, .{ .trust = 0 }), plugins.take_wanted());
+    const trusted = [_]wire.PluginInfo{.{
+        .id = "claude-subscription",
+        .version = "0.1.0",
+        .runtime = .native,
+        .roles = .both,
+        .trusted = true,
+    }};
+    plugins.fill(.{ .value = .{ .plugins = &trusted } }, .{ .trust = 0 });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("plugin_enable") != null);
+    try screen.t.click_tag(screen.ctx, "plugin_enable");
+    try screen.settle();
+    try testing.expectEqual(@as(?Call, .{ .enable = 0 }), plugins.take_wanted());
+}
+
+// no reference test: git grep -n "'/'" a0301b53d -- 'src/gui/app_settings*.odin' finds no
+// search shortcut; a focused page field keeps its keys, as the Skills page's folder field.
+test "settings plugins: a slash typed in the folder field stays in the field" {
+    var screen: Screen = .{};
+    const wide: Metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    try screen.init_draft(wide);
+    defer screen.deinit();
+    screen.app.settings_window.open_page(.plugins);
+    const plugins = &screen.app.settings_window.plugins;
+    plugins.fill(.{ .value = .{} }, .list);
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "plugin_path");
+    try screen.settle();
+    for ("/opt/p") |byte| {
+        try screen.t.type_char(byte);
+        try screen.settle();
+    }
+    try testing.expectEqualStrings("/opt/p", plugins.path());
 }
 
 test "settings shortcut: Command comma toggles the page unless a card owns the keys" {

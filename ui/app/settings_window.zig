@@ -8,6 +8,7 @@ const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
 const Spacing = @import("spacing.zig");
 const settings_fff = @import("settings_fff.zig");
+const settings_plugins = @import("settings_plugins.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
@@ -118,6 +119,7 @@ pub const Window = struct {
     field_menu: FieldMenu = .{ .prompt = false },
     search_undo: ymui.text_input.Undo = .{},
     fff: settings_fff.State = .{},
+    plugins: settings_plugins.Plugins = .{},
 
     pub fn shortcut(key: ymui.event.Key) bool {
         const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
@@ -256,8 +258,12 @@ pub const Window = struct {
             ctx.refresh(@src());
             return keyed;
         }
-        const page_input_focused = window.schema_page == .skills and
-            install_skills.field != .none and ctx.focus == install_skills.field;
+        const page_field: ymui.Id = switch (window.schema_page orelse .general) {
+            .skills => install_skills.field,
+            .plugins => window.plugins.field,
+            else => .none,
+        };
+        const page_input_focused = page_field != .none and ctx.focus == page_field;
         if (sizes.narrow) {
             // A fixed height: the body is the one box that Clay compresses, to the exact pixel.
             _ = try ymui.row_begin(ctx, @src(), .{
@@ -781,12 +787,17 @@ pub const Window = struct {
         if (page == .providers) {
             return try @import("settings_providers.zig").draw(ctx, palette, status);
         }
+        // The host answers the Plugins page with no session (`x-ymir/plugin/inspect`).
+        if (page == .plugins) {
+            try settings_plugins.draw(ctx, &window.plugins);
+            return null;
+        }
         if (!main_session) {
             const note = switch (page) {
                 // src/i18n/i18n.odin:2050
                 .models => "The lists are the models of the session on screen: " ++
                     "open a session to fill them.",
-                .chat, .keyboard, .plugins, .voice => EMPTY_PAGE,
+                .chat, .keyboard, .voice => EMPTY_PAGE,
                 else => "Open a main session to change its settings",
             };
             _ = try ymui.label(ctx, @src(), note, .{
