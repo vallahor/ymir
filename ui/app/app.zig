@@ -282,6 +282,7 @@ pub const App = struct {
         app.sessions.deinit(app.gpa);
         app.store.deinit(app.gpa);
         app.timeline.deinit();
+        app.card.deinit();
         app.view.deinit(app.gpa);
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
@@ -1038,7 +1039,7 @@ pub const App = struct {
         const typing = edit.kind != .none and ctx.now_ms -| edit.kind_ms <=
             ymui.text_input.Undo.GROUP_MS;
         const card_row: ?u32 = if (!worker_view and app.current() != null)
-            app.card.sync(ctx, &app.timeline, typing or app.modal_shown)
+            try app.card.sync(app.gpa, ctx, &app.timeline, typing or app.modal_shown)
         else
             null;
         const github_settings = app.settings_window.shown and
