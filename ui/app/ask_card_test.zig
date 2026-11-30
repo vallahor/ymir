@@ -46,6 +46,23 @@ const TWO = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"da
     "{\\\"question\\\":\\\"Second?\\\",\\\"options\\\":[{\\\"label\\\":\\\"b\\\"}]}]}\"," ++
     "\"options\":[\"a\"]}}";
 
+/// A message of the user at 14:32, then a question with a quote of it and a file, and an option
+/// with an image.
+const SAID = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"item.completed\",\"data\":{" ++
+    "\"id\":\"u_1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+    "\"at\":\"1970-01-01T14:32:00Z\"," ++
+    "\"data\":{\"text\":\"The parser fails on tabs, so we skip them.\"}}}";
+const REFS = "{\"seq\":2,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+    "\"request\":\"r_refs\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+    "\"title\":\"ymir.ask_user {\\\"questions\\\":[{" ++
+    "\\\"question\\\":\\\"Why does the parser fail on tabs?\\\"," ++
+    "\\\"refs\\\":[{\\\"quote\\\":\\\"the parser fails on tabs\\\"}," ++
+    "{\\\"file\\\":\\\"src/a.zig:12\\\"}]," ++
+    "\\\"options\\\":[{\\\"label\\\":\\\"Skip tabs\\\"," ++
+    "\\\"refs\\\":[{\\\"image\\\":\\\"shot.png\\\",\\\"note\\\":\\\"the error\\\"}]}," ++
+    "{\\\"label\\\":\\\"Expand tabs\\\"}]}]}\"," ++
+    "\"options\":[\"Skip tabs\",\"Expand tabs\"]}}";
+
 const Screen = struct {
     app: App = undefined,
     ctx: *Context = undefined,
@@ -116,6 +133,14 @@ const Screen = struct {
             return screen.ctx.event_text(cmd.kind.text.text);
         }
         return error.MissingTooltip;
+    }
+
+    /// The whole text of the tooltip over the first element with `tag`, as the card asked for
+    /// it (the drawn lines leave out an empty line).
+    fn tip_text_of(screen: *Screen, tag: []const u8) ![]const u8 {
+        _ = try screen.tip_of(tag);
+        const request = screen.ctx.tooltip_request orelse return error.MissingTooltip;
+        return screen.ctx.event_text(request.text);
     }
 };
 
@@ -200,6 +225,46 @@ test "ask card: two questions page with Next question, Previous and Submit answe
     try screen.settle();
     const reply = "{\"answers\":[{\"picked\":[0],\"text\":\"\"},{\"picked\":[0],\"text\":\"\"}]}";
     try testing.expectEqualStrings(reply, try screen.value());
+}
+
+// no reference test: git grep -l 'ask_chip\|ask_refs_flow\|ask_related' a0301b53d -- 'src/gui/*test*'
+// Chips: src/gui/app_ask_refs.odin:104 (ask_chip_of), :208 (ask_refs_flow), :273 (Related);
+// texts: src/i18n/i18n.odin:866 (img_unreadable), :1851-1857.
+test "ask card: ref chips under the question and on an option; Related lists earlier messages" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(SAID);
+    try screen.apply(REFS);
+    try testing.expect(screen.shows("You · 14:32"));
+    try testing.expect(screen.shows("a.zig:12"));
+    try testing.expect(screen.shows("the error"));
+    const go = "“the parser fails on tabs”\n\nClick to go there";
+    try testing.expectEqualStrings(go, try screen.tip_text_of("ask_ref_quote"));
+    const unreadable = "src/a.zig:12\n\nCan't open this image";
+    try testing.expectEqualStrings(unreadable, try screen.tip_text_of("ask_ref_file"));
+    const image = "shot.png\n\nCan't open this image";
+    try testing.expectEqualStrings(image, try screen.tip_text_of("ask_ref_image"));
+
+    // The host says the file exists: its chip opens it.
+    const batch = try screen.app.paths.take_batch(screen.arena.allocator());
+    try testing.expectEqual(2, batch.len);
+    const answers = [_]wire.FsExistsAnswer{
+        .{ .path = "src/a.zig", .exists = true, .abs = "/p/src/a.zig" },
+        .{ .path = "shot.png" },
+    };
+    try screen.app.paths.receive(gpa, &answers);
+    try screen.settle();
+    const open = "src/a.zig:12\n\nClick to open";
+    try testing.expectEqualStrings(open, try screen.tip_text_of("ask_ref_file"));
+
+    const related_tip = "Find earlier messages about this question";
+    try testing.expectEqualStrings(related_tip, try screen.tip_of("ask_related"));
+    try testing.expect(screen.ctx.find_tag("ask_related_hit") == null);
+    try screen.t.click_tag(screen.ctx, "ask_related");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("ask_related_hit") != null);
+    try testing.expect(screen.shows("The parser fails on tabs, so we skip them."));
 }
 
 // no reference test: git grep -n -l 'ask_of' a0301b53d -- 'src/gui/*test*'

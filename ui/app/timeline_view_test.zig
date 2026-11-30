@@ -1044,10 +1044,10 @@ fn text_at(output: []const u8, text: []const u8) !usize {
     return std.mem.find(u8, output, text) orelse error.TextNotShown;
 }
 
-// reference: src/gui/app_layout.odin:710-731 (a script's calls as dot rows: tool_dot, tool_label,
-// the title in faint text), app_tools.odin:705-731 and 886-915 (the output surface, Copy and
-// Show all; i18n.odin:862, 2331). The order and the two section titles are the user's
-// decisions in lessons 126 and 132: code, 'Executed calls (N)', 'Output', each collapsible.
+// The order and the two section titles are the user's decisions in lessons 126 and 132:
+// code, 'Executed calls (N)', 'Output', each collapsible. Calls as dot rows (tool_dot,
+// tool_label, faint title); output surface with Copy and Show all (i18n.odin:862, 2331).
+// reference: src/gui/app_layout.odin:710-731, app_tools.odin:705-731 and 886-915
 test "script card: code, then Executed calls (N) with a dot row per call, then Output" {
     var f = try script_card_frame(2, "one done");
     defer f.deinit();
