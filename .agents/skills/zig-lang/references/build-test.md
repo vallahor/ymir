@@ -113,6 +113,8 @@ test "every allocation failure is handled" {
   `zig build test --fuzz`; a plain test run executes it once.
 - Run: `zig build test --summary all`; add `--test-timeout 30s` for tests that can hang. One
   file: `zig test src/file.zig`, also with `-OReleaseFast` for a fast path.
+- `zig test` prints the log lines of earlier tests under the next failure block. A warning
+  under a failed test is not its cause until you see the earlier test that wrote it.
 - The runner runs the tests of one binary in sequence. The build runs the binaries in
   parallel and caches a passed run: no rerun without a change.
 - Error paths that are not allocations, and the reference test for a fast path:
@@ -129,6 +131,10 @@ test "every allocation failure is handled" {
   `ZIG_GLOBAL_CACHE_DIR=/tmp/zc-g zig build --cache-dir /tmp/zc-l -Doptimize=ReleaseFast`.
 - Zig never prunes its caches and has no clean command. Deleting them is safe: the next build
   recompiles. `zig build --summary new` shows only the steps that did not come from the cache.
+- Never run `zig fetch <url>` with the shared global cache: it can store the archive with its
+  top folder, and a later worktree then fails with "hash mismatch". Fill `zig-pkg/` with
+  `zig build --fetch`. Compute a new package hash with an empty private cache:
+  `ZIG_GLOBAL_CACHE_DIR=<empty folder> zig fetch <url>`.
 - Each git worktree has its own `.zig-cache/` and `zig-out/` (often hundreds of MB). Delete them
   before you remove a finished worktree; on macOS run the `rm -rf` in the background, because
   it can take minutes.
