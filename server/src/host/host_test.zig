@@ -1721,6 +1721,101 @@ fn result_of(reply: []const u8) ![]const u8 {
     return reply[start .. reply.len - 1];
 }
 
+const ROUTE_MANIFEST = "{\"id\":\"claude-route\",\"version\":\"1\",\"contract\":1," ++
+    "\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
+/// A provider plugin with the claude-subscription strategy (runner/claude_test.zig).
+const ROUTE_ENTRY =
+    \\return function(operation, input)
+    \\  if operation == "register" then
+    \\    return ymir.json.encode(ymir.json.array({
+    \\      {kind = "provider", id = "claude-subscription", wire = "anthropic",
+    \\       base = "https://api.anthropic.com", credential_strategy = "claude-subscription",
+    \\       override = true}}))
+    \\  end
+    \\  error("no operation " .. operation)
+    \\end
+;
+
+/// The value of an `x-ymir/plugin/*` reply: the plugins of `Host.inspect`.
+fn plugins_value(arena: std.mem.Allocator, reply: []const u8) ![]const u8 {
+    const decoded = try codec.decode(protocol.XResult, arena, try result_of(reply), null);
+    return decoded.value.json;
+}
+
+/// Settings > Plugins with no session: the list, then the CLI's install, trust and enable
+/// through the wire; the enabled provider plugin adds its row to Settings > Providers.
+// no reference test: the reference GUI runs plugin_host in process
+// (src/gui/app_plugin_runtime.odin:147-213); git grep -n plugin a0301b53d -- 'src/*_test.odin'
+// finds no wire route for install, trust or enable (decision
+// plugin-manager-ui-install-from-a-folder-or-file-enable-each-p).
+fn plugins_with_no_session(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    client: *LineIn,
+    view: *LineIn,
+    project_id: []const u8,
+    temp: []const u8,
+) !void {
+    const cwd: std.Io.Dir = .cwd();
+    const source = try arena.print("{s}/claude-route", .{temp});
+    try cwd.createDirPath(io, source);
+    const manifest = try arena.print("{s}/plugin.json", .{source});
+    try cwd.writeFile(io, .{ .sub_path = manifest, .data = ROUTE_MANIFEST });
+    const entry = try arena.print("{s}/plugin.lua", .{source});
+    try cwd.writeFile(io, .{ .sub_path = entry, .data = ROUTE_ENTRY });
+    var line: [16 * 1024]u8 = undefined;
+    const read = try arena.print("{{\"session\":\"\",\"project\":\"{s}\"}}", .{project_id});
+    const empty = try send_request(view, &line, 60, "x-ymir/plugin/inspect", read);
+    try testing.expect(std.mem.find(u8, try plugins_value(arena, empty), "\"plugins\":[]") != null);
+    const install = try arena.print(
+        "{{\"session\":\"\",\"project\":\"{s}\",\"action\":\"install\",\"plugin\":\"{s}\"}}",
+        .{ project_id, source },
+    );
+    // Trust is the user's: a view client changes no consent.
+    const denied = try send_request(view, &line, 61, "x-ymir/plugin/set", install);
+    try testing.expect(std.mem.find(u8, denied, "\"need\":\"admin\"") != null);
+    const installed = try plugins_value(
+        arena,
+        try send_request(client, &line, 62, "x-ymir/plugin/set", install),
+    );
+    try testing.expect(std.mem.find(u8, installed, "\"id\":\"claude-route\"") != null);
+    try testing.expect(std.mem.find(u8, installed, "\"trusted\":false,\"enabled\":false") != null);
+    const set_format = "{{\"session\":\"\",\"project\":\"{s}\",\"action\":\"{s}\"," ++
+        "\"plugin\":\"claude-route\"}}";
+    const early = try arena.print(set_format, .{ project_id, "enable" });
+    const refused = try send_request(client, &line, 63, "x-ymir/plugin/set", early);
+    try testing.expect(std.mem.find(
+        u8,
+        refused,
+        "plugin enable: enable needs the trust of the current plugin content",
+    ) != null);
+    const trust = try arena.print(set_format, .{ project_id, "trust" });
+    const trusted = try plugins_value(
+        arena,
+        try send_request(client, &line, 64, "x-ymir/plugin/set", trust),
+    );
+    try testing.expect(std.mem.find(u8, trusted, "\"trusted\":true,\"enabled\":false") != null);
+    const enabled = try plugins_value(
+        arena,
+        try send_request(client, &line, 65, "x-ymir/plugin/set", early),
+    );
+    try testing.expect(std.mem.find(u8, enabled, "\"trusted\":true,\"enabled\":true") != null);
+    const providers = try send_request(view, &line, 66, "x-ymir/providers/list", read);
+    const listed_json = try result_of(providers);
+    const listed = try codec.decode(protocol.XProvidersResult, arena, listed_json, null);
+    var found = false;
+    for (listed.providers) |provider| {
+        if (std.mem.eql(u8, provider.id, "claude-subscription")) found = true;
+    }
+    try testing.expect(found);
+    const disable = try arena.print(set_format, .{ project_id, "disable" });
+    const disabled = try plugins_value(
+        arena,
+        try send_request(client, &line, 67, "x-ymir/plugin/set", disable),
+    );
+    try testing.expect(std.mem.find(u8, disabled, "\"trusted\":true,\"enabled\":false") != null);
+}
+
 test "host: pre-session project settings and catalog before create" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
@@ -1908,6 +2003,7 @@ test "host: pre-session project settings and catalog before create" {
     const env_text = try cwd.readFileAlloc(io, env_path, arena, .limited(4096));
     try testing.expect(std.mem.find(u8, env_text, "ANTHROPIC_API_KEY") == null);
     try testing.expect(std.mem.find(u8, env_text, "ZAI_API_KEY=zai-test") != null);
+    try plugins_with_no_session(arena, io, &client, &view, &resolved.id, temp);
     const draft_save = try arena.print(
         "{{\"session\":\"\",\"project\":\"{s}\",\"scope\":\"project\",\"values\":{{" ++
             "\"model\":\"fixture/draft\",\"thinking\":\"high\"}}}}",

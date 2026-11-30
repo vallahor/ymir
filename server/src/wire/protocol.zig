@@ -1284,6 +1284,17 @@ pub const XProviderSigninResult = struct {
     list: XProvidersResult,
 };
 
+/// The user's plugin controls of `ymir-server plugin` (plugin/cli.zig): `install` copies a
+/// package folder; `trust`, `enable` and `disable` change the consent of an installed plugin.
+pub const XPluginAction = enum { install, trust, enable, disable };
+
+pub const XPluginSetParams = struct {
+    session: []const u8,
+    action: XPluginAction,
+    /// The package folder (an absolute path) for `install`, else the plugin id.
+    plugin: []const u8,
+};
+
 pub const XProviderKeyParams = struct {
     session: []const u8,
     /// A built-in provider id.
@@ -1884,6 +1895,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/plugin/inspect", SessionParams, XResult),
     types("x-ymir/plugin/reload", SessionParams, XResult),
     types("x-ymir/plugin/command", PluginCommandParams, XResult),
+    types("x-ymir/plugin/set", XPluginSetParams, XResult),
     types("x-ymir/settings/reload", SessionParams, XResult),
     types("x-ymir/payload", XParams, XResult),
     types("x-ymir/oracle", XParams, XResult),

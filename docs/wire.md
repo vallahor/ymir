@@ -138,6 +138,7 @@ later `initialize` replies.
 | `x-ymir/plugin/inspect` | view | runner | `session` | `{value}` |
 | `x-ymir/plugin/reload` | drive | runner | `session` | `{value}` |
 | `x-ymir/plugin/command` | drive | runner | `session`, `plugin`, `command`, `args` | `{value}` |
+| `x-ymir/plugin/set` | admin | host | `session`, `project` or `root`, `action`, `plugin` | `{value}` |
 | `x-ymir/payload` | view | runner | `session`, `value` | `{value}` |
 | `x-ymir/backlog/list` | view | runner | `session`, `state`, `id`, `limit` | `{items}` |
 | `x-ymir/backlog/answer` | drive | runner | `session`, `id`, `state`, `answer`, `answer_ref` | `{item}` |
@@ -304,6 +305,12 @@ Notes on the served methods:
   at a time: another gets `overloaded`. An id that is not pinned gets `invalid_params` with `path` `ids`; a
   session with no grammar store gets `unsupported`. No grammar is pinned now, so each id gets
   `invalid_params`. Test: `server/src/wire/methods.zig` "methods: table lookups and the advertised list".
+- `x-ymir/plugin/inspect` with `session` "" and `project` or `root`: the host lists the project's
+  plugins (`{generation, plugins}`, as a runner). `x-ymir/plugin/set` makes the change of
+  `ymir-server plugin ACTION` for the project's working tree: `action` `install` copies the package
+  folder `plugin` (an absolute path); `trust`, `enable` and `disable` take the plugin id. A refusal
+  is `invalid_params` with the CLI's line (`plugin enable: ...`). The reply is the new list. Test:
+  `server/src/host/host_test.zig` "host: pre-session project settings and catalog before create".
 - `x-ymir/providers/list` lists the built-in providers: `id`, `name`, `key_env`, `key` (`none`, `shell` or
   `file`: where the key comes from) and `sign_in` (true: it signs in in the browser, with
   `x-ymir/providers/signin`). `env_file` is ymir's env file. Test: `server/src/runner/provider_keys.zig`

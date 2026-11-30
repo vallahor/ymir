@@ -124,6 +124,8 @@ pub const table = [_]Method{
     entry("x-ymir/plugin/inspect", .view, .client, experimental, .runner),
     entry("x-ymir/plugin/reload", .drive, .client, mutating_experimental, .runner),
     entry("x-ymir/plugin/command", .drive, .client, mutating_experimental, .runner),
+    // The user's plugin install and consent for a project's working tree: admin, as the CLI.
+    entry("x-ymir/plugin/set", .admin, .client, experimental, .host),
     entry("x-ymir/settings/reload", .drive, .client, mutating_experimental, .runner),
     entry("x-ymir/payload", .view, .client, experimental, .runner),
     entry("x-ymir/oracle", .drive, .client, experimental, .none),
@@ -218,7 +220,7 @@ comptime {
 // no reference test: session/export in reference API and host tests.
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 87), table.len);
+    try testing.expectEqual(@as(usize, 88), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -232,7 +234,10 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 60), advertised.len);
+    try testing.expectEqual(@as(usize, 61), advertised.len);
+    // Install, trust and enable change the user's consent: admin, answered by the host.
+    try testing.expectEqual(Level.admin, get(find("x-ymir/plugin/set").?).level);
+    try testing.expectEqual(Served.host, get(find("x-ymir/plugin/set").?).served);
     try testing.expectEqual(Served.runner, get(.@"session/export").served);
     try testing.expectEqual(Level.view, get(.@"session/export").level);
     try testing.expect(!get(.@"session/export").flags.mutating);

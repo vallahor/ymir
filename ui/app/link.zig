@@ -19,6 +19,7 @@ const grammar_card_file = @import("grammar_card.zig");
 const schema_file = @import("schema.zig");
 const model_tools = @import("model_tools.zig");
 const providers_file = @import("settings_providers.zig");
+const plugins_file = @import("settings_plugins.zig");
 
 const wire = ymir_client.wire;
 const queue_link = @import("queue_link.zig");
@@ -487,6 +488,9 @@ fn perform_intent(
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
     if (app.palette.providers.take_wanted()) |call| {
         try provider_call(app, client, arena, project, call);
+    }
+    if (app.settings_window.plugins.take_wanted()) |call| {
+        try plugin_call(app, client, arena, project, call);
     }
     // Settings uses the current main session's runner. No session is not a host refusal.
     if (app.current()) |session| {
@@ -1195,6 +1199,51 @@ fn provider_call(
         .set, .remove, .sign_in, .sign_out => app.status.usage.source_changed(),
     }
     page.fill(result, call);
+}
+
+/// The Plugins page's call, always for the project (consent is per working tree, not per
+/// session): the list, or an install, trust, enable or disable. The reply is the new list; a
+/// refusal shows its reason. A change asks Providers for its list again: an enabled provider
+/// plugin adds its row.
+fn plugin_call(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+    call: plugins_file.Call,
+) Error!void {
+    const page = &app.settings_window.plugins;
+    var project_id: ?[]const u8 = null;
+    var root: ?[]const u8 = null;
+    switch (project) {
+        .id => |id| project_id = id,
+        .root => |path| root = path,
+    }
+    const result = if (call.action()) |action| set: {
+        const plugin = switch (call) {
+            .list => unreachable,
+            .install => page.path(),
+            .trust, .enable, .disable => |index| page.id(index),
+        };
+        const params: wire.PluginSetParams = .{
+            .session = "",
+            .action = action,
+            .plugin = try arena.dupe(u8, plugin),
+            .project = project_id,
+            .root = root,
+        };
+        break :set client.call(arena, .@"x-ymir/plugin/set", params);
+    } else client.call(arena, .@"x-ymir/plugin/inspect", .{
+        .session = "",
+        .project = project_id,
+        .root = root,
+    });
+    const listed = result catch |err| switch (err) {
+        error.Remote => return page.refused(client.last_error.message()),
+        else => |other| return other,
+    };
+    if (call != .list and !app.palette.providers.asked) app.palette.providers.loaded = false;
+    page.fill(listed, call);
 }
 
 /// `x-ymir/providers/signin` for the provider at `index`: a started sign-in's page goes to the
