@@ -175,7 +175,7 @@ d folders).\n  Repo: git{base?, rev?, range?, paths?, names?, log?, show=\"REV:P
 th,from?,to?}} returns text; hunks=true: patches; no stat/diff/patch/staged fields (index: tools
 .bash{command=\"git diff --cached\"}). dir=\"/path/to/worktree\" switches repositories. lessons{
 about?, file?, symbol?, topic?, limit?} returns text; lesson{topic, title?, symptom, cause, fix,
- cites?}; tools.skill{load|select|drop|deselect=\"name\"}.\n  Ymir's own data (runs, events, mai
+ cites?}; tools.skill{load|select|drop|deselect=\"name\"}.\n  Symbol history: git{history={path, symbol, n?}} traces a definition from HEAD.\n  Ymir's own data (runs, events, mai
 l, messages, plans, steps, criteria, entries, lessons, settings): query{from=\"runs\", where={st
 ate=\"failed\"}, select={\"id\",\"plan.title\",\"error\"}, limit=5} -> {rows,count,more,text}, n
 o SQL, no schema lookup; contract(\"query\"): fields. db{}: other databases.\n\nExamples:\nEdit
