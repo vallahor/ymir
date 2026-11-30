@@ -105,6 +105,19 @@ pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Allocator.
     }
 }
 
+/// `text` as typed into the active tab, each line ended with Enter; past `INPUT_BYTES_MAX`
+/// the input is lost, as a typed key would be.
+pub fn type_line(tabs: *TerminalTabs, gpa: Allocator, text: []const u8) Allocator.Error!void {
+    const tab = tabs.active() orelse return;
+    if (tab.state != .opening and tab.state != .running) return;
+    if (text.len + 1 > INPUT_BYTES_MAX - tab.input.items.len) {
+        tab.input_lost = true;
+        return;
+    }
+    for (text) |byte| try tab.input.append(gpa, if (byte == '\n') '\r' else byte);
+    try tab.input.append(gpa, '\r');
+}
+
 fn key_bytes(ctx: *ymui.Context, key: ymui.event.Key, control: *[1]u8) ?[]const u8 {
     if (key.mods.super) return null;
     if (key.mods.ctrl and key.code == .codepoint) {

@@ -185,6 +185,7 @@ pub const Icon = enum(u8) {
 
     arrow_up,
     arrow_down,
+    play,
     circle,
     circle_dot,
     circle_x,
@@ -259,6 +260,7 @@ pub const Icon = enum(u8) {
         return switch (icon) {
             .arrow_up => "↑",
             .arrow_down => "↓",
+            .play => "▶",
             .circle => "○",
             .circle_dot => "●",
             .circle_x => "✗",

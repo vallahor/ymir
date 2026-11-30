@@ -1705,6 +1705,7 @@ pub const App = struct {
                 .stopping = stopping,
             });
             if (app.view.take_source()) |target| app.open_source(ctx, target);
+            if (app.view.take_run()) |command| try app.run_in_terminal(ctx, command);
         }
         const session = app.current() orelse "";
         const pending = &app.pending;
@@ -2443,6 +2444,18 @@ pub const App = struct {
         app.composer.image_preview.shown = false;
         if (!app.panels.shown(.right)) app.toggle_side(.right);
         app.focus_terminal(ctx);
+    }
+
+    /// A code block's Run: the command in the last terminal whose shell still runs, else in a
+    /// new one, shown with the focus, as if typed and Enter pressed (line by line).
+    fn run_in_terminal(app: *App, ctx: *Context, command: []const u8) Allocator.Error!void {
+        const live = if (app.terminals.latest()) |id| live: {
+            app.terminals.selected = id;
+            const tab = app.terminals.active() orelse break :live false;
+            break :live tab.state == .opening or tab.state == .running;
+        } else false;
+        app.show_terminal(ctx, if (live) .latest else .new);
+        try app.terminals.type_line(app.gpa, command);
     }
 
     fn focus_terminal(app: *App, ctx: *Context) void {

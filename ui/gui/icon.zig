@@ -31,6 +31,7 @@ pub fn codepoint(icon: Icon) u21 {
         .arrow_right => 0xe049,
         .arrow_up => 0xe04a,
         .arrow_down => 0xe042,
+        .play => 0xe13c,
         .circle => 0xe076,
         .circle_dot => 0xe345,
         .circle_x => 0xe084,

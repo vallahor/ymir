@@ -79,6 +79,8 @@ pub const CODE_PARTS_MAX: u32 = 64;
 pub const INLINE_SPANS_MAX: u32 = 64;
 /// The stale lines of the wrap cache before it starts again, if they are half of it.
 pub const WRAP_STALE_MIN: u32 = 4096;
+/// The bytes of a code block's Run command; a longer one does not run.
+pub const RUN_BYTES_MAX: u32 = 4096;
 /// The bytes `c` copies of a row; a longer text copies its start.
 pub const COPY_BYTES_MAX: u32 = 1 << 18;
 /// The columns one Left or Right moves the cursor row's blocks sideways.
@@ -261,6 +263,8 @@ pub const View = struct {
     stats: FrameStats = .{},
     working_since_ms: ?u64 = null,
     follow_requested: bool = false,
+    run_bytes: [RUN_BYTES_MAX]u8 = undefined,
+    run_len: u32 = 0,
     /// The user scrolled the list away from its end: a new last line does not pull the view.
     away: bool = false,
     /// The rows of the last frame: a new user message follows the end.
@@ -302,6 +306,25 @@ pub const View = struct {
         @memcpy(view.source_bytes[0..target.path.len], target.path);
         view.source_len = @intCast(target.path.len);
         view.source_line = target.line;
+    }
+
+    /// The command of a code block's Run, once after the frame: the app types it into a
+    /// terminal.
+    pub fn take_run(view: *View) ?[]const u8 {
+        const len = view.run_len;
+        if (len == 0) return null;
+        view.run_len = 0;
+        return view.run_bytes[0..len];
+    }
+
+    /// Keeps the command of a shell block's text for `take_run`; a longer one does not run.
+    fn request_run(view: *View, text: []const u8) void {
+        var writer: std.Io.Writer = .fixed(&view.run_bytes);
+        shell_command(text, &writer) catch {
+            view.run_len = 0;
+            return;
+        };
+        view.run_len = @intCast(writer.buffered().len);
     }
 
     /// Consume once after the frame, before its text is released.
@@ -2062,6 +2085,34 @@ fn scroll_to_end(ctx: *Context, queued: u32) Error!bool {
     return hit.fired();
 }
 
+/// The fence languages whose code Run types into a terminal.
+fn shell_language(language: []const u8) bool {
+    const Shell = enum { sh, bash, zsh, shell, console, shellsession, terminal };
+    var lower: [16]u8 = undefined;
+    if (language.len > lower.len) return false;
+    return std.meta.stringToEnum(Shell, std.ascii.lowerString(&lower, language)) != null;
+}
+
+/// The command of a shell block: the lines after a `$ ` or `% ` prompt, without it (the
+/// other lines are output); with no prompt, the whole text without the spaces around it.
+fn shell_command(text: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    var prompted = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimStart(u8, std.mem.trimEnd(u8, raw, "\r"), " \t");
+        const prompt = std.mem.startsWith(u8, line, "$ ") or std.mem.startsWith(u8, line, "% ");
+        if (!prompt) continue;
+        if (prompted) try out.writeByte('\n');
+        try out.writeAll(line[2..]);
+        prompted = true;
+    }
+    if (!prompted) try out.writeAll(std.mem.trim(u8, text, " \t\r\n"));
+}
+
+fn first_word(text: []const u8) []const u8 {
+    return text[0 .. std.mem.findAny(u8, text, " \t") orelse text.len];
+}
+
 /// Logical pixels: scrolled down to this close to the end, the view follows the end again.
 const FOLLOW_NEAR: f32 = 48;
 
@@ -2164,26 +2215,51 @@ fn draw_fence(
             const copied = if (feedback) |f| std.meta.eql(f.key, key) and
                 ctx.now_ms < f.until_ms else false;
             const copy_src = @src();
-            // A press can hold the copy button while the card itself is not hovered.
-            const held = ctx.capture == ymui.id.make(lane, copy_src, .none);
+            const wrap_src = @src();
+            const run_src = @src();
+            // A press can hold a button while the card itself is not hovered.
+            const held = ctx.capture != .none and
+                (ctx.capture == ymui.id.make(lane, copy_src, .none) or
+                    ctx.capture == ymui.id.make(lane, wrap_src, .none) or
+                    ctx.capture == ymui.id.make(lane, run_src, .none));
             if (hovered or copied or held) {
                 try ymui.spacer(ctx, @src(), .none);
+                const body = if (initial.input) input_of(row) else fence_body(row.body, key.start);
+                const wrapped = !view.unwrapped.contains(key);
+                if (try ymui.icon_button(ctx, wrap_src, .wrap, .{
+                    .tag = "wrap_fence",
+                    .on = wrapped,
+                    .tip = if (wrapped) "Disable line wrap" else "Wrap lines",
+                })) {
+                    if (!view.unwrapped.remove(key)) try view.unwrapped.put(gpa, key, {});
+                    view.check_from = @min(view.check_from, row.index);
+                    view.rows.items[row.index].fence_changed = true;
+                    ctx.refresh(@src());
+                }
+                const language = if (initial.input)
+                    input_language(row)
+                else
+                    first_word(part_of(line, row));
+                if (shell_language(language)) {
+                    if (try ymui.icon_button(ctx, run_src, .play, .{
+                        .tag = "run_fence",
+                        .tip = "Run in terminal",
+                    })) {
+                        view.request_run(body);
+                        ctx.refresh(@src());
+                    }
+                }
                 if (copied) {
                     _ = try ymui.label(ctx, @src(), "Copied", .{ .role = .small, .wrap = .none });
                     ctx.wake_at(feedback.?.until_ms, @src());
                 }
                 const icon: ymui.command.Icon = if (copied) .check else .copy;
-                if (try ymui.icon_button(ctx, copy_src, icon, .{ .tag = "copy_fence" })) {
-                    try ctx.copy(if (initial.input) input_of(row) else fence_body(row.body, key.start));
-                    view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
-                    ctx.refresh(@src());
-                }
-                if (try ymui.icon_button(ctx, @src(), .wrap, .{
-                    .on = !view.unwrapped.contains(key),
+                if (try ymui.icon_button(ctx, copy_src, icon, .{
+                    .tag = "copy_fence",
+                    .tip = if (copied) "" else "Copy code",
                 })) {
-                    if (!view.unwrapped.remove(key)) try view.unwrapped.put(gpa, key, {});
-                    view.check_from = @min(view.check_from, row.index);
-                    view.rows.items[row.index].fence_changed = true;
+                    try ctx.copy(body);
+                    view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
                     ctx.refresh(@src());
                 }
             }
