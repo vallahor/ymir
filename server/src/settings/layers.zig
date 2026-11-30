@@ -18,6 +18,8 @@ const ToolsMode = @import("../agent/tools.zig").Mode;
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
 const SearchOrder = @import("../search/backends.zig").Order;
 const ClaudeAttribution = @import("../runner/claude_settings.zig").Attribution;
+const sandbox_level = @import("../sandbox/level.zig");
+const Level = sandbox_level.Level;
 
 pub const Layer = table.Layer;
 pub const Layers = table.Layers;
@@ -1042,7 +1044,14 @@ pub fn shared_narrow(
     for (shared.members) |entry| {
         const key = table.key_of(entry.key);
         const security = if (key) |known| switch (known) {
-            .mode, .sandbox, .sandbox_net, .sandbox_bash, .policy, .grammar_offer => true,
+            .mode,
+            .sandbox,
+            .sandbox_level,
+            .sandbox_net,
+            .sandbox_bash,
+            .policy,
+            .grammar_offer,
+            => true,
             else => false,
         } else false;
         if (tree == .untrusted and !security) {
@@ -1083,7 +1092,7 @@ pub fn shared_narrow(
                 );
                 continue;
             },
-            .mode, .sandbox, .sandbox_net, .sandbox_bash, .grammar_offer => {
+            .mode, .sandbox, .sandbox_level, .sandbox_net, .sandbox_bash, .grammar_offer => {
                 const base = try merge(arena, below, entry.key);
                 // The arm holds only narrowable keys.
                 if (!not_wider(narrowable(known).?, entry.value, base.value orelse "")) {
@@ -1143,7 +1152,7 @@ fn listed(list: []const []const u8, item: []const u8) bool {
 }
 
 /// The keys the shared project file applies only when not wider than the layers below.
-const Narrowable = enum { mode, sandbox, sandbox_net, sandbox_bash, grammar_offer };
+const Narrowable = enum { mode, sandbox, sandbox_level, sandbox_net, sandbox_bash, grammar_offer };
 
 /// The grammar offer from the strictest: `never` shows less.
 const GRAMMAR_OFFER_ORDER = [_][]const u8{ "never", "ask" };
@@ -1158,6 +1167,7 @@ fn narrowable(key: table.Key) ?Narrowable {
     return switch (key) {
         .mode => .mode,
         .sandbox => .sandbox,
+        .sandbox_level => .sandbox_level,
         .sandbox_net => .sandbox_net,
         .sandbox_bash => .sandbox_bash,
         .grammar_offer => .grammar_offer,
@@ -1216,6 +1226,13 @@ fn not_wider(key: Narrowable, value: []const u8, base: []const u8) bool {
     const v = plain_string(value) orelse return false;
     const order: []const []const u8 = switch (key) {
         .sandbox => return std.meta.stringToEnum(OnOff, v) == .on,
+        // The slider goes from the least strict: a value at or right of the base.
+        .sandbox_level => {
+            const value_level = Level.parse(v) orelse return false;
+            const base_word = plain_string(base) orelse return true;
+            const base_level = Level.parse(base_word) orelse Level.default;
+            return value_level.rank() >= base_level.rank();
+        },
         .mode => &table.MODES,
         .sandbox_net => &table.SANDBOX_NET_VALUES,
         .sandbox_bash => &table.SANDBOX_BASH_VALUES,
@@ -1229,6 +1246,22 @@ fn not_wider(key: Narrowable, value: []const u8, base: []const u8) bool {
         if (std.mem.eql(u8, item, b)) base_at = index;
     }
     return value_at < order.len and value_at <= base_at;
+}
+
+pub const LevelError = std.mem.Allocator.Error || sandbox_level.SettingError;
+
+/// The `sandbox_level` of the merged settings: the slider, and so the floor locks. The merge
+/// keeps only checked values, so `error.UnknownLevel` means a value that bypassed the check.
+pub fn sandbox_level_of(arena: std.mem.Allocator, stack: *const Stack) LevelError!Level {
+    const level = try merge(arena, stack, "sandbox_level");
+    return sandbox_level.from_settings(level.value);
+}
+
+/// The level the OS sandbox of the shells takes: `sandbox_level_of`, or off when the
+/// `sandbox` switch is off.
+pub fn sandbox_os_level_of(arena: std.mem.Allocator, stack: *const Stack) LevelError!Level {
+    const sandbox = try merge(arena, stack, "sandbox");
+    return sandbox_level.of_switch(try sandbox_level_of(arena, stack), sandbox.value);
 }
 
 /// The project file's policy with only its deny and ask rules. A value that is not a valid
@@ -1434,6 +1467,39 @@ test "settings merge: sandbox keys" {
         WriteCheck.ok,
         try write_check(gpa, .session, "sandbox_net", "\"allowlist\""),
     );
+}
+
+// no reference test: `git grep -n -i "sandbox_level" a0301b53d` finds nothing; the rules are
+// the user's slider ruling (docs/lessons/decisions/, the "sandbox levels" lesson).
+test "settings merge: sandbox_level is standard by default; an unknown word is refused" {
+    const gpa = testing.allocator;
+    var stack = empty_stack();
+    try testing.expectEqualStrings(
+        "\"standard\"",
+        (try merge(gpa, &stack, "sandbox_level")).value.?,
+    );
+    try testing.expectEqual(Level.standard, try sandbox_level_of(gpa, &stack));
+    // The project's choice lives in the local file.
+    stack.set(.project, .{ .members = &.{.{ .key = "sandbox_level", .value = "\"guarded\"" }} });
+    try testing.expectEqual(Level.guarded, try sandbox_level_of(gpa, &stack));
+    // An unknown word is refused where it enters: the layer below gives the level.
+    stack.set(.session, .{ .members = &.{.{ .key = "sandbox_level", .value = "\"turbo\"" }} });
+    const turbo = try merge(gpa, &stack, "sandbox_level");
+    try testing.expect(turbo.refused.eql(.initOne(.session)));
+    try testing.expectEqual(Layer.project, turbo.from);
+    try testing.expectEqual(Level.guarded, try sandbox_level_of(gpa, &stack));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .session, "sandbox_level", "\"turbo\""),
+    );
+    try testing.expectEqual(
+        WriteCheck.ok,
+        try write_check(gpa, .session, "sandbox_level", "\"floor_secrets\""),
+    );
+    // The sandbox switch off turns off the OS sandbox only; the floor stays with the level.
+    stack.set(.session, .{ .members = &.{.{ .key = "sandbox", .value = "\"off\"" }} });
+    try testing.expectEqual(Level.off, try sandbox_os_level_of(gpa, &stack));
+    try testing.expectEqual(Level.guarded, try sandbox_level_of(gpa, &stack));
 }
 
 test "settings merge: codemode stream" {
@@ -2055,7 +2121,7 @@ test "settings shared file: drops env, secrets, both grant lists and roots_file"
     }
 }
 
-test "settings shared file: mode, sandbox, sandbox_net and sandbox_bash only narrow" {
+test "settings shared file: mode and the sandbox keys only narrow" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2074,6 +2140,12 @@ test "settings shared file: mode, sandbox, sandbox_net and sandbox_bash only nar
                 .below = "\"read\"",
                 .narrower = "\"ask\"",
                 .wider = "\"all\"",
+            },
+            .{
+                .key = "sandbox_level",
+                .below = "\"standard\"",
+                .narrower = "\"guarded\"",
+                .wider = "\"open\"",
             },
         };
     for (cases) |case| {

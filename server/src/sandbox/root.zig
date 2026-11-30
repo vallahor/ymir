@@ -9,6 +9,7 @@ pub const Guard = guard.Guard;
 pub const net = @import("net.zig");
 pub const Proxy = @import("proxy.zig");
 pub const relay = @import("relay.zig");
+pub const level = @import("level.zig");
 
 test {
     _ = Profile;
@@ -18,6 +19,7 @@ test {
     _ = net;
     _ = Proxy;
     _ = relay;
+    _ = level;
     if (comptime @import("builtin").os.tag == .macos) {
         _ = @import("macos_test.zig");
     }

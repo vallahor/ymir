@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const paths = @import("../platform/paths.zig");
 const process = @import("../process/root.zig");
 const bash = @import("../policy/bash.zig");
+const level = @import("level.zig");
 
 /// The writable trees: the workspace, the session's temp folder, the shared temp folders
 /// and the tool caches.
@@ -44,6 +45,9 @@ net: Net = .{},
 limits: Limits = .{},
 /// The environment keys the process gets; null: every key the caller passes.
 env_allow: ?[]const []const u8 = null,
+/// Every path is writable but the rules and denials (sandbox levels `open` and the floor
+/// steps); false: only the write roots and own trees.
+writes_open: bool = false,
 
 const LaunchSource = struct {
     io: std.Io,
@@ -188,13 +192,14 @@ pub fn key(profile: *const Profile) u64 {
     hasher.update(std.mem.asBytes(&profile.limits.processes));
     hasher.update(std.mem.asBytes(&profile.limits.memory_bytes));
     if (profile.env_allow) |keys| hash_list(&hasher, keys) else hasher.update("*");
+    hasher.update(&.{@intFromBool(profile.writes_open)});
     return hasher.final();
 }
 
 /// True when `path` is in a write root (or an own tree) and no later read-only rule or
 /// denial takes it back.
 pub fn writable(profile: *const Profile, path: []const u8) bool {
-    var result = false;
+    var result = profile.writes_open;
     for (profile.write_roots) |root| {
         if (in_tree(path, root)) result = true;
     }
@@ -277,7 +282,21 @@ pub const Inputs = struct {
     net: Net = .{},
     limits: Limits = .{},
     env_allow: ?[]const []const u8 = null,
+    /// See `Profile.writes_open`.
+    writes_open: bool = false,
+    /// The home's tool caches (`CACHE_TREES`) are write roots.
+    caches: bool = true,
 };
+
+/// The network mode of a sandbox level's cap over the `sandbox_net` setting.
+pub fn level_net(cap: level.NetCap, setting: NetMode) NetMode {
+    return switch (cap) {
+        .open => .on,
+        .setting => setting,
+        .allowlist_most => if (setting == .on) .allowlist else setting,
+        .closed => .off,
+    };
+}
 
 /// Home-relative trees that development tools write their caches to.
 pub const CACHE_TREES = [_][]const u8{ ".cache", "Library/Caches", ".npm", ".cargo", "go/pkg" };
@@ -332,7 +351,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     var home: []const u8 = "";
     if (inputs.home.len > 0) {
         home = try grant_path(arena, io, inputs.home) orelse "";
-        if (home.len > 0) {
+        if (home.len > 0 and inputs.caches) {
             for (CACHE_TREES) |tree| {
                 const path = try std.fs.path.join(arena, &.{ home, tree });
                 if (!exists(io, path)) continue;
@@ -435,6 +454,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         .net = inputs.net,
         .limits = inputs.limits,
         .env_allow = inputs.env_allow,
+        .writes_open = inputs.writes_open,
     };
     profile.set_own(own.items, try copy_names(arena, own_names.items));
     assert(profile.write_roots.len <= LIST_MAX);
@@ -476,7 +496,73 @@ const GIT_FILE_MAX = 4096;
 pub const Trees = struct {
     write: []const []const u8,
     rules: []const Rule,
+    /// The folder of the workers' worktrees, writable for the project session; empty: none
+    /// (a worker session).
+    others: []const u8 = "",
 };
+
+/// The write side of a session profile at `lvl`: the writable trees and rules
+/// (`level_trees`), open writes, the tool caches and the environment allowlist. The caller
+/// adds the rest of the inputs.
+pub fn level_inputs(
+    arena: std.mem.Allocator,
+    lvl: level.Level,
+    trees: Trees,
+    scratch: []const u8,
+) error{OutOfMemory}!Inputs {
+    const shape = lvl.shape();
+    const kept = try level_trees(arena, trees, shape.writes, scratch);
+    return .{
+        .write = kept.write,
+        .rules = kept.rules,
+        .writes_open = shape.writes == .anywhere,
+        .caches = shape.caches,
+        .env_allow = switch (shape.env) {
+            .whole => null,
+            .allowlist => &level.ENV_ALLOW,
+        },
+    };
+}
+
+/// The session trees a level's writes keep.
+fn level_trees(
+    arena: std.mem.Allocator,
+    trees: Trees,
+    writes: level.Writes,
+    scratch: []const u8,
+) error{OutOfMemory}!Trees {
+    const scratch_list = try arena.dupe([]const u8, &.{scratch});
+    switch (writes) {
+        .anywhere, .standard => return trees,
+        .project => {
+            // The project only: the workers' worktrees stay read-only.
+            if (trees.others.len == 0) return trees;
+            var write: std.ArrayList([]const u8) = .empty;
+            for (trees.write) |tree| {
+                if (!std.mem.eql(u8, tree, trees.others)) try write.append(arena, tree);
+            }
+            var rules: std.ArrayList(Rule) = .empty;
+            for (trees.rules) |rule| {
+                const opens_others = rule.write and std.mem.eql(u8, rule.path, trees.others);
+                if (!opens_others) try rules.append(arena, rule);
+            }
+            return .{ .write = write.items, .rules = rules.items };
+        },
+        .scratch => {
+            // The scratch folder only: every other write rule (the project, the workers'
+            // worktrees) goes; the read-only rules stay.
+            var rules: std.ArrayList(Rule) = .empty;
+            for (trees.rules) |rule| {
+                const kept = !rule.write or std.mem.eql(u8, rule.path, scratch);
+                if (kept) try rules.append(arena, rule);
+            }
+            return .{
+                .write = scratch_list[0..if (scratch.len == 0) 0 else 1],
+                .rules = rules.items,
+            };
+        },
+    }
+}
 
 /// The trees of a session whose root is `cwd` (a project or one of its worktrees), with its
 /// scratch folder (empty: none). The git top of `cwd` and git's common dir are writable
@@ -526,7 +612,11 @@ pub fn session_trees(
     } else if (top.common.len > 0) {
         try rules.append(arena, .{ .path = top.common, .write = false });
     }
-    return .{ .write = write.items, .rules = rules.items };
+    return .{
+        .write = write.items,
+        .rules = rules.items,
+        .others = if (project) worktrees else "",
+    };
 }
 
 /// Makes `<git>/hooks` when it is missing. False: the folder is not there.
@@ -1234,6 +1324,145 @@ test "sandbox profile: session trees make a missing git hooks folder and keep it
         try testing.expectEqualStrings(git, last.path);
         try testing.expect(!last.write);
     }
+}
+
+/// A `(allow file-write* ...)` line of Seatbelt text names `(subpath "<tree>")`.
+fn seatbelt_allows(text: []const u8, tree: []const u8) !bool {
+    const filter = try std.mem.concat(testing.allocator, u8, &.{ "(subpath \"", tree, "\")" });
+    defer testing.allocator.free(filter);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "(allow file-write*")) continue;
+        if (std.mem.find(u8, line, filter) != null) return true;
+    }
+    return false;
+}
+
+/// bwrap args hold `--bind <tree> <tree>`.
+fn bwrap_binds(args: []const []const u8, tree: []const u8) bool {
+    if (args.len < 3) return false;
+    for (args[0 .. args.len - 2], args[1 .. args.len - 1], args[2..]) |flag, from, to| {
+        const write = std.mem.eql(u8, flag, "--bind");
+        if (write and std.mem.eql(u8, from, tree) and std.mem.eql(u8, to, tree)) return true;
+    }
+    return false;
+}
+
+// no reference test: `git grep -n -i "sandbox_level\|writes_open" a0301b53d` finds nothing; the
+// rows are the writes column of the level table (yw_51781fd2610c5531/design.md, 4.1: locked
+// "scratch only; project read-only") and review yw_04ba3225998471c6 B1.
+test "sandbox profile: the session profile of each level writes only where the level says" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "main/.git/hooks",
+        "main/.ymir/local/worktrees/w1",
+        "main/.ymir/local/worktrees/w2",
+        "main/.ymir/local/tmp/s1",
+        // macOS: `build` also opens the folder above the temp folder.
+        "var/t",
+    }) |folder| try tmp.dir.createDirPath(io, folder);
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const main = try std.fs.path.join(arena, &.{ base, "main" });
+    const git = try std.fs.path.join(arena, &.{ main, ".git" });
+    const worktrees = try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees" });
+    const w1 = try std.fs.path.join(arena, &.{ worktrees, "w1" });
+    const w2 = try std.fs.path.join(arena, &.{ worktrees, "w2" });
+    const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/s1" });
+    const temp = try std.fs.path.join(arena, &.{ base, "var/t" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.ymir/local/worktrees/w1/.git",
+        .data = try arena.print("gitdir: {s}/worktrees/w1\n", .{git}),
+    });
+    const Want = struct { own: bool, other: bool };
+    const Row = struct { level: level.Level, project: Want, worker: Want };
+    const all: Want = .{ .own = true, .other = true };
+    // A worker never writes another worktree: `.ymir/local` stays read-only for it.
+    const own: Want = .{ .own = true, .other = false };
+    // Off: the session starts no OS sandbox, so this profile is never applied.
+    const rows = [_]Row{
+        .{ .level = .off, .project = all, .worker = own },
+        .{ .level = .floor_state, .project = all, .worker = own },
+        .{ .level = .floor_secrets, .project = all, .worker = own },
+        .{ .level = .floor_startup, .project = all, .worker = own },
+        .{ .level = .open, .project = all, .worker = own },
+        .{
+            .level = .standard,
+            .project = .{ .own = true, .other = true },
+            .worker = .{ .own = true, .other = false },
+        },
+        .{
+            .level = .guarded,
+            .project = .{ .own = true, .other = false },
+            .worker = .{ .own = true, .other = false },
+        },
+        .{
+            .level = .locked,
+            .project = .{ .own = false, .other = false },
+            .worker = .{ .own = false, .other = false },
+        },
+    };
+    comptime std.debug.assert(rows.len == std.meta.tags(level.Level).len);
+    var probe: @import("bwrap.zig").SystemProbe = .{ .io = io };
+    for (rows) |row| {
+        for ([_][]const u8{ main, w1 }, [_]Want{ row.project, row.worker }) |root, want| {
+            const trees = try session_trees(arena, io, root, scratch);
+            var inputs = try level_inputs(arena, row.level, trees, scratch);
+            inputs.temp = temp;
+            const profile = try build(arena, io, inputs);
+            const readme = try std.fs.path.join(arena, &.{ root, "README.md" });
+            const other = try std.fs.path.join(arena, &.{ w2, "x" });
+            errdefer std.debug.print("level {t} at {s}\n", .{ row.level, root });
+            try testing.expectEqual(want.own, profile.writable(readme));
+            try testing.expectEqual(want.other, profile.writable(other));
+            try testing.expect(profile.writable(try std.fs.path.join(arena, &.{ scratch, "x" })));
+            try testing.expect(profile.writable(try std.fs.path.join(arena, &.{ temp, "x" })));
+            // The backends: Seatbelt text and bwrap args.
+            var text: std.Io.Writer.Allocating = .init(arena);
+            try @import("seatbelt.zig").write_profile(&text.writer, &profile);
+            const args = try @import("bwrap.zig").wrap(arena, probe.probe(), &profile, &.{"x"}, "");
+            const blanket = std.mem.find(u8, text.written(), "(deny file-write*)\n") != null;
+            try testing.expectEqual(!profile.writes_open, blanket);
+            try testing.expectEqual(profile.writes_open, std.mem.eql(u8, args[1], "--bind"));
+            if (profile.writes_open) continue;
+            const others_open = try seatbelt_allows(text.written(), worktrees) or
+                try seatbelt_allows(text.written(), w2);
+            try testing.expectEqual(want.other, others_open);
+            try testing.expectEqual(want.other, bwrap_binds(args, worktrees));
+            const own_open = try seatbelt_allows(text.written(), root);
+            try testing.expectEqual(want.own, own_open);
+            try testing.expectEqual(want.own, bwrap_binds(args, root));
+            try testing.expect(try seatbelt_allows(text.written(), scratch));
+            try testing.expect(bwrap_binds(args, scratch));
+        }
+    }
+}
+
+// no reference test: `git grep -n -i "sandbox_level\|writes_open" a0301b53d` finds nothing; the
+// rows are the network column of the level table (yw_51781fd2610c5531/design.md, 4.1).
+test "sandbox profile: a level's network cap over sandbox_net" {
+    try testing.expectEqual(NetMode.on, level_net(.open, .off));
+    try testing.expectEqual(NetMode.localhost, level_net(.setting, .localhost));
+    try testing.expectEqual(NetMode.allowlist, level_net(.allowlist_most, .on));
+    try testing.expectEqual(NetMode.off, level_net(.allowlist_most, .off));
+    try testing.expectEqual(NetMode.off, level_net(.closed, .on));
+}
+
+test "sandbox profile: open writes go everywhere but the rules and denials" {
+    const profile: Profile = .{
+        .writes_open = true,
+        .write_rules = &.{.{ .path = "/p/.git/hooks", .write = false }},
+        .deny = &.{.{ .path = "/h/.zshrc", .read = false, .why = "" }},
+    };
+    try testing.expect(profile.writable("/h/x"));
+    try testing.expect(!profile.writable("/p/.git/hooks/pre-commit"));
+    try testing.expect(!profile.writable("/h/.zshrc"));
+    const closed: Profile = .{};
+    try testing.expect(profile.key() != closed.key());
 }
 
 test "sandbox profile: the key tells profiles apart" {

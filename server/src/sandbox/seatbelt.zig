@@ -29,15 +29,17 @@ const PATH_FIRST = "PATH=\"$0:$PATH\" exec \"$@\"";
 
 /// Writes the SBPL text of a profile.
 pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
-    try w.writeAll(
-        "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/dev\")",
-    );
-    for (profile.write_roots) |root| try write_filter(w, "subpath", root);
-    for (profile.own) |tree| {
-        try write_filter(w, "subpath", tree);
-        try write_siblings(w, tree);
+    try w.writeAll("(version 1)\n(allow default)\n");
+    // Open writes: no blanket write deny; the rules and denials below still take paths back.
+    if (!profile.writes_open) {
+        try w.writeAll("(deny file-write*)\n(allow file-write* (subpath \"/dev\")");
+        for (profile.write_roots) |root| try write_filter(w, "subpath", root);
+        for (profile.own) |tree| {
+            try write_filter(w, "subpath", tree);
+            try write_siblings(w, tree);
+        }
+        try w.writeAll(")\n");
     }
-    try w.writeAll(")\n");
     for (profile.write_rules) |rule| {
         try w.print("({s} file-write*", .{if (rule.write) "allow" else "deny"});
         try write_filter(w, "subpath", rule.path);
@@ -252,6 +254,25 @@ test "sandbox seatbelt: profile text, rule order, hidden paths, guard and networ
         sockets,
         "(subpath \"/h/.claude\") (regex #\"^/h/\\.claude\\.[^/]*$\")",
     ) != null);
+}
+
+// no reference test: `git grep -n -i "sandbox_level\|writes_open" a0301b53d` finds nothing; the
+// expected lines are the open level of the design (yw_51781fd2610c5531/design.md, 4.1 and 4.6).
+test "sandbox seatbelt: open writes have no blanket write deny and keep the floor denials" {
+    const profile: Profile = .{
+        .writes_open = true,
+        .write_roots = &.{"/w/proj"},
+        .write_rules = &.{.{ .path = "/w/proj/.ymir/local", .write = false }},
+        .deny = &.{.{ .path = "/h/.zshrc", .read = false, .why = "r" }},
+        .hide = &.{.{ .path = "/h/.ssh", .tree = true }},
+        .net = .{ .mode = .on },
+    };
+    const text = try profile_text(&profile);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("(version 1)\n(allow default)\n" ++
+        "(deny file-write* (subpath \"/w/proj/.ymir/local\"))\n" ++
+        "(deny file-write* (subpath \"/h/.zshrc\"))\n" ++
+        "(deny file-read* file-write* (subpath \"/h/.ssh\"))\n", text);
 }
 
 test "sandbox seatbelt: quoting and the wrapped argv" {

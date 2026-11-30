@@ -1911,6 +1911,85 @@ test "runner: /ymir-sandbox writes the session switch, starts no turn, refuses a
     try testing.expectEqual(@as(usize, 1), count(on, "\"status_line\":\"full \u{b7} sandbox\""));
 }
 
+// no reference test: `git grep -n "ymir-sandbox level" a0301b53d` finds nothing; the rules are
+// the user's slider ruling (docs/lessons/decisions/, the "sandbox levels" lesson) and the
+// agent rule of `/ymir-sandbox off` above.
+test "runner: /ymir-sandbox level writes the session level; an agent may only go stricter" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const session_file = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, "session.json" },
+    );
+    defer testing.allocator.free(session_file);
+    var options = fixture.options(fixture.root, null);
+    options.settings_files.session = session_file;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    // An unknown level: an error that names the levels, nothing written.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox level turbo\"}}}");
+    const bad = try fixture.take();
+    defer testing.allocator.free(bad);
+    try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":1,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(bad, "/ymir-sandbox level off|floor_state|" ++
+        "floor_secrets|floor_startup|open|standard|guarded|locked, not \\\"turbo\\\""));
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(testing.io, session_file, .{}),
+    );
+
+    // An agent's text does not lower the level (standard, the default, to open).
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox level open\"},\"author\":" ++
+        "{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
+    const refused = try fixture.take();
+    defer testing.allocator.free(refused);
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":2,\"error\":"));
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(refused, "only the user lowers the sandbox level"),
+    );
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(testing.io, session_file, .{}),
+    );
+
+    // An agent may go stricter: a session write, no turn, the sandbox still on.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox level guarded\"},\"author\":" ++
+        "{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
+    const guarded = try fixture.take();
+    defer testing.allocator.free(guarded);
+    try testing.expectEqual(@as(usize, 1), count(guarded, "\"id\":3,\"result\":{\"item\":\"\""));
+    try testing.expectEqual(@as(usize, 0), count(guarded, "\"type\":\"turn.started\""));
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(guarded, "\"status_line\":\"auto \u{b7} sandbox\""),
+    );
+    const stored = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        session_file,
+        testing.allocator,
+        .limited(4096),
+    );
+    defer testing.allocator.free(stored);
+    try testing.expect(std.mem.find(u8, stored, "\"sandbox_level\"") != null);
+    try testing.expect(std.mem.find(u8, stored, "\"guarded\"") != null);
+
+    // The user's off removes every lock: the header says no sandbox.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox level off\"}}}");
+    const off = try fixture.take();
+    defer testing.allocator.free(off);
+    try testing.expectEqual(@as(usize, 1), count(off, "\"id\":4,\"result\":{\"item\":\"\""));
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(off, "\"status_line\":\"auto \u{b7} no sandbox\""),
+    );
+}
+
 test "runner: another /ymir- text is no prompt: idle or busy, the reply has item \"\" and no event" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

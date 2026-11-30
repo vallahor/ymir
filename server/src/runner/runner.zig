@@ -79,6 +79,8 @@ const Store = @import("../syntax/installer.zig");
 const Undo = @import("../agent/file_undo.zig");
 const highlight = @import("../syntax/highlight.zig");
 const guard_module = @import("../sandbox/guard.zig");
+const sandbox_level = @import("../sandbox/level.zig");
+const SandboxLevel = sandbox_level.Level;
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
@@ -323,6 +325,16 @@ const MODE_COMMAND = "/ymir-mode ";
 /// `/ymir-sandbox on|off` as a `turn/start` text writes the session's `sandbox` setting. The
 /// reply has item "".
 const SANDBOX_COMMAND = "/ymir-sandbox";
+/// `/ymir-sandbox level LEVEL` writes the session's `sandbox_level` setting.
+const SANDBOX_LEVEL_WORD = "level ";
+/// The level words of the refusal of an unknown one, in slider order.
+const SANDBOX_LEVEL_CHOICES = choices: {
+    var text: []const u8 = "";
+    for (sandbox_level.WORDS, 0..) |word, index| {
+        text = text ++ (if (index == 0) "" else "|") ++ word;
+    }
+    break :choices text;
+};
 /// The author `via` of a prompt that an agent wrote (a worker's task).
 pub const AGENT_VIA = "agent";
 /// The author `via` prefix of a text that another session sent.
@@ -4299,6 +4311,10 @@ fn sandbox_command(
     caller: Caller,
     word: []const u8,
 ) !void {
+    if (std.mem.startsWith(u8, word, SANDBOX_LEVEL_WORD)) {
+        const rest = std.mem.trim(u8, word[SANDBOX_LEVEL_WORD.len..], " \t");
+        return runner.sandbox_level_command(arena, message, caller, rest);
+    }
     const value = std.meta.stringToEnum(guard_module.SandboxSwitch, word) orelse {
         return runner.reply_kind(message.id, .invalid_params, try arena.print(
             "/ymir-sandbox on|off, not \"{s}\"",
@@ -4325,13 +4341,63 @@ fn sandbox_command(
     }
 }
 
+/// `/ymir-sandbox level LEVEL`: a session settings write of `sandbox_level`, and of `sandbox`
+/// on for a level that is not off; idle or busy, no turn and no user item. Only the user makes
+/// the level less strict: an agent's text that lowers it is refused.
+fn sandbox_level_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+    word: []const u8,
+) !void {
+    const level = SandboxLevel.parse(word) orelse {
+        return runner.reply_kind(message.id, .invalid_params, try arena.print(
+            "/ymir-sandbox level {s}, not \"{s}\"",
+            .{ SANDBOX_LEVEL_CHOICES, word },
+        ));
+    };
+    const current = try runner.sandbox_level_in_force(arena);
+    if (level.rank() < current.rank() and agent_author(caller.author)) {
+        return runner.reply_kind(message.id, .forbidden, "only the user lowers the sandbox level");
+    }
+    const pairs = [_]files.Pair{
+        .{ .key = "sandbox_level", .value = try arena.print("\"{s}\"", .{level.text()}) },
+        .{ .key = "sandbox", .value = "\"on\"" },
+    };
+    const written = pairs[0..if (level == .off) 1 else 2];
+    switch (try runner.store_settings(arena, .session, written, caller.author)) {
+        .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
+        .seq => |seq| {
+            try runner.publish_switches(arena);
+            return runner.reply(
+                message.id,
+                protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq },
+            );
+        },
+    }
+}
+
+/// The sandbox level of the runner's settings; a value that bypassed the settings check reads
+/// as the default.
+fn sandbox_level_in_force(runner: *Runner, arena: std.mem.Allocator) !SandboxLevel {
+    return layers.sandbox_level_of(arena, &runner.settings.stack) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownLevel => SandboxLevel.default,
+    };
+}
+
 /// The session header of the two switches in force, as a `status.updated` line:
 /// `auto · sandbox` or `auto · no sandbox`.
 fn publish_switches(runner: *Runner, arena: std.mem.Allocator) !void {
     const mode_value = try layers.merge(arena, &runner.settings.stack, "mode");
     const mode_word = if (mode_value.value) |json| layers.plain_string(json) orelse "" else "";
     const mode = SecurityMode.parse(mode_word) orelse .auto;
-    const sandbox_value = try layers.merge(arena, &runner.settings.stack, "sandbox");
+    const os_level = layers.sandbox_os_level_of(arena, &runner.settings.stack) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnknownLevel => SandboxLevel.default,
+        };
     var buffer: [guard_module.SWITCH_HEADER_MAX]u8 = undefined;
     _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol
         .StatusUpdatedData{
@@ -4339,7 +4405,7 @@ fn publish_switches(runner: *Runner, arena: std.mem.Allocator) !void {
         .status_line = guard_module.switch_header(
             &buffer,
             mode.text(),
-            guard_module.sandbox_on(sandbox_value.value orelse "\"on\""),
+            os_level != .off,
         ),
         .@"x-ymir/status_key" = SWITCHES_STATUS_KEY,
     }, null);
