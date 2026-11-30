@@ -15,6 +15,9 @@ const Allocator = std.mem.Allocator;
 const OpenError = storage.OpenError || storage.Error || paths.Error || Io.RandomSecureError ||
     Dir.CreateDirError || Dir.RealPathError;
 
+/// The pasted texts that one Delete looks at.
+const PASTES_MAX = 100_000;
+
 pub const StateRootError = paths.Error || Dir.RealPathFileAllocError;
 
 pub fn state_root(
@@ -123,6 +126,33 @@ pub const Persistence = struct {
             .pastes = storage_scan.measure(io, dir, "pastes"),
         } else .{ .state = .unreadable, .pastes = .unreadable } };
         return true;
+    }
+
+    /// reference: src/gui/app_storage.odin:44 (storage_drop_pastes): the pasted texts older than
+    /// a day go (a queued or drafted prompt may still cite a newer one). The names are read
+    /// first, then removed. An entry that fails stays.
+    pub fn drop_pastes(io: Io, arena: Allocator, dir: Dir, now: Io.Timestamp) Allocator.Error!void {
+        var pastes = dir.openDir(io, "pastes", .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => |rest| return std.log.warn("Cannot open the pasted texts: {t}", .{rest}),
+        };
+        defer pastes.close(io);
+        const day_ago = now.nanoseconds - std.time.ns_per_day;
+        var old: std.ArrayList([]const u8) = .empty;
+        var iterator = pastes.iterate();
+        for (0..PASTES_MAX) |_| {
+            const entry = iterator.next(io) catch |err| {
+                std.log.warn("Cannot list the pasted texts: {t}", .{err});
+                break;
+            } orelse break;
+            const stat = pastes.statFile(io, entry.name, .{ .follow_symlinks = false }) catch
+                continue;
+            if (stat.mtime.nanoseconds >= day_ago) continue;
+            try old.append(arena, try arena.dupe(u8, entry.name));
+        }
+        for (old.items) |name| pastes.deleteTree(io, name) catch |err| {
+            std.log.warn("Cannot delete the pasted text {s}: {t}", .{ name, err });
+        };
     }
 
     pub fn save(

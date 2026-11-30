@@ -71,6 +71,19 @@ const Screen = struct {
         return std.mem.find(u8, s.renderer.recorded(), text) != null;
     }
 
+    /// `text` drawn as one run of wrapped lines: the text commands joined with spaces.
+    fn shows_wrapped(s: *const Screen, text: []const u8) !bool {
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(gpa);
+        for (s.ctx.commands.items) |command| {
+            if (command.kind != .text) continue;
+            const span = command.kind.text.text;
+            try joined.appendSlice(gpa, s.ctx.text.items[span.start..][0..span.len]);
+            try joined.append(gpa, ' ');
+        }
+        return std.mem.find(u8, joined.items, text) != null;
+    }
+
     fn rect(s: *const Screen, tag: []const u8) !ymui.metrics.Rect {
         const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
         if (s.ctx.box_of(id)) |box| return box;
@@ -782,6 +795,37 @@ test "settings window: page edits keep boolean number text model theme and choic
     try testing.expect(s.has("settings_window") and !s.has("palette_body"));
 }
 
+// reference: src/gui/app_settings_nav.odin:436 (settings_confirm): Restore defaults first names
+// the changed settings, "Restore the defaults of: %s?" (src/i18n/i18n.odin:2413), then Cancel or
+// Restore.
+test "settings window: Restore defaults asks first and lists the changed settings" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    screen.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    screen.app.settings_window.open_page(.appearance);
+    try screen.settle();
+    try screen.click("reduce_motion");
+    try testing.expect(screen.ctx.reduce_motion);
+    try screen.click("spacing_more");
+    try screen.click("settings_restore");
+    try testing.expect(screen.ctx.reduce_motion);
+    try testing.expect(screen.shows(
+        "\"Restore the defaults of: Reduce motion, Code font size?\"",
+    ));
+    try testing.expect(!screen.has("settings_restore"));
+    try screen.click("restore_cancel");
+    try testing.expect(!screen.has("restore_ok"));
+    try testing.expect(screen.ctx.reduce_motion);
+    try testing.expectEqual(14, screen.app.code_font);
+    // reference: src/gui/app_settings_nav.odin:436 (settings_confirm asks before it resets)
+    try screen.click("settings_restore");
+    try screen.click("restore_ok");
+    try testing.expect(!screen.ctx.reduce_motion);
+    try testing.expectEqual(13, screen.app.code_font);
+    try testing.expect(!screen.has("restore_ok"));
+}
+
 test "settings window: Models lists the session's models; picks and resets write at once" {
     var s: Screen = undefined;
     try s.init();
@@ -829,8 +873,10 @@ test "settings window: Models lists the session's models; picks and resets write
     try testing.expectEqualStrings("model", reset.key);
     try testing.expect(reset.value == .null);
     try testing.expectEqual(.project, reset.scope);
-    // Restore defaults resets the dirty rows of the page the same way.
+    // Restore defaults resets the dirty rows of the page the same way, after its confirmation
+    // (src/gui/app_settings_nav.odin:436).
     try s.click("settings_restore");
+    try s.click("restore_ok");
     const restored = try s.take_write();
     try testing.expect(restored.value == .null);
     try testing.expectEqual(.project, restored.scope);
@@ -872,7 +918,9 @@ test "settings window: Reduce motion changes the live context without a host wri
     try screen.click("side_settings");
     screen.app.settings_window.open_page(.appearance);
     try screen.settle();
+    // reference: src/gui/app_settings_nav.odin:436 (settings_confirm asks before it resets)
     try screen.click("settings_restore");
+    try screen.click("restore_ok");
     try testing.expect(!screen.ctx.reduce_motion);
 }
 
@@ -887,7 +935,9 @@ test "app settings window: Shadows is on by default and does not send a host wri
     try screen.click("shadows");
     try testing.expect(!screen.app.shadows);
     try testing.expectEqual(.none, screen.app.take_intent());
+    // reference: src/gui/app_settings_nav.odin:436 (settings_confirm asks before it resets)
     try screen.click("settings_restore");
+    try screen.click("restore_ok");
     try testing.expect(screen.app.shadows);
 }
 
@@ -914,10 +964,28 @@ test "GUI spacing: edit the scale and individual sizes, then restore defaults" {
     try screen.settle();
     try testing.expectEqual(9, screen.app.spacing.message);
     try testing.expectEqual(8, screen.app.spacing.run);
+    // reference: src/gui/app_settings_nav.odin:436 (settings_confirm asks before it resets)
     try screen.click("settings_restore");
+    try screen.click("restore_ok");
     try testing.expectEqual(@as(@TypeOf(screen.app.spacing), .{}), screen.app.spacing);
     try testing.expectEqual(13, screen.app.code_font);
     try testing.expectEqual(.none, screen.app.take_intent());
+}
+
+// reference: src/gui/app_fonts.odin:43 and :53 (set_row with set_ui_font_note,
+// set_code_font_note); EN strings src/i18n/i18n.odin:2447-2448.
+test "settings fonts: the size rows explain what they change" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    s.app.settings_window.open_page(.appearance);
+    try s.settle();
+    try testing.expect(try s.shows_wrapped("Text size in the sidebar, the chat and the menus, " ++
+        "in points. Interface size scales everything at once"));
+    try testing.expect(try s.shows_wrapped(
+        "Text size of code blocks, diffs and file views, in points",
+    ));
 }
 
 test "GUI status format: End and typing keep the field on one line" {
@@ -1103,6 +1171,7 @@ test "Settings text controls: button widths and painted side insets at both dens
     }
 }
 
+// reference: src/gui/app_storage.odin:125 ("None" for a missing folder), :132 (Refresh sizes)
 test "Settings text controls: Storage requests new sizes when Refresh sizes fires" {
     var s: Screen = undefined;
     try s.init();
@@ -1115,10 +1184,134 @@ test "Settings text controls: Storage requests new sizes when Refresh sizes fire
         .pastes = .missing,
     } };
     try s.settle();
-    try testing.expect(s.shows("Not on disk"));
+    try testing.expect(s.shows("\"None\""));
     try s.click("storage_refresh");
     try testing.expect(s.app.storage_page.state == .requested);
     try testing.expect(s.shows("Measuring"));
+}
+
+// reference: src/gui/app_storage.odin:105 (page_storage), sizes by src/gui/app_files.odin:233
+// (size_text); EN strings src/i18n/i18n.odin:2382-2390.
+test "settings storage: the page note, Sessions and Pasted texts with Show and Delete" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.settings_window.open_page(.storage);
+    try s.settle();
+    s.app.storage_page.state = .{ .ready = .{
+        .state = .{ .bytes = 3 * 1024 * 1024 },
+        .pastes = .{ .bytes = 1500 },
+    } };
+    try s.settle();
+    for ([_][]const u8{
+        "What ymir and its helpers keep on this Mac. Every session is kept whole, " ++
+            "with its pictures and tool outputs.",
+        "Sessions",
+        "Your chats. ymir never deletes them; delete old ones in Finder.",
+        "Pasted texts",
+        "Long pastes saved as files for the agent to read. Delete keeps the last day's.",
+        "3.0 MB",
+        "2 KB",
+        "Refresh sizes",
+    }) |text| {
+        errdefer std.debug.print("not shown: {s}\n", .{text});
+        try testing.expect(try s.shows_wrapped(text));
+    }
+    try s.click("storage_show_sessions");
+    try testing.expectEqual(.sessions, s.app.storage_page.take_show().?);
+    try s.click("storage_delete");
+    try testing.expect(s.app.storage_page.take_drop());
+    s.app.storage_page.state = .{ .ready = .{ .state = .{ .bytes = 0 }, .pastes = .missing } };
+    try s.settle();
+    try testing.expect(s.shows("\"None\""));
+    try testing.expect(!s.has("storage_delete") and !s.has("storage_show_pastes"));
+    try testing.expect(s.has("storage_show_sessions"));
+}
+
+// reference: src/gui/app_settings_nav.odin:464 (settings_keyboard), :490 (keycap); EN strings
+// src/i18n/i18n.odin:2422-2437 and the act_* rows it names.
+test "settings keyboard: every shortcut by group, keys in keycaps" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1600 }, 1);
+    s.app.settings_window.open_page(.keyboard);
+    try s.settle();
+    for ([_][]const u8{
+        "General",                          "Go to session",
+        "⌘K",
+        "Open folder…",
+        "⌘O",
+        "Settings",
+        "⌘,",
+        "Toggle left panel",
+        "⌘B",
+        "Toggle right panel",
+        "⌘D",
+        "Expand / restore the right panel",
+        "⇧Esc",
+        "Cycle chat width",
+        "⌘\\",
+        "Find in the chat",
+        "⌘F",
+        "Reload ymir",
+        "⌘R",
+        "Rebuild & reload",
+        "⌘⇧R",
+        "Sessions & tabs",                  "New session",
+        "⌘⇧N",
+        "Side chat (/btw)",
+        "⌘N",
+        "Reopen the last side chat",
+        "⌘⇧T",
+        "Close tab",
+        "⌘W",
+        "Jump to session 1–9",
+        "⌘1 … ⌘9",
+        "Previous session",
+        "⌘⇧[",
+        "Next session",
+        "⌘⇧]",
+        "Next / previous tab",
+        "⌃⇥  ⌃⇧⇥",
+        "Composer",                         "Send (queues while working)",
+        "↩",
+        "Steer while working",
+        "⌘↩",
+        "New line",
+        "⇧↩",
+        "Earlier prompts",
+        "↑  ↓",
+        "Dictate (hold to talk)",
+        "⌘⇧D",
+        "Close a menu, cancel an edit",     "Esc",
+    }) |text| {
+        errdefer std.debug.print("not shown: {s}\n", .{text});
+        try testing.expect(try s.shows_wrapped(text));
+    }
+    try testing.expect(s.has("settings_keycap"));
+    try testing.expect(!s.has("settings_empty"));
+}
+
+// reference: src/platform/keys_test.odin:7 (test_key_text): the keys off macOS.
+test "settings keyboard: key text off macOS" {
+    const keyboard = @import("settings_keyboard.zig");
+    var buffer: [keyboard.KEY_TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("Ctrl+Shift+N", keyboard.key_text_other(&buffer, "⌘⇧N"));
+    try testing.expectEqualStrings(
+        "Undo (Ctrl+Z)",
+        keyboard.key_text_other(&buffer, "Undo (⌘Z)"),
+    );
+    try testing.expectEqualStrings(
+        "Queue · Ctrl+click steers",
+        keyboard.key_text_other(&buffer, "Queue · ⌘ click steers"),
+    );
+    try testing.expectEqualStrings(
+        "Ctrl+Tab  Ctrl+Shift+Tab",
+        keyboard.key_text_other(&buffer, "⌃⇥  ⌃⇧⇥"),
+    );
+    try testing.expectEqualStrings("Ctrl+Enter", keyboard.key_text_other(&buffer, "⌘↩"));
+    try testing.expectEqualStrings("plain", keyboard.key_text_other(&buffer, "plain"));
 }
 
 // reference: src/gui/app_settings_nav.odin:33 (Set_Page order); :59 (set_page_head);
