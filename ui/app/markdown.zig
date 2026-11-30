@@ -317,6 +317,150 @@ pub const SourceTarget = struct {
     }
 };
 
+/// The file extensions that make a word without a `/` a path.
+/// reference: src/md/paths.odin:7-12 (EXTENSIONS)
+const PATH_EXTENSIONS = [_][]const u8{
+    "odin",  "md",  "txt",    "json",   "jsonl", "toml",       "yaml", "yml",  "ts",    "tsx",
+    "js",    "jsx", "mjs",    "cjs",    "css",   "scss",       "html", "htm",  "py",    "rs",
+    "go",    "c",   "h",      "cpp",    "hpp",   "cc",         "m",    "mm",   "swift", "java",
+    "kt",    "rb",  "php",    "lua",    "zig",   "sh",         "zsh",  "bash", "sql",   "xml",
+    "svg",   "csv", "tsv",    "log",    "env",   "ini",        "cfg",  "conf", "lock",  "mod",
+    "sum",   "vue", "svelte", "pdf",    "png",   "jpg",        "jpeg", "gif",  "webp",  "diff",
+    "patch", "mdx", "proto",  "gradle", "plist", "dockerfile",
+};
+
+/// The bytes of the longest path a word can be.
+const LINK_PATH_BYTES_MAX = 400;
+
+/// A link in a word of plain text: its bytes `start..end`, and whether it is a web URL (else
+/// a path with its `:line[:column]`).
+pub const LinkAt = struct { start: u32, end: u32, url: bool };
+
+/// The link in the word of `text` around byte `at`: an http(s) URL anywhere in the word (no
+/// trailing `.` `,` …, a `)` only when balanced), else a path with its `:line[:column]`
+/// (grep's `src/a.zig:12:text` gives `src/a.zig:12`). Whether the file exists is the caller's
+/// business. reference: src/md/paths.odin:40-75 (`link_at`)
+pub fn link_at(text: []const u8, at: usize) ?LinkAt {
+    if (at > text.len) return null;
+    var start = at;
+    var end = at;
+    while (start > 0 and !is_space(text[start - 1])) start -= 1;
+    while (end < text.len and !is_space(text[end])) end += 1;
+    const word = text[start..end];
+    var scheme = std.mem.find(u8, word, "https://");
+    if (std.mem.find(u8, word, "http://")) |http| {
+        if (scheme == null or http < scheme.?) scheme = http;
+    }
+    if (scheme) |k| {
+        var j = k;
+        while (j < word.len and std.mem.findScalar(u8, "\"'<>`", word[j]) == null) j += 1;
+        j = trim_url_end(word, k, j);
+        if (j - k <= "https://".len) return null; // just the scheme
+        return .{ .start = @intCast(start + k), .end = @intCast(start + j), .url = true };
+    }
+    var path_start: usize = 0;
+    var path_end = word.len;
+    while (path_start < path_end and std.mem.findScalar(u8, "([{\"'<`", word[path_start]) != null) {
+        path_start += 1;
+    }
+    while (path_end > path_start and
+        std.mem.findScalar(u8, ".,;:!?)]}\"'>`", word[path_end - 1]) != null)
+    {
+        path_end -= 1;
+    }
+    var token = word[path_start..path_end];
+    if (std.mem.findScalar(u8, token, ':')) |colon| {
+        // The path, then up to two numbers.
+        if (colon > 0) {
+            var j = colon;
+            for (0..2) |_| {
+                if (j + 1 >= token.len or token[j] != ':') break;
+                if (!std.ascii.isDigit(token[j + 1])) break;
+                j += 1;
+                while (j < token.len and std.ascii.isDigit(token[j])) j += 1;
+            }
+            token = token[0..j];
+        }
+    }
+    if (!looks_like_path(token)) return null;
+    const token_start = start + path_start;
+    return .{
+        .start = @intCast(token_start),
+        .end = @intCast(token_start + token.len),
+        .url = false,
+    };
+}
+
+/// The source that a path of `link_at` opens: the path and its line; the column is not used.
+/// reference: src/gui/app_markdown.odin:1119-1125 (`md_click`: `split_line`, then the line)
+pub fn link_source(token: []const u8) ?SourceTarget {
+    const parts = split_line(token);
+    if (parts.path.len == 0 or parts.path.len > SourceTarget.PATH_BYTES_MAX) return null;
+    var target: SourceTarget = .{ .path = parts.path };
+    const number = parts.line[0 .. std.mem.findScalar(u8, parts.line, ':') orelse parts.line.len];
+    if (number.len == 0) return target;
+    const value = std.fmt.parseInt(u32, number, 10) catch return target;
+    if (value > 0) target.line = value;
+    return target;
+}
+
+/// A `/` or a known extension, no spaces or shell characters, not a URL.
+/// reference: src/md/paths.odin:78-90 (`looks_like_path`)
+fn looks_like_path(token: []const u8) bool {
+    const path = split_line(token).path;
+    if (path.len < 2 or path.len > LINK_PATH_BYTES_MAX) return false;
+    if (std.mem.findAny(u8, path, " \t\n<>|*?\"'`$\\") != null) return false;
+    if (std.mem.find(u8, path, "://") != null or std.mem.startsWith(u8, path, "//")) return false;
+    if (std.mem.trim(u8, path, "/").len == 0) return false;
+    if (std.mem.findScalar(u8, path, '/') != null) return true;
+    const dot = std.mem.findScalarLast(u8, path, '.') orelse return false;
+    if (dot == 0 or dot == path.len - 1) return false;
+    const extension = path[dot + 1 ..];
+    for (PATH_EXTENSIONS) |known| {
+        if (std.ascii.eqlIgnoreCase(extension, known)) return true;
+    }
+    return false;
+}
+
+/// A path and its `line[:column]` (without the first colon); no suffix: the token and "".
+const SplitLine = struct { path: []const u8, line: []const u8 };
+
+/// reference: src/md/paths.odin:93-103 (`split_line`)
+fn split_line(token: []const u8) SplitLine {
+    var end = token.len;
+    for (0..2) |_| { // line, column
+        var i = end;
+        while (i > 0 and std.ascii.isDigit(token[i - 1])) i -= 1;
+        if (i == end or i == 0 or token[i - 1] != ':') break;
+        end = i - 1;
+    }
+    if (end == token.len) return .{ .path = token, .line = "" };
+    return .{ .path = token[0..end], .line = token[end + 1 ..] };
+}
+
+/// The end of the URL from `start` to `end` without its trailing punctuation and an
+/// unbalanced `)`. reference: src/md/inline.odin:215-228 (`trim_url_end`)
+fn trim_url_end(text: []const u8, start: usize, end: usize) usize {
+    var j = end;
+    while (j > start) {
+        switch (text[j - 1]) {
+            '.', ',', ';', ':', '!', '?', '\'', '"', ']', '}' => j -= 1,
+            ')' => {
+                const opened = std.mem.count(u8, text[start..j], "(");
+                const closed = std.mem.count(u8, text[start..j], ")");
+                if (opened >= closed) break;
+                j -= 1;
+            },
+            else => break,
+        }
+    }
+    return j;
+}
+
+fn is_space(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
+}
+
 fn path_chip(text: []const u8) bool {
     if (std.mem.findAny(u8, text, " \t") != null) return false;
     const target = SourceTarget.parse(text) orelse return false;
@@ -629,6 +773,42 @@ test "markdown: lists, chips, tables, quotes" {
         .{ .italic, "one", "" }, .{ .text, " ", "" },     .{ .path, "src/main.zig", "" },
         .{ .text, " ", "" },     .{ .italic, "two", "" },
     });
+}
+
+fn expect_link(text: []const u8, at: usize, expected: []const u8) !void {
+    var buffer: [128]u8 = undefined;
+    const shown = if (link_at(text, at)) |link| try std.mem.print(&buffer, "{s} {s}", .{
+        if (link.url) "url" else "path",
+        text[link.start..link.end],
+    }) else "-";
+    try std.testing.expectEqualStrings(expected, shown);
+}
+
+// reference: src/md/md_test.odin:211-228 (test_link_at)
+test "markdown: the link of a word is a URL or a path with its line" {
+    try expect_link("see https://a.b/c.", 6, "url https://a.b/c");
+    try expect_link(
+        "(https://en.wikipedia.org/wiki/A_(b)), x",
+        3,
+        "url https://en.wikipedia.org/wiki/A_(b)",
+    );
+    try expect_link("href=\"http://x.io/p\">go", 2, "url http://x.io/p");
+    try expect_link("a https:// b", 3, "-");
+    try expect_link("src/main.odin:12:3: error: x", 0, "path src/main.odin:12:3");
+    try expect_link("src/a.odin:40:\tfoo :: proc", 5, "path src/a.odin:40");
+    try expect_link("src/a.odin:40:foo", 5, "path src/a.odin:40");
+    try expect_link("at (README.md).", 5, "path README.md");
+    try expect_link("error: nothing here", 2, "-");
+    try expect_link("x  y", 2, "-");
+}
+
+// reference: src/md/md_test.odin:230-240 (test_split_line)
+test "markdown: split_line parts a path from its line and column" {
+    try std.testing.expectEqualStrings("a/b.odin", split_line("a/b.odin:12:3").path);
+    try std.testing.expectEqualStrings("12:3", split_line("a/b.odin:12:3").line);
+    try std.testing.expectEqualStrings("a.md", split_line("a.md").path);
+    try std.testing.expectEqualStrings("", split_line("a.md").line);
+    try std.testing.expectEqualStrings("", split_line(":12").path);
 }
 
 test "markdown: a bare file and line is a chip, not a time" {

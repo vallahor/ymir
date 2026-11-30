@@ -1137,6 +1137,71 @@ test "tool output: every open tool has Copy, Show all and Wrap under its output"
     try testing.expect(std.mem.find(u8, none, "\"Copy\"") == null);
 }
 
+fn click_with(f: *MarkdownFrame, point: ymui.event.Point, mods: ymui.event.Modifiers) !void {
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = point,
+        .mods = mods,
+    } });
+    _ = try f.record();
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = point,
+        .mods = mods,
+    } });
+    _ = try f.record();
+}
+
+/// The point over byte `at` of the label `label`, in a mono font.
+fn byte_point(result: *const ymui.Frame, label: []const u8, at: usize) !ymui.event.Point {
+    const box = try label_box(result, label);
+    const column = box.width / @as(f32, @floatFromInt(label.len));
+    return .{ .x = box.x + (@as(f32, @floatFromInt(at)) + 0.5) * column, .y = box.center().y };
+}
+
+// reference: src/gui/app_tools.odin:833-867 (`out_link`: under Cmd an http(s) URL or a
+// path[:line] of an output line underlines; Cmd+click opens it as a Markdown link, md_click
+// app_markdown.odin:1107-1130; a plain click still selects)
+test "tool output: under Cmd a URL or a path of an output line underlines; a click opens it" {
+    var f = try MarkdownFrame.init_tool(
+        "bash",
+        "\"args\":{\"command\":\"make\"}," ++
+            "\"output\":\"see https://example.com/a now\\nsrc/a.zig:12: error\"",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const command: ymui.event.Modifiers = .{ .super = true };
+    const url_line = "see https://example.com/a now";
+    const url_at = try byte_point(&try f.frame(), url_line, 10);
+    try f.renderer.push(.{ .motion = .{ .position = url_at } });
+    try testing.expect(std.mem.find(u8, try f.record(), "tag=out_link") == null);
+    try click(&f, url_at);
+    try testing.expect(f.view.take_web_url() == null);
+    try f.renderer.push(.{ .motion = .{ .position = url_at, .mods = command } });
+    _ = try f.record();
+    // The underline is under the 21 columns of the URL, 8 px each.
+    _ = try text_at(try f.record(), " 168x1 color=accent radius=none tag=out_link");
+    try click_with(&f, url_at, command);
+    try testing.expectEqualStrings("https://example.com/a", f.view.take_web_url() orelse "");
+
+    const path_line = "src/a.zig:12: error";
+    try f.renderer.push(.{ .motion = .{ .position = url_at } });
+    _ = try f.record();
+    const path_at = try byte_point(&try f.frame(), path_line, 3);
+    try f.renderer.push(.{ .motion = .{ .position = path_at, .mods = command } });
+    _ = try f.record();
+    // The path and its line: 12 columns; the ": error" after them is not a part.
+    _ = try text_at(try f.record(), " 96x1 color=accent radius=none tag=out_link");
+    try click_with(&f, path_at, command);
+    const source = f.view.take_source() orelse return error.SourceNotOpened;
+    try testing.expectEqualStrings("src/a.zig", source.path);
+    try testing.expectEqual(12, source.line.?);
+}
+
 // no reference test: lesson 127 (user decision 2026-11-29: a solid '+'/'-' sign and a 2-3 px
 // left bar on the tinted line); `git grep -n add_bar a0301b53d -- src/gui` finds no chat bar
 test "tool row: a diff line has its sign and a left bar in the solid add or remove color" {
