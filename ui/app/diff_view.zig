@@ -235,6 +235,8 @@ pub const DiffView = struct {
     /// Show whitespace-only changes. Pilcrow selects the inverse (ignore whitespace).
     whitespace: bool = false,
     tree: bool = false,
+    /// The toolbar's controls, kept while its retained view replays: their tooltips.
+    tool_ids: std.enums.EnumArray(Tool, ymui.Id) = .initFill(.none),
     /// The file whose path was copied last, and when.
     copied: ?u32 = null,
     copied_at_ms: u64 = 0,
@@ -395,6 +397,45 @@ pub const DiffView = struct {
         return false;
     }
 };
+
+/// A toolbar control with a tooltip.
+const Tool = enum { source, counts, refresh, all, stacked, split, wrap, ws, tree };
+
+/// The tooltip of a toolbar control in the view's state: the EN strings of the reference
+/// (src/gui/app_panel.odin:346 toolbar_items, :405 toolbar_views).
+fn tool_tip(view: *const DiffView, control: Tool) []const u8 {
+    return switch (control) {
+        .source => if (view.pick.recorded()) "Exact recorded edit/write patches only, " ++
+            "not all worktree changes. Repeated edits count again. Shell commands and " ++
+            "missing patches are not included." else "",
+        .counts => if (view.pick.recorded()) "Recorded patch totals for all visible files " ++
+            "in the selected session or turn, not just the selected file. Repeated edits " ++
+            "count again. Hidden test files and unrecorded changes are excluded. Git " ++
+            "worktree totals are net changes." else "Net Git changes for all visible files " ++
+            "in this source, not just the selected file. Hidden test files are excluded. " ++
+            "Transcript edit totals can count repeated edits and omit command-produced changes.",
+        .refresh => "Refresh diff",
+        .all => if (view.any_open()) "Collapse all files" else "Expand all files",
+        .stacked => "Stacked view",
+        .split => "Split view",
+        .wrap => if (view.wrap) "Disable line wrapping" else "Enable line wrapping",
+        .ws => if (view.pick != .changes)
+            "Hiding whitespace works on the Branch source only (staging needs exact patches)"
+        else if (view.whitespace)
+            "Hide whitespace changes"
+        else
+            "Show whitespace changes",
+        .tree => if (view.tree) "Hide file tree" else "Show file tree",
+    };
+}
+
+/// The hovered control's tooltip, also while the toolbar's view replays.
+fn tool_tips(view: *const DiffView, ctx: *Context) Error!void {
+    for (std.enums.values(Tool)) |control| {
+        const id = view.tool_ids.get(control);
+        if (id != .none) try ymui.tooltip(ctx, id, tool_tip(view, control), .below);
+    }
+}
 
 pub const DrawOptions = struct {
     width: f32,
@@ -968,6 +1009,7 @@ fn draw_toolbar(
     width: f32,
 ) Error!bool {
     const before: [5]bool = .{ view.split, view.wrap, view.whitespace, view.tree, view.any_open() };
+
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "diff_toolbar",
         .width = .grow,
@@ -1000,6 +1042,8 @@ fn draw_toolbar(
         defer ymui.view.end(ctx);
         const picker = try label_button(ctx, @src(), sizes, "source", source, .ui);
         view.source_button = picker.id;
+        view.tool_ids.set(.source, picker.id);
+        view.tool_ids.set(.counts, .none);
         if (picker.fired) {
             view.source_menu = !view.source_menu;
             ctx.refresh(@src());
@@ -1007,20 +1051,27 @@ fn draw_toolbar(
         if (view.head_len > 0) try draw_branches(view, ctx, sizes, pane_width);
         try ymui.spacer(ctx, @src(), .none);
         if (view.count > 0) {
-            _ = try ymui.row_begin(ctx, @src(), .{
+            const counts_id = try ymui.row_begin(ctx, @src(), .{
                 .tag = "diff_counts",
                 .align_y = .center,
             });
             try counts(ctx, totals.add, totals.del, ctx.metrics.gap(.sm));
             ymui.row_end(ctx);
+            view.tool_ids.set(.counts, counts_id);
             try space(ctx, @src(), ctx.metrics.gap(.xs));
         }
         const button = sizes.tool_button;
-        view.wants_refresh = try square(ctx, @src(), .refresh, button, false, false, "refresh");
+        const ids = &view.tool_ids;
+        const refresh = try tool(ctx, @src(), .refresh, button, false, false, "refresh");
+        ids.set(.refresh, refresh.id);
+        view.wants_refresh = refresh.fired;
+        ids.set(.all, .none);
         if (view.count > 0) {
             const open = view.any_open();
             const icon: Icon = if (open) .collapse_all else .expand_all;
-            if (try square(ctx, @src(), icon, sizes.tool_button, false, false, "all")) {
+            const all = try tool(ctx, @src(), icon, sizes.tool_button, false, false, "all");
+            ids.set(.all, all.id);
+            if (all.fired) {
                 for (view.files[0..view.count]) |*file| file.open = !open;
                 view.body.clear_selection();
             }
@@ -1033,28 +1084,33 @@ fn draw_toolbar(
             .radius = .card,
             .align_y = .center,
         });
-        if (try square(ctx, @src(), .stacked, sizes.segment, !view.split, false, "stacked")) {
-            view.split = false;
-        }
-        if (try square(ctx, @src(), .split, sizes.segment, view.split, false, "split")) {
-            view.split = true;
-        }
+        const segment = sizes.segment;
+        const stacked = try tool(ctx, @src(), .stacked, segment, !view.split, false, "stacked");
+        ids.set(.stacked, stacked.id);
+        if (stacked.fired) view.split = false;
+        const split = try tool(ctx, @src(), .split, sizes.segment, view.split, false, "split");
+        ids.set(.split, split.id);
+        if (split.fired) view.split = true;
         ymui.row_end(ctx);
-        if (try square(ctx, @src(), .wrap, sizes.tool_button, view.wrap, false, "wrap")) {
-            view.wrap = !view.wrap;
-        }
-        const ws_on = !view.whitespace;
-        if (try square(ctx, @src(), .whitespace, sizes.tool_button, ws_on, false, "ws")) {
-            view.whitespace = !view.whitespace;
-        }
-        if (try square(ctx, @src(), .tree, sizes.tool_button, view.tree, false, "tree")) {
-            view.tree = !view.tree;
-        }
+        const wrap = try tool(ctx, @src(), .wrap, sizes.tool_button, view.wrap, false, "wrap");
+        ids.set(.wrap, wrap.id);
+        if (wrap.fired) view.wrap = !view.wrap;
+        // Whitespace is a Git flag of the Branch source: recorded patches are what they are.
+        const branch = view.pick == .changes;
+        const ws_on = !view.whitespace and branch;
+        const ws = try tool(ctx, @src(), .whitespace, sizes.tool_button, ws_on, !branch, "ws");
+        ids.set(.ws, ws.id);
+        if (ws.fired) view.whitespace = !view.whitespace;
+        const tree = try tool(ctx, @src(), .tree, sizes.tool_button, view.tree, false, "tree");
+        ids.set(.tree, tree.id);
+        if (tree.fired) view.tree = !view.tree;
     } else {
         ymui.row_end(ctx);
+        try tool_tips(view, ctx);
         return false;
     }
     ymui.row_end(ctx);
+    try tool_tips(view, ctx);
     const after: [5]bool = .{ view.split, view.wrap, view.whitespace, view.tree, view.any_open() };
     return !std.meta.eql(before, after);
 }
@@ -1560,6 +1616,19 @@ fn square(
     disabled: bool,
     tag: []const u8,
 ) Error!bool {
+    return (try tool(ctx, src, icon, size, on, disabled, tag)).fired;
+}
+
+/// A square toolbar button: its id (for its tooltip) and its click.
+fn tool(
+    ctx: *Context,
+    src: SourceLocation,
+    icon: Icon,
+    size: f32,
+    on: bool,
+    disabled: bool,
+    tag: []const u8,
+) Error!LabelButton {
     const face: ymui.command.IconSize = if (icon == .close) .small else .medium;
     return square_with(ctx, src, .none, icon, face, size, on, disabled, tag);
 }
@@ -1574,7 +1643,9 @@ fn square_keyed(
     on: bool,
     tag: []const u8,
 ) Error!bool {
-    return square_with(ctx, src, .{ .number = index }, icon, .small, size, on, false, tag);
+    const key: Key = .{ .number = index };
+    const button = try square_with(ctx, src, key, icon, .small, size, on, false, tag);
+    return button.fired;
 }
 
 fn square_with(
@@ -1587,7 +1658,7 @@ fn square_with(
     on: bool,
     disabled: bool,
     tag: []const u8,
-) Error!bool {
+) Error!LabelButton {
     assert(icon != .none);
     const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null, .disabled = disabled });
@@ -1618,7 +1689,7 @@ fn square_with(
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    return hit.fired();
+    return .{ .id = id, .fired = hit.fired() };
 }
 
 /// An icon in the middle of its box; in a terminal at its start, on a whole cell.
