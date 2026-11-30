@@ -202,7 +202,8 @@ pub fn start_host(io: Io, options: StartOptions) StartError!Host {
             .pgid = if (builtin.os.tag == .windows) null else 0,
         }) catch |err| switch (err) {
             error.FileNotFound => {
-                if (options.diagnostics) |diagnostics| note_missing(diagnostics, options.server_path);
+                const diagnostics = options.diagnostics orelse return err;
+                note_missing(diagnostics, options.server_path);
                 return err;
             },
             else => |other| return other,

@@ -658,7 +658,8 @@ test "model picker: models that come after it opens fill its list" {
     // Six rows of 32 and one provider heading of 24.
     try testing.expectEqual(6 * 32 + 24, list.height);
     inline for (.{ "A", "B", "C", "D", "E", "F" }) |letter| {
-        try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Model " ++ letter ++ "\"") != null);
+        const name = "\"Model " ++ letter ++ "\"";
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), name) != null);
     }
 }
 
@@ -1930,6 +1931,72 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     const default_model = "\"default ▾\"";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), default_model) != null);
     try testing.expect(screen.ctx.find_tag("status_no_key") == null);
+}
+
+/// The usage of one weekly window at 97 %, read 13 s ago, that resets in 1d 7h.
+fn usage_at_97(screen: *Screen) !void {
+    const usage = &screen.app.status.usage;
+    const clock: @import("ProviderUsage.zig").Clock = .{
+        .elapsed_ms = 0,
+        .unix_ms = 1_795_435_213_000,
+    };
+    const reply =
+        \\{"jsonrpc":"2.0","id":2,"result":{"value":{"version":1,"state":"fresh",
+        \\"provider":"anthropic","updated_at_ms":1795435200000,"windows":[{"kind":"quota",
+        \\"label":"wk","used_fraction":0.97,"resets_at_ms":1795546813000,"period_ms":604800000}]}}}
+    ;
+    var request: ymir_client.provider_usage.Request = .{};
+    usage.connected(true);
+    usage.sent(clock);
+    request.begin(2);
+    try testing.expect(request.receive(2, screen.arena.allocator(), reply));
+    _ = usage.advance(&request, clock, true);
+    try testing.expect(usage.snapshot != null);
+}
+
+// reference: src/gui/app_statusrow.odin:209 (no windows: the usage part draws nothing) and
+// :213-216 (pen_meter per window: "wk", the bar, "97%")
+test "usage chip: the window's label, bar and percent; nothing without windows" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    screen.app.status.usage.connected(true);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("provider_usage") == null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Usage\"") == null);
+    try usage_at_97(&screen);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("usage_meter") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"wk\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"97%\"") != null);
+}
+
+// reference: src/gui/app_usage.odin:413-516 (draw_usage_popup: 280 px wide, 6 px above the
+// chip, its x clamped into the status row; head "%s usage" and "updated %s ago"; per window its
+// name, "%.0f%% used", the bar, the pace and "resets in %s"); strings: src/i18n/i18n.odin:1220,
+// 1228, 1230, 1238, 1239, 1240
+test "usage popup: anchored above its chip with the reference rows" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    try usage_at_97(&screen);
+    try screen.settle();
+    try screen.t.move_to(screen.ctx, "provider_usage");
+    try screen.settle();
+    const chip = try picker_box(&screen, "provider_usage");
+    const card = try picker_box(&screen, "provider_usage_popover");
+    const row = screen.ctx.box_of(screen.app.status.row_id) orelse return error.NoStatusRow;
+    try testing.expectEqual(280, card.width);
+    try testing.expectEqual(chip.y - 6, card.y + card.height);
+    const x = std.math.clamp(chip.x - 12, row.x, @max(row.x + row.width - card.width, row.x));
+    try testing.expectEqual(x, card.x);
+    const recorded = screen.t.recorded();
+    inline for (.{
+        "\"Claude usage\"", "\"updated 13 s ago\"", "\"Weekly limit\"",
+        "\"97% used\"",     "\"Ahead of pace\"",    "\"resets in 1d 7h\"",
+    }) |expected| {
+        try testing.expect(std.mem.find(u8, recorded, expected) != null);
+    }
 }
 
 test "direct ChatGPT usage: do not send quota reads or publish a previous reply" {

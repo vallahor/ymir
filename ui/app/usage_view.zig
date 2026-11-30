@@ -6,6 +6,8 @@ const Context = ymui.Context;
 pub const Error = ymui.Canvas.Error;
 const CARD_LAYER = .menu;
 const SMALL: ymui.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
+const FAINT: ymui.element.LabelOptions = .{ .role = .small, .color = .faint_text, .wrap = .none };
+const Row = @import("ymir_client").provider_usage.Row;
 
 pub const Popover = struct {
     pinned: bool = false,
@@ -31,15 +33,16 @@ pub const Popover = struct {
     }
 };
 
-fn visible(usage: *const ProviderUsage, ctx: *const Context) bool {
+/// Without windows the usage part draws nothing; the ChatGPT website link stays.
+fn visible(usage: *const ProviderUsage) bool {
     if (!usage.available()) return false;
-    if (ctx.metrics.unit == .pixel or usage.website() != null) return true;
+    if (usage.website() != null) return true;
     const snapshot = usage.snapshot orelse return false;
     return snapshot.count != 0;
 }
 
 pub fn width_of(usage: *const ProviderUsage, ctx: *Context) f32 {
-    if (!visible(usage, ctx)) return 0;
+    if (!visible(usage)) return 0;
     const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
     if (usage.website() != null) {
         return ctx.text_size(.small, ProviderUsage.WEBSITE_LABEL).width + gap;
@@ -55,7 +58,7 @@ pub fn width_of(usage: *const ProviderUsage, ctx: *Context) f32 {
             width += ctx.text_size(.small, line.value).width + gap;
         }
     }
-    return if (width == 0) ctx.text_size(.small, "Usage").width + gap else width;
+    return width;
 }
 
 pub fn draw(
@@ -64,9 +67,10 @@ pub fn draw(
     ctx: *Context,
     interactive: bool,
     width_max: f32,
+    row: ymui.Id,
 ) Error!void {
     if (!usage.shown and view.card != .none) view.dismiss(usage);
-    if (!visible(usage, ctx)) return;
+    if (!visible(usage)) return;
     const pixels = ctx.metrics.unit == .pixel;
     if (!pixels) {
         try compact_rows(usage, ctx, false);
@@ -109,7 +113,13 @@ pub fn draw(
     } else {
         _ = try ymui.label(ctx, @src(), "Usage", SMALL);
     }
-    view.card = if (open) try draw_card(usage, ctx) else .none;
+    const chip = ctx.box_of(id);
+    const area = ctx.box_of(row) orelse chip;
+    view.card = if (open and chip != null)
+        try draw_usage_popup(usage, ctx, chip.?, area.?)
+    else
+        .none;
+    if (open and chip == null) ctx.refresh(@src());
 }
 
 fn compact_rows(usage: *const ProviderUsage, ctx: *Context, pixels: bool) Error!void {
@@ -124,17 +134,29 @@ fn compact_rows(usage: *const ProviderUsage, ctx: *Context, pixels: bool) Error!
                 const line = usage.compact(row, &buffer);
                 var label = SMALL;
                 label.key = .{ .number = index };
-                label.color = if (pixels and snapshot.state == .fresh) .faint_text else .muted;
+                const fresh = pixels and snapshot.state == .fresh;
+                label.color = if (fresh) .faint_text else .muted;
+                if (index > 0) _ = try ymui.label(ctx, @src(), "·", label);
+                var value = label;
                 if (line.meter) |meter| {
                     _ = try ymui.label(ctx, @src(), line.label, label);
                     try draw_meter(ctx, index, meter, snapshot.state == .stale);
+                    if (fresh) value.color = tone_color(meter.tone, .muted);
                 }
-                _ = try ymui.label(ctx, @src(), line.value, label);
+                _ = try ymui.label(ctx, @src(), line.value, value);
             }
             return;
         }
     }
-    _ = try ymui.label(ctx, @src(), "Usage", SMALL);
+}
+
+/// Dim under 70 %, warning under 90 %, danger above; `quiet` is the color under 70 %.
+fn tone_color(tone: ProviderUsage.Tone, quiet: ymui.command.ColorToken) ymui.command.ColorToken {
+    return switch (tone) {
+        .quiet => quiet,
+        .warning => .warning,
+        .danger => .danger,
+    };
 }
 
 fn meter_width(ctx: *Context) f32 {
@@ -183,7 +205,7 @@ fn draw_meter(ctx: *Context, index: usize, meter: ProviderUsage.Meter, stale: bo
         });
     }
     if (meter.tick) |tick| {
-        const tick_width = 1 / ctx.metrics.density;
+        const tick_width = 1 / @max(1, ctx.metrics.density);
         const x = std.math.clamp(width * tick - tick_width / 2, 0, width - tick_width);
         try canvas.draw_rect(.{ .x = x, .width = tick_width, .height = height }, .{
             .fill = .strong,
@@ -191,54 +213,171 @@ fn draw_meter(ctx: *Context, index: usize, meter: ProviderUsage.Meter, stale: bo
     }
 }
 
-fn draw_card(usage: *ProviderUsage, ctx: *Context) Error!ymui.Id {
+const POPUP_WIDTH = 280;
+
+/// The usage popover above its chip, its x kept in the status row: the head (the provider's
+/// usage and its age), then per window its name and what is used, a bar with a tick where an
+/// even spend would be, the pace and the reset. The ChatGPT website: its note and its link.
+fn draw_usage_popup(
+    usage: *ProviderUsage,
+    ctx: *Context,
+    chip: ymui.metrics.Rect,
+    row: ymui.metrics.Rect,
+) Error!ymui.Id {
+    const scale = ctx.metrics.line / 20;
+    const gap = 6 * scale;
+    const pad = 12 * scale;
+    const row_height = ctx.label_size(.{}, "").height + 2 * scale;
+    const small_height = ctx.label_size(.{ .role = .small }, "").height + 2 * scale;
+    const bar_height = 12 * scale;
     const website = usage.website() != null;
-    const notice = usage.notice();
-    var width = 275 * ctx.metrics.line / 20;
+    const rows: []const Row = if (usage.snapshot) |*snapshot| snapshot.rows() else &.{};
+    var width = POPUP_WIDTH * scale;
+    var height = 2 * pad + small_height + 6 * scale;
     if (website) {
-        const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
-        width = @max(width, ctx.text_size(.small, notice.?).width + 2 * padding);
+        const note_width = ctx.text_size(.small, ProviderUsage.WEBSITE_NOTE).width;
+        width = @max(width, note_width + 2 * pad + scale);
+        height = 2 * pad + 3 * small_height + 10 * scale;
+    } else for (rows, 0..) |*item, index| {
+        if (index > 0) height += 10 * scale;
+        height += switch (item.data) {
+            .balance => row_height,
+            .quota => row_height + bar_height + small_height,
+        };
     }
+    // A stale reply is a failed read: the note under the meters says so.
+    const failed_note = if (website) null else usage.notice();
+    if (failed_note != null) height += small_height + 4 * scale;
+    const x = std.math.clamp(chip.x - pad, row.x, @max(row.x + row.width - width, row.x));
     const id = try ymui.layer_begin(ctx, @src(), .{
         .layer = CARD_LAYER,
-        .placement = .above,
+        .origin = .{ .x = x, .y = chip.y - gap - height },
         .card = .{
             .tag = "provider_usage_popover",
             .direction = .column,
             .width = .{ .fixed = width },
-            .gap = .xs,
+            .height = .{ .fixed = height },
             .padding = .md,
             .clip_x = true,
             .clip_y = true,
             .border = .thin,
-            .border_color = .border,
+            .border_color = .border_focus,
+            .overlay_border = true,
             .radius = .card,
             .fill = .surface,
         },
     });
     defer ymui.layer_end(ctx);
     var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
-    const title = usage.title(&buffer);
-    if (website) {
-        const clicked = try draw_website_link(ctx, title);
-        if (clicked) usage.open_website = true;
-    } else {
-        _ = try ymui.label(ctx, @src(), title, .{ .role = .bold });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = .{ .fixed = small_height },
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), usage.title(&buffer), FAINT);
+    if (!website) {
+        try ymui.spacer(ctx, @src(), .none);
+        if (usage.age(&buffer)) |text| _ = try ymui.label(ctx, @src(), text, FAINT);
     }
-    if (usage.age(&buffer)) |text| _ = try ymui.label(ctx, @src(), text, SMALL);
-    if (notice) |text| _ = try ymui.label(ctx, @src(), text, SMALL);
-    if (usage.snapshot) |*snapshot| {
-        for (snapshot.rows(), 0..) |*row, index| {
-            const key: ymui.id.Key = .{ .number = index };
-            _ = try ymui.row_begin(ctx, @src(), .{ .key = key, .gap = .sm });
-            _ = try ymui.label(ctx, @src(), ProviderUsage.row_title(row), .{ .role = .small });
-            try ymui.spacer(ctx, @src(), .none);
-            _ = try ymui.label(ctx, @src(), ProviderUsage.detail(row, &buffer), SMALL);
-            ymui.row_end(ctx);
-            try draw_timing(usage, ctx, row, index);
+    ymui.row_end(ctx);
+    try space(ctx, @src(), 0, 6 * scale);
+    if (website) {
+        var note = SMALL;
+        note.color = .muted;
+        _ = try ymui.label(ctx, @src(), ProviderUsage.WEBSITE_NOTE, note);
+        try space(ctx, @src(), 0, 4 * scale);
+        if (try draw_website_link(ctx, ProviderUsage.WEBSITE_LABEL)) usage.open_website = true;
+        return id;
+    }
+    const stale = if (usage.snapshot) |snapshot| snapshot.state != .fresh else true;
+    for (rows, 0..) |*item, index| {
+        if (index > 0) try space(ctx, @src(), index, 10 * scale);
+        const key: ymui.id.Key = .{ .number = index };
+        var line: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
+        var color: ymui.command.ColorToken = .text;
+        var compact: ?ProviderUsage.Meter = null;
+        if (item.data == .quota) {
+            compact = usage.compact(item, &line).meter;
+            color = tone_color(compact.?.tone, .text);
         }
+        if (stale) color = .muted;
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = key,
+            .width = .grow,
+            .height = .{ .fixed = row_height },
+            .align_y = .center,
+        });
+        _ = try ymui.label(ctx, @src(), ProviderUsage.row_title(item), .{
+            .key = key,
+            .color = .muted,
+            .wrap = .none,
+        });
+        try ymui.spacer(ctx, @src(), .none);
+        _ = try ymui.label(ctx, @src(), ProviderUsage.detail(item, &buffer), .{
+            .key = key,
+            .color = color,
+            .wrap = .none,
+        });
+        ymui.row_end(ctx);
+        const meter = compact orelse continue;
+        try draw_bar(ctx, index, meter, color, .{ .width = width - 2 * pad, .height = bar_height });
+        try draw_timing(usage, ctx, item, index, small_height);
+    }
+    if (failed_note) |text| {
+        try space(ctx, @src(), 0, 4 * scale);
+        _ = try ymui.label(ctx, @src(), text, FAINT);
     }
     return id;
+}
+
+/// A fixed gap in the popover's column.
+fn space(ctx: *Context, src: std.builtin.SourceLocation, index: usize, height: f32) Error!void {
+    _ = try ymui.box_begin(ctx, src, .{
+        .key = .{ .number = index },
+        .height = .{ .fixed = height },
+    });
+    ymui.box_end(ctx);
+}
+
+/// The popover's bar: a 6 px track, what is used, and a tick at the time gone.
+fn draw_bar(
+    ctx: *Context,
+    index: usize,
+    meter: ProviderUsage.Meter,
+    color: ymui.command.ColorToken,
+    size: ymui.metrics.Size,
+) Error!void {
+    const scale = ctx.metrics.line / 20;
+    const canvas = try ymui.canvas_begin(ctx, @src(), .{
+        .key = .{ .number = index },
+        .width = .{ .fixed = size.width },
+        .height = .{ .fixed = size.height },
+    });
+    defer ymui.canvas_end(ctx);
+    const track_height = 6 * scale;
+    const track: ymui.metrics.Rect = .{
+        .y = (size.height - track_height) / 2,
+        .width = size.width,
+        .height = track_height,
+    };
+    try canvas.draw_rect(track, .{ .fill = .border, .radius = 3 * scale });
+    if (meter.fraction > 0) {
+        var used = track;
+        used.width = @min(track.width, @max(track.height, track.width * meter.fraction));
+        try canvas.draw_rect(used, .{ .fill = color, .radius = 3 * scale });
+    }
+    const tick = meter.tick orelse return;
+    const x = track.width * tick;
+    try canvas.draw_rect(.{
+        .x = x - 3 * scale,
+        .width = 6 * scale,
+        .height = size.height,
+    }, .{ .fill = .surface });
+    try canvas.draw_rect(.{
+        .x = x - scale,
+        .width = 2 * scale,
+        .height = size.height,
+    }, .{ .fill = .strong, .radius = scale });
 }
 
 fn draw_website_link(ctx: *Context, title: []const u8) Error!bool {
@@ -258,13 +397,27 @@ fn draw_website_link(ctx: *Context, title: []const u8) Error!bool {
 fn draw_timing(
     usage: *const ProviderUsage,
     ctx: *Context,
-    row: *const @import("ymir_client").provider_usage.Row,
+    row: *const Row,
     index: usize,
+    height: f32,
 ) Error!void {
     var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
-    const reset = usage.reset(row, &buffer) orelse return;
-    _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = index }, .gap = .sm });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .number = index },
+        .width = .grow,
+        .height = .{ .fixed = height },
+        .align_y = .center,
+    });
     defer ymui.row_end(ctx);
-    if (usage.pace(row)) |text| _ = try ymui.label(ctx, @src(), text, SMALL);
-    _ = try ymui.label(ctx, @src(), reset, SMALL);
+    if (usage.pace_of_row(row)) |pace| {
+        var label = SMALL;
+        label.color = switch (pace) {
+            .ahead => .warning,
+            .on_pace => .faint_text,
+            .under => .diff_add,
+        };
+        _ = try ymui.label(ctx, @src(), ProviderUsage.pace_text(pace), label);
+    }
+    try ymui.spacer(ctx, @src(), .none);
+    if (usage.reset(row, &buffer)) |text| _ = try ymui.label(ctx, @src(), text, FAINT);
 }
