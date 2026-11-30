@@ -139,6 +139,48 @@
             .url = "https://github.com/ghostty-org/ghostty/archive/9ad3c422222e45b32c5f9ab9f4cd32e0e3694ef7.tar.gz",
             .hash = "ghostty-1.4.1-dev-5UdBC2vBpgXvZ05x6pQfdiNSPXc7PotWnCbzePkAUH80",
         },
+        // fff 0.11.0, the file finder library that ymir-server loads from beside its binary: one
+        // npm package per target (build.zig fff_library). Only the default install fetches one.
+        .fff_darwin_arm64 = .{
+            .url = "https://registry.npmjs.org/@ff-labs/fff-bin-darwin-arm64/-/fff-bin-darwin-arm64-0.11.0.tgz",
+            .hash = "N-V-__8AAOF4UgAz61tAJjVNNy69cO_wWBH0bFsLoRLuQhbH",
+            .lazy = true,
+        },
+        .fff_darwin_x64 = .{
+            .url = "https://registry.npmjs.org/@ff-labs/fff-bin-darwin-x64/-/fff-bin-darwin-x64-0.11.0.tgz",
+            .hash = "N-V-__8AACEzmQA3H4RrzWo2O_ijHtlc7FUA6QaYNADFHlY8",
+            .lazy = true,
+        },
+        .fff_linux_x64_gnu = .{
+            .url = "https://registry.npmjs.org/@ff-labs/fff-bin-linux-x64-gnu/-/fff-bin-linux-x64-gnu-0.11.0.tgz",
+            .hash = "N-V-__8AAL2cqgC0WRPAFc7ruv3R4HhtCYewVeTQ97SyYd3P",
+            .lazy = true,
+        },
+        .fff_linux_arm64_gnu = .{
+            .url = "https://registry.npmjs.org/@ff-labs/fff-bin-linux-arm64-gnu/-/fff-bin-linux-arm64-gnu-0.11.0.tgz",
+            .hash = "N-V-__8AAHV3XAAwq1CEAEMWf7oom6NSC_aj-hwLHEHRGpql",
+            .lazy = true,
+        },
+        .fff_linux_x64_musl = .{
+            .url = "https://registry.npmjs.org/@ff-labs/fff-bin-linux-x64-musl/-/fff-bin-linux-x64-musl-0.11.0.tgz",
+            .hash = "N-V-__8AAFWEqgDCm7lYzIYop1sGr5K7jxE7xkNg4RhQjqv8",
+            .lazy = true,
+        },
+        .fff_linux_arm64_musl = .{
+            .url = "https://registry.npmjs.org/@ff-labs/fff-bin-linux-arm64-musl/-/fff-bin-linux-arm64-musl-0.11.0.tgz",
+            .hash = "N-V-__8AAB1ZXAB5sij7jyHZ-PXbw3Hvaa_dnHaI6S_pltVp",
+            .lazy = true,
+        },
+        .fff_win32_x64 = .{
+            .url = "https://registry.npmjs.org/@ff-labs/fff-bin-win32-x64/-/fff-bin-win32-x64-0.11.0.tgz",
+            .hash = "N-V-__8AAL5XtwBZbO4UxipaEpPfAWMTHpgOxKSXNMTtQCbM",
+            .lazy = true,
+        },
+        .fff_win32_arm64 = .{
+            .url = "https://registry.npmjs.org/@ff-labs/fff-bin-win32-arm64/-/fff-bin-win32-arm64-0.11.0.tgz",
+            .hash = "N-V-__8AAMYvawAmox08IrezOyPrxASAdTHTg9frcylEXtTD",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",
