@@ -307,34 +307,34 @@ src/gui/main.odin:285	app_init_session	Set up a lazy unstarted launch or open th
 src/gui/main.odin:966	do_switch	Open a session or start a new one for the selected project	-	ui/app/sidebar.zig:744; ui/app/link.zig:301; ui/app/link.zig:544	partial	G3	Open and create are separate wire paths; no project-click start view; user decision 128.
 src/gui/app_header.odin:203	draw_model_menu	Open, filter and navigate the model menu, with its thinking band	model_filter, model_loading, model_none	ui/app/app.zig:1812; ui/app/palette.zig:1855; ui/app/palette.zig:2138	partial	G3	The no-session picker is anchored to the composer instead of the start view; user decision 128.
 src/gui/app_providers.odin:592	model_pick	Keep a model pick for the next start or switch the live backend	prov_switched	ui/app/link.zig:853; ui/app/link.zig:953	partial	G3	Before a session, saves the model at project scope rather than holding the pick on a dedicated Start screen; user decision 128.
-src/gui/app_ask.odin:52	ask_active	Select the first active ask for the main session only	-	ui/app/card.zig:81; ui/app/app.zig:1144	partial	G4	Selects the oldest generic request; does not recognize the ask title prefix.
-src/gui/app_ask.odin:58	ask_reset	Clear the ask draft, filter and reference state	-	ui/app/card.zig:81	partial	G4	Resets one generic input and cursor only.
-src/gui/app_ask.odin:68	ask_pre	Initialize drafts, restore focus and route guarded ask keys	-	ui/app/card.zig:81; ui/app/card.zig:115; ui/app/app.zig:1144	partial	G4	No question drafts, ask key map or composer focus restore.
-src/gui/app_ask.odin:172	ask_pick	Pick a radio or toggle a checkbox, and advance a radio after a delay	-	ui/app/card.zig:144; ui/app/card.zig:208	partial	G4	Select answers immediately; no checkbox draft.
-src/gui/app_ask.odin:182	ask_primary	Validate, advance or send all answers with tokens expanded	-	-	missing	G4	The server parses aggregate replies; the GUI does not build them.
-src/gui/app_ask.odin:199	ask_next_visible	Find the next or previous question allowed by current answers	-	-	missing	G4	-
+src/gui/app_ask.odin:52	ask_active	Select the first active ask for the main session only	-	ui/app/card.zig:93; ui/app/ask_card.zig:67	partial	G4	Recognizes the ask title prefix on a select; the main-session-only rule follows the generic card.
+src/gui/app_ask.odin:58	ask_reset	Clear the ask draft, filter and reference state	-	ui/app/ask_card.zig:62; ui/app/ask_card.zig:72	partial	G4	Resets drafts, notes and the page; no filter or refs state yet.
+src/gui/app_ask.odin:68	ask_pre	Initialize drafts, restore focus and route guarded ask keys	-	ui/app/ask_card.zig:72; ui/app/ask_card.zig:136	partial	G4	Drafts and the ask key map (digits, arrows, Enter, Escape); no composer focus restore.
+src/gui/app_ask.odin:172	ask_pick	Pick a radio or toggle a checkbox, and advance a radio after a delay	-	ui/app/ask_card.zig:126	done	G4	-
+src/gui/app_ask.odin:182	ask_primary	Validate, advance or send all answers with tokens expanded	-	ui/app/ask_card.zig:107	done	G4	Builds the server's answers reply (ui/app/ask.zig:399); no image token expansion.
+src/gui/app_ask.odin:199	ask_next_visible	Find the next or previous question allowed by current answers	-	ui/app/ask_card.zig:97	done	G4	-
 src/gui/app_ask.odin:206	ask_field_focused	Route dropped and pasted images to the focused Other field	-	-	missing	G4	-
 src/gui/app_ask.odin:212	ask_attach_paths	Insert file mentions or image tokens for dropped paths	-	-	missing	G4	-
 src/gui/app_ask.odin:226	ask_paste_image	Save a pasted image and insert its answer token	attach_unreadable	-	missing	G4	-
 src/gui/app_ask.odin:248	ask_insert_image	Add a numbered image token linked to the resolved file	ask_image	-	missing	G4	-
 src/gui/app_ask.odin:258	ask_insert	Insert text at the Other field's caret and clear picks	-	-	missing	G4	-
-src/gui/app_ask.odin:277	draw_ask	Draw a paged ask card with rich options, controls, previews and footer	ask_decide, ask_decide_tip, ask_next, ask_of, ask_previous, ask_question, ask_recommended, ask_remember, ask_remember_tip, ask_submit, ask_submit_all, cancel	ui/app/app.zig:2095; ui/app/card.zig:159; server/src/runner/runner.zig:3170	partial	G4	The generic select prints the JSON-bearing title and receives no options for a normal ask.
+src/gui/app_ask.odin:277	draw_ask	Draw a paged ask card with rich options, controls, previews and footer	ask_decide, ask_decide_tip, ask_next, ask_of, ask_previous, ask_question, ask_recommended, ask_remember, ask_remember_tip, ask_submit, ask_submit_all, cancel	ui/app/ask_card.zig:243; ui/app/card.zig:183	partial	G4	Header, dots with ask_of tips, question, why, options, Other, number row and footer; no filter, previews, sections, refs, images, fold or scroll.
 src/gui/app_ask.odin:601	ask_fades	Fade edges of the scrollable body when content is out of view	-	-	missing	G4	-
-src/gui/app_ask.odin:626	ask_row	Fit or wrap the option label and description	-	ui/app/card.zig:200	partial	G4	Generic options have labels only.
+src/gui/app_ask.odin:626	ask_row	Fit or wrap the option label and description	-	ui/app/ask_card.zig:352	partial	G4	Label, description and the Recommended badge; no answer pairs or option refs.
 src/gui/app_ask.odin:643	layouts_text_w	Compute option text width after padding and keycap space	-	-	missing	G4	-
 src/gui/app_ask.odin:649	ask_field_lines	Measure wrapped lines in the Other field	-	ui/app/card.zig:187	partial	G4	Generic editor uses a fixed height and is a separate request kind.
-src/gui/app_ask.odin:656	ask_other_field	Draw a growing Other field and replace picks when the user types	ask_other	ui/app/card.zig:187	partial	G4	Generic text entry is not an ask option.
-src/gui/app_ask.odin:677	ask_btn	Draw enabled primary and secondary footer actions	-	ui/app/card.zig:208	partial	G4	Generic list actions are not a paged ask footer.
+src/gui/app_ask.odin:656	ask_other_field	Draw a growing Other field and replace picks when the user types	ask_other	ui/app/ask_card.zig:417	partial	G4	One-line Other field; no multiline growth or image drops.
+src/gui/app_ask.odin:677	ask_btn	Draw enabled primary and secondary footer actions	-	ui/app/ask_card.zig:452	done	G4	-
 src/gui/app_ask.odin:700	ask_plain	Strip simple Markdown markers for plain ask labels	-	-	missing	G4	-
 src/gui/app_ask.odin:707	ask_row_answer	Summarize answers on the collapsed Asked tool row	-	-	missing	G4	-
 src/gui/app_ask.odin:720	ask_pairs_block	Measure and draw question and answer pairs on the expanded tool row	-	-	missing	G4	-
-src/gui/app_ask.odin:743	ask_shown_opts	Filter options or follow the draft's rank order	-	-	missing	G4	-
+src/gui/app_ask.odin:743	ask_shown_opts	Filter options or follow the draft's rank order	-	ui/app/ask_card.zig:493	partial	G4	No filter yet, so every option shows.
 src/gui/app_ask.odin:763	ask_preview_opt	Choose the preview from the highlighted, picked or recommended option	-	-	missing	G4	-
 src/gui/app_ask.odin:764	ask_preview_opt.has	Check whether the option has a preview	-	-	missing	G4	-
 src/gui/app_ask.odin:773	ask_preview_md	Format code, diff, command, image or text previews	-	-	missing	G4	-
-src/gui/app_ask.odin:789	ask_why_text	Combine the reason for the question and the recommendation	ask_recommended	-	missing	G4	-
+src/gui/app_ask.odin:789	ask_why_text	Combine the reason for the question and the recommendation	ask_recommended	ui/app/ask_card.zig:513	done	G4	-
 src/gui/app_ask.odin:800	ask_filter_field	Draw and edit the current option filter	ask_filter	-	missing	G4	-
-src/gui/app_ask.odin:812	ask_number_row	Draw the number stepper, bounds and unit	-	-	missing	G4	-
+src/gui/app_ask.odin:812	ask_number_row	Draw the number stepper, bounds and unit	-	ui/app/ask_card.zig:310	done	G4	-
 src/gui/app_ask_refs.odin:43	ask_refs_reset	Clear cached quotes, file snippets and related hits for the dialog	-	-	missing	G4	-
 src/gui/app_ask_refs.odin:57	ask_related_clear	Clear related hits when the question changes	-	-	missing	G4	-
 src/gui/app_ask_refs.odin:63	ask_quote	Find and cache a quoted message or tool output	-	-	missing	G4	-
