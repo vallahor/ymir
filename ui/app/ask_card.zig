@@ -29,6 +29,8 @@ const TEXT_QUESTION = "Choose an option";
 const TEXT_RECOMMENDED = "Recommended";
 const TEXT_DECIDE = "You decide";
 const TEXT_REMEMBER = "Remember";
+const TEXT_DECIDE_TIP = "Let the agent choose this one (it says what it chose and why)";
+const TEXT_REMEMBER_TIP = "Answer this question the same way by itself next time";
 const TEXT_PREVIOUS = "Previous";
 const TEXT_NEXT = "Next question";
 const TEXT_SUBMIT = "Select";
@@ -458,7 +460,11 @@ pub const AskCard = struct {
             .align_y = .center,
         });
         if (q.key.len > 0) {
-            _ = try ymui.checkbox(ctx, @src(), TEXT_REMEMBER, &draft.remember, .{});
+            const remember = &draft.remember;
+            _ = try ymui.checkbox(ctx, @src(), TEXT_REMEMBER, remember, .{ .tag = "ask_remember" });
+            if (ctx.find_tag("ask_remember")) |id| {
+                try ymui.tooltip(ctx, id, TEXT_REMEMBER_TIP, .above);
+            }
         }
         try ymui.spacer(ctx, @src(), .none);
         var outcome: ?Outcome = null;
@@ -468,6 +474,7 @@ pub const AskCard = struct {
             draft.text_len = 0;
             outcome = card.primary();
         }
+        if (ctx.find_tag("ask_decide")) |id| try ymui.tooltip(ctx, id, TEXT_DECIDE_TIP, .above);
         const back = card.next_visible(-1);
         if (back != card.cur) {
             const options: ymui.element.ButtonOptions = .{ .tag = "ask_prev" };

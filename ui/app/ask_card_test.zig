@@ -31,6 +31,13 @@ const ONE = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"da
     "{\\\"label\\\":\\\"Postgres\\\"}],\\\"allow_other\\\":true}]}\"," ++
     "\"options\":[\"SQLite\",\"Postgres\"]}}";
 
+/// One question with a key: the Remember box shows.
+const KEYED = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+    "\"request\":\"r_key\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+    "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Which database?\\\"," ++
+    "\\\"key\\\":\\\"db\\\",\\\"options\\\":[{\\\"label\\\":\\\"SQLite\\\"}]}]}\"," ++
+    "\"options\":[\"SQLite\"]}}";
+
 /// Two questions: the pager.
 const TWO = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
     "\"request\":\"r_two\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
@@ -203,4 +210,26 @@ test "ask card: a question dot names its place as Question N of M" {
     defer screen.deinit();
     try screen.apply(TWO);
     try testing.expectEqualStrings("Question 1 of 2", try screen.tip_of("ask_dot"));
+}
+
+// no reference test: git grep -n -l 'ask_remember' a0301b53d -- 'src/gui/*test*'
+// The footer: src/gui/app_ask.odin:575-596, i18n.odin:1839-1841; the reply field remember:
+// server/src/runner/ask_card.zig:538.
+test "ask card: You decide and Remember explain themselves; Remember goes in the reply" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(KEYED);
+    const decide_tip = "Let the agent choose this one (it says what it chose and why)";
+    try testing.expectEqualStrings(decide_tip, try screen.tip_of("ask_decide"));
+    const remember_tip = "Answer this question the same way by itself next time";
+    try testing.expectEqualStrings(remember_tip, try screen.tip_of("ask_remember"));
+    try screen.t.click_tag(screen.ctx, "ask_remember");
+    try screen.settle();
+    try screen.t.type_char('1');
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    const reply = "{\"answers\":[{\"picked\":[0],\"text\":\"\",\"remember\":true}]}";
+    try testing.expectEqualStrings(reply, try screen.value());
 }
