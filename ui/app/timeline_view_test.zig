@@ -448,6 +448,7 @@ const MarkdownFrame = struct {
     renderer: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1)),
     ctx: *Context,
     queued: u32 = 0,
+    focused: bool = false,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -501,7 +502,7 @@ const MarkdownFrame = struct {
             .lines = 24,
             .diff = &f.changes,
             .open = true,
-            .focused = false,
+            .focused = f.focused,
             .width = ctx.metrics.size.width,
             .queued = f.queued,
         });
@@ -584,6 +585,9 @@ test "markdown: copy the fence source and show a timed check for that fence" {
     try testing.expect(std.mem.find(u8, expired, "icon=check") == null);
     try testing.expect(std.mem.find(u8, expired, "\"Copied\"") == null);
     try testing.expect(std.mem.find(u8, expired, "icon=copy") != null);
+    // reference: app_queue.odin:554-570 (ghost_button: the button takes the click; no row
+    // and no text gets selected)
+    try testing.expectEqual(null, f.view.cursor);
 }
 
 fn open_group(f: *MarkdownFrame) !void {
@@ -749,6 +753,57 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     const again = try f.record();
     try testing.expect(std.mem.find(u8, again, "local b") == null);
     try testing.expect(std.mem.find(u8, again, "\"+2 lines\"") != null);
+}
+
+// reference: app_queue.odin:554-570 (ghost_button takes the click: no row gets selected)
+test "markdown: a click on a Copy button copies and selects nothing" {
+    var f = try MarkdownFrame.init("Intro paragraph.\n\n```sh\nls -la\n```\n\nLast paragraph.");
+    defer f.deinit();
+    f.focused = true;
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
+    try testing.expectEqualStrings("ls -la", f.renderer.clipboard_text());
+    // The Wrap button's on state is a selection fill too: check the rows, not the buttons.
+    try testing.expect(std.mem.find(u8, try f.record(), "color=selection radius=none") == null);
+    try testing.expectEqual(null, f.view.cursor);
+    try f.renderer.move_to(f.ctx, "copy_message");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "copy_message"));
+    try testing.expect(std.mem.find(u8, f.renderer.clipboard_text(), "Last paragraph.") != null);
+    try testing.expect(std.mem.find(u8, try f.record(), "color=selection radius=none") == null);
+    try testing.expectEqual(null, f.view.cursor);
+}
+
+// no reference test: git grep -n "wrap" a0301b53d -- src/gui/app_markdown_test.odin finds no
+// width check; the reference wraps every line of a message to the column (app_markdown.odin:25)
+test "markdown: list items, bold and inline code wrap inside the column" {
+    var f = try MarkdownFrame.init(
+        "1. **Numbered** item with `inline_code_value` that keeps going far past the right " ++
+            "edge of the column so it has to wrap = true and the next words follow\n" ++
+            "2. second\n\n" ++
+            "O que vazava: depois de **qualquer** resize os eventos ficavam presos em `true`. " ++
+            "Com isso, cada redraw remontava a linha inteira e a largura nao era refeita.",
+    );
+    defer f.deinit();
+    f.renderer.frame_metrics.size.width = 420;
+    _ = try f.record();
+    const result = try f.frame();
+    const list_id = f.ctx.find_tag("timeline") orelse return error.TagNotFound;
+    const list = f.ctx.box_of(list_id) orelse return error.TagNotFound;
+    var texts: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        texts += 1;
+        if (cmd.box.x + cmd.box.width > list.x + list.width + 0.5) {
+            std.debug.print("PAST {s} {d} > {d}\n", .{
+                result.bytes(cmd.kind.text.text), cmd.box.x + cmd.box.width, list.x + list.width,
+            });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(texts > 6);
 }
 
 test "markdown: task boxes replace list markers and dim only completed items" {
