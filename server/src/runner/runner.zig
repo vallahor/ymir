@@ -6781,7 +6781,13 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
 const CredentialStrategy = @import("../plugin/descriptor.zig").CredentialStrategy;
 
 fn subscription_enabled(runner: *const Runner, id: []const u8) ?CredentialStrategy {
-    const host = runner.plugins orelse return null;
+    return subscription_of(runner.plugins, id);
+}
+
+/// The credential strategy of the enabled provider plugin `id`; null: no enabled plugin
+/// publishes it.
+pub fn subscription_of(plugins: ?*Host, id: []const u8) ?CredentialStrategy {
+    const host = plugins orelse return null;
     for (host.registry.entries, 0..) |entry, index| {
         if (entry.descriptor != .provider) continue;
         const provider = entry.descriptor.provider;
@@ -6805,7 +6811,7 @@ fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     const keys = runner.keys orelse
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
     try runner.signin_sync(arena);
-    try runner.reply(message.id, try runner.providers_of(arena, keys));
+    try runner.reply(message.id, try providers_of(arena, runner.provider_sources(keys)));
 }
 
 /// `x-ymir/providers/key`: writes or removes a provider's key in ymir's env file.
@@ -6815,25 +6821,69 @@ fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
         return;
     const keys = runner.keys orelse
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
-    const key_env = if (descriptor_module.find(params.provider)) |descriptor|
+    const sources = runner.provider_sources(keys);
+    switch (try provider_key_set(arena, sources, params.provider, params.key)) {
+        .list => |list| try runner.reply(message.id, list),
+        .refused => |refused| try runner.reply_path(message.id, refused.path, refused.text),
+        .failed => |text| try runner.reply_kind(message.id, .internal, text),
+    }
+}
+
+/// Where the Providers list reads from: the env file's keys, the provider plugins and the
+/// ChatGPT sign-in of this process.
+pub const ProviderSources = struct {
+    keys: *provider_keys.Keys,
+    plugins: ?*Host,
+    signin: ?*ChatgptSignin = null,
+    /// The ChatGPT row signs in in the browser (`x-ymir/providers/signin`).
+    sign_in: bool,
+};
+
+/// How a key change of `x-ymir/providers/key` ends.
+pub const KeyOutcome = union(enum) {
+    /// The new list.
+    list: protocol.XProvidersResult,
+    /// An `invalid_params` refusal of the member `path`.
+    refused: struct { path: []const u8, text: []const u8 },
+    /// An `internal` error: the env file did not change.
+    failed: []const u8,
+};
+
+/// Writes or removes (`key` null) the key of `provider` in ymir's env file.
+pub fn provider_key_set(
+    arena: std.mem.Allocator,
+    sources: ProviderSources,
+    provider: []const u8,
+    key: ?[]const u8,
+) error{OutOfMemory}!KeyOutcome {
+    const key_env = if (descriptor_module.find(provider)) |descriptor|
         descriptor.key_env
-    else if (runner.subscription_enabled(params.provider)) |strategy|
+    else if (subscription_of(sources.plugins, provider)) |strategy|
         subscription_key(strategy)
     else
-        return runner.reply_path(message.id, "provider", "provider is not available");
+        return .{ .refused = .{ .path = "provider", .text = "provider is not available" } };
     if (key_env.len == 0) {
-        return runner.reply_path(message.id, "provider", "this provider takes no key");
+        return .{ .refused = .{ .path = "provider", .text = "this provider takes no key" } };
     }
-    if (params.key) |key| {
-        if (!provider_keys.valid_key(key)) {
-            const text = "one line of printable ASCII with no space or quote";
-            return runner.reply_path(message.id, "key", text);
-        }
+    if (key) |text| {
+        if (!provider_keys.valid_key(text)) return .{ .refused = .{
+            .path = "key",
+            .text = "one line of printable ASCII with no space or quote",
+        } };
     }
-    keys.set(arena, key_env, params.key) catch |err| {
-        return runner.reply_key_error(arena, message.id, keys, err);
+    sources.keys.set(arena, key_env, key) catch |err| {
+        return .{ .failed = try key_error_text(arena, sources.keys, err) };
     };
-    try runner.reply(message.id, try runner.providers_of(arena, keys));
+    return .{ .list = try providers_of(arena, sources) };
+}
+
+fn provider_sources(runner: *Runner, keys: *provider_keys.Keys) ProviderSources {
+    return .{
+        .keys = keys,
+        .plugins = runner.plugins,
+        .signin = runner.signin,
+        .sign_in = runner.signin != null,
+    };
 }
 
 /// `x-ymir/providers/signin`: starts or cancels the ChatGPT sign-in in the browser, or signs
@@ -6872,7 +6922,7 @@ fn provider_signin(runner: *Runner, arena: std.mem.Allocator, message: envelope.
     try runner.signin_sync(arena);
     try runner.reply(message.id, protocol.XProviderSigninResult{
         .url = url,
-        .list = try runner.providers_of(arena, keys),
+        .list = try providers_of(arena, runner.provider_sources(keys)),
     });
 }
 
@@ -6890,27 +6940,29 @@ fn reply_key_error(
     keys: *const provider_keys.Keys,
     err: provider_keys.SetError,
 ) !void {
+    return runner.reply_kind(id, .internal, try key_error_text(arena, keys, err));
+}
+
+fn key_error_text(
+    arena: std.mem.Allocator,
+    keys: *const provider_keys.Keys,
+    err: provider_keys.SetError,
+) error{OutOfMemory}![]const u8 {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.FileSystem => runner.reply_kind(
-            id,
-            .internal,
-            try std.fmt.allocPrint(arena, "cannot write {s}", .{keys.path}),
-        ),
-        error.LockTimeout => runner.reply_kind(id, .internal, "Could not lock env (timed out)"),
-        error.LockUnavailable => runner.reply_kind(
-            id,
-            .internal,
-            "Could not lock env (file error)",
-        ),
+        error.FileSystem => try std.fmt.allocPrint(arena, "cannot write {s}", .{keys.path}),
+        error.LockTimeout => "Could not lock env (timed out)",
+        error.LockUnavailable => "Could not lock env (file error)",
     };
 }
 
-fn providers_of(
-    runner: *Runner,
+/// The Providers list: the built-in providers, then each subscription account whose provider
+/// plugin is enabled.
+pub fn providers_of(
     arena: std.mem.Allocator,
-    keys: *const provider_keys.Keys,
+    sources: ProviderSources,
 ) error{OutOfMemory}!protocol.XProvidersResult {
+    const keys = sources.keys;
     const built_in = descriptor_module.BUILT_IN;
     const subscriptions = [_]struct { id: []const u8, name: []const u8 }{
         .{ .id = SUBSCRIPTION_PROVIDER, .name = "Claude Subscription" },
@@ -6926,18 +6978,18 @@ fn providers_of(
     );
     var count = built_in.len;
     for (subscriptions) |account| {
-        const strategy = runner.subscription_enabled(account.id) orelse continue;
+        const strategy = subscription_of(sources.plugins, account.id) orelse continue;
         listed[count] = provider_setting(
             keys,
             account.id,
             account.name,
             subscription_key(strategy),
-            runner.signin != null and strategy == .@"chatgpt-oauth",
+            sources.sign_in and strategy == .@"chatgpt-oauth",
         );
         count += 1;
     }
     var signin: protocol.XSignin = .{};
-    if (runner.signin) |own| {
+    if (sources.signin) |own| {
         const status = try own.status(arena);
         signin = .{
             .phase = switch (status.phase) {

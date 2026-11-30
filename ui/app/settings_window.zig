@@ -772,6 +772,10 @@ pub const Window = struct {
             try @import("settings_github.zig").draw(pulls, ctx);
             return null;
         }
+        // The host answers the Providers page with no session (`x-ymir/providers/list`).
+        if (page == .providers) {
+            return try @import("settings_providers.zig").draw(ctx, palette, status);
+        }
         if (!main_session) {
             const note = switch (page) {
                 // src/i18n/i18n.odin:2050

@@ -2229,6 +2229,55 @@ pub fn project_models(
     return model_info(arena, try models.model_rows(arena, .project));
 }
 
+/// A key change of `x-ymir/providers/key` made with no session.
+pub const ProviderKeyChange = struct {
+    provider: []const u8,
+    /// Null removes the key of ymir's env file.
+    key: ?[]const u8 = null,
+};
+
+/// `x-ymir/providers/list` (`change` null) and `x-ymir/providers/key` before a session: the
+/// list that a runner gives, read without a session. No sign-in runs here, so the list has no
+/// sign-in state. Null: no state folder, so no env file for keys.
+pub fn project_providers(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    options: ProjectModels,
+    change: ?ProviderKeyChange,
+) error{OutOfMemory}!?Runner.KeyOutcome {
+    if (options.state.len == 0) return null;
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    for (options.env) |entry| {
+        const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
+        if (std.process.Environ.Map.validateKeyForPut(key)) try env.put(key, value);
+    }
+    const env_file = try std.fs.path.join(arena, &.{ options.state, ENV_FILE });
+    var keys: provider_keys.Keys = try .init(arena, io, &env, env_file);
+    defer keys.deinit();
+    var service_http: plugin.service.HttpTransport = .init(arena, io);
+    defer service_http.deinit();
+    const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
+    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    var plugins: plugin.Host = try .init(arena, io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ options.state, plugin.Host.PLUGINS_FOLDER }),
+        .store_path = try std.fs.path.join(arena, &.{ options.state, plugin.consent.STORE_FILE }),
+        .root = options.root,
+        .built_in_providers = built_in,
+        .services = .{ .transport = service_http.transport(), .credentials = .of_environ(&env) },
+    });
+    defer plugins.deinit();
+    // A plugin folder that does not load lists the built-in providers only, as `model/list`.
+    var loaded: ?*plugin.Host = &plugins;
+    plugins.reload(arena, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => loaded = null,
+    };
+    const sources: Runner.ProviderSources = .{ .keys = &keys, .plugins = loaded, .sign_in = true };
+    const wanted = change orelse return .{ .list = try Runner.providers_of(arena, sources) };
+    return try Runner.provider_key_set(arena, sources, wanted.provider, wanted.key);
+}
+
 fn model_info(
     arena: std.mem.Allocator,
     rows: []const agent_module.Model,
