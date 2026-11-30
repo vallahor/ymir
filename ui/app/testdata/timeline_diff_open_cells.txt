@@ -45,11 +45,12 @@ rectangle 1,13 78x1 color=diff_add radius=none
 text 4,13 19x1 role=mono color=text "+fn third() void {}"
 rectangle 1,14 78x1 color=selection radius=none
 text 4,14 24x1 role=mono color=muted "Edited a.zig (2 changes)"
-text 1,15 1x1 role=ui color=danger "✗" icon=circle_x
+text 1,15 1x1 role=ui color=danger "✎" icon=square_pen
 text 3,15 6x1 role=ui color=muted "Edited"
 rectangle 10,15 6x1 color=raised radius=round
 text 10,15 1x1 role=ui color=muted "▯" icon=file
 text 11,15 5x1 role=ui color=text "b.zig"
+text 78,15 1x1 role=ui color=danger "×" icon=close
 text 1,16 1x1 role=ui color=muted "±" icon=file_diff
 text 3,16 5x1 role=bold color=text "c.zig"
 text 4,17 11x1 role=mono color=text "--- a/c.zig"
