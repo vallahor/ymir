@@ -245,7 +245,9 @@ local function result_text(content)
   local parts = {}
   if type(content) == "table" then
     for _, part in ipairs(content) do
-      if type(part) == "table" and type(part.text) == "string" then parts[#parts + 1] = part.text end
+      if type(part) == "table" and type(part.text) == "string" then
+        parts[#parts + 1] = part.text
+      end
     end
   end
   return table.concat(parts, "\n")
@@ -339,8 +341,8 @@ end
 
 local function print_session(file, t)
   print("session " .. file)
-  print(string.format("  messages %d, assistant turns %d (%d with tool calls), context tokens %d," ..
-    " output tokens %d", t.messages, t.turns, t.tool_turns, t.context, t.output))
+  print(string.format("  messages %d, assistant turns %d (%d with tool calls)," ..
+    " context tokens %d, output tokens %d", t.messages, t.turns, t.tool_turns, t.context, t.output))
   print_table(t)
   local seqs = {}
   for i, s in ipairs(t.sequences) do seqs[i] = s end

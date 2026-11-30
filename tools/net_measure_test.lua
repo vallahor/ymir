@@ -81,7 +81,8 @@ local function has(out, want)
 end
 
 local ok, why = pcall(function()
-  local made = proc.run({ "/usr/bin/sqlite3", db }, { stdin = table.concat(sql, "\n"), timeout = 30 })
+  local made = proc.run({ "/usr/bin/sqlite3", db },
+    { stdin = table.concat(sql, "\n"), timeout = 30 })
   assert(made.exit == 0, "sqlite3: " .. tostring(made.stderr))
 
   local r = proc.run({ bin, "script", script, db }, { timeout = 60 })
