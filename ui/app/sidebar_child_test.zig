@@ -578,6 +578,7 @@ test "worker tabs: the running roster adds tabs without taking focus or replacin
     try T.expectEqualStrings("work", s.app.worker_tab_id(s.app.active_worker_tab().?));
 }
 
+// reference: src/gui/app_sidebar.odin:1243-1252 (the hover card replaces the row tooltip).
 test "dismiss workers: a worker tooltip appears on hover but not through the menu" {
     var s = try Screen.init();
     defer s.deinit();

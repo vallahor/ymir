@@ -140,6 +140,8 @@ pub const table = [_]Method{
     entry("x-ymir/files/find", .view, .client, experimental, .runner),
     // The symbol finder of clients (`@path:symbol`): the definitions of a mention's files.
     entry("x-ymir/symbols/find", .view, .client, experimental, .runner),
+    // Whether paths name project files the read policy allows: the GUI's ref chips and links.
+    entry("x-ymir/fs/exists", .view, .client, experimental, .runner),
     // The project's languages and their grammars; the user's install of pinned grammars.
     entry("x-ymir/grammars/status", .view, .client, experimental, .runner),
     entry("x-ymir/grammars/install", .drive, .client, experimental, .runner),
@@ -220,7 +222,8 @@ comptime {
 // no reference test: session/export in reference API and host tests.
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 88), table.len);
+    // 89: x-ymir/fs/exists, the GUI's one read-only path check (user decision 2026-11-30).
+    try testing.expectEqual(@as(usize, 89), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -234,7 +237,13 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 61), advertised.len);
+    try testing.expectEqual(@as(usize, 62), advertised.len);
+    // The runner answers it: it holds the session's project root and read policy.
+    const exists = get(find("x-ymir/fs/exists").?);
+    try testing.expectEqual(Level.view, exists.level);
+    try testing.expect(exists.flags.experimental);
+    try testing.expect(!exists.flags.mutating);
+    try testing.expectEqual(Served.runner, exists.served);
     // Install, trust and enable change the user's consent: admin, answered by the host.
     try testing.expectEqual(Level.admin, get(find("x-ymir/plugin/set").?).level);
     try testing.expectEqual(Served.host, get(find("x-ymir/plugin/set").?).served);

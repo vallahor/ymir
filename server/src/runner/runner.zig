@@ -3731,6 +3731,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/backlog/clear" => runner.backlog_clear(arena, message),
         .@"x-ymir/files/find" => runner.files_find(arena, message),
         .@"fs/read" => runner.fs_read(arena, message),
+        .@"x-ymir/fs/exists" => runner.fs_exists(arena, message),
         .@"x-ymir/symbols/find" => runner.symbols_find(arena, message),
         .@"x-ymir/grammars/status" => runner.grammars_status(arena, message),
         .@"x-ymir/grammars/install" => runner.grammars_install(arena, message),
@@ -4901,6 +4902,53 @@ fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message)
         result.base64 = encoder.encode(try arena.alloc(u8, encoder.calcSize(bytes.len)), bytes);
     }
     try runner.reply(id, result);
+}
+
+/// `x-ymir/fs/exists`: the paths of one request at most.
+const FS_EXISTS_PATHS_MAX = 256;
+
+/// `x-ymir/fs/exists`: for each path (relative to the project root or absolute) whether it
+/// names a regular file inside the root that the read policy allows, with its absolute path.
+/// A path outside the root, through a link or denied answers `exists: false` and no `abs`:
+/// the reply tells nothing about it. The policy is asked before the file is looked up.
+fn fs_exists(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+) FsReadError!void {
+    const params = try runner.params_of(protocol.XFsExistsParams, arena, message) orelse return;
+    const id = message.id;
+    if (params.paths.len > FS_EXISTS_PATHS_MAX)
+        return runner.reply_path(id, "paths", "paths: at most 256");
+    const root = runner.file_root orelse
+        return runner.reply_kind(id, .forbidden, "Project folder unavailable");
+    const answers = try arena.alloc(protocol.XFsExistsAnswer, params.paths.len);
+    for (params.paths, answers) |path, *answer| {
+        answer.* = .{ .path = path, .exists = false };
+        const relative = project_relative(runner.root, path) orelse continue;
+        confine.check_text(relative) catch continue;
+        const abs = try std.fs.path.resolveAlloc(arena, &.{ runner.root, relative });
+        if (!try runner.policy.allows_read(arena, abs)) continue;
+        const kind = confine.kind_of(runner.io, root, relative) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        if (kind != .file) continue;
+        answer.exists = true;
+        answer.abs = abs;
+    }
+    try runner.reply(id, protocol.XFsExistsResult{ .paths = answers });
+}
+
+/// `path` relative to `root`: as it is when relative, the rest after `root` when absolute;
+/// null for an absolute path outside `root`.
+fn project_relative(root: []const u8, path: []const u8) ?[]const u8 {
+    if (!std.fs.path.isAbsolute(path)) return path;
+    if (!std.mem.startsWith(u8, path, root)) return null;
+    const rest = path[root.len..];
+    if (rest.len == 0) return rest;
+    if (!std.fs.path.isSep(rest[0])) return null;
+    return rest[1..];
 }
 
 /// `x-ymir/files/find`: the project's files for a client's file finder, best first. The

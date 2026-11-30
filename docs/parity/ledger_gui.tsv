@@ -336,21 +336,21 @@ src/gui/app_ask.odin:773	ask_preview_md	Format code, diff, command, image or tex
 src/gui/app_ask.odin:789	ask_why_text	Combine the reason for the question and the recommendation	ask_recommended	ui/app/ask_card.zig:513	done	G4	-
 src/gui/app_ask.odin:800	ask_filter_field	Draw and edit the current option filter	ask_filter	-	missing	G4	-
 src/gui/app_ask.odin:812	ask_number_row	Draw the number stepper, bounds and unit	-	ui/app/ask_card.zig:310	done	G4	-
-src/gui/app_ask_refs.odin:43	ask_refs_reset	Clear cached quotes, file snippets and related hits for the dialog	-	-	missing	G4	-
-src/gui/app_ask_refs.odin:57	ask_related_clear	Clear related hits when the question changes	-	-	missing	G4	-
-src/gui/app_ask_refs.odin:63	ask_quote	Find and cache a quoted message or tool output	-	-	missing	G4	-
-src/gui/app_ask_refs.odin:74	ask_goto	Scroll to a source row and pulse the quoted range	-	-	missing	G4	-
-src/gui/app_ask_refs.odin:84	ask_who	Name the quoted author or tool and show its time	ask_ref_agent, ask_ref_you	-	missing	G4	-
-src/gui/app_ask_refs.odin:104	ask_chip_of	Build quote, file and image chips with availability and tooltip text	ask_ref_go, ask_ref_missing, ask_ref_open, img_unreadable	-	missing	G4	-
-src/gui/app_ask_refs.odin:140	ask_chip_w	Measure and cap a reference chip's width	-	-	missing	G4	-
-src/gui/app_ask_refs.odin:147	ask_chip_draw	Draw and activate a reference chip within the clip	-	-	missing	G4	-
-src/gui/app_ask_refs.odin:168	ask_ref_text	Read and cache lines near a referenced file position	-	-	missing	G4	-
-src/gui/app_ask_refs.odin:194	ask_ref_go	Open a quote, file diff or image panel from a chip	-	-	missing	G4	-
-src/gui/app_ask_refs.odin:208	ask_refs_flow	Wrap question chips and the Related control into rows	ask_related, ask_related_tip	-	missing	G4	-
-src/gui/app_ask_refs.odin:255	ask_related_run	Search the session for text related to the question	-	-	missing	G4	-
-src/gui/app_ask_refs.odin:273	ask_related_list	Show related hits or the empty state and let the user jump to a hit	ask_related_none	-	missing	G4	-
-src/gui/app_ask_refs.odin:311	ask_opt_refs_w	Measure the space for an option's reference chips	-	-	missing	G4	-
-src/gui/app_ask_refs.odin:319	ask_opt_refs_draw	Draw option reference chips on the right of the first line	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:43	ask_refs_reset	Clear cached quotes, file snippets and related hits for the dialog	-	ui/app/ask_card.zig:AskCard.deinit	done	S9	the card arena holds quotes and hits; deinit frees them
+src/gui/app_ask_refs.odin:57	ask_related_clear	Clear related hits when the question changes	-	ui/app/ask_card.zig:AskCard.related_run	done	S9	related_for keys the hits by question
+src/gui/app_ask_refs.odin:63	ask_quote	Find and cache a quoted message or tool output	-	ui/app/ask_card.zig:AskCard.quote_hit; ui/app/ask_refs.zig:quote_find	done	S9	fold: ASCII lower-case; past ASCII only punctuation blocks are gaps
+src/gui/app_ask_refs.odin:74	ask_goto	Scroll to a source row and pulse the quoted range	-	-	missing	S9	no scroll-to-row and pulse in timeline_view (G0b owns it); a quote chip click does nothing
+src/gui/app_ask_refs.odin:84	ask_who	Name the quoted author or tool and show its time	ask_ref_agent, ask_ref_you	ui/app/ask_card.zig:who_text	partial	S9	time is the chat's UTC clock (timeline_view.message_time), not local
+src/gui/app_ask_refs.odin:104	ask_chip_of	Build quote, file and image chips with availability and tooltip text	ask_ref_go, ask_ref_missing, ask_ref_open, img_unreadable	ui/app/ask_card.zig:AskCard.chip_of, chip_texts	partial	S9	file tip has no excerpt lines (ask_ref_text); exists from x-ymir/fs/exists
+src/gui/app_ask_refs.odin:140	ask_chip_w	Measure and cap a reference chip's width	-	ui/app/ask_card.zig:chip_width_of, chip_width_max	done	S9	-
+src/gui/app_ask_refs.odin:147	ask_chip_draw	Draw and activate a reference chip within the clip	-	ui/app/ask_card.zig:draw_chip	partial	S9	no image icon in the set: paperclip; no hover fill
+src/gui/app_ask_refs.odin:168	ask_ref_text	Read and cache lines near a referenced file position	-	-	missing	S9	needs a file read over the wire for the excerpt
+src/gui/app_ask_refs.odin:194	ask_ref_go	Open a quote, file diff or image panel from a chip	-	ui/app/app.zig:draw_popup (sources.open -> open_source)	partial	S9	file and image open in the files view; quote: see ask_goto
+src/gui/app_ask_refs.odin:208	ask_refs_flow	Wrap question chips and the Related control into rows	ask_related, ask_related_tip	ui/app/ask_card.zig:AskCard.draw_refs	done	S9	-
+src/gui/app_ask_refs.odin:255	ask_related_run	Search the session for text related to the question	-	ui/app/ask_card.zig:AskCard.related_run; ui/app/ask_refs.zig:terms, related	done	S9	-
+src/gui/app_ask_refs.odin:273	ask_related_list	Show related hits or the empty state and let the user jump to a hit	ask_related_none	ui/app/ask_card.zig:AskCard.draw_related	partial	S9	a hit click does nothing (see ask_goto); no tooltip for a cut snippet
+src/gui/app_ask_refs.odin:311	ask_opt_refs_w	Measure the space for an option's reference chips	-	ui/app/ask_card.zig:chip_width_max	done	S9	-
+src/gui/app_ask_refs.odin:319	ask_opt_refs_draw	Draw option reference chips on the right of the first line	-	ui/app/ask_card.zig:AskCard.draw_option	done	S9	chips before the Recommended badge
 src/gui/app_dialogs.odin:50	dialog_state_destroy	Free reference-owned dialog and ask buffers	-	-	out	G4	Local memory lifetime; reset has a separate row.
 src/gui/app_dialogs.odin:58	dialog_reply	Send a value, confirmation or cancellation for the active request	-	ui/app/link.zig:645; ui/app/card.zig:370	done	G4	-
 src/gui/app_dialogs.odin:75	dialogs_cancel_all	Cancel all pending dialogs on a session or project change	-	-	missing	G4	Server close can cancel an ask, but switching the view is not that close.
