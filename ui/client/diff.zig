@@ -387,6 +387,14 @@ fn range_start(range: []const u8, side: u8) ?u64 {
     return @as(u64, first) + @intFromBool(std.mem.eql(u8, range[end..], ",0"));
 }
 
+pub const LineCounts = struct { add: u32, del: u32 };
+
+/// The added and the removed lines of a unified patch, as `recorded_turn_files` counts them.
+pub fn patch_counts(text: []const u8) LineCounts {
+    const stats = patch_stats(text);
+    return .{ .add = stats.add, .del = stats.del };
+}
+
 const PatchStats = struct { line: u64 = std.math.maxInt(u64), add: u32 = 0, del: u32 = 0 };
 
 fn patch_stats(text: []const u8) PatchStats {

@@ -41,7 +41,8 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const Images = @import("Images.zig");
-const DiffView = @import("diff_view.zig").DiffView;
+const diff_view = @import("diff_view.zig");
+const DiffView = diff_view.DiffView;
 const Spacing = @import("spacing.zig");
 const find_file = @import("timeline_find.zig");
 const Marks = find_file.Marks;
@@ -2924,7 +2925,14 @@ fn draw_line(
             if (row.detail == .tool) {
                 const verb = row.detail.tool.verb;
                 const active = row.state == .running or row.state == .pending;
-                const caption = switch (verb) {
+                // A failed change says so: "Edited x" with an X reads as done.
+                const caption = if (failed) switch (verb) {
+                    .read => "Failed to read",
+                    .edit => "Failed to edit",
+                    .write => "Failed to write",
+                    else => null,
+                } else null;
+                const verb_caption = caption orelse switch (verb) {
                     .read => if (active) "Reading" else "Read",
                     .list, .shell_list => if (active) "Listing" else "Listed",
                     .bash => if (active) "Running" else "Ran",
@@ -2937,8 +2945,14 @@ fn draw_line(
                     ymui.anim_step(ctx, @src())
                 else
                     null;
-                try shimmer_label(ctx, caption, step);
+                try shimmer_label(ctx, verb_caption, step);
                 const file = verb == .read or verb == .edit or verb == .write;
+                const changed: ymir_client.diff.LineCounts = if (!failed and
+                    (verb == .edit or verb == .write))
+                    ymir_client.diff.patch_counts(row.patch)
+                else
+                    .{ .add = 0, .del = 0 };
+                const has_counts = changed.add + changed.del > 0;
                 const subject = first_line(row.subject);
                 // The title is the input's first line: a closed row counts the others.
                 const hidden = if (view.open.isSet(row.index))
@@ -2946,7 +2960,7 @@ fn draw_line(
                 else
                     std.mem.count(u8, input_of(row), "\n");
                 // The marks at the right: an X for a failed call, then the hidden lines.
-                const marks_right = hidden > 0 or failed;
+                const marks_right = hidden > 0 or failed or has_counts;
                 if (subject.len > 0) {
                     // A file chip keeps its size: a spacer takes the room after it.
                     const grow = marks_right and !file;
@@ -2984,6 +2998,10 @@ fn draw_line(
                         .color = .faint_text,
                         .wrap = .none,
                     });
+                }
+                if (has_counts) {
+                    const gap = if (ctx.metrics.unit == .pixel) 6 * rich_scale(ctx) else 1;
+                    try diff_view.counts(ctx, changed.add, changed.del, gap);
                 }
             } else {
                 _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });

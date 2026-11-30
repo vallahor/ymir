@@ -557,13 +557,13 @@ src/gui/app_tools.odin:249	tool_icon_color	Color the tool icon by state and hove
 src/gui/app_tools.odin:270	tool_row_icon	Choose the icon for a tool row or shell command	-	ui/app/timeline_view.zig:2634	partial	G7	No command-purpose icon set.
 src/gui/app_tools.odin:280	cmd_icon	Classify a command by program and subcommand to choose its icon	-	-	missing	G7	-
 src/gui/app_tools.odin:329	bash_kind	Recognize simple shell read, search, and list commands	-	ui/client/timeline.zig:547	partial	G7	The wire timeline has a shell-list verb, not the full classification.
-src/gui/app_tools.odin:359	tool_verb	Show a verb that matches the tool and its state	-	ui/app/timeline_view.zig:2660	partial	G7	No distinct failed verbs and fewer tool cases.
+src/gui/app_tools.odin:359	tool_verb	Show a verb that matches the tool and its state	-	ui/app/timeline_view.zig:2928	partial	G0	Failed to edit/write/read done; fewer tool cases.
 src/gui/app_tools.odin:412	is_delegate_ref	Recognize tool rows that refer to a delegated run	-	-	missing	G7	-
 src/gui/app_tools.odin:417	worker_name	Name a worker in a tool row	-	ui/app/app.zig:298	partial	G7	Zig labels worker views but does not format the agent and task for this row.
 src/gui/app_tools.odin:422	tool_as	Present a simple shell action as a read, search, or list	-	ui/client/timeline.zig:547; ui/app/timeline_view.zig:2661	partial	G7	Covers shell-list captions, not all categories.
-src/gui/app_tools.odin:437	tool_counts	Count changed lines for the patch of a successful edit	-	-	missing	G7	-
+src/gui/app_tools.odin:437	tool_counts	Count changed lines for the patch of a successful edit	-	ui/client/diff.zig:LineCounts patch_counts	done	G0	-
 src/gui/app_tools.odin:445	tool_worker_link	Resolve a clickable worker from a tool row	-	-	missing	G7	-
-src/gui/app_tools.odin:457	tool_header	Draw the tool header with action, target, and state	tool_count_tip, tool_more_lines, worker_open_tip	ui/app/timeline_view.zig:2634	partial	G7	No elapsed clock, patch totals, or worker link in the header.
+src/gui/app_tools.odin:457	tool_header	Draw the tool header with action, target, and state	tool_count_tip, tool_more_lines, worker_open_tip	ui/app/timeline_view.zig:2902	partial	G0	Patch +N -M done; no tool_count_tip tooltip, elapsed clock or worker link.
 src/gui/app_tools.odin:603	tool_clock	Show the live or completed tool duration	-	-	missing	G7	-
 src/gui/app_tools.odin:621	tool_silent	Flag a live tool that has stopped producing output	tool_silent, tool_silent_all	-	missing	G7	-
 src/gui/app_tools.odin:631	quiet_since_start	Check whether a running tool has been quiet since it started	-	-	missing	G7	-
