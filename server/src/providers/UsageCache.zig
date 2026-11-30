@@ -52,10 +52,16 @@ pub const Reader = struct {
 };
 
 pub const State = enum { unavailable, fresh, stale };
+/// Why the last read failed: the provider held the reads (a retry-after answer, as a 429 or a
+/// 5xx), or no answer came. `none` after a good read.
+pub const Failure = enum { none, limited, no_answer };
 pub const View = struct {
     authorized: bool = false,
     state: State = .unavailable,
     snapshot: ?Snapshot = null,
+    failure: Failure = .none,
+    /// The time left before the next read may go out; 0: none is held.
+    retry_in_ms: u32 = 0,
 };
 
 const Flight = struct { serial: u64, deadline_ns: u64 };
@@ -67,6 +73,7 @@ const Entry = struct {
     retry_at_ns: u64 = 0,
     backoff_ms: u32 = BACKOFF_MS_MIN,
     flight: ?Flight = null,
+    failure: Failure = .none,
 };
 
 entry: ?Entry,
@@ -111,8 +118,10 @@ fn finish(cache: *UsageCache, flight: Flight, now_ns: u64, result: Outcome) void
             entry.fresh_until_ns = after_ms(now_ns, TTL_MS);
             entry.retry_at_ns = 0;
             entry.backoff_ms = BACKOFF_MS_MIN;
+            entry.failure = .none;
         },
         .failed => |retry_after_ms| {
+            entry.failure = if (retry_after_ms > 0) .limited else .no_answer;
             const delay_ms = @min(BACKOFF_MS_MAX, @max(entry.backoff_ms, retry_after_ms));
             entry.retry_at_ns = after_ms(now_ns, delay_ms);
             entry.backoff_ms = @min(BACKOFF_MS_MAX, entry.backoff_ms * 2);
@@ -127,11 +136,19 @@ fn after_ms(now_ns: u64, delay_ms: u32) u64 {
 
 fn view(cache: *const UsageCache, now_ns: u64) View {
     const entry = if (cache.entry) |*entry| entry else return .{};
-    const snapshot = entry.last_good orelse return .{ .authorized = true };
+    const held_ns = if (now_ns < entry.retry_at_ns) entry.retry_at_ns - now_ns else 0;
+    const retry_in_ms = std.math.cast(u32, held_ns / std.time.ns_per_ms) orelse BACKOFF_MS_MAX;
+    const snapshot = entry.last_good orelse return .{
+        .authorized = true,
+        .failure = entry.failure,
+        .retry_in_ms = retry_in_ms,
+    };
     return .{
         .authorized = true,
         .state = if (now_ns < entry.fresh_until_ns) .fresh else .stale,
         .snapshot = snapshot,
+        .failure = entry.failure,
+        .retry_in_ms = retry_in_ms,
     };
 }
 
@@ -325,4 +342,32 @@ test "provider usage: isolate provider, credential and plugin generations" {
     try testing.expect(!disabled.authorized);
     try testing.expectEqual(null, disabled.snapshot);
     try testing.expectEqual(8, fake.calls);
+}
+
+test "provider usage: a failed read says why, and how long its hold lasts" {
+    // reference: src/gui/app_usage.odin:245-257 (a 429 or 5xx holds the reads; no answer is a
+    // failure) and 514-524 (the popover's note gives the hold's time left).
+    var cache: UsageCache = .empty;
+    var fake: FakeReader = .{};
+    const good = fake.pull_fake(&cache);
+    try testing.expectEqual(Failure.none, good.failure);
+    try testing.expectEqual(0, good.retry_in_ms);
+    fake.clock.advance_ns(TTL_MS * std.time.ns_per_ms);
+    fake.result = .{ .retry_after_ms = 5_000 };
+    const limited = fake.pull_fake(&cache);
+    try testing.expectEqual(State.stale, limited.state);
+    try testing.expectEqual(Failure.limited, limited.failure);
+    try testing.expectEqual(5_000, limited.retry_in_ms);
+    fake.clock.advance_ns(2_000 * std.time.ns_per_ms);
+    try testing.expectEqual(3_000, fake.pull_fake(&cache).retry_in_ms);
+    fake.clock.advance_ns(3_000 * std.time.ns_per_ms);
+    fake.result = error.Unavailable;
+    const silent = fake.pull_fake(&cache);
+    try testing.expectEqual(Failure.no_answer, silent.failure);
+    try testing.expectEqual(2_000, silent.retry_in_ms);
+    fake.clock.advance_ns(2_000 * std.time.ns_per_ms);
+    fake.result = FakeReader.good;
+    const again = fake.pull_fake(&cache);
+    try testing.expectEqual(State.fresh, again.state);
+    try testing.expectEqual(Failure.none, again.failure);
 }

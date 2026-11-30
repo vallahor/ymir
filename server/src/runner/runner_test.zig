@@ -4390,8 +4390,18 @@ test "plugin provider usage: 429 keeps the last good snapshot and delays the nex
     try testing.expectEqual(0, count(stale, "private-rate-limit"));
     try testing.expectEqual(1, fake.mapped);
     try testing.expectEqual(2, http.sends);
+    // The hold and its time left (reference: src/gui/app_usage.odin:245-257, 514-524).
+    try testing.expectEqual(1, count(stale, "\"failure\":\"limited\",\"retry_in_ms\":5000}"));
     fixture.advance(4_999);
-    try testing.expectEqualStrings(stale, try fixture.pull(&runner));
+    const held = try std.mem.replaceOwned(
+        u8,
+        testing.allocator,
+        stale,
+        "\"retry_in_ms\":5000}",
+        "\"retry_in_ms\":1}",
+    );
+    defer testing.allocator.free(held);
+    try testing.expectEqualStrings(held, try fixture.pull(&runner));
     try testing.expectEqual(2, http.sends);
     fixture.advance(1);
     http.response = .{ .status = 200, .body = "{\"value\":0}" };
