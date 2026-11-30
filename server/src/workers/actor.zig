@@ -31,6 +31,12 @@ login_at_ms: i64 = 0,
 pub const RUNS_MAX: u32 = 4096;
 /// The most effects one message makes.
 pub const EFFECTS_MAX: u32 = 512;
+/// A running run whose runner says nothing this long is stalled while no tool runs; one that
+/// never said a word since its start fails.
+pub const STALL_MS: i64 = 10 * 60 * 1000;
+const STALL_MIN = @divExact(STALL_MS, std.time.ms_per_min);
+const NEVER_ANSWERED = std.fmt.comptimePrint("the agent never answered its prompt in {d} min " ++
+    "(hung before its turn: an expired login, a request that never returns?)", .{STALL_MIN});
 /// The deepest parent chain walked (session lookup, cancel of a tree).
 pub const DEPTH_MAX: u32 = 32;
 /// The parent prefix of a run that a session started.
@@ -171,8 +177,8 @@ pub const Msg = union(enum) {
     told: struct { run: u32 },
     /// The time passed: timers and wait timeouts end.
     tick,
-    /// A new tool snapshot arrived.
-    activity: u32,
+    /// A new tool snapshot arrived; `tool`: it names a tool in flight.
+    activity: struct { run: u32, tool: bool },
     /// A check of the run's tree ended (cleanup.zig). `from`: the cleanup state as the
     /// check began; a run that changed since then keeps its new state.
     cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8 },
@@ -220,6 +226,8 @@ pub const Effect = union(enum) {
     /// with its last text (its end notice follows after the nudged turn).
     nudge_notice: u32,
     idle_notice: struct { run: u32, minutes: i64 },
+    /// The run said nothing for `STALL_MS` while no tool ran: tell its parent once.
+    stall_notice: u32,
     /// Publish a usage event with the run's and its tree's totals (and its last call).
     usage: struct { run: u32, point: UsagePoint },
     /// Tell the parent the run drifts past twice a focus limit; `text` is the message's.
@@ -238,6 +246,10 @@ pub const Entry = struct {
     tick_ms: i64 = 0,
     activity_ms: ?i64 = null,
     idle_notice_sent: bool = false,
+    /// Its runner wrote a line since its start.
+    spoke: bool = false,
+    /// Its last tool snapshot names a tool: a silence is that tool's work, not a stall.
+    tool_running: bool = false,
     child_history: enum { unknown, none, some } = .unknown,
     /// The last model call the runner reported.
     last_call: run_module.Usage = .{},
@@ -399,6 +411,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             try actor.end(f.run, .failed, .start, f.@"error", now_ms, out);
         },
         .drift => |d| {
+            try actor.heard(d.run, now_ms, out);
             const run = actor.get(d.run);
             if (run.drift == d.signal and run.drift_level == d.level) return;
             run.drift = d.signal;
@@ -569,18 +582,57 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             try run.set(actor.gpa, "cleanup_why", why);
             try out.add(.{ .persist = d.run });
         },
-        .activity => |index| {
-            actor.mark_activity(index, now_ms);
+        .activity => |a| {
+            actor.mark_activity(a.run, now_ms);
+            const entry = &actor.entries.items[a.run];
+            if (entry.run.state == .running) entry.tool_running = a.tool;
+            try actor.heard(a.run, now_ms, out);
             return;
         },
         .usage => |u| {
             actor.mark_activity(u.run, now_ms);
+            try actor.heard(u.run, now_ms, out);
             try actor.add_call(u.run, u.call, out);
         },
         .limit => |l| try actor.limit(l.run, l.act, l.reason, now_ms, out),
     }
     try actor.fill_slots(now_ms, out);
-    if (msg == .tick) try actor.idle_alarms(now_ms, out);
+    if (msg == .tick) {
+        try actor.stalls(now_ms, out);
+        try actor.idle_alarms(now_ms, out);
+    }
+}
+
+/// A line of the run's runner: the run is heard, and its stall ends.
+fn heard(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!void {
+    const entry = &actor.entries.items[index];
+    if (entry.run.state != .running) return;
+    entry.run.heard_ms = now_ms;
+    entry.spoke = true;
+    if (!entry.run.stalled) return;
+    entry.run.stalled = false;
+    try out.add(.{ .persist = index });
+}
+
+/// A running run that never said a word for `STALL_MS` since its start hung before its turn:
+/// it fails and its runner ends. One that went quiet later, while no tool runs, is stalled
+/// and its parent is told once.
+fn stalls(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
+    for (actor.entries.items, 0..) |*entry, i| {
+        // A due check can wait for the next tick.
+        if (out.len == EFFECTS_MAX) return;
+        const index: u32 = @intCast(i);
+        const run = &entry.run;
+        if (run.state != .running) continue;
+        if (!entry.spoke and now_ms - run.started_ms > STALL_MS) {
+            try out.add(.{ .kill = index });
+            try actor.end(index, .failed, .other, NEVER_ANSWERED, now_ms, out);
+        } else if (!run.stalled and !entry.tool_running and now_ms - run.heard_ms > STALL_MS) {
+            run.stalled = true;
+            try out.add(.{ .persist = index });
+            try out.add(.{ .stall_notice = index });
+        }
+    }
 }
 
 fn mark_activity(actor: *Actor, index: u32, now_ms: i64) void {
@@ -1153,6 +1205,10 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         run.drift = .none;
         run.drift_level = 0;
         run.started_ms = now_ms;
+        run.heard_ms = now_ms;
+        run.stalled = false;
+        entry.spoke = false;
+        entry.tool_running = false;
         // Sleep and time in the queue do not count toward the new process's idle period.
         entry.activity_ms = null;
         entry.idle_notice_sent = false;
@@ -1701,4 +1757,77 @@ test "workers actor: usage adds to the run and its tree; a limit stops or holds 
     // A decision on an ended run changes nothing.
     try f.send(.{ .limit = .{ .run = c, .act = .hold, .reason = "late" } });
     try testing.expectEqual(State.cancelled, f.state(c));
+}
+
+// reference: src/worker_host/actor_test.odin:262
+test "workers actor: a silent agent fails; one that went quiet is stalled and told once" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try f.admit("yw_silent", "sup:s1", .{});
+    const started = f.actor.get(w).started_ms;
+    f.now_ms = started + STALL_MS - 1;
+    try f.send(.tick);
+    try testing.expectEqual(State.running, f.state(w)); // not yet
+    f.now_ms = started + STALL_MS + 1;
+    try f.send(.tick);
+    try testing.expectEqual(State.failed, f.state(w));
+    try testing.expect(std.mem.find(u8, f.actor.get(w).@"error", "never answered") != null);
+    try testing.expect(f.has(.{ .kill = w }));
+
+    const q = try f.admit("yw_quiet", "sup:s1", .{});
+    const heard_at = f.actor.get(q).started_ms + 1000;
+    f.now_ms = heard_at;
+    try f.send(.{ .activity = .{ .run = q, .tool = false } });
+    var told: u32 = 0;
+    for ([_]i64{ heard_at + STALL_MS + 1, heard_at + STALL_MS + 60_000 }) |at| {
+        f.now_ms = at;
+        try f.send(.tick);
+        if (f.has(.{ .stall_notice = q })) told += 1;
+    }
+    try testing.expectEqual(State.running, f.state(q));
+    try testing.expect(f.actor.get(q).stalled);
+    try testing.expectEqual(1, told);
+}
+
+// reference: src/worker_host/actor_test.odin:370
+test "workers actor: a long tool is not a stall; silence after its end is" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try f.admit("yw_tool", "sup:s1", .{});
+    f.now_ms = 2000;
+    try f.send(.{ .activity = .{ .run = w, .tool = true } });
+    var told: u32 = 0;
+    for ([_]i64{ 2000 + STALL_MS + 1, 2000 + 3 * STALL_MS }) |at| {
+        f.now_ms = at;
+        try f.send(.tick);
+        if (f.has(.{ .stall_notice = w })) told += 1;
+    }
+    try testing.expectEqual(0, told);
+    try testing.expect(!f.actor.get(w).stalled);
+    try testing.expectEqual(State.running, f.state(w));
+    f.now_ms = 2000 + 3 * STALL_MS;
+    try f.send(.{ .activity = .{ .run = w, .tool = false } });
+    f.now_ms = 2000 + 4 * STALL_MS + 1;
+    try f.send(.tick);
+    try testing.expect(f.actor.get(w).stalled); // silence after the tool's end is a stall
+}
+
+// reference: src/worker_host/actor_test.odin:237
+test "workers actor: a quiet run is stalled; its next line clears it" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try f.admit("yw_ctl", "sup:s1", .{});
+    const started = f.actor.get(w).started_ms;
+    f.now_ms = started + 20;
+    try f.send(.{ .activity = .{ .run = w, .tool = false } });
+    f.now_ms = started + STALL_MS + 30;
+    try f.send(.tick);
+    try testing.expect(f.actor.get(w).stalled);
+    f.now_ms = started + STALL_MS + 40;
+    try f.send(.{ .usage = .{ .run = w, .call = .{ .calls = 1 } } });
+    try testing.expect(f.has(.{ .persist = w }));
+    try f.send(.tick);
+    try testing.expect(!f.actor.get(w).stalled);
+    try testing.expectEqual(State.running, f.state(w));
+    try testing.expectEqualStrings("", f.actor.get(w).@"error");
 }

@@ -771,6 +771,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
         },
         .nudge_notice => |index| try scheduler.tell_nudge(index),
         .idle_notice => |idle| try scheduler.tell_idle(idle.run, idle.minutes),
+        .stall_notice => |index| try scheduler.tell_stall(index),
         .usage => |u| try scheduler.usage(u.run, u.point),
         .drift_notice => |d| try scheduler.tell_drift(d.run, d.text),
     }
@@ -1161,6 +1162,28 @@ fn tell_drift(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
         "twice): {s} Read its activity (worker activity id={s}), then steer it back to one " ++
         "concrete deliverable and check, or one bounded finding for read-only work. Do not " ++
         "force edits or cancel solely on this heuristic.", .{ run.id, run.drift, text, run.id });
+    defer gpa.free(notice);
+    _ = try db_module.mail_send(scheduler.db, .{
+        .event_kind = .urgent,
+        .priority = .interrupt,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = run.parent,
+        .text = notice,
+        .urgent = true,
+    }, scheduler.clock.wall_ms());
+    if (scheduler.options.ring) |r| r.ring(run.parent);
+}
+
+/// Tells the parent of `index` that it said nothing for `STALL_MS` while no tool ran, as
+/// urgent mail from `ymir`, and rings it.
+fn tell_stall(scheduler: *Scheduler, index: u32) Error!void {
+    const gpa = scheduler.gpa;
+    const run = scheduler.actor.get(index);
+    const notice = try gpa.print("[ymir] worker {s} has said nothing for {d} min while no " ++
+        "tool runs (stalled): check on it (worker status), steer or cancel it.", .{
+        run.id,
+        @divExact(Actor.STALL_MS, std.time.ms_per_min),
+    });
     defer gpa.free(notice);
     _ = try db_module.mail_send(scheduler.db, .{
         .event_kind = .urgent,
@@ -1657,13 +1680,16 @@ test "workers scheduler idle alarm: waits for the threshold and no running child
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
-    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const parent = try s.start(try new_run("yw_p", "sup:s1", false));
+    // It waits in a tool: a long silence is no stall.
+    try s.send(.{ .activity = .{ .run = parent, .tool = true } });
     const twenty_minutes = 20 * 60 * 1000;
     rig.fake_clock.wall += twenty_minutes;
     try s.send(.tick);
     try expect_idle_mail(rig.t.db, null); // No child yet.
 
     const child = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .activity = .{ .run = child, .tool = true } });
     try testing.expectEqual(.running, s.actor.get(child).state);
     rig.fake_clock.wall += twenty_minutes;
     try s.send(.tick);
@@ -1683,7 +1709,8 @@ test "workers scheduler idle alarm: fires at 20 minutes" {
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
-    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const parent = try s.start(try new_run("yw_p", "sup:s1", false));
+    try s.send(.{ .activity = .{ .run = parent, .tool = true } });
     const child = try s.start(try new_run("yw_c", "yw_p", false));
     try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
     rig.fake_clock.wall += 20 * 60 * 1000 - 1;
@@ -1701,6 +1728,7 @@ test "workers scheduler idle alarm: activity starts a new period" {
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
     const parent = try s.start(try new_run("yw_p", "sup:s1", false));
+    try s.send(.{ .activity = .{ .run = parent, .tool = true } });
     const child = try s.start(try new_run("yw_c", "yw_p", false));
     try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
     const twenty_minutes = 20 * 60 * 1000;
@@ -1709,7 +1737,7 @@ test "workers scheduler idle alarm: activity starts a new period" {
     try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
 
     rig.fake_clock.wall += twenty_minutes;
-    try s.send(.{ .activity = parent });
+    try s.send(.{ .activity = .{ .run = parent, .tool = true } });
     try s.send(.tick);
     try expect_idle_mail(rig.t.db, null); // The old timer must not fire.
     rig.fake_clock.wall += twenty_minutes - 1;
@@ -1730,7 +1758,7 @@ test "workers scheduler idle alarm: a timer wake starts a new period" {
     const child = try s.start(try new_run("yw_c", "yw_p", false));
     try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
     const twenty_minutes = 20 * 60 * 1000;
-    try s.send(.{ .activity = parent });
+    try s.send(.{ .activity = .{ .run = parent, .tool = true } });
     try s.send(.{ .turn_ended = .{
         .run = parent,
         .end = .{ .wait = .{ .kind = .timer, .until_ms = rig.fake_clock.wall + twenty_minutes } },
@@ -1741,6 +1769,7 @@ test "workers scheduler idle alarm: a timer wake starts a new period" {
     try testing.expectEqual(.running, s.actor.get(parent).state);
     try testing.expectEqual(3, rig.runners.spawned.items.len);
     try testing.expectEqualStrings("yw_p", rig.runners.spawned.items[2]);
+    try s.send(.{ .activity = .{ .run = parent, .tool = true } });
     try expect_idle_mail(rig.t.db, null);
 
     rig.fake_clock.wall += twenty_minutes - 1;
@@ -1758,7 +1787,8 @@ test "workers scheduler idle alarm: zero disables it" {
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
     s.actor.config.idle_alarm_min = 0;
-    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const parent = try s.start(try new_run("yw_p", "sup:s1", false));
+    try s.send(.{ .activity = .{ .run = parent, .tool = true } });
     const child = try s.start(try new_run("yw_c", "yw_p", false));
     try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
     rig.fake_clock.wall += 20 * 60 * 1000;
@@ -1768,6 +1798,26 @@ test "workers scheduler idle alarm: zero disables it" {
     s.actor.config.idle_alarm_min = 20;
     try s.send(.tick);
     try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+}
+
+// reference: src/worker_host/actor.odin:362 (the text), src/worker_host/scheduler.odin:1039
+// (urgent mail from ymir to the parent); src/worker_host/actor_test.odin:288 checks "said nothing".
+test "workers scheduler: a stalled run's parent gets one urgent mail" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const run = try s.start(try new_run("yw_q", "sup:s1", false));
+    try s.send(.{ .activity = .{ .run = run, .tool = false } });
+    rig.fake_clock.wall += Actor.STALL_MS + 1;
+    try s.send(.tick);
+    try s.send(.tick);
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expect(mails[0].urgent);
+    try testing.expectEqualStrings("[ymir] worker yw_q has said nothing for 10 min while no " ++
+        "tool runs (stalled): check on it (worker status), steer or cancel it.", mails[0].text);
 }
 
 // reference: src/agent_core/workers_test.odin:782

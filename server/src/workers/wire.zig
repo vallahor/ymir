@@ -49,6 +49,8 @@ fn parse_drift(line: []const u8, buffer: []u8) ?Drift {
     ) catch null;
 }
 const TOOL_HEAD = "{\"type\":\"active_tool\"";
+/// The head of a snapshot with an empty name: no tool is in flight.
+const TOOL_IDLE = TOOL_HEAD ++ ",\"name\":\"\"";
 pub const TOOL_NAME_BYTES_MAX = 128;
 pub const TOOL_TAIL_BYTES_MAX = 600;
 // Each source byte can take up to six bytes after JSON escaping.
@@ -221,7 +223,8 @@ pub fn take_usage(
             continue;
         }
         if (is_tool_line(line)) {
-            if (line_end > seen_bytes) sink.tool_snapshot();
+            const running = !std.mem.startsWith(u8, line, TOOL_IDLE);
+            if (line_end > seen_bytes) sink.tool_snapshot(running);
             const after = tool_at + tool_len;
             @memmove(data[tool_at..][0 .. kept - after], data[after..kept]);
             kept -= tool_len;
@@ -355,8 +358,10 @@ test "workers wire: only the last complete tool snapshot stays for the exit" {
     const Sink = struct {
         fn call(_: *@This(), _: run_module.Usage) void {}
         snapshots: u32 = 0,
-        fn tool_snapshot(sink: *@This()) void {
+        running: u32 = 0,
+        fn tool_snapshot(sink: *@This(), running: bool) void {
             sink.snapshots += 1;
+            if (running) sink.running += 1;
         }
         fn drift(_: *@This(), _: Drift) void {}
     };
@@ -386,6 +391,8 @@ test "workers wire: only the last complete tool snapshot stays for the exit" {
     const cleared_kept = take_usage(*Sink, cleared, &skip, kept, &sink);
     try testing.expect(last_tool(arena, cleared[0..cleared_kept]) == null);
     try testing.expectEqual(4, sink.snapshots);
+    // The cleared snapshot names no tool in flight.
+    try testing.expectEqual(3, sink.running);
 }
 
 // no reference test: git grep -inE 'take_usage\(' a0301b53d -- 'src/worker_host/*test.odin'
@@ -405,7 +412,7 @@ test "workers wire: usage and drift lines go to the sink in order; other lines a
         drifts: [2]Drift = undefined,
         texts: [2][16]u8 = undefined,
         drift_count: u32 = 0,
-        fn tool_snapshot(_: *@This()) void {}
+        fn tool_snapshot(_: *@This(), _: bool) void {}
         fn call(sink: *@This(), usage: run_module.Usage) void {
             sink.calls[sink.count] = usage;
             sink.count += 1;
