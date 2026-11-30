@@ -1334,6 +1334,66 @@ test "app timeline: Run on a shell block types its command into a terminal" {
     try testing.expectEqualStrings("ls -la\r", tab.input.items);
 }
 
+fn click_label(t: *Testing, ctx: *Context, app: *App, label: []const u8) !void {
+    const frame = try ymui.renderer.run_frame(ctx, t, app);
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        if (!std.mem.eql(u8, frame.bytes(command.kind.text.text), label)) continue;
+        try t.click(command.box.center());
+        _ = try t.settle(ctx, app);
+        return;
+    }
+    return error.LabelNotShown;
+}
+
+// reference: src/gui/app_turn_card.odin:115-120 (a file row: diff_open(turn, path)) and
+// src/gui/app_diff.odin:190-199 (diff_open keeps the path to reveal in the turn's diff)
+test "app timeline: a turn card file row opens the turn diff at that file" {
+    const json =
+        \\{"session":{"id":"s_beta","status":"idle","last_seq":2},"snapshot_seq":2,
+        \\"turn":{"id":"t1","status":"completed"},"items":[
+        \\{"id":"u","kind":"user_message","status":"completed","turn":"t1","data":{"text":"fix"}},
+        \\{"id":"e0","kind":"tool_call","status":"completed","turn":"t1","data":{"tool":"edit",
+        \\ "args":{"path":"src/a.zig"},"result":{"patch":"@@ -1,2 +1,2 @@\n-a\n+b\n+c\n"}}},
+        \\{"id":"e1","kind":"tool_call","status":"completed","turn":"t1","data":{"tool":"edit",
+        \\ "args":{"path":"src/b.zig"},"result":{"patch":"@@ -1,2 +1,2 @@\n-a\n+b\n+c\n"}}},
+        \\{"id":"a","kind":"agent_message","status":"completed","turn":"t1",
+        \\ "data":{"text":"Done."}}]}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{});
+    try app.timeline.load(arena.allocator(), snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try click_label(&t, ctx, &app, "src");
+    try click_label(&t, ctx, &app, "b.zig");
+    try testing.expectEqual(.turn, app.diff.pick);
+    try testing.expectEqual(1, app.diff.turn);
+    // The turn's recorded files arrive (link.zig `load_recorded`): the row's file opens.
+    try app.diff.load_ordered(&.{
+        .{ .path = "src/a.zig", .add = 2, .del = 1 },
+        .{ .path = "src/b.zig", .add = 2, .del = 1 },
+    }, "", "");
+    for (app.diff.files[0..2]) |*file| file.open = false;
+    app.diff.source = .recorded;
+    app.use_recorded_source();
+    try testing.expect(app.diff.files[1].open);
+    try testing.expect(!app.diff.files[0].open);
+    try testing.expectEqual(@as(?u32, 1), app.diff.jump);
+    // A second load reveals nothing again.
+    app.diff.files[1].open = false;
+    app.diff.jump = null;
+    app.use_recorded_source();
+    try testing.expectEqual(@as(?u32, null), app.diff.jump);
+}
+
 test "app timeline: long messages wrap at the width and again after a resize, in cells" {
     const wide = "timeline_wrap_cells.txt";
     const narrow = "timeline_wrap_narrow_cells.txt";

@@ -563,7 +563,7 @@ src/gui/app_tools.odin:417	worker_name	Name a worker in a tool row	-	ui/app/app.
 src/gui/app_tools.odin:422	tool_as	Present a simple shell action as a read, search, or list	-	ui/app/tool_row.zig:244	done	C1	-
 src/gui/app_tools.odin:437	tool_counts	Count changed lines for the patch of a successful edit	-	ui/client/diff.zig:LineCounts patch_counts	done	G0	-
 src/gui/app_tools.odin:445	tool_worker_link	Resolve a clickable worker from a tool row	-	-	missing	G7	-
-src/gui/app_tools.odin:457	tool_header	Draw the tool header with action, target, and state	tool_count_tip, tool_more_lines, worker_open_tip	ui/app/timeline_view.zig:2902	partial	G0	Patch +N -M done; no tool_count_tip tooltip, elapsed clock or worker link.
+src/gui/app_tools.odin:457	tool_header	Draw the tool header with action, target, and state	tool_count_tip, tool_more_lines, worker_open_tip	ui/app/timeline_view.zig:2902; ui/app/timeline_view.zig:3478	partial	C2	Patch +N -M with the tool_count_tip tooltip; no elapsed clock (wire gap: no tool times) or worker link.
 src/gui/app_tools.odin:603	tool_clock	Show the live or completed tool duration	-	-	missing	G7	-
 src/gui/app_tools.odin:621	tool_silent	Flag a live tool that has stopped producing output	tool_silent, tool_silent_all	-	missing	G7	-
 src/gui/app_tools.odin:631	quiet_since_start	Check whether a running tool has been quiet since it started	-	-	missing	G7	-
@@ -860,6 +860,6 @@ src/gui/app_layout.odin:1178	frames_text	Format frame and wakeup counts by redra
 src/gui/app_turn_card.odin:43	card_data	Build the changed files of a turn from its recorded patches	-	ui/app/turn_card.zig:70	done	G0	Derived on the client: the wire has no changes item.
 src/gui/app_turn_card.odin:58	card_state	Read the fold of a card or a folder row	-	ui/app/timeline_view.zig:326	done	G0	
 src/gui/app_turn_card.odin:64	card_toggle	Toggle the fold of a card or a folder row	-	ui/app/timeline_view.zig:330	done	G0	
-src/gui/app_turn_card.odin:71	layout_card	Lay out the card: head with N changed files +A -D and Open diff, then the tree	card_title_one card_title open_diff	ui/app/timeline_view.zig:3312	partial	G0	Open diff opens the turn; a file row does not focus its file. No count tooltip.
+src/gui/app_turn_card.odin:71	layout_card	Lay out the card: head with N changed files +A -D and Open diff, then the tree	card_title_one card_title open_diff	ui/app/timeline_view.zig:3880; ui/app/app.zig:2394	done	C2	Open diff opens the turn; a file row opens the turn diff at its file when the recorded edits arrive. The reference card has no count tooltip.
 src/gui/app_turn_card.odin:135	card_shown	Close the card when it has more than 6 top rows	-	ui/app/turn_card.zig:136	done	G0	
 src/gui/app_working.odin:99	clock	Format a running time as 0:12, 12:05 or 1:02:03	working_for	ui/app/timeline_view.zig:3598	done	G0b	The working line uses it. Diff lines: solid sign and 2 px bar (lesson 127).

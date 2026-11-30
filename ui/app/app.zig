@@ -258,6 +258,9 @@ pub const App = struct {
     /// The right pane's Changes view, and the toasts at the frame's bottom right.
     diff: diff_view.DiffView,
     diff_pending: bool = false,
+    /// The file of a turn card row to open when the turn's recorded edits arrive.
+    turn_reveal_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
+    turn_reveal_len: u16 = 0,
     files: @import("files_view.zig") = .{},
     pulls: @import("PullRequests.zig") = .{},
     toasts: toasts_file.Toasts = .{},
@@ -784,6 +787,7 @@ pub const App = struct {
             }
             app.diff.clear();
             app.diff_pending = false;
+            app.turn_reveal_len = 0;
             app.session_path_len = 0;
             app.session_path_checked = false;
             app.files.result = .loading;
@@ -1741,7 +1745,9 @@ pub const App = struct {
                 .root = app.project_root(),
             });
             if (app.view.take_source()) |target| app.open_source(ctx, target);
-            if (app.view.take_open_diff()) |request| app.open_turn_diff(ctx, request.turn);
+            if (app.view.take_open_diff()) |request| {
+                app.open_turn_diff(ctx, request.turn, request.path);
+            }
             if (app.view.take_run()) |command| try app.run_in_terminal(ctx, command);
         }
         const session = app.current() orelse "";
@@ -2382,8 +2388,13 @@ pub const App = struct {
         } else if (app.current() != null) app.ask(.compact);
     }
 
-    /// A turn card's Open diff: the Diff panel shows the recorded edits of that turn.
-    fn open_turn_diff(app: *App, ctx: *Context, turn: u32) void {
+    /// A turn card's Open diff or file row: the Diff panel shows the recorded edits of that
+    /// turn; `path` ("": none) opens when they arrive (`use_recorded_source`).
+    /// reference: src/gui/app_diff.odin:190-199 (`diff_open`)
+    fn open_turn_diff(app: *App, ctx: *Context, turn: u32, path: []const u8) void {
+        assert(path.len <= app.turn_reveal_bytes.len);
+        @memcpy(app.turn_reveal_bytes[0..path.len], path);
+        app.turn_reveal_len = @intCast(path.len);
         app.diff.pick = .turn;
         app.diff.turn = turn;
         app.diff.surface = .diff;
@@ -2612,6 +2623,11 @@ pub const App = struct {
     }
 
     pub fn use_recorded_source(app: *App) void {
+        if (app.turn_reveal_len > 0) {
+            const path = app.turn_reveal_bytes[0..app.turn_reveal_len];
+            app.turn_reveal_len = 0;
+            _ = app.diff.focus_recorded(path, null);
+        }
         if (!app.diff.probe_source) return;
         app.diff.probe_source = false;
         if (app.diff.surface != .files) return;
