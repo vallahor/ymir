@@ -374,3 +374,230 @@ src/gui/app_dialogs.odin:522	alert	Flash the window and optionally send a thrott
 src/gui/app_dialogs.odin:565	notify_step	Detect new input or failure, or a run that stays done after the delay	-	-	missing	G4	-
 src/gui/app_dialogs.odin:594	notify_tick	Dispatch notices for open sessions and wake for pending completion notices	alert_done, alert_failed, alert_input	-	missing	G4	-
 src/gui/app_dialogs.odin:613	notify_run	Send a macOS notification outside the GUI thread	-	-	missing	G4	-
+src/gui/app_workers.odin:16	worker_count	Count workers for the current session	-	ui/app/app.zig:294	done	G5	-
+src/gui/app_workers.odin:18	worker_at	Read a worker from the current roster by index	-	ui/app/worker_tabs.zig:267; ui/app/app.zig:325	done	G5	-
+src/gui/app_workers.odin:21	ymir_worker_count	Count workers for a specified session	-	ui/app/app.zig:325; ui/app/worker_tabs.zig:222	done	G5	-
+src/gui/app_workers.odin:25	ymir_worker_at	Read a worker from a specified session roster	-	ui/app/app.zig:330; ui/app/worker_tabs.zig:222	done	G5	-
+src/gui/app_workers.odin:35	run_owner	Assign a run to its open root session	-	ui/app/link.zig:104; ui/app/worker_tabs.zig:229	partial	G5	Uses owner from the roster request. No side-session parent fallback found.
+src/gui/app_workers.odin:50	same_session	Match a listed owner by session identity	-	ui/app/worker_tabs.zig:222	done	G5	-
+src/gui/app_workers.odin:54	subs_invalidate	Invalidate the local worker poll	-	-	out	G5	Zig reads the host roster instead.
+src/gui/app_workers.odin:63	subs_scan	Refresh workers for open sessions	-	ui/app/link.zig:104; ui/app/link.zig:343; ui/app/link.zig:1299	partial	G5	Uses roster reads and events. No matching periodic background refresh found.
+src/gui/app_workers.odin:125	worker_poll_apply	Install a worker snapshot without losing view state	-	ui/app/app.zig:382; ui/app/worker_tabs.zig:344	partial	G5	Restores order and dismissals. Does not install the plan or local scheduler data.
+src/gui/app_workers.odin:191	delegates_follow_runs	Update delegate rows with current run facts	-	ui/app/link.zig:1299; ui/app/worker_tabs.zig:316	partial	G5	Takes wire updates. No merge of delegate and registry data found.
+src/gui/app_workers.odin:269	worker_stats_same	Compare worker metrics for visible changes	-	-	missing	G5	-
+src/gui/app_workers.odin:283	model_window	Look up the context limit of a worker model	-	ui/app/link.zig:687; ui/app/status.zig:810	partial	G5	The active catalog has context sizes. No worker lookup across catalogs found.
+src/gui/app_workers.odin:287	model_window.find	Find a model by provider and model ID	-	ui/app/status.zig:810	partial	G5	Looks up the active model in one catalog.
+src/gui/app_workers.odin:301	worker_reason_text	Name the reason a worker needs attention	activity_retry, wk_limit, wk_needs_answer, wk_no_report, wk_provider_failed, wk_report_nudge, wk_reported_blocked, wk_stalled, wk_waiting_lock	-	missing	G5	-
+src/gui/app_workers.odin:318	worker_status_text	Show a worker state and its reason	-	ui/app/worker_tabs.zig:28; ui/app/app.zig:1596	partial	G5	No reason text.
+src/gui/app_workers.odin:325	worker_state_text	Name worker lifecycle and cleanup state	wbar_status, wk_awaiting_you, wk_cleaning_up, wk_cleanup_pending, wk_paused, wk_queued, wk_waiting	ui/app/worker_tabs.zig:28	partial	G5	No paused, cleanup, or needs-attention variants.
+src/gui/app_workers.odin:339	worker_empty_text	Explain why the worker timeline is empty	empty_session, gh_loading, wk_queued_extra_note, wk_queued_note, wk_queued_session_extra_note, wk_queued_session_note, wk_starting, worker_missing, worker_read_error, worker_unavailable	-	missing	G5	The center shows a worker bar without a timeline or an empty-state reason.
+src/gui/app_workers.odin:369	ymir_workers_dir	Resolve the current project's local worker directory	-	-	out	G5	Host owns this path.
+src/gui/app_workers.odin:377	session_workers_dir	Resolve the local worker directory for a session	-	-	out	G5	Host owns this path.
+src/gui/app_workers.odin:383	poll_other	Check whether a poll read a different worker directory	-	-	out	G5	Host rosters replace disk polling.
+src/gui/app_workers.odin:389	app_workers_dir	Resolve the fallback local worker directory	-	-	out	G5	Host owns this path.
+src/gui/app_workers.odin:402	subs_wait	Schedule or drain the local worker scan	-	-	out	G5	Host events replace this scan.
+src/gui/app_workers.odin:420	subs_wait_live	Set the local poll interval from live activity	-	-	out	G5	Host events replace this scan.
+src/gui/app_workers.odin:435	viewing	Resolve the active worker by identity	-	ui/app/app.zig:450; ui/app/app.zig:434	done	G5	-
+src/gui/app_workers.odin:444	view	Use the selected worker as the timeline and file source	-	ui/app/app.zig:1637; ui/app/app.zig:289; ui/app/link.zig:440	partial	G5	Files use the worker ID. The center draws the worker bar, not its transcript.
+src/gui/app_workers.odin:449	expanded	Keep expanded blocks for the active worker view	-	-	missing	G5	No worker timeline is drawn.
+src/gui/app_workers.odin:454	worker_running	Check whether the active worker runs	-	ui/app/worker_tabs.zig:28; ui/app/app.zig:1596	partial	G5	Displays state, but no worker timeline uses it.
+src/gui/app_workers.odin:460	worker_ticking	Decide whether to poll the local worker transcript	-	-	out	G5	Reads through the host wire.
+src/gui/app_workers.odin:465	open_worker	Open a worker view and restore its panel	-	ui/app/app.zig:315; ui/app/worker_tabs.zig:421	partial	G5	user decision zig-gui-tabs; opens a replaceable preview. No saved panel state restore found.
+src/gui/app_workers.odin:513	worker_stamp	Read transcript and WAL stamps	-	-	out	G5	The host supplies transcript rows.
+src/gui/app_workers.odin:535	wcache_free	Release a cached local worker transcript	-	-	out	G5	No local transcript cache.
+src/gui/app_workers.odin:544	wcache_clear	Clear the local worker view cache	-	-	out	G5	No local transcript cache.
+src/gui/app_workers.odin:550	wcache_put	Retain a worker view for a fast return	-	-	missing	G5	No equivalent retained worker timeline and panel cache found.
+src/gui/app_workers.odin:585	worker_view_weight	Count retained worker view bytes	-	-	out	G5	No equivalent local cache.
+src/gui/app_workers.odin:594	worker_view_enter	Enter the worker timeline view	-	ui/app/app.zig:454; ui/app/link.zig:440	partial	G5	Selects the worker and reads metadata, but does not restore timeline content.
+src/gui/app_workers.odin:603	wcache_take	Restore a cached worker view after a stamp check	-	-	missing	G5	-
+src/gui/app_workers.odin:633	worker_tabs	List worker tabs for the current session	-	ui/app/app.zig:429; ui/app/diff_view.zig:591	partial	G5	user decision zig-gui-tabs; supports preview and pin, but still adds running workers automatically.
+src/gui/app_workers.odin:639	ymir_worker_tabs	Restore the tab set for a specified session	-	ui/app/app.zig:683; ui/app/worker_tabs.zig:344	partial	G5	user decision zig-gui-tabs; saves order and pins, but still restores automatic tabs.
+src/gui/app_workers.odin:662	wtabs_adopt	Add a tab for a running worker	-	ui/app/worker_tabs.zig:386; ui/app/app.zig:382	partial	G5	user decision zig-gui-tabs; automatic adoption still runs and conflicts with click-only opening.
+src/gui/app_workers.odin:670	worker_listed	Decide whether to list a worker in the sidebar	-	ui/app/app.zig:335; ui/app/sidebar.zig:424	partial	G5	Uses dismissal state. Does not require a finished worker to have an open tab.
+src/gui/app_workers.odin:679	dismissed	Check whether a worker is dismissed	-	ui/app/worker_tabs.zig:121	done	G5	-
+src/gui/app_workers.odin:684	dismiss	Dismiss a worker by ID and state	-	ui/app/worker_tabs.zig:138	done	G5	-
+src/gui/app_workers.odin:689	undismiss	Show a dismissed worker again	-	ui/app/worker_tabs.zig:153; ui/app/app.zig:315	done	G5	-
+src/gui/app_workers.odin:696	dismissals_follow_runs	Reconcile dismissals with run changes	-	ui/app/worker_tabs.zig:158; ui/app/worker_tabs.zig:178	partial	G5	Uses state from the wire, not the recorded end time.
+src/gui/app_workers.odin:717	slice_has	Find a stored run ID	-	ui/app/worker_tabs.zig:114	done	G5	-
+src/gui/app_workers.odin:723	slice_drop	Remove a stored dismissal by ID	-	ui/app/worker_tabs.zig:153	done	G5	-
+src/gui/app_workers.odin:731	wtab_open	Open or select a worker tab	-	ui/app/worker_tabs.zig:421; ui/app/worker_tabs.zig:438	partial	G5	user decision zig-gui-tabs; the preview can be replaced unless pinned.
+src/gui/app_workers.odin:739	wtab_close	Close a worker tab and block automatic reopening	-	ui/app/app.zig:460; ui/app/worker_tabs.zig:134	done	G5	-
+src/gui/app_workers.odin:748	dismiss_worker_id	Dismiss a resolved cleanup run from all open sessions	-	-	missing	G5	-
+src/gui/app_workers.odin:756	dismiss_workers	Dismiss the listed workers for a session	-	ui/app/app.zig:350	done	G5	-
+src/gui/app_workers.odin:776	wclean_add	Set a deadline for a finished worker to leave the list	-	ui/app/app.zig:399	partial	G5	Starts from the UI sweep, not the recorded end time.
+src/gui/app_workers.odin:784	ymir_worker_by_id	Find a worker in the current roster by ID	-	ui/app/worker_tabs.zig:307	done	G5	-
+src/gui/app_workers.odin:790	workers_sweep	Hide finished workers after a delay	-	ui/app/app.zig:399	partial	G5	Only sweeps open tabs of the current session and skips unconfirmed failures.
+src/gui/app_workers.odin:828	has_listed_workers	Check whether the session has workers to dismiss	-	ui/app/app.zig:341; ui/app/sidebar.zig:1018	done	G5	-
+src/gui/app_workers.odin:833	close_worker	Leave the worker view and return to Main	-	ui/app/app.zig:454; ui/app/app.zig:1604	done	G5	-
+src/gui/app_workers.odin:854	worker_publish	Install the selected worker's full transcript snapshot	-	-	missing	G5	The worker read uses title and settings only.
+src/gui/app_workers.odin:867	load_worker	Load the selected worker's transcript	-	ui/app/link.zig:440	partial	G5	The host read supplies worker metadata to the GUI, not transcript rows.
+src/gui/app_workers.odin:902	worker_tick	Refresh the selected worker while it runs	-	ui/app/link.zig:1299	partial	G5	Updates state, not the worker transcript.
+src/gui/app_workers.odin:908	refresh_projects	Refresh project sessions and their worker rosters	-	ui/app/link.zig:104; ui/app/link.zig:148	partial	G5	Uses host pages, not a scan of all local projects.
+src/gui/app_workers.odin:917	projects_drop_old	Release replaced session list storage	-	ui/app/app.zig:573	done	G5	-
+src/gui/app_workers.odin:927	reload_projects	Reload project session lists	-	ui/app/link.zig:83; ui/app/link.zig:148	partial	G5	Loads host pages instead of scanning local session file times.
+src/gui/app_plan_popup.odin:45	worker_plan_default	Choose the worker's default plan or task page	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:52	plan_popup_ids	List the worker's owned and assigned plan pages	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:53	plan_popup_ids.add	Add a unique plan ID to the page list	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:78	worker_plan_selected	Validate the selected plan page or use the default	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:103	plan_popup_pitch	Calculate the plan step row height	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:107	plan_popup_facts	Key popup text by worker facts	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:123	plan_popup_own	Check whether the worker owns a plan	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:130	plan_popup_skills	Format the skills for a plan step	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:136	plan_popup_step_tip	Format the detail tooltip for a plan step	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:154	plan_popup_measure	Measure and cache the plan or task page	worker_no_own_plan, worker_plan_loading, worker_plan_task, worker_plan_unavailable, worker_plan_untracked	-	missing	G5	-
+src/gui/app_plan_popup.odin:230	plan_owner	Key the popup by worker identity	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:235	plan_anchor_publish	Publish the active worker's popup anchor	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:243	plan_popup_prepare	Prepare the plan popup before base input	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:271	plan_popup_body_top	Set the body offset below the plan header	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:275	plan_popup_geometry	Place the plan popup inside the available view	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:296	worker_plan_popup	Draw and navigate a worker's plan or task pages	worker_plan_newest, worker_plan_next, worker_plan_oldest, worker_plan_previous	-	missing	G5	-
+src/gui/app_plan_popup.odin:415	plan_nav_button	Draw a plan navigation button with its tooltip	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:427	plan_popup_close_rect	Place the plan popup close button	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:431	plan_popup_layout_destroy	Free the cached plan popup layout	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:447	plan_popup_wrap	Wrap popup text and store its line offsets	-	-	missing	G5	-
+src/gui/app_plan.odin:37	plan_main	Run the planner command-line entry point	-	-	out	G5	Not a GUI route.
+src/gui/app_plan.odin:42	plan_db_path	Resolve the local planner database path	-	-	out	G5	Host owns this data.
+src/gui/app_plan.odin:48	plan_view_destroy	Clear the plan view and its cache	-	-	missing	G5	-
+src/gui/app_plan.odin:60	plan_cached	Find a plan in the shared cache	-	-	missing	G5	-
+src/gui/app_plan.odin:65	plan_cache_generation	Read the generation of a cached plan	-	-	missing	G5	-
+src/gui/app_plan.odin:70	plan_cache_stamps	Collect the generation stamps of cached plans	-	-	missing	G5	-
+src/gui/app_plan.odin:77	plan_poll_apply	Install changed plans and resolve a pending chat request	plan_no_open, plan_no_such	-	missing	G5	-
+src/gui/app_plan.odin:129	plan_read	Request a fresh plan snapshot without blocking draw	-	-	missing	G5	-
+src/gui/app_plan.odin:143	step_icon	Choose the icon and color for a plan step state	-	-	missing	G5	-
+src/gui/app_plan.odin:161	plan_steps_draw	Draw plan steps with owners, links, summaries, and briefs	-	-	missing	G5	-
+src/gui/app_plan.odin:213	plan_export	Export the plan as Markdown	-	-	missing	G5	-
+src/gui/app_plan.odin:222	plan_draw	Draw the plan view with progress, copy, export, and plan selection	copied, plan_copy, plan_export, plan_export_failed, plan_exported, plan_none, plan_none_text, plan_others	-	missing	G5	user decision zig-gui-tabs; a Plan view belongs in the add-view menu, not a permanent tab.
+src/gui/app_plan.odin:304	plan_command	Parse the local plan command and optional plan ID	-	-	missing	G5	-
+src/gui/app_plan.odin:320	plan_local_action	Intercept the plan command before Send or Queue	-	-	missing	G5	-
+src/gui/app_plan.odin:331	plan_show_in_chat	Request a fresh plan to show in chat	-	-	missing	G5	-
+src/gui/app_plan.odin:340	plan_chat_append	Insert the expanded plan Markdown as a local row	-	-	missing	G5	-
+src/gui/app_cleanup.odin:49	wcu_job_free	Join and free a local cleanup job	-	-	out	G5	Local thread lifecycle.
+src/gui/app_cleanup.odin:60	wcu_job_run	Fetch the discard preview or resolve the selected runs	wcu_tree, wcu_tree_branch	-	missing	G5	-
+src/gui/app_cleanup.odin:83	wcu_start	Start a cleanup request without blocking the UI	-	-	missing	G5	-
+src/gui/app_cleanup.odin:97	wcu_runs_clear	Clear the cleanup dialog's run list	-	-	missing	G5	-
+src/gui/app_cleanup.odin:107	wcu_add	Add a distinct run with its label and reason	-	-	missing	G5	-
+src/gui/app_cleanup.odin:115	wcu_retire	Retire a local cleanup thread without waiting	-	-	out	G5	-
+src/gui/app_cleanup.odin:122	wcu_reap	Free completed local cleanup threads	-	-	out	G5	-
+src/gui/app_cleanup.odin:130	wcu_open_worker	Open cleanup for one worker	-	-	missing	G5	-
+src/gui/app_cleanup.odin:140	wcu_waiting_in	Find the distinct workers that need cleanup in a project	-	-	missing	G5	-
+src/gui/app_cleanup.odin:155	wcu_open_project	Open cleanup for all waiting workers in a project	-	-	missing	G5	-
+src/gui/app_cleanup.odin:164	wcu_close	Close the cleanup dialog and retire its preview	-	-	missing	G5	-
+src/gui/app_cleanup.odin:172	wcu_destroy	Release cleanup state and join local jobs at exit	-	-	out	G5	-
+src/gui/app_cleanup.odin:184	wcu_tick	Apply cleanup results and refresh the affected rows	wcu_discarded, wcu_failed, wcu_kept, wcu_retried	-	missing	G5	-
+src/gui/app_cleanup.odin:212	wcu_act	Send the selected cleanup action for the listed runs	-	-	missing	G5	-
+src/gui/app_cleanup.odin:220	draw_wcu	Draw the cleanup dialog and confirm discard with affected paths	wcu_cancel, wcu_discard, wcu_discard_btn, wcu_discard_intro, wcu_discard_title, wcu_intro, wcu_keep, wcu_keep_all, wcu_nothing, wcu_project_title, wcu_reading, wcu_retry, wcu_retry_all, wcu_title, wcu_working	-	missing	G5	-
+src/gui/app_cleanup.odin:301	draw_wcu.button	Draw a cleanup dialog action button	-	-	missing	G5	-
+src/gui/app_quit.odin:34	quit_choice	Choose whether to ask, stop, or keep workers at quit	-	ui/app/state.zig:154	partial	G5	Setting exists. No matching consumer found. The reference forces Keep for remote workers.
+src/gui/app_quit.odin:39	quit_live	Collect live worker runs for this window	-	-	missing	G5	-
+src/gui/app_quit.odin:55	quit_cost	Estimate the cost of rebuilding the workers' prompt caches	-	-	missing	G5	-
+src/gui/app_quit.odin:70	quit_ttl_min	Look up the provider's prompt cache lifetime	-	-	missing	G5	-
+src/gui/app_quit.odin:78	quit_cost_lines	Format cost and lifetime guidance for the quit dialog	quit_keep_cost, quit_stop_cost, quit_tokens, quit_ttl	-	missing	G5	-
+src/gui/app_quit.odin:87	quit_tokens	Format a compact token count	-	ui/app/status.zig:843	partial	G5	Uses a different rounding rule.
+src/gui/app_quit.odin:94	quit_request	Decide whether to quit or ask what to do with workers	-	-	missing	G5	Remote route needs no prompt in the reference.
+src/gui/app_quit.odin:112	quit_answer	Apply the quit choice and save it if requested	-	-	missing	G5	-
+src/gui/app_quit.odin:128	quit_stop	Pause this window's live worker trees within a deadline	-	-	missing	G5	-
+src/gui/app_quit.odin:153	quit_session_live	Check whether a session owns a live worker	-	-	missing	G5	-
+src/gui/app_quit.odin:168	quit_pause_start	Start a local pause thread	-	-	out	G5	Local shutdown mechanism.
+src/gui/app_quit.odin:178	quit_pause_run	Run a local pause request and settle thread ownership	-	-	out	G5	Local shutdown mechanism.
+src/gui/app_quit.odin:186	quit_pause_free	Release the local pause job	-	-	out	G5	Local shutdown mechanism.
+src/gui/app_quit.odin:193	quit_pause	Request a pause for one session tree	-	-	missing	G5	-
+src/gui/app_quit.odin:197	draw_quit	Draw the quit dialog with cost, Remember, and three choices	cancel, quit_keep, quit_note, quit_remember, quit_stop, quit_title	-	missing	G5	-
+src/gui/app_quit.odin:263	draw_quit.button	Draw a keyboard-focusable quit action button	-	-	missing	G5	-
+src/gui/app_held.odin:15	draw_held	Show held mail and send Continue without using the composer	held_btn, held_btn_short, held_tip	-	missing	G5	-
+src/gui/app_panel.odin:25	px	Convert a scaled layout dimension to screen units	-	ui/app/diff_view.zig:164	done	G7	-
+src/gui/app_panel.odin:30	hairline	Draw a thin panel border	-	ui/app/diff_view.zig:943	done	G7	-
+src/gui/app_panel.odin:35	diff_layout	Lay out the panel and draw the selected view	-	ui/app/app.zig:1322; ui/app/diff_view.zig:374	partial	G7	user decision zig-gui-tabs; Settings uses the whole window. Not all other views have a Zig path.
+src/gui/app_panel.odin:49	diff_layout.surface	Draw the selected view inside the panel	-	ui/app/app.zig:1329; ui/app/app.zig:1340	partial	G7	user decision zig-gui-tabs; the panel routes Files and Terminal, not Git or jj.
+src/gui/app_panel.odin:60	diff_layout.image_view	Draw the image preview inside the panel	-	ui/app/app.zig:1326; ui/app/ImagePreview.zig:88	done	G7	-
+src/gui/app_panel.odin:75	panel_tabs	Draw the panel tabs and close or select each view	diff_title	ui/app/diff_view.zig:591; ui/app/diff_view.zig:681; ui/app/diff_view.zig:809	partial	G7	user decision zig-gui-tabs; Main has a plus menu. The image preview has no matching tab set.
+src/gui/app_panel.odin:126	panel_max_btn	Maximize the panel or restore its layout	panel_max_tip, panel_restore, panel_restore_tip	ui/app/diff_view.zig:758; ui/app/app.zig:1377; ui/app/app.zig:2566	done	G7	-
+src/gui/app_panel.odin:150	panel_btn	Draw a square panel control with state and help	-	ui/app/diff_view.zig:1441	partial	G7	No busy spinner on Refresh.
+src/gui/app_panel.odin:164	label_btn	Draw a labeled picker button	-	ui/app/diff_view.zig:1354	partial	G7	Labels have chevrons, but the source and base buttons do not open pickers.
+src/gui/app_panel.odin:176	panel_tip	Show help for a panel control	-	ui/app/diff_view.zig:1441	partial	G7	The tooltip is attached to supported icon controls, not all picker labels.
+src/gui/app_panel.odin:182	changes_layout	Draw the diff toolbar, file list, and empty state	cm_empty, cm_loading, diff_transcript_empty, diff_truncated, no_branch_changes, no_uncommitted	ui/app/diff_view.zig:374; ui/app/diff_view.zig:1052	partial	G7	No matching turn picker, truncation banner, or source-specific empty messages.
+src/gui/app_panel.odin:256	changes_layout.diff_body	Draw the diff file sections and lines	-	ui/app/diff_view.zig:1052; ui/app/diff_body.zig:264	done	G7	-
+src/gui/app_panel.odin:279	toolbar	Draw diff source, totals, refresh, and view controls	-	ui/app/diff_view.zig:926	partial	G7	Not all controls have matching behavior.
+src/gui/app_panel.odin:291	toolbar_gen	Key retained toolbar content by its visible inputs	-	ui/app/diff_view.zig:949	done	G7	-
+src/gui/app_panel.odin:312	toolbar_rows	Lay out the controls in one row or two compact rows	-	ui/app/diff_view.zig:926	partial	G7	Uses one clipped row.
+src/gui/app_panel.odin:346	toolbar_items	Draw source and base controls, totals, refresh, and file folds	diff_collapse_all, diff_expand_all, diff_refresh, diff_refreshing, diff_stale, diff_stale_tip, diff_transcript_help, diff_vs	ui/app/diff_view.zig:962; ui/app/diff_view.zig:1021	partial	G7	No source or base menus and no stale or busy indication.
+src/gui/app_panel.odin:361	toolbar_items.head	Show the head label within a fixed width	-	ui/app/diff_view.zig:1021	done	G7	-
+src/gui/app_panel.odin:405	toolbar_views	Toggle split, wrap, whitespace, test files, and tree	diff_tests_hide, diff_tests_show, diff_tests_show_one, diff_tree_hide, diff_tree_show, diff_view_split, diff_view_stacked, diff_wrap_off, diff_wrap_on, diff_ws_branch_only, diff_ws_off, diff_ws_on	ui/app/diff_view.zig:985	partial	G7	No test-file filter or branch-only whitespace guard. Wrap does not affect diff lines.
+src/gui/app_panel.odin:449	worker_toolbar_width	Measure the controls before sizing worker source context	diff_stale	-	missing	G7	-
+src/gui/app_panel.odin:485	worker_source_context	Identify the worker's diff source and shared worktree	diff_shared_help, diff_shared_worktree, diff_transcript_help, diff_worker_readonly, diff_worker_transcript	-	missing	G7	-
+src/gui/app_panel.odin:517	worker_source_detail	Place a bounded worker source label with help	-	-	missing	G7	-
+src/gui/app_panel.odin:528	worker_source_detail.draw	Clip worker source text at a UTF-8 boundary	-	-	missing	G7	-
+src/gui/app_panel.odin:563	tree_layout	Show the diff tree header and folder fold controls	diff_folders_collapse, diff_folders_expand, diff_tree_title	ui/app/diff_view.zig:1269	partial	G7	Shows file count, but no folder controls.
+src/gui/app_panel.odin:584	tree_layout.tree_rows	Draw the diff tree in its panel region	-	ui/app/diff_view.zig:1269	partial	G7	Shows a flat list.
+src/gui/app_panel.odin:591	draw_tree	Show folder and file rows and jump to a diff section	-	ui/app/diff_view.zig:1269; ui/app/files_view.zig:260	partial	G7	The Diff list is flat and not clickable. The Files view has a separate tree.
+src/gui/app_panel.odin:674	tree_line_counts	Format file addition and deletion counts	-	ui/app/diff_view.zig:1297	partial	G7	Diff headings have counts, but the tree omits them.
+src/gui/app_panel.odin:680	file_status	Choose a semantic color and status letter for each tree file	-	-	missing	G7	-
+src/gui/app_panel.odin:692	diff_post	Open panel menus over the base layout	-	ui/app/diff_view.zig:809	partial	G7	user decision zig-gui-tabs; add-view menu exists. Diff source and base menus are missing.
+src/gui/app_diff_find.odin:32	find_destroy	Release the diff find buffer and hits	-	-	missing	G7	-
+src/gui/app_diff_find.odin:37	find_show	Open and focus Find in the diff panel	-	-	missing	G7	-
+src/gui/app_diff_find.odin:46	find_sync	Index case-insensitive matches in the current diff	-	-	missing	G7	-
+src/gui/app_diff_find.odin:72	find_step	Move to the next or previous diff match	-	-	missing	G7	-
+src/gui/app_diff_find.odin:81	find_take	Consume the pending match and reveal its row	-	-	missing	G7	-
+src/gui/app_diff_find.odin:89	find_row	Highlight matches on the visible diff line	-	-	missing	G7	-
+src/gui/app_diff_find.odin:116	find_bar	Show a floating find bar over the diff list	find_hint	-	missing	G7	-
+src/gui/app_diff_find.odin:134	find_box	Draw the search field, match count, and navigation	find_close_tip, find_next_tip, find_none, find_prev_tip	ui/app/timeline_find.zig:114; ui/app/timeline_find.zig:179	partial	G7	Works in the conversation only. No shared diff find bar.
+src/gui/app_diff_find.odin:170	find_box.btn	Draw find navigation and close buttons with help	-	ui/app/timeline_find.zig:206	partial	G7	Conversation buttons exist, but no matching tooltips.
+src/gui/app_extra_rows.odin:15	group_digits	Group decimal digits without rounding	-	-	missing	G7	-
+src/gui/app_extra_rows.odin:26	reduction_label	Label context reductions with exact before and after token counts	compacted_row, compacted_tokens, history_summarized, reduction_before, reduction_estimates, tool_results_reduced	-	missing	G7	-
+src/gui/app_extra_rows.odin:46	custom_head	Select a custom row's first nonempty line without bold markup	-	ui/app/timeline_view.zig:699; ui/app/timeline_view.zig:2630	partial	G7	Shows a raw first line.
+src/gui/app_extra_rows.odin:58	layout_extra	Draw compacted, branch, and custom rows with expandable Markdown	branch_summary, reduction_tip	ui/client/timeline.zig:636; ui/app/timeline_view.zig:691	partial	G7	Uses generic note rows without expansion or reduction details.
+src/gui/app_tools.odin:50	tool_outs_find	Find cached tool output for an item	-	ui/app/timeline_view.zig:589	partial	G7	Uses the timeline row cache, not a separate output lookup.
+src/gui/app_tools.odin:57	tool_outs_clear	Clear cached output when the view resets	-	ui/app/timeline_view.zig:320	done	G7	-
+src/gui/app_tools.odin:65	tool_outs_destroy	Release cached output with the view	-	ui/app/timeline_view.zig:309	done	G7	-
+src/gui/app_tools.odin:73	exit_code	Separate a command exit status from its output	-	ui/client/timeline.zig:608; ui/app/timeline_view.zig:2694	partial	G7	Command rows use a structured exit field. No tool-output trailer parser found.
+src/gui/app_tools.odin:88	tool_out	Cache tool output lines for display	-	ui/app/timeline_view.zig:589; ui/app/timeline_view.zig:1054	partial	G7	No ANSI span cache or per-tool output wrap.
+src/gui/app_tools.odin:118	tool_plain	Prepare output text and color spans	-	ui/app/timeline_view.zig:1054; ui/client/timeline.zig:601	partial	G7	Consumes wire highlights. No ANSI decode, tab remap, or bash trailer cleanup found.
+src/gui/app_tools.odin:139	tool_icon	Choose the icon for a known tool	-	ui/app/timeline_view.zig:2638	partial	G7	Covers fewer tool kinds.
+src/gui/app_tools.odin:194	tool_label	Use a readable label for the tool	-	ui/app/timeline_view.zig:2661	partial	G7	Other tools retain the original title.
+src/gui/app_tools.odin:249	tool_icon_color	Color the tool icon by state and hover	-	ui/app/timeline_view.zig:2651; ui/app/timeline_view.zig:3225	partial	G7	Tool header uses danger or muted. It does not use every state color.
+src/gui/app_tools.odin:270	tool_row_icon	Choose the icon for a tool row or shell command	-	ui/app/timeline_view.zig:2634	partial	G7	No command-purpose icon set.
+src/gui/app_tools.odin:280	cmd_icon	Classify a command by program and subcommand to choose its icon	-	-	missing	G7	-
+src/gui/app_tools.odin:329	bash_kind	Recognize simple shell read, search, and list commands	-	ui/client/timeline.zig:547	partial	G7	The wire timeline has a shell-list verb, not the full classification.
+src/gui/app_tools.odin:359	tool_verb	Show a verb that matches the tool and its state	-	ui/app/timeline_view.zig:2660	partial	G7	No distinct failed verbs and fewer tool cases.
+src/gui/app_tools.odin:412	is_delegate_ref	Recognize tool rows that refer to a delegated run	-	-	missing	G7	-
+src/gui/app_tools.odin:417	worker_name	Name a worker in a tool row	-	ui/app/app.zig:298	partial	G7	Zig labels worker views but does not format the agent and task for this row.
+src/gui/app_tools.odin:422	tool_as	Present a simple shell action as a read, search, or list	-	ui/client/timeline.zig:547; ui/app/timeline_view.zig:2661	partial	G7	Covers shell-list captions, not all categories.
+src/gui/app_tools.odin:437	tool_counts	Count changed lines for the patch of a successful edit	-	-	missing	G7	-
+src/gui/app_tools.odin:445	tool_worker_link	Resolve a clickable worker from a tool row	-	-	missing	G7	-
+src/gui/app_tools.odin:457	tool_header	Draw the tool header with action, target, and state	tool_count_tip, tool_more_lines, worker_open_tip	ui/app/timeline_view.zig:2634	partial	G7	No elapsed clock, patch totals, or worker link in the header.
+src/gui/app_tools.odin:603	tool_clock	Show the live or completed tool duration	-	-	missing	G7	-
+src/gui/app_tools.odin:621	tool_silent	Flag a live tool that has stopped producing output	tool_silent, tool_silent_all	-	missing	G7	-
+src/gui/app_tools.odin:631	quiet_since_start	Check whether a running tool has been quiet since it started	-	-	missing	G7	-
+src/gui/app_tools.odin:636	tool_last_line	Show the last output line under a folded running tool	-	-	missing	G7	-
+src/gui/app_tools.odin:645	tool_input_block	Show the full command or script with syntax colors	tool_show_executed, tool_show_script	ui/app/timeline_view.zig:1104; ui/app/timeline_view.zig:3132	partial	G7	No switch between script and executed structure. No matching input toolbar.
+src/gui/app_tools.odin:680	tool_lua_display	Prepare a bounded highlighted Lua display	-	ui/client/timeline.zig:547; ui/app/timeline_view.zig:1104	partial	G7	Shows wire script and highlights, not the richer local display preparation.
+src/gui/app_tools.odin:705	tool_output_block	Draw expanded tool output	no_output	ui/app/timeline_view.zig:681; ui/app/timeline_view.zig:1054	partial	G7	Output uses timeline lines, not a bounded tail-first scroll box.
+src/gui/app_tools.odin:837	out_link	Open a URL or source path from tool output with a modifier click	-	-	missing	G7	-
+src/gui/app_tools.odin:871	out_wraps	Resolve word wrap for this tool's output	-	-	missing	G7	-
+src/gui/app_tools.odin:878	tool_out_full	Check whether to show the full output outside its scroll box	-	-	missing	G7	-
+src/gui/app_tools.odin:886	tool_out_bar	Draw Copy, Show all, and Wrap for tool output	copied, copy_btn, out_unwrap, out_wrap, show_all, show_less	-	missing	G7	-
+src/gui/app_tools.odin:891	tool_out_bar.btn	Lay out a right-aligned tool output action	-	-	missing	G7	-
+src/gui/app_tools.odin:927	out_piece	Draw a styled span of tool output	-	ui/app/timeline_view.zig:3132	partial	G7	Supports wire highlights, not terminal color spans.
+src/gui/app_mention_chips.odin:16	bubble_user_tokens	Keep only trusted context hidden in user bubbles	-	ui/app/timeline_view.zig:817; ui/app/timeline_view.zig:2989	partial	G7	Zig renders inline file chips. No matching validated mention envelope path found.
+src/gui/app_mention_chips.odin:26	bubble_mention_tokens	Make selector mentions into chips with source ranges and status	mention_deferred, mention_eager, mention_failed, mention_included, mention_no_source, mention_open, mention_repo, mention_requested	ui/app/mention.zig:102; ui/app/timeline_view.zig:2989	partial	G7	Has mention parsing and file chips, but no eager or deferred result chips.
+src/gui/app_mention_chips.odin:117	mention_failure_tip	Format a bounded failure diagnostic for a mention chip	mention_failed	-	missing	G7	-
+src/gui/app_mention_chips.odin:133	mention_chip_path	Resolve a chip path relative to the session directory	-	ui/app/timeline_view.zig:3096; ui/app/files_view.zig:159	partial	G7	Source targets reach the file view. No matching home and parent path resolution found for mention chips.
+src/gui/app_mention_chips.odin:142	mention_chip	Show chip help and open the referenced source	-	ui/app/timeline_view.zig:3096	partial	G7	A file chip shows its path. No selector snapshot or keyboard activation found.
+src/gui/app_continue.odin:12	continue_ready	Allow continuation actions only for a registered extension command	-	-	missing	G7	-
+src/gui/app_continue.odin:19	continue_command	Send an edit or cancel request without changing the draft	-	-	missing	G7	-
+src/gui/app_continue.odin:28	draw_continuation	Show the pending continuation time, prompt, and controls	cancel_btn, continue_message, continue_pending, continue_time, continue_waiting	-	missing	G7	-
+src/gui/app_toasts.odin:56	toast_free	Release a toast's stored payload	-	ui/app/toasts.zig:48; ui/app/toasts.zig:136	done	G7	Fixed buffers need no separate free.
+src/gui/app_toasts.odin:62	toast_remove	Remove one toast from the stack	-	ui/app/toasts.zig:136	done	G7	-
+src/gui/app_toasts.odin:67	toasts_destroy	Discard the toast stack with the app	-	ui/app/toasts.zig:48; ui/app/toasts.zig:80	done	G7	Fixed storage needs no separate teardown.
+src/gui/app_toasts.odin:74	toast_push	Add a toast and cap the stack size	-	ui/app/toasts.zig:85	done	G7	-
+src/gui/app_toasts.odin:81	toast_err	Show an error toast and refresh a repeat	-	ui/app/toasts.zig:85; ui/app/toasts.zig:115	partial	G7	Only merges a repeat of the latest error. No Recent errors history.
+src/gui/app_toasts.odin:98	toast_undo	Store an Undo toast with the data to reverse the action	-	-	missing	G7	-
+src/gui/app_toasts.odin:103	toast_info	Show an informational toast	-	ui/app/toasts.zig:120	done	G7	-
+src/gui/app_toasts.odin:108	crash_notice	Notify the user about unseen crash logs at startup	crash_notice	-	missing	G7	-
+src/gui/app_toasts.odin:114	repository_undo	Identify repository actions that support Undo	-	-	out	G7	user decision zig-gui-tabs; no Git or jj view actions.
+src/gui/app_toasts.odin:118	undo_toast	Apply the action linked to a toast	-	ui/app/toasts.zig:331; ui/app/app.zig:1396	partial	G7	user decision zig-gui-tabs; Storage action is returned but not used. Settings is full-window. No session or project Undo; Git and jj actions are excluded.
+src/gui/app_toasts.odin:146	undo_key	Run the latest Undo toast outside an active text edit	-	-	missing	G7	-
+src/gui/app_toasts.odin:157	closed_title	Choose a session title for an Undo toast	-	ui/app/app.zig:485	partial	G7	The session title exists, but no close-view Undo route uses it.
+src/gui/app_toasts.odin:167	draw_toasts	Draw, pause, dismiss, and act on stacked toasts	copied, disk_open, dismiss_tip, toast_copy, toast_undo	ui/app/toasts.zig:253	partial	G7	No Undo button. Stack does not match the reference placement above the composer.
+src/gui/app_toasts.odin:224	settings_errors	List recent errors in Settings and allow copy	no_errors, sec_errors, toast_copy	-	missing	G7	-
+src/gui/app_toasts.odin:233	settings_errors.draw_error	Draw one recent error in Settings	-	-	missing	G7	-
+src/gui/app_toasts.odin:244	closing_ref	Save a session reference and title for close-view Undo	-	-	missing	G7	-
