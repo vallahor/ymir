@@ -717,7 +717,8 @@ test "timeline follow: scrolled up, new text stays below; Scroll to end and a pr
     try wheel_up(&f);
     try testing.expect(try shows(&f, "Scroll to end"));
     try apply(&f.timeline, arena,
-        \\{"seq":2,"session":"s","type":"item.started","data":{"id":"u2","kind":"user_message","status":"completed","data":{"text":"next prompt"}}}
+        \\{"seq":2,"session":"s","type":"item.started","data":{"id":"u2",
+        \\ "kind":"user_message","status":"completed","data":{"text":"next prompt"}}}
     );
     try testing.expect(try shows(&f, "next prompt"));
     try testing.expect(!try shows(&f, "Scroll to end"));
@@ -758,7 +759,8 @@ test "timeline follow: the Scroll to end pill has its arrow, outline and queued 
     _ = try f.record();
     try wheel_up(&f);
     const pill = try f.record();
-    try testing.expect(std.mem.find(u8, pill, "color=surface radius=pill tag=scroll_to_end") != null);
+    const card = "color=surface radius=pill tag=scroll_to_end";
+    try testing.expect(std.mem.find(u8, pill, card) != null);
     try testing.expect(std.mem.find(u8, pill, "icon=arrow_down") != null);
     try testing.expect(std.mem.find(u8, pill, "role=small color=muted \"Scroll to end\"") != null);
     f.queued = 2;
@@ -871,7 +873,9 @@ fn tip_of(f: *MarkdownFrame, tag: []const u8) ![]const u8 {
 // reference: app_markdown.odin:1037-1100 (md_code_buttons: Wrap, Run for shell fences, Copy;
 // tips i18n.odin:2352-2355), app_term.odin:120-150 (shell_command, shell_lang)
 test "markdown: a shell fence has Run, its tips name each button, other fences have no Run" {
-    var f = try MarkdownFrame.init("```sh\n$ ls -la\nfile.txt\n$ pwd\n```\n\n```python\nprint(1)\n```");
+    var f = try MarkdownFrame.init(
+        "```sh\n$ ls -la\nfile.txt\n$ pwd\n```\n\n```python\nprint(1)\n```",
+    );
     defer f.deinit();
     _ = try f.record();
     try f.renderer.move_to(f.ctx, "markdown_fence");

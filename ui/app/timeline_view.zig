@@ -2078,7 +2078,11 @@ fn scroll_to_end(ctx: *Context, queued: u32) Error!bool {
     });
     const color: ColorToken = if (hit.hovered) .strong else .muted;
     const arrow: ymui.command.Icon = .arrow_down;
-    _ = try ymui.label(ctx, @src(), arrow.glyph(), .{ .icon = arrow, .color = color, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), arrow.glyph(), .{
+        .icon = arrow,
+        .color = color,
+        .wrap = .none,
+    });
     _ = try ymui.label(ctx, @src(), text, .{ .role = .small, .color = color, .wrap = .none });
     ymui.element.box_end(ctx);
     ymui.layer.layer_end(ctx);

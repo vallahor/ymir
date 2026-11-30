@@ -1269,7 +1269,8 @@ fn wrap_frames(
 test "app timeline: Run on a shell block types its command into a terminal" {
     const json =
         \\{"session":{"id":"s_beta","status":"idle","last_seq":2},"snapshot_seq":2,"items":[
-        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"```sh\n$ ls -la\nout\n```"}}]}
+        \\{"id":"a","kind":"agent_message","status":"completed",
+        \\ "data":{"text":"```sh\n$ ls -la\nout\n```"}}]}
     ;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
