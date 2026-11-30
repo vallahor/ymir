@@ -612,6 +612,43 @@ test "tool card: the code spans of an output line touch, with no gap between the
     }
 }
 
+// reference: app_markdown.odin:585 (TAB_COLUMNS: a tab is 4 columns of a code line)
+test "tool card: a tab in an output line and in a diff line is four columns wide" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"args\":{\"path\":\"a.lua\"},\"output\":\"\\tlocal x\\nlocal y\"," ++
+            "\"x-ymir/highlight\":[{\"field\":\"output\",\"spans\":[[1,5,1],[9,5,1]]}]",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    try click(&f, try label_center(&try f.frame(), "Read"));
+    const result = try f.frame();
+    // A mono column: the advance of one letter of "local".
+    const column = (try label_box(&result, "local")).width / 5;
+    var found: [2]f32 = undefined;
+    var count: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text or count == 2) continue;
+        if (!std.mem.eql(u8, result.bytes(cmd.kind.text.text), "local")) continue;
+        found[count] = cmd.box.x;
+        count += 1;
+    }
+    try testing.expectEqual(2, count);
+    try testing.expectEqual(found[1] + 4 * column, found[0]);
+
+    var edit = try MarkdownFrame.init_tool(
+        "edit",
+        "\"args\":{\"path\":\"a.lua\",\"oldText\":\"a\",\"newText\":\"\\tb\"}",
+        "completed",
+    );
+    defer edit.deinit();
+    try open_group(&edit);
+    const diff = try edit.frame();
+    const plus = try label_box(&diff, "+");
+    try testing.expectEqual(plus.x + 5 * plus.width, (try label_box(&diff, "b")).x);
+}
+
 fn click(f: *MarkdownFrame, point: ymui.event.Point) !void {
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
     _ = try f.record();
