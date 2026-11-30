@@ -2047,6 +2047,35 @@ test "lsp scout: a line without the name asks nothing" {
     try testing.expect(guessed.items.len > 0);
 }
 
+// reference: src/agent_core/scout_test.odin:8
+test "reference scout: the relation seam stops before language server IO" {
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var lsp_tool: tool_module.LspTool = .{ .client = &fixture.client, .table = &fixture.table };
+    const relations = lsp_tool.semantic();
+    const arena = fixture.arena_state.allocator();
+    const question: @import("../scout/query.zig").SemanticQuestion = .{
+        .relation = .references,
+        .root = fixture.workspace,
+        .path = try std.fs.path.join(arena, &.{ fixture.workspace, "not-read" }),
+        .line = 1,
+        .name = "alpha",
+        .offset = 0,
+        .limit = 4,
+    };
+    var cancelled = question;
+    cancelled.cancelled = true;
+    const stopped = try relations.relations(relations.context, arena, cancelled);
+    try testing.expectEqual(.cancelled, stopped.status);
+    var expired = question;
+    expired.deadline_ns = 0;
+    const late = try relations.relations(relations.context, arena, expired);
+    try testing.expectEqual(.timeout, late.status);
+    const denied = try relations.relations(relations.context, arena, question);
+    try testing.expectEqual(.blocked, denied.status);
+}
+
 /// The bounds after each semantic detail of a scout references query.
 const BOUNDS = "; rejected targets 0; omitted returned targets 0; bounds: 2 seeds, 4 requests, " ++
     "8 targets/request, 4 edges; unqueried relations unknown";

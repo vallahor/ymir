@@ -60,6 +60,10 @@ const USAGE = "lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"
 /// Relation rows one scout question returns at most, and rows taken from one server answer.
 const RELATIONS: u32 = 4;
 const RELATION_TARGETS: u32 = 8;
+/// The seed source of a relation question: its path bytes, its folders and its size at most.
+const RELATION_PATH_BYTES_MAX: u32 = 4096;
+const RELATION_PATH_DEPTH_MAX: u32 = 64;
+const RELATION_FILE_BYTES_MAX: u32 = 256 * 1024;
 
 pub const LspTool = struct {
     client: *Client,
@@ -198,6 +202,23 @@ pub const LspTool = struct {
         question: query.SemanticQuestion,
     ) Allocator.Error!query.SemanticAnswer {
         const tool: *LspTool = @ptrCast(@alignCast(context));
+        // Before any language server IO: the cancel, then the deadline, then the source.
+        if (question.cancelled) return .{
+            .status = .cancelled,
+            .detail = "scout cancelled before language server IO",
+        };
+        const within_ns = @min(
+            query.SEMANTIC_WAIT_NS,
+            question.deadline_ns orelse query.SEMANTIC_WAIT_NS,
+        );
+        if (within_ns == 0) return .{
+            .status = .timeout,
+            .detail = "scout deadline reached before language server IO",
+        };
+        if (!try tool.relation_source(arena, question)) return .{
+            .status = .blocked,
+            .detail = "source is not admitted bounded regular source",
+        };
         const answer = try tool.client.ask(arena, tool.table, .{
             .kind = switch (question.relation) {
                 .definition => .definition,
@@ -206,7 +227,7 @@ pub const LspTool = struct {
             .path = question.path,
             .line = question.line,
             .symbol = question.name,
-            .within_ns = query.SEMANTIC_WAIT_NS,
+            .within_ns = within_ns,
             .route = .scout,
         });
         if (answer.source == .server and !answer.failed) {
@@ -234,6 +255,38 @@ pub const LspTool = struct {
             .detail = try relation_detail(arena, why, 0, 0),
             .partial = true,
         };
+    }
+
+    /// The seed's source is a clean path under the scan root, reached through folders only, and
+    /// a regular file of at most RELATION_FILE_BYTES_MAX bytes.
+    fn relation_source(
+        tool: *LspTool,
+        arena: Allocator,
+        question: query.SemanticQuestion,
+    ) Allocator.Error!bool {
+        const io = tool.client.options.io;
+        const workspace = tool.client.options.workspace;
+        const root = try std.fs.path.resolve(arena, &.{ workspace, question.root });
+        const path = try std.fs.path.join(arena, &.{ workspace, question.path });
+        if (path.len > RELATION_PATH_BYTES_MAX) return false;
+        if (!std.mem.eql(u8, try std.fs.path.resolve(arena, &.{path}), path)) return false;
+        if (!std.mem.eql(u8, path, root)) {
+            if (!std.mem.startsWith(u8, path, root)) return false;
+            if (path.len == root.len or !std.fs.path.isSep(path[root.len])) return false;
+        }
+        var components: u32 = 0;
+        for (1..path.len + 1) |end| {
+            if (end != path.len and !std.fs.path.isSep(path[end])) continue;
+            components += 1;
+            if (components > RELATION_PATH_DEPTH_MAX) return false;
+            const stat = std.Io.Dir.cwd().statFile(io, path[0..end], .{
+                .follow_symlinks = false,
+            }) catch return false;
+            if (end < path.len) {
+                if (stat.kind != .directory) return false;
+            } else if (stat.kind != .file or stat.size > RELATION_FILE_BYTES_MAX) return false;
+        }
+        return true;
     }
 
     /// The server's locations as rows, within the relation bounds: from the question's offset,

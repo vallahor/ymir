@@ -6658,6 +6658,152 @@ test "ledger harness reference: a refused watch refresh keeps the pending result
     try testing.expect(watches.items[0].pending);
 }
 
+/// One native turn of `native` on its fake provider, to its end.
+fn watch_turn(native: *ScoutTestProvider.Native) !void {
+    const agent = native.agent();
+    try agent.prompt(.{ .text = "go" });
+    const poll_count_max = 30_000;
+    for (0..poll_count_max) |_| {
+        const output = agent.next() orelse return error.MissingTurn;
+        switch (output) {
+            .done => return,
+            .failure, .ended => return error.UnexpectedTurnEnd,
+            .pending => try Io.sleep(testing.io, .fromMilliseconds(1), .awake),
+            else => {},
+        }
+    }
+    return error.TurnTimeout;
+}
+
+/// The history messages that are a scout watch notice.
+fn watch_notices(native: *ScoutTestProvider.Native) u32 {
+    var count: u32 = 0;
+    for (native.history.items()) |message| for (message.blocks) |block| {
+        if (block == .text and std.mem.startsWith(u8, block.text, "[scout watch result]")) {
+            count += 1;
+        }
+    };
+    return count;
+}
+
+/// The text blocks of `messages`, joined.
+fn watch_history_text(
+    arena: Allocator,
+    messages: []const @import("../providers/types.zig").Message,
+) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (messages) |message| for (message.blocks) |block| {
+        if (block == .text) try out.appendSlice(arena, block.text);
+    };
+    return out.items;
+}
+
+/// The system message of the provider request `index`, as JSON text.
+fn watch_system(arena: Allocator, provider: *ScoutTestProvider, index: usize) ![]const u8 {
+    const body = provider.server.bodies.items[index];
+    const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{
+        .allocate = .alloc_always,
+    });
+    const messages = request.object.get("messages") orelse return error.MissingMessages;
+    if (messages.array.items.len == 0) return error.MissingSystem;
+    return std.json.Stringify.valueAlloc(arena, messages.array.items[0], .{});
+}
+
+// reference: src/agent_core/scout_watch_test.odin:63
+test "reference scout watch: a request takes one changed result; a fold resends it once" {
+    const io = testing.io;
+    var project: ReferenceProject = undefined;
+    try project.init_at(.full, "source");
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    try project.write("source/map.odin", "package sample\nAlpha :: struct {value: int}\n");
+    try project.start_with_session("watch");
+    defer project.session.deinit();
+    const watched = project.session.tools().run(arena, .{
+        .id = "map",
+        .name = "scout",
+        .args_json = "{\"watch\":true}",
+    }, &project.stop);
+    errdefer std.debug.print("watch:\n{s}\n", .{watched.text});
+    try testing.expect(!watched.is_error);
+    try testing.expectEqual(1, project.session.watches.count);
+    var provider: ScoutTestProvider = undefined;
+    try provider.start(&project, &.{
+        .{ .script = .{ .text = "unchanged" } },
+        .{ .script = .{ .text = "changed" } },
+        .{ .script = .{ .text = "again" } },
+        .{ .script = .{ .text = "Synthetic summary." } },
+        .{ .script = .{ .text = "after fold" } },
+        .{ .script = .{ .text = "after fold again" } },
+        .{ .script = .{ .tool_name = "scout", .tool = "x", .tool_args = "{\"watch\":false}" } },
+        .{ .script = .{ .text = "refused" } },
+        .{ .script = .{ .text = "stopped" } },
+    });
+    defer provider.close();
+    const native = &provider.native;
+    try native.history.append_text(.user, "Synthetic task.");
+    // An unchanged source adds nothing.
+    try watch_turn(native);
+    try testing.expectEqual(0, watch_notices(native));
+    const initial_count = native.history.items().len;
+    const old = try watch_history_text(arena, native.history.items());
+    const prefix = try watch_system(arena, &provider, 0);
+    // A changed source appends one notice; the prefix and the earlier messages stay.
+    try project.write("source/map.odin", "package sample\nBeta :: struct {value: int}\n");
+    try watch_turn(native);
+    try testing.expectEqual(1, watch_notices(native));
+    try testing.expectEqualStrings(prefix, try watch_system(arena, &provider, 1));
+    const items = native.history.items();
+    try reference_contains(try watch_history_text(arena, items[initial_count..]), "Beta");
+    try testing.expectEqualStrings(old, try watch_history_text(arena, items[0..initial_count]));
+    try watch_turn(native);
+    try testing.expectEqual(1, watch_notices(native));
+    // An ordinary successful fold marks one resend, not a persistent reminder.
+    const fold_at = native.fold_at.load(.acquire);
+    native.set_fold_at(1);
+    try testing.expect((try native.agent().compact(arena)) == .changed);
+    try testing.expectEqual(1, native.folds);
+    native.set_fold_at(fold_at);
+    const folded = watch_notices(native);
+    try watch_turn(native);
+    try testing.expectEqual(folded + 1, watch_notices(native));
+    try watch_turn(native);
+    try testing.expectEqual(folded + 1, watch_notices(native));
+    // A refusal still blocks a stop; the ordinary gate is not bypassed.
+    const gate_types = @import("agent.zig");
+    native.gate = .{ .check_fn = struct {
+        fn check(_: ?*anyopaque, _: gate_types.ToolCall) gate_types.GateResult {
+            return .{ .deny = "scout refused" };
+        }
+    }.check };
+    try watch_turn(native);
+    try testing.expectEqual(1, project.session.watches.count);
+    const refused = refused: {
+        for (native.history.items()) |message| for (message.blocks) |block| {
+            if (block != .tool_result) continue;
+            for (block.tool_result.parts) |part| {
+                if (part != .text) continue;
+                if (std.mem.find(u8, part.text, "scout refused") != null) break :refused true;
+            }
+        };
+        break :refused false;
+    };
+    try testing.expect(refused);
+    native.gate = project.gate.agent_gate();
+    // A local stop does not open the source, even when the watched folder is gone.
+    try project.fixture.dir.rename("repo/source", project.fixture.dir, "repo/moved", io);
+    const stop = try project.run("stop", "return tools.scout{path='./',watch=false}", false);
+    errdefer std.debug.print("stop:\n{s}\n", .{stop.text});
+    try testing.expect(!stop.is_error);
+    try testing.expectEqual(0, project.session.watches.count);
+    try project.fixture.dir.rename("repo/moved", project.fixture.dir, "repo/source", io);
+    const stopped = native.history.items().len;
+    try project.write("source/map.odin", "package sample\nGamma :: struct {}\n");
+    try watch_turn(native);
+    try testing.expectEqual(folded + 1, watch_notices(native));
+    try testing.expectEqual(stopped + 2, native.history.items().len);
+}
+
 // reference: src/agent_core/scout_evidence_fold_test.odin:12
 test "ledger harness reference: a fold carries only shown scout evidence" {
     var project: ReferenceProject = undefined;
