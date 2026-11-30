@@ -772,6 +772,37 @@ test "turn card: a running turn shows no card" {
     try testing.expect(std.mem.find(u8, recorded, "changed file") == null);
 }
 
+// reference: src/gui/app_extra_rows.odin:58-100 (layout_extra), :46-56 (custom_head) and
+// src/i18n/i18n.odin:2300, :2305 (compacted_row, reduction_tip)
+test "extra rows: a compaction says Context compacted with its tip; a custom row has its head" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"c\",\"kind\":\"compaction\",\"status\":\"completed\"," ++
+        "\"data\":{\"summary\":\"The goal was a parser.\"}}," ++
+        "{\"id\":\"x\",\"kind\":\"x-ymir/custom\",\"status\":\"completed\"," ++
+        "\"data\":{\"custom_type\":\"subagent\",\"display\":true," ++
+        "\"text\":\"\\n  \\n  **Done**: 3 files\\nmore\"}}]}");
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "color=muted \"Context compacted\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=muted \"subagent\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=faint_text \"Done: 3 files\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"compaction\"") == null);
+    _ = try tip_of(&f, "extra_row");
+    var joined: std.Io.Writer.Allocating = .init(gpa);
+    defer joined.deinit();
+    for (f.ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (joined.written().len > 0) try joined.writer.writeByte(' ');
+        try joined.writer.writeAll(f.ctx.event_text(cmd.kind.text.text));
+    }
+    try testing.expectEqualStrings(
+        "Estimates describe active context. The session file keeps every message.",
+        joined.written(),
+    );
+}
+
 // no reference test: git grep -n 'tool_last_line' a0301b53d -- 'src/gui/*test*' (none);
 // reference: src/gui/app_layout.odin:699-704 (a folded running tool: its last output line)
 test "tool card: a folded running tool shows its last output line" {

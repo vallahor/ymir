@@ -3353,9 +3353,14 @@ fn draw_line(
             const options: ymui.element.LabelOptions = .{ .color = .danger, .wrap = .none };
             _ = try ymui.label(ctx, @src(), piece_of(part, line), options);
         },
-        .note => {
-            _ = try ymui.label(ctx, @src(), @tagName(row.kind), .{ .color = .faint, .wrap = .none });
-            _ = try ymui.label(ctx, @src(), clip(if (part.len > 0) part else row.title), .{ .color = .muted, .wrap = .none });
+        .note => switch (row.kind) {
+            .compaction, .@"x-ymir/custom" => try draw_extra(ctx, row),
+            else => {
+                const kind_options: ymui.element.LabelOptions = .{ .color = .faint, .wrap = .none };
+                _ = try ymui.label(ctx, @src(), @tagName(row.kind), kind_options);
+                const text = clip(if (part.len > 0) part else row.title);
+                _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
+            },
         },
         .tool => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
@@ -4476,6 +4481,68 @@ fn code_role(role: wire.HighlightRole) CodeRole {
     return switch (role) {
         inline else => |tag| @field(CodeRole, @tagName(tag)),
     };
+}
+
+// reference: src/i18n/i18n.odin:2300 (compacted_row) and :2305 (reduction_tip)
+const COMPACTED_ROW = "Context compacted";
+const REDUCTION_TIP = "Estimates describe active context. The session file keeps every message.";
+/// The code points of a custom row's first line that are shown.
+/// reference: src/gui/app_extra_rows.odin:43 (HEAD_RUNES)
+const HEAD_RUNES = 200;
+const HEAD_BYTES_MAX = HEAD_RUNES * 4;
+
+/// A compaction or custom row: a dim label (the text color under the pointer), then a custom
+/// row's head in faint text; a compaction has the reduction tip. The wire has no token counts
+/// and no reduction kind, so the compaction label is always the one for an unknown size.
+/// reference: src/gui/app_extra_rows.odin:58-100 (layout_extra) and :26-41 (reduction_label)
+fn draw_extra(ctx: *Context, row: RowView) Error!void {
+    const compaction = row.kind == .compaction;
+    const id = try ymui.row_begin(ctx, @src(), .{ .tag = "extra_row", .gap = .sm });
+    const hot = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
+    const color: ymui.command.ColorToken = if (hot) .text else .muted;
+    const label = if (compaction) COMPACTED_ROW else clip(row.title);
+    _ = try ymui.label(ctx, @src(), label, .{ .color = color, .wrap = .none });
+    var buffer: [HEAD_BYTES_MAX]u8 = undefined;
+    const head = if (compaction) "" else custom_head(row.body, &buffer);
+    if (head.len > 0) {
+        _ = try ymui.label(ctx, @src(), head, .{ .color = .faint_text, .wrap = .none });
+    }
+    ymui.row_end(ctx);
+    if (compaction) try ymui.tooltip(ctx, id, REDUCTION_TIP, .above);
+}
+
+/// The first nonempty line of a custom row, cut to `HEAD_RUNES` code points, with no `**`.
+/// reference: src/gui/app_extra_rows.odin:46-56 (custom_head)
+fn custom_head(text: []const u8, buffer: *[HEAD_BYTES_MAX]u8) []const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r\x0b\x0c");
+        if (trimmed.len == 0) continue;
+        var runes: u32 = 0;
+        var end: usize = 0;
+        for (trimmed, 0..) |byte, index| {
+            if (index == HEAD_BYTES_MAX) break;
+            if (byte & 0xC0 != 0x80) {
+                if (runes == HEAD_RUNES) break;
+                runes += 1;
+            }
+            end = index + 1;
+        }
+        const head = trimmed[0..end];
+        var len: usize = 0;
+        var index: usize = 0;
+        while (index < head.len) {
+            if (std.mem.startsWith(u8, head[index..], "**")) {
+                index += 2;
+                continue;
+            }
+            buffer[len] = head[index];
+            len += 1;
+            index += 1;
+        }
+        return buffer[0..len];
+    }
+    return "";
 }
 
 fn clip(text: []const u8) []const u8 {

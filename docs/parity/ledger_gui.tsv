@@ -542,10 +542,10 @@ src/gui/app_diff_find.odin:89	find_row	Highlight matches on the visible diff lin
 src/gui/app_diff_find.odin:116	find_bar	Show a floating find bar over the diff list	find_hint	-	missing	G7	-
 src/gui/app_diff_find.odin:134	find_box	Draw the search field, match count, and navigation	find_close_tip, find_next_tip, find_none, find_prev_tip	ui/app/timeline_find.zig:114; ui/app/timeline_find.zig:179	partial	G7	Works in the conversation only. No shared diff find bar.
 src/gui/app_diff_find.odin:170	find_box.btn	Draw find navigation and close buttons with help	-	ui/app/timeline_find.zig:206	partial	G7	Conversation buttons exist, but no matching tooltips.
-src/gui/app_extra_rows.odin:15	group_digits	Group decimal digits without rounding	-	-	missing	G7	-
-src/gui/app_extra_rows.odin:26	reduction_label	Label context reductions with exact before and after token counts	compacted_row, compacted_tokens, history_summarized, reduction_before, reduction_estimates, tool_results_reduced	-	missing	G7	-
-src/gui/app_extra_rows.odin:46	custom_head	Select a custom row's first nonempty line without bold markup	-	ui/app/timeline_view.zig:699; ui/app/timeline_view.zig:2630	partial	G7	Shows a raw first line.
-src/gui/app_extra_rows.odin:58	layout_extra	Draw compacted, branch, and custom rows with expandable Markdown	branch_summary, reduction_tip	ui/client/timeline.zig:636; ui/app/timeline_view.zig:691	partial	G7	Uses generic note rows without expansion or reduction details.
+src/gui/app_extra_rows.odin:15	group_digits	Group decimal digits without rounding	-	-	missing	G7	Wire gap: CompactionData has no token counts to group.
+src/gui/app_extra_rows.odin:26	reduction_label	Label context reductions with exact before and after token counts	compacted_row, compacted_tokens, history_summarized, reduction_before, reduction_estimates, tool_results_reduced	ui/app/timeline_view.zig:4496	partial	C2	Always compacted_row: wire gap, CompactionData has no token counts and no reduction kind.
+src/gui/app_extra_rows.odin:46	custom_head	Select a custom row's first nonempty line without bold markup	-	ui/app/timeline_view.zig:4514	done	C2	-
+src/gui/app_extra_rows.odin:58	layout_extra	Draw compacted, branch, and custom rows with expandable Markdown	branch_summary, reduction_tip	ui/client/timeline.zig:636; ui/app/timeline_view.zig:4496	partial	C2	Dim label (text under the pointer), custom head in faint text, reduction_tip on a compaction. No click to expand the Markdown and no chevron. No branch row: the wire has no branch summary kind.
 src/gui/app_tools.odin:50	tool_outs_find	Find cached tool output for an item	-	ui/app/timeline_view.zig:589	partial	G7	Uses the timeline row cache, not a separate output lookup.
 src/gui/app_tools.odin:57	tool_outs_clear	Clear cached output when the view resets	-	ui/app/timeline_view.zig:320	done	G7	-
 src/gui/app_tools.odin:65	tool_outs_destroy	Release cached output with the view	-	ui/app/timeline_view.zig:309	done	G7	-
