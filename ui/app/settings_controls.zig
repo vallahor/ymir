@@ -30,7 +30,7 @@ const LIST_ROWS_MAX: u32 = 10;
 const WHEEL_LINES: f32 = 3;
 
 /// A length in logical pixels in the frame's unit; `cells`: the length in a cell frame.
-fn px(ctx: *const Context, pixels: f32, cells: f32) f32 {
+pub fn px(ctx: *const Context, pixels: f32, cells: f32) f32 {
     if (ctx.metrics.unit != .pixel) return cells;
     return @round(pixels * ctx.metrics.line / 20);
 }

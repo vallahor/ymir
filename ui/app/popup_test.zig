@@ -130,6 +130,28 @@ test "settings shortcut: a draft has workspace pages and local session notes" {
     try testing.expect(screen.app.current() == null);
 }
 
+// reference: src/gui/app_providers.odin:747-750
+test "settings providers: Escape in a provider form goes back to the list, not out of Settings" {
+    var screen: Screen = .{};
+    const wide: Metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    try screen.init_draft(wide);
+    defer screen.deinit();
+    screen.app.settings_window.open_page(.providers);
+    const providers = &screen.app.palette.providers;
+    const listed = [_]wire.ProviderInfo{
+        .{ .id = "anthropic", .name = "Anthropic", .key_env = "ANTHROPIC_API_KEY" },
+    };
+    providers.fill(.{ .providers = &listed }, .list);
+    providers.view = .{ .provider = 0 };
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("providers_back") != null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("settings_window") != null);
+    try testing.expect(providers.view == .list);
+    try testing.expect(screen.ctx.find_tag("providers_note") != null);
+}
+
 test "settings shortcut: Command comma toggles the page unless a card owns the keys" {
     var screen: Screen = .{};
     try screen.init(pixels);

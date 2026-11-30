@@ -485,7 +485,9 @@ fn perform_intent(
         .grammars_never => try grammars_never(app, client, arena),
     }
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
-    if (app.palette.providers.take_wanted()) |call| try provider_call(app, client, arena, call);
+    if (app.palette.providers.take_wanted()) |call| {
+        try provider_call(app, client, arena, project, call);
+    }
     // Settings uses the current main session's runner. No session is not a host refusal.
     if (app.current()) |session| {
         if (app.settings_window.fff.take_command()) |command| {
@@ -790,7 +792,8 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
     // The providers' names and key states head the model groups.
     if (client.serves(.@"x-ymir/providers/list")) {
         const page = &app.palette.providers;
-        if (client.call(arena, .@"x-ymir/providers/list", params)) |listed| {
+        const list_params: wire.ProvidersListParams = .{ .session = params.session };
+        if (client.call(arena, .@"x-ymir/providers/list", list_params)) |listed| {
             page.fill(listed, .list);
         } else |err| switch (err) {
             error.Remote => {},
@@ -1141,23 +1144,42 @@ fn grammars_status(
 }
 
 /// The Providers page's call: the list, a key to set or remove, or a sign-in to start, stop or
-/// end. The reply is the new list; a refusal shows its reason on the page.
+/// end. The reply is the new list; a refusal shows its reason on the page. With no session the
+/// host answers the list and the keys for `project`; a sign-in needs a session's runner.
 fn provider_call(
     app: *App,
     client: *Client,
     arena: Allocator,
+    project: Project,
     call: providers_file.Call,
 ) Error!void {
     const page = &app.palette.providers;
-    const current = app.current() orelse return page.refused("No open session");
-    const session = try arena.dupe(u8, current);
+    const session = if (app.current()) |current| try arena.dupe(u8, current) else "";
+    var project_id: ?[]const u8 = null;
+    var root: ?[]const u8 = null;
+    if (session.len == 0) {
+        switch (call) {
+            .list, .set, .remove => {},
+            .sign_in, .cancel, .sign_out => return page.refused("No open session"),
+        }
+        switch (project) {
+            .id => |id| project_id = id,
+            .root => |path| root = path,
+        }
+    }
     const result = switch (call) {
-        .list => client.call(arena, .@"x-ymir/providers/list", .{ .session = session }),
+        .list => client.call(arena, .@"x-ymir/providers/list", .{
+            .session = session,
+            .project = project_id,
+            .root = root,
+        }),
         .set, .remove => |index| set: {
             const params: wire.ProviderKeyParams = .{
                 .session = session,
                 .provider = try arena.dupe(u8, page.id(index)),
                 .key = if (call == .set) try arena.dupe(u8, page.key()) else null,
+                .project = project_id,
+                .root = root,
             };
             break :set client.call(arena, .@"x-ymir/providers/key", params);
         },
