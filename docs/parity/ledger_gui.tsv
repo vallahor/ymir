@@ -262,3 +262,115 @@ src/gui/app_ctxmeter.odin:31	ctx_text	Format percent and used versus available t
 src/gui/app_ctxmeter.odin:37	pen_ring	Place the context meter and counts in the status line	-	ui/app/status.zig:495; ui/app/status.zig:756	partial	G1	Text and glyph exist; no interactive ring or threshold colors.
 src/gui/app_ctxmeter.odin:49	draw_ctx_popup	Show context, token, cache and cost details with Compact and Compress	compact_btn, compact_busy_tip, ctx_compress, ctx_compress_tip, ctx_compress_toast, ctx_pop_cache, ctx_pop_context, ctx_pop_cost, ctx_pop_input, ctx_pop_output	-	missing	G1	Command aliases do not provide this popup or distinct actions.
 src/gui/app_ctxmeter.odin:115	compact_now	Request compaction only when idle and not switching	compact_busy_tip	ui/app/link.zig:561; ui/app/link.zig:567	partial	G1	Wire request exists; no matching GUI guard and disabled reason.
+src/gui/app_security.odin:26	start_model	Choose the start model from the explicit pick and defaults, with a separate reopen rule	-	ui/app/link.zig:241; ui/app/link.zig:301; ui/app/link.zig:707	partial	G3	Effective project settings and draft pinning exist; no matching last-pick and reopen-default policy found.
+src/gui/app_security.odin:40	agent_start	Start or reopen an agent with project mode, model, fallback, backend and optional fork source	claude_no_host, ymir_no_host	ui/app/link.zig:301; ui/app/link.zig:544; ui/app/link.zig:707	partial	G3	Create and open exist; the GUI create call does not assemble the reference start parameters.
+src/gui/app_security.odin:78	agent_start_env	Clear the old worker folder before assembling the start environment	-	-	out	G3	Local launch bookkeeping.
+src/gui/app_security.odin:86	agent_env	Assemble runner environment variables from GUI settings	-	-	out	G3	The wire client does not assemble a process environment. Mode and settings UI have separate rows.
+src/gui/app_security.odin:105	on_path	Check for a program on PATH	-	-	out	G3	Local executable discovery.
+src/gui/app_security.odin:112	ymir_start_tick	Warn once when the session agent has been silent for 20 seconds	ymir_start_slow	-	missing	G3	-
+src/gui/app_security.odin:125	mode_usable	Allow mode changes only when the agent supports them or has exited	-	ui/app/prompt_footer.zig:137; ui/app/link.zig:953	partial	G3	Uses wire setting controls and error responses, not the reference capability gate.
+src/gui/app_security.odin:131	mode_set	Send a live mode change and track acknowledgement, or save it for the next start	-	ui/app/link.zig:853; ui/app/link.zig:953	partial	G3	Updates on a successful settings write; no pending mode chip.
+src/gui/app_security.odin:144	mode_keep	Save an acknowledged project mode or keep a side session's own mode	-	ui/app/link.zig:853; ui/app/link.zig:984	partial	G3	Project settings writes exist; no separate side-session mode path found.
+src/gui/app_security.odin:158	btw_mode_lower	Lower the mode of more permissive side sessions when the project mode drops	-	-	missing	G3	-
+src/gui/app_security.odin:169	silent_response	Settle internal command responses and report failures without changing the draft	sandbox_cmd_off, sandbox_cmd_on, ymir_cmd_failed	ui/app/link.zig:953; ui/app/link.zig:980	partial	G3	Typed settings errors replace mode steer replies; no matching pending acknowledgement or sandbox feedback here.
+src/gui/app_security.odin:185	self_exe	Find the executable path	-	-	out	G3	Local process identity.
+src/gui/app_security.odin:193	host_link_wanted	Select host transport when available	-	-	out	G3	Zig uses the host wire as its normal transport.
+src/gui/app_security.odin:199	link_sync_start	Sync changed runner start settings before a prompt	-	ui/app/link.zig:706	partial	G3	Pins model and thinking for the first draft prompt; no equivalent full pre-prompt sync in the GUI.
+src/gui/app_security.odin:208	link_workers	Select and remember the host project's worker source	-	ui/app/app.zig:382; ui/app/workers.zig:320	partial	G3	Zig loads worker data but does not maintain this list of worker folders.
+src/gui/app_security.odin:222	link_lazy	Defer runner creation on launch until a session is opened or started	-	ui/gui/HostConnection.zig:244; ui/app/link.zig:544	partial	G3	Zig can load a draft without a runner, but still draws a composer; user decision 128.
+src/gui/app_security.odin:228	host_state	Select the host state folder, including a fake host override	-	-	out	G3	Local host setup.
+src/gui/app_security.odin:234	headless_fake	Detect a test run with fake agents	-	-	out	G3	Test setup.
+src/gui/app_security.odin:240	headless_eager_launch	Open a continued fixture eagerly for headless scripts	-	-	out	G3	Test setup.
+src/gui/app_security.odin:246	unstarted_start	Create a session on the first prompt and hold the send until it is ready	-	ui/app/link.zig:567	partial	G3	Zig has a draft-to-session path; explicit Start must replace first-prompt start in the no-session GUI; user decision 128.
+src/gui/app_security.odin:256	host_link_available	Check whether the reference platform supports its local host link	-	-	out	G3	Transport platform selection.
+src/gui/app_security.odin:264	link_start	Connect to the host, create or open the right session, and apply start settings	not_a_dir, ymir_start_failed	ui/gui/HostConnection.zig:244; ui/app/link.zig:301; ui/app/link.zig:544	partial	G3	Host connection and create/open exist; the GUI create path does not pass fork data or the reference start settings bundle.
+src/gui/app_thinking_levels.odin:21	thinking_source_name	Map the effective thinking source to a display name	thinking_from	ui/app/status.zig:171; ui/app/status.zig:325	done	G3	-
+src/gui/app_thinking_levels.odin:29	session_levels	Get the levels of the active model	-	ui/app/status.zig:334	partial	G3	Zig uses provider rules and model ID checks rather than the reference model-level catalog.
+src/gui/app_thinking_levels.odin:37	model_menu_levels	Choose the current levels and readonly state for the session or target worker	-	ui/app/status.zig:334; ui/app/status.zig:350; ui/app/palette.zig:2138	partial	G3	Supports a readonly child backend; no matching worker target or unsupported saved-level row.
+src/gui/app_thinking_levels.odin:57	thinking_band_label	Label the model picker's thinking band with its inherited source	thinking_label	ui/app/palette.zig:2138	done	G3	-
+src/gui/app_thinking_levels.odin:65	thinking_chip	Show nondefault thinking and its source in the session chip	-	ui/app/status.zig:355; ui/app/prompt_footer.zig:111	done	G3	-
+src/gui/app_thinking_levels.odin:80	thinking_select	Offer levels, an optional Inherit row and legacy values in a settings selector	set_is_default	ui/app/palette.zig:2138	partial	G3	The model picker has levels but not this scoped settings selector.
+src/gui/app_thinking_levels.odin:106	thinking_general	Resolve the configured global value or adaptive by default	thinking_from	ui/app/status.zig:325; ui/app/status.zig:329	partial	G3	Shows the effective wire value, not a separate General base for inheritance selectors.
+src/gui/app_thinking_levels.odin:112	thinking_general_row	Edit or reset the General default thinking level in Settings	set_thinking, set_thinking_note	-	missing	G3	-
+src/gui/app_thinking_levels.odin:134	thinking_view_destroy	Free and clear the local project settings cache	-	-	out	G3	Local settings storage lifetime.
+src/gui/app_thinking_levels.odin:141	thinking_view_read	Read and cache the active project's own thinking override	-	ui/app/link.zig:241; ui/app/status.zig:462	partial	G3	Wire reads provide the effective value and layer; no matching project selector cache.
+src/gui/app_thinking_levels.odin:158	thinking_project_row	Edit or reset project thinking with the inherited value and source shown	set_thinking_project, set_thinking_project_note, thinking_inherit	-	missing	G3	-
+src/gui/app_thinking_levels.odin:174	thinking_project_write	Write or remove the project override and refresh the selector	-	ui/app/link.zig:853	partial	G3	Draft writes a project value; no matching reset and reload flow in Settings.
+src/gui/app_thinking_levels.odin:186	thinking_workers_row	Edit or reset the worker default with project or General inheritance	thinking_from, thinking_inherit, wk_thinking, wk_thinking_note	-	missing	G3	workers.zig stores the value, but no matching Settings row was found.
+src/gui/app_center.odin:50	center_layout	Draw the center and composer even in the unstarted view	-	ui/app/app.zig:1611; ui/app/app.zig:1796	partial	G3	Zig still draws the no-session composer; replace it with the start view; user decision 128.
+src/gui/app_center.odin:108	draw_center_body	Draw the timeline and dock the no-session or exited-agent strip above the composer	-	ui/app/app.zig:1611; ui/app/timeline_view.zig:1480	partial	G3	The no-session center must not depend on a composer; user decision 128.
+src/gui/app_center.odin:173	draw_ymir_exited	Show New session before the first start or Restart after an exit	new_session, ymir_exited, ymir_no_session, ymir_no_session_tip, ymir_restart, ymir_restart_tip	ui/app/sidebar.zig:580; ui/app/app.zig:1794; ui/app/link.zig:544	partial	G3	New session exists outside the banner; no model-first Start chat and Start worktree controls; user decision 128.
+src/gui/app_layout.odin:789	draw_timeline	Show the empty, starting or switching label when there are no timeline items	empty_timeline, ymir_starting, ymir_switching	ui/app/timeline_view.zig:1480	partial	G3	The GUI still says Send a prompt to start without a session; user decision 128.
+src/gui/app_layout.odin:1000	draw_first_run	Explain that no provider is set and open provider setup from the empty view	first_no_provider, first_setup	-	missing	G3	Settings has a Providers page but no matching no-session setup action found.
+src/gui/app_layout.odin:1014	draw_empty_recent	Offer Continue last by write time and up to five recent project sessions	continue_last, empty_recent, empty_session	ui/app/sidebar.zig:734; ui/app/link.zig:83	partial	G3	Sessions can be opened from the sidebar; the center shortcuts are missing.
+src/gui/main.odin:285	app_init_session	Set up a lazy unstarted launch or open the requested session	-	ui/gui/HostConnection.zig:244	partial	G3	Can enter project draft with no runner; the no-session composer remains; user decision 128.
+src/gui/main.odin:966	do_switch	Open a session or start a new one for the selected project	-	ui/app/sidebar.zig:744; ui/app/link.zig:301; ui/app/link.zig:544	partial	G3	Open and create are separate wire paths; no project-click start view; user decision 128.
+src/gui/app_header.odin:203	draw_model_menu	Open, filter and navigate the model menu, with its thinking band	model_filter, model_loading, model_none	ui/app/app.zig:1812; ui/app/palette.zig:1855; ui/app/palette.zig:2138	partial	G3	The no-session picker is anchored to the composer instead of the start view; user decision 128.
+src/gui/app_providers.odin:592	model_pick	Keep a model pick for the next start or switch the live backend	prov_switched	ui/app/link.zig:853; ui/app/link.zig:953	partial	G3	Before a session, saves the model at project scope rather than holding the pick on a dedicated Start screen; user decision 128.
+src/gui/app_ask.odin:52	ask_active	Select the first active ask for the main session only	-	ui/app/card.zig:81; ui/app/app.zig:1144	partial	G4	Selects the oldest generic request; does not recognize the ask title prefix.
+src/gui/app_ask.odin:58	ask_reset	Clear the ask draft, filter and reference state	-	ui/app/card.zig:81	partial	G4	Resets one generic input and cursor only.
+src/gui/app_ask.odin:68	ask_pre	Initialize drafts, restore focus and route guarded ask keys	-	ui/app/card.zig:81; ui/app/card.zig:115; ui/app/app.zig:1144	partial	G4	No question drafts, ask key map or composer focus restore.
+src/gui/app_ask.odin:172	ask_pick	Pick a radio or toggle a checkbox, and advance a radio after a delay	-	ui/app/card.zig:144; ui/app/card.zig:208	partial	G4	Select answers immediately; no checkbox draft.
+src/gui/app_ask.odin:182	ask_primary	Validate, advance or send all answers with tokens expanded	-	-	missing	G4	The server parses aggregate replies; the GUI does not build them.
+src/gui/app_ask.odin:199	ask_next_visible	Find the next or previous question allowed by current answers	-	-	missing	G4	-
+src/gui/app_ask.odin:206	ask_field_focused	Route dropped and pasted images to the focused Other field	-	-	missing	G4	-
+src/gui/app_ask.odin:212	ask_attach_paths	Insert file mentions or image tokens for dropped paths	-	-	missing	G4	-
+src/gui/app_ask.odin:226	ask_paste_image	Save a pasted image and insert its answer token	attach_unreadable	-	missing	G4	-
+src/gui/app_ask.odin:248	ask_insert_image	Add a numbered image token linked to the resolved file	ask_image	-	missing	G4	-
+src/gui/app_ask.odin:258	ask_insert	Insert text at the Other field's caret and clear picks	-	-	missing	G4	-
+src/gui/app_ask.odin:277	draw_ask	Draw a paged ask card with rich options, controls, previews and footer	ask_decide, ask_decide_tip, ask_next, ask_of, ask_previous, ask_question, ask_recommended, ask_remember, ask_remember_tip, ask_submit, ask_submit_all, cancel	ui/app/app.zig:2095; ui/app/card.zig:159; server/src/runner/runner.zig:3170	partial	G4	The generic select prints the JSON-bearing title and receives no options for a normal ask.
+src/gui/app_ask.odin:601	ask_fades	Fade edges of the scrollable body when content is out of view	-	-	missing	G4	-
+src/gui/app_ask.odin:626	ask_row	Fit or wrap the option label and description	-	ui/app/card.zig:200	partial	G4	Generic options have labels only.
+src/gui/app_ask.odin:643	layouts_text_w	Compute option text width after padding and keycap space	-	-	missing	G4	-
+src/gui/app_ask.odin:649	ask_field_lines	Measure wrapped lines in the Other field	-	ui/app/card.zig:187	partial	G4	Generic editor uses a fixed height and is a separate request kind.
+src/gui/app_ask.odin:656	ask_other_field	Draw a growing Other field and replace picks when the user types	ask_other	ui/app/card.zig:187	partial	G4	Generic text entry is not an ask option.
+src/gui/app_ask.odin:677	ask_btn	Draw enabled primary and secondary footer actions	-	ui/app/card.zig:208	partial	G4	Generic list actions are not a paged ask footer.
+src/gui/app_ask.odin:700	ask_plain	Strip simple Markdown markers for plain ask labels	-	-	missing	G4	-
+src/gui/app_ask.odin:707	ask_row_answer	Summarize answers on the collapsed Asked tool row	-	-	missing	G4	-
+src/gui/app_ask.odin:720	ask_pairs_block	Measure and draw question and answer pairs on the expanded tool row	-	-	missing	G4	-
+src/gui/app_ask.odin:743	ask_shown_opts	Filter options or follow the draft's rank order	-	-	missing	G4	-
+src/gui/app_ask.odin:763	ask_preview_opt	Choose the preview from the highlighted, picked or recommended option	-	-	missing	G4	-
+src/gui/app_ask.odin:764	ask_preview_opt.has	Check whether the option has a preview	-	-	missing	G4	-
+src/gui/app_ask.odin:773	ask_preview_md	Format code, diff, command, image or text previews	-	-	missing	G4	-
+src/gui/app_ask.odin:789	ask_why_text	Combine the reason for the question and the recommendation	ask_recommended	-	missing	G4	-
+src/gui/app_ask.odin:800	ask_filter_field	Draw and edit the current option filter	ask_filter	-	missing	G4	-
+src/gui/app_ask.odin:812	ask_number_row	Draw the number stepper, bounds and unit	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:43	ask_refs_reset	Clear cached quotes, file snippets and related hits for the dialog	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:57	ask_related_clear	Clear related hits when the question changes	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:63	ask_quote	Find and cache a quoted message or tool output	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:74	ask_goto	Scroll to a source row and pulse the quoted range	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:84	ask_who	Name the quoted author or tool and show its time	ask_ref_agent, ask_ref_you	-	missing	G4	-
+src/gui/app_ask_refs.odin:104	ask_chip_of	Build quote, file and image chips with availability and tooltip text	ask_ref_go, ask_ref_missing, ask_ref_open, img_unreadable	-	missing	G4	-
+src/gui/app_ask_refs.odin:140	ask_chip_w	Measure and cap a reference chip's width	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:147	ask_chip_draw	Draw and activate a reference chip within the clip	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:168	ask_ref_text	Read and cache lines near a referenced file position	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:194	ask_ref_go	Open a quote, file diff or image panel from a chip	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:208	ask_refs_flow	Wrap question chips and the Related control into rows	ask_related, ask_related_tip	-	missing	G4	-
+src/gui/app_ask_refs.odin:255	ask_related_run	Search the session for text related to the question	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:273	ask_related_list	Show related hits or the empty state and let the user jump to a hit	ask_related_none	-	missing	G4	-
+src/gui/app_ask_refs.odin:311	ask_opt_refs_w	Measure the space for an option's reference chips	-	-	missing	G4	-
+src/gui/app_ask_refs.odin:319	ask_opt_refs_draw	Draw option reference chips on the right of the first line	-	-	missing	G4	-
+src/gui/app_dialogs.odin:50	dialog_state_destroy	Free reference-owned dialog and ask buffers	-	-	out	G4	Local memory lifetime; reset has a separate row.
+src/gui/app_dialogs.odin:58	dialog_reply	Send a value, confirmation or cancellation for the active request	-	ui/app/link.zig:645; ui/app/card.zig:370	done	G4	-
+src/gui/app_dialogs.odin:75	dialogs_cancel_all	Cancel all pending dialogs on a session or project change	-	-	missing	G4	Server close can cancel an ask, but switching the view is not that close.
+src/gui/app_dialogs.odin:79	dialog_widget	Choose a focus target for the current dialog kind	-	ui/app/card.zig:159; ui/app/card.zig:187	partial	G4	Generic card and input targets; no distinct ask targets.
+src/gui/app_dialogs.odin:89	dialog_focused	Check whether dialog focus or composer key routing is active	-	ui/app/app.zig:1144; ui/app/card.zig:115	partial	G4	The generic trap routes keys without the reference focus check.
+src/gui/app_dialogs.odin:95	dialog_since_typed	Measure time since the last composer input for the typing guard	-	-	missing	G4	-
+src/gui/app_dialogs.odin:103	dialog_capture	Give a drawn dialog composer keys only when menus, IME and typing permit	-	ui/app/app.zig:1122; ui/app/app.zig:1144; ui/app/card.zig:81	partial	G4	Approval arming protects opening frames; generic dialogs lack this typing guard.
+src/gui/app_dialogs.odin:113	dialog_note_typing	Record the latest focused composer key, paste or text input	-	-	missing	G4	-
+src/gui/app_dialogs.odin:121	dialog_blur	Restore composer focus and disarm the card when it leaves view	-	ui/app/app.zig:1637; ui/app/card.zig:81	partial	G4	Worker view shields the card; no matching disarm and focus restore for all kinds.
+src/gui/app_dialogs.odin:132	dialog_begin	Reset navigation, prefill the editor and choose initial focus safely	-	ui/app/card.zig:81; ui/app/card.zig:187	partial	G4	Clears input rather than prefilling it; generic typed cards autofocus.
+src/gui/app_dialogs.odin:153	dialog_button	Draw an actionable primary or secondary control with keyboard focus	-	ui/app/card.zig:208; ui/app/app.zig:1604	done	G4	-
+src/gui/app_dialogs.odin:178	dialog_more	Show a more-content hint over a clipped dialog body	dialog_more	-	missing	G4	-
+src/gui/app_dialogs.odin:195	dialog_pressed	Map named dialog shortcuts to input events	-	ui/app/card.zig:115	partial	G4	Generic navigation and cancel exist; editor submit uses a different shortcut.
+src/gui/app_dialogs.odin:211	read_only_bar	Place the read-only bar at the configured edge	-	ui/app/app.zig:1566	done	G4	-
+src/gui/app_dialogs.odin:217	draw_worker_bar	Center the worker objective and offer Planner, Back and Answer actions	wbar_ago, wbar_answer, wbar_back, wbar_own, worker_no_own_plan	ui/app/app.zig:1566	partial	G4	Title, status tip and Back exist; no Answer shortcut or Planner button in this bar.
+src/gui/app_dialogs.odin:267	modal_close_btn	Draw the close action for a modal	find_close_tip	ui/app/palette.zig:1534	done	G4	-
+src/gui/app_dialogs.odin:282	draw_dialog	Draw the oldest extension dialog with its input, hints and actions	cancel_btn, dialog_allow, dialog_counter, dialog_deny, dialog_hint_idle, dialog_hint_select, dialog_hint_typing, dialog_key_cmd_enter, dialog_key_enter, dialog_key_esc, dialog_placeholder, dialog_submit, dialog_waiting	ui/app/app.zig:2095; ui/app/card.zig:159	partial	G4	Generic types exist; lacks queue count, reference scrolling, rich lines and editor prefill.
+src/gui/app_dialogs.odin:456	draw_dialog.bw	Measure a footer button including its shortcut	-	ui/app/card.zig:200	partial	G4	Generic options combine key and label; no matching footer measurement.
+src/gui/app_dialogs.odin:461	draw_dialog.place	Place each footer button from right to left	-	-	missing	G4	-
+src/gui/app_dialogs.odin:516	window_focused	Check actual window focus before notifying	-	-	missing	G4	No corresponding check used by a notification path was found.
+src/gui/app_dialogs.odin:522	alert	Flash the window and optionally send a throttled system notification	-	-	missing	G4	-
+src/gui/app_dialogs.odin:565	notify_step	Detect new input or failure, or a run that stays done after the delay	-	-	missing	G4	-
+src/gui/app_dialogs.odin:594	notify_tick	Dispatch notices for open sessions and wake for pending completion notices	alert_done, alert_failed, alert_input	-	missing	G4	-
+src/gui/app_dialogs.odin:613	notify_run	Send a macOS notification outside the GUI thread	-	-	missing	G4	-
