@@ -19,6 +19,7 @@ const SpecTests = @import("SpecTests.zig");
 const spill_module = @import("../harness/spill.zig");
 const Harness = @import("../harness/harness.zig");
 const TestReuse = Harness.TestReuse;
+const Finder = @import("../scout/finder.zig");
 
 pub const NAME = "test_run";
 
@@ -78,6 +79,9 @@ pub const Context = struct {
     /// Set only on the helper route, not on an explicit test_run command or parse.
     reuse: ?*Harness = null,
     origin: TestReuse.Origin = .{ .call = "" },
+    /// The session's definition finder: parse reads the frames' definitions from its syntax
+    /// trees. Null: the line guesses.
+    finder: ?Finder = null,
 };
 
 const Fields = ?std.json.ObjectMap;
@@ -334,7 +338,16 @@ fn parse(
         const items = args.items;
         try test_context.resolve_paths(arena, context.io, root, real_root, &report, r.dirs, items);
         const failures = try arena.dupe(test_report.Failure, report.failures);
-        try test_context.enrich(arena, context.io, root, real_root, r.dirs, items, failures);
+        try test_context.enrich(
+            arena,
+            context.io,
+            root,
+            real_root,
+            r.dirs,
+            items,
+            context.finder,
+            failures,
+        );
         try test_context.add_commits(arena, context.io, root, failures);
         report.failures = failures;
     }

@@ -10,7 +10,8 @@ const check_items = @import("check_items.zig");
 const test_report = @import("test_report.zig");
 const git_run = @import("../git/run.zig");
 const line_finder = @import("../scout/line_finder.zig");
-const LineDef = @import("../scout/finder.zig").Def;
+const Finder = @import("../scout/finder.zig");
+const LineDef = Finder.Def;
 
 /// The bytes of `git log` output that last_commit reads.
 const COMMIT_BYTES_MAX = 4096;
@@ -96,7 +97,8 @@ fn in_dir(
 
 /// Per failure: the frames of its log inside the project (its own place when the log shows
 /// none) with their source line and enclosing definition, and for the first BODIES_MAX the
-/// test's body.
+/// test's body. A frame's definition comes from `finder`'s syntax tree; a file the finder does
+/// not read, no finder, or a file over TREE_BYTES_MAX has the line guesses.
 pub fn enrich(
     arena: Allocator,
     io: std.Io,
@@ -104,9 +106,10 @@ pub fn enrich(
     real_root: []const u8,
     dirs: []const []const u8,
     items: []const []const u8,
+    finder: ?Finder,
     failures: []test_report.Failure,
 ) Allocator.Error!void {
-    var sources: Sources = .empty;
+    var sources: Sources = .{ .finder = finder };
     for (failures, 0..) |*failure, i| {
         const frames = try project_frames(arena, io, .{
             .root = root,
@@ -490,8 +493,8 @@ const BODY_LINES_MAX = 25;
 /// The files of one runner dir that the search for a test body reads.
 const BODY_DIR_FILES_MAX = 400;
 
-/// A frame's source line and, when a line-based definition holds it, that definition's name
-/// and signature (its attribute lines first).
+/// A frame's source line and, when a definition holds it, that definition's name and signature
+/// (its attribute lines first). The innermost definition wins, as code_tags.region does.
 fn frame_source(
     arena: Allocator,
     io: std.Io,
@@ -505,7 +508,7 @@ fn frame_source(
     var inner: ?LineDef = null;
     for (source.defs) |def| {
         if (def.first > frame.line or def.last < frame.line) continue;
-        if (inner == null or def.first >= inner.?.first) inner = def;
+        if (inner == null or def.depth >= inner.?.depth) inner = def;
     }
     const def = inner orelse return;
     frame.symbol = def.name;
@@ -567,7 +570,7 @@ fn test_body(
     }
     for (candidates.items) |path| {
         const source = try source_of(arena, io, root, path, sources);
-        for (source.defs) |def| {
+        for (source.guessed) |def| {
             if (!std.mem.eql(u8, def.name, short)) continue;
             const count = def.last - def.first + 1;
             const kept = source.lines[def.first - 1 ..][0..@min(count, BODY_LINES_MAX)];
@@ -581,13 +584,20 @@ fn test_body(
     return "";
 }
 
-/// A project file's lines and its line-based definitions, read once per report.
+/// A project file's lines and definitions, read once per report. `defs` are the syntax tree's
+/// when the finder reads the file, else the line guesses; `guessed` are always the line guesses,
+/// which find a test's body.
 const Source = struct {
     lines: []const []const u8 = &.{},
     defs: []const LineDef = &.{},
+    guessed: []const LineDef = &.{},
 };
 
-const Sources = std.StringHashMapUnmanaged(Source);
+/// The files of one report and the finder that parses them.
+const Sources = struct {
+    map: std.StringHashMapUnmanaged(Source) = .empty,
+    finder: ?Finder = null,
+};
 
 /// The lines and definitions of a project file; none: outside the project, unreadable, binary
 /// or bigger than FRAME_FILE_BYTES_MAX.
@@ -601,7 +611,7 @@ fn source_of(
     if (path.len == 0 or std.fs.path.isAbsolute(path) or std.mem.find(u8, path, "..") != null) {
         return .{};
     }
-    if (sources.get(path)) |source| return source;
+    if (sources.map.get(path)) |source| return source;
     const full = try std.mem.concat(arena, u8, &.{ root, "/", path });
     const data = std.Io.Dir.cwd().readFileAlloc(
         io,
@@ -614,18 +624,139 @@ fn source_of(
     };
     var source: Source = .{};
     if (data) |bytes| {
-        if (std.mem.findScalar(u8, bytes[0..@min(bytes.len, 8000)], 0) == null) source = .{
-            .lines = try line_finder.split_lines(arena, bytes),
-            .defs = try line_finder.guess_defs(arena, bytes),
-        };
+        if (std.mem.findScalar(u8, bytes[0..@min(bytes.len, 8000)], 0) == null) {
+            const guessed = try line_finder.guess_defs(arena, bytes);
+            source = .{
+                .lines = try line_finder.split_lines(arena, bytes),
+                .defs = try tree_defs(arena, sources.finder, path, bytes) orelse guessed,
+                .guessed = guessed,
+            };
+        }
     }
-    try sources.put(arena, path, source);
+    try sources.map.put(arena, path, source);
     return source;
+}
+
+/// The definitions that the finder's syntax tree gives; null: the line guesses answer. A file
+/// over TREE_BYTES_MAX takes the guesses, as the reference's code_tags.defs does
+/// (code_tags.odin:119-131: a tree for a file up to MAX_FILE, else line_defs).
+fn tree_defs(
+    arena: Allocator,
+    finder: ?Finder,
+    path: []const u8,
+    bytes: []const u8,
+) Allocator.Error!?[]const LineDef {
+    const tree = finder orelse return null;
+    if (bytes.len > TREE_BYTES_MAX) return null;
+    return tree.defs_with_metadata(arena, path, bytes);
 }
 
 /// The bytes of a file whose lines a frame may name at most.
 const FRAME_FILE_BYTES_MAX = 8 << 20;
+/// The bytes of a file up to which its frames' definitions come from a syntax tree.
+const TREE_BYTES_MAX = 4 << 20;
 const testing = std.testing;
+const TreeFinder = @import("../syntax/tree_finder.zig");
+
+// reference: src/test_run/context_test.odin:10
+test "test context: enrich signature" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var dir = testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.createDir(io, "src", .default_dir);
+    try dir.dir.writeFile(io, .{
+        .sub_path = "src/a_test.odin",
+        .data = "package a\n\nhelper :: proc(n: int) -> int {\n\treturn n + 1\n}\n",
+    });
+    try dir.dir.writeFile(io, .{
+        .sub_path = "src/t.py",
+        .data = "class T:\n    def test_x(self, y):\n        assert y\n",
+    });
+    try dir.dir.writeFile(io, .{
+        .sub_path = "src/t.ts",
+        .data = "function check(a: number): void {\n  throw new Error()\n}\n",
+    });
+    const temp = try dir.dir.realPathFileAlloc(io, ".", arena);
+    var failures = [_]test_report.Failure{
+        .{ .name = "a.test_a", .path = "src/a_test.odin", .line = 4, .message = "want 2" },
+        .{ .name = "t.test_x", .path = "src/t.py", .line = 3, .message = "assert" },
+        .{ .name = "t.check", .path = "src/t.ts", .line = 2, .message = "Error" },
+    };
+    var trees: TreeFinder = .{ .io = io };
+    defer trees.deinit();
+    try enrich(arena, io, temp, temp, &.{}, &.{}, trees.finder(), &failures);
+    const expected = [3][2][]const u8{
+        .{ "helper", "helper :: proc(n: int) -> int" },
+        .{ "test_x", "def test_x(self, y):" },
+        .{ "check", "function check(a: number): void" },
+    };
+    for (failures, expected) |failure, want| {
+        try testing.expectEqual(1, failure.frames.len);
+        try testing.expectEqualStrings(want[0], failure.frames[0].symbol);
+        try testing.expectEqualStrings(want[1], failure.frames[0].signature);
+    }
+    const report: test_report.Report = .{ .failed = 3, .failures = &failures };
+    const rendered = try test_report.report_text(arena, report, false, .tests, 1, 3);
+    const head = "{line,test,message,in,code:raw}:\n  4,";
+    try testing.expect(std.mem.find(u8, rendered, head) != null);
+    try testing.expect(std.mem.find(u8, rendered, ",helper,return n + 1\n") != null);
+}
+
+// no reference test: git grep -n 'test_frame\|--tb=short' a0301b53d -- src/test_run
+// The innermost definition supplies the frame, not a partial declaration line (context.odin:84).
+test "test context: pytest frames use multiline definitions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var dir = testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(io, .{
+        .sub_path = "test_frame.py",
+        .data =
+        \\def check(
+        \\    value,
+        \\):
+        \\    assert value == 2
+        \\
+        \\
+        \\def test_frame():
+        \\    check(1)
+        ,
+    });
+    const root = try dir.dir.realPathFileAlloc(io, ".", arena);
+    const output =
+        \\F                                                                        [100%]
+        \\=================================== FAILURES ===================================
+        \\__________________________________ test_frame __________________________________
+        \\test_frame.py:8: in test_frame
+        \\    check(1)
+        \\test_frame.py:4: in check
+        \\    assert value == 2
+        \\E   assert 1 == 2
+        \\=========================== short test summary info ============================
+        \\FAILED test_frame.py::test_frame - assert 1 == 2
+        \\1 failed in 0.02s
+    ;
+    const report = try test_report.parse(arena, .pytest, output);
+    const failures = try arena.dupe(test_report.Failure, report.failures);
+    var trees: TreeFinder = .{ .io = io };
+    defer trees.deinit();
+    try enrich(arena, io, root, root, &.{}, &.{}, trees.finder(), failures);
+    try testing.expectEqual(1, failures.len);
+    const frames = failures[0].frames;
+    try testing.expectEqual(2, frames.len);
+    try testing.expectEqual(4, frames[0].line);
+    try testing.expectEqualStrings("check", frames[0].symbol);
+    try testing.expectEqualStrings("def check( value, ):", frames[0].signature);
+    try testing.expectEqualStrings("assert value == 2", frames[0].text);
+    try testing.expectEqual(8, frames[1].line);
+    try testing.expectEqualStrings("test_frame", frames[1].symbol);
+    try testing.expectEqualStrings("def test_frame():", frames[1].signature);
+}
 
 test "test context: each check error of a cached package is one build failure per package" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -4005,7 +4005,7 @@ fn enrich(c: Call, dirs: []const []const u8, listed: []test_report.Failure) LuaF
     const io = c.context.checks.io orelse return;
     const root = std.mem.trimEnd(u8, c.context.root, "/");
     if (root.len == 0) return;
-    try test_context.enrich(arena, io, root, root, dirs, &.{}, listed);
+    try test_context.enrich(arena, io, root, root, dirs, &.{}, c.context.git_finder, listed);
     var commits: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (listed) |*failure| {
         if (failure.frames.len == 0) continue;

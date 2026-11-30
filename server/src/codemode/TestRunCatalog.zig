@@ -98,6 +98,7 @@ fn start(
                 .reuse = if (options.bash_purpose == .test_runner and
                     options.parent_call_id.len > 0) tool.test_harness else null,
                 .origin = .{ .call = options.parent_call_id, .line = options.line },
+                .finder = tool.explore.finder,
             }, args_json);
         slot.used = true;
         return @fromBackingInt(TEST_RUN_BIT | @as(u32, @intCast(index)));
