@@ -67,6 +67,11 @@ const Sizes = struct {
     age: f32,
     /// Where "Show N more" starts: under the titles.
     more_left: f32,
+    /// A worker row's room before its arrow, the arrow's slot, and the room from the arrow to
+    /// the title (a 4 px gap and the title's 2 px padding: src/gui/app_sidebar.odin:855-868).
+    worker_left: f32,
+    worker_arrow: f32,
+    worker_title_left: f32,
 
     /// In logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
@@ -85,6 +90,9 @@ const Sizes = struct {
         .row_right = 8,
         .age = 24,
         .more_left = 30,
+        .worker_left = 12,
+        .worker_arrow = 14,
+        .worker_title_left = 6,
     };
 
     /// In cells: one line per row, a line between two open projects.
@@ -104,6 +112,9 @@ const Sizes = struct {
         .row_right = 0,
         .age = 3,
         .more_left = 2,
+        .worker_left = 1,
+        .worker_arrow = 1,
+        .worker_title_left = 1,
     };
 
     fn of(frame_metrics: *const ymui.Metrics) Sizes {
@@ -733,7 +744,7 @@ fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) E
         },
         .project => |head| try draw_project(app, ctx, sizes, head, item.card),
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
-        .child => |child| try draw_child(app, ctx, sizes, child),
+        .child => |child| try draw_child(app, ctx, sizes, child, item.card),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card),
         .gap => try gap_box(ctx, @src(), line_height(sizes, item)),
     }
@@ -960,7 +971,7 @@ fn draw_session(
     ymui.element.box_end(ctx);
 }
 
-fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child) Error!void {
+fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) Error!void {
     const current = app.is_current(child.owner);
     const i = child.index;
     const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
@@ -998,21 +1009,59 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child) Error!void {
         .clip_x = true,
     });
     if (hit.hovered) try ymui.tooltip(ctx, id, "Click to open its transcript", .below);
-    try space(ctx, @src(), sizes.row_left + 2 * sizes.card_indent);
-    try icon_tile(ctx, @src(), sizes.icon_tile, .square, state.color(), null);
-    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding_x = .sm, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "Unnamed worker", .{
-        .role = .small,
-        .color = if (selected) .strong else .text,
+    // The reference row (src/gui/app_sidebar.odin:855-878): the arrow and the title on the
+    // first line, the status and the git counts on the second (worker_detail). A default or
+    // review worker has no role icon (lesson 129); the wire has no role, no diff counts and no
+    // run times, so every row is a default worker with unknown counts and no age.
+    try space(ctx, @src(), sizes.worker_left + if (card) sizes.card_indent else 0);
+    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = sizes.worker_arrow },
+        .height = .{ .fixed = sizes.worker_arrow },
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), Icon.corner_down_right.glyph(), .{
+        .icon = .corner_down_right,
+        .icon_size = .small,
+        .color = .faint,
         .wrap = .none,
     });
-    _ = try ymui.label(ctx, @src(), state.caption(), .{
+    ymui.box_end(ctx);
+    try space(ctx, @src(), sizes.worker_title_left);
+    _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "Unnamed worker", .{
         .role = .small,
+        .color = if (selected or hit.hovered) .strong else .muted,
+        .wrap = .none,
+    });
+    ymui.row_end(ctx);
+    try draw_worker_detail(ctx, sizes, state);
+    ymui.column_end(ctx);
+    try space(ctx, @src(), sizes.row_right);
+    ymui.box_end(ctx);
+}
+
+/// The second line of a worker row (src/gui/app_sidebar_detail.odin:40-89): the status under
+/// the title, the git counts at the right edge; "—" while the diff is unknown.
+fn draw_worker_detail(ctx: *Context, sizes: Sizes, state: workers.State) Error!void {
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
+    try space(ctx, @src(), sizes.worker_arrow + sizes.worker_title_left);
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+    _ = try ymui.label(ctx, @src(), state.caption(), .{
+        .role = .mono,
+        .type_style = .stat,
         .color = state.color(),
         .wrap = .none,
     });
-    ymui.column_end(ctx);
     ymui.box_end(ctx);
+    _ = try ymui.label(ctx, @src(), "—", .{
+        .role = .mono,
+        .type_style = .stat,
+        .color = .muted,
+        .wrap = .none,
+    });
+    ymui.row_end(ctx);
 }
 
 fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: u32) Error!void {

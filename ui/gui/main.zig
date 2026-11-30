@@ -499,7 +499,11 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     try app.set_sessions(fixture.sessions);
     if (fixture.current) |id| try app.set_current(id);
     try ymir_app.sidebar.load_fixture(app, fixture.sidebar);
-    if (fixture.snapshot) |snapshot| try app.timeline.load(arena, snapshot);
+    if (fixture.snapshot) |snapshot| {
+        try app.timeline.load(arena, snapshot);
+        // The snapshot's roster, as `session/subscribe` gives it: the sidebar's worker rows.
+        _ = app.load_workers(snapshot.workers);
+    }
     app.composer.set_text(fixture.draft);
     if (fixture.draft_image) |encoded| try load_draft_image(app, arena, encoded);
     if (fixture.settings.len > app.palette.schema.entries.len) return error.TooManySettings;
