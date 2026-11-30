@@ -7816,6 +7816,8 @@ fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const 
     try testing.expectEqualStrings(expected, message.content);
 }
 
+// no reference test: git grep -n 'receiver git' a0301b53d -- 'src/*_test.odin' finds only
+// worker_scout_test.odin:157 (the scout budget case, open row S2a), not this runner request.
 test "runner process: first request gets receiver git; resumed request gets the interrupted command and its output" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
