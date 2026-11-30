@@ -2289,7 +2289,11 @@ pub fn project_providers(
         // A test build sends no key to a real provider.
         .transport = if (builtin.is_test) null else service_http.transport(),
     };
-    const wanted = change orelse return .{ .list = try Runner.providers_of(arena, sources) };
+    const wanted = change orelse {
+        var list = try Runner.providers_of(arena, sources);
+        list.claude = try provider_check.claude_status(arena, io, &env);
+        return .{ .list = list };
+    };
     return switch (wanted) {
         .key => |key| try Runner.provider_key_set(arena, sources, key.provider, key.key),
         .custom => |custom| try Runner.provider_custom_set(arena, sources, custom),

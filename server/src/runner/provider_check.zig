@@ -2,7 +2,9 @@
 //! 2xx answer means that the key works.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const service = @import("../plugin/service.zig");
+const claude_login = @import("claude_login.zig");
 const protocol = @import("../wire/protocol.zig");
 const provider_keys = @import("provider_keys.zig");
 
@@ -181,6 +183,74 @@ pub fn secret_ok(text: []const u8) bool {
         if (c < ' ' or c == '"' or c == '\\' or c == 0x7f) return false;
     }
     return true;
+}
+
+/// Claude Code's own token: the status run goes without it, so that a token of ymir's does not
+/// make Claude Code say "logged in" (src/gui/app_providers.odin:299-300).
+const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
+const CLAUDE_STATUS_TIMEOUT_MS = 30_000;
+const CLAUDE_OUTPUT_BYTES_MAX = 64 * 1024;
+
+/// The status runs that a test build refused.
+var test_refused_runs: std.atomic.Value(u32) = .init(0);
+
+/// Claude Code's login from `claude auth status --json`: logged in, how (`authMethod`), the
+/// account email and the plan (`subscriptionType`). An answer that does not parse is no login.
+pub fn claude_auth_parse(
+    arena: std.mem.Allocator,
+    text: []const u8,
+) error{OutOfMemory}!protocol.XClaudeLogin {
+    const Status = struct {
+        loggedIn: ?bool = null,
+        authMethod: ?[]const u8 = null,
+        email: ?[]const u8 = null,
+        subscriptionType: ?[]const u8 = null,
+    };
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const status = std.json.parseFromSliceLeaky(Status, arena, text, options) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .known = true },
+        };
+    return .{
+        .known = true,
+        .logged_in = status.loggedIn orelse false,
+        .method = status.authMethod orelse "",
+        .email = status.email orelse "",
+        .plan = status.subscriptionType orelse "",
+    };
+}
+
+/// Runs `claude auth status --json` with the environment `env` less Claude Code's token. No
+/// `claude` on PATH, a failed run or a test build: known, no login.
+pub fn claude_status(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+) error{OutOfMemory}!protocol.XClaudeLogin {
+    const exe = try claude_login.which(arena, io, env.get("PATH") orelse "", "claude");
+    if (exe.len == 0) return .{ .known = true };
+    if (builtin.is_test) {
+        _ = test_refused_runs.fetchAdd(1, .monotonic);
+        return .{ .known = true };
+    }
+    var child_env = try env.clone(arena);
+    _ = child_env.swapRemove(CLAUDE_TOKEN_ENV);
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(CLAUDE_STATUS_TIMEOUT_MS),
+        .clock = .awake,
+    } };
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ exe, "auth", "status", "--json" },
+        .environ_map = &child_env,
+        .stdout_limit = .limited(CLAUDE_OUTPUT_BYTES_MAX),
+        .stderr_limit = .limited(CLAUDE_OUTPUT_BYTES_MAX),
+        .timeout = timeout.toDeadline(io),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .known = true },
+    };
+    return claude_auth_parse(arena, result.stdout);
 }
 
 const testing = std.testing;
@@ -393,4 +463,50 @@ test "provider check: a custom provider is saved after its /models answers, and 
     try testing.expectEqualStrings("Key removed", removed.list.message);
     try testing.expectEqual(0, removed.list.custom.len);
     try testing.expectEqual(provider_keys.Source.none, keys.source("YMIR_PROVIDER_OLLAMA_URL"));
+}
+
+test "provider check: claude auth status gives the login, its method, email and plan" {
+    // reference: src/agent/providers_test.odin:216-217
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const login = try claude_auth_parse(
+        arena,
+        \\{"loggedIn":true,"authMethod":"claude.ai","email":"a@b","subscriptionType":"max"}
+        ,
+    );
+    try testing.expect(login.known and login.logged_in);
+    try testing.expectEqualStrings("claude.ai", login.method);
+    try testing.expectEqualStrings("a@b", login.email);
+    try testing.expectEqualStrings("max", login.plan);
+    // An answer that is not JSON is no login.
+    const none = try claude_auth_parse(arena, "Not logged in");
+    try testing.expect(none.known and !none.logged_in);
+}
+
+test "provider check: a test build never starts claude for its login status" {
+    // no reference test: the reference's headless run reads YMIR_CLAUDE_AUTH instead
+    // (src/gui/app_providers.odin:290-295); git grep -n 'auth status' a0301b53d -- '*_test.odin'
+    // finds none.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "claude", .data = "#!/bin/sh\nexit 0\n" });
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", base);
+    const runs = test_refused_runs.load(.monotonic);
+    const login = try claude_status(arena, io, &env);
+    try testing.expect(login.known and !login.logged_in);
+    try testing.expectEqual(runs + 1, test_refused_runs.load(.monotonic));
+    // No claude on PATH: known, no login, nothing to run.
+    try env.put("PATH", "");
+    const missing = try claude_status(arena, io, &env);
+    try testing.expect(missing.known and !missing.logged_in);
+    try testing.expectEqual(runs + 1, test_refused_runs.load(.monotonic));
 }

@@ -306,7 +306,12 @@ Notes on the served methods:
 - `x-ymir/providers/list` lists the built-in providers: `id`, `name`, `key_env`, `key` (`none`, `shell` or
   `file`: where the key comes from) and `sign_in` (true: it signs in in the browser, with
   `x-ymir/providers/signin`). `env_file` is ymir's env file. Test: `server/src/runner/provider_keys.zig`
-  "provider keys: the shell wins; set writes the file's line, remove drops it, other lines stay".
+  "provider keys: the shell wins; set writes the file's line, remove drops it, other lines stay". `claude` is
+  Claude Code's own login from `claude auth status --json` (run without `CLAUDE_CODE_OAUTH_TOKEN`, at most 30 s):
+  `known`, `logged_in`, `method` (`authMethod`), `email` and `plan` (`subscriptionType`); with no `claude` on
+  PATH it is known and not logged in. Only the list asks it; other replies have `known` false. Test:
+  `server/src/runner/provider_check.zig` "provider check: claude auth status gives the login, its method, email
+  and plan".
 - `x-ymir/providers/key` sets `key` of a built-in provider in ymir's env file (owner-only), or removes it when
   `key` is absent. A key is one line of printable ASCII with no space or quote (`invalid_params` at `key`); a
   provider with no `key_env` gets `invalid_params` at `provider`. A variable exported in the shell wins. The reply

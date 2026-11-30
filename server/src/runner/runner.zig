@@ -7033,7 +7033,9 @@ fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     const keys = runner.keys orelse
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
     try runner.signin_sync(arena);
-    try runner.reply(message.id, try providers_of(arena, runner.provider_sources(keys)));
+    var list = try providers_of(arena, runner.provider_sources(keys));
+    list.claude = try provider_check.claude_status(arena, runner.io, keys.shell);
+    try runner.reply(message.id, list);
 }
 
 /// `x-ymir/providers/key`: writes or removes a provider's key in ymir's env file.

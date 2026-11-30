@@ -423,7 +423,7 @@ fn keychain_read(scratch: Allocator, io: std.Io, service: []const u8) []const u8
 }
 
 /// The file of command `name` on `path_env`; empty: none.
-fn which(
+pub fn which(
     scratch: Allocator,
     io: std.Io,
     path_env: []const u8,

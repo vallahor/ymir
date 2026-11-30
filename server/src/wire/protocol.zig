@@ -1218,6 +1218,20 @@ pub const XProvidersResult = struct {
     message: []const u8 = "",
     /// The custom OpenAI-compatible providers of ymir's env file, by name.
     custom: []const XCustomProvider = &.{},
+    /// Claude Code's own login (`claude auth status`); `x-ymir/providers/list` only, else not
+    /// `known`.
+    claude: XClaudeLogin = .{},
+};
+
+pub const XClaudeLogin = struct {
+    /// The status was asked.
+    known: bool = false,
+    logged_in: bool = false,
+    /// How it is logged in: "claude.ai" (a subscription) or another method.
+    method: []const u8 = "",
+    email: []const u8 = "",
+    /// The subscription plan, such as "max".
+    plan: []const u8 = "",
 };
 
 pub const XCustomProvider = struct {

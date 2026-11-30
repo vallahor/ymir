@@ -684,6 +684,18 @@ pub const ProvidersResult = struct {
     /// After a key or custom provider change: the outcome to show; empty otherwise.
     message: []const u8 = "",
     custom: []const CustomProvider = &.{},
+    /// Claude Code's own login; `x-ymir/providers/list` only.
+    claude: ClaudeLogin = .{},
+};
+
+/// Claude Code's login (`claude auth status`): the tile shows "Claude Code · plan · email".
+pub const ClaudeLogin = struct {
+    /// The status was asked.
+    known: bool = false,
+    logged_in: bool = false,
+    method: []const u8 = "",
+    email: []const u8 = "",
+    plan: []const u8 = "",
 };
 
 pub const SigninAction = enum { sign_in, cancel, sign_out };
