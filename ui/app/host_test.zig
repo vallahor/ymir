@@ -163,6 +163,8 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     try expect_golden("host_timeline_cells.txt", t.recorded());
 }
 
+// no reference test: git grep -n 'Start worktree' a0301b53d -- src/gui src/i18n finds none;
+// lesson 128: Start chat makes the session, then the prompt shows and takes the keys.
 test "app: a real host: the prompt takes keys after a click, after a send and after a new session" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -212,13 +214,21 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
     defer t.deinit();
     _ = try t.settle(ctx, &app);
 
+    // No prompt before a session: Start chat makes one.
+    try testing.expect(ctx.find_tag("prompt") == null);
+    try t.click_tag(ctx, "start_chat");
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.current() != null);
+
     // A click on the prompt gives it the keys.
     try t.click_tag(ctx, "prompt");
     try t.write_text("oi");
     _ = try t.settle(ctx, &app);
     try testing.expectEqualStrings("oi", app.composer.text());
 
-    // Enter sends: with no open session the app makes one. The prompt keeps the keys.
+    // Enter sends. The prompt keeps the keys.
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);

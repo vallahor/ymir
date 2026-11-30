@@ -624,6 +624,8 @@ const snapshot_json =
     \\ ]}
 ;
 
+// no reference test: git grep -n 'Start worktree' a0301b53d -- src/gui src/i18n finds none;
+// lesson 128 puts the start view, not a prompt card, in a project without a session.
 test "empty center panel: hint and tab underline at both scales" {
     for ([_]f32{ 1, 2 }) |density| {
         var app: App = .init(gpa);
@@ -650,7 +652,8 @@ test "empty center panel: hint and tab underline at both scales" {
         try testing.expect(line.width < strip.width);
         try testing.expectEqual(null, app.current());
         try testing.expectEqual(app_file.Intent.none, app.take_intent());
-        try testing.expect(ctx.find_tag("prompt_card") != null);
+        try testing.expect(ctx.find_tag("prompt_card") == null);
+        try testing.expect(ctx.find_tag("start_view") != null);
         try testing.expect(std.mem.find(u8, t.recorded(), "Select model") != null);
         try expect_empty_panel_ink(&frame, theme, track, line);
     }

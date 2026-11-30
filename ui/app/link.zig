@@ -459,6 +459,7 @@ fn perform_intent(
         },
         .more_sessions => try more_sessions(app, client, arena, project),
         .create => try create(app, client, arena, project),
+        .start_chat => try start_chat(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
         .compact => if (app.current()) |id| try compact(client, arena, id),
         .queue_action => |action| try queue_link.act(app, client, arena, action),
@@ -578,6 +579,15 @@ fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!
     try app.add_session(created.session.id);
     try load_sessions(app, client, arena, project);
     try open_session(app, client, arena, created.session.id, .created);
+}
+
+/// Start chat on the start view (lesson 128): the session and its runner start here, with the
+/// model and thinking level that the start view saved for the project.
+fn start_chat(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    if (app.current() != null) return;
+    const pin = app.status.model().len != 0;
+    try create(app, client, arena, project);
+    if (pin) try pin_draft_settings(app, client, arena);
 }
 
 /// Both spellings request a context summary, not a new prompt.

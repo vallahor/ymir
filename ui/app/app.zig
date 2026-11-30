@@ -35,6 +35,7 @@ const diff_view = @import("diff_view.zig");
 const toasts_file = @import("toasts.zig");
 const worker_tabs = @import("worker_tabs.zig");
 const session_views = @import("session_views.zig");
+const start_view = @import("start_view.zig");
 
 const wire = ymir_client.wire;
 const queue_file = @import("queue.zig");
@@ -89,6 +90,9 @@ pub const Intent = union(enum) {
     worker_read,
     /// Make a session in the project, then open it.
     create,
+    /// Start chat on the start view: make a session with the model and thinking level picked
+    /// there, then open it (lesson 128).
+    start_chat,
     /// Send the composer's text: `turn/start` (with no open session, make one first).
     submit: wire.TurnMode,
     /// Request a context summary without submitting a prompt.
@@ -1854,6 +1858,25 @@ pub const App = struct {
             ctx.metrics.unit == .pixel;
         if (pixels) try app.host_status.draw(ctx);
         if (above and !caret_menu and !model_popup) try app.draw_popup(ctx, popup, card_row);
+        // No chat before a session (lesson 128): the start view takes the composer's place.
+        if (pixels and app.current() == null) {
+            const picked = try start_view.draw(ctx, &app.status, width);
+            if (model_popup) try app.draw_popup(ctx, popup, card_row);
+            ymui.column_end(ctx);
+            ymui.row_end(ctx);
+            switch (picked) {
+                .none => {},
+                .model, .access => {
+                    app.palette.open_footer(if (picked == .model) .model else .access);
+                    if (picked == .model) app.ask(.palette_load);
+                    ctx.refresh(@src());
+                },
+                .start_chat => app.ask(.start_chat),
+            }
+            ymui.column_end(ctx);
+            frame_layout.card_end(ctx);
+            return;
+        }
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none,
             .can_find_files = app.current() != null,
