@@ -11,6 +11,7 @@ const RETRY_MS_MAX = 300_000;
 const TICK_MS = 1_000;
 pub const TEXT_BYTES_MAX = 96;
 pub const WEBSITE_LABEL = "View usage in ChatGPT";
+pub const WEBSITE_NOTE = "This sign-in shows plan usage in your browser.";
 const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 
 source: Source = .quota,
@@ -244,7 +245,7 @@ pub const Meter = struct {
 };
 
 pub const Tone = enum { quiet, warning, danger };
-const Pace = enum { ahead, on_pace, under };
+pub const Pace = enum { ahead, on_pace, under };
 
 fn reset_in(quota: wire.Quota, now: i64) ?i64 {
     return @max(0, (quota.reset orelse return null) -| now);
@@ -308,7 +309,7 @@ pub fn title(usage: *const ProviderUsage, buf: *[TEXT_BYTES_MAX]u8) []const u8 {
 }
 
 pub fn notice(usage: *const ProviderUsage) ?[]const u8 {
-    if (usage.source == .chatgpt_website) return "This sign-in shows plan usage in your browser.";
+    if (usage.source == .chatgpt_website) return WEBSITE_NOTE;
     const snapshot = usage.snapshot orelse return "Usage unavailable";
     return switch (snapshot.state) {
         .unavailable => "Usage unavailable",
@@ -343,15 +344,23 @@ pub fn detail(row: *const wire.Row, buf: *[TEXT_BYTES_MAX]u8) []const u8 {
     };
 }
 
-pub fn pace(usage: *const ProviderUsage, row: *const wire.Row) ?[]const u8 {
+pub fn pace_of_row(usage: *const ProviderUsage, row: *const wire.Row) ?Pace {
     if (row.data != .quota) return null;
     const quota = row.data.quota;
     const tick = elapsed(quota, usage.now_ms) orelse return null;
-    return switch (pace_of(quota.fraction, tick)) {
-        .ahead => "Ahead",
+    return pace_of(quota.fraction, tick);
+}
+
+pub fn pace_text(value: Pace) []const u8 {
+    return switch (value) {
+        .ahead => "Ahead of pace",
         .on_pace => "On pace",
-        .under => "Under",
+        .under => "Under pace",
     };
+}
+
+pub fn pace(usage: *const ProviderUsage, row: *const wire.Row) ?[]const u8 {
+    return pace_text(usage.pace_of_row(row) orelse return null);
 }
 
 pub fn reset(

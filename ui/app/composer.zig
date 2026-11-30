@@ -150,18 +150,11 @@ const Drop = struct {
                 });
             },
         };
-        const inserted = value catch |err| {
+        // The token and its space stay on the caret's line.
+        return value catch |err| {
             composer.set_notice(.failure, "{s}", .{Images.describe(err)});
             return null;
         };
-        if (drop.ctx.metrics.unit == .pixel and
-            (source == .clipboard_image or caret == text.len))
-        {
-            // End an attachment line before the next part of the prompt.
-            assert(inserted[inserted.len - 1] == ' ');
-            out[inserted.len - 1] = '\n';
-        }
-        return inserted;
     }
 };
 

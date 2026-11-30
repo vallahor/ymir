@@ -87,6 +87,8 @@ pub fn of_text(
 /// PATH:LINE[:COL] or PATH(LINE...: the first split whose path is not empty and whose line is
 /// a number above 0.
 fn place_of(token: []const u8) ?struct { label: []const u8, line: u32 } {
+    // A split needs a path byte before it and a line byte after it.
+    if (token.len < 2) return null;
     for (1..token.len) |split| {
         if (token[split] != ':' and token[split] != '(') continue;
         var end = split + 1;
@@ -96,6 +98,16 @@ fn place_of(token: []const u8) ?struct { label: []const u8, line: u32 } {
         if (line > 0) return .{ .label = token[0..split], .line = line };
     }
     return null;
+}
+
+// no reference test: crash on empty token (of_text trims "(", so "(" and "((" become "")
+test "checks context: a lone paren token names no place and does not panic" {
+    try std.testing.expectEqual(null, place_of(std.mem.trimStart(u8, "(", "(")));
+    try std.testing.expectEqual(null, place_of(std.mem.trimStart(u8, "((", "(")));
+    try std.testing.expectEqual(null, place_of("x"));
+    const place = place_of("a.zig:3") orelse return error.MissingPlace;
+    try std.testing.expectEqualStrings("a.zig", place.label);
+    try std.testing.expectEqual(3, place.line);
 }
 
 /// HEAD and the windows, merged where they overlap or touch, at most BYTES_MAX bytes; "" when

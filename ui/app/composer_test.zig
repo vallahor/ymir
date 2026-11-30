@@ -975,13 +975,19 @@ test "composer pixels: an image keeps the paperclip in place and the caret in it
             .source = .clipboard_image,
         } });
         try screen.settle();
+        // reference: src/gui/app_tokens.odin:195-198 (image_token_insert: the token, then " ",
+        // at the caret): the caret stays on the token's line, after it.
         const text = screen.app.composer.text();
-        try testing.expectEqual(text.len - 1, std.mem.findScalar(u8, text, '\n').?);
+        try testing.expectEqual(null, std.mem.findScalar(u8, text, '\n'));
+        try testing.expectEqual(' ', text[text.len - 1]);
         try testing.expectEqual(attach, try bounds(screen.ctx, .attach));
         const caret = screen.ctx.extras.caret.?.box;
-        try testing.expectEqual(empty.x, caret.x);
-        const pitch = screen.ctx.metrics.chat.body_line;
-        try testing.expectEqual(empty.y + pitch + (pitch - empty.height) / 2, caret.y);
+        const chip_id = screen.ctx.find_tag("chip") orelse return error.MissingChip;
+        const token = screen.ctx.box_of(chip_id) orelse return error.MissingChip;
+        try testing.expect(caret.x > token.x + token.width);
+        try testing.expect(caret.x > empty.x);
+        const middle = caret.y + caret.height / 2;
+        try testing.expect(token.y < middle and middle < token.y + token.height);
         try record.writer.print("scale {d} image\n", .{density});
         try record_caret(&screen, &record.writer);
         const composer_chip = try record_image_chip(&screen, &record.writer, false);

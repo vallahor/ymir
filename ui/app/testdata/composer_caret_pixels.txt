@@ -2,7 +2,7 @@ scale 1 empty
 caret 12,10 1x16
 paperclip 10,66 16x16
 scale 1 image
-caret 12,34.25 1x16
+caret 204,12.75 1x16
 paperclip 10,66 16x16
 chip 12,11 182x19.5 accent alpha=40 radius=5
 label 60,12.75 96x16 accent pasted-1.png
@@ -13,7 +13,7 @@ scale 2 empty
 caret 12,10 1x16
 paperclip 10,66 16x16
 scale 2 image
-caret 12,34.25 1x16
+caret 204,12.75 1x16
 paperclip 10,66 16x16
 chip 12,11 182x19.5 accent alpha=40 radius=5
 label 60,12.75 96x16 accent pasted-1.png
