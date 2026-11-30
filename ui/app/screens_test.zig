@@ -975,7 +975,8 @@ fn diff_frames(
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(@as(?u32, 1), app.view.cursor);
-    // The sign is its own label in the add color (lesson 127).
+    // no reference test: lesson 127, the sign is its own label in the add color
+    // (`git grep -n add_bar a0301b53d -- src/gui` finds no chat sign label)
     try testing.expect(std.mem.find(u8, t.recorded(), "color=success \"+\"") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "\"fn third() void {}\"") != null);
     try expect_golden(open_name, t.recorded());
@@ -1094,7 +1095,8 @@ fn patch_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     // The final call uses the argument fallback, so the work group folds it by default.
     app.view.toggle_group(4);
     _ = try t.settle(ctx, &app);
-    // The sign is its own label in the remove or add color (lesson 127).
+    // no reference test: lesson 127, the sign is its own label in the remove or add color
+    // (`git grep -n add_bar a0301b53d -- src/gui` finds no chat sign label)
     try testing.expect(std.mem.find(u8, t.recorded(), "color=danger \"-\"\n") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "color=text \"x\"\n") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "color=success \"+\"\n") != null);
