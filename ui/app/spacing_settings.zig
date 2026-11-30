@@ -11,6 +11,7 @@ const Range = struct {
     min: i32,
     max: i32,
     interface_font: bool = false,
+    description: []const u8 = "",
 };
 const STEPPER_WIDTH = 136;
 
@@ -21,11 +22,14 @@ pub fn draw(ctx: *Context, spacing: *Spacing, ui_font: *i32, code_font: *i32) Er
         .min = Spacing.UI_FONT_MIN,
         .max = Spacing.UI_FONT_MAX,
         .interface_font = true,
+        .description = "Text size in the sidebar, the chat and the menus, in points. " ++
+            "Interface size scales everything at once",
     });
     try number_row(ctx, @src(), .none, "Code font size", "pt", code_font, .{
         .default = Spacing.CODE_FONT_DEFAULT,
         .min = Spacing.CODE_FONT_MIN,
         .max = Spacing.CODE_FONT_MAX,
+        .description = "Text size of code blocks, diffs and file views, in points",
     });
     try scale_row(ctx, &spacing.scale);
     const titles: std.EnumArray(Spacing.Gap, []const u8) = .init(.{
@@ -91,6 +95,7 @@ fn number_row(
     const row = try controls.settings_row_begin(ctx, source, .{
         .key = key,
         .title = title,
+        .description = range.description,
         .dirty = initial != range.default,
         .control_width = STEPPER_WIDTH * scale,
     });
