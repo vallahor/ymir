@@ -1273,6 +1273,7 @@ const Runner = struct {
             .worker_read,
             .more_sessions,
             .create,
+            .start_chat,
             .remove_skill,
             .inject_skill,
             .load_diff,
@@ -1472,7 +1473,7 @@ const Runner = struct {
                 const session = runner.scripted_find(app.session_id(index)) orelse return;
                 try runner.open_session(session, .existing);
             },
-            .create => try runner.new_session(),
+            .create, .start_chat => try runner.new_session(),
             .submit => |mode| {
                 if (app.composer.editing != .none) return ymir_app.queue_link.save_local(app);
                 if (app.turn_running() and mode == .queue and asked.command == null and
