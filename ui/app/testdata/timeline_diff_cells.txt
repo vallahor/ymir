@@ -43,11 +43,12 @@ rectangle 1,12 78x1 color=diff_add radius=none
 text 4,12 20x1 role=mono color=text "+fn second() void {}"
 rectangle 1,13 78x1 color=selection radius=none
 text 4,13 13x1 role=mono color=faint "… 1 more line"
-text 1,14 1x1 role=ui color=danger "✗" icon=circle_x
+text 1,14 1x1 role=ui color=danger "✎" icon=square_pen
 text 3,14 6x1 role=ui color=muted "Edited"
 rectangle 10,14 6x1 color=raised radius=round
 text 10,14 1x1 role=ui color=muted "▯" icon=file
 text 11,14 5x1 role=ui color=text "b.zig"
+text 78,14 1x1 role=ui color=danger "×" icon=close
 text 1,15 1x1 role=ui color=muted "±" icon=file_diff
 text 3,15 5x1 role=bold color=text "c.zig"
 text 4,16 11x1 role=mono color=text "--- a/c.zig"
@@ -79,6 +80,6 @@ scissor_start 0,23 80x1
 text 0,23 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-popup_shadow 33.5,18 13x1 z=10
-rectangle 33.5,18 13x1 z=10 color=raised radius=round
-text 33.5,18 13x1 z=10 role=ui color=text "Scroll to end"
+rectangle 33,18 14x1 z=10 color=surface radius=pill tag=scroll_to_end
+text 33,18 1x1 z=10 role=ui color=muted "↓" icon=arrow_down
+text 34,18 13x1 z=10 role=small color=muted "Scroll to end"

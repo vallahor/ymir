@@ -443,14 +443,12 @@ fn next_event(
 }
 
 fn open_command(t: *Testing, ctx: *Context, app: *App, command: []const u8) !void {
-    // Click the displayed command title, then use Enter to expand its output.
+    // A click on the displayed command title opens its output.
     for (ctx.commands.items) |item| {
         if (item.kind != .text) continue;
         const span = item.kind.text.text;
         if (!std.mem.eql(u8, ctx.text.items[span.start..][0..span.len], command)) continue;
         try t.click(item.box.center());
-        _ = try t.settle(ctx, app);
-        try t.press_key(.enter, .{});
         _ = try t.settle(ctx, app);
         return;
     }

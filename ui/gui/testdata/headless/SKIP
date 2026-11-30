@@ -78,7 +78,6 @@ jj_flow: a git/jj view: stays skipped
 jj_no_git: a git/jj view: stays skipped
 jj_panel_tabs: a git/jj view: stays skipped
 jj_rewrite: a git/jj view: stays skipped
-jump_bottom: does not draw "=Scroll to end" (line 16)
 lua_display: timeline: the tool-group row (N tools): does not draw "1 tools" (line 12)
 mail_from: does not draw "yw_1a1a3015b98_3703_1 · Message → me" (line 9)
 memory_release: sidebar: no "Show N more" row (line 6)
@@ -127,7 +126,6 @@ pr_none: the reference start screen (Main, the project header and Settings): doe
 providers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 5)
 qa2_bg_events: timeline: no ask_user card (=Block, line 20)
 qa2_narrow: sidebar: no search field: does not draw "Search" (line 7)
-qa2_stop: the Working-for status: does not draw "Working for" (line 5)
 qa_agent_exit: timeline: the Working-for status: does not draw "Working for" (line 21)
 qa_commands: the Working-for status: does not draw "Working for" (line 6)
 qa_dialog_tall: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)

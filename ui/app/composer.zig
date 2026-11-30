@@ -63,6 +63,8 @@ pub const DrawOptions = struct {
     project_draft: bool = false,
     status: *const @import("status.zig").Status,
     running: bool,
+    /// Stop sent the abort and the run has not ended yet.
+    stopping: bool = false,
     allow_drop: bool,
     width: f32,
     /// The composer takes the keys.
@@ -1046,6 +1048,7 @@ pub const Composer = struct {
             composer.footer_state(options.running),
             input.focused and composer.history_cursor != null and !input.changed,
             if (composer.image_io != null) &composer.attach_open else null,
+            options.stopping,
         );
         ymui.column_end(ctx);
         composer.typed_prefix = buffer.typed_prefix;
