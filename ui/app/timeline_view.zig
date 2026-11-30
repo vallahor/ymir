@@ -50,6 +50,7 @@ pub const Find = find_file.Find;
 const markdown = @import("markdown.zig");
 const rich_block = @import("rich_block.zig");
 const rich_view = @import("rich_block_view.zig");
+const turn_card = @import("turn_card.zig");
 
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
@@ -122,6 +123,10 @@ pub const LineKind = enum(u8) {
     patch_path,
     /// How many block lines a closed row hides, in `len`.
     more,
+    /// The head of the card at the end of a turn that changed files (`turn_card`).
+    card_head,
+    /// A row of that card's folder tree: the node at `start`.
+    card_node,
 };
 
 /// A line: its row, and its part of the row's body (of its extra for `failure`, of its block
@@ -165,6 +170,8 @@ pub const Layout = struct {
     user_mark: f32,
     pixel_scale: f32 = 0,
     density: f32 = 1,
+    /// The project folder: the card paths are relative to it.
+    root: []const u8 = "",
 };
 
 /// The cached lines of a row: `count` lines from `start` of `View.cached`, and what they come
@@ -190,6 +197,10 @@ const RowLines = struct {
     empty_message: bool = false,
     /// A user message steered into the running turn: a "Steer" tag over its bubble.
     steer: bool = false,
+    /// The row ends a turn that changed files: the turn's card follows its lines.
+    card: bool = false,
+    /// A fold of the card changed: the row lays out again.
+    card_changed: bool = false,
     group: timeline_file.RowIndex = .none,
     tools: u32 = 0,
     retained: u32 = 0,
@@ -285,6 +296,49 @@ pub const View = struct {
     shift: u32 = 0,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
     shift_remainder: f32 = 0,
+    /// The folds of the turn cards that the user changed, by `turn_card.key`.
+    card_folds: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    open_diff_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
+    open_diff_len: u16 = 0,
+    open_diff_turn: u32 = 0,
+    /// The timeline was busy at the last `build`: its end can end the last row's turn.
+    built_busy: bool = false,
+
+    /// A card's Open diff or file row, once after the frame: the turn's number and the file
+    /// ("": the whole turn). The view owns the path until the next click.
+    pub fn take_open_diff(view: *View) ?struct { turn: u32, path: []const u8 } {
+        const turn = view.open_diff_turn;
+        if (turn == 0) return null;
+        view.open_diff_turn = 0;
+        return .{ .turn = turn, .path = view.open_diff_bytes[0..view.open_diff_len] };
+    }
+
+    fn request_open_diff(view: *View, turn: u32, path: []const u8) void {
+        assert(turn > 0);
+        // A longer path opens the whole turn.
+        const fits = path.len <= view.open_diff_bytes.len;
+        const kept = if (fits) path else "";
+        @memcpy(view.open_diff_bytes[0..kept.len], kept);
+        view.open_diff_len = @intCast(kept.len);
+        view.open_diff_turn = turn;
+    }
+
+    fn card_fold(view: *const View, turn: []const u8, path: []const u8, default: bool) bool {
+        return view.card_folds.get(turn_card.key(turn, path)) orelse default;
+    }
+
+    fn toggle_card(
+        view: *View,
+        gpa: Allocator,
+        row: u32,
+        turn: []const u8,
+        path: []const u8,
+        now: bool,
+    ) Allocator.Error!void {
+        try view.card_folds.put(gpa, turn_card.key(turn, path), !now);
+        view.rows.items[row].card_changed = true;
+        view.check_from = @min(view.check_from, row);
+    }
 
     /// Consume once after the frame. The view owns the bytes until the next activation.
     pub fn take_web_url(view: *View) ?[:0]const u8 {
@@ -343,6 +397,7 @@ pub const View = struct {
         view.line_starts.deinit(gpa);
         view.cached.deinit(gpa);
         view.pieces.deinit(gpa);
+        view.card_folds.deinit(gpa);
         view.* = undefined;
     }
 
@@ -359,6 +414,8 @@ pub const View = struct {
         view.rows_seen = 0;
         view.copy_pending = false;
         view.copied_fence = null;
+        view.card_folds.clearRetainingCapacity();
+        view.open_diff_turn = 0;
         view.link_epoch +%= 1;
         view.rich_reset = true;
         view.web_len = 0;
@@ -485,6 +542,8 @@ pub const View = struct {
             .note,
             .failure,
             .more,
+            .card_head,
+            .card_node,
             .work,
             .language,
             .quote,
@@ -556,6 +615,12 @@ pub const View = struct {
         const changes = if (view.revision) |since| timeline.changes_since(since) else null;
         if (changes == null and view.rows.items.len > 0) view.check_from = 0;
         const old_count: u32 = @intCast(view.rows.items.len);
+        // A new row or the end of the run can end the turn of the last row: its card shows.
+        const busy = timeline.busy();
+        if (old_count > 0 and (count > old_count or busy != view.built_busy)) {
+            view.check_from = @min(view.check_from, old_count - 1);
+        }
+        view.built_busy = busy;
         try view.rows.appendNTimes(gpa, .{}, count - old_count);
         try view.line_starts.resize(gpa, @as(usize, count) + 1);
         view.line_starts.items[0] = 0;
@@ -632,9 +697,11 @@ pub const View = struct {
             .covered = parent_shows_patch(timeline, row),
             .patch = row.patch.len > 0,
             .laid = true,
+            .card = turn_card.ends_turn(timeline, index),
         };
-        if (old.laid and !old.fence_changed and old.revision == fresh_key.revision and
-            old.open == fresh_key.open and
+        if (old.laid and !old.fence_changed and !old.card_changed and
+            old.revision == fresh_key.revision and
+            old.open == fresh_key.open and old.card == fresh_key.card and
             old.covered == fresh_key.covered) return;
         if (index < view.starts_valid) view.invalidate_offset(view.line_starts.items[index]);
         view.stats.rows_laid_out += 1;
@@ -659,6 +726,7 @@ pub const View = struct {
         const empty_message = row.kind == .agent_message and row.body.len == 0 and
             row.extra.len == 0;
         if (!empty_message) try view.add_row(gpa, row, layout, fresh_key);
+        if (fresh_key.card) try view.add_card(gpa, timeline, index, layout.root);
         if (view.cached.items.len - start > LINES_MAX) {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
@@ -667,8 +735,15 @@ pub const View = struct {
         for (view.cached.items[start..]) |line| {
             if (line.kind == .rich_block) view.rich_count += 1;
         }
-        entry.foldable = row.kind == .tool_call and row.state != .failed and row.patch.len == 0;
-        entry.empty_message = empty_message;
+        const tail_kind: ?LineKind = if (view.cached.items.len > start)
+            view.cached.items[view.cached.items.len - 1].kind
+        else
+            null;
+        const has_card = tail_kind == .card_head or tail_kind == .card_node;
+        // A folded group or an empty message shows no lines: a card keeps its row apart.
+        entry.foldable = row.kind == .tool_call and row.state != .failed and
+            row.patch.len == 0 and !has_card;
+        entry.empty_message = empty_message and !has_card;
         entry.steer = row.kind == .user_message and row.steer;
         entry.group = old.group;
         entry.start = start;
@@ -691,6 +766,39 @@ pub const View = struct {
         }
         if (old.laid and old.patch != entry.patch) {
             view.check_from = @min(view.check_from, index + 1);
+        }
+    }
+
+    /// The card lines after the last row of a turn: its head, and when the card is open the
+    /// tree rows that show (the rows of a closed folder do not).
+    fn add_card(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        index: u32,
+        root: []const u8,
+    ) Allocator.Error!void {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const found = turn_card.of(arena.allocator(), timeline, index, root) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.TooManyNodes => return,
+            };
+        const card = found orelse return;
+        if (!try view.add(gpa, .{ .row = index, .kind = .card_head })) return;
+        const open = view.card_fold(card.turn, turn_card.BODY, card.roots <= turn_card.OPEN_ROWS);
+        if (!open) return;
+        // The depth of the closed folder whose rows are skipped.
+        var skip: ?u32 = null;
+        for (card.nodes, 0..) |node, k| {
+            if (skip) |depth| {
+                if (node.depth > depth) continue;
+                skip = null;
+            }
+            const line: Line = .{ .row = index, .kind = .card_node, .start = @intCast(k) };
+            if (!try view.add(gpa, line)) return;
+            if (node.is_dir and !view.card_fold(card.turn, node.path, false)) skip = node.depth;
         }
     }
 
@@ -1465,6 +1573,8 @@ pub const DrawOptions = struct {
     queued: u32 = 0,
     /// Stop sent the abort and the run has not ended: the working line says so.
     stopping: bool = false,
+    /// The project folder: the turn cards show paths relative to it.
+    root: []const u8 = "",
 };
 
 const Band = struct {
@@ -1497,9 +1607,25 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
     const prev: ?Line = if (index > 0) view.line_at(index - 1) else null;
     const next: ?Line = if (index + 1 < n) view.line_at(index + 1) else null;
     const new_row = prev == null or prev.?.row != line.row;
-    const last = next == null or next.?.row != line.row;
+    // A turn card ends the row's own lines: the message footer goes before it.
+    const last = next == null or next.?.row != line.row or next.?.kind == .card_head;
     var b: Band = .{ .body = s.body_line };
     switch (line.kind) {
+        // reference: src/gui/app_turn_card.odin:78-82 and 130 (4 above, 14 below the card)
+        .card_head => {
+            b.before = 4 * scale;
+            b.body = ctx.metrics.line + 12 * scale;
+            if (last) b.after = 14 * scale;
+            return b;
+        },
+        .card_node => {
+            b.body = turn_card.ROW * scale;
+            if (last) {
+                b.body += 6 * scale;
+                b.after = 14 * scale;
+            }
+            return b;
+        },
         .blank => {
             b.body = 0;
             if (next != null and next.?.kind == .user and prev != null and prev.?.kind != .user)
@@ -1664,6 +1790,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .width = width,
         .pixel_scale = if (cells) 0 else rich_scale(ctx),
         .density = @max(1, ctx.metrics.density),
+        .root = options.root,
         .user_mark = if (cells)
             width * 0.18 + inset
         else
@@ -1848,6 +1975,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const b = band(view, ctx, index);
             try vertical_gap(ctx, @src(), index, b.before);
             if (b.body == 0) break :body b;
+            if (line.kind == .card_head or line.kind == .card_node) {
+                index = try draw_card(view, gpa, ctx, timeline, line.row, index, end, options.root);
+                break :body band(view, ctx, index);
+            }
             if (line.kind == .rich_block) {
                 const parsed = view.rich_result(gpa, row, line);
                 const key = (@as(u64, row.index) << 32) | line.block_start;
@@ -1928,7 +2059,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             break :body b;
         };
         if (reply) |group| {
-            const row_end = index + 1 == view.line_starts.items[line.row + 1];
+            const card_next = index + 1 < end and view.line_at(index + 1).kind == .card_head;
+            const row_end = index + 1 == view.line_starts.items[line.row + 1] or card_next;
             if (row_end and tail.action > 0) {
                 try message_footer(ctx, row, group, tail.action);
             }
@@ -2526,7 +2658,7 @@ fn part_of(line: Line, row: RowView) []const u8 {
         => block_of(row)[line.start..][0..line.len],
         .failure => row.extra[line.start..][0..line.len],
         // A count, not a part of a text.
-        .more, .rich_failure => "",
+        .more, .rich_failure, .card_head, .card_node => "",
         else => row.body[line.start..][0..line.len],
     };
 }
@@ -2765,7 +2897,8 @@ fn draw_line(
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
     const site: LinkSite = .{ .view = view, .row = &row };
     switch (line.kind) {
-        .blank => {},
+        // `draw_card` draws the card.
+        .blank, .card_head, .card_node => {},
         .rule => try ymui.divider(ctx, @src(), .{}),
         .work => {
             const entry = view.rows.items[line.row];
@@ -3171,6 +3304,147 @@ fn task_box(ctx: *Context, task: markdown.Task) Error!void {
         .wrap = .none,
     });
     ymui.row_end(ctx);
+}
+
+/// The card of the turn that `row` ends, from line `first`: its head (fold, title, counts,
+/// Open diff) and its tree rows. Returns the card's last line in view.
+/// reference: src/gui/app_turn_card.odin:83-125
+fn draw_card(
+    view: *View,
+    gpa: Allocator,
+    ctx: *Context,
+    timeline: *const Timeline,
+    row: u32,
+    first: u32,
+    end: u32,
+    root: []const u8,
+) Error!u32 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const found = turn_card.of(arena.allocator(), timeline, row, root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooManyNodes => null,
+    };
+    var last = first;
+    while (last + 1 < end) : (last += 1) {
+        const next = view.line_at(last + 1);
+        if (next.row != row or next.kind != .card_node) break;
+    }
+    const card = found orelse return last;
+    const pixels = ctx.metrics.unit == .pixel;
+    const scale = rich_scale(ctx);
+    const pad = if (pixels) 12 * scale else 1;
+    const open = view.card_fold(card.turn, turn_card.BODY, card.roots <= turn_card.OPEN_ROWS);
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .key = .{ .number = first },
+        .tag = "turn_card",
+        .width = .{ .percent = 1 },
+        .fill = ctx.options.theme.title_fill,
+        .border = if (pixels) .thin else .none,
+        .border_color = .border,
+        .radius = .card,
+        .clip_x = true,
+    });
+    var i = first;
+    while (i <= last) : (i += 1) {
+        const line = view.line_at(i);
+        const b = band(view, ctx, i);
+        if (line.kind == .card_head) {
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .key = .{ .number = i },
+                .width = .grow,
+                .height = .{ .fixed = b.body },
+                .align_y = .center,
+            });
+            const fold_id = try ctx.make_id(@src(), .{ .number = i });
+            const fold = try ymui.element.interact(ctx, @src(), fold_id, .{ .tab = null });
+            try ymui.element.box_open(ctx, fold_id, .{
+                .tag = "turn_card_fold",
+                .semantic = .button,
+                .width = .grow,
+                .height = .grow,
+                .align_y = .center,
+            });
+            try horizontal_gap(ctx, @src(), pad);
+            _ = try ymui.label(ctx, @src(), if (open) "▾" else "▸", .{
+                .color = .muted,
+                .wrap = .none,
+            });
+            try horizontal_gap(ctx, @src(), if (pixels) 2 * scale else 1);
+            var title_bytes: [48]u8 = undefined;
+            const title = if (card.files == 1)
+                "1 changed file"
+            else
+                std.mem.print(&title_bytes, "{d} changed files", .{card.files}) catch unreachable;
+            _ = try ymui.label(ctx, @src(), title, .{ .color = .strong, .wrap = .none });
+            try horizontal_gap(ctx, @src(), if (pixels) 8 * scale else 1);
+            try diff_view.counts(ctx, card.add, card.del, if (pixels) 6 * scale else 1);
+            ymui.element.box_end(ctx);
+            if (fold.fired()) {
+                try view.toggle_card(gpa, row, card.turn, turn_card.BODY, open);
+                ctx.refresh(@src());
+            }
+            if (try ymui.element.button(ctx, @src(), "Open diff", .{
+                .key = .{ .number = i },
+                .tag = "open_diff",
+            })) {
+                view.request_open_diff(card.number, "");
+                ctx.refresh(@src());
+            }
+            try horizontal_gap(ctx, @src(), if (pixels) 6 * scale else 1);
+            ymui.row_end(ctx);
+            continue;
+        }
+        assert(line.kind == .card_node);
+        if (line.start >= card.nodes.len) continue;
+        const node = card.nodes[line.start];
+        const height = if (pixels) turn_card.ROW * scale else b.body;
+        const node_id = try ctx.make_id(@src(), .{ .number = i });
+        const hit = try ymui.element.interact(ctx, @src(), node_id, .{ .tab = null });
+        const depth: f32 = @floatFromInt(node.depth);
+        try ymui.element.box_open(ctx, node_id, .{
+            .tag = "turn_card_row",
+            .semantic = .button,
+            .width = .grow,
+            .height = .{ .fixed = height },
+            .align_y = .center,
+            .fill = if (hit.hovered) .hover else .none,
+            .radius = .inner,
+        });
+        try horizontal_gap(ctx, @src(), if (pixels) (12 + 16 * depth) * scale else 1 + 2 * depth);
+        if (node.is_dir) {
+            const folder_open = view.card_fold(card.turn, node.path, false);
+            _ = try ymui.label(ctx, @src(), if (folder_open) "▾" else "▸", .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+        } else {
+            try file_badge(ctx, @src(), node.name);
+        }
+        try horizontal_gap(ctx, @src(), if (pixels) 6 * scale else 1);
+        _ = try ymui.label(ctx, @src(), node.name, .{
+            .role = .small,
+            .color = if (node.is_dir) .text else .muted,
+            .wrap = .none,
+        });
+        try ymui.spacer(ctx, @src(), .none);
+        try diff_view.counts(ctx, node.add, node.del, if (pixels) 6 * scale else 1);
+        try horizontal_gap(ctx, @src(), if (pixels) 16 * scale else 1);
+        ymui.element.box_end(ctx);
+        if (hit.fired()) {
+            if (node.is_dir) {
+                const folder_open = view.card_fold(card.turn, node.path, false);
+                try view.toggle_card(gpa, row, card.turn, node.path, folder_open);
+            } else {
+                view.request_open_diff(card.number, node.path);
+            }
+            ctx.refresh(@src());
+        }
+        if (b.body > height) try vertical_gap(ctx, @src(), i, b.body - height);
+    }
+    ymui.column_end(ctx);
+    return last;
 }
 
 fn file_badge(ctx: *Context, src: std.lang.SourceLocation, path: []const u8) Error!void {

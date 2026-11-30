@@ -1733,8 +1733,10 @@ pub const App = struct {
                 .width = center.width,
                 .queued = queued,
                 .stopping = stopping,
+                .root = app.project_root(),
             });
             if (app.view.take_source()) |target| app.open_source(ctx, target);
+            if (app.view.take_open_diff()) |request| app.open_turn_diff(ctx, request.turn);
             if (app.view.take_run()) |command| try app.run_in_terminal(ctx, command);
         }
         const session = app.current() orelse "";
@@ -2354,6 +2356,19 @@ pub const App = struct {
         if (app.turn_running() or app.command_running()) {
             app.composer.set_notice(.info, "Wait for the current turn to finish", .{});
         } else if (app.current() != null) app.ask(.compact);
+    }
+
+    /// A turn card's Open diff: the Diff panel shows the recorded edits of that turn.
+    fn open_turn_diff(app: *App, ctx: *Context, turn: u32) void {
+        app.diff.pick = .turn;
+        app.diff.turn = turn;
+        app.diff.surface = .diff;
+        app.diff.launcher = .closed;
+        app.terminals.selected = null;
+        app.composer.image_preview.shown = false;
+        if (!app.panels.shown(.right)) app.toggle_side(.right);
+        app.diff_pending = app.current() != null;
+        ctx.refresh(@src());
     }
 
     fn toggle_changes(app: *App, ctx: *Context) void {
