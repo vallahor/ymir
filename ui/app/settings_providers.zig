@@ -501,7 +501,10 @@ fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) 
     const submitted = if (native) try token_input(ctx, providers) else typed: {
         // The key's settings row: its title and note at the left, the hidden field at the right.
         const note = std.mem.print(&note_buffer, KEY_NOTE, .{env}) catch unreachable;
-        _ = try controls.settings_row_begin(ctx, @src(), .{ .title = "API key", .description = note });
+        _ = try controls.settings_row_begin(ctx, @src(), .{
+            .title = "API key",
+            .description = note,
+        });
         defer controls.settings_row_end(ctx);
         var buffer: TextBuffer = .{ .bytes = &providers.key_bytes, .len = providers.key_len };
         const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
