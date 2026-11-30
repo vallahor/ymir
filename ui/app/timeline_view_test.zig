@@ -722,6 +722,24 @@ test "turn card: a closed turn shows its changed files under one card" {
     try testing.expectEqualStrings("", request.path);
 }
 
+// reference: src/gui/app_tools.odin:483-491 (the counts of an edit row and their tip) and
+// src/i18n/i18n.odin:1535 (tool_count_tip)
+test "turn card: the counts of an edit row have the tool count tip" {
+    var f = try turn_frame(&.{"a.zig"}, false);
+    defer f.deinit();
+    _ = try f.record();
+    _ = try tip_of(&f, "tool_counts");
+    var joined: std.Io.Writer.Allocating = .init(gpa);
+    defer joined.deinit();
+    for (f.ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (joined.written().len > 0) try joined.writer.writeByte(' ');
+        try joined.writer.writeAll(f.ctx.event_text(cmd.kind.text.text));
+    }
+    try testing.expectEqualStrings("This tool’s recorded patch only. Repeated edits count " ++
+        "again in transcript totals. Git worktree totals are net changes.", joined.written());
+}
+
 // reference: src/gui/app_turn_card.odin:90 (card_title_one) and src/i18n/i18n.odin:1668
 test "turn card: one file says 1 changed file" {
     var f = try turn_frame(&.{"a.zig"}, false);

@@ -3466,8 +3466,16 @@ fn draw_line(
                     });
                 }
                 if (has_counts) {
+                    // reference: src/gui/app_tools.odin:483-491 (the counts and their tip)
                     const gap = if (ctx.metrics.unit == .pixel) 6 * rich_scale(ctx) else 1;
+                    // The tool line's gap stays between the two counts.
+                    const counts_id = try ymui.row_begin(ctx, @src(), .{
+                        .tag = "tool_counts",
+                        .gap = .sm,
+                    });
                     try diff_view.counts(ctx, changed.add, changed.del, gap);
+                    ymui.row_end(ctx);
+                    try ymui.tooltip(ctx, counts_id, TOOL_COUNT_TIP, .above);
                 }
             } else {
                 _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
@@ -4006,6 +4014,10 @@ fn draw_card(
     ymui.column_end(ctx);
     return last;
 }
+
+/// The tip of an edit row's counts. reference: src/i18n/i18n.odin:1535 (tool_count_tip)
+const TOOL_COUNT_TIP = "This tool’s recorded patch only. Repeated edits count again in " ++
+    "transcript totals. Git worktree totals are net changes.";
 
 fn file_badge(ctx: *Context, src: std.lang.SourceLocation, path: []const u8) Error!void {
     try file_icon_label(ctx, src, ymui.command.FileIcon.from_path(path));
