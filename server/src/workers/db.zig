@@ -1188,6 +1188,112 @@ fn kv_get(db: Db, buffer: []u8, key: []const u8) Error!?[]const u8 {
     return buffer[0..n];
 }
 
+// ---- request ids ----------------------------------------------------------------------
+
+/// The longest request id. A request id names one effect of one caller (docs/nets.md,
+/// decision 11): a repeat with the same id finds the first effect and adds nothing.
+pub const REQUEST_ID_BYTES_MAX: u32 = 128;
+/// The longest first result that a request id keeps.
+pub const REQUEST_RESULT_BYTES_MAX: u32 = 65536;
+/// The longest kv key of a request id: the owner, the id and the target.
+const REQUEST_KEY_BYTES_MAX = 1024;
+
+/// A request id has 1 to 128 bytes and no space or control byte: its kv key joins its
+/// parts with tabs.
+pub fn request_id_valid(id: []const u8) bool {
+    if (id.len == 0 or id.len > REQUEST_ID_BYTES_MAX) return false;
+    for (id) |byte| if (byte <= ' ' or byte == 127) return false;
+    return true;
+}
+
+/// The kv key of request `id` of `owner` for `target` ("" when the effect has one target).
+/// A key past its limit is a `Constraint` error.
+fn request_key(
+    buffer: *[REQUEST_KEY_BYTES_MAX]u8,
+    owner: []const u8,
+    id: []const u8,
+    target: []const u8,
+) Error![]const u8 {
+    std.debug.assert(request_id_valid(id));
+    return std.mem.print(buffer, "request:{s}\t{s}\t{s}", .{ owner, id, target }) catch
+        error.Constraint;
+}
+
+/// The first result kept for request `id` of `owner`, owned by `gpa`; null: none yet.
+pub fn request_result_get(
+    db: Db,
+    gpa: std.mem.Allocator,
+    owner: []const u8,
+    id: []const u8,
+) Error!?[]u8 {
+    var buffer: [REQUEST_KEY_BYTES_MAX]u8 = undefined;
+    const key = try request_key(&buffer, owner, id, "");
+    var statement = try db.prepare("SELECT value FROM kv WHERE key = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, key);
+    if (!try statement.step()) return null;
+    return try gpa.dupe(u8, statement.column_text(0));
+}
+
+/// Keeps `result` as the first result of request `id` of `owner`; a kept result stays.
+pub fn request_result_put(
+    db: Db,
+    owner: []const u8,
+    id: []const u8,
+    result: []const u8,
+) Error!void {
+    if (result.len > REQUEST_RESULT_BYTES_MAX) return error.Constraint;
+    var buffer: [REQUEST_KEY_BYTES_MAX]u8 = undefined;
+    const key = try request_key(&buffer, owner, id, "");
+    var statement = try db.prepare("INSERT OR IGNORE INTO kv (key, value) VALUES (?1, ?2)");
+    defer statement.finalize();
+    try statement.bind_text(1, key);
+    try statement.bind_text(2, result);
+    _ = try statement.step();
+}
+
+pub const MailOnce = struct {
+    id: i64,
+    /// False: a repeat of the request; the mail of the first call is `id`.
+    first: bool,
+};
+
+/// `mail_send` under request id `id` of the sender, one key per recipient: the first call
+/// sends, a repeat finds the mail of the first call and sends nothing. The mail and its key
+/// commit together, so a crash leaves both or neither.
+pub fn mail_send_once(db: Db, mail: Mail, id: []const u8, now_ms: i64) Error!MailOnce {
+    var buffer: [REQUEST_KEY_BYTES_MAX]u8 = undefined;
+    const key = try request_key(&buffer, mail.sender, id, mail.recipient);
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var found = try db.prepare("SELECT value FROM kv WHERE key = ?1");
+    defer found.finalize();
+    try found.bind_text(1, key);
+    if (try found.step()) {
+        const first_id = std.fmt.parseInt(i64, found.column_text(0), 10) catch
+            return error.BadRow;
+        try db.commit();
+        committed = true;
+        return .{ .id = first_id, .first = false };
+    }
+    const sent = try mail_send(db, mail, now_ms);
+    var number: [24]u8 = undefined;
+    try kv_put(db, key, std.mem.print(&number, "{d}", .{sent}) catch unreachable);
+    try db.commit();
+    committed = true;
+    return .{ .id = sent, .first = true };
+}
+
+/// The row of run `id` in `gpa`; null: no such run.
+pub fn run_get(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?Run {
+    var statement = try db.prepare("SELECT data FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return null;
+    return try Run.decode(gpa, statement.column_text(0));
+}
+
 pub fn forward_put(db: Db, id: i64, forward: Forward) Error!void {
     var key: [ROUTE_KEY_BYTES]u8 = undefined;
     var value: [512]u8 = undefined;

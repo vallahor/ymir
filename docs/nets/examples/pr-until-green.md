@@ -32,7 +32,8 @@ return {cmd = "gh pr checks " .. tok.todo.pr .. " --watch --fail-fast", timeout 
 
 ```lua watch.done
 local t = tok.todo
-return {ci = {{pr = t.pr, fixes = t.fixes, exit = res.exit, tail = res.tail, error = res.error}}}
+return {ci = {{pr = t.pr, fixes = t.fixes, exit = res.exit, tail = res.tail,
+  outcome = res.outcome}}}
 ```
 
 ```lua pass.when
@@ -40,7 +41,7 @@ return tok.ci.exit == 0
 ```
 
 ```lua fix.when
-return tok.ci.exit ~= 0 and tok.ci.error == nil and tok.ci.fixes < 3
+return tok.ci.outcome == "failed" and tok.ci.fixes < 3
 ```
 
 ```lua fix.run
@@ -54,7 +55,7 @@ return {todo = {{pr = tok.ci.pr, fixes = tok.ci.fixes + 1}}}
 ```
 
 ```lua give_up.when
-return tok.ci.exit ~= 0 and (tok.ci.error ~= nil or tok.ci.fixes >= 3)
+return tok.ci.exit ~= 0 and (tok.ci.outcome ~= "failed" or tok.ci.fixes >= 3)
 ```
 
 ## Notes

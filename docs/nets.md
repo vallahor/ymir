@@ -203,7 +203,8 @@ Each net has exactly one canonical text. The printer writes it from the Lua tabl
 - the file ends with one LF.
 
 The parser accepts some text that is not canonical: extra spaces in a table cell, a column
-separator like `|:---|`, a limit row with its default value. It never accepts other headings, other
+separator like `|:---|`, a limit row with its default value, extra blank lines between parts, a
+file with no LF at its end. It never accepts other headings, other
 columns, or the parts in another order. `net{check}` returns the canonical text. The store keeps
 only canonical text, and the digest is the digest of the canonical text.
 
@@ -397,14 +398,48 @@ the tokens on each place. The model does not need to poll the run.
 ## Handlers
 
 The set of handlers is closed. Each handler has the arguments that `T.run` returns and the result
-`res` that `T.done` gets. An unknown argument is refused with its name. Each `res` can have
-`error` (`"denied"`, `"timeout"`, `"interrupted"`, `"stopped"`) and `why` (the reason text).
+`res` that `T.done` gets. An unknown argument is refused with its name.
 
-| Handler | Arguments | Result `res` |
+When codemode is active, each handler is the codemode call itself, on the one evaluator of the
+session: `bash` is `tools.bash` with `structured = true`, `check` is `check{}`, `tests` runs
+through `tests{}`, `worker` is `start{}` and its wait, `msg` is `msg{}`, `ask_user` is
+`ask_user`, and `wait` and `timer` are the codemode wait. The handler calls the same server
+function as the codemode helper, with the same policy check, sandbox and receipts. There is no
+second implementation of a handler. The engine only orders the calls and stores their typed
+results. `T.run` and the other blocks run on the same evaluator.
+
+The result is one typed record. The server fills it from the values of its own route (the exit of
+the process, the outcome of the check, the run row), never from a text. One handler call gives each
+field that a guard needs. A field that a handler does not fill keeps its default.
+
+| Field | Value | Default |
 |---|---|---|
-| `bash` | `cmd`, `cwd`, `timeout` | `exit`, `tail`, `seconds` |
-| `check` | `paths` | `ok`, `report` |
-| `worker` | `task`, `model` | `run`, `status`, `summary`, `branch`, `head`, `worktree` |
+| `outcome` | `ok`, `failed`, `interrupted`, `refused` or `timeout` | always set |
+| `exit` | the exit code | -1 |
+| `kind` | what the counts count: `none`, `diagnostics` or `tests` | `none` |
+| `passed`, `failed`, `skipped` | the counts | 0 |
+| `branch` | the branch of the checkout that the effect ran in; `""` when detached | `""` |
+| `tip` | the HEAD commit of that checkout | `""` |
+| `dirty` | true when the checkout has uncommitted files, or git cannot tell | false |
+| `ms` | the time of the effect in milliseconds | 0 |
+| `tail` | the output end, the report, the summary or the refusal (4096 bytes) | `""` |
+| `run`, `status`, `worktree` | the worker run id, its end and its own checkout | `""` |
+
+- `ok`: the effect ran to its end and passed. `failed`: it ran to its end and did not pass.
+- `interrupted`: the effect did not end by itself (a stop, a kill, a crash of the host).
+- `refused`: the policy check or the route refused the effect, and nothing ran. `tail` is the
+  reason.
+- `timeout`: the time limit of the effect passed.
+- A guard compares fields, for example: merge only when the check is `ok`, the tree is not `dirty`
+  and `branch` is the lane branch.
+
+The git fields are `branch`, `tip` and `dirty`.
+
+| Handler | Arguments | Fields of `res` |
+|---|---|---|
+| `bash` | `cmd`, `cwd`, `timeout` | `outcome`, `exit`, `kind`, counts, git fields, `ms`, `tail` |
+| `check` | `paths` | `outcome`, `kind`, `failed`, git fields, `ms`, `tail` |
+| `worker` | `task`, `model` | `outcome`, `run`, `status`, `worktree`, git fields, `ms`, `tail` |
 | `msg` | `text`, `to` | `id`, `state` |
 | `ask_user` | `question`, `choices` | `answer` |
 | `wait` | `runs` | `ended` |
@@ -412,13 +447,18 @@ The set of handlers is closed. Each handler has the arguments that `T.run` retur
 | `lua` | none: `T.run` returns the outputs | none |
 
 - `bash`: `cmd` is the command (needed). `cwd` is a folder relative to the session workspace (the
-  default is the workspace). `timeout` is 1 to 86400 seconds (default 600). `exit` is the exit code,
-  or -1 when the command did not end by itself. `tail` is the last 4096 bytes of stdout and stderr.
-- `check`: runs the project check on `paths` (a list; the default is the changed files). `ok` is
-  true when the check passed; `report` is at most 4096 bytes.
+  default is the workspace; a folder outside it is refused). `timeout` is 1 to 3600 seconds
+  (default 600), the limit of the bash tool. `exit` is the exit code, or -1 when the command did
+  not end by itself. `tail` is the last 4096 bytes of stdout and stderr. When the output has a
+  test result line (`3 passed; 1 failed`), `kind` is `tests` with its counts.
+- `check`: runs the check tool on `paths` (a list; the default is the changed files). `outcome` is
+  `ok` when the check passed; `kind` is `diagnostics` and `failed` is the number of diagnostics;
+  `tail` is the first 4096 bytes of the report. With nothing to check, `kind` is `none`.
 - `worker`: starts a worker run with `task` (needed) and the optional `model`, and waits for its
   end. `status` is the `done{}`
   status (`pass`, `issues`, `blocked`), or `failed` or `cancelled` when the run ended without it.
+  `outcome` is `ok` only for `pass`; `tail` is the run's summary; the git fields are those of the
+  run's checkout.
 - `msg`: sends `text` (needed) to `to`: `parent` (the default) or a run id. `state` is the state
   of the message when it was sent.
 - `ask_user`: asks `question` (needed), with optional `choices` (a list of strings). It settles when
@@ -443,7 +483,7 @@ A net can change these limits in `## Limits`, up to the maximum:
 
 Fixed limits: a file of 65536 bytes, 64 places, 64 transitions, a block of 8192 bytes, 100000 Lua
 steps per block call, 64 bindings per transition in one round, an arc weight of 64, a `bash` timeout
-of 86400 seconds, a timer of 604800 seconds, a `tail` or `report` of 4096 bytes.
+of 3600 seconds, a timer of 604800 seconds, a `tail` or `report` of 4096 bytes.
 
 ## Durability and recovery
 
@@ -487,7 +527,7 @@ It never runs an effect a second time by itself.
 | `worker` | finds the run by its request id and waits for its end; no run: starts it with that id |
 | `msg` | finds the message by its request id and settles; no message: sends it |
 | `ask_user` | finds the question by its request id and waits; no question: asks it |
-| `bash`, `check` | no lookup is possible; settles with `exit = -1` and `error = "interrupted"` |
+| `bash`, `check` | no lookup is possible; settles with `exit = -1` and `outcome = "interrupted"` |
 
 A start, a message or a question with a known request id adds nothing the second time. So a crash
 between the begin commit and the effect gives no lost effect and no double effect. For `bash` and
@@ -529,7 +569,7 @@ The model, the user and a plugin can edit the same run. A digest fences each edi
 6. **Pause, step, resume.** `pause` stops new firings. `step` fires one firing of the first enabled
    transition of a paused run. `resume` goes on, and settles a failed `T.done` again.
 7. **Stop.** `stop` ends the run: it cancels the open operations (it ends a worker run, kills a
-   command, withdraws a question) and settles each with `error = "stopped"`.
+   command, withdraws a question) and settles each with `outcome = "interrupted"`.
 8. **Recover.** The engine recovers each run when the host starts. Nobody calls it.
 
 The `net{}` helper and its receipts are the contract of the codemode lane; the names above are the
@@ -548,7 +588,9 @@ operations.
 ## Policy
 
 Each handler effect goes through the policy check, like a tool call of the session that owns the
-run (see [security.md](security.md#policy)). A net cannot do what its session cannot.
+run (see [security.md](security.md#policy)). A net cannot do what its session cannot. The
+handler is the codemode call (see [Handlers](#handlers)), so the action is the action of that
+call.
 
 | Handler | Action of the policy check |
 |---|---|
@@ -561,7 +603,8 @@ run (see [security.md](security.md#policy)). A net cannot do what its session ca
 
 - The check runs at each effect, with the rules, the mode, the sandbox and the trust of the owner
   session at that time. A rule added after the start applies to the next effect.
-- `deny`: the effect does not run. The operation settles with `error = "denied"` and `why`.
+- `deny`: the effect does not run. The operation settles with `outcome = "refused"` and the reason
+  in `tail`.
 - `ask`: the operation stays open until the answer. The question names the net, the transition and
   the call. A timeout is a `deny`.
 - A net started by a worker has the limits of that worker.

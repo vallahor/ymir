@@ -1120,6 +1120,9 @@ pub const WorkerStartOptions = struct {
     strategy: run_module.Strategy = .one_for_all,
     restart: run_module.Restart = .transient,
     priority: i32 = 0,
+    /// A repeat of a start with the same request id starts nothing and returns the first
+    /// result (docs/nets.md, decision 11); "": none.
+    request_id: []const u8 = "",
 };
 
 /// Worker starts through codemode can leave the run unnamed outside a plan.
@@ -1248,6 +1251,22 @@ fn start_with_options(
         "worker start: an oracle only answers the workers' calls; the main session starts workers",
         .{},
     );
+    const request_id = if (options) |extra| extra.request_id else "";
+    var request_buffer: [19]u8 = undefined;
+    var request_run: []const u8 = "";
+    if (request_id.len > 0) {
+        if (!db_module.request_id_valid(request_id))
+            return coordinator.refuse(arena, "worker start: bad request id", .{});
+        request_run = run_module.request_run_id(
+            &request_buffer,
+            coordinator.caller.id,
+            request_id,
+        );
+        // The run row is the record of the first start: a repeat starts nothing.
+        if (try db_module.run_get(coordinator.db, arena, request_run)) |first| {
+            return started_result(arena, first.id, first.agent, first.worktree, first.cwd, args);
+        }
+    }
     try coordinator.may_start(arena);
     if (blank_task(args.task))
         return coordinator.refuse(arena, "worker start: the task is empty", .{});
@@ -1291,7 +1310,7 @@ fn start_with_options(
     const check_base = args.worktree orelse (args.of.len == 0);
     const base = if (check_base) try coordinator.worktree_base(arena) else null;
     var buffer: [19]u8 = undefined;
-    const id = coordinator.new_id(&buffer);
+    const id = if (request_run.len > 0) request_run else coordinator.new_id(&buffer);
     const route = coordinator.workers_thinking.load(.acquire);
     const thinking = explicit orelse if (route == .unset) null else @as(Thinking, @fromBackingInt(@backingInt(route)));
     const inherited = if (coordinator.skills) |skills| try skills.inherited(arena) else "";
@@ -1337,10 +1356,22 @@ fn start_with_options(
             coordinator.clock.wall_ms(),
         );
     }
-    const tree = if (run.worktree)
+    return started_result(arena, id, run.agent, run.worktree, run.cwd, args);
+}
+
+/// The result of a start of run `id`; a repeat of a request id gives it again from the row.
+fn started_result(
+    arena: Allocator,
+    id: []const u8,
+    agent: run_module.Agent,
+    worktree: bool,
+    cwd: []const u8,
+    args: StartArgs,
+) Allocator.Error!Result {
+    const tree = if (worktree)
         try arena.print("in its own git worktree (branch ymir/{s}; status shows its path)", .{id})
     else
-        try arena.print("in {s}, with no worktree of its own", .{run.cwd});
+        try arena.print("in {s}, with no worktree of its own", .{cwd});
     const note = if (args.scout_skip) |reason|
         try arena.print(" Scout skipped: {s}.", .{try link.quote_alloc(arena, reason)})
     else
@@ -1348,7 +1379,7 @@ fn start_with_options(
     return .{
         .text = try arena.print(
             "Started {s} ({t}) {s}. You get a message when it ends; keep working meanwhile.{s}",
-            .{ id, run.agent, tree, note },
+            .{ id, agent, tree, note },
         ),
         .details_json = try arena.print("{{\"run\":\"{s}\"}}", .{id}),
     };
@@ -2132,6 +2163,9 @@ pub const MsgArgs = struct {
     urgent: bool = false,
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
+    /// A send or call: a repeat with the same request id sends nothing and returns the
+    /// mail of the first (docs/nets.md, decision 11); "": none.
+    request_id: []const u8 = "",
 };
 
 /// The fields of a direct msg call as it reads them: an unknown field is ignored; a value of
@@ -2143,6 +2177,7 @@ const MsgToolArgs = struct {
     urgent: bool = false,
     id: i64 = 0,
     timeout: f64 = 0,
+    request_id: []const u8 = "",
 };
 
 const MsgAction = enum { progress, send, call, reply, read, forward, sent };
@@ -2298,6 +2333,7 @@ fn msg_native(coordinator: *Coordinator, arena: Allocator, input: std.json.Value
             .reply = if (action == .reply) args.id else 0,
             .urgent = args.urgent,
             .direct = true,
+            .request_id = args.request_id,
         }),
         .read, .progress, .forward, .sent => coordinator.refuse(
             arena,
@@ -2616,6 +2652,8 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         to = asked.?.sender;
     }
     if (to.len == 0) return coordinator.refuse(arena, "msg needs to= or reply=", .{});
+    if (args.request_id.len > 0 and !db_module.request_id_valid(args.request_id))
+        return coordinator.refuse(arena, "msg: bad request id", .{});
     // "supervisor" is the caller's parent; a session has none (04: msg recipients).
     if (std.mem.eql(u8, to, SUPERVISOR)) {
         to = (try parent_of(
@@ -2736,7 +2774,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         if (lines.written().len > 0) try lines.writer.writeByte('\n');
         // An ended recipient: undeliverable at once, kept with the reason.
         const dead = try dead_end(coordinator.db, arena, recipient);
-        id = try db_module.mail_send(coordinator.db, .{
+        const mail: db_module.Mail = .{
             .event_kind = kind,
             .priority = priority,
             .sender = coordinator.caller.id,
@@ -2746,7 +2784,15 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
             .urgent = args.urgent,
             .read = dead.len > 0,
             .failed = dead,
-        }, now);
+        };
+        var first = true;
+        if (args.request_id.len > 0) {
+            const once = try db_module.mail_send_once(coordinator.db, mail, args.request_id, now);
+            id = once.id;
+            first = once.first;
+        } else {
+            id = try db_module.mail_send(coordinator.db, mail, now);
+        }
         if (dead.len > 0) {
             undeliverable += 1;
             try lines.writer.print(
@@ -2757,6 +2803,8 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         }
         state = try recipient_wait(coordinator.db, arena, recipient);
         try lines.writer.print("#{d} to {s}: {s}.", .{ id, who_name(recipient), state });
+        // A repeat of a request id rang and copied with its first send.
+        if (!first) continue;
         if (coordinator.ring) |ring| ring(recipient);
         try coordinator.copy_to_supervisor(arena, recipient, id, args, now);
     }

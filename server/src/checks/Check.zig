@@ -86,6 +86,26 @@ pub fn call_noted(
     admission: *Admission,
     notes: *[]const Note,
 ) Failure!catalog.Result {
+    const done = try check.checked(arena, args_json, structured, stop, admission, notes);
+    return done.result;
+}
+
+/// The result of one check and its typed outcome, which a caller reads instead of the text.
+pub const Checked = struct {
+    result: catalog.Result,
+    outcome: CheckOutcome,
+};
+
+/// call_noted with the typed outcome: the one route of the check tool and of a net's check.
+pub fn checked(
+    check: *const Check,
+    arena: Allocator,
+    args_json: []const u8,
+    structured: bool,
+    stop: Stop,
+    admission: *Admission,
+    notes: *[]const Note,
+) Failure!Checked {
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -141,7 +161,7 @@ pub fn call_noted(
         check.path_env,
         checkers,
         cwd,
-        out.text,
+        out.result.text,
         before,
     );
     return out;
@@ -158,7 +178,7 @@ fn check_paths(
     structured: bool,
     stop: Stop,
     admission: *Admission,
-) Failure!catalog.Result {
+) Failure!Checked {
     var units: std.ArrayList(Unit) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
     var writer: std.ArrayList(u8) = .empty;
@@ -267,7 +287,7 @@ fn run_units(
     stop: Stop,
     prefix: std.ArrayList(u8),
     admission: *Admission,
-) Failure!catalog.Result {
+) Failure!Checked {
     var writer = prefix;
     var state: report.State = .{};
     var outcome: Outcome = .unknown;
@@ -427,7 +447,13 @@ fn timed_exec(
     return .{ .execution = execution, .seconds = seconds };
 }
 
-fn result(arena: Allocator, message: []const u8, outcome: Outcome, bad: bool, structured: bool) Failure!catalog.Result {
+fn result(
+    arena: Allocator,
+    message: []const u8,
+    outcome: Outcome,
+    bad: bool,
+    structured: bool,
+) Failure!Checked {
     return result_with_count(arena, message, .{ .tag = outcome }, bad, structured);
 }
 
@@ -437,15 +463,15 @@ fn result_with_count(
     outcome: CheckOutcome,
     bad: bool,
     structured: bool,
-) Failure!catalog.Result {
-    return .{
+) Failure!Checked {
+    return .{ .outcome = outcome, .result = .{
         .text = message,
         .failed = bad,
         .details_json = if (structured)
             try std.json.Stringify.valueAlloc(arena, outcome.wire(), .{})
         else
             "",
-    };
+    } };
 }
 
 fn remaining(io: Io, began: Io.Timestamp) u64 {

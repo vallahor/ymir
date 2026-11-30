@@ -95,6 +95,8 @@ pub const plugin = @import("plugin/root.zig");
 /// session.db: the writer lock, durable appends, snapshot and replay reads.
 pub const session = @import("session/session.zig");
 pub const workers = @import("workers/workers.zig");
+/// Durable nets: the handlers of a transition and their typed records.
+pub const nets = @import("nets/root.zig");
 /// The session runner: one writer per session, its queue, its agent and its folders.
 pub const runner = struct {
     pub const runner = @import("runner/runner.zig");
@@ -159,6 +161,7 @@ pub const host = struct {
 };
 
 test {
+    _ = nets;
     _ = sqlite;
     _ = home_secrets;
     _ = store;
