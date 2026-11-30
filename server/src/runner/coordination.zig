@@ -805,6 +805,8 @@ const MsgArgs = struct {
     urgent: bool = false,
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
+    /// A repeat with the same request id sends nothing (docs/nets.md, decision 11).
+    request_id: []const u8 = "",
 };
 
 fn native_msg(
@@ -820,6 +822,7 @@ fn native_msg(
         urgent: bool = false,
         id: i64 = 0,
         timeout: ?f64 = null,
+        request_id: []const u8 = "",
     };
     // A direct call's `to` is one id: an array is not this shape.
     const args = parse_args(Args, arena, args_json) catch |err| switch (err) {
@@ -854,6 +857,7 @@ fn native_msg(
                 .reply = if (args.action == .reply) args.id else 0,
                 .urgent = args.urgent,
                 .direct = true,
+                .request_id = args.request_id,
             };
             return coordination.msg(arena, try std.json.Stringify.valueAlloc(arena, shaped, .{}));
         },
@@ -928,6 +932,7 @@ fn msg(
         .reply = args.reply,
         .urgent = args.urgent,
         .direct = args.direct,
+        .request_id = args.request_id,
     });
     if (result.failed) return result;
     // A reply goes to the caller of call `reply`.
@@ -4341,7 +4346,22 @@ fn ask_user(
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
     const caller = coordination.coordinator.caller;
-    return ask_card_module.ask_user(arena, .{
+    // A repeat of a request id asks nothing: it returns the first answer (docs/nets.md,
+    // decision 11). The card reads only `questions`.
+    const Keyed = struct { request_id: []const u8 = "" };
+    const keyed = std.json.parseFromSliceLeaky(Keyed, arena, args_json, .{
+        .ignore_unknown_fields = true,
+    }) catch Keyed{};
+    const request_id = keyed.request_id;
+    if (request_id.len > 0) {
+        if (!db_module.request_id_valid(request_id))
+            return .{ .text = "ask_user: bad request id", .failed = true };
+        const db = coordination.db;
+        const kept = db_module.request_result_get(db, arena, caller.id, request_id) catch |err|
+            return failed(arena, "ask_user", err);
+        if (kept) |text| return .{ .text = text };
+    }
+    const result = try ask_card_module.ask_user(arena, .{
         .card = coordination.ask_card,
         .answers = coordination.ymir_db,
         .cwd = caller.cwd,
@@ -4352,6 +4372,12 @@ fn ask_user(
         else
             null,
     }, args_json, stop);
+    if (request_id.len > 0 and !result.failed) {
+        const db = coordination.db;
+        db_module.request_result_put(db, caller.id, request_id, result.text) catch |err|
+            return failed(arena, "ask_user", err);
+    }
+    return result;
 }
 
 /// tools.ask_user{questions}: the ask_user{} helper's card and answer.
@@ -4412,6 +4438,37 @@ test "runner coordination: tools.ask_user takes the reference questions" {
         const result = try codemode.run(gpa, arena, tools_catalog, case.source, options);
         try testing.expectEqualStrings(case.text, result.text);
     }
+}
+
+// no reference test: git grep -n -i 'request_id\|idempot' a0301b53d -- src/agent_core
+test "runner coordination: an ask_user with a request id returns the first answer" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_ask", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    // The first ask answered and kept its result: the repeat asks nothing (this run has no
+    // card) and gets the first answer.
+    try db_module.request_result_put(coordination.db, "yw_ask", "nr_1.6", "Q: Name?\nA: Ada\n");
+    const args = "{\"questions\":[\"Name?\"],\"request_id\":\"nr_1.6\"}";
+    const again = try coordination.ask_user(arena, args, &stop);
+    try testing.expect(!again.failed);
+    try testing.expectEqualStrings("Q: Name?\nA: Ada\n", again.text);
+    // Another id asks: no card here.
+    const other = try coordination.ask_user(
+        arena,
+        "{\"questions\":[\"Name?\"],\"request_id\":\"nr_1.7\"}",
+        &stop,
+    );
+    try testing.expectEqualStrings(ask_card_module.NO_CARD, other.text);
 }
 
 test "runner coordination: tools.db_query, search_index and lesson_store give the reference text" {

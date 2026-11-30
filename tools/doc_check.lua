@@ -93,6 +93,21 @@ local docs = {
   { path = "SECURITY.md", headings = { "Supported versions", "Report a problem", "What ymir protects", "What ymir does not protect" } },
   { path = "THIRD_PARTY.md", headings = { "Shipped in the binaries or beside them", "Used by the build only", "Flags" } },
   {
+    path = "docs/nets.md",
+    headings = { "What a net is", "When to use a net", "The Markdown format", "Refusals", "The Lua table form",
+      "Semantics", "Handlers", "Limits", "Durability and recovery", "Concurrent edits", "The whole process",
+      "Policy", "Examples" },
+  },
+  { path = "docs/nets/examples/pr-until-green.md", headings = { "Purpose", "Places", "Transitions", "Code" } },
+  { path = "docs/nets/examples/lane-gate-merge.md", headings = { "Purpose", "Places", "Transitions", "Code" } },
+  { path = "docs/nets/examples/bench-chain.md", headings = { "Purpose", "Places", "Transitions", "Code" } },
+  { path = "docs/nets/examples/wait-ci-then-report.md", headings = { "Purpose", "Places", "Transitions", "Code" } },
+  {
+    path = "docs/nets/examples/review-fan-out-fan-in.md",
+    headings = { "Purpose", "Places", "Transitions", "Code" },
+  },
+  { path = "docs/nets/examples/retry-with-backoff.md", headings = { "Purpose", "Places", "Transitions", "Code" } },
+  {
     path = "docs/backlog.md",
     headings = { "User interface", "Server", "Release and platforms", "Tooling and housekeeping",
       "Validation that decides done" },
