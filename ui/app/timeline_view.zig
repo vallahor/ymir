@@ -150,6 +150,8 @@ pub const LineKind = enum(u8) {
     output_bar,
     /// A script's empty output.
     no_output,
+    /// The last output line of a folded running tool.
+    last_line,
 };
 
 /// A line: its row, and its part of the row's body (of its extra for `failure`, of its block
@@ -635,6 +637,7 @@ pub const View = struct {
             .earlier,
             .output_bar,
             .no_output,
+            .last_line,
             .blank,
             .user,
             .text,
@@ -971,6 +974,21 @@ pub const View = struct {
         kind: LineKind,
     ) Allocator.Error!bool {
         if (!try view.add(gpa, .{ .row = row.index, .kind = kind, .first = true })) return false;
+        // reference: src/gui/app_layout.odin:699-704 (folded and running: its last output line)
+        if (!entry.open and row.state == .running) {
+            const last = tool_row.last_line(row.body);
+            if (last.len > 0) {
+                const start: u32 = @intCast(last.ptr - row.body.ptr);
+                const length: u32 = @intCast(last.len);
+                const line: Line = .{
+                    .row = row.index,
+                    .kind = .last_line,
+                    .start = start,
+                    .len = length,
+                };
+                if (!try view.add(gpa, line)) return false;
+            }
+        }
         if (!entry.covered) {
             if (!try view.add_patch(gpa, row, entry.open)) return false;
         }
@@ -3574,6 +3592,15 @@ fn draw_line(
                 view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
                 ctx.refresh(@src());
             }
+        },
+        // reference: src/gui/app_layout.odin:702 (Mono_Sm in faint_text, cut at the edge)
+        .last_line => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            _ = try ymui.label(ctx, @src(), visible, .{
+                .role = .mono,
+                .color = .faint_text,
+                .wrap = .none,
+            });
         },
         // reference: src/gui/app_tools.odin:732-741, src/i18n/i18n.odin:817
         .no_output => {

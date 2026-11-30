@@ -567,7 +567,7 @@ src/gui/app_tools.odin:457	tool_header	Draw the tool header with action, target,
 src/gui/app_tools.odin:603	tool_clock	Show the live or completed tool duration	-	-	missing	G7	-
 src/gui/app_tools.odin:621	tool_silent	Flag a live tool that has stopped producing output	tool_silent, tool_silent_all	-	missing	G7	-
 src/gui/app_tools.odin:631	quiet_since_start	Check whether a running tool has been quiet since it started	-	-	missing	G7	-
-src/gui/app_tools.odin:636	tool_last_line	Show the last output line under a folded running tool	-	-	missing	G7	-
+src/gui/app_tools.odin:636	tool_last_line	Show the last output line under a folded running tool	-	ui/app/tool_row.zig:325; ui/app/timeline_view.zig:3597	done	C1	No ANSI escape removal: the wire output has none parsed (tool_plain row open).
 src/gui/app_tools.odin:645	tool_input_block	Show the full command or script with syntax colors	tool_show_executed, tool_show_script	ui/app/timeline_view.zig:1104; ui/app/timeline_view.zig:3132	partial	G7	No switch between script and executed structure. No matching input toolbar.
 src/gui/app_tools.odin:680	tool_lua_display	Prepare a bounded highlighted Lua display	-	ui/client/timeline.zig:547; ui/app/timeline_view.zig:1104	partial	G7	Shows wire script and highlights, not the richer local display preparation.
 src/gui/app_tools.odin:705	tool_output_block	Draw expanded tool output	no_output	ui/app/timeline_view.zig:1016; ui/app/timeline_view.zig:3528	partial	G0b	A script's Output section shows the last 16 lines until Show all; other tools keep timeline lines.
