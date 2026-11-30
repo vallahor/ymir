@@ -55,14 +55,6 @@ const Screen = struct {
         return s.ctx.find_tag(tag) != null;
     }
 
-    fn tooltip(s: *const Screen, text: []const u8) bool {
-        for (s.ctx.commands.items) |cmd| {
-            if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
-            if (std.mem.eql(u8, text, s.ctx.event_text(cmd.kind.text.text))) return true;
-        }
-        return false;
-    }
-
     fn load_workers(s: *Screen, rows: []const client.wire.WorkerInfo) !void {
         try T.expect(!s.app.load_workers(rows));
         try s.frame();
@@ -107,6 +99,22 @@ const Screen = struct {
             found = data;
         }
         return found orelse error.IconNotFound;
+    }
+
+    /// The box of the text command `text` drawn inside the row `tag`.
+    fn text_box(s: *const Screen, tag: []const u8, text: []const u8) !ymui.metrics.Rect {
+        const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+        const row = s.ctx.box_of(id) orelse return error.TagNotFound;
+        for (s.ctx.commands.items) |c| {
+            if (c.kind != .text) continue;
+            if (!std.mem.eql(u8, text, s.ctx.event_text(c.kind.text.text))) continue;
+            const center: ymui.metrics.Point = .{
+                .x = c.box.x + c.box.width / 2,
+                .y = c.box.y + c.box.height / 2,
+            };
+            if (row.contains(center)) return c.box;
+        }
+        return error.TextNotFound;
     }
 
     fn owner(s: *Screen) !void {
@@ -164,6 +172,60 @@ test "GUI spacing: sidebar worker rows use their own height" {
     try s.frame();
     const edited = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
     try T.expectEqual(original.height + 6, edited.height);
+}
+
+// reference: src/gui/app_sidebar.odin:862-878 (arrow, title, then worker_detail) and
+// docs/lessons/decision/gui-sidebar-session-row-then-worker-rows-with-an-arrow-super.md
+test "sidebar worker tree: a default worker row is arrow, name, then status and counts" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    // A default worker has no role icon: the arrow is the one icon, in the faint UI color.
+    const arrow = try s.row_icon("child_0_0");
+    try T.expectEqual(.corner_down_right, arrow.icon);
+    try T.expectEqual(.faint, arrow.color);
+    // Title on the first line; status (i18n wbar_status) under it at the same left edge.
+    const title = try s.text_box("child_0_0", "Unnamed worker");
+    const status = try s.text_box("child_0_0", "Failed");
+    try T.expectEqual(title.x, status.x);
+    try T.expect(status.y >= title.y + title.height);
+    // An unknown diff shows the reference's "—" at the right edge (padding 8).
+    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    const counts = try s.text_box("child_0_0", "—");
+    try T.expectApproxEqAbs(row.x + row.width - 8, counts.x + counts.width, 1);
+    try T.expect(counts.y > title.y);
+}
+
+// reference: src/gui/app_sidebar_card.odin:20-55 (worker_card_view), :152-213 (side_card)
+test "sidebar worker card: hover shows the card beside the row, line by line" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    try T.expect(!s.shown("worker_card"));
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    const card = s.ctx.box_of(s.ctx.find_tag("worker_card") orelse return error.NoCard).?;
+    // margin 8 to the right of the row, at the row's top.
+    try T.expectApproxEqAbs(row.x + row.width + 8, card.x, 1);
+    try T.expectApproxEqAbs(row.y, card.y, 1);
+    // i18n: wk_role_worker, wtip_unnamed_worker, wbar_status, wtip_description,
+    // wtip_no_description, wtip_failed, wtip_no_activity, wtip_click (src/i18n/i18n.odin).
+    const lines = [_][]const u8{
+        "Worker",
+        "Unnamed worker",
+        "Failed",
+        "Description: No description available.",
+        "Why it failed: No current activity.",
+        "Click to open its transcript",
+    };
+    var bottom = card.y;
+    for (lines) |line| {
+        const box = try s.text_box("worker_card", line);
+        try T.expect(box.y >= bottom);
+        bottom = box.y + box.height;
+    }
+    try T.expect(bottom <= card.y + card.height);
 }
 
 test "sidebar children: fold and expand without selecting a row" {
@@ -525,8 +587,8 @@ test "dismiss workers: a worker tooltip appears on hover but not through the men
     try s.frame();
     s.t.clock_ms += 500;
     try s.frame();
-    const tip = "Click to open its transcript";
-    try T.expect(s.tooltip(tip));
+    // The hover card (src/gui/app_sidebar.odin:1243-1252) replaces the row tooltip.
+    try T.expect(s.shown("worker_card"));
 
     try s.open_menu("session_0");
     try T.expect(s.shown("session_dismiss_workers"));
@@ -534,5 +596,5 @@ test "dismiss workers: a worker tooltip appears on hover but not through the men
     try s.frame();
     s.t.clock_ms += 500;
     try s.frame();
-    try T.expect(!s.tooltip(tip));
+    try T.expect(!s.shown("worker_card"));
 }
