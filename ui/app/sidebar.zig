@@ -1110,6 +1110,16 @@ fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: 
         .radius = .round,
     } });
     defer ymui.layer_end(ctx);
+    // End session (src/gui/app_ctxmenu.odin:203): open in this window, or held by a runner; the
+    // wire lists only a running one as held.
+    if (app.is_current(index) or app.session_status(index) == .running) {
+        if (try ymui.list_item(ctx, @src(), "End session", .{ .tag = "session_end" })) {
+            app.diff.launcher = .closed;
+            app.request_end(index);
+            ctx.refresh(@src());
+            return;
+        }
+    }
     if (try ymui.list_item(ctx, @src(), "Copy ID", .{ .tag = "session_copy_id" })) {
         try ctx.copy(app.session_id(index));
         app.diff.launcher = .closed;
