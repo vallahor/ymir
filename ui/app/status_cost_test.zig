@@ -148,6 +148,34 @@ test "status format: the GUI row draws an edited prefix and its live cost" {
     try testing.expect(ctx.find_tag("status_more") != null);
 }
 
+// reference: src/gui/app_ctxmeter.odin:37-44 (pen_ring: a 13 px ring, its text 5 px after it,
+// dim under 70 %, warn under 90 %, danger above) and src/gui/app_statusrow.odin:178-179 (the
+// {ctx} field). The text is the percent only (user request #8394); the counts go to the popover.
+test "status ctx: the GUI row draws the ring and the percent only" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    for ([_][]const u8{ "", "{ctx} {cost}" }) |format| {
+        var screen: FormatScreen = .{ .format = format };
+        screen.status.set_stats(.{ .context_window = 100, .context_tokens = 42 });
+        const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        const percent = try label_box(&frame, "42%");
+        try testing.expectError(error.MissingLabel, label_box(&frame, "◔ 42% · 42/100"));
+        const ring_id = ctx.find_tag("status_ctx_ring") orelse return error.MissingRegion;
+        const ring = ctx.box_of(ring_id) orelse return error.MissingBox;
+        try testing.expectEqual(13, ring.width);
+        try testing.expectEqual(ring.x + 13 + 5, percent.x);
+        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=muted \"42%\"") != null);
+        screen.status.set_stats(.{ .context_window = 100, .context_tokens = 80 });
+        _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=warning \"80%\"") != null);
+        screen.status.set_stats(.{ .context_window = 100, .context_tokens = 95 });
+        _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=danger \"95%\"") != null);
+    }
+}
+
 test "status format: the live fields use the configured order" {
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -172,7 +200,7 @@ test "status format: the live fields use the configured order" {
     const usage = try label_box(&frame, "9%");
     const cost = try label_box(&frame, "$1.25");
     const totals = try label_box(&frame, "↑32 ↓16");
-    const context = try label_box(&frame, "◔ 42% · 42/100");
+    const context = try label_box(&frame, "42%");
     const more_id = ctx.find_tag("status_more") orelse return error.MissingRegion;
     const more = ctx.box_of(more_id) orelse return error.MissingBox;
     try testing.expect(usage.x + usage.width < cost.x);
