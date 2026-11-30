@@ -339,10 +339,10 @@ test "link: Settings > Providers with no session asks the host for the project's
     try testing.expect(std.mem.find(u8, t.recorded(), "Open a main session") == null);
 }
 
-// no reference test: the reference GUI runs plugin_host in process
-// (src/gui/app_plugin_runtime.odin:147-213); git grep -n plugin a0301b53d -- 'src/gui/*_test.odin'
-// has no case for the Plugins page. Install, Trust and the switch follow the decision
+// The reference GUI runs plugin_host in process (src/gui/app_plugin_runtime.odin:147-213).
+// Install, Trust and the switch follow the decision
 // plugin-manager-ui-install-from-a-folder-or-file-enable-each-p.
+// no reference test: git grep -n plugin a0301b53d -- 'src/gui/*_test.odin' has no Plugins page case
 test "link: Settings > Plugins with no session lists, trusts and enables for the project" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
