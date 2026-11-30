@@ -274,6 +274,8 @@ test "themes: the window renderer separates ink, edges and fills on Mocha" {
 // gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md (approved difference from the
 // reference): the line fill is the theme's green or red at 10 % over the panel fill, and every
 // syntax color keeps a WCAG ratio of 4.5 or more on both fills.
+// no reference test: git grep -i 'mocha\|catppuccin' a0301b53d
+// -- '*_test.odin' finds none.
 test "themes: Mocha diff lines are a light tint that keeps every syntax color readable" {
     const theme = themes.theme(.catppuccin_mocha);
     const panel = theme.rgba(theme.panel_fill);

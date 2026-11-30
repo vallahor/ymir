@@ -196,6 +196,8 @@ test "status ctx: the GUI row draws the ring and the percent only" {
 // rows Context, Tokens in, Tokens out, Cache read / write, Cost, then Compact; Compact waits for
 // the run) and src/gui/app_statusrow.odin:180-185 (a click on the meter toggles it); strings:
 // src/i18n/i18n.odin:1251-1257
+// no reference test: git grep -i 'popover' a0301b53d -- 'src/gui/*_test.odin'
+// finds no ctx popover test.
 test "status ctx: a click on the ring opens the popover with the counts and Compact" {
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -262,6 +264,8 @@ test "status ctx: a click on the ring opens the popover with the counts and Comp
     try testing.expect(ctx.find_tag("status_ctx_popover") == null);
 }
 
+// no reference test: git grep -i 'status_fmt' a0301b53d -- '*_test.odin' finds
+// status_fmt_test.odin (parse, collapse, layout); no live field order.
 test "status format: the live fields use the configured order" {
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);

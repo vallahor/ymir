@@ -1288,7 +1288,8 @@ fn wrap_frames(
     try testing.expect(std.mem.find(u8, t.recorded(), "lost.") != null);
 }
 
-// reference: app_term.odin:96-118 (term_run: the command typed into the last terminal, as if
+// reference: src/gui/app_term.odin:96-118 (term_run: the command typed into the last terminal,
+// as if
 // Enter was pressed)
 test "app timeline: Run on a shell block types its command into a terminal" {
     const json =
