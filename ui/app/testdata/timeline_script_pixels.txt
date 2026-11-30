@@ -111,6 +111,7 @@ text 208,480.75 8x16 role=ui color=muted "▾"
 text 218,480.75 48x16 role=ui color=muted "Output"
 rectangle 188,499.5 586x21.5 color=code radius=none
 text 208,499.5 32x16 role=mono color=muted "done"
+text 714,524.75 28x14 role=small color=faint_text "Wrap"
 text 746,524.75 28x14 role=small color=faint_text "Copy"
 scissor_end 0,0 0x0
 composer_hill 465,592 32x18

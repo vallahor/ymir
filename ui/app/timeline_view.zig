@@ -146,9 +146,10 @@ pub const LineKind = enum(u8) {
     nested,
     /// How many calls a closed script does not list, in `len`.
     earlier,
-    /// Copy and Show all under a script's output (`len` 1: the output is longer than it shows).
+    /// Copy, Show all and Wrap under a tool's output (`len` 1: the output is longer than it
+    /// shows).
     output_bar,
-    /// A script's empty output.
+    /// A tool's empty output.
     no_output,
     /// The last output line of a folded running tool.
     last_line,
@@ -228,6 +229,8 @@ const RowLines = struct {
     card: bool = false,
     /// What the lines take from the other rows of a script (`View.script_key`).
     script: u64 = 0,
+    /// The Show all and Wrap of the row's output (`View.output_flags`).
+    output: u8 = 0,
     /// A fold of the card changed: the row lays out again.
     card_changed: bool = false,
     group: timeline_file.RowIndex = .none,
@@ -258,11 +261,12 @@ pub const View = struct {
     /// The rows whose output shows; `set_open` changes it.
     groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
-    /// The scripts whose 'Executed calls' or 'Output' section the user closed, and the
-    /// scripts whose whole output shows (Show all).
+    /// The scripts whose 'Executed calls' or 'Output' section the user closed, the tools
+    /// whose whole output shows (Show all), and the tools whose output wraps (Wrap).
     calls_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_wrap: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// The width of the cached lines.
     wrap_width: f32 = 0,
     /// The user mark's width of the cached lines: a user line wraps to the width less it.
@@ -481,26 +485,36 @@ pub const View = struct {
         view.check_from = @min(view.check_from, row);
     }
 
-    const ScriptFlag = enum { calls_closed, output_closed, output_full };
+    const ScriptFlag = enum { calls_closed, output_closed, output_full, output_wrap };
 
-    /// Opens or closes a section of script `row`, or shows all or less of its output.
+    /// Opens or closes a section of script `row`, shows all or less of a tool's output, or
+    /// wraps it or not.
     fn toggle_script(view: *View, row: u32, flag: ScriptFlag) void {
         assert(row < timeline_file.ROWS_MAX);
         switch (flag) {
             .calls_closed => view.calls_closed.toggle(row),
             .output_closed => view.output_closed.toggle(row),
             .output_full => view.output_full.toggle(row),
+            .output_wrap => view.output_wrap.toggle(row),
         }
         view.check_from = @min(view.check_from, row);
     }
 
-    fn script_flags(view: *const View, row: u32) [4]u8 {
+    fn script_flags(view: *const View, row: u32) [5]u8 {
         return .{
             @intFromBool(view.open.isSet(row)),
             @intFromBool(view.calls_closed.isSet(row)),
             @intFromBool(view.output_closed.isSet(row)),
             @intFromBool(view.output_full.isSet(row)),
+            @intFromBool(view.output_wrap.isSet(row)),
         };
+    }
+
+    /// The Show all and Wrap of tool `row`'s output, as bits.
+    fn output_flags(view: *const View, row: u32) u8 {
+        const full: u8 = @intFromBool(view.output_full.isSet(row));
+        const wrap: u8 = @intFromBool(view.output_wrap.isSet(row));
+        return full | wrap << 1;
     }
 
     /// Whether call `index` of script `script` shows its line: open, while the script's
@@ -625,13 +639,14 @@ pub const View = struct {
         if (view.cursor != line.row) return false;
         return switch (line.kind) {
             .code,
-            .output,
             .diff_add,
             .diff_remove,
             .diff_context,
             .diff_meta,
             .patch_path,
             => true,
+            // A wrapped output line shows all of its piece.
+            .output => line.piece_end == 0,
             .section,
             .nested,
             .earlier,
@@ -805,11 +820,13 @@ pub const View = struct {
             .laid = true,
             .card = turn_card.ends_turn(timeline, index),
             .script = view.script_key(timeline, row),
+            .output = view.output_flags(index),
         };
         if (old.laid and !old.fence_changed and !old.card_changed and
             old.revision == fresh_key.revision and
             old.open == fresh_key.open and old.card == fresh_key.card and
-            old.covered == fresh_key.covered and old.script == fresh_key.script) return;
+            old.covered == fresh_key.covered and old.script == fresh_key.script and
+            old.output == fresh_key.output) return;
         // A script lists its calls and its last call ends with its output: the other rows
         // of the script check their lines.
         if (script_of(timeline, row)) |script| view.check_from = @min(view.check_from, script);
@@ -939,7 +956,7 @@ pub const View = struct {
                     // The last call of an open script with calls ends with its output.
                     const last = calls_end(timeline, parent) == row.index + 1;
                     if (last and view.open.isSet(parent)) {
-                        try view.add_output(gpa, timeline.row(parent));
+                        try view.add_output(gpa, timeline.row(parent), layout);
                     }
                     return;
                 }
@@ -997,12 +1014,13 @@ pub const View = struct {
         }
         if (!try view.add_block(gpa, row, entry.open, entry.covered)) return false;
         if (is_script(row)) {
-            try view.add_script(gpa, timeline, row, entry.open);
+            try view.add_script(gpa, timeline, row, layout, entry.open);
             return true;
         }
         // A file change's body is its diff: the block shows it.
         if (!entry.open or row.kind == .file_change) return true;
-        return view.add_lines(gpa, row, .output, false);
+        // reference: src/gui/app_layout.odin:740-741 (every open tool: tool_output_block)
+        return view.add_output_lines(gpa, row, layout);
     }
 
     /// A script's lines after its code. Closed: the count of the calls its newest
@@ -1013,6 +1031,7 @@ pub const View = struct {
         gpa: Allocator,
         timeline: *const Timeline,
         row: RowView,
+        layout: Layout,
         open: bool,
     ) Allocator.Error!void {
         const calls = calls_of(timeline, row.index);
@@ -1026,22 +1045,50 @@ pub const View = struct {
             _ = try view.add(gpa, .{ .row = row.index, .kind = .section, .len = calls });
             return;
         }
-        try view.add_output(gpa, row);
+        try view.add_output(gpa, row, layout);
     }
 
-    /// The 'Output' section of script `row`: its title, and while it is open the output's
-    /// lines (its last OUTPUT_LINES_SHOWN until Show all) with Copy and Show all under them,
-    /// or "(no output)".
-    fn add_output(view: *View, gpa: Allocator, row: RowView) Allocator.Error!void {
+    /// The 'Output' section of script `row`: its title, and while it is open its output
+    /// (`add_output_lines`).
+    fn add_output(view: *View, gpa: Allocator, row: RowView, layout: Layout) Allocator.Error!void {
         const title: Line = .{ .row = row.index, .kind = .section, .section = .output };
         if (!try view.add(gpa, title)) return;
         if (view.output_closed.isSet(row.index)) return;
+        _ = try view.add_output_lines(gpa, row, layout);
+    }
+
+    /// The output of an open tool `row`: its lines (its last OUTPUT_LINES_SHOWN until Show
+    /// all; wrapped at the width after Wrap) with Copy, Show all and Wrap under them, or
+    /// "(no output)"; false at `LINES_MAX` lines of the row.
+    /// reference: src/gui/app_tools.odin:705-731 (`tool_output_block`)
+    fn add_output_lines(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        layout: Layout,
+    ) Allocator.Error!bool {
         if (row.body.len == 0) {
-            _ = try view.add(gpa, .{ .row = row.index, .kind = .no_output });
-            return;
+            return view.add(gpa, .{ .row = row.index, .kind = .no_output });
         }
         const first = view.cached.items.len;
-        if (!try view.add_lines(gpa, row, .output, false)) return;
+        if (layout.pixel_scale > 0 and view.output_wrap.isSet(row.index)) {
+            const lead = measure_width(layout.measure, indent_and_space(depth_of(row) + 1));
+            var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+            var lines: markdown.Lines = .init(row.body, false);
+            while (lines.next()) |line| {
+                if (view.cached.items.len - view.row_start >= LINES_MAX) return false;
+                if (line.kind == .fence) continue;
+                const content = lines.bytes(line);
+                const base: Line = .{
+                    .row = row.index,
+                    .kind = .output,
+                    .start = line.start,
+                    .len = line.len,
+                };
+                const runs = plain_runs(content, .mono, &runs_buffer);
+                try view.add_pieces(gpa, layout.measure, base, content, runs, layout.width - lead);
+            }
+        } else if (!try view.add_lines(gpa, row, .output, false)) return false;
         const count = view.cached.items.len - first;
         const tall = count > OUTPUT_LINES_SHOWN;
         if (tall and !view.output_full.isSet(row.index)) {
@@ -1052,7 +1099,7 @@ pub const View = struct {
             view.cached.shrinkRetainingCapacity(first + OUTPUT_LINES_SHOWN);
         }
         const bar: Line = .{ .row = row.index, .kind = .output_bar, .len = @intFromBool(tall) };
-        _ = try view.add(gpa, bar);
+        return view.add(gpa, bar);
     }
 
     fn invalidate_offset(view: *View, line: u32) void {
@@ -3430,8 +3477,15 @@ fn draw_line(
         .output => {
             try code_lead(ctx, row);
             const width = view.wrap_width - lead_width(ctx, line, row);
-            const first = marks.output_start(ctx, part, width);
-            const shown = if (first > 0) clip(part[first..]) else visible;
+            // A wrapped line (Wrap) shows its piece.
+            const wrapped = line.piece_end > 0;
+            const first = if (wrapped) 0 else marks.output_start(ctx, part, width);
+            const shown = if (wrapped)
+                clip(piece_of(part, line))
+            else if (first > 0)
+                clip(part[first..])
+            else
+                visible;
             const spans = code_of(line, row);
             if (spans.len == 0) {
                 const options: ymui.element.LabelOptions = .{
@@ -3570,10 +3624,15 @@ fn draw_line(
                 .wrap = .none,
             });
         },
-        // reference: src/gui/app_tools.odin:886-915 (right-aligned: Copy, then Show all to its
-        // left; i18n.odin:862, 874, 2328, 2331)
+        // reference: src/gui/app_tools.odin:886-915 (right-aligned: Copy, then Show all and
+        // Wrap to its left; i18n.odin:862, 874, 2328, 2331, 2248, 2249)
         .output_bar => {
             try ymui.spacer(ctx, @src(), .none);
+            const wrap = view.output_wrap.isSet(line.row);
+            if (try text_button(ctx, @src(), if (wrap) "No wrap" else "Wrap", "output_wrap")) {
+                view.toggle_script(line.row, .output_wrap);
+                ctx.refresh(@src());
+            }
             if (line.len > 0) {
                 const full = view.output_full.isSet(line.row);
                 const caption = if (full) "Show less" else "Show all";

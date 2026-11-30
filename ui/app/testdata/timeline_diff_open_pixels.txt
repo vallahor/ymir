@@ -98,24 +98,27 @@ text 208,371 8x16 role=mono color=success "+"
 text 216,371 144x16 role=mono color=text "fn third() void {}"
 rectangle 188,392.5 586x21.5 color=selection radius=none
 text 208,392.5 192x16 role=mono color=muted "Edited a.zig (2 changes)"
-text 192,416.75 16x16 role=ui color=danger "✎" icon=square_pen
-text 216,416.75 112x16 role=ui color=muted "Failed to edit"
-text 336,416.75 16x16 role=ui color=muted "▯" icon=file
-text 358,416.75 40x16 role=ui color=text "b.zig"
-text 758,416.75 16x16 role=ui color=danger "×" icon=close
-text 192,440.25 16x16 role=ui color=muted "±" icon=file_diff
-text 216,440.25 40x16 role=bold color=text "c.zig"
-text 208,461 88x16 role=mono color=text "--- a/c.zig"
-text 208,482.5 88x16 role=mono color=text "+++ b/c.zig"
-text 208,504 88x16 role=mono color=text "@@ -1 +1 @@"
-rectangle 188,525.5 586x21.5 color=diff_remove radius=none
-rectangle 188,525.5 2x21.5 color=danger radius=none
-text 208,525.5 8x16 role=mono color=danger "-"
-text 216,525.5 24x16 role=mono color=text "old"
-rectangle 188,547 586x21.5 color=diff_add radius=none
-rectangle 188,547 2x21.5 color=success radius=none
-text 208,547 8x16 role=mono color=success "+"
-text 216,547 24x16 role=mono color=text "new"
+rectangle 188,414 586x21.5 color=selection radius=none
+text 714,417.75 28x14 role=small color=faint_text "Wrap"
+text 746,417.75 28x14 role=small color=faint_text "Copy"
+text 192,438.25 16x16 role=ui color=danger "✎" icon=square_pen
+text 216,438.25 112x16 role=ui color=muted "Failed to edit"
+text 336,438.25 16x16 role=ui color=muted "▯" icon=file
+text 358,438.25 40x16 role=ui color=text "b.zig"
+text 758,438.25 16x16 role=ui color=danger "×" icon=close
+text 192,461.75 16x16 role=ui color=muted "±" icon=file_diff
+text 216,461.75 40x16 role=bold color=text "c.zig"
+text 208,482.5 88x16 role=mono color=text "--- a/c.zig"
+text 208,504 88x16 role=mono color=text "+++ b/c.zig"
+text 208,525.5 88x16 role=mono color=text "@@ -1 +1 @@"
+rectangle 188,547 586x21.5 color=diff_remove radius=none
+rectangle 188,547 2x21.5 color=danger radius=none
+text 208,547 8x16 role=mono color=danger "-"
+text 216,547 24x16 role=mono color=text "old"
+rectangle 188,568.5 586x21.5 color=diff_add radius=none
+rectangle 188,568.5 2x21.5 color=success radius=none
+text 208,568.5 8x16 role=mono color=success "+"
+text 216,568.5 24x16 role=mono color=text "new"
 scissor_end 0,0 0x0
 composer_hill 465,672 32x18
 text 474,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
