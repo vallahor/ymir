@@ -62,13 +62,13 @@ src/gui/app_sidebar.odin:1213	side_card_color	Choose project card background fro
 src/gui/app_sidebar.odin:1220	side_item	Dispatch each sidebar line to its renderer	pinned	ui/app/sidebar.zig:711	partial	G2	No loose section, Oracle or Btw row.
 src/gui/app_sidebar.odin:1242	sidebar_post	Draw the hovered Worker or Oracle card above other columns	-	-	missing	G2	Simple transcript tooltip is not the overlay card.
 src/gui/app_sidebar.odin:1257	worker_card	Build and draw a hover card for a valid worker	-	-	missing	G2	-
-src/gui/app_sidebar_card.odin:20	worker_card_view	Build hover facts from worker identity, usage, objective and current state	wk_awaiting_you, wtip_ago, wtip_cleanup, wtip_click, wtip_click_cleanup, wtip_failed, wtip_no_activity, wtip_no_description, wtip_now, wtip_result	-	missing	G2	-
+src/gui/app_sidebar_card.odin:20	worker_card_view	Build hover facts from worker identity, usage, objective and current state	wk_awaiting_you, wtip_ago, wtip_cleanup, wtip_click, wtip_click_cleanup, wtip_failed, wtip_no_activity, wtip_no_description, wtip_now, wtip_result	ui/app/sidebar_card.zig:57	partial	G2	Role, title, name and id, status, description, heading, click. Wire gap: no agent, usage, plan, result, activity or end time; no cleanup state.
 src/gui/app_sidebar_card.odin:57	oracle_card_view	Build an Oracle card from its own session status and usage	wk_role_oracle, wst_ctx, wst_in, wst_out, wst_tokens, wtip_conversation, wtip_failed, wtip_no_activity, wtip_no_description, wtip_now, wtip_unnamed_conversation	-	missing	G2	-
-src/gui/app_sidebar_card.odin:96	side_card_inline	Normalize control characters in a bounded card string	-	-	missing	G2	-
-src/gui/app_sidebar_card.odin:116	side_card_line	Ellipsize a card line and signal truncated wrapping	-	ui/app/sidebar.zig:1190	partial	G2	Generic fit does not force ellipsis on a wrapped last line.
-src/gui/app_sidebar_card.odin:123	side_card_center	Fit and center a line of hover card text	-	-	missing	G2	-
+src/gui/app_sidebar_card.odin:96	side_card_inline	Normalize control characters in a bounded card string	-	ui/app/sidebar_card.zig:219	done	G2	-
+src/gui/app_sidebar_card.odin:116	side_card_line	Ellipsize a card line and signal truncated wrapping	-	ui/app/sidebar_card.zig:236	done	G2	-
+src/gui/app_sidebar_card.odin:123	side_card_center	Fit and center a line of hover card text	-	ui/app/sidebar_card.zig:183	done	G2	-
 src/gui/app_sidebar_card.odin:134	side_card_stats	Pack usage parts into lines without splitting counts from units	-	-	missing	G2	-
-src/gui/app_sidebar_card.odin:152	side_card	Render a bounded hover card beside the row without covering it	wtip_description	-	missing	G2	-
+src/gui/app_sidebar_card.odin:152	side_card	Render a bounded hover card beside the row without covering it	wtip_description	ui/app/sidebar_card.zig:89	partial	G2	No stats lines (wire has no usage); hidden while a menu is open.
 src/gui/app_sidebar_detail.odin:13	worker_detail_progress	Return display text for an available worker plan	-	-	missing	G2	-
 src/gui/app_sidebar_detail.odin:18	worker_plan_done	Require complete plan and clean review state before reporting done	-	-	missing	G2	-
 src/gui/app_sidebar_detail.odin:33	worker_shared_counts	Mark shared patch totals in the first present count	diff_shared_count	-	missing	G2	-
