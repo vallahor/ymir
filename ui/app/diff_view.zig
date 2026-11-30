@@ -349,6 +349,17 @@ pub const DiffView = struct {
         return true;
     }
 
+    /// Scroll the list so that the file's header row is a third down the view.
+    pub fn jump_to(view: *DiffView, file: u32) void {
+        assert(file < view.count);
+        var first: u32 = 0;
+        for (view.files[0..file], 0..) |other, i| {
+            first += 1;
+            if (other.open) first += view.rows.section(@intCast(i)).count;
+        }
+        view.jump = first;
+    }
+
     fn reveal_tint(view: *DiffView, ctx: *Context) Error!?RevealTint {
         const reveal = view.reveal orelse return null;
         const value = try ymui.animation.animation_value(ctx, @src(), reveal.chip, 0) orelse 0;
@@ -1365,7 +1376,7 @@ fn header_hover(ctx: *Context, height: f32) Error!void {
 }
 
 /// The file tree beside the list: `Files N`, then the file names.
-fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
+fn draw_tree(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
     _ = try ymui.column_begin(ctx, @src(), .{
         .tag = "files_tree",
         .width = .{ .fixed = sizes.tree },
@@ -1394,8 +1405,10 @@ fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
         const cut = std.mem.findScalarLast(u8, full, '/');
         const name = if (cut) |at| full[at + 1 ..] else full;
         const file = view.files[index];
-        _ = try ymui.row_begin(ctx, @src(), .{
+        var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
+        const row = try ymui.row_begin(ctx, @src(), .{
             .key = .{ .number = index },
+            .tag = std.mem.print(&tag_buffer, "tree_{d}", .{index}) catch unreachable,
             .width = .grow,
             .gap = .sm,
             .align_y = .center,
@@ -1418,6 +1431,12 @@ fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
             });
         }
         ymui.row_end(ctx);
+        // draw_tree (:591): a file row scrolls the list to its section; again on a second click.
+        const hit = try ymui.element.interact(ctx, @src(), row, .{ .tab = null });
+        if (hit.clicked) {
+            view.jump_to(index);
+            ctx.refresh(@src());
+        }
     }
     ymui.column_end(ctx);
 }
