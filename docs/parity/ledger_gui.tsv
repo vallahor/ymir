@@ -512,36 +512,36 @@ src/gui/app_panel.odin:49	diff_layout.surface	Draw the selected view inside the 
 src/gui/app_panel.odin:60	diff_layout.image_view	Draw the image preview inside the panel	-	ui/app/app.zig:1326; ui/app/ImagePreview.zig:88	done	G7	-
 src/gui/app_panel.odin:75	panel_tabs	Draw the panel tabs and close or select each view	diff_title	ui/app/diff_view.zig:591; ui/app/diff_view.zig:681; ui/app/diff_view.zig:809	partial	G7	user decision zig-gui-tabs; Main has a plus menu. The image preview has no matching tab set.
 src/gui/app_panel.odin:126	panel_max_btn	Maximize the panel or restore its layout	panel_max_tip, panel_restore, panel_restore_tip	ui/app/diff_view.zig:758; ui/app/app.zig:1377; ui/app/app.zig:2566	done	G7	-
-src/gui/app_panel.odin:150	panel_btn	Draw a square panel control with state and help	-	ui/app/diff_view.zig:1441	partial	G7	No busy spinner on Refresh.
+src/gui/app_panel.odin:150	panel_btn	Draw a square panel control with state and help	-	ui/app/diff_view.zig:1086; ui/app/diff_view.zig:1731	done	G7	Refresh spins while the diff load waits (app.diff_pending); the load call blocks the frame thread, so the spinner shows only while the request waits behind another intent or the trust.
 src/gui/app_panel.odin:164	label_btn	Draw a labeled picker button	-	ui/app/diff_view.zig:1354	partial	G7	Labels have chevrons, but the source and base buttons do not open pickers.
-src/gui/app_panel.odin:176	panel_tip	Show help for a panel control	-	ui/app/diff_view.zig:1441	partial	G7	The tooltip is attached to supported icon controls, not all picker labels.
+src/gui/app_panel.odin:176	panel_tip	Show help for a panel control	-	ui/app/diff_view.zig tool_tips	done	DF1	Every toolbar control, the counts and the recorded source have the reference tooltip.
 src/gui/app_panel.odin:182	changes_layout	Draw the diff toolbar, file list, and empty state	cm_empty, cm_loading, diff_transcript_empty, diff_truncated, no_branch_changes, no_uncommitted	ui/app/diff_view.zig:374; ui/app/diff_view.zig:1052	partial	G7	No matching turn picker, truncation banner, or source-specific empty messages.
 src/gui/app_panel.odin:256	changes_layout.diff_body	Draw the diff file sections and lines	-	ui/app/diff_view.zig:1052; ui/app/diff_body.zig:264	done	G7	-
 src/gui/app_panel.odin:279	toolbar	Draw diff source, totals, refresh, and view controls	-	ui/app/diff_view.zig:926	partial	G7	Not all controls have matching behavior.
 src/gui/app_panel.odin:291	toolbar_gen	Key retained toolbar content by its visible inputs	-	ui/app/diff_view.zig:949	done	G7	-
 src/gui/app_panel.odin:312	toolbar_rows	Lay out the controls in one row or two compact rows	-	ui/app/diff_view.zig:926	partial	G7	Uses one clipped row.
-src/gui/app_panel.odin:346	toolbar_items	Draw source and base controls, totals, refresh, and file folds	diff_collapse_all, diff_expand_all, diff_refresh, diff_refreshing, diff_stale, diff_stale_tip, diff_transcript_help, diff_vs	ui/app/diff_view.zig:962; ui/app/diff_view.zig:1021	partial	G7	No source or base menus and no stale or busy indication.
+src/gui/app_panel.odin:346	toolbar_items	Draw source and base controls, totals, refresh, and file folds	diff_collapse_all, diff_expand_all, diff_refresh, diff_refreshing, diff_stale, diff_stale_tip, diff_transcript_help, diff_vs	ui/app/diff_view.zig:962; ui/app/diff_view.zig:1021	partial	G7	No source or base menus. Refresh spins while loading. No stale mark ("Changed"): it needs per-project git parking (app_panel_keep.odin git_held).
 src/gui/app_panel.odin:361	toolbar_items.head	Show the head label within a fixed width	-	ui/app/diff_view.zig:1021	done	G7	-
-src/gui/app_panel.odin:405	toolbar_views	Toggle split, wrap, whitespace, test files, and tree	diff_tests_hide, diff_tests_show, diff_tests_show_one, diff_tree_hide, diff_tree_show, diff_view_split, diff_view_stacked, diff_wrap_off, diff_wrap_on, diff_ws_branch_only, diff_ws_off, diff_ws_on	ui/app/diff_view.zig:985	partial	G7	No test-file filter or branch-only whitespace guard. Wrap does not affect diff lines.
+src/gui/app_panel.odin:405	toolbar_views	Toggle split, wrap, whitespace, test files, and tree	diff_tests_hide, diff_tests_show, diff_tests_show_one, diff_tree_hide, diff_tree_show, diff_view_split, diff_view_stacked, diff_wrap_off, diff_wrap_on, diff_ws_branch_only, diff_ws_off, diff_ws_on	ui/app/diff_view.zig:985	partial	DF1	Tooltips and the disabled whitespace toggle match. No test-files toggle: the wire sends no test-file flag.
 src/gui/app_panel.odin:449	worker_toolbar_width	Measure the controls before sizing worker source context	diff_stale	-	missing	G7	-
 src/gui/app_panel.odin:485	worker_source_context	Identify the worker's diff source and shared worktree	diff_shared_help, diff_shared_worktree, diff_transcript_help, diff_worker_readonly, diff_worker_transcript	-	missing	G7	-
 src/gui/app_panel.odin:517	worker_source_detail	Place a bounded worker source label with help	-	-	missing	G7	-
 src/gui/app_panel.odin:528	worker_source_detail.draw	Clip worker source text at a UTF-8 boundary	-	-	missing	G7	-
-src/gui/app_panel.odin:563	tree_layout	Show the diff tree header and folder fold controls	diff_folders_collapse, diff_folders_expand, diff_tree_title	ui/app/diff_view.zig:1269	partial	G7	Shows file count, but no folder controls.
+src/gui/app_panel.odin:563	tree_layout	Show the diff tree header and folder fold controls	diff_folders_collapse, diff_folders_expand, diff_tree_title	ui/app/diff_view.zig:1269	partial	DF1	Header: Files, spacer, count (small, faint). No folder controls: the tree is flat.
 src/gui/app_panel.odin:584	tree_layout.tree_rows	Draw the diff tree in its panel region	-	ui/app/diff_view.zig:1269	partial	G7	Shows a flat list.
-src/gui/app_panel.odin:591	draw_tree	Show folder and file rows and jump to a diff section	-	ui/app/diff_view.zig:1269; ui/app/files_view.zig:260	partial	G7	The Diff list is flat and not clickable. The Files view has a separate tree.
-src/gui/app_panel.odin:674	tree_line_counts	Format file addition and deletion counts	-	ui/app/diff_view.zig:1297	partial	G7	Diff headings have counts, but the tree omits them.
+src/gui/app_panel.odin:591	draw_tree	Show folder and file rows and jump to a diff section	-	ui/app/diff_view.zig:1269; ui/app/files_view.zig:260	partial	DF1	A file row scrolls the list to its section. Flat list: no folders, no status letter (the wire has no file status).
+src/gui/app_panel.odin:674	tree_line_counts	Format file addition and deletion counts	-	ui/app/diff_view.zig draw_tree	done	DF1	Each tree file shows +A -D (none when both are 0).
 src/gui/app_panel.odin:680	file_status	Choose a semantic color and status letter for each tree file	-	-	missing	G7	-
 src/gui/app_panel.odin:692	diff_post	Open panel menus over the base layout	-	ui/app/diff_view.zig:809	partial	G7	user decision zig-gui-tabs; add-view menu exists. Diff source and base menus are missing.
-src/gui/app_diff_find.odin:32	find_destroy	Release the diff find buffer and hits	-	-	missing	G7	-
-src/gui/app_diff_find.odin:37	find_show	Open and focus Find in the diff panel	-	-	missing	G7	-
-src/gui/app_diff_find.odin:46	find_sync	Index case-insensitive matches in the current diff	-	-	missing	G7	-
-src/gui/app_diff_find.odin:72	find_step	Move to the next or previous diff match	-	-	missing	G7	-
-src/gui/app_diff_find.odin:81	find_take	Consume the pending match and reveal its row	-	-	missing	G7	-
-src/gui/app_diff_find.odin:89	find_row	Highlight matches on the visible diff line	-	-	missing	G7	-
-src/gui/app_diff_find.odin:116	find_bar	Show a floating find bar over the diff list	find_hint	-	missing	G7	-
-src/gui/app_diff_find.odin:134	find_box	Draw the search field, match count, and navigation	find_close_tip, find_next_tip, find_none, find_prev_tip	ui/app/timeline_find.zig:114; ui/app/timeline_find.zig:179	partial	G7	Works in the conversation only. No shared diff find bar.
-src/gui/app_diff_find.odin:170	find_box.btn	Draw find navigation and close buttons with help	-	ui/app/timeline_find.zig:206	partial	G7	Conversation buttons exist, but no matching tooltips.
+src/gui/app_diff_find.odin:32	find_destroy	Release the diff find buffer and hits	-	ui/app/diff_find.zig:23	done	G7	Fixed arrays in the view: nothing to release.
+src/gui/app_diff_find.odin:37	find_show	Open and focus Find in the diff panel	-	ui/app/diff_find.zig:45; ui/app/app.zig:1187	done	G7	Cmd+F when the last press was in the Changes pane.
+src/gui/app_diff_find.odin:46	find_sync	Index case-insensitive matches in the current diff	-	ui/app/diff_find.zig:64	done	G7	-
+src/gui/app_diff_find.odin:72	find_step	Move to the next or previous diff match	-	ui/app/diff_find.zig:97	done	G7	-
+src/gui/app_diff_find.odin:81	find_take	Consume the pending match and reveal its row	-	ui/app/diff_find.zig:106; ui/app/diff_view.zig:1218	done	G7	-
+src/gui/app_diff_find.odin:89	find_row	Highlight matches on the visible diff line	-	ui/app/diff_find.zig:117; ui/app/diff_body.zig:439	partial	G7	Tints with the selection and text_selection tokens (as the conversation find), not THEME.find with alpha and a border on the current hit.
+src/gui/app_diff_find.odin:116	find_bar	Show a floating find bar over the diff list	find_hint	ui/app/diff_find.zig:168	done	G7	-
+src/gui/app_diff_find.odin:134	find_box	Draw the search field, match count, and navigation	find_close_tip, find_next_tip, find_none, find_prev_tip	ui/app/diff_find.zig:168; ui/app/timeline_find.zig:179	done	G7	-
+src/gui/app_diff_find.odin:170	find_box.btn	Draw find navigation and close buttons with help	-	ui/app/diff_find.zig:235	done	G7	-
 src/gui/app_extra_rows.odin:15	group_digits	Group decimal digits without rounding	-	-	missing	G7	Wire gap: CompactionData has no token counts to group.
 src/gui/app_extra_rows.odin:26	reduction_label	Label context reductions with exact before and after token counts	compacted_row, compacted_tokens, history_summarized, reduction_before, reduction_estimates, tool_results_reduced	ui/app/timeline_view.zig:4496	partial	C2	Always compacted_row: wire gap, CompactionData has no token counts and no reduction kind.
 src/gui/app_extra_rows.odin:46	custom_head	Select a custom row's first nonempty line without bold markup	-	ui/app/timeline_view.zig:4514	done	C2	-

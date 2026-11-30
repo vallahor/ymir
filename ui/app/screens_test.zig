@@ -1835,6 +1835,276 @@ test "app Diff gap centers three dots above the bottom border in each theme" {
     }
 }
 
+/// Hover a toolbar control for the tooltip delay and give its tooltip text.
+fn toolbar_tip(t: *Testing, ctx: *Context, app: *App, tag: []const u8) ![]const u8 {
+    try t.move_to(ctx, tag);
+    _ = try t.settle(ctx, app);
+    t.clock_ms += 500;
+    _ = try t.settle(ctx, app);
+    const tip = ctx.tooltip_request orelse return error.MissingTooltip;
+    try testing.expect(tip.owner == ctx.find_tag(tag).?);
+    return ctx.event_text(tip.text);
+}
+
+// reference: src/gui/app_panel.odin:346 (toolbar_items) and :405 (toolbar_views); the texts are
+// the EN strings of src/i18n/i18n.odin:1525-1555 (diff_refresh, diff_collapse_all, ...).
+test "app Diff toolbar: each control shows the reference tooltip for its state" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("Refresh diff", try toolbar_tip(&t, ctx, &app, "refresh"));
+    try testing.expectEqualStrings("Net Git changes for all visible files in this source, " ++
+        "not just the selected file. Hidden test files are excluded. Transcript edit totals " ++
+        "can count repeated edits and omit command-produced changes.", try toolbar_tip(
+        &t,
+        ctx,
+        &app,
+        "diff_counts",
+    ));
+    try testing.expectEqualStrings("Collapse all files", try toolbar_tip(&t, ctx, &app, "all"));
+    try testing.expectEqualStrings("Stacked view", try toolbar_tip(&t, ctx, &app, "stacked"));
+    try testing.expectEqualStrings("Split view", try toolbar_tip(&t, ctx, &app, "split"));
+    const wrap = try toolbar_tip(&t, ctx, &app, "wrap");
+    try testing.expectEqualStrings("Disable line wrapping", wrap);
+    const ws = try toolbar_tip(&t, ctx, &app, "ws");
+    try testing.expectEqualStrings("Show whitespace changes", ws);
+    try testing.expectEqualStrings("Show file tree", try toolbar_tip(&t, ctx, &app, "tree"));
+    app.diff.wrap = false;
+    app.diff.tree = true;
+    app.diff.whitespace = true;
+    for (app.diff.files[0..app.diff.count]) |*file| file.open = false;
+    ctx.refresh(@src());
+    const wrap_off = try toolbar_tip(&t, ctx, &app, "wrap");
+    try testing.expectEqualStrings("Enable line wrapping", wrap_off);
+    const ws_off = try toolbar_tip(&t, ctx, &app, "ws");
+    try testing.expectEqualStrings("Hide whitespace changes", ws_off);
+    try testing.expectEqualStrings("Hide file tree", try toolbar_tip(&t, ctx, &app, "tree"));
+    try testing.expectEqualStrings("Expand all files", try toolbar_tip(&t, ctx, &app, "all"));
+    app.diff.pick = .all;
+    ctx.refresh(@src());
+    try testing.expectEqualStrings("Hiding whitespace works on the Branch source only " ++
+        "(staging needs exact patches)", try toolbar_tip(&t, ctx, &app, "ws"));
+    try testing.expectEqualStrings("Exact recorded edit/write patches only, not all worktree " ++
+        "changes. Repeated edits count again. Shell commands and missing patches are not " ++
+        "included.", try toolbar_tip(&t, ctx, &app, "source"));
+}
+
+// reference: src/gui/app_panel.odin:563 (tree_layout: "Files", a spacer, the count) and :674
+// (tree_line_counts: "+A -D" in the mono small font, dim).
+test "app Diff tree: the header and the line counts of each file" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    app.diff.tree = true;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const record = t.recorded();
+    for ([_][]const u8{
+        "color=strong \"Files\"",
+        "role=small color=faint_text \"4\"",
+        "\"+142 -0\"",
+        "\"+12 -0\"",
+    }) |part| {
+        if (std.mem.find(u8, record, part) == null) {
+            std.debug.print("missing {s}\n", .{part});
+            return error.MissingTreeText;
+        }
+    }
+}
+
+// reference: src/gui/app_panel.odin:591 (draw_tree: a file row sets the reveal, and the list
+// scrolls to its section).
+test "app Diff tree: a click on a file scrolls the list to its section" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    var inputs: [12]@import("diff_view.zig").FileInput = undefined;
+    var names: [12][8]u8 = undefined;
+    for (&inputs, &names, 0..) |*input, *name, i| {
+        const path = std.mem.print(name, "f{d:0>2}.txt", .{i}) catch unreachable;
+        input.* = .{ .path = path, .add = 8, .patch = "@@ -0,0 +1,8 @@\n" ++
+            "+a\n+b\n+c\n+d\n+e\n+f\n+g\n+h\n" };
+    }
+    try app.diff.load_ordered(&inputs, "feat", "main");
+    app.diff.tree = true;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(150, 14));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("file_0") != null);
+    try testing.expectEqual(0, app.diff.body.first);
+    try t.click_tag(ctx, "tree_1");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("file_1") != null);
+    try testing.expect(ctx.find_tag("file_0") == null);
+    // A far jump: the list draws the section of file 10 in one frame.
+    try t.click_tag(ctx, "tree_10");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("file_10") != null);
+    try testing.expect(ctx.find_tag("file_1") == null);
+}
+
+fn expect_recorded(t: *Testing, text: []const u8, shown: bool) !void {
+    try testing.expectEqual(shown, std.mem.find(u8, t.recorded(), text) != null);
+}
+
+// no reference test: git grep "find_" in src/gui/*_test.odin at a0301b53d finds only tfind_sync;
+// the bar follows src/gui/app_diff_find.odin:116 (find_bar) and :134 (find_box), strings from
+// src/i18n/i18n.odin:1564-1569.
+test "app Diff find: Cmd+F in the pane finds in every file; Enter steps and the list follows" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    var inputs: [12]@import("diff_view.zig").FileInput = undefined;
+    var names: [12][8]u8 = undefined;
+    for (&inputs, &names, 0..) |*input, *name, i| {
+        const path = std.mem.print(name, "f{d:0>2}.txt", .{i}) catch unreachable;
+        input.* = .{ .path = path, .add = 8, .patch = "@@ -0,0 +1,8 @@\n" ++
+            "+a\n+b\n+c\n+d\n+e\n+f\n+g\n+h\n" };
+    }
+    try app.diff.load_ordered(&inputs, "feat", "main");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 500 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    app.focus = .diff_view;
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'f', .mods = .{ .super = true } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("diff_find") != null);
+    try expect_recorded(&t, "\"Find in changes\"", true);
+    try t.write_text("C");
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "\"1/12\"", true);
+    try expect_recorded(&t, "color=text_selection", true);
+    try testing.expect(ctx.find_tag("file_0") != null);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "\"2/12\"", true);
+    try testing.expect(ctx.find_tag("file_1") != null);
+    try testing.expect(ctx.find_tag("file_0") == null);
+    try t.press_key(.up, .{});
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "\"1/12\"", true);
+    try t.press_key(.enter, .{ .shift = true });
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "\"12/12\"", true);
+    try testing.expect(ctx.find_tag("file_11") != null);
+    try t.write_text("z");
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "\"No results\"", true);
+    try expect_recorded(&t, "color=danger \"No results\"", true);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("diff_find") == null);
+}
+
+// no reference test: git grep "spin" in src/gui/*_test.odin at a0301b53d finds no toolbar test;
+// the row follows src/gui/app_panel.odin:387 (Refresh spins while loading).
+test "app Diff toolbar: Refresh spins while the diff load waits" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const inputs = [_]@import("diff_view.zig").FileInput{.{
+        .path = "a.txt",
+        .add = 1,
+        .patch = "@@ -0,0 +1 @@\n+a\n",
+    }};
+    try app.diff.load_ordered(&inputs, "feat", "main");
+    for ([_]Metrics{ .cells(150, 20), .pixels(.{ .width = 1400, .height = 500 }, 1) }) |metrics| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, metrics);
+        defer t.deinit();
+        app.diff_pending = true;
+        _ = try t.settle(ctx, &app);
+        try expect_recorded(&t, "icon=loader_circle", true);
+        try expect_recorded(&t, "icon=refresh", false);
+        app.diff_pending = false;
+        ctx.refresh(@src());
+        _ = try t.settle(ctx, &app);
+        try expect_recorded(&t, "icon=loader_circle", false);
+        try expect_recorded(&t, "icon=refresh", true);
+    }
+}
+
+// no reference test: the DF1 repro (12 files of 8 lines, one frame, then a jump to file 10);
+// grep "test" in src/gui/app_diff.odin and app_panel.odin at a0301b53d finds no list test.
+test "app Diff list: a far jump after the first frame draws the file's section" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    var inputs: [12]@import("diff_view.zig").FileInput = undefined;
+    var names: [12][8]u8 = undefined;
+    for (&inputs, &names, 0..) |*input, *name, i| {
+        const path = std.mem.print(name, "f{d:0>2}.txt", .{i}) catch unreachable;
+        input.* = .{ .path = path, .add = 8, .patch = "@@ -0,0 +1,8 @@\n" ++
+            "+a\n+b\n+c\n+d\n+e\n+f\n+g\n+h\n" };
+    }
+    try app.diff.load_ordered(&inputs, "feat", "main");
+    app.diff.tree = true;
+    const sizes = [_]ymui.Metrics{
+        .cells(150, 40),
+        .pixels(.{ .width = 1400, .height = 900 }, 1),
+    };
+    for (sizes) |metrics| {
+        app.diff.body.first = 0;
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, metrics);
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        try testing.expect(ctx.find_tag("file_0") != null);
+        try t.click_tag(ctx, "tree_10");
+        _ = try t.settle(ctx, &app);
+        try testing.expect(ctx.find_tag("file_10") != null);
+        try testing.expect(ctx.find_tag("file_0") == null);
+    }
+}
+
+// no reference test: the reference bar is DIFF_BAR :: 3 (src/gui/app_diff.odin:28); lesson 127
+// (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md)
+// makes it 2 px in the chat and the panel. The code keeps its x.
+test "app Diff pixels: a changed line has a 2 px sign bar and the code does not move" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try with_hunks(&app);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const theme = &ctx.options.theme;
+    const rows = [_][]const u8{ "diff_line_1", "diff_line_2" };
+    const inks = [_]ymui.command.Rgba{ theme.rgba(.danger), theme.rgba(.success) };
+    for (rows, inks) |tag, ink| {
+        const row = try box_of(ctx, tag);
+        var bar: ?ymui.metrics.Rect = null;
+        for (frame.commands) |command| switch (command.kind) {
+            .rectangle => |rect| {
+                if (command.box.x != row.x or command.box.y != row.y) continue;
+                if (std.meta.eql(rect.color, ink)) bar = command.box;
+            },
+            else => {},
+        };
+        const found = bar orelse return error.MissingBar;
+        try testing.expectEqual(2, found.width);
+        try testing.expectEqual(row.height, found.height);
+    }
+    try testing.expectEqual(3 + 8 + 8 + 8 + 2 + 8, app.diff.body.hits[0].text_x);
+}
+
 test "app right pane: mono geometry, semantic colors and stable disclosure" {
     var app: App = undefined;
     try frame_app(&app);

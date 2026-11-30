@@ -121,25 +121,19 @@ text 122,3 1x1 role=ui color=faint "▯" icon=file
 text 145,3 2x1 role=mono color=success "+1"
 text 147,3 2x1 role=mono color=danger "-1"
 scissor_end 0,0 0x0
-scissor_start 106,4 44x1
 text 107,4 1x1 role=mono color=faint "1"
 rectangle 108,4 1x1 color=border radius=none
 text 110,4 3x1 role=mono color=text "top"
-scissor_end 0,0 0x0
-scissor_start 106,5 44x1
 rectangle 106,5 44x1 color=diff_remove radius=none tag=diff_line_1
 rectangle 106,5 1x1 color=danger radius=none
 text 107,5 1x1 role=mono color=danger "2"
 rectangle 108,5 1x1 color=border radius=none
 text 110,5 7x1 role=mono color=text "    old"
-scissor_end 0,0 0x0
-scissor_start 106,6 44x1
 rectangle 106,6 44x1 color=diff_add radius=none tag=diff_line_2
 rectangle 106,6 1x1 color=success radius=none
 text 107,6 1x1 role=mono color=success "2"
 rectangle 108,6 1x1 color=border radius=none
 text 110,6 7x1 role=mono color=text "    new" code=keyword
-scissor_end 0,0 0x0
 scissor_start 106,7 44x1
 rectangle 106,7 44x1 color=raised radius=none tag=file_1
 text 107,7 1x1 role=ui color=muted "▾" icon=chevron_down
@@ -151,13 +145,11 @@ text 120,7 1x1 role=ui color=faint "⧉" icon=copy
 text 122,7 1x1 role=ui color=faint "▯" icon=file
 text 147,7 2x1 role=mono color=success "+1"
 scissor_end 0,0 0x0
-scissor_start 106,8 44x1
 rectangle 106,8 44x1 color=diff_add radius=none tag=diff_line_3
 rectangle 106,8 1x1 color=success radius=none
 text 107,8 1x1 role=mono color=success "1"
 rectangle 108,8 1x1 color=border radius=none
 text 110,8 4x1 role=mono color=text "Note"
-scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 border 105,1 45x15 color=border kind=thin radius=none width=1,0,0,0 tag=right_card
 scissor_end 0,0 0x0
