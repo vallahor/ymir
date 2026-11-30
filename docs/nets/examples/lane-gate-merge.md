@@ -33,7 +33,7 @@ return {task = tok.brief.task}
 ```
 
 ```lua work.done
-return {built = {{status = res.status, summary = res.summary, head = res.head,
+return {built = {{status = res.status, summary = res.tail, head = res.tip,
   worktree = res.worktree, gate = tok.brief.gate}}}
 ```
 
@@ -46,7 +46,8 @@ return {cmd = tok.built.gate, cwd = tok.built.worktree, timeout = 3600}
 ```
 
 ```lua gate.done
-return {gated = {{head = tok.built.head, exit = res.exit, tail = res.tail}}}
+return {gated = {{head = tok.built.head, outcome = res.outcome, dirty = res.dirty,
+  exit = res.exit, tail = res.tail}}}
 ```
 
 ```lua refuse.when
@@ -54,7 +55,7 @@ return tok.built.status ~= "pass"
 ```
 
 ```lua merge.when
-return tok.gated.exit == 0
+return tok.gated.outcome == "ok" and not tok.gated.dirty
 ```
 
 ```lua merge.run
@@ -67,7 +68,7 @@ return {[place] = {{head = tok.gated.head, exit = res.exit, tail = res.tail}}}
 ```
 
 ```lua red.when
-return tok.gated.exit ~= 0
+return tok.gated.outcome ~= "ok" or tok.gated.dirty
 ```
 
 ## Notes

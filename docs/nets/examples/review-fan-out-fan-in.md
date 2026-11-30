@@ -41,7 +41,7 @@ return {task = "Review the " .. tok.todo.side .. " side of commit " .. tok.todo.
 ```
 
 ```lua review.done
-return {found = {{side = tok.todo.side, status = res.status, summary = res.summary or ""}}}
+return {found = {{side = tok.todo.side, status = res.status, summary = res.tail}}}
 ```
 
 ```lua join.run
