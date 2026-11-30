@@ -847,6 +847,8 @@ fn app_loop(
             const before = app.host_status.state;
             connection.perform(app, arena, renderer.now_ms());
             if (app.host_status.state != before) pending = .host;
+            // Paths answered by the host: draw again with them.
+            if (app.paths.take_changed()) pending = .intent;
             // A started sign-in's page (Settings > Providers) opens in the browser.
             if (app.palette.providers.take_web_url()) |url| {
                 const sdl = @import("sdl");
