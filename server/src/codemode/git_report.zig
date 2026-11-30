@@ -243,6 +243,8 @@ pub fn render(
 // ---- state: the git facts of one git{} or git_data{} call, from direct git launches
 
 const git_run = @import("../git/run.zig");
+const git_symbols = @import("git_symbols.zig");
+const Finder = @import("../scout/finder.zig");
 
 /// The bytes of one git output kept (git is killed past it).
 pub const STATE_OUTPUT_MAX = 4 << 20;
@@ -274,6 +276,7 @@ pub const StateOptions = struct {
     files: bool = false,
     /// Context lines of a hunk (0: 3; at most 20).
     context: i64 = 0,
+    finder: ?Finder = null,
 };
 
 /// The JSON report (with its short form in `text`), or why git could not answer.
@@ -662,6 +665,20 @@ pub fn state(
     var hunks: std.ArrayList(StateHunk) = .empty;
     var tally: HunkTally = .{};
     if (with_patch) {
+        var heads: git_symbols.HeadLookup = .{};
+        if (patch.len > 0) {
+            if (o.finder != null) {
+                var args: std.ArrayList([]const u8) = .empty;
+                try args.appendSlice(arena, &.{
+                    "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U2147483647",
+                    from,
+                });
+                if (to.len > 0) try args.append(arena, to);
+                try args.appendSlice(arena, spec);
+                const full = try run_git(Git, git, arena, args.items);
+                if (full.success) heads = try .init(arena, full.output);
+            }
+        }
         var path: []const u8 = "";
         var cur: StateHunk = .{ .path = "", .head = "" };
         var in_hunk = false;
@@ -669,14 +686,17 @@ pub fn state(
         var patch_lines: Lines = .{ .rest = patch };
         while (patch_lines.next()) |line| {
             if (std.mem.startsWith(u8, line, "diff --git ")) {
-                try flush(arena, &cur, &body, &in_hunk, o.names, &hunks, &tally);
+                try flush(arena, &cur, &body, &in_hunk, o, &hunks, &tally, &heads);
+                heads.select(line["diff --git ".len..]);
                 path = "";
+            } else if (!in_hunk and std.mem.startsWith(u8, line, "index ")) {
+                heads.check_index(line);
             } else if (!in_hunk and std.mem.startsWith(u8, line, "--- a/")) {
                 path = line[6..];
             } else if (!in_hunk and std.mem.startsWith(u8, line, "+++ b/")) {
                 path = line[6..];
             } else if (std.mem.startsWith(u8, line, "@@")) {
-                try flush(arena, &cur, &body, &in_hunk, o.names, &hunks, &tally);
+                try flush(arena, &cur, &body, &in_hunk, o, &hunks, &tally, &heads);
                 cur = .{ .path = path, .head = line };
                 in_hunk = true;
             } else if (in_hunk and (line.len == 0 or std.mem.findScalar(u8, " +-\\", line[0]) != null)) {
@@ -684,10 +704,10 @@ pub fn state(
                 try body.append(arena, '\n');
                 cur.lines += 1;
             } else if (in_hunk) {
-                try flush(arena, &cur, &body, &in_hunk, o.names, &hunks, &tally);
+                try flush(arena, &cur, &body, &in_hunk, o, &hunks, &tally, &heads);
             }
         }
-        try flush(arena, &cur, &body, &in_hunk, o.names, &hunks, &tally);
+        try flush(arena, &cur, &body, &in_hunk, o, &hunks, &tally, &heads);
     }
 
     // The short form.
@@ -944,16 +964,18 @@ fn flush(
     cur: *StateHunk,
     body: *std.ArrayList(u8),
     in_hunk: *bool,
-    names: []const []const u8,
+    options: StateOptions,
     hunks: *std.ArrayList(StateHunk),
     tally: *HunkTally,
+    heads: *git_symbols.HeadLookup,
 ) Allocator.Error!void {
     if (!in_hunk.*) return;
     in_hunk.* = false;
     const text = try arena.dupe(u8, body.items);
     body.clearRetainingCapacity();
-    if (names.len > 0) {
-        const hit = for (names) |n| {
+    if (options.finder) |finder| cur.head = try heads.head(arena, finder, cur.head, text);
+    if (options.names.len > 0) {
+        const hit = for (options.names) |n| {
             if (n.len == 0) continue;
             if (std.mem.find(u8, text, n) != null or std.mem.find(u8, cur.head, n) != null) break true;
         } else false;

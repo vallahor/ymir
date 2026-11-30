@@ -3409,6 +3409,7 @@ fn record_nested(
                 args_json,
                 result.text,
                 result.failed,
+                .{ .spill_dir = runner.options.log_dir },
             ),
         );
     }

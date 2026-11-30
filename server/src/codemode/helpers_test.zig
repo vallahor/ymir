@@ -4036,6 +4036,238 @@ test "codemode helpers: git blame gives runs of one commit for lines and symbols
     }
 }
 
+// reference: src/git/blame_test.odin:11
+test "git item B: reference blame on a private repository" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const first = "package a\n\nparse :: proc() {\n\tx := 1\n}\n\nother :: proc() {}\n";
+    const second = "package a\n\nparse :: proc() {\n\tx := 2\n}\n\nother :: proc() {}\n";
+    const dirty = "package a\n\nparse :: proc() {\n\tx := 2\n\ty := 3\n}\n\nother :: proc() {}\n";
+    const commit = "GIT_AUTHOR_DATE=2026-01-01T00:00:00Z " ++
+        "GIT_COMMITTER_DATE=2026-01-01T00:00:00Z " ++
+        "git -c user.name=t -c user.email=t@example.org commit -qm ";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.odin", .data = first });
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && git add -A && " ++ commit ++
+            "first && git rev-parse --short=7 HEAD",
+    );
+    try testing.expect(!init.failed);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.odin", .data = second });
+    const next = try private_shell(
+        arena,
+        root,
+        "git add -A && " ++ commit ++ "'second: two' && git rev-parse --short=7 HEAD",
+    );
+    try testing.expect(!next.failed);
+    const h1 = std.mem.trimEnd(u8, init.text, "\n");
+    const h2 = std.mem.trimEnd(u8, next.text, "\n");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.odin", .data = dirty });
+    const big_source: [450][2]u8 = @splat(.{ 'x', '\n' });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "big.txt",
+        .data = std.mem.asBytes(&big_source),
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
+    const options = try git_options(arena, root, &stop);
+    const cases = [_]Case{
+        .{
+            .source = "return git{blame={path='a.odin',from=1,to=6}}",
+            .text = try arena.print(
+                "blame a.odin:1-6: 3 commits\nL1-3 {s} 2026-01-01 t: first\n" ++
+                    "L4-4 {s} 2026-01-01 t: second: two\nL5-5 uncommitted\n" ++
+                    "L6-6 {s} 2026-01-01 t: first",
+                .{ h1, h2, h1 },
+            ),
+        },
+        .{
+            .source = "local b=git_data{blame={path='a.odin',from=1,to=6}}.blame; " ++
+                "local i=b.items[2]; return table.concat({#b.items,i.path,i.line,i.last," ++
+                "i.commit,i.author,i.date,i.subject,b.items[3].commit},'|')",
+            .text = try arena.print("4|a.odin|4|4|{s}|t|2026-01-01|second: two|uncommitted", .{h2}),
+        },
+        .{
+            .source = "local r=git_data{blame={path='a.odin',symbol='parse'}}; " ++
+                "return r.blame.line..':'..r.blame.last..':'..r.text:match('[^\\n]+')",
+            .text = "3:6:blame a.odin:3-6 [proc parse]: 3 commits",
+        },
+        .{
+            .source = "return git{blame={path='a.odin',from=8}}",
+            .text = try arena.print(
+                "blame a.odin:8-8: 1 commit\nL8-8 {s} 2026-01-01 t: first",
+                .{h1},
+            ),
+        },
+        .{
+            .source = "local ok,e=pcall(git,{blame={path='big.txt'}}); " ++
+                "return not ok and e:find('git blame failed',1,true)~=nil",
+            .text = "true",
+        },
+        .{
+            .source = "local ok,e=pcall(git,{blame={path='a.odin',symbol='nope'}}); " ++
+                "return not ok and e:find('\"nope\" is not in a.odin',1,true)~=nil",
+            .text = "true",
+        },
+        .{
+            .source = "local ok,e=pcall(git,{blame={path='a.odin',from=99}}); " ++
+                "return not ok and e:find('outside a.odin (8 lines)',1,true)~=nil",
+            .text = "true",
+        },
+        .{
+            .source = "local ok,e=pcall(git,{blame={path='missing.odin'}}); " ++
+                "return not ok and e:find('cannot read missing.odin',1,true)~=nil",
+            .text = "true",
+        },
+    };
+    for (cases) |case| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            options,
+        );
+        errdefer std.debug.print("Blame case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    const big = try private_shell(
+        arena,
+        root,
+        "git add big.txt && " ++ commit ++ "big && git rev-parse --short=7 HEAD",
+    );
+    try testing.expect(!big.failed);
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return git{blame={path='big.txt'}}",
+        options,
+    );
+    try testing.expectEqualStrings(try arena.print(
+        "blame big.txt:1-400: 1 commit [cut: 400 of 450 lines; blame from=401 shows more]\n" ++
+            "L1-400 {s} 2026-01-01 t: big",
+        .{std.mem.trimEnd(u8, big.text, "\n")},
+    ), result.text);
+
+    try tmp.dir.createDirPath(testing.io, "plain");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "plain/b.odin", .data = "package b\n" });
+    const plain = try tmp.dir.realPathFileAlloc(testing.io, "plain", arena);
+    // The fake read supplies the file. The root has no enclosing Git checkout.
+    var plain_options = try git_options(arena, plain, &stop);
+    plain_options.root = std.fs.path.sep_str;
+    fake.git_root = plain;
+    const no_repo = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return select(2, pcall(git, {blame={path='b.odin'}}))",
+        plain_options,
+    );
+    errdefer std.debug.print("Blame outside Git: {s}\n", .{no_repo.text});
+    try testing.expect(
+        std.mem.find(u8, no_repo.text, "exit 128): fatal: not a git repository") != null,
+    );
+}
+
+// no reference test: git grep -n -F 'git log -L' at a0301b53d; approved item B.
+test "git item B: symbol history tracks the committed definition" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const function = "pub fn\nanswer() u32 {\n    return 1;\n}\n\n";
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "plain.unknown",
+        .data = "fn fallback() u32 {\n    return 1;\n}\n",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.zig",
+        .data = function ++ "const other = 1;\n",
+    });
+    const commit = "GIT_AUTHOR_DATE=2026-01-01T00:00:00Z " ++
+        "GIT_COMMITTER_DATE=2026-01-01T00:00:00Z " ++
+        "git -c user.name=t -c user.email=t@example.org commit -qm ";
+    const first = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && git add -A && " ++ commit ++ "first && git rev-parse --short HEAD",
+    );
+    try testing.expect(!first.failed);
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.zig",
+        .data = function ++ "const other = 2;\n",
+    });
+    const second = try private_shell(arena, root, "git add -A && " ++ commit ++ "other");
+    try testing.expect(!second.failed);
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.zig",
+        .data = "\n" ++ function ++ "const other = 2;\n",
+    });
+    var trees: @import("../syntax/tree_finder.zig") = .{ .io = testing.io };
+    defer trees.deinit();
+    var explore: codemode.Explore = .{ .finder = trees.finder() };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
+    var options = try git_options(arena, root, &stop);
+    options.explore = &explore;
+    const cases = [_]Case{
+        .{
+            .source = "return git{history={path='a.zig',symbol='answer',n=2}}",
+            .text = try arena.print(
+                "history: answer (function) a.zig 1-4, 1 commit\n{s} 2026-01-01 t: first",
+                .{std.mem.trimEnd(u8, first.text, "\n")},
+            ),
+        },
+        .{
+            .source = "local h=git_data{history={path='a.zig',symbol='answer',n=1}}.history; " ++
+                "local i=h.items[1]; return table.concat({h.path,h.symbol,h.kind,h.line,h.last," ++
+                "#h.items,i.hash,i.date,i.author,i.subject},'|')",
+            .text = try arena.print("a.zig|answer|function|1|4|1|{s}|2026-01-01|t|first", .{
+                std.mem.trimEnd(u8, first.text, "\n"),
+            }),
+        },
+        .{
+            .source = "return git{history={path='plain.unknown',symbol='fallback'}}" ++
+                ":match('[^\\n]+')",
+            .text = "history: fallback (function) plain.unknown 1-3, 1 commit",
+        },
+        .{
+            .source = "return git{blame={path='plain.unknown',symbol='fallback'}}" ++
+                ":match('[^\\n]+')",
+            .text = "blame plain.unknown:1-3 [function fallback]: 1 commit",
+        },
+        .{
+            .source = "return git{blame={path='a.zig',symbol='answer'}}:match('[^\\n]+')",
+            .text = "blame a.zig:2-5 [function answer]: 1 commit",
+        },
+        .{
+            .source = "return select(2,pcall(git,{history={path='a.zig',symbol='missing'}}))",
+            .text = "history: \"missing\" is not a definition in a.zig",
+        },
+    };
+    for (cases) |case| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            options,
+        );
+        errdefer std.debug.print("History case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+}
+
 test "codemode helpers: a Git range needs a separator" {
     // The host tool refuses before it starts git: its own test gives it no environment
     // ("git state tool: refusals come before any git runs").
@@ -4274,6 +4506,80 @@ test "codemode helpers: git audit returns classified hunks" {
     }
 }
 
+// reference: src/git/symbols_test.odin:12
+test "reference: git state symbols across committed and worktree changes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const commit = "git add -A && git -c user.name=t -c user.email=t@example.org commit -qm ";
+    const first = [_]struct { []const u8, []const u8 }{
+        .{ "a.odin", "package p\n\na :: proc() {\n\tx := 1\n}\n\nb :: proc() {}\n" },
+        .{ "c.py", "class C:\n    def m(self):\n        return 1\n\ndef gone():\n    pass\n" },
+        .{ "n.txt", "one\ntwo\n" },
+    };
+    const second = [_]struct { []const u8, []const u8 }{
+        .{ "a.odin", "package p\n\na :: proc() {\n\tx := 2\n}\n\nc :: proc() {}\n" },
+        .{ "c.py", "class C:\n    def m(self):\n        return 2\n" },
+        .{ "n.txt", "one\nTWO\n" },
+        .{ "k.ts", "export class K {\n  m(): void {}\n}\n" },
+    };
+    for (first) |entry| try tmp.dir.writeFile(testing.io, .{
+        .sub_path = entry[0],
+        .data = entry[1],
+    });
+    const initial = try private_shell(arena, root, "git init -q -b main && " ++ commit ++ "first");
+    try testing.expect(!initial.failed);
+    for (second) |entry| try tmp.dir.writeFile(testing.io, .{
+        .sub_path = entry[0],
+        .data = entry[1],
+    });
+    const next = try private_shell(arena, root, commit ++ "second");
+    try testing.expect(!next.failed);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
+    var trees: @import("../syntax/tree_finder.zig") = .{ .io = testing.io };
+    defer trees.deinit();
+    var explore: codemode.Explore = .{ .finder = trees.finder() };
+    var options = try git_options(arena, root, &stop);
+    options.explore = &explore;
+    const state = try codemode.run(testing.allocator, arena, fake.catalog(), "return git{" ++
+        "range='HEAD~1..HEAD',symbols=true}", options);
+    const want =
+        "symbols (+ added, - removed with its old lines, ~ modified): 4 files\n" ++
+        "a.odin (odin)\n  ~ function a 3-5\n  + function c 7-7\n  - function b 7-7\n" ++
+        "c.py (python)\n  ~ method m 2-3 in C\n  - function gone 5-6\n" ++
+        "k.ts (typescript)\n  + class K 1-3\n" ++
+        "n.txt (no grammar) hunks: -2,1 +2,1";
+    errdefer std.debug.print("Git symbols:\n{s}\n", .{state.text});
+    try testing.expect(std.mem.find(u8, state.text, want) != null);
+    const data = try codemode.run(testing.allocator, arena, fake.catalog(), "local f=git" ++
+        "_data{range='HEAD~1..HEAD',symbols=true}.symbols.files; " ++
+        "local i=f[1].items[1]; return table.concat({#f,i.change,i.signature},'|')", options);
+    try testing.expectEqualStrings("4|modified|a :: proc()", data.text);
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.odin",
+        .data = "package p\n\na :: proc() {\n\tx := 3\n}\n\nc :: proc() {}\n",
+    });
+    const dirty = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return git{symbols=true}",
+        options,
+    );
+    errdefer std.debug.print("Git worktree symbols:\n{s}\n", .{dirty.text});
+    try testing.expect(std.mem.find(u8, dirty.text, "a.odin (odin)\n  ~ function a 3-5") != null);
+    const show = try codemode.run(testing.allocator, arena, fake.catalog(), "return git{" ++
+        "show='HEAD~1:a.odin',symbols=true}", options);
+    errdefer std.debug.print("Git show symbols:\n{s}\n", .{show.text});
+    try testing.expect(std.mem.find(u8, show.text, "HEAD~1:a.odin: 2 definitions (" ++
+        "odin)\n3-5  a proc\n7-7  b proc") != null);
+}
+
 test "codemode helpers: git symbols reports changed definitions and committed outlines" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
@@ -4327,6 +4633,75 @@ test "codemode helpers: git symbols reports changed definitions and committed ou
         errdefer std.debug.print("Git case: {s}\n", .{case.source});
         try testing.expectEqualStrings(case.text, result.text);
         try testing.expectEqual(i, fake.results.items.len);
+    }
+}
+
+// no reference test: git grep -n -e "cur.head" a0301b53d -- src/git
+// Expected heads follow inventory A and the approved tree-sitter decision.
+test "git item A: hunk heads and names use the enclosing definition" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && " ++
+            "printf 'const Box = struct {\n    fn measure(\n        x: u32,\n" ++
+            "    ) u32 {\n        return x + 1;\n    }\n};\n' > a.zig && " ++
+            "cp a.zig b.unknown && cp a.zig c.zig && " ++
+            "awk 'BEGIN {printf \"//\"; for (i=0;i<1048576;i++) printf \"x\"; print \"\"}' " ++
+            ">> c.zig && git add . && " ++
+            "git -c user.name=test -c user.email=test@example.org commit -qm init && " ++
+            "sed 's/x + 1/x + 2/' a.zig > b.unknown && cp b.unknown a.zig && " ++
+            "sed 's/x + 1/x + 2/' c.zig > c.tmp && mv c.tmp c.zig",
+    );
+    try testing.expect(!init.failed);
+    var trees: @import("../syntax/tree_finder.zig") = .{ .io = testing.io };
+    defer trees.deinit();
+    var explore: codemode.Explore = .{ .finder = trees.finder() };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
+    for ([_]Case{
+        .{
+            .source = "local h=git_data{hunks=true,context=1}.hunks.items; " ++
+                "return h[1].head..'\\n'..h[2].head..'\\n'..h[3].head",
+            .text = "@@ -4,3 +4,3 @@ Box.measure 2-6\n" ++
+                "@@ -4,3 +4,3 @@ const Box = struct {\n@@ -4,3 +4,3 @@ const Box = struct {",
+        },
+        .{
+            .source = "local s=git{paths={'a.zig'},names={'measure'},context=3}; " ++
+                "return s:find('a.zig @@ -2,6 +2,6 @@ Box.measure 2-6',1,true) ~= nil",
+            .text = "true",
+        },
+        .{
+            .source = "local h=git_data{names={'measure'},context=1}.hunks; " ++
+                "return h.total..':'..(h.items[1] and h.items[1].path or '')",
+            .text = "1:a.zig",
+        },
+        .{
+            .source = "local s=git{names={'measure'},context=1}; " ++
+                "return s:find('a.zig @@ -4,3 +4,3 @@ Box.measure 2-6',1,true) ~= nil",
+            .text = "true",
+        },
+        .{
+            .source = "local h=git_data{paths={'a.zig'},names={'measure'},context=1," ++
+                "symbols=true}.hunks.items; return h[1] and h[1].head or ''",
+            .text = "@@ -4,3 +4,3 @@ Box.measure 2-6",
+        },
+    }) |case| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop, .explore = &explore },
+        );
+        errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
     }
 }
 

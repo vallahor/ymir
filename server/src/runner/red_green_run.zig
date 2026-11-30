@@ -6,6 +6,7 @@ const git = @import("../workers/risk_review.zig").git;
 const git_facts = @import("../workers/git_facts.zig");
 const checks = @import("../codemode/checks_config.zig");
 const parsers = @import("../codemode/lua_parsers.zig");
+const test_report = @import("../codemode/test_report.zig");
 const Harness = @import("../harness/harness.zig");
 const Gate = @import("agent.zig").Gate;
 const paths = @import("../platform/paths.zig");
@@ -203,9 +204,14 @@ fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8
     else
         result.text;
     const format = if (runner.format.len > 0) runner.format else "lines";
-    const report = try parsers.parse(arena, config.parsers, format, output, .{ .io = io });
-    if (exit == 0 and report.failed == 0 and report.failures.len == 0)
-        return .{ .green = if (report.cached > 0 and report.passed == 0) "the runner's cache" else "" };
+    var report = try parsers.parse(arena, config.parsers, format, output, .{ .io = io });
+    if (exit == 0) {
+        if (report.failed == 0 and report.failures.len == 0) return .{
+            .green = if (report.cached > 0 and report.passed == 0) "the runner's cache" else "",
+        };
+    } else if (report.failures.len == 0) {
+        report = try test_report.without_result(arena, report, .tests, exit, "", command, output);
+    }
     for (report.failures) |failure| {
         const name = try red_green.failure_id(arena, failure.pkg, failure.name);
         if (red_green.matches(name, test_name.@"test")) return .{ .red = first_text(failure.message) };

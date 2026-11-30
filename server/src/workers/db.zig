@@ -439,7 +439,7 @@ const MAIL_NAMED = "(CASE WHEN kind = 'child_end' THEN run ELSE sender END) " ++
     "IN (SELECT value FROM json_each(nullif(?3, ''), '$.targets'))";
 const MAIL_CLASS = "CASE WHEN " ++ MAIL_PRIORITY_SQL ++ " = 'interrupt' THEN 0 WHEN (" ++
     MAIL_NAMED ++ ") AND " ++ MAIL_KIND_SQL ++
-    " IN ('message','urgent','steer','call','reply','finding','child_end') THEN 0 " ++
+    " IN ('urgent','steer','call','reply','finding','child_end') THEN 0 " ++
     "WHEN " ++ MAIL_PRIORITY_SQL ++ " = 'first' OR kind = 'child_end' THEN 1 ELSE 2 END";
 // Only a typed wait changes delivery order. Ordinary inbox reads keep their old order.
 const MAIL_ORDER_KEYS = "CASE WHEN ?3 = '' THEN 0 ELSE (" ++ MAIL_CLASS ++

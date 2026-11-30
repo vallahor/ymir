@@ -59,8 +59,9 @@ fn run(
         .status = call.status,
     }, stop, .direct);
     // An image refusal keeps its details: the agent sends the image to a model that takes one.
+    // A read item shows only the details its result names for the wire (an incomplete search).
     const shown = structured or kind == .grep or kind == .find or result.image;
-    const details = if (shown) result.details_json else "";
+    const details = if (shown) result.details_json else result.wire_details;
     if (result.nav.len == 0) {
         return .{ .text = result.text, .is_error = result.failed, .details = details };
     }

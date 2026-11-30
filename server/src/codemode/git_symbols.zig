@@ -110,6 +110,136 @@ fn snapshot(arena: Allocator, block: []const u8) Error!Snapshot {
     return snap;
 }
 
+const HEAD_SOURCE_BYTES_MAX = 1 << 20;
+const HEAD_PATCH_BYTES_MAX = 4 << 20;
+const FileSide = enum { old, new };
+
+/// Pair the display patch with full-context blocks. The index record must agree so a second
+/// diff of a moving worktree cannot give a hunk the coordinates of a different file version.
+pub const HeadLookup = struct {
+    blocks: std.StringHashMapUnmanaged([]const u8) = .empty,
+    block: []const u8 = "",
+    index_matches: bool = false,
+    sources: ?std.EnumArray(FileSide, []const u8) = null,
+    path: []const u8 = "",
+    parsed: std.EnumArray(FileSide, ?[]const Finder.Def) = .initFill(null),
+
+    pub fn init(arena: Allocator, patch: []const u8) Allocator.Error!HeadLookup {
+        var lookup: HeadLookup = .{};
+        if (patch.len > HEAD_PATCH_BYTES_MAX) return lookup;
+        const marker = "diff --git ";
+        const start = std.mem.trimStart(u8, patch, "\r\n");
+        if (!std.mem.startsWith(u8, start, marker)) return lookup;
+        var blocks = std.mem.splitSequence(u8, start[marker.len..], "\n" ++ marker);
+        for (0..FILES_MAX) |_| {
+            const block = blocks.next() orelse break;
+            const header, _ = std.mem.cutScalar(u8, block, '\n') orelse break;
+            try lookup.blocks.put(arena, header, block);
+        }
+        return lookup;
+    }
+
+    pub fn select(lookup: *HeadLookup, header: []const u8) void {
+        lookup.block = lookup.blocks.get(header) orelse "";
+        lookup.index_matches = false;
+        lookup.sources = null;
+        lookup.parsed = .initFill(null);
+    }
+
+    pub fn check_index(lookup: *HeadLookup, line: []const u8) void {
+        const start = std.mem.find(u8, lookup.block, "\nindex ") orelse return;
+        const rest = lookup.block[start + 1 ..];
+        const stop = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+        lookup.index_matches = std.mem.eql(u8, rest[0..stop], line);
+    }
+
+    pub fn head(
+        lookup: *HeadLookup,
+        arena: Allocator,
+        finder: Finder,
+        original: []const u8,
+        body: []const u8,
+    ) Allocator.Error![]const u8 {
+        if (!lookup.index_matches) return original;
+        if (!std.mem.startsWith(u8, original, "@@ -")) return original;
+        const ranges = original[4..];
+        const end = std.mem.find(u8, ranges, " @@") orelse return original;
+        const split = std.mem.find(u8, ranges[0..end], " +") orelse return original;
+        const line = changed_line(ranges[0..split], ranges[split + 2 .. end], body) orelse
+            return original;
+        const defs = try lookup.definitions(arena, finder, line.side);
+        const def = Finder.enclosing(defs, line.number) orelse return original;
+        if (def.kind == .variable and def.first == def.last) return original;
+        const prefix = original[0 .. "@@ -".len + end + " @@".len];
+        if (def.parent.len == 0) {
+            return arena.print("{s} {s} {d}-{d}", .{ prefix, def.name, def.first, def.last });
+        }
+        return arena.print("{s} {s}.{s} {d}-{d}", .{
+            prefix, def.parent, def.name, def.first, def.last,
+        });
+    }
+
+    fn definitions(
+        lookup: *HeadLookup,
+        arena: Allocator,
+        finder: Finder,
+        side: FileSide,
+    ) Allocator.Error![]const Finder.Def {
+        if (lookup.parsed.get(side)) |defs| return defs;
+        if (lookup.sources == null) {
+            const snap = snapshot(arena, lookup.block) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPatch => {
+                    lookup.index_matches = false;
+                    return &.{};
+                },
+            };
+            lookup.path = std.mem.trimEnd(u8, snap.path, "\"");
+            lookup.sources = .init(.{ .old = snap.old.source.items, .new = snap.new.source.items });
+        }
+        const defs = try heading_defs(arena, finder, lookup.path, lookup.sources.?.get(side));
+        lookup.parsed.set(side, defs);
+        return defs;
+    }
+};
+
+fn heading_defs(
+    arena: Allocator,
+    finder: Finder,
+    path: []const u8,
+    source: []const u8,
+) Allocator.Error![]const Finder.Def {
+    if (source.len == 0 or source.len > HEAD_SOURCE_BYTES_MAX) return &.{};
+    const trees = @import("../syntax/tree_finder.zig");
+    const defs = try trees.outline_defs(finder, arena, path, source) orelse return &.{};
+    return if (defs.len <= DEFS_MAX) defs else &.{};
+}
+
+const ChangedLine = struct { side: FileSide, number: u32 };
+
+fn changed_line(old: []const u8, new: []const u8, body: []const u8) ?ChangedLine {
+    const old_first = std.mem.cutScalar(u8, old, ',');
+    const new_first = std.mem.cutScalar(u8, new, ',');
+    var old_line = std.fmt.parseInt(u32, if (old_first) |p| p[0] else old, 10) catch return null;
+    var new_line = std.fmt.parseInt(u32, if (new_first) |p| p[0] else new, 10) catch return null;
+    var first_removed: ?ChangedLine = null;
+    var lines = std.mem.tokenizeScalar(u8, body, '\n');
+    // The body is bounded by the display patch. Context is not a change.
+    while (lines.next()) |line| switch (line[0]) {
+        ' ' => {
+            old_line +|= 1;
+            new_line +|= 1;
+        },
+        '+' => return .{ .side = .new, .number = new_line },
+        '-' => {
+            if (first_removed == null) first_removed = .{ .side = .old, .number = old_line };
+            old_line +|= 1;
+        },
+        else => {},
+    };
+    return first_removed;
+}
+
 fn path_name(raw: []const u8) []const u8 {
     const path = std.mem.trimEnd(u8, raw, "\t\r");
     if (std.mem.startsWith(u8, path, "a/") or std.mem.startsWith(u8, path, "b/")) {

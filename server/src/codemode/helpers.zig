@@ -634,7 +634,11 @@ const FIELD_SETS = blk: {
     @setEvalBranchQuota(20_000);
     var sets = std.EnumArray(Helper, std.StaticStringMap(void)).initUndefined();
     for (std.enums.values(Helper)) |helper| {
-        const fields = SPECS.get(helper).fields orelse &.{};
+        // History has its own argument form but must also pass the literal-call check.
+        const fields: []const []const u8 = switch (helper) {
+            .git, .git_data => &(GIT_FIELDS ++ .{"history"}),
+            else => SPECS.get(helper).fields orelse &.{},
+        };
         var pairs: [fields.len + 1]struct { []const u8 } = undefined;
         pairs[0] = .{"expect"};
         for (fields, 1..) |field, position| pairs[position] = .{field};
@@ -5791,14 +5795,24 @@ const git_symbols = @import("git_symbols.zig");
 const GitFinder = @import("../scout/finder.zig");
 const GitHunk = git_audit.Hunk;
 
+const GitHunkOptions = struct {
+    names: []const []const u8 = &.{},
+    full_patch: []const u8 = "",
+};
+
 /// Keep whole hunks. Only the header and body take part in a literal search.
-fn git_hunks(c: Call, patch: []const u8, names: []const []const u8) LuaFailure![]const GitHunk {
+fn git_hunks(c: Call, patch: []const u8, options: GitHunkOptions) LuaFailure![]const GitHunk {
     if (patch.len > git_report.BYTES_MAX or
         std.mem.count(u8, std.mem.trim(u8, patch, "\n"), "\n") >= git_report.PATCH_LINES_MAX)
     {
         return c.failf("{s}: incomplete git report", .{c.name()});
     }
     var out: std.ArrayList(GitHunk) = .empty;
+    const finder = c.context.git_finder;
+    var heads: git_symbols.HeadLookup = if (finder != null)
+        try .init(c.ev.arena, options.full_patch)
+    else
+        .{};
     var lines: LineIter = .{ .s = patch };
     var path: []const u8 = "";
     var head: []const u8 = "";
@@ -5810,21 +5824,27 @@ fn git_hunks(c: Call, patch: []const u8, names: []const []const u8) LuaFailure![
         if (file or hunk) {
             if (head.len > 0) {
                 const text = std.mem.trimEnd(u8, patch[body..span.start], "\n");
-                if (git_hunk_matches(head, text, names)) {
+                if (finder) |find| head = try heads.head(c.ev.arena, find, head, text);
+                if (git_hunk_matches(head, text, options.names)) {
                     try out.append(c.ev.arena, .{ .path = path, .head = head, .text = text });
                 }
             }
             head = if (hunk) line else "";
             body = lines.pos;
-            if (file) path = "";
+            if (file) {
+                heads.select(line["diff --git ".len..]);
+                path = "";
+            }
         } else if (head.len == 0) {
+            if (std.mem.startsWith(u8, line, "index ")) heads.check_index(line);
             if (std.mem.startsWith(u8, line, "+++ b/") or
                 std.mem.startsWith(u8, line, "--- a/")) path = line[6..];
         }
     }
     if (head.len > 0) {
         const text = std.mem.trimEnd(u8, patch[body..], "\n");
-        if (git_hunk_matches(head, text, names)) {
+        if (finder) |find| head = try heads.head(c.ev.arena, find, head, text);
+        if (git_hunk_matches(head, text, options.names)) {
             try out.append(c.ev.arena, .{ .path = path, .head = head, .text = text });
         }
     }
@@ -6351,7 +6371,7 @@ fn git_audit_answer(c: Call, output: []const u8, out: ?TableId) LuaFailure![]con
                 return c.failf("{s}: could not read claims", .{c.name()});
         }
     }
-    const report = try git_audit.collect(ev.arena, try git_hunks(c, patch, &.{}), .{
+    const report = try git_audit.collect(ev.arena, try git_hunks(c, patch, .{}), .{
         .root = root,
         .tracked = tracked,
         .untracked = untracked,
@@ -6482,6 +6502,15 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
         value.table_value(try git_aliases(ev, given.u.t))
     else
         given;
+    // Keep the legacy mode's field diagnostics unchanged.
+    if (is_table(ev, input)) {
+        const history = get(ev, input.u.t, "history");
+        if (history.kind != .nil) {
+            try git_alone(c, input.u.t, &.{ "history", "dir" }, "history takes no other field");
+            if (!is_table(ev, history)) return c.fail("history: give {path, symbol, n?}");
+            return git_symbol_history(c, input.u.t, history.u.t);
+        }
+    }
     const t = try c.named(input);
     var names: std.ArrayList([]const u8) = .empty;
     try strings_into(ev, &names, get(ev, t, "names"));
@@ -6576,6 +6605,171 @@ fn git_data_show(c: Call, out: TableId, spec: []const u8, raw: []const u8) LuaFa
     return std.mem.trimEnd(u8, text, "\r\n");
 }
 
+/// The range of a named definition, with no comment prefix and no text matches.
+fn git_tree_range(
+    c: Call,
+    path: []const u8,
+    source: []const u8,
+    symbol: []const u8,
+) LuaFailure!?GitFinder.Def {
+    const finder = c.context.git_finder orelse return null;
+    const trees = @import("../syntax/tree_finder.zig");
+    const defs = try trees.outline_defs(finder, c.ev.arena, path, source) orelse return null;
+    return for (defs) |def| {
+        if (std.mem.eql(u8, def.name, symbol)) break def;
+    } else null;
+}
+
+// History coordinates come from the committed blob, not from an edited worktree.
+fn git_symbol_history(c: Call, t: TableId, fields: TableId) LuaFailure![]const Value {
+    const ev = c.ev;
+    const arena = ev.arena;
+    try git_alone(c, fields, &.{ "path", "symbol", "n" }, "history takes path, symbol and n");
+    const path = git_text(ev, fields, "path");
+    const symbol = git_text(ev, fields, "symbol");
+    const name_bytes_max = 4096;
+    if (path.len == 0 or path.len > name_bytes_max or path[0] == '/' or
+        std.mem.findScalar(u8, path, 0) != null) return c.fail("history: give a relative path");
+    if (symbol.len == 0 or symbol.len > name_bytes_max) return c.fail("history: give symbol");
+    const count = try git_count(c, fields, "n", 5);
+    const limit = @min(if (count == 0) 5 else count, git_report.LOG_MAX);
+    const args_json = try json.encode(ev, &.{value.table_value(t)});
+    if (try codemode.git_gate(ev, args_json)) |why| return c.fail(why);
+    const git = switch (try codemode.git_direct(ev, git_text(ev, t, "dir"))) {
+        .git => |git| git,
+        .refused => |why| return c.fail(why),
+    };
+    const head = try git_run.run(arena, git.io, git.env, git.dir, &.{
+        "show", "--format=%H", "--no-patch", "--no-show-signature", "HEAD", "--",
+    }, 128);
+    if (!head.success) return c.fail("history: cannot resolve HEAD");
+    const revision = std.mem.trimEnd(u8, head.output, "\r\n");
+    const spec = try arena.print("{s}:./{s}", .{ revision, path });
+    const source = try git_run.run(arena, git.io, git.env, git.dir, &.{
+        "show", "--no-ext-diff", "--no-textconv", spec, "--",
+    }, git_report.BYTES_MAX);
+    if (source.truncated) return c.failf("history: {s} exceeds the source limit", .{path});
+    if (!source.success or std.mem.findScalar(u8, source.output, 0) != null) {
+        return c.failf("history: cannot read {s} at HEAD", .{path});
+    }
+    const range = try git_history_range(c, path, source.output, symbol);
+    const range_arg = try arena.print("{d},{d}:{s}", .{ range.from, range.to, path });
+    const count_arg = try arena.print("{d}", .{limit});
+    const report = try git_run.run(arena, git.io, git.env, git.dir, &.{
+        "log",
+        "--no-patch",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-decorate",
+        "--no-show-signature",
+        "--format=%h%x09%as%x09%an%x09%s",
+        "-n",
+        count_arg,
+        "-L",
+        range_arg,
+        revision,
+    }, git_report.BYTES_MAX);
+    if (report.truncated) return c.fail("history: log exceeds the output limit");
+    if (!report.success) return c.failf("history: git log failed (exit {d})", .{report.code});
+    return git_symbol_history_answer(c, path, range, report.output, @intCast(limit));
+}
+
+fn git_history_range(
+    c: Call,
+    path: []const u8,
+    source: []const u8,
+    symbol: []const u8,
+) LuaFailure!BlameRange {
+    if (try git_tree_range(c, path, source, symbol)) |def| {
+        return .{
+            .from = def.first,
+            .to = def.last,
+            .want = def.last - def.first + 1,
+            .symbol = symbol,
+            .kind = @tagName(def.kind),
+        };
+    }
+    const lines = try git_source_lines(c.ev.arena, source);
+    if (decl_lines.find_decl(lines, symbol)) |first| {
+        if (decl_lines.decl_at(lines[first - 1])) |decl| {
+            if (std.mem.eql(u8, decl.name, symbol)) {
+                const last = decl_lines.decl_end(lines, first);
+                return .{
+                    .from = @intCast(first),
+                    .to = @intCast(last),
+                    .want = @intCast(last - first + 1),
+                    .symbol = symbol,
+                    .kind = @tagName(decl.kind),
+                };
+            }
+        }
+    }
+    return c.failf("history: {f} is not a definition in {s}", .{
+        std.json.fmt(symbol, .{}), path,
+    });
+}
+
+fn git_symbol_history_answer(
+    c: Call,
+    path: []const u8,
+    range: BlameRange,
+    raw: []const u8,
+    limit: u32,
+) LuaFailure![]const Value {
+    const ev = c.ev;
+    const arena = ev.arena;
+    const out = if (c.helper == .git_data) try new_table(ev) else null;
+    const items = if (out != null) try new_list(ev) else null;
+    const rows = std.mem.trimEnd(u8, raw, "\r\n");
+    const count = if (rows.len == 0) 0 else std.mem.count(u8, rows, "\n") + 1;
+    if (count > limit) return git_incomplete(c);
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(arena, "history: {s} ({s}) {s} {d}-{d}, {d} commit{s}", .{
+        range.symbol,                range.kind, path, range.from, range.to, count,
+        if (count == 1) "" else "s",
+    });
+    var lines = std.mem.splitScalar(u8, rows, '\n');
+    for (1..count + 1) |index| {
+        const line = lines.next() orelse return git_incomplete(c);
+        const hash, const after_hash = std.mem.cutScalar(u8, line, '\t') orelse
+            return git_incomplete(c);
+        const date, const after_date = std.mem.cutScalar(u8, after_hash, '\t') orelse
+            return git_incomplete(c);
+        const author, const subject = std.mem.cutScalar(u8, after_date, '\t') orelse
+            return git_incomplete(c);
+        try text.print(arena, "\n{s} {s} {s}: {s}", .{ hash, date, author, subject });
+        if (items) |list| {
+            const row = try new_table(ev);
+            try put_text(ev, row, "hash", hash);
+            try put_text(ev, row, "date", date);
+            try put_text(ev, row, "author", author);
+            try put_text(ev, row, "subject", subject);
+            try set_at(ev, list, @intCast(index), value.table_value(row));
+        }
+    }
+    if (out) |table| {
+        const section = try git_section(c, table, "history", items.?);
+        try put_text(ev, section, "path", path);
+        try put_text(ev, section, "symbol", range.symbol);
+        try put_text(ev, section, "kind", range.kind);
+        try put(ev, section, "line", value.int_value(range.from));
+        try put(ev, section, "last", value.int_value(range.to));
+        try put_text(ev, table, "text", text.items);
+        return lib.ret1(ev, text_result(ev, table));
+    }
+    return lib.ret1(ev, try value.str_copy(&ev.o, arena, text.items));
+}
+
+fn git_source_lines(arena: Allocator, source: []const u8) Allocator.Error![]const []const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
+    const text = if (std.mem.endsWith(u8, source, "\n")) source[0 .. source.len - 1] else source;
+    if (source.len > 0) {
+        var split = std.mem.splitScalar(u8, text, '\n');
+        while (split.next()) |line| try lines.append(arena, std.mem.trimEnd(u8, line, "\r"));
+    }
+    return lines.items;
+}
+
 /// The 1-based lines of a git{blame=} call and the declaration they cover ("" when lines).
 const BlameRange = struct { from: i64, to: i64, want: i64, symbol: []const u8, kind: []const u8 };
 
@@ -6611,8 +6805,7 @@ fn blame_number(ev: *Eval, fields: TableId, key: []const u8) i64 {
 
 /// git{blame={path, from?, to?, symbol?}}: who last changed a range of a file, one
 /// `git blame --porcelain -L` run with its lines grouped into runs of one commit. A symbol gives
-/// the range: its declaration line (or the first line with the word) to the end of the
-/// declaration.
+/// the tree's definition range when found, otherwise the line-based range.
 fn git_blame(c: Call, t: TableId, fields: TableId) LuaFailure![]const Value {
     const ev = c.ev;
     const arena = ev.arena;
@@ -6626,12 +6819,9 @@ fn git_blame(c: Call, t: TableId, fields: TableId) LuaFailure![]const Value {
     });
     const read = try c.context.read_file(ev, full);
     if (read.binary or read.err.len > 0) return c.failf("blame: cannot read {s}", .{path});
-    var lines: std.ArrayList([]const u8) = .empty;
-    var split = std.mem.splitScalar(u8, read.content, '\n');
-    while (split.next()) |line| try lines.append(arena, std.mem.trimEnd(u8, line, "\r"));
-    if (lines.items.len > 0 and lines.items[lines.items.len - 1].len == 0) lines.items.len -= 1;
-    if (lines.items.len == 0) return c.failf("blame: {s} is empty", .{path});
-    const range = try blame_range(c, fields, path, lines.items);
+    const lines = try git_source_lines(arena, read.content);
+    if (lines.len == 0) return c.failf("blame: {s} is empty", .{path});
+    const range = try blame_range(c, fields, path, lines, read.content);
     var git = switch (try codemode.git_direct(ev, dir)) {
         .git => |git| git,
         .refused => |why| return c.fail(why),
@@ -6690,6 +6880,7 @@ fn blame_range(
     fields: TableId,
     path: []const u8,
     lines: []const []const u8,
+    source: []const u8,
 ) LuaFailure!BlameRange {
     const ev = c.ev;
     const n: i64 = @intCast(lines.len);
@@ -6700,16 +6891,28 @@ fn blame_range(
     var kind: []const u8 = "";
     if (symbol.len > 0) {
         if (from != 0 or to != 0) return c.fail("blame: give symbol or from/to, not both");
-        // Use the reference format string's intended text (lesson 96).
-        const declared = decl_lines.find_decl(lines, symbol) orelse return c.failf(
-            "blame: {f} is not in {s} (git{{blame={{path=..., from=, to=}}}} takes lines)",
-            .{ std.json.fmt(symbol, .{}), path },
-        );
-        if (decl_lines.enclosing(lines, declared)) |around| {
-            if (std.mem.eql(u8, around.decl.name, symbol)) kind = @tagName(around.decl.kind);
+        if (try git_tree_range(c, path, source, symbol)) |def| {
+            kind = @tagName(def.kind);
+            from = def.first;
+            to = def.last;
+            // Keep the old blame label when its declaration is the one the tree found.
+            if (def.first > 0 and def.first <= lines.len) {
+                if (decl_lines.decl_at(lines[def.first - 1])) |decl| {
+                    if (std.mem.eql(u8, decl.name, symbol)) kind = @tagName(decl.kind);
+                }
+            }
+        } else {
+            // Use the reference format string's intended text (lesson 96).
+            const declared = decl_lines.find_decl(lines, symbol) orelse return c.failf(
+                "blame: {f} is not in {s} (git{{blame={{path=..., from=, to=}}}} takes lines)",
+                .{ std.json.fmt(symbol, .{}), path },
+            );
+            if (decl_lines.enclosing(lines, declared)) |around| {
+                if (std.mem.eql(u8, around.decl.name, symbol)) kind = @tagName(around.decl.kind);
+            }
+            from = @intCast(declared);
+            to = @intCast(@max(declared, decl_lines.decl_end(lines, declared)));
         }
-        from = @intCast(declared);
-        to = @intCast(@max(declared, decl_lines.decl_end(lines, declared)));
     } else if (from == 0 and to == 0) {
         from = 1;
         to = n;
@@ -6975,7 +7178,10 @@ fn git_answer(
     const symbol_patch = if (symbols) sections.next() orelse return git_incomplete(c) else null;
     const hunks: []const GitHunk = if (patch) blk: {
         const body = sections.next() orelse return git_incomplete(c);
-        break :blk try git_hunks(c, body, names);
+        break :blk try git_hunks(c, body, .{
+            .names = names,
+            .full_patch = symbol_patch orelse "",
+        });
     } else &.{};
     if (sections.next() != null) return git_incomplete(c);
     if (out) |table| try git_data_hunks(c, table, hunks);

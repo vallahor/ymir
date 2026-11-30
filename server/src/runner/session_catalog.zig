@@ -5504,6 +5504,287 @@ test "reference: read and grep admit an external session spill" {
     try reference_success(result, "the whole output");
 }
 
+// reference: src/agent_core/tool_catalog_test.odin:14
+test "reference: native catalog checks model schemas and worker wait availability" {
+    const Role = @import("../workers/tools.zig").Role;
+    for ([_]Role{ .main, .worker }) |role| {
+        var project: ReferenceProject = undefined;
+        try project.init(.auto);
+        defer project.deinit();
+        var coordination: Coordination = undefined;
+        try coordination.open(testing.allocator, testing.io, project.clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{
+                .id = if (role == .worker) "fixture-worker" else "sup:s_reference",
+                .session = "s_reference",
+                .cwd = project.harness.context.root,
+                .role = role,
+            },
+        });
+        defer coordination.deinit();
+        try project.start_with(.{}, null, &coordination);
+        defer project.session.deinit();
+        try project.session.describe(.{ .form = if (role == .worker) .worker else .main });
+        const schemas = project.session.tools().schemas();
+        const arena = project.memory.allocator();
+        for (schemas, 0..) |schema, i| {
+            for (schemas[0..i]) |previous| {
+                try testing.expect(!std.mem.eql(u8, previous.name, schema.name));
+            }
+            _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, schema.schema, .{});
+        }
+        const scout = try ledger_schema(schemas, "scout");
+        try testing.expect(std.mem.find(u8, scout.schema, "\"json\"") == null);
+        for ([_][]const u8{ "explore", "task_context", "wait" }) |name| {
+            for (schemas) |schema| try testing.expect(!std.mem.eql(u8, name, schema.name));
+        }
+        const bash = try ledger_schema(schemas, "bash");
+        try testing.expectEqualStrings(
+            comptime model_tools.harness(.bash).description ++ " " ++ description.BASH_PREFERENCE,
+            bash.description,
+        );
+        const nested = project.session.codemode.catalog.list();
+        var has_wait = false;
+        for (nested) |tool| {
+            if (std.mem.eql(u8, tool.name, "wait")) has_wait = tool.listed;
+            if (std.mem.eql(u8, tool.name, "worker")) {
+                try testing.expect(std.mem.find(u8, tool.schema_json, "task_context") == null);
+            }
+        }
+        try testing.expectEqual(role == .worker, has_wait);
+    }
+}
+
+// reference: src/agent_core/codemode_preference_test.odin:16
+test "reference: settings file refreshes the prepared catalog for each role" {
+    const settings_files = @import("../settings/files.zig");
+    const settings_layers = @import("../settings/layers.zig");
+    const io = testing.io;
+    for ([_]description.Form{ .main, .supervisor, .worker }) |form| {
+        var project: ReferenceProject = undefined;
+        try project.init(.auto);
+        defer project.deinit();
+        try project.start();
+        defer project.session.deinit();
+        const arena = project.memory.allocator();
+        try project.session.agent_tools.describe(.{ .form = form, .tree_sitter = true });
+        const golden = if (form == .worker)
+            @embedFile("../codemode/testdata/description_oracle.txt")
+        else
+            @embedFile("../codemode/testdata/description_main.txt");
+        const project_lines = "\nShell to codemode in this project:\n" ++
+            "  zig build check -> check{}\n" ++
+            "  rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}";
+        const full = try std.mem.replaceOwned(u8, arena, golden, project_lines, "");
+        const first_newline = std.mem.findScalar(u8, full, '\n') orelse
+            return error.MissingPreferenceLine;
+        const expected_count = project.session.tools().schemas().len;
+        var stable: [2]?[]const u8 = @splat(null);
+        for ([_]bool{ true, false, true, false }) |enabled| {
+            const name = "preferences.json";
+            // The runner settings file has the settings as top-level keys.
+            const body = if (enabled) "{\"codemode_preferred\":true}" else "{\"codemode" ++
+                "_preferred\":false}";
+            try project.fixture.dir.writeFile(io, .{ .sub_path = name, .data = body });
+            const loaded = try settings_files.load(
+                arena,
+                io,
+                project.fixture.dir,
+                .{ .global = name },
+                .untrusted,
+            );
+            const preferred = try settings_layers.codemode_preferred(arena, &loaded.stack);
+            try testing.expectEqual(enabled, preferred);
+            project.session.set_preferred(preferred);
+            const system = try ReferenceSystem.read(&project);
+            try testing.expectEqual(0, std.mem.count(u8, system, description.PREFERENCE_HEAD));
+            const schemas = native_agent.schemas_for(project.session.tools().schemas(), .all);
+            try testing.expectEqual(expected_count, schemas.len);
+            const cm = try ledger_schema(schemas, "codemode");
+            try testing.expectEqualStrings(
+                if (enabled) full else full[first_newline + 1 ..],
+                cm.description,
+            );
+            try testing.expectEqualStrings(AgentTool.SCHEMA, cm.schema);
+            const delegates = std.mem.find(
+                u8,
+                cm.description,
+                "For isolated implementation, use start{}",
+            ) != null;
+            try testing.expectEqual(form != .worker, delegates);
+            for ([_][]const u8{ "/Users/", "/tmp/", "yw_" }) |machine| {
+                try testing.expect(std.mem.find(u8, cm.description, machine) == null);
+            }
+            const bash = try ledger_schema(schemas, "bash");
+            const bash_base = comptime model_tools.harness(.bash).description;
+            try testing.expectEqualStrings(if (enabled)
+                bash_base ++ " " ++ description.BASH_PREFERENCE
+            else
+                bash_base, bash.description);
+            for (schemas) |schema| {
+                const is_cm = std.mem.eql(u8, schema.name, "codemode");
+                const is_bash = std.mem.eql(u8, schema.name, "bash");
+                try testing.expectEqual(
+                    @intFromBool(enabled and is_cm),
+                    std.mem.count(u8, schema.description, description.PREFERENCE_HEAD),
+                );
+                try testing.expectEqual(
+                    @intFromBool(enabled and is_bash),
+                    std.mem.count(u8, schema.description, description.BASH_PREFERENCE),
+                );
+            }
+            const encoded = try std.json.Stringify.valueAlloc(arena, schemas, .{});
+            const slot = &stable[@intFromBool(enabled)];
+            if (slot.*) |previous| {
+                try testing.expectEqualStrings(previous, encoded);
+            } else slot.* = encoded;
+        }
+    }
+}
+
+// reference: src/agent_core/codemode_output_test.odin:63
+test "reference: real bash output text keeps its UTF-8 bytes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.start_with_outcome(.empty);
+    defer project.session.deinit();
+    const direct = project.session.tools().run(project.memory.allocator(), .{
+        .id = "t_direct_output",
+        .name = "bash",
+        .args_json = "{\"command\":\"printf 'native-é🎉'\"}",
+    }, &project.stop);
+    try testing.expect(!direct.is_error);
+    try testing.expect(std.mem.startsWith(u8, direct.text, "native-é🎉\n"));
+    try testing.expectEqual(1, std.mem.count(u8, direct.text, "native-é🎉"));
+    const nested = try project.run("t_nested_output", "local r=tools.bash({command=\"pr" ++
+        "intf 'native-é🎉'\"},{structured=true}); " ++
+        "assert(r.metadata.exit == 0); text(r.text)", false);
+    try testing.expect(!nested.is_error);
+    try testing.expectEqualStrings("native-é🎉", nested.text);
+}
+
+// reference: src/agent_core/project_notes_test.odin:13
+test "reference: project notes describe only their project and give hints once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var plain: ReferenceProject = undefined;
+    try plain.init_at(.auto, "without");
+    defer plain.deinit();
+    try plain.write("without/a.txt", "x\n");
+    try plain.start();
+    defer plain.session.deinit();
+    var with: ReferenceProject = undefined;
+    try with.init_at(.auto, "with");
+    defer with.deinit();
+    try with.write("with/.ymir/notes.json",
+        \\{"codemode": ["./run_tests.sh -> tests{}"], "hints": [
+        \\{"match": "E42", "hint": "run make cache first"},
+        \\{"match": "E7", "hint": "bash only", "tool": "bash"},
+        \\{"command": "./run_tests.sh", "hint": "use tests{}"}]}
+    );
+    try with.start();
+    defer with.session.deinit();
+    const arena = with.memory.allocator();
+    const root = with.harness.context.root;
+    const base = try description.build(arena, .{ .form = .main, .outcome = .empty });
+    try plain.session.agent_tools.describe(.{ .form = .main, .outcome = .empty });
+    try with.session.agent_tools.describe(.{
+        .form = .main,
+        .outcome = .empty,
+        .project_lines = try description.project_lines(arena, testing.io, root),
+    });
+    try testing.expectEqualStrings(
+        base,
+        (try ledger_schema(plain.session.tools().schemas(), "codemode")).description,
+    );
+    try testing.expectEqualStrings(try arena.print(
+        "{s}\nShell to codemode in this project:\n  ./run_tests.sh -> tests{{}}",
+        .{base},
+    ), (try ledger_schema(with.session.tools().schemas(), "codemode")).description);
+    try testing.expect(std.mem.find(u8, base, "Shell to codemode (bash stays") != null);
+    try testing.expect(std.mem.find(u8, base, "docs/codemode.md") == null);
+    const project_notes = @import("../harness/project_notes.zig");
+    const cases = [_]struct {
+        tool: []const u8,
+        args: []const u8 = "{}",
+        output: []const u8,
+        failed: bool = false,
+        want: []const u8 = "",
+    }{
+        .{ .tool = "bash", .output = "E42 E7", .failed = true, .want = "hint: run make " ++
+            "cache first\nhint: bash only" },
+        .{
+            .tool = "codemode",
+            .output = "[script error] E7 E42",
+            .failed = true,
+            .want = "hint: run make cache first",
+        },
+        .{ .tool = "bash", .output = "E42" },
+        .{
+            .tool = "bash",
+            .args = "{\"command\":\"./run_tests.sh a\"}",
+            .output = "ok",
+            .want = "hint: use tests{}",
+        },
+        .{ .tool = "bash", .args = "{\"command\":\"make\"}", .output = "ok" },
+        .{
+            .tool = "read",
+            .args = "{\"command\":\"./run_tests.sh\"}",
+            .output = "x",
+            .failed = true,
+        },
+    };
+    for (cases) |case| {
+        try testing.expectEqualStrings(case.want, try project_notes.hint(
+            arena,
+            testing.io,
+            root,
+            case.tool,
+            case.args,
+            case.output,
+            case.failed,
+            .{},
+        ));
+    }
+    try testing.expectEqualStrings("", try project_notes.hint(
+        arena,
+        testing.io,
+        plain.harness.context.root,
+        "bash",
+        "{}",
+        "E42",
+        true,
+        .{},
+    ));
+    const first = try with.run("t_notes_failure", "local ok = pcall(tools.bash, " ++
+        "{command='echo E42; exit 3'}); " ++
+        "text(ok and 'ran' or 'failed')", false);
+    try testing.expect(std.mem.find(u8, first.text, "failed") != null);
+    try testing.expectEqual(1, std.mem.count(u8, first.text, "hint: run make cache first"));
+    const second = try with.run("t_notes_command", "tools.bash{command='echo ./run_tests.sh'}; " ++
+        "tools.bash{command='echo ./run_tests.sh again'}; text('ran')", false);
+    try testing.expectEqual(1, std.mem.count(u8, second.text, "hint: use tests{}"));
+    const spill_command = try arena.print(
+        "./run_tests.sh > {s}/t.txt 2>&1",
+        .{with.harness.spill.dir},
+    );
+    const spill_args = try std.json.Stringify.valueAlloc(arena, .{ .command = spill_command }, .{});
+    var source: project_notes.Source = .{
+        .io = testing.io,
+        .root = root,
+        .options = .{ .spill_dir = with.harness.spill.dir },
+    };
+    const sources = source.sources();
+    try testing.expectEqualStrings("", try sources.vtable.project(sources.context, arena, .{
+        .name = "bash",
+        .args_json = spill_args,
+        .text = "ok",
+        .is_error = false,
+    }));
+}
+
 fn reference_tool_payload(options: description.Options) !usize {
     var project: ReferenceProject = undefined;
     try project.init(.auto);

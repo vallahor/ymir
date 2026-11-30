@@ -1060,7 +1060,11 @@ pub fn run(
     // lesson a failure matches (the project's lessons, when its project.db is open) and, with
     // coordination, the status changes of the agent's workers; a worker's focus note.
     var note_sources: NoteSources = .{
-        .project_hints = .{ .io = io, .root = if (loads.notes) launch else "" },
+        .project_hints = .{
+            .io = io,
+            .root = if (loads.notes) launch else "",
+            .options = .{ .spill_dir = session_tools.harness.spill.dir },
+        },
         .lesson_hints = .init(gpa, io, system_clock.clock(), if (coordinated)
             coordination.db
         else
@@ -1979,6 +1983,12 @@ fn model_of(
     // A provider plugin comes first: the registry let it win a built-in id only by override.
     if (plugin_provider_of(entries, provider)) |found|
         return plugin_model_of(arena, found, model, env);
+    // A custom URL comes before the built-in base of the same id (reference endpoint_of,
+    // src/agent_core/agent_core.odin:356). A disabled or absent subscription cannot fall
+    // through to a custom URL.
+    if (!is_subscription(provider)) {
+        if (try custom_model_of(arena, provider, model, env)) |custom| return custom;
+    }
     if (descriptor_module.find(provider)) |found| {
         const secret = if (found.key_env.len > 0) env.get(found.key_env) orelse "" else "";
         const window = for (descriptor_module.CATALOG) |listed| {
@@ -1987,9 +1997,17 @@ fn model_of(
         } else Native.WINDOW_DEFAULT;
         return .{ .descriptor = found.*, .model = model, .secret = secret, .window = window };
     }
-    // A disabled or absent subscription cannot fall through to a custom URL.
-    if (is_subscription(provider)) return null;
-    // A custom provider of the environment speaks the chat wire.
+    return null;
+}
+
+/// A custom provider of the environment (`YMIR_PROVIDER_<NAME>_URL`) speaks the chat wire.
+/// Null: no URL for `provider`.
+fn custom_model_of(
+    arena: std.mem.Allocator,
+    provider: []const u8,
+    model: []const u8,
+    env: *const std.process.Environ.Map,
+) error{OutOfMemory}!?ModelConfig {
     const url = env.get(try custom_var(arena, provider, "URL")) orelse return null;
     const key_env = try custom_var(arena, provider, "KEY");
     const secret = env.get(key_env) orelse "";
@@ -5903,6 +5921,62 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqual(descriptor_module.Auth.none, open.descriptor.auth);
     try testing.expectEqualStrings("", open.secret);
     try testing.expect(try model_of(arena, "gone/x", &env, &.{}) == null);
+}
+
+// no reference test: git grep -nE 'YMIR_PROVIDER_(OPENAI|ANTHROPIC)[A-Z_]*_URL' a0301b53d
+// finds none. The route: src/agent_core/agent_core.odin:356 endpoint_of takes the custom URL
+// and KEY of any provider before its built-in base.
+test "runner process: a built-in provider id with a custom URL calls that URL" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fake = @import("../providers/fake.zig");
+    const replies = [_]fake.Reply{.{ .script = .{ .text = "custom host" } }};
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    // No OPENAI_API_KEY: the built-in route has no key and sends no request to the real host.
+    try env.put("YMIR_PROVIDER_OPENAI_URL", provider.url(&url));
+    try env.put("YMIR_PROVIDER_OPENAI_KEY", "custom-key");
+    var system_clock: SystemClock = .init(io);
+    var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = "/p", .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    const agent = models.agent();
+    try agent.select_model("openai/m");
+    try testing.expectEqualStrings("openai", agent.stats().provider);
+    try agent.prompt(.{ .text = "hello" });
+    var ended = false;
+    for (0..60_000) |_| {
+        const output = agent.next() orelse break;
+        switch (output) {
+            .pending => try io.sleep(.fromMilliseconds(1), .awake),
+            .done => {
+                ended = true;
+                break;
+            },
+            .failure => |failed| {
+                std.debug.print("turn failed: {s}\n", .{failed.text});
+                return error.TurnFailed;
+            },
+            .ended => break,
+            else => {},
+        }
+    }
+    try testing.expect(ended);
+    try serving.await(io);
+    try testing.expectEqual(1, provider.bodies.items.len);
+    try testing.expectEqualStrings("Bearer custom-key", provider.routes.items[0].authorization);
+    try testing.expectEqualStrings("/v1/chat/completions", provider.routes.items[0].target);
 }
 
 const CatalogReceiver = struct {
@@ -9917,6 +9991,77 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
         "#1 from sup:s_1:\nstop|No unread messages. nil" ++
         comptime trace_tail(5, "  1,wait,ok,-\n  2,wait,ok,-\n  4,wait,failed,-\n" ++
             "  8,wait,ok,-\n  9,wait,ok,-"), output.text);
+}
+
+// reference: src/agent_core/workers_test.odin:559
+test "reference: typed worker wait respects inbox priority" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const cases = [_]struct {
+        kind: worker_db.MailKind,
+        priority: worker_db.MailPriority,
+        text: []const u8,
+        sleeping: bool = false,
+        wakes: bool,
+    }{
+        .{ .kind = .message, .priority = .normal, .text = "Plain running child.", .wakes = false },
+        .{ .kind = .message, .priority = .interrupt, .text = "Urgent action.", .wakes = true },
+        .{ .kind = .call, .priority = .interrupt, .text = "Decision.", .wakes = true },
+        .{
+            .kind = .call,
+            .priority = .interrupt,
+            .text = "Sleeping child needs help.",
+            .sleeping = true,
+            .wakes = true,
+        },
+    };
+    for (cases) |case| {
+        var rig: CoordinationRig = undefined;
+        try rig.init(.{ .id = "sup1", .agent = .worker });
+        defer rig.deinit();
+        const db = rig.coordination.db;
+        for ([_][]const u8{ "kid", "kid2" }) |id| {
+            const sleeping = case.sleeping and std.mem.eql(u8, id, "kid2");
+            try worker_db.run_put(db, testing.allocator, &.{
+                .id = id,
+                .parent = "sup1",
+                .state = if (sleeping) .sleeping else .running,
+            }, "sup1", null);
+        }
+        for ([_][]const u8{ "owner", "sibling" }) |sender| {
+            _ = try worker_db.mail_send(db, .{
+                .event_kind = .message,
+                .sender = sender,
+                .recipient = "sup1",
+                .text = "FYI alongside actionable mail.",
+            }, 1);
+        }
+        _ = try worker_db.mail_send(db, .{
+            .event_kind = case.kind,
+            .priority = case.priority,
+            .sender = "kid2",
+            .recipient = "sup1",
+            .text = case.text,
+            .call = case.kind == .call,
+        }, 2);
+        const output = try rig.run(
+            \\local w=wait_workers{ids={'kid','kid2'},seconds=1}
+            \\return json.encode({notice=w.notice,state=w.kid.state})
+        );
+        errdefer std.debug.print("Worker wait case {s}: {s}\n", .{ case.text, output.text });
+        try testing.expect(!output.failed);
+        try testing.expectEqual(case.wakes, std.mem.find(u8, output.text, "\"notice\":") != null);
+        // The reference checks `"outcome":"Timeout"` when the wait does not wake.
+        const state = if (case.wakes) "\"state\":\"running\"" else "\"state\":\"timeout\"";
+        try testing.expect(std.mem.find(u8, output.text, state) != null);
+    }
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "sup1", .agent = .worker });
+    defer rig.deinit();
+    const unknown = try rig.run("wait_workers{ids={'missing'},seconds=1}");
+    try testing.expect(unknown.failed);
+    try testing.expect(std.mem.find(u8, unknown.text, "no worker missing") != null);
+    try testing.expect(std.mem.find(u8, unknown.text, "came for you") == null);
 }
 
 // no reference test: git grep -n wait_mail a0301b53d -- '*_test.odin' finds no zero poll.

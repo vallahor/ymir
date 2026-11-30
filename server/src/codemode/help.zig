@@ -221,7 +221,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "show=\"REV:PATH\" (from?:integer): a file at a commit, 400 numbered lines " ++
         "(symbols=true: its outline). dir: another repo or worktree. blame={path, from?, " ++
         "to?} or {path, symbol}: git blame of at most 400 lines, one line per run of one " ++
-        "commit (\"uncommitted\" when not in HEAD)." },
+        "commit (\"uncommitted\" when not in HEAD). history={path, symbol, n?}: " ++
+        "trace a definition at HEAD (5 commits by default, at most 50). " ++
+        "The tree supplies the definition range for history and blame when available." },
     .{ "search", "search{query:string (q=, text=), in?:\"lessons\"|\"plans\"|\"reports\" or a list (all), " ++
         "limit?:integer (8; k=, n=)} -> {items={{source, path, line, title, snippet, " ++
         "score}}, fts, text}: BM25 ranked, title hits first; text is one line per hit plus " ++
@@ -247,7 +249,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "items}, hunks={total, shown, lines, items={path, head, text}}, symbols?={total, " ++
         "files={path, lang, more, items={name, kind, parent, first, last, signature, " ++
         "change}, hunks}}, text}. With blame: {blame={path, line, last, total, symbol, kind, " ++
-        "items={path, line, last, commit, author, date, subject}}, text}." },
+        "items={path, line, last, commit, author, date, subject}}, text}. With history: " ++
+        "{history={path, line, last, symbol, kind, items={hash, date, author, subject}}, text}." },
     .{ "re", "re.find(s, re, init?, flags?) -> start, end, captures... | nil; re.match -> " ++
         "captures | nil; re.gmatch(s, re, flags?) -> iterator; re.gsub(s, re, repl, n?, " ++
         "flags?) -> string, count (repl: string with %0-%9, table or function). Regex: \\d \\w " ++
@@ -529,12 +532,14 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         },
     } } },
     .{ "git", Arguments{ .variants = &.{
+        .{ .fields = &.{ "history", "dir" }, .required = &.{"history"} },
         .{
             .fields = &.{ "base", "rev", "range", "show", "from", "dir", "paths", "names", "hunks", "log", "files", "context", "blame", "audit", "symbols" },
             .required = &.{},
         },
     } } },
     .{ "git_data", Arguments{ .variants = &.{
+        .{ .fields = &.{ "history", "dir" }, .required = &.{"history"} },
         .{
             .fields = &.{ "base", "rev", "range", "show", "from", "dir", "paths", "names", "hunks", "log", "files", "context", "blame", "audit", "symbols" },
             .required = &.{},
@@ -741,7 +746,9 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "git_data",
         \\[
-        \\    {"mode":"data","optional":["branch","head","upstream","base","fork","ahead","behind","rev","message","status","log","diff","check","hunks","symbols","blame","audit","show"],"required":["text"],"shape":"table","when":"always"}
+        \\    {"mode":"data","optional":["branch","head","upstream","base","fork","ahead","behind",
+        \\    "rev","message","status","log","diff","check","hunks","symbols","blame","audit",
+        \\    "show","history"],"required":["text"],"shape":"table","when":"always"}
         \\]
     },
     .{
