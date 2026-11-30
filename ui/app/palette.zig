@@ -226,6 +226,8 @@ pub const Palette = struct {
     access_layer: ymui.layer.Layer = .page,
     /// The lists of the open session came.
     loaded: bool = false,
+    /// The model picker's card in the last frame: a press outside it closes the picker.
+    model_card: ymui.Id = .none,
     /// The host's state: the models level says why no list comes.
     host: HostStatus.State = .hidden,
     /// The skills are top rows (`skill:NAME`); false in the window, whose skills menu lists
@@ -1184,6 +1186,7 @@ pub const Palette = struct {
             },
         });
         defer ymui.layer_end(ctx);
+        palette.model_card = card;
         // A new chip box arrives after layout, for example after a model or window size change.
         if (ctx.box_of(card) == null) ctx.refresh(@src());
         try palette.draw_model_search(ctx, scale);

@@ -590,6 +590,78 @@ test "model picker: a host that serves no models says why instead of loading" {
     try testing.expectEqual(2, std.mem.count(u8, recorded, why));
 }
 
+/// The app at 1400x900 with no model chosen and the model picker opened from its chip.
+fn open_model_picker(screen: *Screen) !void {
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    errdefer screen.deinit();
+    screen.app.take_setting(.{ .key = "model", .value = .null });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expect(screen.app.palette.shown);
+    try testing.expect(screen.ctx.find_tag("palette") != null);
+}
+
+// reference: src/gui/app_header.odin:605 (menu_frame: a press outside the card and its chip
+// closes the menu)
+test "model picker: a press outside the card and the chip closes it" {
+    var screen: Screen = .{};
+    try open_model_picker(&screen);
+    defer screen.deinit();
+    try screen.t.click(.{ .x = 700, .y = 200 });
+    try screen.settle();
+    try testing.expect(!screen.app.palette.shown);
+    try testing.expect(screen.ctx.find_tag("palette") == null);
+}
+
+// reference: src/gui/app_header.odin:154 (draw_header_menu: Escape closes the menu)
+test "model picker: Escape closes it" {
+    var screen: Screen = .{};
+    try open_model_picker(&screen);
+    defer screen.deinit();
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!screen.app.palette.shown);
+    try testing.expect(screen.ctx.find_tag("palette") == null);
+}
+
+// reference: src/gui/app_header.odin:104 (header_action: its own chip again closes the menu)
+test "model picker: its chip again closes it" {
+    var screen: Screen = .{};
+    try open_model_picker(&screen);
+    defer screen.deinit();
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expect(!screen.app.palette.shown);
+    try testing.expect(screen.ctx.find_tag("palette") == null);
+}
+
+// reference: src/gui/app_header.odin:231-238 (draw_model_menu sizes the card from the models
+// of each frame, at most MODEL_ROWS rows of MODEL_ROW_H)
+test "model picker: models that come after it opens fill its list" {
+    var screen: Screen = .{};
+    try open_model_picker(&screen);
+    defer screen.deinit();
+    const app = &screen.app;
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Loading models") != null);
+    try app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "anthropic", .id = "claude-a", .name = "Model A" },
+        .{ .provider = "anthropic", .id = "claude-b", .name = "Model B" },
+        .{ .provider = "anthropic", .id = "claude-c", .name = "Model C" },
+        .{ .provider = "anthropic", .id = "claude-d", .name = "Model D" },
+        .{ .provider = "anthropic", .id = "claude-e", .name = "Model E" },
+        .{ .provider = "anthropic", .id = "claude-f", .name = "Model F" },
+    } }, &.{});
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    const list = try picker_box(&screen, "model_list");
+    // Six rows of 32 and one provider heading of 24.
+    try testing.expectEqual(6 * 32 + 24, list.height);
+    inline for (.{ "A", "B", "C", "D", "E", "F" }) |letter| {
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Model " ++ letter ++ "\"") != null);
+    }
+}
+
 fn picker_box(screen: *const Screen, tag: []const u8) !ymui.metrics.Rect {
     const id = screen.ctx.find_tag(tag) orelse return error.PickerTagMissing;
     return screen.ctx.box_of(id) orelse error.PickerBoxMissing;
