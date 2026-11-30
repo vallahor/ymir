@@ -73,44 +73,41 @@ rectangle 188,369 586x21.5 color=diff_add radius=none
 text 208,369 24x16 role=mono color=text "+x2"
 text 208,390.5 280x16 role=mono color=faint "\\ patch cut: 3 more lines not shown"
 text 208,412 200x16 role=mono color=faint "\\ 1 more change not shown"
-text 212,438.25 16x16 role=ui color=muted "✎" icon=square_pen
-text 236,438.25 48x16 role=ui color=muted "Edited"
-text 292,438.25 16x16 role=ui color=muted "▯" icon=file
-text 314,438.25 40x16 role=ui color=text "a.zig"
-text 728,438.25 16x16 role=mono color=success "+1"
-text 758,438.25 16x16 role=mono color=danger "-1"
-text 192,461.75 16x16 role=ui color=muted "✎" icon=square_pen
-text 216,461.75 48x16 role=ui color=muted "Edited"
-text 272,461.75 16x16 role=ui color=muted "▯" icon=file
-text 294,461.75 40x16 role=ui color=text "c.zig"
-text 728,461.75 16x16 role=mono color=success "+1"
-text 758,461.75 16x16 role=mono color=danger "-1"
-text 208,482.5 120x16 role=mono color=faint "@@ -3,3 +3,3 @@"
-text 208,504 24x16 role=mono color=text " fn" code=keyword
-text 232,504 16x16 role=mono color=text " f" code=function
-text 248,504 24x16 role=mono color=text "() "
-text 272,504 32x16 role=mono color=text "void" code=type
-text 304,504 16x16 role=mono color=text " {"
-rectangle 188,525.5 586x21.5 color=diff_remove radius=none
-text 208,525.5 40x16 role=mono color=text "-    "
-text 248,525.5 24x16 role=mono color=text "old" code=function
-text 272,525.5 24x16 role=mono color=text "();"
-rectangle 188,547 586x21.5 color=diff_add radius=none
-text 208,547 40x16 role=mono color=text "+    "
-text 248,547 24x16 role=mono color=text "new" code=function
-text 272,547 24x16 role=mono color=text "();"
-text 208,568.5 16x16 role=mono color=text " }"
-text 192,594.75 16x16 role=ui color=muted "‹" icon=chevron_left
-text 216,594.75 448x16 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
-text 759,594.75 16x16 role=ui color=muted "▾" icon=chevron_down
-text 192,618.25 16x16 role=ui color=muted "✎" icon=square_pen
-text 216,618.25 48x16 role=ui color=muted "Edited"
-text 272,618.25 16x16 role=ui color=muted "▯" icon=file
-text 294,618.25 40x16 role=ui color=text "d.zig"
-rectangle 188,639 586x21.5 color=diff_remove radius=none
-text 208,639 16x16 role=mono color=text "-x"
-rectangle 188,660.5 586x21.5 color=diff_add radius=none
-text 208,660.5 16x16 role=mono color=text "+y"
+text 208,436.25 16x16 role=ui color=faint "●" icon=circle_dot
+text 228,437.25 42x14 role=small color=muted "Edited"
+text 274,437.25 35x14 role=small color=faint_text "a.zig"
+text 192,459.75 16x16 role=ui color=muted "✎" icon=square_pen
+text 216,459.75 48x16 role=ui color=muted "Edited"
+text 272,459.75 16x16 role=ui color=muted "▯" icon=file
+text 294,459.75 40x16 role=ui color=text "c.zig"
+text 728,459.75 16x16 role=mono color=success "+1"
+text 758,459.75 16x16 role=mono color=danger "-1"
+text 208,480.5 120x16 role=mono color=faint "@@ -3,3 +3,3 @@"
+text 208,502 24x16 role=mono color=text " fn" code=keyword
+text 232,502 16x16 role=mono color=text " f" code=function
+text 248,502 24x16 role=mono color=text "() "
+text 272,502 32x16 role=mono color=text "void" code=type
+text 304,502 16x16 role=mono color=text " {"
+rectangle 188,523.5 586x21.5 color=diff_remove radius=none
+text 208,523.5 40x16 role=mono color=text "-    "
+text 248,523.5 24x16 role=mono color=text "old" code=function
+text 272,523.5 24x16 role=mono color=text "();"
+rectangle 188,545 586x21.5 color=diff_add radius=none
+text 208,545 40x16 role=mono color=text "+    "
+text 248,545 24x16 role=mono color=text "new" code=function
+text 272,545 24x16 role=mono color=text "();"
+text 208,566.5 16x16 role=mono color=text " }"
+text 192,592.75 16x16 role=ui color=muted "‹" icon=chevron_left
+text 216,592.75 448x16 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
+text 759,592.75 16x16 role=ui color=muted "▾" icon=chevron_down
+text 192,616.25 16x16 role=ui color=muted "✎" icon=square_pen
+text 216,616.25 48x16 role=ui color=muted "Edited"
+text 272,616.25 16x16 role=ui color=muted "▯" icon=file
+text 294,616.25 40x16 role=ui color=text "d.zig"
+rectangle 188,637 586x21.5 color=diff_remove radius=none
+text 208,637 16x16 role=mono color=text "-x"
+rectangle 188,658.5 586x21.5 color=diff_add radius=none
+text 208,658.5 16x16 role=mono color=text "+y"
 scissor_end 0,0 0x0
 composer_hill 465,752 32x18
 text 474,756 14x14 role=ui color=muted "⋯" icon=more tag=more_dots

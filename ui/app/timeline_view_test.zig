@@ -951,6 +951,113 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     try testing.expect(std.mem.find(u8, again, "\"+2 lines\"") != null);
 }
 
+/// A frame of a script `t` with `calls` nested read calls `r<n>` (path `f<n>.zig`).
+fn script_card_frame(calls: u32, output: []const u8) !MarkdownFrame {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    errdefer f.deinit();
+    const arena = f.arena.allocator();
+    var items: std.ArrayList(u8) = .empty;
+    try items.print(arena, "{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"local a = 1\\ntext(a)\"}}," ++
+        "\"output\":{f},\"x-ymir/call_id\":\"c1\"}}}}", .{std.json.fmt(output, .{})});
+    for (1..calls + 1) |n| {
+        try items.print(arena, ",{{\"id\":\"r{d}\",\"kind\":\"tool_call\"," ++
+            "\"status\":\"completed\",\"data\":{{\"tool\":\"read\"," ++
+            "\"args\":{{\"path\":\"f{d}.zig\"}},\"parent\":\"t\"," ++
+            "\"x-ymir/call_id\":\"c1/{d}\"}}}}", .{ n, n, n });
+    }
+    const json = try arena.print("{{\"snapshot_seq\":1," ++
+        "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+        "\"items\":[{s}]}}", .{items.items});
+    try f.load(json);
+    return f;
+}
+
+fn text_at(output: []const u8, text: []const u8) !usize {
+    return std.mem.find(u8, output, text) orelse error.TextNotShown;
+}
+
+// reference: src/gui/app_layout.odin:710-731 (a script's calls as dot rows: tool_dot, tool_label,
+// the title in faint text), app_tools.odin:705-731 and 886-915 (the output surface, Copy and
+// Show all; i18n.odin:862, 2331). The order and the two section titles are the user's
+// decisions in lessons 126 and 132: code, 'Executed calls (N)', 'Output', each collapsible.
+test "script card: code, then Executed calls (N) with a dot row per call, then Output" {
+    var f = try script_card_frame(2, "one done");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const open = try f.record();
+    const code = try text_at(open, "local a");
+    const calls = try text_at(open, "\"Executed calls (2)\"");
+    const first = try text_at(open, "\"f1.zig\"");
+    const second = try text_at(open, "\"f2.zig\"");
+    const title = try text_at(open, "\"Output\"");
+    const body = try text_at(open, "\"one done\"");
+    const copy = try text_at(open, "\"Copy\"");
+    try testing.expect(code < calls and calls < first and first < second);
+    try testing.expect(second < title and title < body and body < copy);
+    try testing.expectEqual(2, std.mem.count(u8, open, "icon=circle_dot"));
+    // A short output shows whole: no Show all.
+    try testing.expect(std.mem.find(u8, open, "\"Show all\"") == null);
+    try click(&f, try label_center(&try f.frame(), "Executed calls (2)"));
+    const calls_closed = try f.record();
+    try testing.expect(std.mem.find(u8, calls_closed, "\"f1.zig\"") == null);
+    _ = try text_at(calls_closed, "\"one done\"");
+    try click(&f, try label_center(&try f.frame(), "Output"));
+    const output_closed = try f.record();
+    try testing.expect(std.mem.find(u8, output_closed, "\"one done\"") == null);
+    _ = try text_at(output_closed, "\"Executed calls (2)\"");
+    try testing.expect(std.mem.find(u8, output_closed, "\"Copy\"") == null);
+}
+
+// reference: src/gui/app_layout.odin:710-716 (NESTED_SHOWN = 8, app_layout.odin:28; a closed row
+// lists its newest calls under "%d earlier calls", i18n.odin:824)
+test "script card: a closed script lists its newest 8 calls under the count of the others" {
+    var f = try script_card_frame(10, "x");
+    defer f.deinit();
+    f.lines = 40;
+    try open_group(&f);
+    const closed = try f.record();
+    _ = try text_at(closed, "\"2 earlier calls\"");
+    try testing.expect(std.mem.find(u8, closed, "\"f2.zig\"") == null);
+    _ = try text_at(closed, "\"f3.zig\"");
+    _ = try text_at(closed, "\"f10.zig\"");
+    try testing.expectEqual(8, std.mem.count(u8, closed, "icon=circle_dot"));
+    try testing.expect(std.mem.find(u8, closed, "Executed calls") == null);
+}
+
+// reference: src/gui/app_tools.odin:715-718 (taller than TOOL_OUT_MAX_H: Show all, then
+// Show less, i18n.odin:2328, 2331), 906-910 (Copy copies the output, then "Copied", i18n.odin:874)
+test "script card: a tall output shows its end, Show all shows the rest, Copy copies it" {
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(gpa);
+    for (1..41) |n| try lines.print(gpa, "{s}line {d}", .{ if (n == 1) "" else "\n", n });
+    var f = try script_card_frame(0, lines.items);
+    defer f.deinit();
+    // Room for the whole output.
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 1400 }, 1));
+    f.lines = 80;
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const short = try f.record();
+    try testing.expect(std.mem.find(u8, short, "\"Executed calls") == null);
+    _ = try text_at(short, "\"Output\"");
+    _ = try text_at(short, "\"line 25\"");
+    _ = try text_at(short, "\"line 40\"");
+    try testing.expect(std.mem.find(u8, short, "\"line 24\"") == null);
+    try testing.expect(std.mem.find(u8, short, "\"line 1\"") == null);
+    try click(&f, try label_center(&try f.frame(), "Show all"));
+    const full = try f.record();
+    _ = try text_at(full, "\"line 1\"");
+    _ = try text_at(full, "\"Show less\"");
+    try click(&f, try label_center(&try f.frame(), "Copy"));
+    // The test renderer keeps the start of a copy.
+    const kept = @min(lines.items.len, ymui.testing.clipboard_bytes_max);
+    try testing.expectEqualStrings(lines.items[0..kept], f.renderer.clipboard_text());
+    _ = try text_at(try f.record(), "\"Copied\"");
+}
+
 // reference: src/gui/app_queue.odin:554-570 (ghost_button takes the click: no row gets selected)
 test "markdown: a click on a Copy button copies and selects nothing" {
     var f = try MarkdownFrame.init("Intro paragraph.\n\n```sh\nls -la\n```\n\nLast paragraph.");
