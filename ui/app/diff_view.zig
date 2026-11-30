@@ -1411,7 +1411,11 @@ fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
                 compact_count(&add_buffer, file.add),
                 compact_count(&del_buffer, file.del),
             }) catch unreachable;
-            _ = try ymui.label(ctx, @src(), line, .{ .role = .mono, .color = .muted, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), line, .{
+                .role = .mono,
+                .color = .muted,
+                .wrap = .none,
+            });
         }
         ymui.row_end(ctx);
     }
