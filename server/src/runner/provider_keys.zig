@@ -85,6 +85,25 @@ pub const Keys = struct {
         keys.generation +%= 1;
     }
 
+    /// Writes `changes` to the env file in one write, under the env lock; a null or empty value
+    /// removes the name. The caller checks that each value fits on one line.
+    pub fn write(
+        keys: *Keys,
+        scratch: std.mem.Allocator,
+        changes: []const env_file.Change,
+    ) SetError!void {
+        std.debug.assert(changes.len <= env_file.CHANGES_MAX);
+        _ = try env_file.write(scratch, keys.io, keys.path, changes);
+        for (changes) |change| {
+            if (set_in(keys.shell, change.name)) continue;
+            const value = change.value orelse "";
+            if (value.len > 0) {
+                try keys.env.put(change.name, value);
+            } else _ = keys.env.swapRemove(change.name);
+        }
+        keys.generation +%= 1;
+    }
+
     /// Removes `names` from the env file in one write, under the env lock.
     pub fn remove(
         keys: *Keys,

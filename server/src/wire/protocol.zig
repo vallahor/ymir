@@ -1213,9 +1213,31 @@ pub const XProvidersResult = struct {
     env_file: []const u8,
     /// The ChatGPT sign-in.
     signin: XSignin = .{},
-    /// After `x-ymir/providers/key`: "Checked and saved", "Saved (this provider has nothing
-    /// ymir can check it with)" or "Key removed"; empty otherwise.
+    /// After `x-ymir/providers/key` or `x-ymir/providers/custom`: "Checked and saved", "Saved
+    /// (this provider has nothing ymir can check it with)" or "Key removed"; empty otherwise.
     message: []const u8 = "",
+    /// The custom OpenAI-compatible providers of ymir's env file, by name.
+    custom: []const XCustomProvider = &.{},
+};
+
+pub const XCustomProvider = struct {
+    /// The provider id of its models, in small letters.
+    name: []const u8,
+    /// The base URL, up to `/v1`.
+    url: []const u8,
+};
+
+pub const XProviderCustomParams = struct {
+    session: []const u8,
+    /// The custom provider; its variables are `YMIR_PROVIDER_<NAME>_URL`, `_KEY`, `_MODELS`.
+    name: []const u8,
+    url: []const u8 = "",
+    /// Empty for a local server.
+    key: []const u8 = "",
+    /// Model ids, comma separated.
+    models: []const u8 = "",
+    /// True removes the provider's variables.
+    remove: bool = false,
 };
 
 /// `sign_in` starts the browser sign-in, `cancel` stops its wait, `sign_out` removes the login.
@@ -1851,6 +1873,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/providers/list", SessionParams, XProvidersResult),
     types("x-ymir/providers/key", XProviderKeyParams, XProvidersResult),
     types("x-ymir/providers/signin", XProviderSigninParams, XProviderSigninResult),
+    types("x-ymir/providers/custom", XProviderCustomParams, XProvidersResult),
 };
 
 comptime {

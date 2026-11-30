@@ -1,6 +1,7 @@
-//! `x-ymir/providers/list` and `x-ymir/providers/key` with no session (`session` ""), for a
-//! project: Settings > Providers fills before a session opens. The call runs off the host
-//! loop: provider plugins load and the env file takes a lock. A sign-in needs a session.
+//! `x-ymir/providers/list`, `x-ymir/providers/key` and `x-ymir/providers/custom` with no
+//! session (`session` ""), for a project: Settings > Providers fills before a session opens.
+//! The call runs off the host loop: provider plugins load, the env file takes a lock and a
+//! check asks the provider. A sign-in needs a session.
 
 const std = @import("std");
 const host = @import("host.zig");
@@ -17,7 +18,7 @@ pub const Job = struct {
     method: host.methods.Index,
     options: process.ProjectModels,
     /// Null: the list only.
-    change: ?process.ProviderKeyChange,
+    change: ?process.ProviderChange,
     reply: ?Reply = null,
 };
 
@@ -45,7 +46,10 @@ pub fn submit(
                 ref,
                 id,
                 .invalid_params,
-                "invalid x-ymir/providers/key params",
+                switch (method) {
+                    .@"x-ymir/providers/custom" => "invalid x-ymir/providers/custom params",
+                    else => "invalid x-ymir/providers/key params",
+                },
             ),
         };
     };
@@ -83,18 +87,34 @@ fn change_of(
     arena: std.mem.Allocator,
     method: host.methods.Index,
     raw: []const u8,
-) ChangeError!?process.ProviderKeyChange {
+) ChangeError!?process.ProviderChange {
     switch (method) {
         .@"x-ymir/providers/list" => return null,
-        .@"x-ymir/providers/key" => {},
+        .@"x-ymir/providers/key" => {
+            const params = codec.decode(protocol.XProviderKeyParams, arena, raw, null) catch |err|
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.BadParams,
+                };
+            return .{ .key = .{ .provider = params.provider, .key = params.key } };
+        },
+        .@"x-ymir/providers/custom" => {
+            const Params = protocol.XProviderCustomParams;
+            const params = codec.decode(Params, arena, raw, null) catch |err|
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.BadParams,
+                };
+            return .{ .custom = .{
+                .name = params.name,
+                .url = params.url,
+                .key = params.key,
+                .models = params.models,
+                .remove = params.remove,
+            } };
+        },
         else => unreachable,
     }
-    const params = codec.decode(protocol.XProviderKeyParams, arena, raw, null) catch |err|
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.BadParams,
-        };
-    return .{ .provider = params.provider, .key = params.key };
 }
 
 fn run(context: *anyopaque) void {

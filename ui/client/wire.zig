@@ -134,6 +134,7 @@ pub const Method = enum {
     @"x-ymir/providers/list",
     @"x-ymir/providers/key",
     @"x-ymir/providers/signin",
+    @"x-ymir/providers/custom",
     @"workers/list",
     @"workers/cancel",
 };
@@ -655,6 +656,15 @@ pub const ProviderInfo = struct {
     key: KeySource = .none,
     /// It signs in in the browser (`x-ymir/providers/signin`).
     sign_in: bool = false,
+    /// The provider checks a key before it is saved ("Verify & save").
+    verify: bool = false,
+};
+
+/// A custom OpenAI-compatible provider of ymir's env file.
+pub const CustomProvider = struct {
+    name: []const u8,
+    /// The base URL, up to `/v1`.
+    url: []const u8 = "",
 };
 
 /// The state of the browser sign-in.
@@ -671,6 +681,9 @@ pub const ProvidersResult = struct {
     /// ymir's env file, where a key set here goes.
     env_file: []const u8 = "",
     signin: Signin = .{},
+    /// After a key or custom provider change: the outcome to show; empty otherwise.
+    message: []const u8 = "",
+    custom: []const CustomProvider = &.{},
 };
 
 pub const SigninAction = enum { sign_in, cancel, sign_out };
@@ -692,6 +705,21 @@ pub const ProviderKeyParams = struct {
     provider: []const u8,
     /// Null removes the key of ymir's env file.
     key: ?[]const u8 = null,
+    /// With no session, the project whose host answers.
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const ProviderCustomParams = struct {
+    session: []const u8,
+    name: []const u8,
+    url: []const u8 = "",
+    /// Empty for a local server.
+    key: []const u8 = "",
+    /// Model ids, comma separated.
+    models: []const u8 = "",
+    /// True removes the provider.
+    remove: bool = false,
     /// With no session, the project whose host answers.
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
@@ -840,6 +868,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/providers/list" => ProvidersListParams,
         .@"x-ymir/providers/key" => ProviderKeyParams,
         .@"x-ymir/providers/signin" => ProviderSigninParams,
+        .@"x-ymir/providers/custom" => ProviderCustomParams,
     };
 }
 
@@ -875,7 +904,10 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/plugin/command" => PluginCommandResult,
         .@"x-ymir/grammars/status" => GrammarsStatusResult,
         .@"x-ymir/grammars/install" => GrammarsInstallResult,
-        .@"x-ymir/providers/list", .@"x-ymir/providers/key" => ProvidersResult,
+        .@"x-ymir/providers/list",
+        .@"x-ymir/providers/key",
+        .@"x-ymir/providers/custom",
+        => ProvidersResult,
         .@"x-ymir/providers/signin" => ProviderSigninResult,
         .@"x-ymir/usage" => struct { value: Value },
     };

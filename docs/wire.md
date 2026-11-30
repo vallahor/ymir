@@ -150,6 +150,7 @@ later `initialize` replies.
 | `x-ymir/providers/list` | view | runner | `session` | `{providers, env_file}` |
 | `x-ymir/providers/key` | admin | runner | `session`, `provider`, `key` | `{providers, env_file}` |
 | `x-ymir/providers/signin` | admin | runner | `session`, `provider`, `action` | `{url, list}` |
+| `x-ymir/providers/custom` | admin | runner | `session`, `name`, `url`, `key`, `models`, `remove` | `{providers, env_file, message, custom}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/export` | view (file: drive) | runner | `session`, `target`, `path` (required for file) | `{text, more}` or `{path}` |
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
@@ -309,7 +310,17 @@ Notes on the served methods:
 - `x-ymir/providers/key` sets `key` of a built-in provider in ymir's env file (owner-only), or removes it when
   `key` is absent. A key is one line of printable ASCII with no space or quote (`invalid_params` at `key`); a
   provider with no `key_env` gets `invalid_params` at `provider`. A variable exported in the shell wins. The reply
-  is the new list; the next turn selects its model again.
+  is the new list; the next turn selects its model again. A provider with a check URL (`verify` true in the
+  list) gets one GET with the key first; a code that is not 2xx gets `invalid_params` at `key` with "The provider
+  refused it (CODE)" ("000": no answer) and the file does not change. The reply's `message` is "Checked and
+  saved", "Saved (this provider has nothing ymir can check it with)" or "Key removed". Test:
+  `server/src/runner/provider_check.zig` "provider check: a key is saved only after the provider takes it".
+- `x-ymir/providers/custom` saves a custom OpenAI-compatible provider: `YMIR_PROVIDER_<NAME>_URL`, `_KEY` and
+  `_MODELS` in ymir's env file, after `<url>/models` answers 2xx with the key as a bearer token (no header for an
+  empty key). A value with a control byte, a quote or a backslash gets "The provider refused it (?)". `remove`
+  true removes the three names ("Key removed"). The list's `custom` gives each `name` and `url`. Test:
+  `server/src/runner/provider_check.zig` "provider check: a custom provider is saved after its /models answers,
+  and removed".
 - `x-ymir/providers/signin` runs the ChatGPT sign-in (`provider` `openai-chatgpt`; another provider gets
   `invalid_params` at `provider`). `action` `sign_in` starts it: `url` is the page that the client opens in the
   browser, which answers to `http://127.0.0.1:1455/auth/callback` (OAuth with PKCE, at most 5 minutes). The tokens

@@ -23,6 +23,7 @@ const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const provider_keys = @import("provider_keys.zig");
+const provider_check = @import("provider_check.zig");
 const AccountUsage = @import("AccountUsage.zig");
 const ChatgptLogin = @import("chatgpt_login.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
@@ -2142,27 +2143,8 @@ fn worker_no_model_text(
         "pick a model";
 }
 
-/// The environment of a custom provider: `YMIR_PROVIDER_<NAME>_URL`, `_KEY` and `_MODELS` (a
-/// comma list). NAME is the provider id in capitals; a byte that is not a letter or a digit
-/// is `_`.
-const CUSTOM_PREFIX = "YMIR_PROVIDER_";
-
-fn custom_var(
-    arena: std.mem.Allocator,
-    provider: []const u8,
-    part: []const u8,
-) error{OutOfMemory}![]const u8 {
-    const name = try arena.alloc(u8, CUSTOM_PREFIX.len + provider.len + 1 + part.len);
-    @memcpy(name[0..CUSTOM_PREFIX.len], CUSTOM_PREFIX);
-    for (provider, name[CUSTOM_PREFIX.len..][0..provider.len]) |c, *out| out.* = switch (c) {
-        'a'...'z' => std.ascii.toUpper(c),
-        'A'...'Z', '0'...'9' => c,
-        else => '_',
-    };
-    name[CUSTOM_PREFIX.len + provider.len] = '_';
-    @memcpy(name[CUSTOM_PREFIX.len + provider.len + 1 ..], part);
-    return name;
-}
+const CUSTOM_PREFIX = provider_check.CUSTOM_PREFIX;
+const custom_var = provider_check.custom_var;
 
 /// The models that the custom providers of `env` list (`_MODELS`), sorted by provider and id.
 fn custom_models(
@@ -2256,14 +2238,21 @@ pub const ProviderKeyChange = struct {
     key: ?[]const u8 = null,
 };
 
-/// `x-ymir/providers/list` (`change` null) and `x-ymir/providers/key` before a session: the
-/// list that a runner gives, read without a session. No sign-in runs here, so the list has no
-/// sign-in state. Null: no state folder, so no env file for keys.
+/// A change of `x-ymir/providers/key` or `x-ymir/providers/custom` made with no session.
+pub const ProviderChange = union(enum) {
+    key: ProviderKeyChange,
+    custom: Runner.CustomChange,
+};
+
+/// `x-ymir/providers/list` (`change` null), `x-ymir/providers/key` and
+/// `x-ymir/providers/custom` before a session: the list that a runner gives, read without a
+/// session. No sign-in runs here, so the list has no sign-in state. Null: no state folder, so
+/// no env file for keys.
 pub fn project_providers(
     arena: std.mem.Allocator,
     io: std.Io,
     options: ProjectModels,
-    change: ?ProviderKeyChange,
+    change: ?ProviderChange,
 ) error{OutOfMemory}!?Runner.KeyOutcome {
     if (options.state.len == 0) return null;
     var env: std.process.Environ.Map = .init(arena);
@@ -2301,7 +2290,10 @@ pub fn project_providers(
         .transport = if (builtin.is_test) null else service_http.transport(),
     };
     const wanted = change orelse return .{ .list = try Runner.providers_of(arena, sources) };
-    return try Runner.provider_key_set(arena, sources, wanted.provider, wanted.key);
+    return switch (wanted) {
+        .key => |key| try Runner.provider_key_set(arena, sources, key.provider, key.key),
+        .custom => |custom| try Runner.provider_custom_set(arena, sources, custom),
+    };
 }
 
 fn model_info(

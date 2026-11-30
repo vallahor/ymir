@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const service = @import("../plugin/service.zig");
+const protocol = @import("../wire/protocol.zig");
+const provider_keys = @import("provider_keys.zig");
 
 pub const Transport = service.Transport;
 
@@ -119,9 +121,70 @@ pub fn check(
     return code;
 }
 
+/// The environment of a custom provider: `YMIR_PROVIDER_<NAME>_URL`, `_KEY` and `_MODELS` (a
+/// comma list). NAME is the provider id in capitals; a byte that is not a letter or a digit
+/// is `_`.
+pub const CUSTOM_PREFIX = "YMIR_PROVIDER_";
+
+pub fn custom_var(
+    arena: std.mem.Allocator,
+    provider: []const u8,
+    part: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const name = try arena.alloc(u8, CUSTOM_PREFIX.len + provider.len + 1 + part.len);
+    @memcpy(name[0..CUSTOM_PREFIX.len], CUSTOM_PREFIX);
+    for (provider, name[CUSTOM_PREFIX.len..][0..provider.len]) |c, *out| out.* = switch (c) {
+        'a'...'z' => std.ascii.toUpper(c),
+        'A'...'Z', '0'...'9' => c,
+        else => '_',
+    };
+    name[CUSTOM_PREFIX.len + provider.len] = '_';
+    @memcpy(name[CUSTOM_PREFIX.len + provider.len + 1 ..], part);
+    return name;
+}
+
+/// The custom providers of ymir's env file (`YMIR_PROVIDER_<NAME>_URL`), by name: the name in
+/// small letters and its base URL. A variable that the shell sets is not listed: the page
+/// cannot remove it.
+pub fn custom_of(
+    arena: std.mem.Allocator,
+    keys: *const provider_keys.Keys,
+) error{OutOfMemory}![]const protocol.XCustomProvider {
+    var list: std.ArrayList(protocol.XCustomProvider) = .empty;
+    var iterator = keys.env.iterator();
+    while (iterator.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (!std.mem.startsWith(u8, name, CUSTOM_PREFIX)) continue;
+        if (!std.mem.endsWith(u8, name, "_URL")) continue;
+        if (name.len <= CUSTOM_PREFIX.len + "_URL".len) continue;
+        if (keys.source(name) != .file) continue;
+        try list.append(arena, .{
+            .name = try std.ascii.allocLowerString(
+                arena,
+                name[CUSTOM_PREFIX.len .. name.len - "_URL".len],
+            ),
+            .url = entry.value_ptr.*,
+        });
+    }
+    std.mem.sort(protocol.XCustomProvider, list.items, {}, struct {
+        fn less(_: void, a: protocol.XCustomProvider, b: protocol.XCustomProvider) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.less);
+    return list.items;
+}
+
+/// A key, base URL or model list fits on one line of the env file: no control byte, quote or
+/// backslash.
+pub fn secret_ok(text: []const u8) bool {
+    for (text) |c| {
+        if (c < ' ' or c == '"' or c == '\\' or c == 0x7f) return false;
+    }
+    return true;
+}
+
 const testing = std.testing;
 const Runner = @import("runner.zig");
-const provider_keys = @import("provider_keys.zig");
 
 /// Records the one request of a check and gives back `status`.
 const FakeCheck = struct {
@@ -233,4 +296,101 @@ test "provider check: a key is saved only after the provider takes it" {
     const removed = try Runner.provider_key_set(arena, sources, "openai", null);
     try testing.expectEqualStrings("Key removed", removed.list.message);
     try testing.expectEqual(provider_keys.Source.none, keys.source("OPENAI_API_KEY"));
+}
+
+test "provider check: custom names map to variables; a secret is one line with no quote" {
+    // reference: src/agent/providers_test.odin:204, 210-215
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "YMIR_PROVIDER_MY_OLLAMA_URL",
+        try custom_var(arena, "my-ollama", "URL"),
+    );
+    try testing.expect(!secret_ok("a\"b") and !secret_ok("a\nb") and secret_ok("sk-ant-api03-xyz"));
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "env",
+        .data = "YMIR_PROVIDER_OLLAMA_URL=x\nOTHER=y\n",
+    });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ base, "env" });
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    var keys: provider_keys.Keys = try .init(gpa, io, &shell, path);
+    defer keys.deinit();
+    const names = try custom_of(arena, &keys);
+    try testing.expectEqual(1, names.len);
+    try testing.expectEqualStrings("ollama", names[0].name);
+    try testing.expectEqualStrings("x", names[0].url);
+}
+
+test "provider check: a custom provider is saved after its /models answers, and removed" {
+    // reference: src/gui/app_providers.odin:470-479, 836-862, 868-872
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ base, "env" });
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    var keys: provider_keys.Keys = try .init(gpa, io, &shell, path);
+    defer keys.deinit();
+    var fake: FakeCheck = .{ .status = 401 };
+    const sources: Runner.ProviderSources = .{
+        .keys = &keys,
+        .plugins = null,
+        .sign_in = false,
+        .transport = fake.transport(),
+    };
+    const ollama: Runner.CustomChange = .{
+        .name = " ollama ",
+        .url = " http://127.0.0.1:11434/v1/ ",
+        .key = "sk-fake",
+        .models = "qwen2.5-coder:7b, llama3.1",
+    };
+    const refused = try Runner.provider_custom_set(arena, sources, ollama);
+    try testing.expectEqualStrings("The provider refused it (401)", refused.refused.text);
+    try testing.expectEqualStrings("http://127.0.0.1:11434/v1/models", fake.url);
+    try testing.expectEqualStrings("Bearer sk-fake", fake.authorization);
+    try testing.expectEqual(provider_keys.Source.none, keys.source("YMIR_PROVIDER_OLLAMA_URL"));
+    fake.status = 200;
+    const saved = try Runner.provider_custom_set(arena, sources, ollama);
+    try testing.expectEqualStrings("Checked and saved", saved.list.message);
+    try testing.expectEqual(1, saved.list.custom.len);
+    try testing.expectEqualStrings("ollama", saved.list.custom[0].name);
+    try testing.expectEqualStrings("http://127.0.0.1:11434/v1", saved.list.custom[0].url);
+    var read_buffer: [512]u8 = undefined;
+    const written = try tmp.dir.readFile(io, "env", &read_buffer);
+    try testing.expectEqualStrings(@import("env_file.zig").HEADER ++
+        "YMIR_PROVIDER_OLLAMA_KEY=sk-fake\n" ++
+        "YMIR_PROVIDER_OLLAMA_MODELS=qwen2.5-coder:7b, llama3.1\n" ++
+        "YMIR_PROVIDER_OLLAMA_URL=http://127.0.0.1:11434/v1\n", written);
+    // A quote cannot go in the env file: refused before any request.
+    const sends = fake.sends;
+    var quoted = ollama;
+    quoted.key = "sk\"fake";
+    const bad = try Runner.provider_custom_set(arena, sources, quoted);
+    try testing.expectEqualStrings("The provider refused it (?)", bad.refused.text);
+    try testing.expectEqual(sends, fake.sends);
+    // A local server takes no key: no Authorization header, and the key leaves the file.
+    var local = ollama;
+    local.key = "";
+    _ = try Runner.provider_custom_set(arena, sources, local);
+    try testing.expectEqualStrings("", fake.authorization);
+    try testing.expectEqual(provider_keys.Source.none, keys.source("YMIR_PROVIDER_OLLAMA_KEY"));
+    const removed = try Runner.provider_custom_set(arena, sources, .{
+        .name = "ollama",
+        .remove = true,
+    });
+    try testing.expectEqualStrings("Key removed", removed.list.message);
+    try testing.expectEqual(0, removed.list.custom.len);
+    try testing.expectEqual(provider_keys.Source.none, keys.source("YMIR_PROVIDER_OLLAMA_URL"));
 }

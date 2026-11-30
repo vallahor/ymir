@@ -70,6 +70,7 @@ const symbols_module = @import("symbols.zig");
 const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
 const provider_check = @import("provider_check.zig");
+const env_file = @import("env_file.zig");
 const UsageSnapshot = @import("../providers/UsageSnapshot.zig");
 const UsageCache = @import("../providers/UsageCache.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
@@ -3735,6 +3736,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/providers/list" => runner.providers_list(arena, message),
         .@"x-ymir/providers/key" => runner.provider_key(arena, message),
         .@"x-ymir/providers/signin" => runner.provider_signin(arena, message),
+        .@"x-ymir/providers/custom" => runner.provider_custom(arena, message),
         else => runner.reply_unsupported(
             message.id,
             message.method,
@@ -7118,6 +7120,96 @@ pub fn provider_key_set(
     return .{ .list = list };
 }
 
+/// `x-ymir/providers/custom`: adds, changes or removes a custom OpenAI-compatible provider in
+/// ymir's env file. The reply is the new list.
+fn provider_custom(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XProviderCustomParams, arena, message) orelse
+        return;
+    const keys = runner.keys orelse
+        return runner.reply_unsupported(message.id, message.method, "no provider keys here");
+    const change: CustomChange = .{
+        .name = params.name,
+        .url = params.url,
+        .key = params.key,
+        .models = params.models,
+        .remove = params.remove,
+    };
+    switch (try provider_custom_set(arena, runner.provider_sources(keys), change)) {
+        .list => |list| try runner.reply(message.id, list),
+        .refused => |refused| try runner.reply_path(message.id, refused.path, refused.text),
+        .failed => |text| try runner.reply_kind(message.id, .internal, text),
+    }
+}
+
+/// A change of `x-ymir/providers/custom`.
+pub const CustomChange = struct {
+    name: []const u8,
+    url: []const u8 = "",
+    key: []const u8 = "",
+    models: []const u8 = "",
+    remove: bool = false,
+};
+
+/// The most bytes of a custom provider's name.
+const CUSTOM_NAME_BYTES_MAX = 64;
+
+/// Saves a custom provider once `<url>/models` answers with its key, or removes its variables
+/// (`remove`). The steps and texts of the reference's custom form (odin/ymir a0301b53d,
+/// src/gui/app_providers.odin:836-862, 470-479, 868-872).
+pub fn provider_custom_set(
+    arena: std.mem.Allocator,
+    sources: ProviderSources,
+    change: CustomChange,
+) error{OutOfMemory}!KeyOutcome {
+    const space = " \t\r\n";
+    const name = std.mem.trim(u8, change.name, space);
+    if (name.len == 0 or name.len > CUSTOM_NAME_BYTES_MAX) {
+        return .{ .refused = .{ .path = "name", .text = "a name of 1 to 64 bytes" } };
+    }
+    const names = [3][]const u8{
+        try provider_check.custom_var(arena, name, "URL"),
+        try provider_check.custom_var(arena, name, "KEY"),
+        try provider_check.custom_var(arena, name, "MODELS"),
+    };
+    var message: []const u8 = provider_check.REMOVED;
+    var values = [3]?[]const u8{ null, null, null };
+    if (!change.remove) {
+        const url = std.mem.trimEnd(u8, std.mem.trim(u8, change.url, space), "/");
+        if (url.len == 0) return .{ .refused = .{ .path = "url", .text = "a base URL" } };
+        const key = std.mem.trim(u8, change.key, space);
+        const models = std.mem.trim(u8, change.models, space);
+        const fits = url.len <= provider_keys.KEY_BYTES_MAX and
+            key.len <= provider_keys.KEY_BYTES_MAX and
+            models.len <= provider_keys.KEY_BYTES_MAX;
+        if (!fits or !provider_check.secret_ok(key) or !provider_check.secret_ok(url) or
+            !provider_check.secret_ok(models))
+        {
+            return .{ .refused = .{
+                .path = "key",
+                .text = try arena.print(provider_check.REFUSED, .{"?"}),
+            } };
+        }
+        const models_url = try std.mem.concat(arena, u8, &.{ url, "/models" });
+        const code = try provider_check.check(arena, sources.transport, models_url, key, .bearer);
+        if (!provider_check.passed(code)) return .{ .refused = .{
+            .path = "url",
+            .text = try arena.print(provider_check.REFUSED, .{&code}),
+        } };
+        values = .{ url, key, models };
+        message = provider_check.CHECKED;
+    }
+    var changes: [3]env_file.Change = undefined;
+    for (names, values, &changes) |variable, value, *out| {
+        out.* = .{ .name = variable, .value = value };
+    }
+    sources.keys.write(arena, &changes) catch |err| {
+        return .{ .failed = try key_error_text(arena, sources.keys, err) };
+    };
+    var list = try providers_of(arena, sources);
+    list.message = message;
+    return .{ .list = list };
+}
+
 fn provider_sources(runner: *Runner, keys: *provider_keys.Keys) ProviderSources {
     return .{
         .keys = keys,
@@ -7243,7 +7335,12 @@ pub fn providers_of(
             .message = status.message,
         };
     }
-    return .{ .providers = listed[0..count], .env_file = keys.path, .signin = signin };
+    return .{
+        .providers = listed[0..count],
+        .env_file = keys.path,
+        .signin = signin,
+        .custom = try provider_check.custom_of(arena, keys),
+    };
 }
 
 fn provider_setting(

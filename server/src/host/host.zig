@@ -1235,7 +1235,10 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                 return reply_error(h, ref, id, .not_found, "no such project");
             return model_catalog.submit(h, ref, id, project_index);
         },
-        .@"x-ymir/providers/list", .@"x-ymir/providers/key" => if (session.len == 0) {
+        .@"x-ymir/providers/list",
+        .@"x-ymir/providers/key",
+        .@"x-ymir/providers/custom",
+        => if (session.len == 0) {
             const project_index = project_settings.project_index(h, params, known) orelse
                 return reply_error(h, ref, id, .not_found, "no such project");
             const raw = members_module.find(list, "params").?.value;
