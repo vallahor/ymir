@@ -1212,6 +1212,92 @@ test "settings storage: the page note, Sessions and Pasted texts with Show and D
     try testing.expect(s.has("storage_show_sessions"));
 }
 
+// reference: src/gui/app_settings_nav.odin:464 (settings_keyboard), :490 (keycap); EN strings
+// src/i18n/i18n.odin:2422-2437 and the act_* rows it names.
+test "settings keyboard: every shortcut by group, keys in keycaps" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1600 }, 1);
+    s.app.settings_window.open_page(.keyboard);
+    try s.settle();
+    for ([_][]const u8{
+        "General",                          "Go to session",
+        "⌘K",
+        "Open folder…",
+        "⌘O",
+        "Settings",
+        "⌘,",
+        "Toggle left panel",
+        "⌘B",
+        "Toggle right panel",
+        "⌘D",
+        "Expand / restore the right panel",
+        "⇧Esc",
+        "Cycle chat width",
+        "⌘\\",
+        "Find in the chat",
+        "⌘F",
+        "Reload ymir",
+        "⌘R",
+        "Rebuild & reload",
+        "⌘⇧R",
+        "Sessions & tabs",                  "New session",
+        "⌘⇧N",
+        "Side chat (/btw)",
+        "⌘N",
+        "Reopen the last side chat",
+        "⌘⇧T",
+        "Close tab",
+        "⌘W",
+        "Jump to session 1–9",
+        "⌘1 … ⌘9",
+        "Previous session",
+        "⌘⇧[",
+        "Next session",
+        "⌘⇧]",
+        "Next / previous tab",
+        "⌃⇥  ⌃⇧⇥",
+        "Composer",                         "Send (queues while working)",
+        "↩",
+        "Steer while working",
+        "⌘↩",
+        "New line",
+        "⇧↩",
+        "Earlier prompts",
+        "↑  ↓",
+        "Dictate (hold to talk)",
+        "⌘⇧D",
+        "Close a menu, cancel an edit",     "Esc",
+    }) |text| {
+        errdefer std.debug.print("not shown: {s}\n", .{text});
+        try testing.expect(try s.shows_wrapped(text));
+    }
+    try testing.expect(s.has("settings_keycap"));
+    try testing.expect(!s.has("settings_empty"));
+}
+
+// reference: src/platform/keys_test.odin:7 (test_key_text): the keys off macOS.
+test "settings keyboard: key text off macOS" {
+    const keyboard = @import("settings_keyboard.zig");
+    var buffer: [keyboard.KEY_TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("Ctrl+Shift+N", keyboard.key_text_other(&buffer, "⌘⇧N"));
+    try testing.expectEqualStrings(
+        "Undo (Ctrl+Z)",
+        keyboard.key_text_other(&buffer, "Undo (⌘Z)"),
+    );
+    try testing.expectEqualStrings(
+        "Queue · Ctrl+click steers",
+        keyboard.key_text_other(&buffer, "Queue · ⌘ click steers"),
+    );
+    try testing.expectEqualStrings(
+        "Ctrl+Tab  Ctrl+Shift+Tab",
+        keyboard.key_text_other(&buffer, "⌃⇥  ⌃⇧⇥"),
+    );
+    try testing.expectEqualStrings("Ctrl+Enter", keyboard.key_text_other(&buffer, "⌘↩"));
+    try testing.expectEqualStrings("plain", keyboard.key_text_other(&buffer, "plain"));
+}
+
 // reference: src/gui/app_settings_nav.odin:33 (Set_Page order); :59 (set_page_head);
 // :68 (set_page_name, EN strings in src/i18n/i18n.odin). About is the last nav row.
 test "settings nav: page order, labels and group headings match the reference" {

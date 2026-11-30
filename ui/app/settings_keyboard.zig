@@ -1,0 +1,124 @@
+//! Settings → Keyboard: every shortcut, by group (read only).
+//! reference: src/gui/app_settings_nav.odin:464 (settings_keyboard), :490 (keycap); the EN
+//! strings of src/i18n/i18n.odin.
+const std = @import("std");
+const builtin = @import("builtin");
+const ymui = @import("ymui");
+const controls = @import("settings_controls.zig");
+
+const Context = ymui.Context;
+const Error = ymui.context.Error;
+
+pub const KEY_TEXT_BYTES_MAX = 64;
+
+const Shortcut = struct { label: []const u8, keys: []const u8 };
+const Group = struct { title: []const u8, keys: []const Shortcut };
+
+/// The send keys of the default Send with (Enter); the client has no Send with setting yet.
+const GROUPS = [_]Group{
+    .{ .title = "General", .keys = &.{
+        .{ .label = "Go to session", .keys = "⌘K" },
+        .{ .label = "Open folder…", .keys = "⌘O" },
+        .{ .label = "Settings", .keys = "⌘," },
+        .{ .label = "Toggle left panel", .keys = "⌘B" },
+        .{ .label = "Toggle right panel", .keys = "⌘D" },
+        .{ .label = "Expand / restore the right panel", .keys = "⇧Esc" },
+        .{ .label = "Cycle chat width", .keys = "⌘\\" },
+        .{ .label = "Find in the chat", .keys = "⌘F" },
+        .{ .label = "Reload ymir", .keys = "⌘R" },
+        .{ .label = "Rebuild & reload", .keys = "⌘⇧R" },
+    } },
+    .{ .title = "Sessions & tabs", .keys = &.{
+        .{ .label = "New session", .keys = "⌘⇧N" },
+        .{ .label = "Side chat (/btw)", .keys = "⌘N" },
+        .{ .label = "Reopen the last side chat", .keys = "⌘⇧T" },
+        .{ .label = "Close tab", .keys = "⌘W" },
+        .{ .label = "Jump to session 1–9", .keys = "⌘1 … ⌘9" },
+        .{ .label = "Previous session", .keys = "⌘⇧[" },
+        .{ .label = "Next session", .keys = "⌘⇧]" },
+        .{ .label = "Next / previous tab", .keys = "⌃⇥  ⌃⇧⇥" },
+    } },
+    .{ .title = "Composer", .keys = &.{
+        .{ .label = "Send (queues while working)", .keys = "↩" },
+        .{ .label = "Steer while working", .keys = "⌘↩" },
+        .{ .label = "New line", .keys = "⇧↩" },
+        .{ .label = "Earlier prompts", .keys = "↑  ↓" },
+        .{ .label = "Dictate (hold to talk)", .keys = "⌘⇧D" },
+        .{ .label = "Close a menu, cancel an edit", .keys = "Esc" },
+    } },
+};
+
+pub fn draw(ctx: *Context) Error!void {
+    for (GROUPS, 0..) |group, group_index| {
+        const section: u32 = @intCast(group_index);
+        try controls.section_header(ctx, @src(), group.title, .{ .key = .{ .number = section } });
+        for (group.keys, 0..) |shortcut, index| {
+            const key: ymui.id.Key = .{ .number = section * 100 + @as(u32, @intCast(index)) };
+            _ = try controls.settings_row_begin(ctx, @src(), .{
+                .key = key,
+                .title = shortcut.label,
+            });
+            defer controls.settings_row_end(ctx);
+            var buffer: [KEY_TEXT_BYTES_MAX]u8 = undefined;
+            try keycap(ctx, key, key_text(&buffer, shortcut.keys));
+        }
+    }
+}
+
+fn keycap(ctx: *Context, key: ymui.id.Key, keys: []const u8) Error!void {
+    const pixel = ctx.metrics.unit == .pixel;
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .key = key,
+        .tag = "settings_keycap",
+        .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.compact) } else .fit,
+        .padding_x = .sm,
+        .align_x = .center,
+        .align_y = .center,
+        .fill = .input,
+        .radius = .chip,
+        .border = .hairline,
+    });
+    defer ymui.row_end(ctx);
+    _ = try ymui.label(ctx, @src(), keys, .{ .key = key, .role = .mono, .wrap = .none });
+}
+
+/// A shortcut as this system writes it: macOS keeps the glyphs.
+pub fn key_text(buffer: *[KEY_TEXT_BYTES_MAX]u8, keys: []const u8) []const u8 {
+    if (builtin.os.tag == .macos) return keys;
+    return key_text_other(buffer, keys);
+}
+
+/// reference: src/platform/keys_other.odin:9 (key_text): a shortcut written the macOS way
+/// ("⌘⇧N", "⌃⇥", "⌘ click", "⌘↩") as Linux and Windows write it
+/// ("Ctrl+Shift+N", "Ctrl+Tab", "Ctrl+click", "Ctrl+Enter").
+/// Text longer than the buffer stays as it is.
+pub fn key_text_other(buffer: *[KEY_TEXT_BYTES_MAX]u8, keys: []const u8) []const u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    write_keys(&writer, keys) catch |err| switch (err) {
+        error.WriteFailed => return keys,
+    };
+    return writer.buffered();
+}
+
+fn write_keys(writer: *std.Io.Writer, keys: []const u8) std.Io.Writer.Error!void {
+    var at: usize = 0;
+    while (at < keys.len) {
+        const length = std.unicode.utf8ByteSequenceLength(keys[at]) catch 1;
+        const end = @min(at + length, keys.len);
+        const code: u21 = std.unicode.utf8Decode(keys[at..end]) catch keys[at];
+        const modifier = switch (code) {
+            '⌘', '⇧', '⌥', '⌃' => true,
+            else => false,
+        };
+        try writer.writeAll(switch (code) {
+            '⌘', '⌃' => "Ctrl+",
+            '⇧' => "Shift+",
+            '⌥' => "Alt+",
+            '↩' => "Enter",
+            '⇥' => "Tab",
+            else => keys[at..end],
+        });
+        // "⌘ click": the modifier's own space goes ("Ctrl+click").
+        at = if (modifier and end < keys.len and keys[end] == ' ') end + 1 else end;
+    }
+}
