@@ -27,8 +27,8 @@ text 1,8 1x1 role=ui color=muted "‹" icon=chevron_left
 text 3,8 56x1 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
 text 78,8 1x1 role=ui color=muted "▾" icon=chevron_down
 rectangle 1,9 78x1 color=selection radius=none
-text 1,9 1x1 role=ui color=muted "✓" icon=check
-text 3,9 6x1 role=ui color=muted "script"
+text 1,9 1x1 role=ui color=muted "⊸" icon=wrench
+text 3,9 6x1 role=ui color=muted "Script"
 rectangle 1,10 78x1 color=selection radius=none
 text 4,10 3x1 role=mono color=muted "two"
 scissor_end 0,0 0x0

@@ -748,7 +748,7 @@ test "timeline: pixel rhythm between messages, work rows and headings" {
         \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"Check both files"}},
         \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"Checking now."}},
         \\{"id":"r","kind":"tool_call","status":"completed","data":{"tool":"read","args":{"path":"a"}}},
-        \\{"id":"l","kind":"tool_call","status":"completed","data":{"tool":"list","args":{"path":"."}}},
+        \\{"id":"l","kind":"tool_call","status":"completed","data":{"tool":"ls","args":{"path":"."}}},
         \\{"id":"s","kind":"agent_message","status":"completed","data":{"text":"## Summary\n\nBoth exist.\n\n## Details"}}]}
     ;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -869,7 +869,10 @@ test "timeline: show work fold and script rows" {
     try testing.expect(std.mem.find(u8, t.recorded(), "src/main.zig") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Listed") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "icon=eye") != null);
-    try testing.expect(std.mem.find(u8, t.recorded(), "icon=terminal") != null);
+    // reference: src/gui/app_tools.odin:270-276, 422-434 (`ls -la` reads as ls: Search;
+    // codemode: Zap, app_tools.odin:154-155)
+    try testing.expect(std.mem.find(u8, t.recorded(), "icon=search") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "icon=zap") != null);
     try expect_golden("work_open_cells.txt", t.recorded());
     try t.click(click);
     _ = try t.settle(ctx, &app);

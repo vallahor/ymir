@@ -51,6 +51,7 @@ const markdown = @import("markdown.zig");
 const rich_block = @import("rich_block.zig");
 const rich_view = @import("rich_block_view.zig");
 const turn_card = @import("turn_card.zig");
+const tool_row = @import("tool_row.zig");
 
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
@@ -1556,7 +1557,7 @@ fn input_of(row: RowView) []const u8 {
         .tool => |tool| switch (tool.verb) {
             .codemode => if (tool.block_kind == .script) row.block else row.subject,
             .bash, .shell_list => row.subject,
-            .read, .edit, .write, .list, .other => "",
+            .read, .edit, .write, .ls, .other => "",
         },
         else => "",
     };
@@ -1568,7 +1569,7 @@ fn input_language(row: RowView) []const u8 {
         .tool => |tool| switch (tool.verb) {
             .codemode => "lua",
             .bash, .shell_list => "sh",
-            .read, .edit, .write, .list, .other => "",
+            .read, .edit, .write, .ls, .other => "",
         },
         else => "",
     };
@@ -3288,65 +3289,63 @@ fn draw_line(
         .tool => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
             const failed = row.state == .failed;
+            // reference: src/gui/app_tools.odin:249-276 (tool_icon_color, tool_row_icon)
             const icon: ymui.command.Icon = switch (row.detail) {
-                .tool => |tool| switch (tool.verb) {
-                    .read => .eye,
-                    .bash, .shell_list => .terminal,
-                    .list => .search,
-                    .edit, .write => .square_pen,
-                    .codemode => .terminal,
-                    .other => state_icon(row.state),
-                },
+                .tool => tool_row.tool_row_icon(row.title, row.subject),
                 .command => .terminal,
                 .file_change => .file_diff,
                 else => unreachable,
             };
-            const action = try work_icon(
-                ctx,
-                @src(),
-                icon,
-                if (row.state == .failed) .danger else .muted,
-            );
+            const icon_color: ColorToken = switch (row.state) {
+                .running => .accent,
+                .failed => .danger,
+                .pending, .completed => .muted,
+            };
+            const action = try work_icon(ctx, @src(), icon, icon_color);
             chevron_press(view, ctx, action, row.index);
             if (row.detail == .tool) {
                 const verb = row.detail.tool.verb;
                 const active = row.state == .running or row.state == .pending;
-                // A failed change says so: "Edited x" with an X reads as done.
-                const caption = if (failed) switch (verb) {
-                    .read => "Failed to read",
-                    .edit => "Failed to edit",
-                    .write => "Failed to write",
-                    else => null,
-                } else null;
-                const verb_caption = caption orelse switch (verb) {
-                    .read => if (active) "Reading" else "Read",
-                    .list, .shell_list => if (active) "Listing" else "Listed",
-                    .bash => if (active) "Running" else "Ran",
-                    .edit => if (active) "Editing" else "Edited",
-                    .write => if (active) "Writing" else "Wrote",
-                    .codemode => "Script",
-                    .other => clip(row.title),
-                };
+                // reference: src/gui/app_tools.odin:359-409 (tool_verb)
+                var verb_bytes: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
+                const verb_caption = tool_row.tool_verb(
+                    row.title,
+                    row.subject,
+                    row.state,
+                    &verb_bytes,
+                );
                 const step = if (active and ctx.metrics.unit == .pixel)
                     ymui.anim_step(ctx, @src())
                 else
                     null;
                 try shimmer_label(ctx, verb_caption, step);
-                const file = verb == .read or verb == .edit or verb == .write;
+                // A shell read shows its file as a read does (app_tools.odin:568-575).
+                const shell = if (verb == .bash or verb == .shell_list)
+                    tool_row.bash_kind(row.subject)
+                else
+                    tool_row.Bash{ .kind = .run };
+                const file = verb == .read or verb == .edit or verb == .write or
+                    shell.kind == .read;
                 const changed: ymir_client.diff.LineCounts = if (!failed and
                     (verb == .edit or verb == .write))
                     ymir_client.diff.patch_counts(row.patch)
                 else
                     .{ .add = 0, .del = 0 };
                 const has_counts = changed.add + changed.del > 0;
-                const subject = first_line(row.subject);
+                const subject = if (shell.kind == .read) shell.target else first_line(row.subject);
+                // reference: src/gui/app_tools.odin:542-549 ("exit N" of a failed command)
+                const exit = if ((verb == .bash or verb == .shell_list) and !active)
+                    tool_row.exit_code(row.body).code
+                else
+                    null;
+                const exit_shown = if (exit) |code| code > 0 else false;
                 // The title is the input's first line: a closed row counts the others.
                 const hidden = if (view.open.isSet(row.index))
                     0
                 else
                     std.mem.count(u8, input_of(row), "\n");
                 // The marks at the right: an X for a failed call, then the hidden lines.
-                const marks_right = hidden > 0 or failed or has_counts;
+                const marks_right = hidden > 0 or failed or has_counts or exit_shown;
                 if (subject.len > 0) {
                     // A file chip keeps its size: a spacer takes the room after it.
                     const grow = marks_right and !file;
@@ -3361,12 +3360,22 @@ fn draw_line(
                     });
                     if (file) try file_badge(ctx, @src(), subject);
                     _ = try ymui.label(ctx, @src(), clip(subject), .{
-                        .role = if (file or verb == .list) .ui else .mono,
+                        .role = if (file or verb == .ls) .ui else .mono,
                         .wrap = .none,
                     });
                     ymui.row_end(ctx);
                 }
                 if (marks_right and (subject.len == 0 or file)) try ymui.spacer(ctx, @src(), .none);
+                if (exit_shown) {
+                    var exit_bytes: [24]u8 = undefined;
+                    const code = std.mem.print(&exit_bytes, "exit {d}", .{exit.?}) catch
+                        unreachable;
+                    _ = try ymui.label(ctx, @src(), code, .{
+                        .role = .small,
+                        .color = .danger,
+                        .wrap = .none,
+                    });
+                }
                 if (failed) {
                     const x: ymui.command.Icon = .close;
                     _ = try ymui.label(ctx, @src(), x.glyph(), .{
@@ -3518,7 +3527,8 @@ fn draw_line(
                 .color = dot_color(row.state),
                 .wrap = .none,
             });
-            _ = try ymui.label(ctx, @src(), call_label(row), .{
+            var label_bytes: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
+            _ = try ymui.label(ctx, @src(), call_label(row, &label_bytes), .{
                 .role = .small,
                 .color = .muted,
                 .wrap = .none,
@@ -3641,7 +3651,7 @@ fn dot_color(state: timeline_file.State) ColorToken {
 }
 
 /// The verb of a script's call. reference: src/gui/app_tools.odin:194-232 (`tool_label`)
-fn call_label(row: RowView) []const u8 {
+fn call_label(row: RowView, buffer: *[tool_row.LABEL_BYTES_MAX]u8) []const u8 {
     const verb = switch (row.detail) {
         .tool => |tool| tool.verb,
         else => return clip(row.title),
@@ -3651,9 +3661,9 @@ fn call_label(row: RowView) []const u8 {
         .edit => "Edited",
         .write => "Wrote",
         .bash, .shell_list => "Ran",
-        .list => "List",
+        .ls => "Listed",
         .codemode => "Script",
-        .other => CALL_LABELS.get(row.title) orelse clip(row.title),
+        .other => CALL_LABELS.get(row.title) orelse tool_row.tool_label(row.title, buffer),
     };
 }
 
@@ -4283,15 +4293,6 @@ fn indent_and_space(depth: u8) []const u8 {
 
 fn first_line(text: []const u8) []const u8 {
     return text[0..first_line_len(text)];
-}
-
-fn state_icon(state: timeline_file.State) ymui.command.Icon {
-    return switch (state) {
-        .pending => .circle,
-        .running => .loader_circle,
-        .completed => .check,
-        .failed => .circle_x,
-    };
 }
 
 fn state_color(state: timeline_file.State) ColorToken {

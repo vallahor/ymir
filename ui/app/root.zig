@@ -36,6 +36,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("screens_test.zig");
     _ = @import("timeline_view_test.zig");
+    _ = @import("tool_row_test.zig");
     _ = @import("turn_card.zig");
     _ = @import("rich_block_test.zig");
     _ = @import("rich_block_view_test.zig");

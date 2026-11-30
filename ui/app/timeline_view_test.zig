@@ -592,7 +592,7 @@ test "markdown: copy the fence source and show a timed check for that fence" {
 }
 
 // reference: src/gui/app_tools.odin:458-462 and 249-257
-// (the tool's own icon in the danger color) and
+// (the tool's own icon in the danger color: codemode's is Zap, app_tools.odin:154-155) and
 // app_tools.odin:527-530 (an X in danger at the right of a failed row)
 test "tool card: a failed row keeps its tool icon in red and shows an X at the right" {
     var f = try MarkdownFrame.init_tool(
@@ -604,7 +604,7 @@ test "tool card: a failed row keeps its tool icon in red and shows an X at the r
     try open_group(&f);
     const closed = try f.record();
     try testing.expect(std.mem.find(u8, closed, "icon=circle_x") == null);
-    try testing.expect(std.mem.find(u8, closed, "color=danger \">\" icon=terminal") != null);
+    try testing.expect(std.mem.find(u8, closed, "color=danger \"ϟ\" icon=zap") != null);
     try testing.expect(std.mem.find(u8, closed, "color=danger \"×\" icon=close") != null);
     const result = try f.frame();
     const x = try label_box(&result, "×");
