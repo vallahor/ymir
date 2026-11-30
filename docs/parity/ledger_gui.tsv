@@ -1,0 +1,264 @@
+ref_file:line	ref_proc	what_it_does	i18n_keys	zig_where	status	lane	note
+src/gui/app_sidebar.odin:111	px	Scale logical dimensions to screen units	-	ui/app/sidebar.zig:116	done	G2	-
+src/gui/app_sidebar.odin:117	worker_icon	Choose the square and lifecycle color for a worker	-	ui/app/worker_tabs.zig:40; ui/app/sidebar.zig:963	done	G2	-
+src/gui/app_sidebar.odin:127	row_status	Combine live session state with unread state	-	ui/app/sidebar.zig:300	partial	G2	No separate waiting or failed status.
+src/gui/app_sidebar.odin:136	status_icon	Color the session pyramid by row status	-	ui/app/sidebar.zig:309; ui/app/sidebar.zig:815	partial	G2	Missing waiting and failed colors.
+src/gui/app_sidebar.odin:150	status_label	Name the non-idle session status	st_failed, st_running, st_unread, st_waiting	ui/app/sidebar.zig:815	partial	G2	Uses raw wire tags on ungrouped rows.
+src/gui/app_sidebar.odin:163	row_reason	Format why a session waits or failed	row_asked, row_awaiting, row_failed	-	missing	G2	-
+src/gui/app_sidebar.odin:179	urgency	Rank status for a folded header	-	ui/app/sidebar.zig:319	partial	G2	Waiting and failed are not separate ranks.
+src/gui/app_sidebar.odin:191	age_short	Show compact age from now through weeks	-	ui/app/sidebar.zig:1226	done	G2	-
+src/gui/app_sidebar.odin:202	elapsed_short	Show elapsed run time in minutes and hours	-	-	missing	G2	-
+src/gui/app_sidebar.odin:212	worker_who	Choose the worker name or agent fallback	-	ui/app/app.zig:298	partial	G2	Zig uses plan step or Unnamed worker rather than the agent name.
+src/gui/app_sidebar.odin:217	fmt_worker	Combine worker name and display title	-	ui/app/app.zig:298; ui/app/worker_tabs.zig:62	partial	G2	Zig chooses a single label.
+src/gui/app_sidebar.odin:223	title_prose	Extract readable prose from a prompt title	-	ui/app/app.zig:829	partial	G2	No matching context-token normalization found.
+src/gui/app_sidebar.odin:239	new_title	Derive a new session title from its first user text	new_session	ui/app/app.zig:796; ui/app/app.zig:818	partial	G2	Crumb fallback exists, not the sidebar fallback.
+src/gui/app_sidebar.odin:252	toggle_collapsed	Toggle the session's worker fold	-	ui/app/sidebar.zig:815	partial	G2	Indexed fold bit, not a stable session key.
+src/gui/app_sidebar.odin:262	set_folded	Save a project fold choice and redraw	-	ui/app/state.zig:593; ui/app/sidebar.zig:744	partial	G2	State helper exists; live sidebar toggles its own flag.
+src/gui/app_sidebar.odin:269	find_ref	Find the listed session by key	-	ui/app/app.zig:549; ui/app/sidebar_plan.zig:129	done	G2	-
+src/gui/app_sidebar.odin:275	mark_unread	Reset visit time so a session becomes unread	-	-	missing	G2	-
+src/gui/app_sidebar.odin:283	rename_start	Start a focused inline rename from the row title	-	-	missing	G2	-
+src/gui/app_sidebar.odin:293	rename_end	Leave inline rename and clear its buffer	-	-	missing	G2	-
+src/gui/app_sidebar.odin:301	session_rename	Save a nonempty name through the live agent or local state	ymir_unreachable	-	missing	G2	Incoming title updates are not a rename action.
+src/gui/app_sidebar.odin:329	row_title	Resolve the sidebar title and fallbacks	empty_session	ui/app/sidebar.zig:815; ui/app/app.zig:485	partial	G2	No local rename precedence or empty/current prompt fallback in row.
+src/gui/app_sidebar.odin:342	add_item	Append a typed sidebar item with a scaled height	-	ui/app/sidebar.zig:241; ui/app/sidebar.zig:604	done	G2	-
+src/gui/app_sidebar.odin:350	add_session	Add a numbered session row and its attached rows	-	ui/app/sidebar.zig:342; ui/app/sidebar.zig:424	partial	G2	No side conversations or shortcut numbers.
+src/gui/app_sidebar.odin:367	worker_card_row	Give a worker row two text lines	-	ui/app/sidebar.zig:604	done	G2	-
+src/gui/app_sidebar.odin:380	side_workers	Choose and order workers below a session	-	ui/app/sidebar.zig:424; ui/app/app.zig:335	partial	G2	No review tree, provider depth or reference selection ordering.
+src/gui/app_sidebar.odin:410	nest_reviews	Cache and nest review and spawn edges with cycle-safe flattening	-	-	missing	G2	-
+src/gui/app_sidebar.odin:510	worker_depth	Derive provider subagent depth from the session path	-	-	missing	G2	-
+src/gui/app_sidebar.odin:516	hidden_status	Keep the strongest status among noncurrent unpinned rows	-	ui/app/sidebar.zig:342	partial	G2	Status ranks and filter population differ.
+src/gui/app_sidebar.odin:524	side_lines	Assemble pinned, project and No Project sections	-	ui/app/sidebar.zig:342; ui/app/sidebar_plan.zig:152	partial	G2	Pure planner has loose rows; rendered plan does not use it.
+src/gui/app_sidebar.odin:560	card_end	Mark the bottom of a project card and reserve its padding	-	ui/app/sidebar.zig:342; ui/app/sidebar.zig:711	done	G2	-
+src/gui/app_sidebar.odin:575	side_text	Draw a fitted sidebar label	-	ui/app/sidebar.zig:1190; ui/app/sidebar.zig:815	done	G2	-
+src/gui/app_sidebar.odin:577	side_text.<callback>	Draw the ellipsized row label	-	ui/app/sidebar.zig:1190	done	G2	Anonymous procedure in side_text.
+src/gui/app_sidebar.odin:584	side_icon	Draw a centered sidebar icon tile	-	ui/app/sidebar.zig:1150	partial	G2	No broom or per-font branches here.
+src/gui/app_sidebar.odin:590	side_icon.<callback>	Draw the broom in its custom painter	-	-	missing	G2	Anonymous procedure in side_icon.
+src/gui/app_sidebar.odin:599	worker_arrow_icon	Draw the optically centered nesting arrow	-	-	missing	G2	-
+src/gui/app_sidebar.odin:600	worker_arrow_icon.<callback>	Align the nesting arrow to its ink center	-	-	missing	G2	Anonymous procedure in worker_arrow_icon.
+src/gui/app_sidebar.odin:616	worker_square_icon	Draw a centered square worker badge	-	ui/app/sidebar.zig:963; ui/app/sidebar.zig:1150	done	G2	-
+src/gui/app_sidebar.odin:619	worker_square_icon.<callback>	Correct the square glyph optical center	-	ui/app/sidebar.zig:1150	partial	G2	Anonymous procedure in worker_square_icon.
+src/gui/app_sidebar.odin:629	side_dot	Draw the folded project's colored status dot	-	ui/app/sidebar.zig:744	done	G2	-
+src/gui/app_sidebar.odin:643	side_name	Fit a project title and show full text on hover	-	ui/app/sidebar.zig:744; ui/app/sidebar.zig:1190	partial	G2	Not all reference name affordances on live path.
+src/gui/app_sidebar.odin:644	side_name.<callback>	Draw the measured project name and secondary text	-	ui/app/sidebar.zig:744	partial	G2	Anonymous procedure in side_name.
+src/gui/app_sidebar.odin:661	drop_line	Mark the active drop target with a top border	-	-	missing	G2	-
+src/gui/app_sidebar.odin:671	side_drag	Drag project cards to reorder and render the drop position	-	-	missing	G2	State move helper is not wired to sidebar drag.
+src/gui/app_sidebar.odin:712	row_bg	Prefer selected fill to hover fill	-	ui/app/sidebar.zig:815; ui/app/sidebar.zig:963	done	G2	Inlined in row renderers.
+src/gui/app_sidebar.odin:717	draw_session	Draw and open a session row with status, fold and trailing controls	pin_session, unpin_session	ui/app/sidebar.zig:815	partial	G2	No inline rename, reason line, hover pin or shortcut swap.
+src/gui/app_sidebar.odin:797	side_rename_field	Edit an inline name with save and cancel keys	-	-	missing	G2	-
+src/gui/app_sidebar.odin:798	side_rename_field.<callback>	Handle focus and submit or cancel inline rename	-	-	missing	G2	Anonymous procedure in side_rename_field.
+src/gui/app_sidebar.odin:828	draw_worker	Draw and open a worker row with title and lifecycle detail	-	ui/app/sidebar.zig:963	partial	G2	No hierarchy arrow, target menu, attention or rich detail.
+src/gui/app_sidebar.odin:882	side_target_button	Draw the Oracle row's hover actions button	-	-	missing	G2	-
+src/gui/app_sidebar.odin:889	side_target_row	Open the target menu without activating its row	target_actions	-	missing	G2	-
+src/gui/app_sidebar.odin:909	draw_btw	Draw and open a Btw or Oracle child conversation	tab_btw	-	missing	G2	-
+src/gui/app_sidebar.odin:965	draw_project	Draw a foldable project header with status and actions	new_session_tip, pin, unpin	ui/app/sidebar.zig:744	partial	G2	No project context menu or drag insertion.
+src/gui/app_sidebar.odin:1012	draw_loose	Draw the separate No Project section header	no_project	-	missing	G2	Grouping exists in the pure planner, not this widget.
+src/gui/app_sidebar.odin:1035	draw_more	Expand or collapse the project's visible session count	show_less, show_n_more	ui/app/sidebar.zig:1068	done	G2	-
+src/gui/app_sidebar.odin:1053	draw_more.link	Draw a hoverable More or Less link	-	ui/app/sidebar.zig:1100	done	G2	Local to draw_more in Odin.
+src/gui/app_sidebar.odin:1071	draw_search	Draw search, filter, folder and new-session controls	-	ui/app/sidebar.zig:521	partial	G2	Reference busy reason and retained layout differ.
+src/gui/app_sidebar.odin:1083	search_build	Lay out and build the sidebar header controls	new_session_tip, open_folder_tip, search_label, side_active_only, side_show_all	ui/app/sidebar.zig:521	partial	G2	Separate retained builder is folded into Zig draw.
+src/gui/app_sidebar.odin:1114	draw_foot	Draw the settings button in the sidebar footer	settings	ui/app/sidebar.zig:589	done	G2	-
+src/gui/app_sidebar.odin:1134	sidebar_layout	Lay out a virtualized sidebar with search, cards and footer	-	ui/app/sidebar.zig:484; ui/app/sidebar.zig:672	partial	G2	Different row inventory and drag handling.
+src/gui/app_sidebar.odin:1213	side_card_color	Choose project card background from the theme	-	ui/app/sidebar.zig:711	partial	G2	Theme panel fill exists; no surface/hover fallback mix.
+src/gui/app_sidebar.odin:1220	side_item	Dispatch each sidebar line to its renderer	pinned	ui/app/sidebar.zig:711	partial	G2	No loose section, Oracle or Btw row.
+src/gui/app_sidebar.odin:1242	sidebar_post	Draw the hovered Worker or Oracle card above other columns	-	-	missing	G2	Simple transcript tooltip is not the overlay card.
+src/gui/app_sidebar.odin:1257	worker_card	Build and draw a hover card for a valid worker	-	-	missing	G2	-
+src/gui/app_sidebar_card.odin:20	worker_card_view	Build hover facts from worker identity, usage, objective and current state	wk_awaiting_you, wtip_ago, wtip_cleanup, wtip_click, wtip_click_cleanup, wtip_failed, wtip_no_activity, wtip_no_description, wtip_now, wtip_result	-	missing	G2	-
+src/gui/app_sidebar_card.odin:57	oracle_card_view	Build an Oracle card from its own session status and usage	wk_role_oracle, wst_ctx, wst_in, wst_out, wst_tokens, wtip_conversation, wtip_failed, wtip_no_activity, wtip_no_description, wtip_now, wtip_unnamed_conversation	-	missing	G2	-
+src/gui/app_sidebar_card.odin:96	side_card_inline	Normalize control characters in a bounded card string	-	-	missing	G2	-
+src/gui/app_sidebar_card.odin:116	side_card_line	Ellipsize a card line and signal truncated wrapping	-	ui/app/sidebar.zig:1190	partial	G2	Generic fit does not force ellipsis on a wrapped last line.
+src/gui/app_sidebar_card.odin:123	side_card_center	Fit and center a line of hover card text	-	-	missing	G2	-
+src/gui/app_sidebar_card.odin:134	side_card_stats	Pack usage parts into lines without splitting counts from units	-	-	missing	G2	-
+src/gui/app_sidebar_card.odin:152	side_card	Render a bounded hover card beside the row without covering it	wtip_description	-	missing	G2	-
+src/gui/app_sidebar_detail.odin:13	worker_detail_progress	Return display text for an available worker plan	-	-	missing	G2	-
+src/gui/app_sidebar_detail.odin:18	worker_plan_done	Require complete plan and clean review state before reporting done	-	-	missing	G2	-
+src/gui/app_sidebar_detail.odin:33	worker_shared_counts	Mark shared patch totals in the first present count	diff_shared_count	-	missing	G2	-
+src/gui/app_sidebar_detail.odin:40	worker_detail	Show lifecycle, plan hover and verified patch counts	wbar_status, wk_awaiting_you, wk_cleanup_pending, wk_paused, wk_queued, wk_waiting	ui/app/sidebar.zig:963	partial	G2	Draws a status caption only; no counts or planner hover.
+src/gui/app_sidebar_detail.odin:67	worker_detail.<callback>	Fit status around patch totals and show detailed tooltips	wk_waiting, worker_count_tip, worker_unavailable	ui/app/sidebar.zig:963	partial	G2	Anonymous procedure in worker_detail.
+src/gui/app_sidebar_actions.odin:19	side_target_clear	Release the menu's owned target identity	-	-	missing	G2	-
+src/gui/app_sidebar_actions.odin:25	side_target_resolve	Resolve stable owner and target IDs against live rows	-	-	missing	G2	-
+src/gui/app_sidebar_actions.odin:42	ctxm_open_target	Replace the row tooltip with a target context menu	-	-	missing	G2	-
+src/gui/app_sidebar_actions.odin:50	side_target_draft_reason	Explain why the owning Main draft cannot be edited	target_draft_busy, target_open_main	-	missing	G2	-
+src/gui/app_sidebar_actions.odin:58	side_target_ask_reason	Explain why a target cannot receive a draft message	target_no_message, target_oracle_no_message	-	missing	G2	-
+src/gui/app_sidebar_actions.odin:65	side_target_reference	Format a typed or human-readable target reference	-	-	missing	G2	-
+src/gui/app_sidebar_actions.odin:74	side_target_pick	Copy the ID or insert a cite or message draft into Main	target_message_template	-	missing	G2	-
+src/gui/app_sidebar_actions.odin:95	side_target_tip	Explain target menu actions and disabled reasons	target_ask_tip, target_cite_tip, target_copy_tip	-	missing	G2	-
+src/gui/app_ctxmenu.odin:44	ctxm_tip	Give context actions descriptive tooltips	fm_attach_tip, fm_clear_tip, fm_dictate_tip, fm_mention_tip, hide_project_tip, tip_clone_session, tip_close_session, tip_continue_in, tip_copy_project_path, tip_copy_session_id, tip_dismiss_workers, tip_end_session, tip_export_session, tip_hide_session, tip_mark_unread, tip_new_session_here, tip_pin_project, tip_pin_session, tip_rebuild, tip_rename_session, tip_reveal_session, tip_show_hidden, tip_stop_turn, tip_trash_session, tip_wcu_menu	ui/app/sidebar.zig:1018; ui/app/field_menu.zig:87	partial	G2	Zig has individual hints, not the reference menu's action coverage.
+src/gui/app_ctxmenu.odin:76	ctxm_close	Close the active context menu and clear its target	-	ui/app/app.zig:2312; ui/app/field_menu.zig:46	partial	G2	Separate launchers carry different target state.
+src/gui/app_ctxmenu.odin:93	ctxm_destroy	Dispose of context menu state	-	ui/app/app.zig:266; ui/app/app.zig:2312	partial	G2	No shared owned menu targets to release.
+src/gui/app_ctxmenu.odin:97	ctxm_open	Open a session or project context menu and check its writer lock	-	ui/app/sidebar.zig:1018	partial	G2	Session-only; no held writer check.
+src/gui/app_ctxmenu.odin:104	ctxm_open_commit	Open the selected commit's context menu	-	-	missing	G2	-
+src/gui/app_ctxmenu.odin:110	ctxm_open_img	Open an image chip's context menu	-	ui/app/ImagePreview.zig:25	done	G2	-
+src/gui/app_ctxmenu.odin:117	ctxm_open_sel	Open a context menu on selected timeline or diff text	-	ui/app/timeline_selection.zig:134	partial	G2	Selection input exists; no matching right-click Copy/Cite menu found.
+src/gui/app_ctxmenu.odin:123	draw_ctx_menu	Render, navigate and dispatch target-specific context actions	act_new_session, cite, cite_too_long, clone_session, close_session, cm_cherry, cm_copy_hash, cm_copy_subject, continue_in, copy_btn, copy_path, copy_session_id, diff_sel_add, dismiss_workers, end_session, export_session, export_session_failed, files_copy_rel, files_open, hide_open_project, hide_project, hide_session, hide_session_open, img_hide, img_open_panel, img_show, mark_unread, pin_project, pin_session, plan_exported, rebuild_item, rename_session, reveal_finder, show_hidden_sessions, stop_turn, target_ask, target_cite, target_copy_id, target_copy_session, target_model, target_resume, trash_session, unpin_project, unpin_session, wcu_menu, wcu_menu_one	ui/app/sidebar.zig:1018; ui/app/field_menu.zig:87; ui/app/ImagePreview.zig:48	partial	G2	Split menus cover a subset of the actions and disabled hints.
+src/gui/app_ctxmenu.odin:141	draw_ctx_menu.item	Add a labeled action to the menu	-	ui/app/sidebar.zig:1018	done	G2	Local to draw_ctx_menu; Zig emits list items directly.
+src/gui/app_end_session.odin:30	end_close	Clear the End session confirmation	-	-	missing	G2	-
+src/gui/app_end_session.odin:37	end_ask	Open confirmation with a reason and optional trash action	-	-	missing	G2	-
+src/gui/app_end_session.odin:44	end_why_open	Explain whether the open session is waiting, running or simply open	end_why_answer, end_why_open, end_why_turn	-	missing	G2	-
+src/gui/app_end_session.odin:54	turn_runs	Check if a specific open session runs a turn	-	ui/app/app.zig:962; ui/app/sidebar.zig:300	partial	G2	Current guard and summary status are separate.
+src/gui/app_end_session.odin:59	stop_turn	Interrupt a turn in the current or another open session	-	ui/app/link.zig:627	partial	G2	Current only; no background row action.
+src/gui/app_end_session.odin:75	session_file_id	Translate a legacy transcript path to a host session ID	-	-	out	G2	Zig takes host IDs directly; legacy path format is outside its wire UI.
+src/gui/app_end_session.odin:85	end_request	Close an idle runner or ask before ending a busy or open session	end_held_outside, toast_session_ended, trash_in_use	-	missing	G2	-
+src/gui/app_end_session.odin:108	end_session	Close the view and force-end the runner or trash the session	end_still_open, toast_session_ended, trash_in_use	-	missing	G2	-
+src/gui/app_end_session.odin:139	end_lock	Acquire a writer lock or coordinate runner termination before trash	end_held_outside, trash_in_use	-	missing	G2	-
+src/gui/app_end_session.odin:159	end_lock_wait	Retry the writer lock only after a holder was ended	-	-	missing	G2	-
+src/gui/app_end_session.odin:169	draw_end	Show a focus-trapped confirmation with Cancel as default	cancel, end_btn, end_note, end_title, end_trash_title, end_why, trash_session	-	missing	G2	-
+src/gui/app_end_session.odin:212	draw_end.button	Place the confirmation buttons from right to left	-	-	missing	G2	Local to draw_end; no End session confirmation caller.
+src/gui/app_sessions.odin:106	ymir_session_new	Allocate and initialize a resident session	-	ui/app/app.zig:616; ui/app/app.zig:725	partial	G2	Zig creates a host keyed view and queue instead of a child client.
+src/gui/app_sessions.odin:116	ymir_session_free	Release session resources after stopping its client	-	ui/app/session_views.zig:30; ui/app/app.zig:676	partial	G2	Zig releases local views, not the per-session process and Oracle resources.
+src/gui/app_sessions.odin:175	ymir_sessions_destroy	Tear down all open and closing sessions	-	ui/app/app.zig:266	partial	G2	Zig frees local state; the host owns runner lifetime.
+src/gui/app_sessions.odin:187	find_open	Find a resident open session by path	-	ui/app/app.zig:669	partial	G2	Looks up cached views by host ID; being cached is not the same as being open.
+src/gui/app_sessions.odin:195	replaceable	Check whether the current session is empty and safe to replace	-	-	missing	G2	-
+src/gui/app_sessions.odin:202	ymir_starting	Distinguish startup from an agent exit	-	ui/app/link.zig:301	partial	G2	Subscription waits for a snapshot; no matching per-view startup state.
+src/gui/app_sessions.odin:208	awaiting	Check if prompt, command or queue-clear reply is pending	-	ui/app/queue_link.zig:161	partial	G2	Request path and steer tracking exist, not a common switch guard.
+src/gui/app_sessions.odin:213	switch_blocked	Explain why a switch must wait for outstanding requests	why_bash_wait, why_prompt_wait, ymir_switching	-	missing	G2	-
+src/gui/app_sessions.odin:224	send_blocked	Block send while the agent starts, switches or saves settings	ymir_starting	ui/app/app.zig:990; ui/app/link.zig:567	partial	G2	Different modal and connection guards; no corresponding set of reasons.
+src/gui/app_sessions.odin:230	ymir_status	Select waiting, running or failed status for a resident session	-	ui/app/sidebar.zig:300	partial	G2	Sidebar derives running and interrupted from summaries.
+src/gui/app_sessions.odin:240	leave_view	Save the draft and clear view-specific state	-	ui/app/app.zig:725; ui/app/composer.zig:665	done	G2	-
+src/gui/app_sessions.odin:251	show_open	Show a resident session and restore its draft and view	-	ui/app/app.zig:725; ui/app/link.zig:301	partial	G2	Subscribes and loads a full snapshot; no per-session panel swap or packed history.
+src/gui/app_sessions.odin:303	release_tick	Release inactive history and clients outside the recent set	-	ui/app/app.zig:676; ui/app/link.zig:301	partial	G2	Cache cap and unsubscribe exist; no idle-time release policy.
+src/gui/app_sessions.odin:323	releasable	Require quiescence before releasing an inactive resident session	-	-	missing	G2	-
+src/gui/app_sessions.odin:332	panel_swap	Restore the right panel visibility saved for each session	-	-	missing	G2	-
+src/gui/app_sessions.odin:343	replaceable_session	Decide whether an inactive empty session may be replaced	-	-	missing	G2	-
+src/gui/app_sessions.odin:351	close_open	Remove an inactive session and retire its client	-	ui/app/link.zig:301; ui/app/app.zig:676	partial	G2	Unsubscribe and eviction exist; no explicit close with retirement queue.
+src/gui/app_sessions.odin:381	ymirs_end	Abort and ask local session subprocesses to exit	-	-	out	G2	The Zig UI does not own those processes; user-facing End is tracked separately.
+src/gui/app_sessions.odin:395	ymirs_wait	Wait briefly for local session subprocesses to exit	-	-	out	G2	Runner join is not a Zig UI responsibility.
+src/gui/app_sessions.odin:406	closing_tick	Reap session subprocesses after exit or the grace deadline	-	-	out	G2	No local session subprocesses in this client.
+src/gui/app_sessions.odin:416	closing_wait	Schedule polling while local subprocesses are closing	-	-	out	G2	No local session subprocesses in this client.
+src/gui/app_sessions.odin:423	close_session	Close an open view, switch away if current and offer Undo	toast_closed	-	missing	G2	-
+src/gui/app_sessions.odin:446	close_key	Close the top view or the current session with the close key	-	ui/app/app.zig:2585; ui/app/app.zig:460	partial	G2	Worker tabs have close actions; no matching Main or side-session close cascade.
+src/gui/app_sessions.odin:466	spawn_ymir	Start or attach a session with project and mode options	not_a_dir	ui/app/link.zig:544; ui/app/link.zig:301	partial	G2	Host create and subscribe replace spawning; no fork or side-session handoff here.
+src/gui/app_sessions.odin:508	remember_open	Save open session paths for the next launch	-	-	missing	G2	-
+src/gui/app_sessions.odin:513	remember_open.<callback>	Sort saved sessions by last view time	-	-	missing	G2	Anonymous procedure in remember_open.
+src/gui/app_sessions.odin:522	reopen_sessions	Reopen remembered sessions except the current one	-	-	missing	G2	-
+src/gui/app_sessions.odin:541	prefill	Fill the timeline before showing the session	-	ui/app/app.zig:796; ui/app/link.zig:301	partial	G2	Host snapshot, not the reference disk prefill before the agent answers.
+src/gui/app_sessions.odin:558	ymir_exit_text	Explain the agent's exit and last reported error	ymir_exited, ymir_exited_code, ymir_exited_signal	ui/app/queue_link.zig:306; ui/app/link.zig:1552	partial	G2	Disconnect and recovery notices do not include the reference process details.
+src/gui/app_sessions.odin:574	signal_name	Map a local process signal to a human-readable name	-	-	out	G2	The host owns process exit details.
+src/gui/app_sessions.odin:587	pump_bg	Process events and recovery for inactive sessions	-	ui/app/link.zig:1483; ui/app/link.zig:1410	partial	G2	Watches parked queues; not the full resident background session pump.
+src/gui/app_sessions.odin:643	apply_agent_line	Apply an incoming session event to client state	-	ui/app/link.zig:1238	done	G2	Zig consumes typed host wire events.
+src/gui/app_sessions.odin:649	bg_response	Handle responses and clear outstanding background flags	-	ui/app/link.zig:1410	partial	G2	Parked handler applies a subset of equivalent events.
+src/gui/app_sessions.odin:666	auto_skills_tick	Inject configured project skills once the agent is ready	-	ui/app/state.zig:632; ui/app/link.zig:666	partial	G2	State and manual wire setter exist, not this GUI tick.
+src/gui/app_sessions.odin:683	kickoff_tick	Send an initial prompt or retain its text and images on failure	-	ui/app/queue_link.zig:128; ui/app/queue_link.zig:234	partial	G2	Queue recovery exists; no side-session kickoff path found.
+src/gui/app_sessions.odin:710	send_holds	Decide whether to defer a send during startup or switching	-	ui/app/queue_link.zig:128	partial	G2	Queue deferral is turn-based, not this condition.
+src/gui/app_sessions.odin:715	held_tick	Replay deferred send or Btw only for its owning session	-	-	missing	G2	-
+src/gui/app_sessions.odin:744	driver_of	Read the stored backend from the session database	-	-	out	G2	The Zig UI does not read the session database to select a backend.
+src/gui/app_worker_activity.odin:11	worker_objective	Prefer display title, then name, then a non-prompt fallback	-	ui/app/app.zig:298	done	G2	-
+src/gui/app_worker_activity.odin:19	worker_unnamed_title	Show a plan step or an unnamed worker label	wtip_unnamed_worker	ui/app/app.zig:298	done	G2	Uses the plan label and then Unnamed worker.
+src/gui/app_worker_activity.odin:26	worker_footer_activity	Show model work only for a running eligible worker	thinking, working	-	missing	G2	-
+src/gui/app_worker_activity.odin:38	worker_activity_text	Report current activity with lifecycle overrides	activity_requesting, activity_retry, activity_tool, activity_writing, dialog_waiting, thinking, wbar_status, wk_cleaning_up, wk_cleanup_pending, wk_paused, wk_waiting	ui/app/worker_tabs.zig:28	partial	G2	Lifecycle captions exist; no request, writing, tool, approval or retry phase.
+src/gui/app_worker_activity.odin:62	worker_footer_slots	Reserve symmetric slots for usage, activity and model	-	-	missing	G2	-
+src/gui/app_worker_activity.odin:73	worker_chrome_fit	Ellipsize text to fit a bounded worker slot	-	ui/app/sidebar.zig:1190	done	G2	Shared width-fit helper.
+src/gui/app_worker_activity.odin:82	worker_center_label	Center fitted worker text with a hover label	-	ui/app/app.zig:1566	partial	G2	Centered header and tooltip exist; not the footer slot.
+src/gui/app_queue.odin:91	queue_destroy	Release queue storage	-	ui/app/queue.zig:419	done	G1	-
+src/gui/app_queue.odin:106	pull_clear	Clear the temporary snapshot of steers being pulled back	-	ui/app/queue_link.zig:161	partial	G1	Zig cancels an individual pending ID instead of keeping a bulk snapshot.
+src/gui/app_queue.odin:113	steer_pull	Withdraw a pending steer for editing or return to queue	-	ui/app/queue_link.zig:161	done	G1	Zig cancels only the target ID instead of clearing every steer.
+src/gui/app_queue.odin:127	steer_pulled	Put withdrawn steers into the local queue and optionally edit one	-	ui/app/queue_link.zig:161; ui/app/queue.zig:179	partial	G1	Per-ID reply replaces bulk text reconciliation; verify attachment recovery separately.
+src/gui/app_queue.odin:153	queue_reset	Reset the pending queue and row presentation state	-	ui/app/queue.zig:72	done	G1	Editor and attachment ownership are separate in Zig.
+src/gui/app_queue.odin:163	queue_take_row	Remove a queued row while retaining its payload for dispatch	-	ui/app/queue.zig:216; ui/app/queue_link.zig:65	done	G1	-
+src/gui/app_queue.odin:170	edit_begin	Save the draft and edit a queued row in the composer	-	ui/app/composer.zig:243; ui/app/queue_link.zig:245	done	G1	-
+src/gui/app_queue.odin:185	edit_end	Restore the original draft when queue edit ends	-	ui/app/composer.zig:260	done	G1	-
+src/gui/app_queue.odin:199	edit_text	Rebuild editor tokens and image chips from queued content	-	ui/app/composer.zig:243; ui/app/Images.zig:433	partial	G1	Native chips survive in local rows; remote numbered payload recovery is not equivalent.
+src/gui/app_queue.odin:219	edit_save	Save edited text and restore the prior draft	-	ui/app/queue_link.zig:43; ui/app/queue_link.zig:53	done	G1	-
+src/gui/app_queue.odin:234	queue_advance	Advance one queued prompt when dispatch is ready	-	ui/app/app.zig:1611; ui/app/queue_link.zig:220	done	G1	-
+src/gui/app_queue.odin:245	queue_send_now	Dispatch a local row now as a steer or queued prompt	-	ui/app/queue_link.zig:161; ui/app/queue_link.zig:65	done	G1	-
+src/gui/app_queue.odin:253	stop_run	Clear pending text and request one abort	-	ui/app/link.zig:627; ui/app/queue_link.zig:279	partial	G1	No matching timed duplicate suppression found.
+src/gui/app_queue.odin:266	stop_pending	Suppress a second Stop while the abort is pending	-	-	missing	G1	-
+src/gui/app_queue.odin:275	rows_to_composer	Restore queued rows and their images to the draft	-	ui/app/queue_link.zig:306; ui/app/queue_link.zig:273	partial	G1	Zig restores text; remote image recovery is not equivalent.
+src/gui/app_queue.odin:284	restore_text	Restore recovered prompt text while preserving a draft	-	ui/app/composer.zig:269	done	G1	-
+src/gui/app_queue.odin:298	insert_skill	Prepend a skill command while preserving caret and draft	-	ui/app/app.zig:1518; ui/app/link.zig:666	partial	G1	Wire toggle exists; no equivalent prepended fallback here.
+src/gui/app_queue.odin:309	one_line	Flatten line breaks in a collapsed queue preview	-	ui/app/queue.zig:273	partial	G1	Zig displays one wrapped line instead of flattening the full preview.
+src/gui/app_queue.odin:317	queue_keys	Handle queue shortcuts while editing the composer	-	ui/app/app.zig:1938	done	G1	-
+src/gui/app_queue.odin:342	layout_queue	Measure and scroll a bounded queue region	-	ui/app/app.zig:1611; ui/app/queue.zig:237; ui/app/queue.zig:273	done	G1	-
+src/gui/app_queue.odin:376	queue_rows	Draw steer and local rows with edit, back, send and remove	cancel, edit_blocked_tip, edit_queued_tip, editing_queued, remove_queued_tip, send_now, send_now_busy_tip, send_now_idle_tip, show_all_queued, show_fewer, steer_edit_tip, steer_tag, steer_unsteer, steer_unsteer_tip	ui/app/queue.zig:273; ui/app/queue_link.zig:161	partial	G1	Same core actions but different layout and no inline thumbnail expansion.
+src/gui/app_queue.odin:458	queue_bubble	Draw a queued bubble with image chips and expanded thumbnails	-	ui/app/queue.zig:273; ui/app/ImagePreview.zig:59	partial	G1	Queue renders chips only.
+src/gui/app_queue.odin:470	queue_bubble_x	Find the left edge of a right-aligned queue bubble	-	ui/app/queue.zig:273	partial	G1	No reference content-fit formula on this path.
+src/gui/app_queue.odin:476	bubble_x	Size a right-aligned bubble from text and the width cap	-	ui/app/timeline_view.zig:1267	partial	G1	Similar timeline sizing, not the reference queue formula.
+src/gui/app_queue.odin:481	queue_bubble_text	Draw wrapped queue text and chips inside the dashed bubble	bubble_more, show_less	ui/app/queue.zig:273; ui/app/ImagePreview.zig:59	partial	G1	Reference treatment of token spans and clipped bubble geometry differs.
+src/gui/app_queue.odin:539	fold_button	Toggle expansion of a queued row	bubble_more, show_less	ui/app/queue.zig:273	done	G1	Zig uses a row control.
+src/gui/app_queue.odin:554	ghost_button	Draw and activate a subtle queue action with a hint	-	ui/app/queue.zig:485; ui/app/queue.zig:524	done	G1	-
+src/gui/app_queue.odin:576	draw_skills_popup	Show loaded skills, available skills and Manage	skill_inject_btn, skill_remove_btn, skills_avail, skills_manage, skills_none_av, skills_none_in	ui/app/skills_menu.zig:141; ui/app/skills_menu.zig:184	partial	G1	No rich skill hover card or submenu hover grace.
+src/gui/app_queue.odin:708	grace	Delay dismissing a skill submenu or card when the pointer leaves	-	-	missing	G1	-
+src/gui/app_queue.odin:720	rows_height	Compute list height from its rows	-	ui/app/skills_menu.zig:184	done	G1	Inlined in list layout.
+src/gui/app_queue.odin:727	skills_width	Fit the skill menu to its labels and action buttons	-	ui/app/skills_menu.zig:357; ui/app/skills_menu.zig:375	done	G1	-
+src/gui/app_queue.odin:737	skill_item	Resolve a visible skill row to its catalog entry	-	ui/app/skills_menu.zig:580	done	G1	-
+src/gui/app_queue.odin:744	skills_list	Render the list and keep its keyboard row visible	-	ui/app/skills_menu.zig:511	partial	G1	Cursor selection exists; reference card routing differs.
+src/gui/app_queue.odin:767	skill_row	Render a skill and its add or remove action	skill_inject_btn, skill_remove_btn	ui/app/skills_menu.zig:453; ui/app/skills_menu.zig:511	partial	G1	Missing card and dimming of removed but still resident skills.
+src/gui/app_queue.odin:791	outline_button	Draw a bordered skill action button	-	ui/app/skills_menu.zig:453	done	G1	Inlined in the row renderer.
+src/gui/app_queue.odin:801	manage_row	Open Settings Skills from the Manage row	skills_manage	ui/app/skills_menu.zig:253; ui/app/app.zig:1518	done	G1	-
+src/gui/app_queue.odin:811	skills_top	Anchor the skill menu above the status controls	-	ui/app/skills_menu.zig:141	done	G1	-
+src/gui/app_queue.odin:818	skills_sub_rect	Position the available-skills submenu within the viewport	-	ui/app/skills_menu.zig:184	done	G1	-
+src/gui/app_queue.odin:832	skill_card	Show a skill's description and context state beside the menu	skill_card_av, skill_card_in, skill_card_pending, skill_kind, skill_no_desc	-	missing	G1	-
+src/gui/app_queue.odin:882	inject_skill	Load a skill into context or insert a command fallback	-	ui/app/link.zig:666	partial	G1	Host setter exists; reference fallback is missing.
+src/gui/app_queue.odin:904	remove_skill	Remove a skill and disable its project auto-load	-	ui/app/link.zig:666; ui/app/state.zig:639	partial	G1	Host toggle and local state helper exist; no linked GUI update found.
+src/gui/app_queue.odin:920	consume_editor_text	Replace composer text from an agent editor event	-	-	missing	G1	-
+src/gui/app_queue.odin:937	refresh_title	Update the window title from the project and session	-	ui/app/app.zig:542	done	G1	-
+src/gui/app_images.odin:51	img_retry_ms	Back off and retry failed image loads	-	-	missing	G1	-
+src/gui/app_images.odin:56	img_from_transcript	Identify image sources that need transcript lookup	-	-	out	G1	Zig UI consumes the host wire instead of looking through transcript files.
+src/gui/app_images.odin:99	img_destroy	Dispose of image loaders, textures and source references	-	ui/app/Images.zig:71	partial	G1	Releases attachment storage; no equivalent transcript image pipeline.
+src/gui/app_images.odin:118	refs_drop	Drop indexed image references at and after a changed item	-	-	missing	G1	-
+src/gui/app_images.odin:127	item_size	Fingerprint item content size for incremental image indexing	-	-	missing	G1	-
+src/gui/app_images.odin:133	img_refs_update	Refresh and invalidate the visible transcript image index	-	-	missing	G1	-
+src/gui/app_images.odin:151	refs_of	Index distinct image sources from user, tool and assistant items	-	-	missing	G1	-
+src/gui/app_images.odin:152	refs_of.add	Add a distinct image source to the reference index	-	-	missing	G1	Local to refs_of, which is missing.
+src/gui/app_images.odin:172	img_name	Name an image by first appearance and source filename	img_name	-	missing	G1	-
+src/gui/app_images.odin:183	img_goto	Jump to the message that contains the image	-	-	missing	G1	-
+src/gui/app_images.odin:189	img_clear_cache	Clear cached textures and source keys	-	-	missing	G1	-
+src/gui/app_images.odin:198	img_close_all	Reset all expanded inline images	-	-	missing	G1	-
+src/gui/app_images.odin:206	img_frame	Age the image cache and refresh message references each frame	-	-	missing	G1	-
+src/gui/app_images.odin:220	img_is_path	Recognize an image path from its suffix	-	ui/app/Images.zig:77	done	G1	-
+src/gui/app_images.odin:227	img_user_src	Identify a user image by entry or timestamp and ordinal	-	-	missing	G1	-
+src/gui/app_images.odin:233	img_tool_src	Identify a Read tool image from disk or tool result	-	-	missing	G1	-
+src/gui/app_images.odin:240	img_key	Key inline expansion by both source and item scope	-	-	missing	G1	-
+src/gui/app_images.odin:245	img_any	Check default and per-item inline image expansion	-	-	missing	G1	-
+src/gui/app_images.odin:250	img_shown	Test whether an inline image is expanded in this scope	-	-	missing	G1	-
+src/gui/app_images.odin:254	img_toggle	Toggle a scoped inline image and update layout	-	-	missing	G1	-
+src/gui/app_images.odin:277	img_panel_open	Open the source in the image panel and remember its origin	-	ui/app/ImagePreview.zig:48; ui/app/app.zig:976	partial	G1	Opens a single attachment preview without saved origin or tab state.
+src/gui/app_images.odin:288	img_tab_find	Find an existing image panel tab by source	-	-	missing	G1	-
+src/gui/app_images.odin:294	img_tab_show	Switch image tabs and restore the selected zoom and pan	-	-	missing	G1	-
+src/gui/app_images.odin:307	img_tab_close	Close an image tab and select the next or previous one	-	ui/app/ImagePreview.zig:88	partial	G1	Can close the single preview only.
+src/gui/app_images.odin:327	img_tab_name	Name the image tab from filename or transcript index	img_tab	-	missing	G1	-
+src/gui/app_images.odin:335	img_get	Resolve a cached or asynchronously loaded image texture	-	ui/app/ImagePreview.zig:88; ui/app/app.zig:976	partial	G1	Uses supplied preview pixels; no matching cache retry path.
+src/gui/app_images.odin:360	img_mem_src	Identify an in-memory composer or queue image	-	ui/app/Images.zig:130; ui/app/Images.zig:214	partial	G1	Uses stored attachment IDs rather than a content-hash texture source.
+src/gui/app_images.odin:374	img_mem_clear	Release copied bytes for in-memory sources	-	ui/app/Images.zig:71	partial	G1	Blob ownership differs and there is no corresponding cache clear.
+src/gui/app_images.odin:386	img_dims_trim	Remove dimensions for sources no longer cached	-	-	missing	G1	-
+src/gui/app_images.odin:396	img_dims	Look up known dimensions for an image	-	ui/app/ImagePreview.zig:88	partial	G1	Reads supplied dimensions for preview only.
+src/gui/app_images.odin:401	img_read	Read bounded file bytes or decode a transcript image	-	ui/app/Images.zig:98; ui/app/Images.zig:87	partial	G1	File path only; no equivalent transcript source route.
+src/gui/app_images.odin:434	transcript_lines_back	Scan backward for bounded matching transcript lines	-	-	out	G1	Legacy transcript storage reader is outside the host wire UI.
+src/gui/app_images.odin:490	img_transcript	Select the transcript file for the active session or worker	-	-	out	G1	Zig uses wire snapshots rather than a local transcript file.
+src/gui/app_images.odin:497	img_nth	Decode the Nth embedded image in a legacy transcript line	-	-	out	G1	The local transcript decoder is outside the wire UI; missing timeline display is tracked separately.
+src/gui/app_images.odin:518	img_thumb_size	Compute bounded thumbnail dimensions or loading placeholder size	-	-	missing	G1	-
+src/gui/app_images.odin:530	img_row	Pack visible inline thumbnails into rows	-	-	missing	G1	-
+src/gui/app_images.odin:556	img_thumb	Draw an inline thumbnail, loading state and image actions	img_hide, img_unreadable	-	missing	G1	-
+src/gui/app_images.odin:596	img_caption	Draw an image caption and link to its original message	img_first_here, img_go_first	-	missing	G1	-
+src/gui/app_images.odin:612	draw_image_view	Draw the image panel with pan, zoom, Fit and source navigation	img_fit, img_go_msg, img_unreadable	ui/app/ImagePreview.zig:88	partial	G1	Single preview; no functional pan, zoom, Fit action or source link.
+src/gui/app_attach.odin:36	attach_destroy	Release the composer attachment store	-	ui/app/Images.zig:71; ui/app/composer.zig:213	done	G1	-
+src/gui/app_attach.odin:43	free_imgs	Free stored image data	-	ui/app/Images.zig:71	done	G1	Zig owns the blobs centrally rather than freeing each row's slice.
+src/gui/app_attach.odin:48	take_sent	Transfer ownership of an in-flight image list	-	ui/app/composer.zig:552; ui/app/Images.zig:433	partial	G1	Zig transforms sent text and retains blobs instead of taking a list.
+src/gui/app_attach.odin:55	take_chips	Gather images referenced by the draft for send	-	ui/app/composer.zig:480; ui/app/Images.zig:414	partial	G1	Scans chips without removing a separate attachment list.
+src/gui/app_attach.odin:63	return_chips	Keep a refused send's attachments available to the composer	-	ui/app/composer.zig:566; ui/app/Images.zig:414	done	G1	Zig retains draft and blob ownership until send succeeds.
+src/gui/app_attach.odin:74	stash_add	Store returned draft attachments while editing a queue row	-	ui/app/composer.zig:243; ui/app/composer.zig:269	partial	G1	Draft text preserves local chip IDs, not a returned remote image list.
+src/gui/app_attach.odin:86	rows_add	Enqueue prompt text with its attachments	-	ui/app/queue_link.zig:34; ui/app/queue.zig:162	done	G1	Local row carries attachment IDs in text.
+src/gui/app_attach.odin:91	rows_put	Retain or restore text and images on send failure	-	ui/app/queue_link.zig:65	done	G1	Uses the original row and chip IDs instead of a parallel slice.
+src/gui/app_attach.odin:97	rows_take	Take a row's attachments when dispatch removes the row	-	ui/app/queue_link.zig:65; ui/app/queue.zig:216	done	G1	Ownership stays in the common image store.
+src/gui/app_attach.odin:104	rows_clear	Clear queue rows and their attachment references	-	ui/app/queue.zig:72	done	G1	Blob storage is separate.
+src/gui/app_attach.odin:111	steering_to_rows	Put withdrawn steering text and attachments back into the queue	-	ui/app/queue_link.zig:161; ui/app/queue.zig:179	partial	G1	Per-ID cancel preserves returned text, not original image blobs by steer ID.
+src/gui/app_attach.odin:125	steered_clear	Clear tracked steer text and image ownership	-	ui/app/queue.zig:72	partial	G1	Clears pending rows; no separate steered-image store.
+src/gui/app_attach.odin:135	steer_accepted	Record attachments for an accepted steer	-	ui/app/queue_link.zig:65; ui/app/Images.zig:433	partial	G1	Send tracks remote delivery; no steer-to-image restoration mapping found.
+src/gui/app_attach.odin:142	restore_steered	Rebuild text and image chips for withdrawn steering	-	ui/app/queue_link.zig:279; ui/app/composer.zig:269	partial	G1	Recovers text, not a per-steer attachment payload.
+src/gui/app_attach.odin:154	image_payload	Build wire image inputs from draft attachments	-	ui/app/Images.zig:414; ui/app/composer.zig:480	done	G1	Uses typed image data inputs.
+src/gui/app_attach.odin:163	attach_blocked	Block attachments while a modal or settings hides the composer	-	ui/app/app.zig:1611; ui/app/composer.zig:918	partial	G1	Drop guard exists; not the same predicate for every attachment route.
+src/gui/app_attach.odin:169	attach_drop_path	Recognize a dropped or pasted path before attachment	-	ui/app/composer.zig:113	partial	G1	Drop formatter consumes native drop data; text path parity differs.
+src/gui/app_attach.odin:175	attach_error	Report attachment read and size or count failures	attach_too_big, attach_too_many, attach_too_much, attach_unreadable	ui/app/composer.zig:113; ui/app/Images.zig:130	partial	G1	Input validation exists; reference messages and limits differ.
+src/gui/app_attach.odin:186	attach_paths	Attach images and insert other paths as file references	-	ui/app/composer.zig:113; ui/app/composer.zig:331	partial	G1	Native path handling exists; multi-path parsing and selection differ.
+src/gui/app_attach.odin:210	insert_at_caret	Insert at the caret or replace the selection	-	ui/app/composer.zig:331; ui/app/field_menu.zig:167	done	G1	-
+src/gui/app_attach.odin:227	paste_to_file	Convert a large paste to a file-backed chip	-	ui/app/composer.zig:92	partial	G1	Large-paste chip exists; check persistence and threshold parity.
+src/gui/app_attach.odin:238	paste_image	Attach PNG or JPEG data from the clipboard	-	ui/gui/window.zig:1006; ui/app/composer.zig:113	done	G1	PNG and JPEG clipboard data arrives as a clipboard_image drop.
+src/gui/app_attach.odin:267	pick_files	Open the native multi-file dialog	-	ui/app/prompt_footer.zig:88; ui/gui/window.zig:1024	partial	G1	Native multi-file picker does not start in the active project directory.
+src/gui/app_attach.odin:277	files_picked	Deliver selected paths through the UI input route	-	ui/gui/window.zig:1063; ui/app/composer.zig:113	done	G1	Native callback posts one drop per path instead of a joined list.
+src/gui/app_attach.odin:299	attach_buttons_w	Reserve room for Attach and microphone controls	attach_btn, mic_btn	ui/app/prompt_footer.zig:35; ui/app/prompt_footer.zig:60	partial	G1	No microphone slot in the Zig footer.
+src/gui/app_attach.odin:305	draw_attach_buttons	Draw Attach and microphone controls	attach_btn, mic_btn	ui/app/prompt_footer.zig:88	partial	G1	Attach picker exists; microphone button missing.
+src/gui/app_ctxmeter.odin:17	draw_ring	Draw a context usage track and proportional arc	-	ui/app/status.zig:832	partial	G1	Uses a static meter glyph rather than a numeric sweep.
+src/gui/app_ctxmeter.odin:26	ctx_color	Change meter color at 70 and 90 percent	-	-	missing	G1	-
+src/gui/app_ctxmeter.odin:31	ctx_text	Format percent and used versus available tokens	-	ui/app/status.zig:832	done	G1	-
+src/gui/app_ctxmeter.odin:37	pen_ring	Place the context meter and counts in the status line	-	ui/app/status.zig:495; ui/app/status.zig:756	partial	G1	Text and glyph exist; no interactive ring or threshold colors.
+src/gui/app_ctxmeter.odin:49	draw_ctx_popup	Show context, token, cache and cost details with Compact and Compress	compact_btn, compact_busy_tip, ctx_compress, ctx_compress_tip, ctx_compress_toast, ctx_pop_cache, ctx_pop_context, ctx_pop_cost, ctx_pop_input, ctx_pop_output	-	missing	G1	Command aliases do not provide this popup or distinct actions.
+src/gui/app_ctxmeter.odin:115	compact_now	Request compaction only when idle and not switching	compact_busy_tip	ui/app/link.zig:561; ui/app/link.zig:567	partial	G1	Wire request exists; no matching GUI guard and disabled reason.
