@@ -101,7 +101,7 @@ base?, rev?, range?, paths?, names?, log?, show=\"REV:PATH\", blame={path,from?,
 xt; hunks=true: patches; no stat/diff/patch/staged fields (index: tools.bash{command=\"git diff 
 --cached\"}). dir=\"/path/to/worktree\" switches repositories. lessons{about?, file?, symbol?, t
 opic?, limit?} returns text; lesson{topic, title?, symptom, cause, fix, cites?}; tools.skill{loa
-d|select|drop|deselect=\"name\"}.\n  Ymir's own data (runs, events, mail, messages, plans, steps
+d|select|drop|deselect=\"name\"}.\n  Symbol history: git{history={path, symbol, n?}} traces a definition from HEAD.\n  Ymir's own data (runs, events, mail, messages, plans, steps
 , criteria, entries, lessons, settings): query{from=\"runs\", where={state=\"failed\"}, select={
 \"id\",\"plan.title\",\"error\"}, limit=5} -> {rows,count,more,text}, no SQL, no schema lookup; 
 contract(\"query\"): fields. db{}: other databases.\n\nExamples:\nEdit and check: local p=\"src/

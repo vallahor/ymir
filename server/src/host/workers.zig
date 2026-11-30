@@ -1222,8 +1222,9 @@ fn take_usage(h: *Host, proc: *Proc, seen_bytes: usize) void {
                 );
             };
         }
-        pub fn tool_snapshot(sink: @This()) void {
-            sink.project.scheduler.send(.{ .activity = sink.run }) catch |err| {
+        pub fn tool_snapshot(sink: @This(), tool: bool) void {
+            const msg: Actor.Msg = .{ .activity = .{ .run = sink.run, .tool = tool } };
+            sink.project.scheduler.send(msg) catch |err| {
                 std.log.warn("workers: activity of run {d} was not taken: {t}", .{ sink.run, err });
             };
         }

@@ -1,0 +1,331 @@
+//! The model list of a provider's API ("Refresh models" on Settings > Providers): one GET of
+//! `<base>/models` with the key, parsed and filtered as the reference does (odin/ymir
+//! a0301b53d, src/provider_meta/catalog.odin and endpoints.odin). The client keeps the list,
+//! as the reference's Providers page keeps it.
+
+const std = @import("std");
+const service = @import("../plugin/service.zig");
+
+pub const Listed = struct { id: []const u8, name: []const u8, window: u32 };
+
+/// The most models of one list: a huge catalog cannot grow the picker without bound.
+pub const LISTED_MAX = 256;
+
+/// The reference's catalog request runs with `max-time = 15`.
+const TIMEOUT_MS: u32 = 15_000;
+
+/// The reference text when a refresh gets no list (src/gui/app_provider_catalogs.odin:28).
+pub const UNAVAILABLE = "Model discovery unavailable. Check the account/key and retry " ++
+    "Refresh models. Published Z.ai models remain available as a fallback; access depends " ++
+    "on your plan.";
+
+/// The providers whose API list the Providers page refreshes
+/// (src/gui/app_provider_catalogs.odin:8-10).
+const MANAGED = [_][]const u8{ "openai", "openai-chatgpt", "openai-codex", "zai", "zai-api" };
+
+pub fn managed(id: []const u8) bool {
+    for (MANAGED) |name| {
+        if (std.mem.eql(u8, name, id)) return true;
+    }
+    return false;
+}
+
+const GLM: [1]Listed = .{.{ .id = "glm-5.3", .name = "GLM 5.3", .window = 1_000_000 }};
+
+/// Published model ids, not an entitlement check: a list that the API gives replaces them.
+pub fn fallback(provider: []const u8) []const Listed {
+    if (std.mem.eql(u8, provider, "zai") or std.mem.eql(u8, provider, "zai-api")) return &GLM;
+    return &.{};
+}
+
+/// One GET of `<base>/models` with `key` as a bearer token. The body of a 2xx answer; null for
+/// another answer or none (a null `transport` sends nothing).
+pub fn fetch(
+    arena: std.mem.Allocator,
+    transport: ?service.Transport,
+    base: []const u8,
+    key: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    const http = transport orelse return null;
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    const origin = origin: {
+        const after_scheme = (std.mem.find(u8, trimmed, "://") orelse return null) + 3;
+        const end = std.mem.findScalarPos(u8, trimmed, after_scheme, '/') orelse trimmed.len;
+        break :origin service.origin_of(trimmed[0..end]) orelse return null;
+    };
+    const response = http.send(arena, .{
+        .method = .GET,
+        .origin = origin,
+        .url = try std.mem.concat(arena, u8, &.{ trimmed, "/models" }),
+        .headers = &.{},
+        .body = null,
+        .authorization = try std.mem.concat(arena, u8, &.{ "Bearer ", key }),
+        .timeout_ms = TIMEOUT_MS,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Setup, error.Transport, error.Timeout, error.Limit => return null,
+    };
+    if (response.status < 200 or response.status > 299) return null;
+    return response.body;
+}
+
+/// The models of a listing body: OpenAI's `data`, Google's `models` (`models/` names), and for
+/// the ChatGPT logins their `models` with `slug`. An OpenAI list keeps chat models only. Each
+/// id once, at most `LISTED_MAX`; a body that does not parse gives none.
+pub fn parse(
+    arena: std.mem.Allocator,
+    provider: []const u8,
+    body: []const u8,
+) error{OutOfMemory}![]const Listed {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return &.{},
+        };
+    var listed = try listing(arena, root);
+    const login = std.mem.eql(u8, provider, "openai-codex") or
+        std.mem.eql(u8, provider, "openai-chatgpt");
+    if (login) {
+        if (array_of(root, "models")) |models| listed = try login_listing(arena, models);
+    }
+    const openai = login or std.mem.eql(u8, provider, "openai");
+    var out: std.ArrayList(Listed) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (listed) |model| {
+        if (seen.contains(model.id)) continue;
+        if (openai and !openai_chat(model.id)) continue;
+        try seen.put(arena, model.id, {});
+        try out.append(arena, model);
+        if (out.items.len == LISTED_MAX) break;
+    }
+    return out.items;
+}
+
+/// `data` (else `models`): `id` (else `name` less `models/`), `display_name` (else `name`, else
+/// the id) and `context_length`.
+fn listing(arena: std.mem.Allocator, root: std.json.Value) error{OutOfMemory}![]const Listed {
+    const items = array_of(root, "data") orelse array_of(root, "models") orelse return &.{};
+    var out: std.ArrayList(Listed) = .empty;
+    for (items) |item| {
+        var id = string_of(item, "id");
+        if (id.len == 0) {
+            const name = string_of(item, "name");
+            id = if (std.mem.startsWith(u8, name, "models/")) name["models/".len..] else name;
+        }
+        if (id.len == 0) continue;
+        var name = string_of(item, "display_name");
+        if (name.len == 0) name = string_of(item, "name");
+        if (name.len == 0) name = id;
+        const window = window_of(item, "context_length");
+        try out.append(arena, .{ .id = id, .name = name, .window = window });
+    }
+    return out.items;
+}
+
+/// The ChatGPT login's `models`: `slug` (else `id`), not `visibility` "hide", `display_name`
+/// and `context_window`; at most `LISTED_MAX`.
+fn login_listing(
+    arena: std.mem.Allocator,
+    items: []const std.json.Value,
+) error{OutOfMemory}![]const Listed {
+    var out: std.ArrayList(Listed) = .empty;
+    for (items) |item| {
+        var id = string_of(item, "slug");
+        if (id.len == 0) id = string_of(item, "id");
+        if (id.len == 0) continue;
+        if (std.mem.eql(u8, string_of(item, "visibility"), "hide")) continue;
+        const name = string_of(item, "display_name");
+        try out.append(arena, .{
+            .id = id,
+            .name = if (name.len > 0) name else id,
+            .window = window_of(item, "context_window"),
+        });
+        if (out.items.len == LISTED_MAX) break;
+    }
+    return out.items;
+}
+
+/// An OpenAI chat model: a chat prefix, and not audio, realtime, speech, image or search.
+fn openai_chat(id: []const u8) bool {
+    const prefixes = [_][]const u8{ "gpt-", "chatgpt-", "codex-", "o1", "o3", "o4" };
+    const chat = for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, id, prefix)) break true;
+    } else false;
+    if (!chat) return false;
+    const other = [_][]const u8{
+        "audio", "realtime", "transcribe", "tts", "image", "search", "deep-research",
+    };
+    for (other) |word| {
+        if (std.mem.find(u8, id, word) != null) return false;
+    }
+    return true;
+}
+
+fn array_of(value: std.json.Value, name: []const u8) ?[]const std.json.Value {
+    if (value != .object) return null;
+    const member = value.object.get(name) orelse return null;
+    if (member != .array) return null;
+    return member.array.items;
+}
+
+fn string_of(value: std.json.Value, name: []const u8) []const u8 {
+    if (value != .object) return "";
+    const member = value.object.get(name) orelse return "";
+    return if (member == .string) member.string else "";
+}
+
+fn window_of(value: std.json.Value, name: []const u8) u32 {
+    if (value != .object) return 0;
+    const member = value.object.get(name) orelse return 0;
+    return switch (member) {
+        .integer => |number| std.math.cast(u32, number) orelse 0,
+        else => 0,
+    };
+}
+
+const provider_keys = @import("provider_keys.zig");
+const Runner = @import("runner.zig");
+const testing = std.testing;
+
+test "api catalog: openai and z.ai lists keep chat models, once each, at most 256" {
+    // reference: src/provider_meta/catalog_test.odin:8-28
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var listed = try parse(
+        arena,
+        "openai",
+        "{\"data\":[{\"id\":\"gpt-5\"},{\"id\":\"text-embedding-3-large\"}," ++
+            "{\"id\":\"gpt-audio\"},{\"id\":\"gpt-5\"},{\"id\":\"o3\"},{\"id\":\"gpt-image-1\"}]}",
+    );
+    try testing.expectEqual(2, listed.len);
+    try testing.expectEqualStrings("gpt-5", listed[0].id);
+    for ([_][]const u8{ "openai-chatgpt", "openai-codex" }) |provider| {
+        listed = try parse(
+            arena,
+            provider,
+            "{\"models\":[{\"slug\":\"gpt-5-codex\",\"display_name\":\"Codex\"," ++
+                "\"context_window\":272000},{\"slug\":\"gpt-hidden\",\"visibility\":\"hide\"}," ++
+                "{\"slug\":\"gpt-5-codex\"}]}",
+        );
+        try testing.expectEqual(1, listed.len);
+        try testing.expectEqual(272000, listed[0].window);
+        try testing.expectEqualStrings("Codex", listed[0].name);
+        try testing.expectEqual(0, (try parse(arena, provider, "invalid")).len);
+    }
+    listed = try parse(arena, "zai-api",
+        \\{"data":[{"id":"glm-5.3","context_length":1000000}]}
+    );
+    try testing.expectEqual(1, listed.len);
+    for ([_][]const u8{ "zai", "zai-api" }) |provider| {
+        try testing.expectEqualStrings("glm-5.3", fallback(provider)[0].id);
+    }
+    try testing.expectEqual(0, fallback("openai-codex").len);
+    var body: std.Io.Writer.Allocating = .init(arena);
+    try body.writer.writeAll("{\"data\":[");
+    for (0..300) |index| {
+        if (index > 0) try body.writer.writeByte(',');
+        try body.writer.print("{{\"id\":\"gpt-{d}\"}}", .{index});
+    }
+    try body.writer.writeAll("]}");
+    try testing.expectEqual(256, (try parse(arena, "openai", body.written())).len);
+}
+
+test "api catalog: a listing gives id, name and window; an error body gives none" {
+    // reference: src/provider_meta/contract_test.odin:53-58
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const listed = try parse(
+        arena,
+        "google",
+        "{\"models\":[{\"name\":\"models/gemini-fixture\",\"display_name\":\"Fixture\"," ++
+            "\"context_length\":123}]}",
+    );
+    try testing.expectEqual(1, listed.len);
+    try testing.expectEqualStrings("gemini-fixture", listed[0].id);
+    try testing.expectEqualStrings("Fixture", listed[0].name);
+    try testing.expectEqual(123, listed[0].window);
+    for ([_][]const u8{ "", "not json", "{\"error\":{}}" }) |body| {
+        try testing.expectEqual(0, (try parse(arena, "openai", body)).len);
+    }
+    try testing.expectEqualStrings("GLM 5.3", fallback("zai")[0].name);
+    try testing.expectEqual(1_000_000, fallback("zai")[0].window);
+}
+
+/// Answers each GET with `status` and `body`, and keeps the request.
+const FakeListing = struct {
+    status: u16,
+    body: []const u8,
+    url: []const u8 = "",
+    authorization: []const u8 = "",
+
+    fn transport(fake: *FakeListing) service.Transport {
+        return .{ .context = fake, .send_fn = send, .exchange_fn = exchange };
+    }
+
+    fn send(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        request: service.Send,
+    ) service.Transport.Error!service.Response {
+        const fake: *FakeListing = @ptrCast(@alignCast(context));
+        if (request.method != .GET) return error.Setup;
+        fake.url = try arena.dupe(u8, request.url);
+        fake.authorization = try arena.dupe(u8, request.authorization);
+        return .{ .status = fake.status, .body = fake.body };
+    }
+
+    fn exchange(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: service.WebSocket,
+    ) service.Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
+    }
+};
+
+test "api catalog: Refresh models asks the provider's /models with its key" {
+    // reference: src/gui/app_provider_catalogs.odin:13-47 and src/gui/app_providers.odin:755-760
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = "ZAI_API_KEY=zai-fake\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ base, "env" });
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    var keys: provider_keys.Keys = try .init(gpa, io, &shell, path);
+    defer keys.deinit();
+    var fake: FakeListing = .{
+        .status = 200,
+        .body = "{\"data\":[{\"id\":\"glm-6\",\"context_length\":2000}]}",
+    };
+    const sources: Runner.ProviderSources = .{
+        .keys = &keys,
+        .plugins = null,
+        .sign_in = false,
+        .transport = fake.transport(),
+    };
+    const listed = try Runner.provider_models_get(arena, sources, "zai");
+    try testing.expectEqualStrings("https://api.z.ai/api/coding/paas/v4/models", fake.url);
+    try testing.expectEqualStrings("Bearer zai-fake", fake.authorization);
+    try testing.expectEqual(1, listed.models.models.len);
+    try testing.expectEqualStrings("zai", listed.models.models[0].provider);
+    try testing.expectEqualStrings("glm-6", listed.models.models[0].id);
+    try testing.expectEqual(2000, listed.models.models[0].context_window);
+    try testing.expectEqualStrings("", listed.models.message);
+    fake.status = 401;
+    const failed = try Runner.provider_models_get(arena, sources, "zai");
+    try testing.expectEqualStrings(UNAVAILABLE, failed.models.message);
+    try testing.expectEqualStrings("glm-5.3", failed.models.models[0].id);
+    // No key, or a provider with no managed list: refused.
+    const no_key = try Runner.provider_models_get(arena, sources, "openai");
+    try testing.expectEqualStrings("provider", no_key.refused.path);
+    const unmanaged = try Runner.provider_models_get(arena, sources, "groq");
+    try testing.expectEqualStrings("provider", unmanaged.refused.path);
+}

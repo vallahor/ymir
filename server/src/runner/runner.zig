@@ -69,6 +69,9 @@ const Finds = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
 const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
+const provider_check = @import("provider_check.zig");
+const api_catalog = @import("api_catalog.zig");
+const env_file = @import("env_file.zig");
 const UsageSnapshot = @import("../providers/UsageSnapshot.zig");
 const UsageCache = @import("../providers/UsageCache.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
@@ -229,6 +232,11 @@ coordinator: ?*@import("../workers/tools.zig") = null,
 /// The process loop gates automatic turns while it owns a saved wait.
 holds_mail_wait: bool = false,
 mail_wait_cancelled: bool = false,
+/// Main's mail waits unread for the user from the open: a user's prompt, Continue or a
+/// continuation's grant ends the hold.
+mail_hold: bool = false,
+/// The held count the app heard last (`inbox.updated`).
+mail_held: u32 = 0,
 continuation: Continuation = .{},
 /// The agent's totals at the last usage report.
 calls_seen: agent_module.Stats = .{},
@@ -279,6 +287,9 @@ grammar_jobs: ?*GrammarJobs = null,
 keys: ?*provider_keys.Keys = null,
 /// The ChatGPT sign-in of the Providers page. Null: none here.
 signin: ?*ChatgptSignin = null,
+/// Sends the check of a key before ymir's env file keeps it. Null: no check can go out, so
+/// a key of a provider with a check URL is refused.
+key_check: ?provider_check.Transport = null,
 usage_reader: ?UsageCache.Reader = null,
 usage_cache: UsageCache = .empty,
 
@@ -366,6 +377,14 @@ const SKILL_OFF_COMMAND = "/ymir-skill-off ";
 /// `/ymir-trust` as a whole `turn/start` text: the user trusts the session's working tree
 /// (settings/trust.zig). No turn and no user item; the reply has item "".
 const TRUST_COMMAND = "/ymir-trust";
+/// The app's Continue: the held mail starts its turn, as the mail watch would have.
+const CONTINUE_COMMAND = "/ymir-continue";
+/// The app's Compress (`/ymir-vault fold`: an app before 11/13): the fold now when idle,
+/// else before the next request.
+const COMPACT_COMMAND = "/compact";
+const FOLD_COMMAND = "/ymir-vault fold";
+/// The app's tooltip names this many held messages.
+const HELD_NAMED_MAX: u32 = 8;
 /// `/reload_settings` as a whole `turn/start` text, idle only: the settings files and
 /// checks.json are read again, as `x-ymir/settings/reload` does. No turn and no user item.
 const RELOAD_COMMAND = "/reload_settings";
@@ -824,6 +843,7 @@ pub fn open(
     runner.home = try gpa.dupe(u8, options.home);
     errdefer gpa.free(runner.home);
     runner.backend = try runner.settle_backend(options.backend);
+    runner.mail_hold = !options.worker;
     if (runner.backend == .ymir and !options.worker) {
         runner.saved_usage = MessageLog.restore_usage(gpa, runner.writer.db) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1387,7 +1407,17 @@ fn oracle_answer(runner: *Runner) !void {
 /// while an oracle cycle is open (an ask or a handler row), the calls wait for its end:
 /// the oracle check ends it first. A failed read changes nothing.
 pub fn mail_watch(runner: *Runner) !void {
-    if (runner.oracle_source.len > 0 or runner.busy() or runner.oracle_open) return;
+    if (runner.oracle_source.len > 0) return;
+    if (runner.mail_hold) {
+        const held_ms = runner.clock.wall_ms();
+        const recent = held_ms - runner.mail_checked_ms < ORACLE_CHECK_MS;
+        if (runner.mail_checked_ms != 0 and recent) return;
+        runner.mail_checked_ms = held_ms;
+        return runner.held_tell();
+    }
+    // Released: the app hides Continue.
+    if (runner.mail_held != 0) try runner.held_tell();
+    if (runner.busy() or runner.oracle_open) return;
     if (runner.user_command != null) return;
     if (runner.oracle_cycle.asked_ms != 0) return;
     const now = runner.clock.wall_ms();
@@ -1418,6 +1448,93 @@ pub fn mail_watch(runner: *Runner) !void {
     defer arena_state.deinit();
     const text = try NoteSources.mail_delivery(arena_state.allocator(), runner.io, mails);
     try runner.begin_mail_turn(text);
+}
+
+/// The user acts (a prompt, Continue, a continuation's grant): held mail goes with it, and
+/// later mail starts turns again. The next watch runs at once.
+fn mail_release(runner: *Runner) void {
+    if (!runner.mail_hold) return;
+    runner.mail_hold = false;
+    runner.mail_checked_ms = 0;
+}
+
+/// Main's held mail as the app's inbox: the unread count, and one entry per line of
+/// `who: kind` for the first `HELD_NAMED_MAX` rows (then `… N more`). Released: zero. Told
+/// only when the count changes. A failed read changes nothing.
+fn held_tell(runner: *Runner) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var lines: std.Io.Writer.Allocating = .init(arena);
+    var count: u32 = 0;
+    if (runner.mail_hold) {
+        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        const recipient = recipient_of(&recipient_buffer, runner.session_id);
+        const db = runner.project_db;
+        const heads = worker_db.mail_unread_heads(db, arena, recipient, HELD_NAMED_MAX) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return,
+            };
+        count = worker_db.mail_unread(db, recipient) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        for (heads, 0..) |*mail, index| {
+            const separator: []const u8 = if (index > 0) "\n" else "";
+            lines.writer.print("{s}{s}: {s}", .{
+                separator, who_name(mail.sender), held_kind(mail),
+            }) catch return error.OutOfMemory;
+        }
+        if (count > HELD_NAMED_MAX) lines.writer.print(
+            "\n… {d} more",
+            .{count - HELD_NAMED_MAX},
+        ) catch return error.OutOfMemory;
+    }
+    if (count == runner.mail_held) return;
+    runner.mail_held = count;
+    var entries: std.ArrayList(protocol.MailEntry) = .empty;
+    if (count > 0) {
+        var time_buffer: [24]u8 = undefined;
+        const at = runner.now_text(&time_buffer);
+        var split = std.mem.splitScalar(u8, lines.written(), '\n');
+        while (split.next()) |line| {
+            try entries.append(arena, .{
+                .id = try arena.print("held-{d}", .{entries.items.len + 1}),
+                .from = "",
+                .text = std.mem.trimEnd(u8, line, "\r"),
+                .at = at,
+            });
+        }
+    }
+    _ = try runner.publish(
+        .@"inbox.updated",
+        runner.turn_or_null(),
+        null,
+        null,
+        protocol.InboxUpdatedData{ .count = count, .items = entries.items },
+        null,
+    );
+}
+
+/// Who a mail is from, read: "everyone" for `*`, "supervisor" for `supervisor` and the
+/// `sup:<session>` ids.
+fn who_name(sender: []const u8) []const u8 {
+    if (std.mem.eql(u8, sender, "*")) return "everyone";
+    if (std.mem.eql(u8, sender, "supervisor")) return "supervisor";
+    if (std.mem.startsWith(u8, sender, SESSION_PREFIX)) return "supervisor";
+    return sender;
+}
+
+/// A held mail's kind: the tag of a `[tag] …` text (`[ymir_worker completed] …`), else call
+/// or message.
+fn held_kind(mail: *const worker_db.Mail) []const u8 {
+    if (std.mem.startsWith(u8, mail.text, "[")) {
+        if (std.mem.findScalar(u8, mail.text, ']')) |end| {
+            if (end > 1) return mail.text[1..end];
+        }
+    }
+    return if (mail.call) "call" else "message";
 }
 
 pub const MailTurnError = @typeInfo(@typeInfo(
@@ -3620,6 +3737,8 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/providers/list" => runner.providers_list(arena, message),
         .@"x-ymir/providers/key" => runner.provider_key(arena, message),
         .@"x-ymir/providers/signin" => runner.provider_signin(arena, message),
+        .@"x-ymir/providers/custom" => runner.provider_custom(arena, message),
+        .@"x-ymir/providers/models" => runner.provider_models(arena, message),
         else => runner.reply_unsupported(
             message.id,
             message.method,
@@ -3899,6 +4018,10 @@ const ProviderUsageReply = struct {
     provider: ?[]const u8 = null,
     updated_at_ms: ?i64 = null,
     windows: ?[]const UsageSnapshot.WireRow = null,
+    /// Why the last read failed; absent after a good read.
+    failure: ?UsageCache.Failure = null,
+    /// The hold's time left before the next read; absent when none is held.
+    retry_in_ms: ?u32 = null,
 };
 
 fn provider_usage(
@@ -3930,6 +4053,8 @@ fn provider_usage(
     var value: ProviderUsageReply = .{
         .state = view.state,
         .provider = if (view.authorized) provider else null,
+        .failure = if (view.failure == .none) null else view.failure,
+        .retry_in_ms = if (view.retry_in_ms == 0) null else view.retry_in_ms,
     };
     var rows: [UsageSnapshot.ROWS_MAX]UsageSnapshot.WireRow = undefined;
     if (view.snapshot) |*snapshot| {
@@ -3993,6 +4118,24 @@ fn context_compact(runner: *Runner, arena: std.mem.Allocator, message: envelope.
         .failed => |reason| return runner.reply_kind(message.id, .internal, reason),
     }
     try runner.reply(message.id, protocol.ItemResult{ .item = "", .seq = runner.last_seq() });
+}
+
+/// `/compact` (the app's Compress): the fold of `context/compact`, now when idle, else before
+/// the next request; no turn and no user item.
+fn compact_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const compacted = runner.agent.compact(arena) catch |err| switch (err) {
+        error.OutOfMemory => return runner.reply_kind(message.id, .internal, "out of memory"),
+    };
+    switch (compacted) {
+        .none => {},
+        .changed => |compaction| try runner.publish_compaction(compaction),
+        .failed => |reason| return runner.reply_kind(message.id, .internal, reason),
+    }
+    return runner.reply(message.id, protocol.TurnStartResult{
+        .item = "",
+        .queued = false,
+        .seq = runner.writer.last_seq,
+    });
 }
 
 /// The rename is the runner's own event: its author is `LOCAL_AUTHOR`, whoever asked.
@@ -4143,6 +4286,19 @@ fn turn_start(
         if (command_rest(input.text, "/ymir-workers")) |routes| {
             if (runner.coordinator) |coordinator| try coordinator.workers_routes(arena, routes);
         }
+        if (std.mem.eql(u8, input.text, CONTINUE_COMMAND)) {
+            runner.mail_release();
+            return runner.reply(message.id, protocol.TurnStartResult{
+                .item = "",
+                .queued = false,
+                .seq = runner.writer.last_seq,
+            });
+        }
+        if (std.mem.eql(u8, input.text, COMPACT_COMMAND) or
+            std.mem.eql(u8, input.text, FOLD_COMMAND))
+        {
+            return runner.compact_command(arena, message);
+        }
         if (std.mem.startsWith(u8, input.text, CLIENT_COMMAND)) {
             return runner.reply(message.id, protocol.TurnStartResult{
                 .item = "",
@@ -4158,6 +4314,8 @@ fn turn_start(
         rpc_error.data.?.retry_after_ms = RETRY_AFTER_MS;
         return runner.reply_error(message.id, rpc_error);
     }
+    // The user acts: held mail goes with this message.
+    runner.mail_release();
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
     runner.continuation.invalidate(.User_Input);
@@ -4270,6 +4428,8 @@ pub fn continuation_poll(runner: *Runner) !void {
         var id_buffer: [ID_BYTES]u8 = undefined;
         const id = runner.new_id(&id_buffer, "u");
         errdefer runner.continuation.invalidate(.Provider_Error);
+        // The user's grant: held mail goes with its first request.
+        runner.mail_release();
         return runner.begin_prompt(id, .{ .text = text }, .steer, LOCAL_AUTHOR, .continuation);
     }
     if (before != runner.continuation.state) {
@@ -6881,7 +7041,9 @@ fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     const keys = runner.keys orelse
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
     try runner.signin_sync(arena);
-    try runner.reply(message.id, try providers_of(arena, runner.provider_sources(keys)));
+    var list = try providers_of(arena, runner.provider_sources(keys));
+    list.claude = try provider_check.claude_status(arena, runner.io, keys.shell);
+    try runner.reply(message.id, list);
 }
 
 /// `x-ymir/providers/key`: writes or removes a provider's key in ymir's env file.
@@ -6892,11 +7054,62 @@ fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
     const keys = runner.keys orelse
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
     const sources = runner.provider_sources(keys);
-    switch (try provider_key_set(arena, sources, params.provider, params.key)) {
-        .list => |list| try runner.reply(message.id, list),
-        .refused => |refused| try runner.reply_path(message.id, refused.path, refused.text),
-        .failed => |text| try runner.reply_kind(message.id, .internal, text),
+    const outcome = try provider_key_set(arena, sources, params.provider, params.key);
+    try runner.reply_outcome(message.id, outcome);
+}
+
+fn reply_outcome(runner: *Runner, id: codec.Raw, outcome: KeyOutcome) !void {
+    switch (outcome) {
+        .list => |list| try runner.reply(id, list),
+        .models => |models| try runner.reply(id, models),
+        .refused => |refused| try runner.reply_path(id, refused.path, refused.text),
+        .failed => |text| try runner.reply_kind(id, .internal, text),
     }
+}
+
+/// `x-ymir/providers/models`: "Refresh models" of a provider whose API lists its models.
+fn provider_models(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XProviderModelsParams, arena, message) orelse
+        return;
+    const keys = runner.keys orelse
+        return runner.reply_unsupported(message.id, message.method, "no provider keys here");
+    const sources = runner.provider_sources(keys);
+    try runner.reply_outcome(message.id, try provider_models_get(arena, sources, params.provider));
+}
+
+/// The list of `provider`'s API, read with its key. A provider with no list here or with no
+/// key is refused at `provider`; no list gives the published models and the reference's text.
+pub fn provider_models_get(
+    arena: std.mem.Allocator,
+    sources: ProviderSources,
+    provider: []const u8,
+) error{OutOfMemory}!KeyOutcome {
+    const descriptor = descriptor_module.find(provider) orelse
+        return .{ .refused = .{ .path = "provider", .text = "this provider has no model list" } };
+    if (!api_catalog.managed(provider)) {
+        return .{ .refused = .{ .path = "provider", .text = "this provider has no model list" } };
+    }
+    const key = sources.keys.env.get(descriptor.key_env) orelse "";
+    if (key.len == 0 or !provider_check.secret_ok(key)) {
+        return .{ .refused = .{ .path = "provider", .text = "this provider has no key" } };
+    }
+    var listed: []const api_catalog.Listed = &.{};
+    if (try api_catalog.fetch(arena, sources.transport, descriptor.base_url, key)) |body| {
+        listed = try api_catalog.parse(arena, provider, body);
+    }
+    var message: []const u8 = "";
+    if (listed.len == 0) {
+        listed = api_catalog.fallback(provider);
+        message = api_catalog.UNAVAILABLE;
+    }
+    const models = try arena.alloc(protocol.ModelInfo, listed.len);
+    for (listed, models) |model, *out| out.* = .{
+        .provider = provider,
+        .id = model.id,
+        .name = model.name,
+        .context_window = if (model.window > 0) model.window else descriptor_module.WINDOW_DEFAULT,
+    };
+    return .{ .models = .{ .models = models, .message = message } };
 }
 
 /// Where the Providers list reads from: the env file's keys, the provider plugins and the
@@ -6907,6 +7120,8 @@ pub const ProviderSources = struct {
     signin: ?*ChatgptSignin = null,
     /// The ChatGPT row signs in in the browser (`x-ymir/providers/signin`).
     sign_in: bool,
+    /// Sends the check of a key; null: no check can go out.
+    transport: ?provider_check.Transport = null,
 };
 
 /// How a key change of `x-ymir/providers/key` ends.
@@ -6917,6 +7132,8 @@ pub const KeyOutcome = union(enum) {
     refused: struct { path: []const u8, text: []const u8 },
     /// An `internal` error: the env file did not change.
     failed: []const u8,
+    /// `x-ymir/providers/models`: the provider's list.
+    models: protocol.XProviderModelsResult,
 };
 
 /// Writes or removes (`key` null) the key of `provider` in ymir's env file.
@@ -6935,16 +7152,122 @@ pub fn provider_key_set(
     if (key_env.len == 0) {
         return .{ .refused = .{ .path = "provider", .text = "this provider takes no key" } };
     }
+    var message: []const u8 = provider_check.REMOVED;
     if (key) |text| {
         if (!provider_keys.valid_key(text)) return .{ .refused = .{
             .path = "key",
             .text = "one line of printable ASCII with no space or quote",
         } };
+        message = provider_check.UNCHECKED;
+        // The provider answers first: a key it refuses is not saved.
+        if (provider_check.verify_of(provider)) |verify| {
+            const code = try provider_check.check(
+                arena,
+                sources.transport,
+                verify.url,
+                text,
+                verify.header,
+            );
+            if (!provider_check.passed(code)) return .{ .refused = .{
+                .path = "key",
+                .text = try arena.print(provider_check.REFUSED, .{&code}),
+            } };
+            message = provider_check.CHECKED;
+        }
     }
     sources.keys.set(arena, key_env, key) catch |err| {
         return .{ .failed = try key_error_text(arena, sources.keys, err) };
     };
-    return .{ .list = try providers_of(arena, sources) };
+    var list = try providers_of(arena, sources);
+    list.message = message;
+    return .{ .list = list };
+}
+
+/// `x-ymir/providers/custom`: adds, changes or removes a custom OpenAI-compatible provider in
+/// ymir's env file. The reply is the new list.
+fn provider_custom(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XProviderCustomParams, arena, message) orelse
+        return;
+    const keys = runner.keys orelse
+        return runner.reply_unsupported(message.id, message.method, "no provider keys here");
+    const change: CustomChange = .{
+        .name = params.name,
+        .url = params.url,
+        .key = params.key,
+        .models = params.models,
+        .remove = params.remove,
+    };
+    const outcome = try provider_custom_set(arena, runner.provider_sources(keys), change);
+    try runner.reply_outcome(message.id, outcome);
+}
+
+/// A change of `x-ymir/providers/custom`.
+pub const CustomChange = struct {
+    name: []const u8,
+    url: []const u8 = "",
+    key: []const u8 = "",
+    models: []const u8 = "",
+    remove: bool = false,
+};
+
+/// The most bytes of a custom provider's name.
+const CUSTOM_NAME_BYTES_MAX = 64;
+
+/// Saves a custom provider once `<url>/models` answers with its key, or removes its variables
+/// (`remove`). The steps and texts of the reference's custom form (odin/ymir a0301b53d,
+/// src/gui/app_providers.odin:836-862, 470-479, 868-872).
+pub fn provider_custom_set(
+    arena: std.mem.Allocator,
+    sources: ProviderSources,
+    change: CustomChange,
+) error{OutOfMemory}!KeyOutcome {
+    const space = " \t\r\n";
+    const name = std.mem.trim(u8, change.name, space);
+    if (name.len == 0 or name.len > CUSTOM_NAME_BYTES_MAX) {
+        return .{ .refused = .{ .path = "name", .text = "a name of 1 to 64 bytes" } };
+    }
+    const names = [3][]const u8{
+        try provider_check.custom_var(arena, name, "URL"),
+        try provider_check.custom_var(arena, name, "KEY"),
+        try provider_check.custom_var(arena, name, "MODELS"),
+    };
+    var message: []const u8 = provider_check.REMOVED;
+    var values = [3]?[]const u8{ null, null, null };
+    if (!change.remove) {
+        const url = std.mem.trimEnd(u8, std.mem.trim(u8, change.url, space), "/");
+        if (url.len == 0) return .{ .refused = .{ .path = "url", .text = "a base URL" } };
+        const key = std.mem.trim(u8, change.key, space);
+        const models = std.mem.trim(u8, change.models, space);
+        const fits = url.len <= provider_keys.KEY_BYTES_MAX and
+            key.len <= provider_keys.KEY_BYTES_MAX and
+            models.len <= provider_keys.KEY_BYTES_MAX;
+        if (!fits or !provider_check.secret_ok(key) or !provider_check.secret_ok(url) or
+            !provider_check.secret_ok(models))
+        {
+            return .{ .refused = .{
+                .path = "key",
+                .text = try arena.print(provider_check.REFUSED, .{"?"}),
+            } };
+        }
+        const models_url = try std.mem.concat(arena, u8, &.{ url, "/models" });
+        const code = try provider_check.check(arena, sources.transport, models_url, key, .bearer);
+        if (!provider_check.passed(code)) return .{ .refused = .{
+            .path = "url",
+            .text = try arena.print(provider_check.REFUSED, .{&code}),
+        } };
+        values = .{ url, key, models };
+        message = provider_check.CHECKED;
+    }
+    var changes: [3]env_file.Change = undefined;
+    for (names, values, &changes) |variable, value, *out| {
+        out.* = .{ .name = variable, .value = value };
+    }
+    sources.keys.write(arena, &changes) catch |err| {
+        return .{ .failed = try key_error_text(arena, sources.keys, err) };
+    };
+    var list = try providers_of(arena, sources);
+    list.message = message;
+    return .{ .list = list };
 }
 
 fn provider_sources(runner: *Runner, keys: *provider_keys.Keys) ProviderSources {
@@ -6953,6 +7276,7 @@ fn provider_sources(runner: *Runner, keys: *provider_keys.Keys) ProviderSources 
         .plugins = runner.plugins,
         .signin = runner.signin,
         .sign_in = runner.signin != null,
+        .transport = runner.key_check,
     };
 }
 
@@ -7071,7 +7395,12 @@ pub fn providers_of(
             .message = status.message,
         };
     }
-    return .{ .providers = listed[0..count], .env_file = keys.path, .signin = signin };
+    return .{
+        .providers = listed[0..count],
+        .env_file = keys.path,
+        .signin = signin,
+        .custom = try provider_check.custom_of(arena, keys),
+    };
 }
 
 fn provider_setting(
@@ -7091,6 +7420,7 @@ fn provider_setting(
             .file => .file,
         },
         .sign_in = sign_in,
+        .verify = provider_check.verify_of(id) != null,
     };
 }
 

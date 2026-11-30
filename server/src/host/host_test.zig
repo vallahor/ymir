@@ -1883,11 +1883,31 @@ test "host: pre-session project settings and catalog before create" {
         "{{\"session\":\"\",\"project\":\"{s}\",\"provider\":\"anthropic\",\"key\":\"sk-test\"}}",
         .{&resolved.id},
     );
-    const keyed = try send_request(&client, &providers_line, 51, "x-ymir/providers/key", key_save);
+    // A test build sends no key to a real provider: the check has no answer, so the key of a
+    // provider with a check is refused and not saved.
+    // reference: src/gui/app_providers.odin:451-456
+    const refused_key =
+        try send_request(&client, &providers_line, 51, "x-ymir/providers/key", key_save);
+    try testing.expect(std.mem.find(
+        u8,
+        refused_key,
+        "\"message\":\"The provider refused it (000)\"",
+    ) != null);
+    try testing.expect(before.providers[0].verify);
+    const zai_save = try arena.print(
+        "{{\"session\":\"\",\"project\":\"{s}\",\"provider\":\"zai\",\"key\":\"zai-test\"}}",
+        .{&resolved.id},
+    );
+    const keyed = try send_request(&client, &providers_line, 52, "x-ymir/providers/key", zai_save);
     const after = try codec.decode(protocol.XProvidersResult, arena, try result_of(keyed), null);
-    try testing.expectEqual(protocol.XKeySource.file, after.providers[0].key);
+    try testing.expectEqual(protocol.XKeySource.none, after.providers[0].key);
+    try testing.expectEqualStrings(
+        "Saved (this provider has nothing ymir can check it with)",
+        after.message,
+    );
     const env_text = try cwd.readFileAlloc(io, env_path, arena, .limited(4096));
-    try testing.expect(std.mem.find(u8, env_text, "ANTHROPIC_API_KEY") != null);
+    try testing.expect(std.mem.find(u8, env_text, "ANTHROPIC_API_KEY") == null);
+    try testing.expect(std.mem.find(u8, env_text, "ZAI_API_KEY=zai-test") != null);
     const draft_save = try arena.print(
         "{{\"session\":\"\",\"project\":\"{s}\",\"scope\":\"project\",\"values\":{{" ++
             "\"model\":\"fixture/draft\",\"thinking\":\"high\"}}}}",
@@ -3861,6 +3881,104 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     thread.join();
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
+}
+
+// no reference test: `git grep -n 'session/read' a0301b53d -- '*_test.odin'` sends no root.
+// Expected from the reference host: a `root` member registers its project before the
+// session lookup, and that project is the one searched (src/host/host.odin:339,381); the
+// app's resume handshake sends it (src/host_conn/host_conn_unix.odin:73).
+test "host: session/read with root opens a session of a project the host did not know" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var storage: std.heap.ArenaAllocator = .init(gpa);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const cwd: std.Io.Dir = .cwd();
+    defer cwd.deleteTree(io, root) catch |err|
+        std.log.warn("session/read root test: remove {s}: {t}", .{ root, err });
+    const listen_dir = try arena.print("{s}/l", .{root});
+    const state = try arena.print("{s}/s", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
+        listen_dir, state,
+    } });
+    try cwd.createDirPath(io, state);
+    const db_path = try session_module.db_path(gpa, root, "s_1");
+    defer gpa.free(db_path);
+    var writer = try session_module.Writer.open(gpa, io, db_path, "s_1", 1);
+    writer.close();
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .state_root = state,
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // No root: no project of the host holds the session.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
+    const missing = try client.expect("\"id\":2,");
+    try testing.expect(std.mem.find(u8, missing, "no such session") != null);
+    try testing.expectEqual(0, stub.starts.load(.acquire));
+
+    // With root: the host registers the project and starts the session's runner there.
+    var line_buffer: [1 << 12]u8 = undefined;
+    try client.send(try std.mem.print(
+        &line_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
+            "{{\"session\":\"s_1\",\"root\":\"{s}\"}}}}\n",
+        .{root},
+    ));
+    for (0..500) |_| {
+        if (stub.runner_fd.load(.acquire) >= 0) break;
+        sleep_ms(10);
+    }
+    var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
+    try testing.expect(runner.fd >= 0);
+    defer host.fd_module.close(runner.fd);
+    try testing.expectEqualStrings("s_1", stub.session[0..stub.session_len]);
+    const forwarded = try runner.expect("\"method\":\"session/read\"");
+    const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
+    var id_end = id_start;
+    while (id_end < forwarded.len and forwarded[id_end] >= '0' and
+        forwarded[id_end] <= '9') id_end += 1;
+    try runner.send(try std.mem.print(
+        &line_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n",
+        .{forwarded[id_start..id_end]},
+    ));
+    const opened = try client.expect("\"id\":3,");
+    try testing.expect(std.mem.find(u8, opened, "\"result\":{}") != null);
 }
 
 test "host workers: worker.updated is durable: the root session's runner stores it, and a client that subscribes again with after_seq gets it with its seq" {

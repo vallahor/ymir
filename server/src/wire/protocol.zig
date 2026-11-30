@@ -1193,6 +1193,8 @@ pub const XProvider = struct {
     key: XKeySource,
     /// It signs in in the browser (`x-ymir/providers/signin`).
     sign_in: bool = false,
+    /// The provider checks a key before it is saved ("Verify & save").
+    verify: bool = false,
 };
 
 /// The state of the browser sign-in (`x-ymir/providers/signin`).
@@ -1211,6 +1213,58 @@ pub const XProvidersResult = struct {
     env_file: []const u8,
     /// The ChatGPT sign-in.
     signin: XSignin = .{},
+    /// After `x-ymir/providers/key` or `x-ymir/providers/custom`: "Checked and saved", "Saved
+    /// (this provider has nothing ymir can check it with)" or "Key removed"; empty otherwise.
+    message: []const u8 = "",
+    /// The custom OpenAI-compatible providers of ymir's env file, by name.
+    custom: []const XCustomProvider = &.{},
+    /// Claude Code's own login (`claude auth status`); `x-ymir/providers/list` only, else not
+    /// `known`.
+    claude: XClaudeLogin = .{},
+};
+
+pub const XProviderModelsParams = struct {
+    session: []const u8,
+    /// A provider whose API lists its models: `openai`, `zai` or `zai-api`.
+    provider: []const u8,
+};
+
+pub const XProviderModelsResult = struct {
+    /// The models that the provider's API lists; on a failure, its published models (or none).
+    models: []const ModelInfo = &.{},
+    /// Why no list came; empty when one came.
+    message: []const u8 = "",
+};
+
+pub const XClaudeLogin = struct {
+    /// The status was asked.
+    known: bool = false,
+    logged_in: bool = false,
+    /// How it is logged in: "claude.ai" (a subscription) or another method.
+    method: []const u8 = "",
+    email: []const u8 = "",
+    /// The subscription plan, such as "max".
+    plan: []const u8 = "",
+};
+
+pub const XCustomProvider = struct {
+    /// The provider id of its models, in small letters.
+    name: []const u8,
+    /// The base URL, up to `/v1`.
+    url: []const u8,
+};
+
+pub const XProviderCustomParams = struct {
+    session: []const u8,
+    /// The custom provider; its variables are `YMIR_PROVIDER_<NAME>_URL`, `_KEY`, `_MODELS`.
+    name: []const u8,
+    url: []const u8 = "",
+    /// Empty for a local server.
+    key: []const u8 = "",
+    /// Model ids, comma separated.
+    models: []const u8 = "",
+    /// True removes the provider's variables.
+    remove: bool = false,
 };
 
 /// `sign_in` starts the browser sign-in, `cancel` stops its wait, `sign_out` removes the login.
@@ -1846,6 +1900,8 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/providers/list", SessionParams, XProvidersResult),
     types("x-ymir/providers/key", XProviderKeyParams, XProvidersResult),
     types("x-ymir/providers/signin", XProviderSigninParams, XProviderSigninResult),
+    types("x-ymir/providers/custom", XProviderCustomParams, XProvidersResult),
+    types("x-ymir/providers/models", XProviderModelsParams, XProviderModelsResult),
 };
 
 comptime {
