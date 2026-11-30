@@ -1772,6 +1772,65 @@ test "app Diff gap centers three dots above the bottom border in each theme" {
     }
 }
 
+/// Hover a toolbar control for the tooltip delay and give its tooltip text.
+fn toolbar_tip(t: *Testing, ctx: *Context, app: *App, tag: []const u8) ![]const u8 {
+    try t.move_to(ctx, tag);
+    _ = try t.settle(ctx, app);
+    t.clock_ms += 500;
+    _ = try t.settle(ctx, app);
+    const tip = ctx.tooltip_request orelse return error.MissingTooltip;
+    try testing.expect(tip.owner == ctx.find_tag(tag).?);
+    return ctx.event_text(tip.text);
+}
+
+// reference: src/gui/app_panel.odin:346 (toolbar_items) and :405 (toolbar_views); the texts are
+// the EN strings of src/i18n/i18n.odin:1525-1555 (diff_refresh, diff_collapse_all, ...).
+test "app Diff toolbar: each control shows the reference tooltip for its state" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("Refresh diff", try toolbar_tip(&t, ctx, &app, "refresh"));
+    try testing.expectEqualStrings("Net Git changes for all visible files in this source, " ++
+        "not just the selected file. Hidden test files are excluded. Transcript edit totals " ++
+        "can count repeated edits and omit command-produced changes.", try toolbar_tip(
+        &t,
+        ctx,
+        &app,
+        "diff_counts",
+    ));
+    try testing.expectEqualStrings("Collapse all files", try toolbar_tip(&t, ctx, &app, "all"));
+    try testing.expectEqualStrings("Stacked view", try toolbar_tip(&t, ctx, &app, "stacked"));
+    try testing.expectEqualStrings("Split view", try toolbar_tip(&t, ctx, &app, "split"));
+    const wrap = try toolbar_tip(&t, ctx, &app, "wrap");
+    try testing.expectEqualStrings("Disable line wrapping", wrap);
+    const ws = try toolbar_tip(&t, ctx, &app, "ws");
+    try testing.expectEqualStrings("Show whitespace changes", ws);
+    try testing.expectEqualStrings("Show file tree", try toolbar_tip(&t, ctx, &app, "tree"));
+    app.diff.wrap = false;
+    app.diff.tree = true;
+    app.diff.whitespace = true;
+    for (app.diff.files[0..app.diff.count]) |*file| file.open = false;
+    ctx.refresh(@src());
+    const wrap_off = try toolbar_tip(&t, ctx, &app, "wrap");
+    try testing.expectEqualStrings("Enable line wrapping", wrap_off);
+    const ws_off = try toolbar_tip(&t, ctx, &app, "ws");
+    try testing.expectEqualStrings("Hide whitespace changes", ws_off);
+    try testing.expectEqualStrings("Hide file tree", try toolbar_tip(&t, ctx, &app, "tree"));
+    try testing.expectEqualStrings("Expand all files", try toolbar_tip(&t, ctx, &app, "all"));
+    app.diff.pick = .all;
+    ctx.refresh(@src());
+    try testing.expectEqualStrings("Hiding whitespace works on the Branch source only " ++
+        "(staging needs exact patches)", try toolbar_tip(&t, ctx, &app, "ws"));
+    try testing.expectEqualStrings("Exact recorded edit/write patches only, not all worktree " ++
+        "changes. Repeated edits count again. Shell commands and missing patches are not " ++
+        "included.", try toolbar_tip(&t, ctx, &app, "source"));
+}
+
 // no reference test: the reference bar is DIFF_BAR :: 3 (src/gui/app_diff.odin:28); lesson 127
 // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md)
 // makes it 2 px in the chat and the panel. The code keeps its x.
