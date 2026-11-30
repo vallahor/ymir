@@ -540,7 +540,10 @@ pub const Status = struct {
             .color = if (pixels) .faint_text else .muted,
             .wrap = .none,
         };
-        if (status.context_window > 0) {
+        if (status.context_window > 0 and pixels) {
+            try status.draw_ring_part(ctx, .none);
+            if (more_skills != null) leading += status.ring_part_width(ctx) + gap;
+        } else if (status.context_window > 0) {
             var buffer: [PART_BYTES_MAX]u8 = undefined;
             const tokens = format_tokens(&buffer, status.context_tokens, status.context_window);
             _ = try ymui.label(ctx, @src(), tokens, small);
@@ -683,6 +686,7 @@ pub const Status = struct {
                     break :chip ctx.text_size(.small, label).width + 2 * ctx.metrics.gap(.lg);
                 },
                 .fill => 0,
+                .ctx => if (status.context_window > 0) status.ring_part_width(ctx) else -1,
                 else => if (status.format_text(&buffer, kind, text)) |label|
                     ctx.text_size(.small, label).width
                 else
@@ -750,6 +754,8 @@ pub const Status = struct {
                 );
             } else if (kind == .skills) {
                 if (try draw_skills_chip(ctx, skills.?)) action = .skills;
+            } else if (kind == .ctx) {
+                try status.draw_ring_part(ctx, .{ .number = index });
             } else {
                 var label = small;
                 label.key = .{ .number = index };
@@ -769,19 +775,87 @@ pub const Status = struct {
     ) ?[]const u8 {
         return switch (kind) {
             .text, .space, .separator => text,
-            .ctx => if (status.context_window > 0)
-                format_tokens(buffer, status.context_tokens, status.context_window)
-            else
-                null,
             .tokens => format_totals(buffer, status.input, status.output),
             .cost => if (status.cost) |amount|
                 std.mem.print(buffer, "${d:.2}", .{amount}) catch "$?"
             else
                 null,
-            .more, .usage, .skills, .fill => unreachable,
+            .ctx, .more, .usage, .skills, .fill => unreachable,
         };
     }
+
+    /// The text after the ring: the percent, or "–/200k" while the agent has no count.
+    fn ring_text(status: *const Status, buffer: *[PART_BYTES_MAX]u8) []const u8 {
+        if (status.context_percent()) |percent| {
+            return std.mem.print(buffer, "{d}%", .{percent}) catch unreachable;
+        }
+        var w: std.Io.Writer = .fixed(buffer);
+        w.writeAll("–/") catch unreachable;
+        write_count(&w, status.context_window) catch unreachable;
+        return w.buffered();
+    }
+
+    fn ring_part_width(status: *const Status, ctx: *Context) f32 {
+        var buffer: [PART_BYTES_MAX]u8 = undefined;
+        const scale = ctx.metrics.line / 20;
+        const text = status.ring_text(&buffer);
+        return (RING_PX + RING_GAP_PX) * scale + ctx.text_size(.small, text).width;
+    }
+
+    /// The {ctx} part in pixels: a ring filled clockwise from 12 o'clock by the context use,
+    /// then its text.
+    fn draw_ring_part(status: *const Status, ctx: *Context, key: ymui.id.Key) Error!void {
+        var buffer: [PART_BYTES_MAX]u8 = undefined;
+        const scale = ctx.metrics.line / 20;
+        const diameter = RING_PX * scale;
+        const percent = status.context_percent();
+        const color = ring_color(percent);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = key,
+            .tag = "status_ctx",
+            .height = .{ .fixed = ctx.metrics.line },
+            .align_y = .center,
+        });
+        defer ymui.row_end(ctx);
+        {
+            const canvas = try ymui.canvas_begin(ctx, @src(), .{
+                .tag = "status_ctx_ring",
+                .width = .{ .fixed = diameter },
+                .height = .{ .fixed = diameter },
+            });
+            defer ymui.canvas_end(ctx);
+            const thick = @max(2.5 * scale, 1);
+            const center: ymui.Canvas.Point = .{ .x = diameter / 2, .y = diameter / 2 };
+            const radius = diameter / 2 - thick / 2;
+            const track: ymui.Canvas.LineOptions = .{ .color = .border_focus, .width = thick };
+            try canvas.arc(center, radius, 0, std.math.tau, track);
+            const used = percent orelse 0;
+            if (used > 0) {
+                const fraction: f32 = @floatFromInt(@min(used, 100));
+                // A sliver shows that something is used.
+                const sweep = @max(fraction / 100, 0.04) * std.math.tau;
+                const fill: ymui.Canvas.LineOptions = .{ .color = color, .width = thick };
+                try canvas.arc(center, radius, -std.math.pi / 2.0, sweep, fill);
+            }
+        }
+        _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = RING_GAP_PX * scale } });
+        ymui.box_end(ctx);
+        const label: ymui.element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
+        _ = try ymui.label(ctx, @src(), status.ring_text(&buffer), label);
+    }
 };
+
+/// The ring's diameter and the gap before its text, in logical px at a 20 px line.
+const RING_PX = 13;
+const RING_GAP_PX = 5;
+
+/// Dim under 70 %, warning under 90 %, danger above.
+fn ring_color(percent: ?i128) ymui.command.ColorToken {
+    const value = percent orelse 0;
+    if (value < 70) return .muted;
+    if (value < 90) return .warning;
+    return .danger;
+}
 
 fn skills_chip_label(buffer: *[PART_BYTES_MAX]u8, button: SkillsButton) []const u8 {
     return std.mem.print(buffer, "Skills ({d})", .{button.loaded}) catch unreachable;

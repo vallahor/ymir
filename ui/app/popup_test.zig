@@ -1447,7 +1447,7 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     const tags = [_][]const u8{ "timeline", "status", "status_more", "prompt" };
     var centers: [tags.len]ymui.metrics.Point = undefined;
     for (tags, &centers) |tag, *center| center.* = try Testing.center_of(screen.ctx, tag);
-    for ([_][]const u8{ "10/100", "↑30", "↓20", "$1.00", "Skills (1)", "wk", "42%" }) |field| {
+    for ([_][]const u8{ "10%", "↑30", "↓20", "$1.00", "Skills (1)", "wk", "42%" }) |field| {
         try testing.expect(std.mem.find(u8, screen.t.recorded(), field) != null);
     }
     try screen.t.press_key(.escape, .{});
@@ -1595,7 +1595,7 @@ fn more_pixels(scale: f32, theme: ymui.themes.ThemeId) !void {
     try screen.t.press_key(.escape, .{});
     try screen.settle();
     // The test font advance is fixed, even when icon and spacing metrics double.
-    screen.t.frame_metrics.size.width = 560;
+    screen.t.frame_metrics.size.width = 500;
     screen.app.status.no_key = true;
     screen.app.status.context_tokens = 123456;
     screen.app.status.context_window = 200000;
@@ -1643,7 +1643,8 @@ fn more_composition(width: f32, density: f32) !void {
         const bytes = frame.bytes(cmd.kind.text.text);
         if (std.mem.eql(u8, bytes, "⋯")) continue;
         if (fields == 0) {
-            try testing.expectEqual(row.x, cmd.box.x);
+            // The context ring (13 px) and its 5 px gap come before the first text.
+            try testing.expectEqual(row.x + 18, cmd.box.x);
             const timeline = ctx.box_of(ctx.find_tag("timeline").?).?;
             const end = timeline.y + timeline.height;
             // The recorder supplies centered font boxes; a fractional line must not become
