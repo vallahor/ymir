@@ -50,6 +50,8 @@ pub const Error = error{ TooManyWorkers, InvalidWorker };
 
 const TITLE_BYTES_MAX = @import("app.zig").TITLE_BYTES_MAX;
 const DISPLAY_BYTES_MAX = 96;
+/// The host's limit of `display_description` (server/src/workers/tools.zig: "≤320 bytes").
+const DESCRIPTION_BYTES_MAX = 320;
 const PLAN_LABEL_BYTES_MAX = "P step ".len + 2 * 19; // Two positive i64 values.
 
 const Identity = struct {
@@ -57,7 +59,18 @@ const Identity = struct {
     display_len: u8 = 0,
     name: [TITLE_BYTES_MAX]u8 = undefined,
     name_len: ?u16 = null,
+    description: [DESCRIPTION_BYTES_MAX]u8 = undefined,
+    description_len: u16 = 0,
 };
+
+/// The worker's `display_description` of its state value, cut to its limit at a codepoint;
+/// "" for none. Its line breaks stay: the card puts them on one line.
+fn description_text(value: wire.Value) []const u8 {
+    if (value != .object) return "";
+    const field = value.object.get("display_description") orelse return "";
+    if (field != .string or !std.unicode.utf8ValidateSlice(field.string)) return "";
+    return @import("markdown.zig").clip_utf8(field.string, DESCRIPTION_BYTES_MAX);
+}
 
 fn display_text(value: wire.Value) []const u8 {
     if (value != .object) return "";
@@ -302,6 +315,16 @@ pub const Tabs = struct {
         const title = display_text(value);
         @memcpy(identity.display[0..title.len], title);
         identity.display_len = @intCast(title.len);
+        const objective = description_text(value);
+        @memcpy(identity.description[0..objective.len], objective);
+        identity.description_len = @intCast(objective.len);
+    }
+
+    /// The worker's display description; "" for none.
+    pub fn description(self: *const Tabs, index: u32) []const u8 {
+        std.debug.assert(index < self.count);
+        const identity = &self.identities[index];
+        return identity.description[0..identity.description_len];
     }
 
     pub fn find(self: *const Tabs, id: []const u8) ?Worker {
