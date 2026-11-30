@@ -112,6 +112,8 @@ pub const Window = struct {
     select: controls.Select = .{},
     /// Restore defaults is at work: the next schema row to look at.
     restoring: ?u8 = null,
+    /// Restore defaults asks first: the bar under the title names what changes.
+    confirm: bool = false,
     bytes: [palette_file.FILTER_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     cursor: u32 = 0,
@@ -166,6 +168,7 @@ pub const Window = struct {
         window.reveal = REVEAL_FRAMES;
         window.select = .{};
         window.restoring = null;
+        window.confirm = false;
         window.search_undo.clear();
         window.len = 0;
         window.cursor = 0;
@@ -219,19 +222,29 @@ pub const Window = struct {
         // The menu takes its presses and keys before the rows under it.
         _ = window.field_menu.take_input(ctx, !palette.shown);
         const pixel_settings = ctx.metrics.unit == .pixel;
-        const local_dirty = if (pixel_settings) switch (window.schema_page orelse .general) {
-            .appearance => !shadows.* or motion.enabled != motion.system_default or
-                !std.meta.eql(spacing.*, Spacing.DEFAULT) or
-                ui_font.* != Spacing.UI_FONT_DEFAULT or
-                code_font.* != Spacing.CODE_FONT_DEFAULT or
-                themes.selected.get(.interface) != .inherit or
-                themes.selected.get(.code) != .inherit,
-            .status_bar => status_format.value().len > 0,
-            else => false,
-        } else false;
+        const local: LocalDiffs = if (pixel_settings) switch (window.schema_page orelse .general) {
+            .appearance => .{
+                .theme_ui = themes.selected.get(.interface) != .inherit,
+                .theme_code = themes.selected.get(.code) != .inherit,
+                .shadows = !shadows.*,
+                .motion = motion.enabled != motion.system_default,
+                .spacing = !std.meta.eql(spacing.*, Spacing.DEFAULT),
+                .ui_font = ui_font.* != Spacing.UI_FONT_DEFAULT,
+                .code_font = code_font.* != Spacing.CODE_FONT_DEFAULT,
+            },
+            .status_bar => .{ .status_row = status_format.value().len > 0 },
+            else => .{},
+        } else .{};
         const dirty = main_session and page_dirty(palette, window.schema_page orelse .general);
-        const restore = try window.title_bar(ctx, palette, sizes, editing, local_dirty or dirty);
+        const asked = try window.title_bar(ctx, palette, sizes, editing, local.any() or dirty);
         if (!window.shown) return null;
+        if (asked) {
+            window.confirm = true;
+            ctx.refresh(@src());
+        }
+        if (editing or !(local.any() or dirty)) window.confirm = false;
+        const restore = window.confirm and
+            try window.restore_confirm(ctx, palette, local, main_session);
         if (restore) {
             window.restoring = if (main_session) 0 else null;
             if (pixel_settings) switch (window.schema_page orelse .general) {
@@ -383,7 +396,7 @@ pub const Window = struct {
         });
         try ymui.spacer(ctx, @src(), .none);
         var restore = false;
-        if (window.schema_page != null and !editing) {
+        if (window.schema_page != null and !editing and !window.confirm) {
             const disabled = window.restoring != null or !dirty;
             restore = if (sizes.narrow) try ymui.icon_button(ctx, @src(), controls.RESET_ICON, .{
                 .tip = "Restore defaults",
@@ -402,6 +415,56 @@ pub const Window = struct {
         });
         ymui.row_end(ctx);
         if (closed) window.close(ctx, palette);
+        return restore;
+    }
+
+    /// Under the title bar after Restore defaults: what will change, then Cancel and Restore.
+    /// True when Restore fired.
+    fn restore_confirm(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        local: LocalDiffs,
+        main_session: bool,
+    ) Error!bool {
+        var buffer: [RESTORE_TEXT_BYTES_MAX]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        const page = window.schema_page orelse .general;
+        restore_text(&writer, palette, page, local, main_session) catch |err| switch (err) {
+            // A list longer than the buffer shows its start.
+            error.WriteFailed => {},
+        };
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .width = .grow,
+            .padding_x = .lg,
+            .padding_bottom = .sm,
+        });
+        defer ymui.column_end(ctx);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "settings_confirm",
+            .width = .grow,
+            .padding_left = .md,
+            .padding_right = .sm,
+            .padding_y = .sm,
+            .gap = .md,
+            .align_y = .center,
+            .fill = .selection,
+            .radius = .card,
+        });
+        defer ymui.row_end(ctx);
+        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow });
+        _ = try ymui.label(ctx, @src(), writer.buffered(), .{});
+        ymui.column_end(ctx);
+        // src/i18n/i18n.odin:790 (cancel_btn), :2414 (set_restore_ok)
+        if (try controls.text_button(ctx, @src(), "Cancel", .{ .tag = "restore_cancel" })) {
+            window.confirm = false;
+            ctx.refresh(@src());
+        }
+        const restore = try controls.text_button(ctx, @src(), "Restore", .{ .tag = "restore_ok" });
+        if (restore) {
+            window.confirm = false;
+            ctx.refresh(@src());
+        }
         return restore;
     }
 
@@ -639,6 +702,7 @@ pub const Window = struct {
         window.anchor = null;
         window.select = .{};
         window.restoring = null;
+        window.confirm = false;
         ctx.refresh(@src());
     }
 
@@ -1376,6 +1440,68 @@ fn reset_scope(entry: *const Entry) wire.WriteScope {
         .global => .global,
         .default => entry.scope,
     };
+}
+
+/// The page's client settings that differ from their defaults, in the order that the
+/// confirmation names them.
+const LocalDiffs = struct {
+    theme_ui: bool = false,
+    theme_code: bool = false,
+    shadows: bool = false,
+    motion: bool = false,
+    spacing: bool = false,
+    ui_font: bool = false,
+    code_font: bool = false,
+    status_row: bool = false,
+
+    /// The row titles of src/gui/app_settings_nav.odin:368 (settings_diffs), EN strings of
+    /// src/i18n/i18n.odin. Shadows has no reference row: its own title.
+    const LABELS = [_][]const u8{
+        "Interface theme", "Code theme",          "Shadows",        "Reduce motion",
+        "Spacing",         "Interface font size", "Code font size", "Status row",
+    };
+
+    fn any(diffs: LocalDiffs) bool {
+        return !std.meta.eql(diffs, LocalDiffs{});
+    }
+
+    fn list(diffs: LocalDiffs) [LABELS.len]bool {
+        return .{
+            diffs.theme_ui, diffs.theme_code, diffs.shadows,   diffs.motion,
+            diffs.spacing,  diffs.ui_font,    diffs.code_font, diffs.status_row,
+        };
+    }
+};
+
+const RESTORE_TEXT_BYTES_MAX = 2048;
+
+/// "Restore the defaults of: A, B?" (src/i18n/i18n.odin:2413): the page's dirty schema rows,
+/// then its client settings.
+fn restore_text(
+    writer: *std.Io.Writer,
+    palette: *const Palette,
+    page: Page,
+    local: LocalDiffs,
+    main_session: bool,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("Restore the defaults of: ");
+    var count: u32 = 0;
+    if (main_session) {
+        for (palette.schema.slice(), 0..) |*entry, row| {
+            const item: Location = .{ .row = @intCast(row) };
+            if (palette.catalog.page_of(item) != page or !entry.dirty()) continue;
+            if (count > 0) try writer.writeAll(", ");
+            try writer.writeAll(palette.catalog.title(&palette.schema, item));
+            count += 1;
+        }
+    }
+    for (local.list(), LocalDiffs.LABELS) |differs, label| {
+        if (!differs) continue;
+        if (count > 0) try writer.writeAll(", ");
+        try writer.writeAll(label);
+        count += 1;
+    }
+    try writer.writeAll("?");
 }
 
 /// A row of `page` holds a value that is not its default.
