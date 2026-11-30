@@ -135,6 +135,7 @@ pub const Method = enum {
     @"x-ymir/providers/key",
     @"x-ymir/providers/signin",
     @"x-ymir/providers/custom",
+    @"x-ymir/providers/models",
     @"workers/list",
     @"workers/cancel",
 };
@@ -737,6 +738,21 @@ pub const ProviderCustomParams = struct {
     root: ?[]const u8 = null,
 };
 
+pub const ProviderModelsParams = struct {
+    session: []const u8,
+    provider: []const u8,
+    /// With no session, the project whose host answers.
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const ProviderModelsResult = struct {
+    /// The provider's list; on a failure its published models (or none).
+    models: []const ModelInfo = &.{},
+    /// Why no list came; empty when one came.
+    message: []const u8 = "",
+};
+
 pub const ProvidersListParams = struct {
     session: []const u8,
     /// With no session, the project whose host answers.
@@ -881,6 +897,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/providers/key" => ProviderKeyParams,
         .@"x-ymir/providers/signin" => ProviderSigninParams,
         .@"x-ymir/providers/custom" => ProviderCustomParams,
+        .@"x-ymir/providers/models" => ProviderModelsParams,
     };
 }
 
@@ -920,6 +937,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/providers/key",
         .@"x-ymir/providers/custom",
         => ProvidersResult,
+        .@"x-ymir/providers/models" => ProviderModelsResult,
         .@"x-ymir/providers/signin" => ProviderSigninResult,
         .@"x-ymir/usage" => struct { value: Value },
     };

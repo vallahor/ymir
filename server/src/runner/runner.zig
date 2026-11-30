@@ -70,6 +70,7 @@ const symbols_module = @import("symbols.zig");
 const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
 const provider_check = @import("provider_check.zig");
+const api_catalog = @import("api_catalog.zig");
 const env_file = @import("env_file.zig");
 const UsageSnapshot = @import("../providers/UsageSnapshot.zig");
 const UsageCache = @import("../providers/UsageCache.zig");
@@ -3737,6 +3738,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/providers/key" => runner.provider_key(arena, message),
         .@"x-ymir/providers/signin" => runner.provider_signin(arena, message),
         .@"x-ymir/providers/custom" => runner.provider_custom(arena, message),
+        .@"x-ymir/providers/models" => runner.provider_models(arena, message),
         else => runner.reply_unsupported(
             message.id,
             message.method,
@@ -7046,11 +7048,62 @@ fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
     const keys = runner.keys orelse
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
     const sources = runner.provider_sources(keys);
-    switch (try provider_key_set(arena, sources, params.provider, params.key)) {
-        .list => |list| try runner.reply(message.id, list),
-        .refused => |refused| try runner.reply_path(message.id, refused.path, refused.text),
-        .failed => |text| try runner.reply_kind(message.id, .internal, text),
+    const outcome = try provider_key_set(arena, sources, params.provider, params.key);
+    try runner.reply_outcome(message.id, outcome);
+}
+
+fn reply_outcome(runner: *Runner, id: codec.Raw, outcome: KeyOutcome) !void {
+    switch (outcome) {
+        .list => |list| try runner.reply(id, list),
+        .models => |models| try runner.reply(id, models),
+        .refused => |refused| try runner.reply_path(id, refused.path, refused.text),
+        .failed => |text| try runner.reply_kind(id, .internal, text),
     }
+}
+
+/// `x-ymir/providers/models`: "Refresh models" of a provider whose API lists its models.
+fn provider_models(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XProviderModelsParams, arena, message) orelse
+        return;
+    const keys = runner.keys orelse
+        return runner.reply_unsupported(message.id, message.method, "no provider keys here");
+    const sources = runner.provider_sources(keys);
+    try runner.reply_outcome(message.id, try provider_models_get(arena, sources, params.provider));
+}
+
+/// The list of `provider`'s API, read with its key. A provider with no list here or with no
+/// key is refused at `provider`; no list gives the published models and the reference's text.
+pub fn provider_models_get(
+    arena: std.mem.Allocator,
+    sources: ProviderSources,
+    provider: []const u8,
+) error{OutOfMemory}!KeyOutcome {
+    const descriptor = descriptor_module.find(provider) orelse
+        return .{ .refused = .{ .path = "provider", .text = "this provider has no model list" } };
+    if (!api_catalog.managed(provider)) {
+        return .{ .refused = .{ .path = "provider", .text = "this provider has no model list" } };
+    }
+    const key = sources.keys.env.get(descriptor.key_env) orelse "";
+    if (key.len == 0 or !provider_check.secret_ok(key)) {
+        return .{ .refused = .{ .path = "provider", .text = "this provider has no key" } };
+    }
+    var listed: []const api_catalog.Listed = &.{};
+    if (try api_catalog.fetch(arena, sources.transport, descriptor.base_url, key)) |body| {
+        listed = try api_catalog.parse(arena, provider, body);
+    }
+    var message: []const u8 = "";
+    if (listed.len == 0) {
+        listed = api_catalog.fallback(provider);
+        message = api_catalog.UNAVAILABLE;
+    }
+    const models = try arena.alloc(protocol.ModelInfo, listed.len);
+    for (listed, models) |model, *out| out.* = .{
+        .provider = provider,
+        .id = model.id,
+        .name = model.name,
+        .context_window = if (model.window > 0) model.window else descriptor_module.WINDOW_DEFAULT,
+    };
+    return .{ .models = .{ .models = models, .message = message } };
 }
 
 /// Where the Providers list reads from: the env file's keys, the provider plugins and the
@@ -7073,6 +7126,8 @@ pub const KeyOutcome = union(enum) {
     refused: struct { path: []const u8, text: []const u8 },
     /// An `internal` error: the env file did not change.
     failed: []const u8,
+    /// `x-ymir/providers/models`: the provider's list.
+    models: protocol.XProviderModelsResult,
 };
 
 /// Writes or removes (`key` null) the key of `provider` in ymir's env file.
@@ -7136,11 +7191,8 @@ fn provider_custom(runner: *Runner, arena: std.mem.Allocator, message: envelope.
         .models = params.models,
         .remove = params.remove,
     };
-    switch (try provider_custom_set(arena, runner.provider_sources(keys), change)) {
-        .list => |list| try runner.reply(message.id, list),
-        .refused => |refused| try runner.reply_path(message.id, refused.path, refused.text),
-        .failed => |text| try runner.reply_kind(message.id, .internal, text),
-    }
+    const outcome = try provider_custom_set(arena, runner.provider_sources(keys), change);
+    try runner.reply_outcome(message.id, outcome);
 }
 
 /// A change of `x-ymir/providers/custom`.

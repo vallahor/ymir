@@ -150,6 +150,7 @@ later `initialize` replies.
 | `x-ymir/providers/list` | view | runner | `session` | `{providers, env_file}` |
 | `x-ymir/providers/key` | admin | runner | `session`, `provider`, `key` | `{providers, env_file}` |
 | `x-ymir/providers/signin` | admin | runner | `session`, `provider`, `action` | `{url, list}` |
+| `x-ymir/providers/models` | view | runner | `session`, `provider` | `{models, message}` |
 | `x-ymir/providers/custom` | admin | runner | `session`, `name`, `url`, `key`, `models`, `remove` | `{providers, env_file, message, custom}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/export` | view (file: drive) | runner | `session`, `target`, `path` (required for file) | `{text, more}` or `{path}` |
@@ -326,6 +327,11 @@ Notes on the served methods:
   true removes the three names ("Key removed"). The list's `custom` gives each `name` and `url`. Test:
   `server/src/runner/provider_check.zig` "provider check: a custom provider is saved after its /models answers,
   and removed".
+- `x-ymir/providers/models` is "Refresh models" of `openai`, `zai` or `zai-api`: one GET of `<base>/models` with
+  the key (at most 15 s). `models` keeps chat models, each id once, at most 256. No list gives the published models
+  (GLM 5.3 for Z.ai) and `message` "Model discovery unavailable. Check the account/key and retry Refresh models.
+  Published Z.ai models remain available as a fallback; access depends on your plan." The client keeps the list. A
+  provider with no list or no key gets `invalid_params` at `provider`. Test: `server/src/runner/api_catalog.zig`.
 - `x-ymir/providers/signin` runs the ChatGPT sign-in (`provider` `openai-chatgpt`; another provider gets
   `invalid_params` at `provider`). `action` `sign_in` starts it: `url` is the page that the client opens in the
   browser, which answers to `http://127.0.0.1:1455/auth/callback` (OAuth with PKCE, at most 5 minutes). The tokens

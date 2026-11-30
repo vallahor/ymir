@@ -1238,6 +1238,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         .@"x-ymir/providers/list",
         .@"x-ymir/providers/key",
         .@"x-ymir/providers/custom",
+        .@"x-ymir/providers/models",
         => if (session.len == 0) {
             const project_index = project_settings.project_index(h, params, known) orelse
                 return reply_error(h, ref, id, .not_found, "no such project");

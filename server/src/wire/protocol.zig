@@ -1223,6 +1223,19 @@ pub const XProvidersResult = struct {
     claude: XClaudeLogin = .{},
 };
 
+pub const XProviderModelsParams = struct {
+    session: []const u8,
+    /// A provider whose API lists its models: `openai`, `zai` or `zai-api`.
+    provider: []const u8,
+};
+
+pub const XProviderModelsResult = struct {
+    /// The models that the provider's API lists; on a failure, its published models (or none).
+    models: []const ModelInfo = &.{},
+    /// Why no list came; empty when one came.
+    message: []const u8 = "",
+};
+
 pub const XClaudeLogin = struct {
     /// The status was asked.
     known: bool = false,
@@ -1888,6 +1901,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/providers/key", XProviderKeyParams, XProvidersResult),
     types("x-ymir/providers/signin", XProviderSigninParams, XProviderSigninResult),
     types("x-ymir/providers/custom", XProviderCustomParams, XProvidersResult),
+    types("x-ymir/providers/models", XProviderModelsParams, XProviderModelsResult),
 };
 
 comptime {

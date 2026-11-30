@@ -319,7 +319,8 @@ test "provider check: one GET with the provider's header; a 2xx code is a workin
     try testing.expect(!passed(refused));
     try testing.expectEqualStrings("401", &refused);
     // No answer: curl's write-out code.
-    try testing.expectEqualStrings("000", &(try check(arena, null, "https://u.test/models", "k", .bearer)));
+    const none = try check(arena, null, "https://u.test/models", "k", .bearer);
+    try testing.expectEqualStrings("000", &none);
     // Z.ai has no check URL: its key is saved unchecked.
     try testing.expect(verify_of("zai") == null);
 }

@@ -148,6 +148,8 @@ pub const table = [_]Method{
     entry("x-ymir/providers/signin", .admin, .client, experimental, .runner),
     // A custom OpenAI-compatible provider added, changed or removed in ymir's env file.
     entry("x-ymir/providers/custom", .admin, .client, experimental, .runner),
+    // "Refresh models": the list of a provider's API, read with its key.
+    entry("x-ymir/providers/models", .view, .client, experimental, .runner),
 };
 
 /// A method of `table`: the tag is the method name and the value is its position in `table`.
@@ -216,7 +218,7 @@ comptime {
 // no reference test: session/export in reference API and host tests.
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 86), table.len);
+    try testing.expectEqual(@as(usize, 87), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -230,7 +232,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 59), advertised.len);
+    try testing.expectEqual(@as(usize, 60), advertised.len);
     try testing.expectEqual(Served.runner, get(.@"session/export").served);
     try testing.expectEqual(Level.view, get(.@"session/export").level);
     try testing.expect(!get(.@"session/export").flags.mutating);
@@ -267,6 +269,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Level.admin, get(find("x-ymir/providers/key").?).level);
     try testing.expectEqual(Level.admin, get(find("x-ymir/providers/signin").?).level);
     try testing.expectEqual(Level.admin, get(find("x-ymir/providers/custom").?).level);
+    try testing.expectEqual(Level.view, get(find("x-ymir/providers/models").?).level);
     try testing.expect(find("backlog/list") == null);
     const undo = get(find("files/undo").?);
     try testing.expectEqual(Level.drive, undo.level);

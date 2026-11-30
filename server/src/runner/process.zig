@@ -2242,6 +2242,8 @@ pub const ProviderKeyChange = struct {
 pub const ProviderChange = union(enum) {
     key: ProviderKeyChange,
     custom: Runner.CustomChange,
+    /// `x-ymir/providers/models` of this provider.
+    models: []const u8,
 };
 
 /// `x-ymir/providers/list` (`change` null), `x-ymir/providers/key` and
@@ -2297,6 +2299,7 @@ pub fn project_providers(
     return switch (wanted) {
         .key => |key| try Runner.provider_key_set(arena, sources, key.provider, key.key),
         .custom => |custom| try Runner.provider_custom_set(arena, sources, custom),
+        .models => |provider| try Runner.provider_models_get(arena, sources, provider),
     };
 }
 

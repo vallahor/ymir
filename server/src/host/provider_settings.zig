@@ -48,6 +48,7 @@ pub fn submit(
                 .invalid_params,
                 switch (method) {
                     .@"x-ymir/providers/custom" => "invalid x-ymir/providers/custom params",
+                    .@"x-ymir/providers/models" => "invalid x-ymir/providers/models params",
                     else => "invalid x-ymir/providers/key params",
                 },
             ),
@@ -113,6 +114,15 @@ fn change_of(
                 .remove = params.remove,
             } };
         },
+        .@"x-ymir/providers/models" => {
+            const Params = protocol.XProviderModelsParams;
+            const params = codec.decode(Params, arena, raw, null) catch |err|
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.BadParams,
+                };
+            return .{ .models = params.provider };
+        },
         else => unreachable,
     }
 }
@@ -134,6 +144,10 @@ fn reply_of(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {
     switch (outcome) {
         .list => |list| {
             try codec.encode(&out.writer, list);
+            return .{ .kind = .result, .json = out.written() };
+        },
+        .models => |models| {
+            try codec.encode(&out.writer, models);
             return .{ .kind = .result, .json = out.written() };
         },
         .refused => |refused| {
