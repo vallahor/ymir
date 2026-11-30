@@ -1768,7 +1768,8 @@ test "harness agent tools: direct read incomplete search and json miss results" 
     const io = testing.io;
     try fixture.tmp.dir.createDirPath(io, "root/h");
     try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/h/a.foo", .data = "Target here\n" });
-    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/z.zig", .data = "fn Other() void {}\n" });
+    const other = "fn Other() void {}\n";
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/z.zig", .data = other });
     const tools = agent_tools.of(&fixture.harness);
     const arena = fixture.arena_state.allocator();
     const incomplete = tools.run(arena, .{ .id = "1", .name = "read", .args_json =
