@@ -96,11 +96,17 @@ text 208,386.75 16x16 role=ui color=faint "●" icon=circle_dot
 text 228,387.75 42x14 role=small color=muted "Edited"
 text 274,387.75 35x14 role=small color=faint_text "a.zig"
 rectangle 188,405.5 586x21.5 color=diff_remove radius=none
-text 224,405.5 16x16 role=mono color=text "-x"
+rectangle 188,405.5 2x21.5 color=danger radius=none
+text 224,405.5 8x16 role=mono color=danger "-"
+text 232,405.5 8x16 role=mono color=text "x"
 rectangle 188,427 586x21.5 color=diff_add radius=none
-text 224,427 16x16 role=mono color=text "+y"
+rectangle 188,427 2x21.5 color=success radius=none
+text 224,427 8x16 role=mono color=success "+"
+text 232,427 8x16 role=mono color=text "y"
 rectangle 188,448.5 586x21.5 color=diff_add radius=none
-text 224,448.5 16x16 role=mono color=text "+z"
+rectangle 188,448.5 2x21.5 color=success radius=none
+text 224,448.5 8x16 role=mono color=success "+"
+text 232,448.5 8x16 role=mono color=text "z"
 text 208,480.75 8x16 role=ui color=muted "▾"
 text 218,480.75 48x16 role=ui color=muted "Output"
 rectangle 188,499.5 586x21.5 color=code radius=none

@@ -26,23 +26,32 @@ rectangle 10,4 6x1 color=raised radius=round
 text 10,4 1x1 role=ui color=muted "▯" icon=file
 text 11,4 5x1 role=ui color=text "a.zig"
 rectangle 1,5 78x1 color=diff_remove radius=none
-text 4,5 13x1 role=mono color=text "-const a = 1;"
+text 4,5 1x1 role=mono color=danger "-"
+text 5,5 12x1 role=mono color=text "const a = 1;"
 rectangle 1,6 78x1 color=diff_remove radius=none
-text 4,6 13x1 role=mono color=text "-const b = 2;"
+text 4,6 1x1 role=mono color=danger "-"
+text 5,6 12x1 role=mono color=text "const b = 2;"
 rectangle 1,7 78x1 color=diff_add radius=none
-text 4,7 17x1 role=mono color=text "+const alpha = 1;"
+text 4,7 1x1 role=mono color=success "+"
+text 5,7 16x1 role=mono color=text "const alpha = 1;"
 rectangle 1,8 78x1 color=diff_add radius=none
-text 4,8 16x1 role=mono color=text "+const beta = 2;"
+text 4,8 1x1 role=mono color=success "+"
+text 5,8 15x1 role=mono color=text "const beta = 2;"
 rectangle 1,9 78x1 color=diff_remove radius=none
-text 4,9 15x1 role=mono color=text "-fn f() void {}"
+text 4,9 1x1 role=mono color=danger "-"
+text 5,9 14x1 role=mono color=text "fn f() void {}"
 rectangle 1,10 78x1 color=diff_remove radius=none
-text 4,10 15x1 role=mono color=text "-fn g() void {}"
+text 4,10 1x1 role=mono color=danger "-"
+text 5,10 14x1 role=mono color=text "fn g() void {}"
 rectangle 1,11 78x1 color=diff_add radius=none
-text 4,11 19x1 role=mono color=text "+fn first() void {}"
+text 4,11 1x1 role=mono color=success "+"
+text 5,11 18x1 role=mono color=text "fn first() void {}"
 rectangle 1,12 78x1 color=diff_add radius=none
-text 4,12 20x1 role=mono color=text "+fn second() void {}"
+text 4,12 1x1 role=mono color=success "+"
+text 5,12 19x1 role=mono color=text "fn second() void {}"
 rectangle 1,13 78x1 color=diff_add radius=none
-text 4,13 19x1 role=mono color=text "+fn third() void {}"
+text 4,13 1x1 role=mono color=success "+"
+text 5,13 18x1 role=mono color=text "fn third() void {}"
 rectangle 1,14 78x1 color=selection radius=none
 text 4,14 24x1 role=mono color=muted "Edited a.zig (2 changes)"
 text 1,15 1x1 role=ui color=danger "✎" icon=square_pen

@@ -1935,8 +1935,9 @@ fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
             for (frame.commands) |item| switch (item.kind) {
                 .custom => |custom| if (custom == .shimmer) {
                     shimmer = true;
+                    // reference: src/gui/app_working.odin:19, src/i18n/i18n.odin:840
                     try testing.expectEqualStrings(
-                        "Working for 1s",
+                        "Working for 0:01",
                         frame.bytes(custom.shimmer.text),
                     );
                 },

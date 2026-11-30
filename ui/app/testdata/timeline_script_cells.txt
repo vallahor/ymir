@@ -60,11 +60,14 @@ text 4,12 1x1 role=ui color=faint "●" icon=circle_dot
 text 6,12 6x1 role=small color=muted "Edited"
 text 13,12 5x1 role=small color=faint_text "a.zig"
 rectangle 1,13 78x1 color=diff_remove radius=none
-text 6,13 2x1 role=mono color=text "-x"
+text 6,13 1x1 role=mono color=danger "-"
+text 7,13 1x1 role=mono color=text "x"
 rectangle 1,14 78x1 color=diff_add radius=none
-text 6,14 2x1 role=mono color=text "+y"
+text 6,14 1x1 role=mono color=success "+"
+text 7,14 1x1 role=mono color=text "y"
 rectangle 1,15 78x1 color=diff_add radius=none
-text 6,15 2x1 role=mono color=text "+z"
+text 6,15 1x1 role=mono color=success "+"
+text 7,15 1x1 role=mono color=text "z"
 text 4,16 1x1 role=ui color=muted "▾"
 text 6,16 6x1 role=ui color=muted "Output"
 text 4,17 4x1 role=mono color=muted "done"

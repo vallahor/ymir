@@ -862,3 +862,4 @@ src/gui/app_turn_card.odin:58	card_state	Read the fold of a card or a folder row
 src/gui/app_turn_card.odin:64	card_toggle	Toggle the fold of a card or a folder row	-	ui/app/timeline_view.zig:330	done	G0	
 src/gui/app_turn_card.odin:71	layout_card	Lay out the card: head with N changed files +A -D and Open diff, then the tree	card_title_one card_title open_diff	ui/app/timeline_view.zig:3312	partial	G0	Open diff opens the turn; a file row does not focus its file. No count tooltip.
 src/gui/app_turn_card.odin:135	card_shown	Close the card when it has more than 6 top rows	-	ui/app/turn_card.zig:136	done	G0	
+src/gui/app_working.odin:99	clock	Format a running time as 0:12, 12:05 or 1:02:03	working_for	ui/app/timeline_view.zig:3598	done	G0b	The working line uses it. Diff lines: solid sign and 2 px bar (lesson 127).

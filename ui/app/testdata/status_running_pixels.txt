@@ -41,7 +41,7 @@ text 316,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x434 color=surface radius=card
 scissor_start 284,80 590x290
 rectangle 293,85 6x6 color=accent radius=round tag=working_dot
-text 312,80 112x16 role=ui color=muted "Working for 0s"
+text 312,80 128x16 role=ui color=muted "Working for 0:00"
 scissor_end 0,0 0x0
 text 280,373 7x14 role=small color=accent "⠋" tag=spinner
 scissor_start 297,373.5 13x13
