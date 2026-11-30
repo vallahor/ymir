@@ -297,6 +297,8 @@ pub const Context = struct {
     drag: @import("drag.zig").State = .{},
     pointer: Point = .{ .x = -1, .y = -1 },
     pointer_down: bool = false,
+    /// The modifier keys of the last key or pointer event: those held now.
+    mods: event_file.Modifiers = .none,
     window_focused: bool = true,
     support_hover: bool = false,
     tooltip_request: ?tips.Request = null,
@@ -1071,22 +1073,30 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
         switch (event.data) {
             .mouse => |mouse| {
                 ctx.pointer = mouse.position;
+                ctx.mods = mouse.mods;
                 if (mouse.button == .left) ctx.pointer_down = mouse.action == .press;
                 if (mouse.action == .press) ctx.tabs.visible = false;
                 if (mouse.button == .left and mouse.action == .press) {
                     ctx.pointer_focus.appendAssumeCapacity(.{ .position = mouse.position });
                 }
             },
-            .motion => |motion| ctx.pointer = motion.position,
+            .motion => |motion| {
+                ctx.pointer = motion.position;
+                ctx.mods = motion.mods;
+            },
             .wheel => |wheel| ctx.pointer = wheel.position,
             .compose => |compose| {
                 ctx.set_composition(input.events.text(compose.text), compose.cursor);
             },
             .key => |key| {
+                ctx.mods = key.mods;
                 if (key.text.len > 0) ctx.composition_len = 0;
             },
             .focus_gained => ctx.window_focused = true,
-            .focus_lost => ctx.window_focused = false,
+            .focus_lost => {
+                ctx.window_focused = false;
+                ctx.mods = .none;
+            },
             .paste, .drop, .resize, .wake => {},
         }
     }

@@ -394,6 +394,12 @@ pub const View = struct {
         return .{ .path = view.source_bytes[0..len], .line = view.source_line };
     }
 
+    fn open_web(view: *View, url: markdown.WebUrl) void {
+        @memcpy(view.web_bytes[0..url.bytes.len], url.bytes);
+        view.web_bytes[url.bytes.len] = 0;
+        view.web_len = @intCast(url.bytes.len);
+    }
+
     fn open_source(view: *View, target: markdown.SourceTarget) void {
         std.debug.assert(target.path.len <= view.source_bytes.len);
         @memcpy(view.source_bytes[0..target.path.len], target.path);
@@ -3487,6 +3493,8 @@ fn draw_line(
             else
                 visible;
             const spans = code_of(line, row);
+            const text_id = try ymui.row_begin(ctx, @src(), .{});
+            defer ymui.row_end(ctx);
             if (spans.len == 0) {
                 const options: ymui.element.LabelOptions = .{
                     .role = .mono,
@@ -3506,6 +3514,7 @@ fn draw_line(
                     .muted,
                 );
             }
+            try output_link(view, ctx, diff, text_id, part, shown);
         },
         .diff_add, .diff_remove, .diff_context => {
             const text = clip(part);
@@ -4084,12 +4093,7 @@ const LinkSite = struct {
                 .release => {
                     if (ctx.capture != id) continue;
                     ctx.capture_release(id);
-                    if (ctx.match_point(mouse.position, target) == .yes) {
-                        const view = site.view;
-                        @memcpy(view.web_bytes[0..url.bytes.len], url.bytes);
-                        view.web_bytes[url.bytes.len] = 0;
-                        view.web_len = @intCast(url.bytes.len);
-                    }
+                    if (ctx.match_point(mouse.position, target) == .yes) site.view.open_web(url);
                 },
             }
             ctx.handle(event, @src());
@@ -4229,15 +4233,123 @@ fn file_chip_action(
     try ymui.tooltip(ctx, chip, source.path, .above);
     const target = ctx.target_of(chip) orelse return;
     if (!ymui.element.clicked(ctx, @src(), target)) return;
+    try open_path(view, ctx, diff, chip, source);
+}
+
+/// A path link: its change in the Changes panel when the session changed it, else the file.
+fn open_path(
+    view: *View,
+    ctx: *Context,
+    diff: ?*DiffView,
+    from: ymui.Id,
+    source: markdown.SourceTarget,
+) Error!void {
     if (diff) |changes| {
         if (changes.source != .recorded and changes.find_path(source.path) != null) {
-            try changes.reveal_file(ctx, chip, source.path);
+            try changes.reveal_file(ctx, from, source.path);
             changes.surface = .diff;
             return;
         }
     }
     view.open_source(source);
     ctx.refresh(@src());
+}
+
+/// The link under the pointer in the text of an output line while Cmd (Ctrl) is down: an
+/// http(s) URL or a path[:line], underlined in the accent color; a Cmd click opens it as a
+/// Markdown link does. A plain click still selects. reference: src/gui/app_tools.odin:833-867
+/// (`out_link`), :781-797 (the underline)
+fn output_link(
+    view: *View,
+    ctx: *Context,
+    diff: ?*DiffView,
+    text_id: ymui.Id,
+    part: []const u8,
+    shown: []const u8,
+) Error!void {
+    if (!ctx.mods.is_command()) return;
+    var target = ctx.target_of(text_id) orelse return;
+    target.clip = ctx.box_of(view.last_list) orelse return;
+    if (!ctx.hovered(target)) return;
+    const base = shown.ptr - part.ptr;
+    const at = mono_index(ctx, shown, ctx.pointer.x - target.box.x);
+    const link = markdown.link_at(part, base + at) orelse return;
+    const bytes = part[link.start..link.end];
+    var web: ?markdown.WebUrl = null;
+    var source: ?markdown.SourceTarget = null;
+    if (link.url) {
+        web = markdown.WebUrl.parse(bytes) orelse return;
+    } else {
+        source = markdown.link_source(bytes) orelse return;
+    }
+    ctx.extras.pointer = .hand;
+    if (ctx.metrics.unit == .pixel) {
+        const lo = @max(link.start, base) - base;
+        const hi = @min(link.end, base + shown.len) - base;
+        const x = mono_x(ctx, shown[0..lo]);
+        const width = mono_x(ctx, shown[0..hi]) - x;
+        var declaration = ymui.element.box_declaration(ctx, .{
+            .width = .{ .fixed = width },
+            .height = .{ .fixed = 1 },
+            .fill = .accent,
+        });
+        declaration.floating = .{
+            .attach_to = .parent,
+            .clip_to = .attached_parent,
+            .offset = .{ .x = x, .y = target.box.height - 2 },
+            .pointer_capture_mode = .passthrough,
+        };
+        const id = try ctx.make_id(@src(), .none);
+        const tag = try ctx.add_tag(id, "out_link");
+        try ctx.open(id, declaration, .{ .color = .accent, .tag = tag });
+        ctx.close();
+    }
+    for (ctx.frame_events()) |*event| {
+        if (event.data != .mouse) continue;
+        const mouse = event.data.mouse;
+        if (mouse.button != .left or !mouse.mods.is_command()) continue;
+        if (ctx.match(event, target, @src()) != .yes) continue;
+        switch (mouse.action) {
+            .press => ctx.capture_set(text_id),
+            .release => {
+                if (ctx.capture != text_id) continue;
+                ctx.capture_release(text_id);
+                if (ctx.match_point(mouse.position, target) == .yes) {
+                    if (web) |url| {
+                        view.open_web(url);
+                    } else {
+                        try open_path(view, ctx, diff, text_id, source.?);
+                    }
+                }
+            },
+        }
+        ctx.handle(event, @src());
+    }
+}
+
+/// The advance of a code label's text: a tab is `TAB_COLUMNS` spaces (`code_label`).
+fn mono_x(ctx: *Context, text: []const u8) f32 {
+    var x: f32 = 0;
+    var parts = std.mem.splitScalar(u8, text, '\t');
+    while (parts.next()) |run| x += ctx.text_advance(.mono, run);
+    const tabs: f32 = @floatFromInt(std.mem.count(u8, text, "\t") * rich.TAB_COLUMNS);
+    return x + tabs * ctx.text_advance(.mono, " ");
+}
+
+/// The byte of a code label's text under `x` from its left edge; past its end: its length.
+fn mono_index(ctx: *Context, text: []const u8, x: f32) usize {
+    const tab = @as(f32, @floatFromInt(rich.TAB_COLUMNS)) * ctx.text_advance(.mono, " ");
+    var left: f32 = 0;
+    var at: usize = 0;
+    while (at < text.len) {
+        const length = std.unicode.utf8ByteSequenceLength(text[at]) catch 1;
+        const next = @min(text.len, at + length);
+        const advance = if (text[at] == '\t') tab else ctx.text_advance(.mono, text[at..next]);
+        if (x < left + advance) return at;
+        left += advance;
+        at = next;
+    }
+    return text.len;
 }
 
 /// The code spans of the text a line shows: its row's spans of that text.
