@@ -1376,18 +1376,44 @@ fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
         .border_sides = .{ .right = false, .top = false, .bottom = false },
         .clip_x = true,
     });
-    _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm });
-    _ = try ymui.label(ctx, @src(), "Files", .{ .role = .bold, .wrap = .none });
+    // reference: src/gui/app_panel.odin:563 tree_layout: "Files", a spacer, the count.
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+    _ = try ymui.label(ctx, @src(), "Files", .{ .color = .strong, .wrap = .none });
+    try ymui.spacer(ctx, @src(), .none);
     var count_buffer: [COUNT_BYTES_MAX]u8 = undefined;
     const count_text = std.mem.print(&count_buffer, "{d}", .{view.count}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), count_text, .{ .color = .muted, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), count_text, .{
+        .role = .small,
+        .color = .faint_text,
+        .wrap = .none,
+    });
     ymui.row_end(ctx);
     for (0..view.count) |index_usize| {
         const index: u32 = @intCast(index_usize);
         const full = view.path(index);
         const cut = std.mem.findScalarLast(u8, full, '/');
         const name = if (cut) |at| full[at + 1 ..] else full;
-        _ = try ymui.label(ctx, @src(), name, .{ .key = .{ .number = index }, .wrap = .none });
+        const file = view.files[index];
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = index },
+            .width = .grow,
+            .gap = .sm,
+            .align_y = .center,
+        });
+        _ = try ymui.label(ctx, @src(), name, .{ .role = .small, .wrap = .none });
+        try ymui.spacer(ctx, @src(), .none);
+        // tree_line_counts (:674): both counts, or none when the file has no line counts.
+        if (file.add > 0 or file.del > 0) {
+            var add_buffer: [COUNT_BYTES_MAX]u8 = undefined;
+            var del_buffer: [COUNT_BYTES_MAX]u8 = undefined;
+            var line_buffer: [2 * COUNT_BYTES_MAX + 3]u8 = undefined;
+            const line = std.mem.print(&line_buffer, "+{s} -{s}", .{
+                compact_count(&add_buffer, file.add),
+                compact_count(&del_buffer, file.del),
+            }) catch unreachable;
+            _ = try ymui.label(ctx, @src(), line, .{ .role = .mono, .color = .muted, .wrap = .none });
+        }
+        ymui.row_end(ctx);
     }
     ymui.column_end(ctx);
 }
