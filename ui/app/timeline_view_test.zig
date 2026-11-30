@@ -611,6 +611,56 @@ test "tool card: a failed row keeps its tool icon in red and shows an X at the r
     try testing.expect(x.x > (try label_box(&result, "local script=[=[")).x);
 }
 
+// reference: src/gui/app_tools.odin:359-371 (tool_verb: a failed edit, write or read says so)
+test "tool row: a failed edit, write or read names the failure" {
+    const cases = [_]struct { tool: []const u8, verb: []const u8 }{
+        .{ .tool = "edit", .verb = "Failed to edit" },
+        .{ .tool = "write", .verb = "Failed to write" },
+        .{ .tool = "read", .verb = "Failed to read" },
+    };
+    for (cases) |case| {
+        var f = try MarkdownFrame.init_tool(
+            case.tool,
+            "\"args\":{\"path\":\"src/a.zig\"},\"error\":\"no match\"",
+            "failed",
+        );
+        defer f.deinit();
+        const recorded = try f.record();
+        const quoted = try f.arena.allocator().print("\"{s}\"", .{case.verb});
+        try testing.expect(std.mem.find(u8, recorded, quoted) != null);
+        try testing.expect(std.mem.find(u8, recorded, "\"src/a.zig\"") != null);
+    }
+}
+
+// reference: src/gui/app_tools.odin:483-491 and app_git.odin:351-361 (draw_counts: `+N` in
+// the add color, `-M` in the remove color, a zero side left out, only on a row that did not fail)
+test "tool row: an edit shows its patch counts at the right" {
+    var f = try MarkdownFrame.init_tool(
+        "edit",
+        "\"args\":{\"path\":\"src/a.zig\"}," ++
+            "\"result\":{\"patch\":\"@@ -1,2 +1,3 @@\\n-a\\n+b\\n+c\\n d\\n\"}",
+        "completed",
+    );
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Edited\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=success \"+2\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=danger \"-1\"") != null);
+    const result = try f.frame();
+    try testing.expect((try label_box(&result, "+2")).x > (try label_box(&result, "src/a.zig")).x);
+    try testing.expect((try label_box(&result, "-1")).x > (try label_box(&result, "+2")).x);
+
+    var added = try MarkdownFrame.init_tool(
+        "write",
+        "\"args\":{\"path\":\"b.zig\"},\"result\":{\"patch\":\"@@ -0,0 +1 @@\\n+x\\n\"}",
+        "completed",
+    );
+    defer added.deinit();
+    const only_add = try added.record();
+    try testing.expect(std.mem.find(u8, only_add, "color=success \"+1\"") != null);
+    try testing.expect(std.mem.find(u8, only_add, "\"-0\"") == null);
+}
+
 fn open_group(f: *MarkdownFrame) !void {
     const group = "Show Work · 1 tools · 0 retained calls · 0 running shown";
     // A failed call is not folded into a group.

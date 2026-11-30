@@ -1337,7 +1337,7 @@ fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
 }
 
 /// `+N` in the add color and `-M` in the remove color; a zero total does not show.
-fn counts(ctx: *Context, add: u64, del: u64, gap: f32) Error!void {
+pub fn counts(ctx: *Context, add: u64, del: u64, gap: f32) Error!void {
     var add_buffer: [COUNT_BYTES_MAX]u8 = undefined;
     var del_buffer: [COUNT_BYTES_MAX]u8 = undefined;
     if (add > 0) {
