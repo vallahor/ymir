@@ -1476,7 +1476,8 @@ fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!boo
             count += 1;
         }
     }
-    const result = try ymui.menu(ctx, @src(), view.source_button, &view.source_menu, items[0..count], .{
+    const anchor = view.source_button;
+    const result = try ymui.menu(ctx, @src(), anchor, &view.source_menu, items[0..count], .{
         .tag = "source_menu",
     });
     const index = result.picked orelse return false;

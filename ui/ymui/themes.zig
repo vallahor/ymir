@@ -179,11 +179,23 @@ pub fn preset(id: ThemeId) *const Preset {
     return PRESETS.getPtrConst(id);
 }
 
+/// The diff line fill: the theme's green or red at this percent over the panel fill. A user
+/// decision (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md)
+/// asks for 10 to 14 %; 10 keeps every Catppuccin Mocha syntax color at a contrast of 4.5 or
+/// more. The chat cards and the Diff panel use these fills; their sign and bar are solid.
+pub const DIFF_LINE_PERCENT: u8 = 10;
+
 /// The theme of a preset, with the default styles.
 pub fn theme(id: ThemeId) Theme {
     const chosen = preset(id);
+    var colors = chosen.colors;
+    if (chosen.source == .rgb) {
+        const panel = colors.get(chosen.panel_fill);
+        colors.set(.diff_add, mix(panel, colors.get(.success), DIFF_LINE_PERCENT));
+        colors.set(.diff_remove, mix(panel, colors.get(.danger), DIFF_LINE_PERCENT));
+    }
     return .{
-        .colors = chosen.colors,
+        .colors = colors,
         .code = chosen.code,
         .source = chosen.source,
         .tone = chosen.tone,
