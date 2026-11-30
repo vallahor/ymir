@@ -1831,6 +1831,32 @@ test "app Diff toolbar: each control shows the reference tooltip for its state" 
         "included.", try toolbar_tip(&t, ctx, &app, "source"));
 }
 
+// reference: src/gui/app_panel.odin:563 (tree_layout: "Files", a spacer, the count) and :674
+// (tree_line_counts: "+A -D" in the mono small font, dim).
+test "app Diff tree: the header and the line counts of each file" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    app.diff.tree = true;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const record = t.recorded();
+    for ([_][]const u8{
+        "color=strong \"Files\"",
+        "role=small color=faint_text \"4\"",
+        "\"+142 -0\"",
+        "\"+12 -0\"",
+    }) |part| {
+        if (std.mem.find(u8, record, part) == null) {
+            std.debug.print("missing {s}\n", .{part});
+            return error.MissingTreeText;
+        }
+    }
+}
+
 // no reference test: the reference bar is DIFF_BAR :: 3 (src/gui/app_diff.odin:28); lesson 127
 // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md)
 // makes it 2 px in the chat and the panel. The code keeps its x.

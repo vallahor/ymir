@@ -526,10 +526,10 @@ src/gui/app_panel.odin:449	worker_toolbar_width	Measure the controls before sizi
 src/gui/app_panel.odin:485	worker_source_context	Identify the worker's diff source and shared worktree	diff_shared_help, diff_shared_worktree, diff_transcript_help, diff_worker_readonly, diff_worker_transcript	-	missing	G7	-
 src/gui/app_panel.odin:517	worker_source_detail	Place a bounded worker source label with help	-	-	missing	G7	-
 src/gui/app_panel.odin:528	worker_source_detail.draw	Clip worker source text at a UTF-8 boundary	-	-	missing	G7	-
-src/gui/app_panel.odin:563	tree_layout	Show the diff tree header and folder fold controls	diff_folders_collapse, diff_folders_expand, diff_tree_title	ui/app/diff_view.zig:1269	partial	G7	Shows file count, but no folder controls.
+src/gui/app_panel.odin:563	tree_layout	Show the diff tree header and folder fold controls	diff_folders_collapse, diff_folders_expand, diff_tree_title	ui/app/diff_view.zig:1269	partial	DF1	Header: Files, spacer, count (small, faint). No folder controls: the tree is flat.
 src/gui/app_panel.odin:584	tree_layout.tree_rows	Draw the diff tree in its panel region	-	ui/app/diff_view.zig:1269	partial	G7	Shows a flat list.
 src/gui/app_panel.odin:591	draw_tree	Show folder and file rows and jump to a diff section	-	ui/app/diff_view.zig:1269; ui/app/files_view.zig:260	partial	G7	The Diff list is flat and not clickable. The Files view has a separate tree.
-src/gui/app_panel.odin:674	tree_line_counts	Format file addition and deletion counts	-	ui/app/diff_view.zig:1297	partial	G7	Diff headings have counts, but the tree omits them.
+src/gui/app_panel.odin:674	tree_line_counts	Format file addition and deletion counts	-	ui/app/diff_view.zig draw_tree	done	DF1	Each tree file shows +A -D (none when both are 0).
 src/gui/app_panel.odin:680	file_status	Choose a semantic color and status letter for each tree file	-	-	missing	G7	-
 src/gui/app_panel.odin:692	diff_post	Open panel menus over the base layout	-	ui/app/diff_view.zig:809	partial	G7	user decision zig-gui-tabs; add-view menu exists. Diff source and base menus are missing.
 src/gui/app_diff_find.odin:32	find_destroy	Release the diff find buffer and hits	-	-	missing	G7	-
