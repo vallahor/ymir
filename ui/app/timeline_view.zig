@@ -1808,6 +1808,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .gap = switch (line.kind) {
                     .text, .heading, .list, .quote => .none,
                     .table_head, .table_body, .code => .none,
+                    // Code spans side by side; `code_lead` keeps the gap after the indent.
+                    .output, .diff_add, .diff_remove, .diff_context => .none,
                     else => .sm,
                 },
                 .align_y = switch (line.kind) {
@@ -2356,6 +2358,12 @@ fn lead_width(ctx: *Context, line: Line, row: RowView) f32 {
     };
 }
 
+/// The indent of a block line of `row` and the gap after it, before the line's code spans.
+fn code_lead(ctx: *Context, row: RowView) Error!void {
+    try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+    try horizontal_gap(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
+}
+
 /// The text of a line `offset` to the right of its start, from a grapheme start.
 fn cut(ctx: *Context, role: ymui.metrics.TextRole, text: []const u8, offset: f32) []const u8 {
     if (offset <= 0) return text;
@@ -2785,7 +2793,7 @@ fn draw_line(
             }
         },
         .output => {
-            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            try code_lead(ctx, row);
             const width = view.wrap_width - lead_width(ctx, line, row);
             const first = marks.output_start(ctx, part, width);
             const shown = if (first > 0) clip(part[first..]) else visible;
@@ -2811,7 +2819,7 @@ fn draw_line(
             }
         },
         .diff_add, .diff_remove, .diff_context => {
-            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            try code_lead(ctx, row);
             const spans = code_of(line, row);
             if (spans.len == 0) {
                 _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
