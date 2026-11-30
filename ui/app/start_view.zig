@@ -1,10 +1,13 @@
 //! The start view of a project without a session. A user decision (lesson 128, 2026-11-30)
 //! replaces the reference's unstarted composer: a project shows the model picker, the access
 //! chip, Start chat and Start worktree. No composer and no runner exist until a start.
+//! A folder open shows it also over an open session, with the project's sessions to open
+//! (lesson 134, 2026-11-30).
 
 const std = @import("std");
 const ymui = @import("ymui");
 const status_file = @import("status.zig");
+const App = @import("app.zig").App;
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
@@ -13,12 +16,24 @@ const Status = status_file.Status;
 const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
     status_file.THINKING_LABEL_BYTES_MAX;
 const ACCESS_LABEL_BYTES_MAX = 64;
+/// The newest sessions of the project on the view; the sidebar lists them all.
+const SESSIONS_SHOWN_MAX = 8;
+const TAG_BYTES_MAX = 32;
 
-pub const Action = enum { none, model, access, start_chat };
+pub const Action = union(enum) {
+    none,
+    model,
+    access,
+    start_chat,
+    /// Open the session at this index of the app's list.
+    open: u32,
+};
 
-/// The start view in the composer's place, `width` wide: the chips, then the starts.
-pub fn draw(ctx: *Context, status: *const Status, width: f32) Error!Action {
+/// The start view in the composer's place, `width` wide: the project's newest sessions, the
+/// chips, then the starts.
+pub fn draw(ctx: *Context, app: *const App, width: f32) Error!Action {
     std.debug.assert(ctx.metrics.unit == .pixel);
+    const status: *const Status = &app.status;
     var action: Action = .none;
     _ = try ymui.column_begin(ctx, @src(), .{
         .tag = "start_view",
@@ -29,6 +44,22 @@ pub fn draw(ctx: *Context, status: *const Status, width: f32) Error!Action {
         .radius = .card,
     });
     defer ymui.column_end(ctx);
+
+    const shown = @min(app.session_count(), SESSIONS_SHOWN_MAX);
+    for (0..shown) |i| {
+        const index: u32 = @intCast(i);
+        const title = app.session_title(index);
+        var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
+        const tag = std.mem.print(&tag_buffer, "start_session_{d}", .{index}) catch unreachable;
+        // A session with no title shows its id, as its sidebar row does.
+        const label = if (title.len > 0) title else app.session_id(index);
+        if (try ymui.buttons.button(ctx, @src(), label, .{
+            .key = .{ .number = index },
+            .tag = tag,
+            .variant = .subtle,
+            .full_width = true,
+        })) action = .{ .open = index };
+    }
 
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;

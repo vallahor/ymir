@@ -153,8 +153,8 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Proj
     if (page) |rows| try install_sessions(app, rows);
 }
 
-/// Open the newest session of a chosen folder. A folder with none opens the start view, with
-/// no session and no runner until Start (lesson 128), when no session is open.
+/// A chosen folder shows its start view with its sessions, also over an open session: no
+/// session and no runner until the user opens one or picks Start (lessons 128 and 134).
 /// A null path is a cancelled chooser; it does not call the host or change the app.
 pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const u8) bool {
     const picked = path orelse return false;
@@ -175,44 +175,23 @@ pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const 
 fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []const u8) Error!void {
     const project: Project = .{ .root = root };
     const first = try project_sessions(client, arena, project, SESSIONS_PAGE, null);
-    const sessions = first.sessions;
+    var method: wire.Method = .@"workers/list";
+    const page = try fetch_rosters(client, arena, first, &method);
     const draft_key = try app.gpa.print("new:{s}", .{root});
     var adopted = false;
     defer if (!adopted) app.gpa.free(draft_key);
-    // No chat before a session (lesson 128): Start chat on the start view makes the first one.
-    if (sessions.len == 0 and app.current() == null) {
-        if (app.new_draft_key.len != 0) try app.composer.leave(app.gpa, app.new_draft_key);
-        try app.set_sessions(sessions);
-        enter_folder(app, root, draft_key);
-        adopted = true;
-        return;
-    }
-    const kind: app_file.SessionKind = if (sessions.len == 0) .created else .existing;
-    const id = if (kind == .existing) sessions[0].id else create: {
-        const created = try client.call(arena, .@"session/create", .{ .root = root });
-        break :create created.session.id;
-    };
-    // Folder selection is not a submission. Leave a draft with its original folder.
-    if (app.current() == null and app.new_draft_key.len != 0 and kind == .created) {
+    if (app.current()) |current| {
+        // The left session goes on at the host; a watched queue keeps its subscription.
+        const before = try arena.dupe(u8, current);
+        try app.leave_session();
+        const watched = if (app.queues.slot_for(before)) |slot| slot.watching else false;
+        if (!watched) try client.unsubscribe(arena, before);
+    } else if (app.new_draft_key.len != 0) {
         try app.composer.leave(app.gpa, app.new_draft_key);
     }
-    const opened = open_session(app, client, arena, id, kind);
-    if (app.current()) |current| if (std.mem.eql(u8, current, id)) {
-        enter_folder(app, root, draft_key);
-        adopted = true;
-        try app.set_sessions(sessions);
-        try app.add_session(id);
-        try opened;
-        const listed = if (kind == .created)
-            try project_sessions(client, arena, project, SESSIONS_PAGE, null)
-        else
-            first;
-        var method: wire.Method = .@"workers/list";
-        const page = try fetch_rosters(client, arena, listed, &method);
-        try install_sessions(app, page);
-        return;
-    };
-    try opened;
+    try install_sessions(app, page);
+    enter_folder(app, root, draft_key);
+    adopted = true;
 }
 
 /// The app takes `root` as its project and owns `draft_key`; the sidebar starts again.

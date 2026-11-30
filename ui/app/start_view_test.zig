@@ -98,6 +98,27 @@ test "start view: an open session shows its composer and no start view" {
     try testing.expect(screen.ctx.find_tag("composer") != null);
 }
 
+// no reference test: git grep -n 'Start worktree' a0301b53d -- src/gui src/i18n finds none;
+// lesson 134 (user 2026-11-30): the start view lists the project's sessions; a click opens one.
+test "start view: the project's sessions show, and a click opens one" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.app.set_sessions(&.{
+        .{ .id = "s_alpha", .title = "Fix the build", .status = .idle },
+        .{ .id = "s_beta", .title = "", .status = .idle },
+    });
+    try screen.settle();
+    try testing.expect(try screen.in_start_view("start_session_0"));
+    try testing.expect(try screen.in_start_view("start_session_1"));
+    try testing.expect(screen.has("\"Fix the build\""));
+    // A session with no title shows its id, as its sidebar row does.
+    try testing.expect(screen.has("\"s_beta\""));
+    try screen.t.click_tag(screen.ctx, "start_session_1");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .open = 1 }, screen.app.take_intent());
+}
+
 // reference: src/gui/app_security.odin:131 (mode_set: with no agent the mode is kept for the
 // next start). The start view's access chip opens the access menu of the project's draft.
 test "start view: the access chip opens the security choice before the start" {
