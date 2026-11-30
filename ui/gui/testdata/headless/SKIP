@@ -126,7 +126,6 @@ pr_none: the reference start screen (Main, the project header and Settings): doe
 providers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 5)
 qa2_bg_events: timeline: no ask_user card (=Block, line 20)
 qa2_narrow: sidebar: no search field: does not draw "Search" (line 7)
-qa2_stop: the Working-for status: does not draw "Working for" (line 5)
 qa_agent_exit: timeline: the Working-for status: does not draw "Working for" (line 21)
 qa_commands: the Working-for status: does not draw "Working for" (line 6)
 qa_dialog_tall: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)

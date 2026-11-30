@@ -1421,6 +1421,8 @@ pub const DrawOptions = struct {
     width: f32,
     /// The prompts that wait to be sent: the Scroll to end pill counts them.
     queued: u32 = 0,
+    /// Stop sent the abort and the run has not ended: the working line says so.
+    stopping: bool = false,
 };
 
 const Band = struct {
@@ -1885,6 +1887,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         var buffer: [64]u8 = undefined;
         const caption = if (timeline.running_compactions > 0)
             "Compacting context"
+        else if (options.stopping)
+            std.mem.print(&buffer, "Working for {d}s · Stopping…", .{elapsed / 1000}) catch
+                unreachable
         else
             std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch unreachable;
         if (cells) {
