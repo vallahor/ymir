@@ -127,6 +127,7 @@ pub const Method = enum {
     @"fs/read",
     @"x-ymir/files/find",
     @"x-ymir/symbols/find",
+    @"x-ymir/fs/exists",
     @"x-ymir/plugin/command",
     @"x-ymir/plugin/inspect",
     @"x-ymir/plugin/set",
@@ -569,6 +570,25 @@ pub const FilesFindResult = struct {
     backend: SearchBackend,
 };
 
+/// `paths`: each relative to the project root or absolute; at most 256.
+pub const FsExistsParams = struct {
+    session: []const u8,
+    paths: []const []const u8,
+};
+
+/// `abs` is set only when `exists`: a regular file inside the project that the read policy
+/// allows. A denied or outside path does not exist.
+pub const FsExistsAnswer = struct {
+    path: []const u8,
+    exists: bool = false,
+    abs: ?[]const u8 = null,
+};
+
+/// One answer per path, in the order of the request.
+pub const FsExistsResult = struct {
+    paths: []const FsExistsAnswer = &.{},
+};
+
 /// `path`: relative to the project root, a file or a folder; null or empty: the whole project.
 /// `query`: at most 256 bytes.
 pub const SymbolsFindParams = struct {
@@ -930,6 +950,7 @@ pub fn Params(comptime method: Method) type {
         .@"fs/read" => FsReadParams,
         .@"x-ymir/files/find" => FilesFindParams,
         .@"x-ymir/symbols/find" => SymbolsFindParams,
+        .@"x-ymir/fs/exists" => FsExistsParams,
         .@"x-ymir/plugin/command" => PluginCommandParams,
         .@"x-ymir/plugin/inspect" => PluginsParams,
         .@"x-ymir/plugin/set" => PluginSetParams,
@@ -973,6 +994,7 @@ pub fn Result(comptime method: Method) type {
         .@"fs/read" => FsReadResult,
         .@"x-ymir/files/find" => FilesFindResult,
         .@"x-ymir/symbols/find" => SymbolsFindResult,
+        .@"x-ymir/fs/exists" => FsExistsResult,
         .@"x-ymir/plugin/command" => PluginCommandResult,
         .@"x-ymir/plugin/inspect", .@"x-ymir/plugin/set" => PluginsResult,
         .@"x-ymir/grammars/status" => GrammarsStatusResult,

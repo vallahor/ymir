@@ -215,6 +215,11 @@ pub const PolicySink = struct {
         arena: std.mem.Allocator,
         path: []const u8,
     ) error{OutOfMemory}!bool = null,
+    read_fn: ?*const fn (
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        path: []const u8,
+    ) error{OutOfMemory}!bool = null,
 
     pub const none: PolicySink = .{};
     pub const ROOTS_FILE_REFUSAL = "roots_file: the shell sandbox did not protect this file " ++
@@ -229,6 +234,17 @@ pub const PolicySink = struct {
     ) error{OutOfMemory}!bool {
         const roots_file_fn = sink.roots_file_fn orelse return true;
         return roots_file_fn(sink.context, arena, path);
+    }
+
+    /// True when the read policy lets a background read see the absolute `path`: no card and
+    /// no audit row. `none` has no policy: every path is allowed.
+    pub fn allows_read(
+        sink: PolicySink,
+        arena: std.mem.Allocator,
+        path: []const u8,
+    ) error{OutOfMemory}!bool {
+        const read_fn = sink.read_fn orelse return true;
+        return read_fn(sink.context, arena, path);
     }
 
     /// Builds the policy of `stack` and puts it in force; on failure the old policy stays.

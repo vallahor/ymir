@@ -6,14 +6,24 @@
 //! Keys on the card: a digit picks (a radio moves on after `ADVANCE_MS`; the digit after the
 //! options goes to the field), up and down move, Space toggles, Enter goes on (never past an
 //! unanswered question), Escape dismisses, Tab goes between the card and the field.
-//! Reference: src/gui/app_ask.odin (ask_pre, ask_pick, ask_primary, draw_ask) at a0301b53d.
+//! Under the question, chips name where it comes from (a quote of an earlier message, a file,
+//! an image), and Related lists the earlier messages about it; an option's chips are on its row.
+//! Reference: src/gui/app_ask.odin (ask_pre, ask_pick, ask_primary, draw_ask) and
+//! src/gui/app_ask_refs.odin at a0301b53d.
 
 const std = @import("std");
 const ymui = @import("ymui");
+const ymir_client = @import("ymir_client");
 const ask = @import("ask.zig");
+const ask_refs = @import("ask_refs.zig");
+const PathCache = @import("PathCache.zig");
+const SourceTarget = @import("markdown.zig").SourceTarget;
 
+const Timeline = ymir_client.timeline.Timeline;
+const RowView = ymir_client.timeline.RowView;
 const Context = ymui.Context;
-const Error = ymui.context.Error;
+/// A draw also asks the path cache and looks quotes up: both allocate.
+pub const Error = ymui.context.Error || Allocator.Error;
 const Allocator = std.mem.Allocator;
 const Key = ymui.event.Key;
 const assert = std.debug.assert;
@@ -39,6 +49,47 @@ const TEXT_OTHER = "Other";
 const TEXT_CANCEL = "Cancel";
 /// The dot's tip; `questions.len` is at most `ask.QUESTIONS_MAX`, so the text fits in 64 bytes.
 const TEXT_OF = "Question {d} of {d}";
+const TEXT_REF_YOU = "You";
+const TEXT_REF_AGENT = "Assistant";
+const TEXT_REF_GO = "Click to go there";
+const TEXT_REF_MISSING = "Not found in this session";
+const TEXT_REF_OPEN = "Click to open";
+const TEXT_UNREADABLE = "Can't open this image";
+const TEXT_RELATED = "Related";
+const TEXT_RELATED_TIP = "Find earlier messages about this question";
+const TEXT_RELATED_NONE = "Nothing related found in this session";
+
+/// A chip's width at most, in logical pixels: its label is cut past it; an option's chip.
+const CHIP_POINTS_MAX = 220;
+const OPTION_CHIP_POINTS_MAX = 200;
+/// Logical pixels of a terminal cell, to size a chip in cells.
+const CELL_POINTS = 8;
+/// Bytes of a quote in its chip's tooltip.
+const QUOTE_TIP_BYTES = 400;
+const LABEL_BYTES_MAX = 512;
+const TIP_BYTES_MAX = QUOTE_TIP_BYTES + 1024;
+
+/// What a draw of the card reads besides the card: which paths exist and the session's rows.
+/// A click on a chip of a file or an image sets `open`.
+pub const Sources = struct {
+    gpa: Allocator,
+    session: ?[]const u8,
+    paths: *PathCache,
+    timeline: *const Timeline,
+    open: ?SourceTarget = null,
+};
+
+const ChipKind = enum { quote, file, image };
+
+/// A ref as its chip shows it; the texts are in the caller's buffers.
+const Chip = struct {
+    kind: ChipKind,
+    /// Found or existing: a click goes there.
+    ok: bool,
+    label: []const u8,
+    tip: []const u8,
+    target: ?SourceTarget = null,
+};
 
 pub const Outcome = enum { submit, cancel };
 
@@ -60,6 +111,12 @@ pub const AskCard = struct {
     /// The next frame gives the field the keys (true) or takes them back (false).
     focus_field: ?bool = null,
     number_bytes: [NUMBER_BYTES_MAX]u8 = undefined,
+    /// Per quote of the refs: where it is in the session, looked up once per card.
+    quotes: std.StringHashMapUnmanaged(?ask_refs.Hit) = .empty,
+    /// The Related hits of question `related_for`; `related_open`: they show.
+    related: []const ask_refs.Hit = &.{},
+    related_for: ?u32 = null,
+    related_open: bool = false,
 
     pub fn deinit(card: *AskCard) void {
         if (card.arena) |*arena| arena.deinit();
@@ -242,7 +299,12 @@ pub const AskCard = struct {
     }
 
     /// The card's elements. Returns the outcome of a click or of the field's Enter.
-    pub fn draw(card: *AskCard, ctx: *Context, request_id: []const u8) Error!?Outcome {
+    pub fn draw(
+        card: *AskCard,
+        ctx: *Context,
+        request_id: []const u8,
+        sources: *Sources,
+    ) Error!?Outcome {
         assert(card.active());
         const q = card.questions[card.cur];
         const char_width = ctx.text_size(.ui, "x").width;
@@ -268,8 +330,10 @@ pub const AskCard = struct {
             _ = try ymui.label(ctx, @src(), note, .{ .color = .muted, .wrap = .newlines });
             ymui.column_end(ctx);
         }
+        try card.draw_refs(ctx, q, width, sources);
+        try card.draw_related(ctx, sources);
         if (q.kind == .number) try card.draw_number(ctx, q);
-        var outcome = try card.draw_options(ctx, q);
+        var outcome = try card.draw_options(ctx, q, sources);
         if (try card.draw_footer(ctx, q)) |footer| outcome = footer;
         ymui.column_end(ctx);
         return outcome;
@@ -328,8 +392,201 @@ pub const AskCard = struct {
         ymui.row_end(ctx);
     }
 
+    /// The chips of the question's refs, then the Related button, flowed in rows of `width`.
+    fn draw_refs(
+        card: *AskCard,
+        ctx: *Context,
+        q: ask.Question,
+        width: f32,
+        sources: *Sources,
+    ) Error!void {
+        const gap = ctx.text_size(.small, "x").width;
+        const chip_max = chip_width_max(ctx, CHIP_POINTS_MAX);
+        _ = try ymui.column_begin(ctx, @src(), .{ .tag = "ask_refs", .gap = .xs });
+        _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs, .align_y = .center });
+        var line: u32 = 0;
+        var x: f32 = 0;
+        for (q.refs, 0..) |ref, index| {
+            var label_bytes: [LABEL_BYTES_MAX]u8 = undefined;
+            var tip_bytes: [TIP_BYTES_MAX]u8 = undefined;
+            const chip = try card.chip_of(sources, ref, &label_bytes, &tip_bytes);
+            const chip_width = @min(chip_width_of(ctx, chip.label), chip_max, width);
+            if (x > 0 and x + chip_width > width) {
+                ymui.row_end(ctx);
+                line += 1;
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = line },
+                    .gap = .xs,
+                    .align_y = .center,
+                });
+                x = 0;
+            }
+            try draw_chip(ctx, chip, @intCast(index), chip_max, sources);
+            x += chip_width + gap;
+        }
+        const related_width = chip_width_of(ctx, TEXT_RELATED);
+        if (x > 0 and x + related_width > width) {
+            ymui.row_end(ctx);
+            line += 1;
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .key = .{ .number = line },
+                .gap = .xs,
+                .align_y = .center,
+            });
+        }
+        const open = card.related_open and card.related_for == card.cur;
+        const button = try ymui.row_begin(ctx, @src(), .{
+            .tag = "ask_related",
+            .padding_x = .sm,
+            .padding_y = .xs,
+            .gap = .xs,
+            .align_y = .center,
+            .fill = if (open) .raised else .none,
+            .radius = .inner,
+        });
+        _ = try ymui.label(ctx, @src(), TEXT_RELATED, .{
+            .role = .small,
+            .color = if (open) .strong else .muted,
+            .wrap = .none,
+            .icon = .search,
+        });
+        ymui.row_end(ctx);
+        try ymui.tooltip(ctx, button, TEXT_RELATED_TIP, .above);
+        if (ctx.target_of(button)) |target| {
+            if (ymui.element.clicked(ctx, @src(), target)) {
+                if (open) {
+                    card.related_open = false;
+                } else {
+                    try card.related_run(q, sources);
+                    card.related_open = true;
+                }
+            }
+        }
+        ymui.row_end(ctx);
+        ymui.column_end(ctx);
+    }
+
+    /// Looks for the question's words, what the model says it knows and the choices.
+    fn related_run(card: *AskCard, q: ask.Question, sources: *Sources) Error!void {
+        if (card.related_for == card.cur) return;
+        const arena = card.arena.?.allocator();
+        var words: std.ArrayList(u8) = .empty;
+        for ([_][]const u8{ q.header, q.question, q.why }) |part| {
+            try words.appendSlice(arena, part);
+            try words.append(arena, ' ');
+        }
+        for (q.options) |option| {
+            try words.append(arena, ' ');
+            try words.appendSlice(arena, option.label);
+        }
+        const terms = try ask_refs.terms(arena, words.items);
+        card.related = try ask_refs.related(
+            arena,
+            sources.timeline,
+            terms,
+            ask_refs.RELATED_MAX,
+        );
+        card.related_for = card.cur;
+    }
+
+    /// The Related list while it is open: one row per hit, the sender and a line around it.
+    fn draw_related(card: *AskCard, ctx: *Context, sources: *Sources) Error!void {
+        if (!card.related_open or card.related_for != card.cur) return;
+        if (card.related.len == 0) {
+            _ = try ymui.label(ctx, @src(), TEXT_RELATED_NONE, .{
+                .tag = "ask_related_none",
+                .role = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+            return;
+        }
+        for (card.related, 0..) |hit, index| {
+            const key: ymui.id.Key = .{ .number = index };
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .key = key,
+                .tag = "ask_related_hit",
+                .width = .grow,
+                .padding_x = .sm,
+                .gap = .sm,
+                .align_y = .center,
+                .clip_x = true,
+            });
+            var who_bytes: [LABEL_BYTES_MAX]u8 = undefined;
+            const who = who_text(sources.timeline.row(hit.row), &who_bytes);
+            _ = try ymui.label(ctx, @src(), who, .{
+                .key = key,
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+                .icon = .message_square,
+            });
+            _ = try ymui.label(ctx, @src(), hit.snippet, .{
+                .key = key,
+                .role = .small,
+                .wrap = .none,
+            });
+            ymui.row_end(ctx);
+        }
+    }
+
+    /// Where `quote` is in the session, looked up once per card.
+    fn quote_hit(
+        card: *AskCard,
+        sources: *Sources,
+        quote: []const u8,
+    ) Error!?ask_refs.Hit {
+        const arena = card.arena.?.allocator();
+        const slot = try card.quotes.getOrPut(arena, quote);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = try ask_refs.quote_find(sources.gpa, sources.timeline, quote);
+        }
+        return slot.value_ptr.*;
+    }
+
+    /// The chip of `ref`: its label and tooltip go in the buffers.
+    fn chip_of(
+        card: *AskCard,
+        sources: *Sources,
+        ref: ask.Ref,
+        label_bytes: *[LABEL_BYTES_MAX]u8,
+        tip_bytes: *[TIP_BYTES_MAX]u8,
+    ) Error!Chip {
+        var label: std.Io.Writer = .fixed(label_bytes);
+        var tip: std.Io.Writer = .fixed(tip_bytes);
+        var chip: Chip = undefined;
+        var who_bytes: [LABEL_BYTES_MAX]u8 = undefined;
+        var who: []const u8 = "";
+        if (ref.quote.len > 0) {
+            const hit = try card.quote_hit(sources, ref.quote);
+            chip = .{ .kind = .quote, .ok = hit != null, .label = "", .tip = "" };
+            if (hit) |found| who = who_text(sources.timeline.row(found.row), &who_bytes);
+        } else if (ref.file.len > 0) {
+            const target = SourceTarget.parse(ref.file) orelse SourceTarget{ .path = ref.file };
+            const ok = try sources.paths.exists(sources.gpa, sources.session, target.path);
+            chip = .{ .kind = .file, .ok = ok, .label = "", .tip = "", .target = target };
+        } else {
+            const ok = try sources.paths.exists(sources.gpa, sources.session, ref.image);
+            chip = .{ .kind = .image, .ok = ok, .label = "", .tip = "", .target = .{
+                .path = ref.image,
+            } };
+        }
+        // A text past its buffer is cut there.
+        chip_texts(&label, &tip, ref, chip, who) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        chip.label = label.buffered();
+        chip.tip = tip.buffered();
+        return chip;
+    }
+
     /// The box of options, then the Other row with its field.
-    fn draw_options(card: *AskCard, ctx: *Context, q: ask.Question) Error!?Outcome {
+    fn draw_options(
+        card: *AskCard,
+        ctx: *Context,
+        q: ask.Question,
+        sources: *Sources,
+    ) Error!?Outcome {
         const draft = &card.drafts[card.cur];
         const count: u32 = @intCast(q.options.len);
         const rows = count + @intFromBool(q.allow_other);
@@ -343,7 +600,7 @@ pub const AskCard = struct {
         });
         for (0..count) |position| {
             const index = shown_option(q, draft, @intCast(position));
-            try card.draw_option(ctx, q, @intCast(position), index);
+            try card.draw_option(ctx, q, @intCast(position), index, sources);
         }
         var outcome: ?Outcome = null;
         if (q.allow_other) outcome = try card.draw_other(ctx, q, count);
@@ -357,6 +614,7 @@ pub const AskCard = struct {
         q: ask.Question,
         position: u32,
         index: u32,
+        sources: *Sources,
     ) Error!void {
         const draft = &card.drafts[card.cur];
         const option = q.options[index];
@@ -388,6 +646,15 @@ pub const AskCard = struct {
             });
         }
         ymui.column_end(ctx);
+        // What the option is based on, before the badge.
+        const chip_max = chip_width_max(ctx, OPTION_CHIP_POINTS_MAX);
+        for (option.refs, 0..) |ref, at| {
+            var label_bytes: [LABEL_BYTES_MAX]u8 = undefined;
+            var tip_bytes: [TIP_BYTES_MAX]u8 = undefined;
+            const chip = try card.chip_of(sources, ref, &label_bytes, &tip_bytes);
+            const key: u32 = (index + 1) * ask.REFS_MAX + @as(u32, @intCast(at));
+            try draw_chip(ctx, chip, key, chip_max, sources);
+        }
         if (option.recommended) {
             try ymui.badge(ctx, @src(), TEXT_RECOMMENDED, .{
                 .key = row_key,
@@ -495,6 +762,127 @@ pub const AskCard = struct {
         return outcome;
     }
 };
+
+/// A chip's label and tooltip; `who` names the row a found quote is in.
+fn chip_texts(
+    label: *std.Io.Writer,
+    tip: *std.Io.Writer,
+    ref: ask.Ref,
+    chip: Chip,
+    who: []const u8,
+) std.Io.Writer.Error!void {
+    const after = switch (chip.kind) {
+        .quote => if (chip.ok) TEXT_REF_GO else TEXT_REF_MISSING,
+        .file, .image => if (chip.ok) TEXT_REF_OPEN else TEXT_UNREADABLE,
+    };
+    switch (chip.kind) {
+        .quote => {
+            if (chip.ok) {
+                if (ref.note.len > 0) try label.print("{s} · ", .{ref.note});
+                try label.writeAll(who);
+            } else if (ref.note.len > 0) {
+                try label.writeAll(ref.note);
+            } else try label.print("“{s}”", .{ref.quote});
+            const cut = ref.quote.len > QUOTE_TIP_BYTES;
+            var end: usize = @min(ref.quote.len, QUOTE_TIP_BYTES);
+            while (cut and end > 0 and ref.quote[end] & 0xC0 == 0x80) end -= 1;
+            const ellipsis = if (cut) "…" else "";
+            try tip.print("“{s}{s}”\n\n{s}", .{ ref.quote[0..end], ellipsis, after });
+        },
+        .file => {
+            const target = chip.target.?;
+            if (ref.note.len > 0) try label.print("{s} · ", .{ref.note});
+            try label.writeAll(std.fs.path.basenamePosix(target.path));
+            if (target.line) |line| try label.print(":{d}", .{line});
+            try tip.print("{s}\n\n{s}", .{ ref.file, after });
+        },
+        .image => {
+            const name = if (ref.note.len > 0) ref.note else std.fs.path.basenamePosix(ref.image);
+            try label.writeAll(name);
+            try tip.print("{s}\n\n{s}", .{ ref.image, after });
+        },
+    }
+}
+
+/// Who wrote the row and when: "You · 14:32", "Assistant · 14:30", "bash · 14:31".
+fn who_text(view: RowView, bytes: *[LABEL_BYTES_MAX]u8) []const u8 {
+    const who = switch (view.kind) {
+        .user_message => TEXT_REF_YOU,
+        .agent_message => TEXT_REF_AGENT,
+        else => view.title,
+    };
+    var writer: std.Io.Writer = .fixed(bytes);
+    who_clock(&writer, who, view.at_s) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    return writer.buffered();
+}
+
+fn who_clock(writer: *std.Io.Writer, who: []const u8, at_s: ?i64) std.Io.Writer.Error!void {
+    try writer.writeAll(who);
+    const seconds = at_s orelse return;
+    // The clock of the chat's message times (timeline_view.message_time).
+    const minutes: u16 = @intCast(@mod(@divFloor(seconds, 60), 24 * 60));
+    try writer.print(" · {d:0>2}:{d:0>2}", .{ minutes / 60, minutes % 60 });
+}
+
+/// `points` logical pixels in the frame's unit.
+fn chip_width_max(ctx: *const Context, points: f32) f32 {
+    if (ctx.metrics.unit == .pixel) return points;
+    return @floor(points / CELL_POINTS);
+}
+
+/// A chip's width for its label: the label, its icon and the chip's insets.
+fn chip_width_of(ctx: *const Context, label: []const u8) f32 {
+    const char_width = ctx.text_size(.small, "x").width;
+    return ctx.text_size(.small, label).width + 5 * char_width;
+}
+
+/// One chip: the icon and the label, the ref in its tooltip; a click opens a file or an image.
+fn draw_chip(
+    ctx: *Context,
+    chip: Chip,
+    key: u32,
+    width_max: f32,
+    sources: *Sources,
+) Error!void {
+    const tag = switch (chip.kind) {
+        .quote => "ask_ref_quote",
+        .file => "ask_ref_file",
+        .image => "ask_ref_image",
+    };
+    const icon: ymui.command.Icon = switch (chip.kind) {
+        .quote => .message_square,
+        .file => .file,
+        // The icon set has no image icon: an attachment's paperclip stands for it.
+        .image => .paperclip,
+    };
+    const id = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .number = key },
+        .tag = tag,
+        .width_max = width_max,
+        .padding_x = .sm,
+        .padding_y = .xs,
+        .align_y = .center,
+        .fill = .raised,
+        .radius = .inner,
+        .clip_x = true,
+    });
+    _ = try ymui.label(ctx, @src(), chip.label, .{
+        .key = .{ .number = key },
+        .role = .small,
+        .color = if (chip.ok) .text else .faint_text,
+        .wrap = .none,
+        .icon = icon,
+    });
+    ymui.row_end(ctx);
+    try ymui.tooltip(ctx, id, chip.tip, .above);
+    if (!chip.ok) return;
+    const target = ctx.target_of(id) orelse return;
+    if (ymui.element.clicked(ctx, @src(), target)) {
+        if (chip.target) |open| sources.open = open;
+    }
+}
 
 /// The option shown at `position`: a rank in its order, else the options in turn.
 fn shown_option(q: ask.Question, draft: *const ask.Draft, position: u32) u32 {
