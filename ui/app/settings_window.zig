@@ -786,8 +786,7 @@ pub const Window = struct {
         // The host answers the Plugins page with no session (`x-ymir/plugin/inspect`).
         if (page == .plugins) {
             try settings_plugins.draw(ctx, &window.plugins);
-            if (!main_session) return null;
-            return window.schema_rows(ctx, palette, status, page);
+            return null;
         }
         if (!main_session) {
             const note = switch (page) {
