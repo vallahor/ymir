@@ -48,6 +48,33 @@ pub const LoadError = patch.LoadError || error{ TooManyFiles, PathsTooLong, Bran
 
 /// A changed file as the data gives it.
 pub const FileInput = @import("ymir_client").diff.FileInput;
+const TurnRef = @import("ymir_client").diff.TurnRef;
+const TURNS_MAX = @import("ymir_client").diff.TURNS_MAX;
+
+/// The source picker's choice: what the panel lists.
+pub const Pick = enum {
+    /// The working tree against its base (`diff_changes`).
+    changes,
+    /// Every recorded edit of the session (`diff_all`).
+    all,
+    /// The uncommitted changes (`tab_uncommitted`).
+    uncommitted,
+    /// The newest turn with changes (`diff_last`): it follows each new turn.
+    last,
+    /// The turn `DiffView.turn` (`diff_turn`).
+    turn,
+
+    /// The source comes from the timeline's recorded edits, not from Git.
+    pub fn recorded(pick: Pick) bool {
+        return switch (pick) {
+            .changes, .uncommitted => false,
+            .all, .last, .turn => true,
+        };
+    }
+};
+
+/// The bytes of a source label (`Turn N · prompt`).
+const SOURCE_LABEL_BYTES_MAX = 96;
 
 /// A changed file of the list.
 pub const File = struct {
@@ -183,6 +210,13 @@ pub const DiffView = struct {
     pull_tab: ?@import("github.zig").Number = null,
     source: enum { pending, git, recorded } = .pending,
     probe_source: bool = false,
+    /// The source picker's choice; `turn` is its turn number (1: the first) for `.turn`.
+    pick: Pick = .changes,
+    turn: u32 = 0,
+    /// Git has no worktree here: the picker offers only the recorded sources.
+    no_git: bool = false,
+    source_menu: bool = false,
+    source_button: ymui.Id = .none,
     jump: ?u32 = null,
     launcher: Launcher = .closed,
     worker_menu_owner: ymui.Id = .none,
@@ -367,6 +401,8 @@ pub const DrawOptions = struct {
     code_font: i32,
     project_open: bool = false,
     terminals: ?*TerminalTabs = null,
+    /// The turns with recorded changes, newest first: the picker's Runs rows.
+    turns: []const TurnRef = &.{},
 };
 
 /// The pane: the tab strip, then the Changes view. `maxed`: the pane covers the frame, and the
@@ -383,6 +419,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     const action = try panel_strip(view, ctx, sizes, maxed, null, options.terminals);
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
+    if (try source_menu(view, ctx, options.turns)) view.wants_refresh = true;
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
     const files_action: Action = if (view.source == .recorded and view.count == 0) empty: {
         _ = try ymui.column_begin(ctx, @src(), .{
@@ -946,8 +983,10 @@ fn draw_toolbar(
         .clip_x = true,
     });
     const totals = view.totals();
+    var label_buffer: [SOURCE_LABEL_BYTES_MAX]u8 = undefined;
+    const source = source_label(&label_buffer, view.pick, view.turn);
     const key = view_key.hash(.{ .toolbar = .{
-        .recorded = view.source == .recorded,
+        .source = source,
         .width = width,
         .narrow = pane_width <= sizes.narrow,
         .head = view.head(),
@@ -959,8 +998,12 @@ fn draw_toolbar(
     } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
-        const source = if (view.source == .recorded) "All recorded edits" else "Changes";
-        _ = try label_button(ctx, @src(), sizes, "source", source, .ui);
+        const picker = try label_button(ctx, @src(), sizes, "source", source, .ui);
+        view.source_button = picker.id;
+        if (picker.fired) {
+            view.source_menu = !view.source_menu;
+            ctx.refresh(@src());
+        }
         if (view.head_len > 0) try draw_branches(view, ctx, sizes, pane_width);
         try ymui.spacer(ctx, @src(), .none);
         if (view.count > 0) {
@@ -1046,7 +1089,7 @@ fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width:
             .wrap = .none,
         });
     }
-    _ = try label_button(ctx, @src(), sizes, "base", view.base(), .small);
+    _ = (try label_button(ctx, @src(), sizes, "base", view.base(), .small)).fired;
 }
 
 fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions) Error!Action {
@@ -1350,6 +1393,102 @@ pub fn compact_count(buffer: []u8, n: u64) []const u8 {
     unreachable;
 }
 
+/// The label of the source on the picker. Reference: source_label, src/gui/app_diff.odin:356;
+/// the texts are the i18n EN keys named on each row (src/i18n/i18n.odin:1511-1523).
+fn source_label(buffer: []u8, pick: Pick, turn: u32) []const u8 {
+    assert(buffer.len >= SOURCE_LABEL_BYTES_MAX);
+    return switch (pick) {
+        .uncommitted => "Uncommitted", // tab_uncommitted
+        .changes => "Changes", // diff_changes
+        .last => "Last run", // diff_last
+        .turn => std.mem.print(buffer, "Turn {d}", .{turn}) catch unreachable, // diff_turn
+        .all => "All recorded edits", // diff_all
+    };
+}
+
+/// A Runs row: `Turn N · prompt` (diff_turn_prompt), or `Turn N` (diff_turn) with no prompt.
+/// The prompt is cut to the buffer at a character boundary.
+fn turn_label(buffer: []u8, turn: TurnRef) []const u8 {
+    assert(buffer.len >= SOURCE_LABEL_BYTES_MAX);
+    if (turn.prompt.len == 0) {
+        return std.mem.print(buffer, "Turn {d}", .{turn.number}) catch unreachable;
+    }
+    const head = std.mem.print(buffer, "Turn {d} · ", .{turn.number}) catch unreachable;
+    var end = @min(turn.prompt.len, buffer.len - head.len);
+    while (end > 0 and end < turn.prompt.len and turn.prompt[end] & 0xC0 == 0x80) end -= 1;
+    @memcpy(buffer[head.len..][0..end], turn.prompt[0..end]);
+    return buffer[0 .. head.len + end];
+}
+
+/// The open source picker under its button: Changes (vs the base branch), All recorded edits,
+/// Uncommitted, Last run, Runs ▸ (every turn with changes, newest first; the submenu opens on
+/// hover). True: the user picked a source. Reference: diff_menu, src/gui/app_diff.odin:376.
+/// Commits ▸ and the worker labels need wire data that the client does not have yet.
+fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!bool {
+    if (!view.source_menu) return false;
+    const Item = ymui.menus.Item;
+    const Entry = struct { pick: Pick, turn: u32 = 0 };
+    var items: [ymui.menus.ITEMS_MAX]Item = undefined;
+    var entries: [ymui.menus.ITEMS_MAX]Entry = undefined;
+    var labels: [TURNS_MAX][SOURCE_LABEL_BYTES_MAX]u8 = undefined;
+    var tags: [TURNS_MAX][TAG_BYTES_MAX]u8 = undefined;
+    var count: u32 = 0;
+    const repo = !view.no_git;
+    const pick = view.pick;
+    if (repo) {
+        items[count] = .{ .label = "Changes", .tag = "source_changes", .kind = .{
+            .radio = pick == .changes,
+        } };
+        entries[count] = .{ .pick = .changes };
+        count += 1;
+    }
+    items[count] = .{ .label = "All recorded edits", .tag = "source_all", .kind = .{
+        .radio = pick == .all,
+    } };
+    entries[count] = .{ .pick = .all };
+    count += 1;
+    if (repo) {
+        items[count] = .{ .label = "Uncommitted", .tag = "source_uncommitted", .kind = .{
+            .radio = pick == .uncommitted,
+        } };
+        entries[count] = .{ .pick = .uncommitted };
+        count += 1;
+    }
+    if (turns.len > 0) {
+        items[count] = .{ .label = "Last run", .tag = "source_last", .kind = .{
+            .radio = pick == .last,
+        } };
+        entries[count] = .{ .pick = .last };
+        count += 1;
+        const runs: u8 = @intCast(count);
+        items[count] = .{ .label = "Runs", .tag = "source_runs", .kind = .submenu };
+        entries[count] = .{ .pick = .turn };
+        count += 1;
+        const shown = @min(turns.len, TURNS_MAX);
+        for (turns[0..shown], labels[0..shown], tags[0..shown]) |turn, *label, *tag| {
+            items[count] = .{
+                .label = turn_label(label, turn),
+                .tag = std.mem.print(tag, "source_turn_{d}", .{turn.number}) catch unreachable,
+                .kind = .{ .radio = pick == .turn and view.turn == turn.number },
+                .parent = runs,
+            };
+            entries[count] = .{ .pick = .turn, .turn = turn.number };
+            count += 1;
+        }
+    }
+    const anchor = view.source_button;
+    const result = try ymui.menu(ctx, @src(), anchor, &view.source_menu, items[0..count], .{
+        .tag = "source_menu",
+    });
+    const index = result.picked orelse return false;
+    assert(index < count);
+    view.pick = entries[index].pick;
+    view.turn = entries[index].turn;
+    return true;
+}
+
+const LabelButton = struct { id: ymui.Id, fired: bool };
+
 /// The picker's button: its text and a chevron.
 fn label_button(
     ctx: *Context,
@@ -1358,7 +1497,7 @@ fn label_button(
     tag: []const u8,
     text: []const u8,
     role: ymui.metrics.TextRole,
-) Error!bool {
+) Error!LabelButton {
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
     const resolved = ymui.element.resolve(ctx, .subtle, .none, hit.states(false, false));
@@ -1385,7 +1524,7 @@ fn label_button(
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    return hit.fired();
+    return .{ .id = id, .fired = hit.fired() };
 }
 
 /// A cell `width` wide with an icon in its middle.

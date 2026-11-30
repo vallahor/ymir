@@ -290,10 +290,10 @@ pub const Body = struct {
         var tag_buf: [24]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "diff_line_{d}", .{i}) catch unreachable;
         const theme = &ctx.options.theme;
-        const change = if (pixels) change_tints(theme, row.kind, fill, ink) else null;
         const row_fill: Color = if (marked) .selection else fill;
-        const row_ink = if (marked) null else if (change) |colors| colors.fill else null;
-        try tinted_box(ctx, @src(), row_ink, .{
+        // The fill is a light tint and the bar the solid ink: the syntax colors stay readable
+        // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md).
+        try tinted_box(ctx, @src(), null, .{
             .key = .{ .number = i },
             .tag = tag,
             .width = .{ .percent = 1 },
@@ -313,8 +313,7 @@ pub const Body = struct {
             .added, .removed => ink,
             else => .none,
         };
-        const bar_ink = if (marked) null else if (change) |colors| colors.bar else null;
-        try stripe(ctx, @src(), g.bar, g.pitch, bar, bar_ink);
+        try stripe(ctx, @src(), g.bar, g.pitch, bar, null);
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .{ .fixed = gutter - g.bar - g.number_pad },
             .align_x = .end,
@@ -398,25 +397,6 @@ fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
 }
 
 const Rgba = ymui.command.Rgba;
-const ChangeTints = struct { fill: Rgba, bar: Rgba };
-
-fn change_tints(
-    theme: *const ymui.command.Theme,
-    kind: patch.RowKind,
-    fill: Color,
-    ink: Color,
-) ?ChangeTints {
-    const reference_gutter = switch (kind) {
-        .added => theme.diff_add_gutter,
-        .removed => theme.diff_remove_gutter,
-        .context, .note, .gap => return null,
-    };
-    const mix = ymui.themes.mix;
-    const base = theme.rgba(fill);
-    const tint = if (reference_gutter) |color| mix(base, color, 70) else base;
-    const muted = mix(theme.rgba(theme.panel_fill), tint, 55);
-    return .{ .fill = muted, .bar = mix(muted, theme.rgba(ink), 28) };
-}
 
 fn tinted_box(
     ctx: *Context,

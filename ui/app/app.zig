@@ -952,9 +952,9 @@ pub const App = struct {
         const intent = app.intent;
         app.intent = .none;
         // The server reads no Git diff of an untrusted tree: the diff waits for the trust.
-        if (intent == .none and app.diff_pending and app.panels.shown(.right) and
-            !app.status.untrusted)
-        {
+        // Recorded edits come from the timeline and need no trust.
+        const readable = !app.status.untrusted or app.diff.pick.recorded();
+        if (intent == .none and app.diff_pending and app.panels.shown(.right) and readable) {
             app.diff_pending = false;
             return .load_diff;
         }
@@ -1352,11 +1352,18 @@ pub const App = struct {
                 try app.draw_terminal(ctx)
             else switch (app.diff.surface) {
                 .diff => diff: {
+                    const changes = ymir_client.diff;
+                    var turn_buffer: [changes.TURNS_MAX]changes.TurnRef = undefined;
+                    const turns: []const changes.TurnRef = if (app.diff.source_menu)
+                        changes.changed_turns(&app.timeline, &turn_buffer)
+                    else
+                        &.{};
                     break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
                         .width = cards.right,
                         .code_font = app.code_font,
                         .project_open = app.project_root_len > 0,
                         .terminals = &app.terminals,
+                        .turns = turns,
                     });
                 },
                 .files => files: {
