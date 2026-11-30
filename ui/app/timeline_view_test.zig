@@ -752,6 +752,22 @@ test "turn card: a running turn shows no card" {
     try testing.expect(std.mem.find(u8, recorded, "changed file") == null);
 }
 
+// no reference test: git grep -n 'tool_last_line' a0301b53d -- 'src/gui/*test*' (none);
+// reference: src/gui/app_layout.odin:699-704 (a folded running tool: its last output line)
+test "tool card: a folded running tool shows its last output line" {
+    var f = try MarkdownFrame.init_tool(
+        "bash",
+        "\"args\":{\"command\":\"make\"},\"output\":\"step 1\\nstep 2\\n\"",
+        "running",
+    );
+    defer f.deinit();
+    const group = "Show Work · 1 tools · 0 retained calls · 1 running shown";
+    try click(&f, try label_center(&try f.frame(), group));
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "color=faint_text \"step 2\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"step 1\"") == null);
+}
+
 fn open_group(f: *MarkdownFrame) !void {
     const group = "Show Work · 1 tools · 0 retained calls · 0 running shown";
     // A failed call is not folded into a group.
