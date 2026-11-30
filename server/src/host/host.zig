@@ -45,6 +45,7 @@ const plans = @import("plans.zig");
 const project_settings = @import("project_settings.zig");
 pub const model_catalog = @import("model_catalog.zig");
 pub const provider_settings = @import("provider_settings.zig");
+pub const plugin_settings = @import("plugin_settings.zig");
 const Bell = @import("../workers/bell.zig");
 const Prep = @import("../workers/prep.zig");
 
@@ -121,6 +122,8 @@ pub const Kind = enum(u5) {
     runner_launch,
     /// `x-ymir/providers/list` or `x-ymir/providers/key` with no session.
     provider_settings,
+    /// `x-ymir/plugin/inspect` with no session, or `x-ymir/plugin/set`.
+    plugin_settings,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -325,6 +328,7 @@ pub const Host = struct {
     forks: [work.FORK_JOBS]work.ForkJob = @splat(.{}),
     catalog_job: ?model_catalog.Job = null,
     provider_job: ?provider_settings.Job = null,
+    plugin_job: ?plugin_settings.Job = null,
     /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
     workers: []workers.Project = &.{},
     reaper: records.Reaper = .{},
@@ -1240,6 +1244,17 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                 return reply_error(h, ref, id, .not_found, "no such project");
             const raw = members_module.find(list, "params").?.value;
             return provider_settings.submit(h, ref, id, known_index, raw, project_index);
+        },
+        .@"x-ymir/plugin/inspect" => if (session.len == 0) {
+            const project_index = project_settings.project_index(h, params, known) orelse
+                return reply_error(h, ref, id, .not_found, "no such project");
+            return plugin_settings.submit(h, ref, id, known_index, "", project_index);
+        },
+        .@"x-ymir/plugin/set" => {
+            const project_index = project_settings.project_index(h, params, known) orelse
+                return reply_error(h, ref, id, .not_found, "no such project");
+            const raw = members_module.find(list, "params").?.value;
+            return plugin_settings.submit(h, ref, id, known_index, raw, project_index);
         },
         .@"settings/read", .@"settings/write" => if (session.len == 0) {
             const raw = members_module.find(list, "params").?.value;
