@@ -259,6 +259,8 @@ pub const App = struct {
     diff: diff_view.DiffView,
     diff_pending: bool = false,
     files: @import("files_view.zig") = .{},
+    /// Whether paths name files of the session's project (`x-ymir/fs/exists`).
+    paths: @import("PathCache.zig") = .{},
     pulls: @import("PullRequests.zig") = .{},
     toasts: toasts_file.Toasts = .{},
     /// The right pane covers the frame (its expand button, Shift+Escape).
@@ -287,6 +289,7 @@ pub const App = struct {
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
+        app.paths.deinit(app.gpa);
         app.files.deinit(app.gpa);
         app.pulls.deinit();
         app.settings_window.deinit(app.gpa);
@@ -2184,7 +2187,15 @@ pub const App = struct {
             .none => unreachable,
             .card => {
                 const view = app.timeline.row(card_row.?);
-                if (try app.card.draw(ctx, view)) |answer| app.ask(.{ .respond = answer });
+                var sources: @import("ask_card.zig").Sources = .{
+                    .gpa = app.gpa,
+                    .session = app.current(),
+                    .paths = &app.paths,
+                    .timeline = &app.timeline,
+                };
+                const answer = try app.card.draw(ctx, view, &sources);
+                if (sources.open) |target| app.open_source(ctx, target);
+                if (answer) |respond| app.ask(.{ .respond = respond });
             },
             .grammars => {
                 if (try app.grammars.draw(ctx)) |answer| app.grammar_answer(answer);
