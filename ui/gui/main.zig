@@ -795,9 +795,18 @@ fn app_loop(
     var github_root: [std.fs.max_path_bytes]u8 = undefined;
     var terminals: @import("TerminalRuntime.zig") = .{};
     defer terminals.deinit(app.gpa);
+    var skills_ctrl: @import("skills_job.zig").Controller = .{};
+    defer skills_ctrl.deinit();
     app.terminals.available = @TypeOf(terminals).supported;
     const home = loop.environ.get("HOME");
     app.install_skills.available = home != null;
+    app.client_settings.notify_env = loop.environ.get("YMIR_NOTIFY") != null;
+    var applied_ui_scale: i32 = app.client_settings.ui_scale;
+    var applied_vsync_off: bool = app.client_settings.vsync_off;
+    if (applied_vsync_off) renderer.set_vsync(false);
+    if (renderer.display.font_scale_percent == 100 and applied_ui_scale != 100) {
+        renderer.set_ui_scale(applied_ui_scale);
+    }
     const frames_max = loop.frames_max;
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     // A frame is due at once: the host or the last intent changed the app.
@@ -871,6 +880,15 @@ fn app_loop(
                 });
             }
             schedule = .after_frame(&frame, renderer.now_ms());
+            if (app.client_settings.ui_scale != applied_ui_scale) {
+                applied_ui_scale = app.client_settings.ui_scale;
+                renderer.set_ui_scale(applied_ui_scale);
+                pending = .intent;
+            }
+            if (app.client_settings.vsync_off != applied_vsync_off) {
+                applied_vsync_off = app.client_settings.vsync_off;
+                renderer.set_vsync(!applied_vsync_off);
+            }
             if (app.files.take_reveal()) |relative| {
                 reveal_file(renderer.io, arena, folder, relative);
             }
@@ -894,7 +912,7 @@ fn app_loop(
                 loop.environ,
             );
             const storage_changed = Persistence.refresh_storage(renderer.io, app, loop.state_dir);
-            const skill_added = @import("skill_install.zig").perform(app, renderer.io, home);
+            const skill_added = try skills_ctrl.tick(app, ctx, renderer.io, loop.environ, home);
             pending = if (app.intent != .none or export_request != null or
                 plan_exported or image_opened or storage_changed or skill_added or
                 fonts_loaded or checks_changed)

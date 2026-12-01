@@ -44,10 +44,14 @@ pub fn perform(app: *@import("ymir_app").App, io: std.Io, home: ?[]const u8) boo
     const source = app.install_skills.request() orelse return false;
     install(io, app.gpa, home orelse "", source) catch |err| {
         std.log.warn("Cannot add the skill folder: {t}", .{err});
-        app.install_skills.finish(.failed);
+        app.install_skills.finish(app.gpa, .failed) catch |finish_err| {
+            std.log.warn("Cannot record skill install failure: {t}", .{finish_err});
+        };
         return true;
     };
-    app.install_skills.finish(.added);
+    app.install_skills.finish(app.gpa, .added) catch |finish_err| {
+        std.log.warn("Cannot record skill install result: {t}", .{finish_err});
+    };
     return true;
 }
 
@@ -510,4 +514,8 @@ test "skill install rejects source and destination symlinks" {
     defer skills.close(io);
     var entries = skills.iterate();
     try testing.expect((try entries.next(io)) == null);
+}
+
+test {
+    _ = @import("skills_job.zig");
 }
