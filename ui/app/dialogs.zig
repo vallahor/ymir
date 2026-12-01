@@ -234,7 +234,7 @@ pub fn dialog_note_typing(typed_ms: *u64, ctx: *Context, composer_focused: bool)
         if (event.handled) continue;
         switch (event.data) {
             .key, .paste, .compose => {
-                typed_ms.* = if (ctx.now_ms == 0) 1 else ctx.now_ms;
+                typed_ms.* = ctx.now_ms;
                 return;
             },
             else => {},
