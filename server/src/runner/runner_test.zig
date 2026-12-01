@@ -18,6 +18,8 @@ const Policy = @import("../policy/layers.zig").Policy;
 const limit_module = @import("../workers/limit.zig");
 const Procs = @import("../harness/procs.zig");
 const Searcher = @import("../search/backends.zig");
+const nets = @import("../nets/root.zig");
+const codec = @import("../wire/codec.zig");
 const test_options = @import("test_options");
 
 const T0: i64 = 1767323100000;
@@ -8150,4 +8152,374 @@ test "runner: nested reads: the wire lines and the stored rows match the capture
         } else return error.TooManyRows;
     }
     try testing.expectEqualStrings(NESTED_READ_CAPTURE, capture.written());
+}
+
+const TEST_NET_MD =
+    "# net wire-demo\n\n" ++
+    "## Purpose\n\nExercise wire list, get, edit and control.\n\n" ++
+    "## Places\n\n| place | capacity | note |\n|---|---|---|\n" ++
+    "| a | 4 | start |\n| b | - | middle |\n| c | - | end |\n\n" ++
+    "## Transitions\n\n| transition | in | out | handler | note |\n" ++
+    "|---|---|---|---|---|\n" ++
+    "| t1 | a | b | lua | first |\n" ++
+    "| t2 | b | c | lua | second |\n\n" ++
+    "## Code\n\n```lua t1.run\nreturn {b = {tok.a + 1}}\n```\n\n" ++
+    "```lua t2.run\nreturn {c = {tok.b * 10}}\n```\n";
+
+const TEST_NET_MD_V2 =
+    "# net wire-demo\n\n" ++
+    "## Purpose\n\nUpdated purpose for digest-fenced edit.\n\n" ++
+    "## Places\n\n| place | capacity | note |\n|---|---|---|\n" ++
+    "| a | 4 | start |\n| b | - | middle |\n| c | - | end |\n\n" ++
+    "## Transitions\n\n| transition | in | out | handler | note |\n" ++
+    "|---|---|---|---|---|\n" ++
+    "| t1 | a | b | lua | first |\n" ++
+    "| t2 | b | c | lua | second |\n\n" ++
+    "## Code\n\n```lua t1.run\nreturn {b = {tok.a + 5}}\n```\n\n" ++
+    "```lua t2.run\nreturn {c = {tok.b * 10}}\n```\n";
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "runner: x-ymir/net/list and get return runs, snapshot, places, open and log" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+
+    // Empty project lists no runs.
+    const empty = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/net/list\"," ++
+            "\"params\":{\"session\":\"s_1\"}}",
+    );
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(@as(usize, 1), count(empty, "\"result\":{\"runs\":[]}"));
+
+    // Start two durable runs in project.db.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tokens = [_]nets.engine.StartToken{.{ .place = "a", .token = "2" }};
+    var started1 = try nets.engine.start(
+        testing.allocator,
+        arena,
+        runner.project_db,
+        "net_1",
+        TEST_NET_MD,
+        &tokens,
+        "s_1",
+        T0,
+    );
+    try testing.expectEqual(.run, std.meta.activeTag(started1));
+    defer started1.run.deinit(testing.allocator);
+    var started2 = try nets.engine.start(
+        testing.allocator,
+        arena,
+        runner.project_db,
+        "net_2",
+        TEST_NET_MD,
+        &tokens,
+        "s_1",
+        T0 + 10,
+    );
+    try testing.expectEqual(.run, std.meta.activeTag(started2));
+    defer started2.run.deinit(testing.allocator);
+    try testing.expect(try nets.engine.control(
+        &started2.run,
+        testing.allocator,
+        runner.project_db,
+        .pause,
+        "s_1",
+        T0 + 20,
+    ));
+
+    // List all runs (newest updated first) and filter by state.
+    const listed = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/net/list\"," ++
+            "\"params\":{\"session\":\"s_1\"}}",
+    );
+    defer testing.allocator.free(listed);
+    try testing.expectEqual(@as(usize, 1), count(listed, "\"run\":\"net_2\""));
+    try testing.expectEqual(@as(usize, 1), count(listed, "\"run\":\"net_1\""));
+    const pos2 = std.mem.find(u8, listed, "\"run\":\"net_2\"").?;
+    const pos1 = std.mem.find(u8, listed, "\"run\":\"net_1\"").?;
+    try testing.expect(pos2 < pos1);
+
+    const paused = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/net/list\"," ++
+            "\"params\":{\"session\":\"s_1\",\"state\":\"paused\"}}",
+    );
+    defer testing.allocator.free(paused);
+    try testing.expectEqual(@as(usize, 1), count(paused, "\"run\":\"net_2\""));
+    try testing.expectEqual(@as(usize, 0), count(paused, "\"run\":\"net_1\""));
+
+    // Invalid limit fails with invalid_params.
+    const bad_limit = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/net/list\"," ++
+            "\"params\":{\"session\":\"s_1\",\"limit\":0}}",
+    );
+    defer testing.allocator.free(bad_limit);
+    try testing.expectEqual(@as(usize, 1), count(bad_limit, "\"kind\":\"invalid_params\""));
+
+    // Get snapshot of net_2 with places, tokens, markdown, digest and log.
+    const got = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/net/get\"," ++
+            "\"params\":{\"session\":\"s_1\",\"run\":\"net_2\"}}",
+    );
+    defer testing.allocator.free(got);
+    try testing.expectEqual(@as(usize, 1), count(got, "\"run\":\"net_2\""));
+    try testing.expectEqual(@as(usize, 1), count(got, "\"name\":\"wire-demo\""));
+    try testing.expectEqual(@as(usize, 1), count(got, "\"state\":\"paused\""));
+    try testing.expectEqual(@as(usize, 1), count(got, "\"seq\":2,\"firings\":0,\"markdown\":"));
+    try testing.expectEqual(@as(usize, 1), count(got, "\"tokens\":[\"2\"]"));
+    try testing.expectEqual(@as(usize, 1), count(got, "\"open\":[]"));
+    try testing.expectEqual(@as(usize, 1), count(got, "\"kind\":\"started\""));
+    try testing.expectEqual(@as(usize, 1), count(got, "\"kind\":\"paused\""));
+
+    // Missing run returns not_found.
+    const missing = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymir/net/get\"," ++
+            "\"params\":{\"session\":\"s_1\",\"run\":\"no_such\"}}",
+    );
+    defer testing.allocator.free(missing);
+    try testing.expectEqual(@as(usize, 1), count(missing, "\"kind\":\"not_found\""));
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "runner: x-ymir/net/edit fences by digest and emits durable x-ymir/net.updated" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tokens = [_]nets.engine.StartToken{.{ .place = "a", .token = "2" }};
+    var started = try nets.engine.start(
+        testing.allocator,
+        arena,
+        runner.project_db,
+        "net_e",
+        TEST_NET_MD,
+        &tokens,
+        "s_1",
+        T0,
+    );
+    try testing.expectEqual(.run, std.meta.activeTag(started));
+    defer started.run.deinit(testing.allocator);
+    const digest1 = try arena.dupe(u8, &started.run.digest);
+
+    // 1. Stale digest returns ok:false with structured stale refusal and emits no event.
+    var md_v2_json: std.Io.Writer.Allocating = .init(arena);
+    try codec.write_string(&md_v2_json.writer, TEST_NET_MD_V2);
+    const stale_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/net/edit\",\"params\":{{" ++
+            "\"session\":\"s_1\",\"run\":\"net_e\",\"markdown\":{s},\"base\":\"deadbeef\"}}}}",
+        .{md_v2_json.written()},
+    );
+    const stale = try send(fixture, &runner, stale_req);
+    defer testing.allocator.free(stale);
+    try testing.expectEqual(@as(usize, 1), count(stale, "\"ok\":false"));
+    try testing.expectEqual(@as(usize, 1), count(stale, "\"kind\":\"stale\""));
+    try testing.expectEqual(@as(usize, 1), count(stale, "stale edit:"));
+    try testing.expectEqual(@as(usize, 0), count(stale, "\"type\":\"x-ymir/net.updated\""));
+
+    // 2. Invalid Markdown returns ok:false with parse refusal and line number, no event.
+    const bad_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/net/edit\",\"params\":{{" ++
+            "\"session\":\"s_1\",\"run\":\"net_e\",\"markdown\":\"# Bad\\n\",\"base\":\"{s}\"}}}}",
+        .{digest1},
+    );
+    const invalid = try send(fixture, &runner, bad_req);
+    defer testing.allocator.free(invalid);
+    try testing.expectEqual(@as(usize, 1), count(invalid, "\"ok\":false"));
+    try testing.expectEqual(@as(usize, 1), count(invalid, "\"kind\":\"parse\""));
+    try testing.expectEqual(@as(usize, 0), count(invalid, "\"type\":\"x-ymir/net.updated\""));
+
+    // 2b. Removing a place that holds tokens returns ok:false with in_use refusal, no event.
+    const drop_a =
+        "# net wire-demo\n\n" ++
+        "## Purpose\n\nDrop occupied place.\n\n" ++
+        "## Places\n\n| place | capacity | note |\n|---|---|---|\n" ++
+        "| b | - | middle |\n| c | - | end |\n\n" ++
+        "## Transitions\n\n| transition | in | out | handler | note |\n" ++
+        "|---|---|---|---|---|\n" ++
+        "| t2 | b | c | lua | second |\n\n" ++
+        "## Code\n\n```lua t2.run\nreturn {c = {tok.b * 10}}\n```\n";
+    var drop_a_json: std.Io.Writer.Allocating = .init(arena);
+    try codec.write_string(&drop_a_json.writer, drop_a);
+    const in_use_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"x-ymir/net/edit\",\"params\":{{" ++
+            "\"session\":\"s_1\",\"run\":\"net_e\",\"markdown\":{s},\"base\":\"{s}\"}}}}",
+        .{ drop_a_json.written(), digest1 },
+    );
+    const in_use = try send(fixture, &runner, in_use_req);
+    defer testing.allocator.free(in_use);
+    try testing.expectEqual(@as(usize, 1), count(in_use, "\"ok\":false"));
+    try testing.expectEqual(@as(usize, 1), count(in_use, "\"kind\":\"in_use\""));
+    try testing.expectEqual(@as(usize, 0), count(in_use, "\"type\":\"x-ymir/net.updated\""));
+
+    // 3. Matching base digest succeeds, changes digest, and stores durable x-ymir/net.updated.
+    const ok_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/net/edit\",\"params\":{{" ++
+            "\"session\":\"s_1\",\"run\":\"net_e\",\"markdown\":{s},\"base\":\"{s}\"}}}}",
+        .{ md_v2_json.written(), digest1 },
+    );
+    const edited = try send(fixture, &runner, ok_req);
+    defer testing.allocator.free(edited);
+    try testing.expectEqual(@as(usize, 1), count(edited, "\"ok\":true"));
+    // Once on the durable x-ymir/net.updated event and once on the edit reply.
+    try testing.expectEqual(@as(usize, 2), count(edited, "\"seq\":1"));
+    try testing.expectEqual(@as(usize, 1), count(edited, "\"type\":\"x-ymir/net.updated\""));
+    try testing.expectEqual(@as(usize, 1), count(edited, "\"kind\":\"edited\""));
+    try testing.expectEqual(@as(usize, 0), count(edited, digest1));
+
+    // Verify durable event stored in session.db.
+    var st = try runner.writer.db.prepare(
+        "SELECT seq, type FROM event WHERE type = 'x-ymir/net.updated'",
+    );
+    defer st.finalize();
+    try testing.expect(try st.step());
+    try testing.expectEqual(@as(i64, 1), st.column_int(0));
+    try testing.expectEqualStrings("x-ymir/net.updated", st.column_text(1));
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "runner: x-ymir/net/control pauses, steps, resumes and stops with durable events" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tokens = [_]nets.engine.StartToken{.{ .place = "a", .token = "2" }};
+    var started = try nets.engine.start(
+        testing.allocator,
+        arena,
+        runner.project_db,
+        "net_c",
+        TEST_NET_MD,
+        &tokens,
+        "s_1",
+        T0,
+    );
+    try testing.expectEqual(.run, std.meta.activeTag(started));
+    defer started.run.deinit(testing.allocator);
+
+    // Step on a running run returns conflict.
+    const step_running = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/net/control\"," ++
+            "\"params\":{\"session\":\"s_1\",\"run\":\"net_c\",\"action\":\"step\"}}",
+    );
+    defer testing.allocator.free(step_running);
+    try testing.expectEqual(@as(usize, 1), count(step_running, "\"kind\":\"conflict\""));
+
+    // Pause transitions running -> paused with durable event seq 1.
+    const paused = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/net/control\"," ++
+            "\"params\":{\"session\":\"s_1\",\"run\":\"net_c\",\"action\":\"pause\"}}",
+    );
+    defer testing.allocator.free(paused);
+    try testing.expectEqual(@as(usize, 1), count(paused, "\"type\":\"x-ymir/net.updated\""));
+    try testing.expectEqual(@as(usize, 1), count(paused, "\"kind\":\"paused\""));
+    try testing.expectEqual(@as(usize, 2), count(paused, "\"state\":\"paused\""));
+    try testing.expectEqual(@as(usize, 2), count(paused, "\"seq\":1"));
+
+    // Step on paused run fires t1 (a=2 -> b=3) and stays paused with durable event seq 2.
+    const stepped = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/net/control\"," ++
+            "\"params\":{\"session\":\"s_1\",\"run\":\"net_c\",\"action\":\"step\"}}",
+    );
+    defer testing.allocator.free(stepped);
+    try testing.expectEqual(@as(usize, 1), count(stepped, "\"type\":\"x-ymir/net.updated\""));
+    try testing.expectEqual(@as(usize, 1), count(stepped, "\"kind\":\"fired\""));
+    try testing.expectEqual(@as(usize, 1), count(stepped, "\"progress\":\"fired\""));
+    try testing.expectEqual(@as(usize, 2), count(stepped, "\"firings\":1"));
+    try testing.expectEqual(@as(usize, 2), count(stepped, "\"state\":\"paused\""));
+    try testing.expectEqual(@as(usize, 2), count(stepped, "\"seq\":2"));
+
+    // Resume transitions paused -> running with durable event seq 3.
+    const resumed = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/net/control\"," ++
+            "\"params\":{\"session\":\"s_1\",\"run\":\"net_c\",\"action\":\"resume\"}}",
+    );
+    defer testing.allocator.free(resumed);
+    try testing.expectEqual(@as(usize, 1), count(resumed, "\"kind\":\"resumed\""));
+    try testing.expectEqual(@as(usize, 2), count(resumed, "\"state\":\"running\""));
+    try testing.expectEqual(@as(usize, 2), count(resumed, "\"seq\":3"));
+
+    // Stop transitions running -> stopped with durable event seq 4.
+    const stopped = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/net/control\"," ++
+            "\"params\":{\"session\":\"s_1\",\"run\":\"net_c\",\"action\":\"stop\"}}",
+    );
+    defer testing.allocator.free(stopped);
+    try testing.expectEqual(@as(usize, 1), count(stopped, "\"kind\":\"stopped\""));
+    try testing.expectEqual(@as(usize, 2), count(stopped, "\"state\":\"stopped\""));
+    try testing.expectEqual(@as(usize, 2), count(stopped, "\"seq\":4"));
+
+    // Stopping again returns conflict; invalid action returns invalid_params.
+    const stop_again = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymir/net/control\"," ++
+            "\"params\":{\"session\":\"s_1\",\"run\":\"net_c\",\"action\":\"stop\"}}",
+    );
+    defer testing.allocator.free(stop_again);
+    try testing.expectEqual(@as(usize, 1), count(stop_again, "\"kind\":\"conflict\""));
+
+    const bad_action = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"x-ymir/net/control\"," ++
+            "\"params\":{\"session\":\"s_1\",\"run\":\"net_c\",\"action\":\"bogus\"}}",
+    );
+    defer testing.allocator.free(bad_action);
+    try testing.expectEqual(@as(usize, 1), count(bad_action, "\"kind\":\"invalid_params\""));
+
+    // Verify all 4 durable x-ymir/net.updated events are stored in session.db.
+    var st = try runner.writer.db.prepare(
+        "SELECT count(*) FROM event WHERE type = 'x-ymir/net.updated'",
+    );
+    defer st.finalize();
+    try testing.expect(try st.step());
+    try testing.expectEqual(@as(i64, 4), st.column_int(0));
 }

@@ -14,8 +14,23 @@ pub const Error = store.OpenError || Allocator.Error;
 pub const LIVE_RUNS_MAX: u32 = 16;
 /// The events one load takes: a checkpoint comes before `history` events.
 pub const EVENTS_MAX: u32 = 100_000 + 2;
+/// The default and maximum rows that `list_runs` returns.
+pub const LIST_LIMIT_DEFAULT: u32 = 100;
+pub const LIST_LIMIT_MAX: u32 = 500;
+/// The default and maximum log entries that `recent_events` returns.
+pub const LOG_LIMIT_DEFAULT: u32 = 100;
+pub const LOG_LIMIT_MAX: u32 = 1000;
 
 pub const RunState = enum { running, paused, failed, stopped, ended };
+
+pub const RunSummary = struct {
+    run: []const u8,
+    name: []const u8,
+    owner: []const u8,
+    state: RunState,
+    started: i64,
+    updated: i64,
+};
 
 pub const EventKind = enum {
     started,
@@ -155,4 +170,167 @@ pub fn load(db: Db, arena: Allocator, run: []const u8) Error!Loaded {
         last_seq = seq;
     } else return error.Mismatch;
     return .{ .events = events.items, .last_seq = last_seq };
+}
+
+/// Lists net runs in project.db, most recently updated first, optionally filtered by `state`.
+pub fn list_runs(
+    db: Db,
+    arena: Allocator,
+    state: ?RunState,
+    limit: u32,
+) Error![]const RunSummary {
+    assert(limit >= 1 and limit <= LIST_LIMIT_MAX);
+    try ensure(db);
+    var statement = if (state != null)
+        try db.prepare("SELECT id, name, owner, state, started, updated FROM net_run " ++
+            "WHERE state = ?1 ORDER BY updated DESC, id DESC LIMIT ?2")
+    else
+        try db.prepare("SELECT id, name, owner, state, started, updated FROM net_run " ++
+            "ORDER BY updated DESC, id DESC LIMIT ?1");
+    defer statement.finalize();
+    if (state) |wanted| {
+        try statement.bind_text(1, @tagName(wanted));
+        try statement.bind_int(2, limit);
+    } else {
+        try statement.bind_int(1, limit);
+    }
+    var runs: std.ArrayList(RunSummary) = .empty;
+    var rows: u32 = 0;
+    while (rows < limit) : (rows += 1) {
+        if (!try statement.step()) break;
+        const parsed_state = std.meta.stringToEnum(RunState, statement.column_text(3)) orelse
+            return error.Mismatch;
+        try runs.append(arena, .{
+            .run = try arena.dupe(u8, statement.column_text(0)),
+            .name = try arena.dupe(u8, statement.column_text(1)),
+            .owner = try arena.dupe(u8, statement.column_text(2)),
+            .state = parsed_state,
+            .started = statement.column_int(4),
+            .updated = statement.column_int(5),
+        });
+    }
+    return runs.items;
+}
+
+/// The `net_run` summary row for `run`, or null if no such run exists.
+pub fn get_run(db: Db, arena: Allocator, run: []const u8) Error!?RunSummary {
+    try ensure(db);
+    var statement = try db.prepare("SELECT id, name, owner, state, started, updated " ++
+        "FROM net_run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, run);
+    if (!try statement.step()) return null;
+    const parsed_state = std.meta.stringToEnum(RunState, statement.column_text(3)) orelse
+        return error.Mismatch;
+    return .{
+        .run = try arena.dupe(u8, statement.column_text(0)),
+        .name = try arena.dupe(u8, statement.column_text(1)),
+        .owner = try arena.dupe(u8, statement.column_text(2)),
+        .state = parsed_state,
+        .started = statement.column_int(4),
+        .updated = statement.column_int(5),
+    };
+}
+
+/// The most recent `limit` log events of `run`, in ascending `seq` order for history and replay.
+pub fn recent_events(db: Db, arena: Allocator, run: []const u8, limit: u32) Error![]const Event {
+    assert(limit >= 1 and limit <= LOG_LIMIT_MAX);
+    try ensure(db);
+    var statement = try db.prepare(
+        "SELECT seq, at, kind, data FROM (" ++
+            "SELECT seq, at, kind, data FROM net_event WHERE run = ?1 ORDER BY seq DESC LIMIT ?2" ++
+            ") ORDER BY seq ASC",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, run);
+    try statement.bind_int(2, limit);
+    var events: std.ArrayList(Event) = .empty;
+    var rows: u32 = 0;
+    while (rows < limit) : (rows += 1) {
+        if (!try statement.step()) break;
+        const seq = std.math.cast(u32, statement.column_int(0)) orelse return error.Mismatch;
+        const kind = std.meta.stringToEnum(EventKind, statement.column_text(2)) orelse
+            return error.Mismatch;
+        try events.append(arena, .{
+            .seq = seq,
+            .at_ms = statement.column_int(1),
+            .kind = kind,
+            .data = try arena.dupe(u8, statement.column_text(3)),
+        });
+    }
+    return events.items;
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets store: list_runs, get_run and recent_events order and filter rows" {
+    const testing = std.testing;
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(@as(usize, 0), (try list_runs(db, arena, null, 10)).len);
+    try testing.expect((try get_run(db, arena, "missing")) == null);
+
+    try append(db, .{
+        .run = "net_a",
+        .seq = 1,
+        .at_ms = 100,
+        .kind = .started,
+        .data = "{}",
+        .state = .running,
+        .name = "alpha",
+        .owner = "s_1",
+    });
+    try append(db, .{
+        .run = "net_b",
+        .seq = 1,
+        .at_ms = 200,
+        .kind = .started,
+        .data = "{}",
+        .state = .running,
+        .name = "beta",
+        .owner = "s_2",
+    });
+    try append(db, .{
+        .run = "net_a",
+        .seq = 2,
+        .at_ms = 300,
+        .kind = .paused,
+        .data = "{\"author\":\"u\"}",
+        .state = .paused,
+    });
+    try append(db, .{
+        .run = "net_a",
+        .seq = 3,
+        .at_ms = 400,
+        .kind = .fired,
+        .data = "{\"transition\":\"t1\"}",
+        .state = .paused,
+    });
+
+    const all = try list_runs(db, arena, null, 10);
+    try testing.expectEqual(@as(usize, 2), all.len);
+    try testing.expectEqualStrings("net_a", all[0].run);
+    try testing.expectEqual(RunState.paused, all[0].state);
+    try testing.expectEqual(@as(i64, 100), all[0].started);
+    try testing.expectEqual(@as(i64, 400), all[0].updated);
+    try testing.expectEqualStrings("net_b", all[1].run);
+
+    const paused = try list_runs(db, arena, .paused, 10);
+    try testing.expectEqual(@as(usize, 1), paused.len);
+    try testing.expectEqualStrings("net_a", paused[0].run);
+
+    const one = (try get_run(db, arena, "net_b")).?;
+    try testing.expectEqualStrings("beta", one.name);
+    try testing.expectEqualStrings("s_2", one.owner);
+
+    const recent = try recent_events(db, arena, "net_a", 2);
+    try testing.expectEqual(@as(usize, 2), recent.len);
+    try testing.expectEqual(@as(u32, 2), recent[0].seq);
+    try testing.expectEqual(EventKind.paused, recent[0].kind);
+    try testing.expectEqual(@as(u32, 3), recent[1].seq);
+    try testing.expectEqual(EventKind.fired, recent[1].kind);
 }

@@ -839,6 +839,58 @@ pub fn round(
     return .ended;
 }
 
+/// Fires at most one firing of the first enabled transition of a paused run (docs/nets.md,
+/// "The whole process"). The run stays paused unless it fails or ends.
+pub fn step(
+    run: *Run,
+    gpa: Allocator,
+    db: Db,
+    now_ms: i64,
+    began: *std.ArrayList(u32),
+) Error!Progress {
+    if (run.state != .paused) return .not_running;
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    for (0..run.net.transitions.len) |index| {
+        if (run.ops.items.len >= run.limit(.open)) break;
+        const which: TransitionIndex = @fromBackingInt(@intCast(index));
+        var tried: u32 = 0;
+        const found = try find_binding(run, gpa, scratch, which, &tried);
+        const binding = switch (found) {
+            .none => continue,
+            .binding => |binding| binding,
+            .failed => |failure| {
+                try fail(run, gpa, scratch, db, failure, now_ms);
+                return .failed;
+            },
+        };
+        if (!rate_open(run, now_ms)) return .rate_limited;
+        const fire_result = try fire(run, gpa, scratch, which, binding, now_ms);
+        switch (fire_result) {
+            .failed => |failure| {
+                try fail(run, gpa, scratch, db, failure, now_ms);
+                return .failed;
+            },
+            .ready => |data| {
+                note_firing(run, now_ms);
+                try commit(run, gpa, scratch, db, .fired, data, now_ms);
+                if (data.args.len > 0 and
+                    run.net.transitions[@backingInt(which)].handler != .timer)
+                {
+                    try began.append(gpa, data.number);
+                }
+                return .fired;
+            },
+        }
+    }
+    if (run.ops.items.len > 0) return .idle;
+    try commit(run, gpa, scratch, db, .ended, .{
+        .marking = try place_tokens_of(run, scratch, run.tokens.items),
+    }, now_ms);
+    return .ended;
+}
+
 fn rate_open(run: *const Run, now_ms: i64) bool {
     const per_second = run.limit(.firings_per_second);
     if (run.fired_count < per_second) return true;
