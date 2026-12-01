@@ -2241,10 +2241,35 @@ const CONNECT_TIMEOUT_MS_TEST: u32 = 1_000;
 fn filler_connect(
     io: std.Io,
     address: *const std.Io.net.IpAddress,
+    started: *std.Io.Event,
     done: *std.Io.Event,
 ) !std.Io.net.Stream {
     defer done.set(io);
+    started.set(io);
     return address.connect(io, .{ .mode = .stream });
+}
+
+/// How a filler's wait ended.
+const FillerWait = enum { done, stalled, canceled, not_started };
+
+/// The wait of one filler. The FILL_WAIT_MS window starts when its task runs, so a late start
+/// on a busy system is no stall.
+fn filler_wait(io: std.Io, started: *std.Io.Event, done: *std.Io.Event) FillerWait {
+    started.waitTimeout(
+        io,
+        .{ .duration = .{ .raw = .fromMilliseconds(READY_MS_MAX), .clock = .awake } },
+    ) catch |err| switch (err) {
+        error.Timeout => return .not_started,
+        error.Canceled => return .canceled,
+    };
+    done.waitTimeout(
+        io,
+        .{ .duration = .{ .raw = .fromMilliseconds(FILL_WAIT_MS), .clock = .awake } },
+    ) catch |err| switch (err) {
+        error.Timeout => return .stalled,
+        error.Canceled => return .canceled,
+    };
+    return .done;
 }
 
 // no reference test: git grep -niE 'backlog|cancel.*connect' a0301b53d -- 'src/llm/*_test.odin'
@@ -2261,27 +2286,28 @@ test "providers transport: a cancel during the connect returns at once and the d
     var filled: u32 = 0;
     defer for (fillers[0..filled]) |stream| stream.close(io);
     var full = false;
-    while (!full and filled < FILLERS_MAX) {
+    var refused = false;
+    while (!full and !refused and filled < FILLERS_MAX) {
+        var started: std.Io.Event = .unset;
         var done: std.Io.Event = .unset;
-        var connecting = try io.concurrent(filler_connect, .{ io, &bound, &done });
-        var canceled = false;
-        done.waitTimeout(
-            io,
-            .{ .duration = .{ .raw = .fromMilliseconds(FILL_WAIT_MS), .clock = .awake } },
-        ) catch |err| switch (err) {
-            error.Timeout => full = true,
-            error.Canceled => canceled = true,
-        };
+        var connecting = try io.concurrent(filler_connect, .{ io, &bound, &started, &done });
+        const wait = filler_wait(io, &started, &done);
+        // A connect that ends with a stream (also a late one) took a place: the queue is not
+        // full yet. Only a connect that still waits at the cancel shows a full queue.
         if (connecting.cancel(io)) |stream| {
             fillers[filled] = stream;
             filled += 1;
-            if (canceled) return error.Canceled;
-        } else |err| {
-            if (canceled) return error.Canceled;
-            if (!full) switch (err) {
-                error.Canceled => return error.Canceled,
-                else => break,
-            };
+        } else |err| switch (err) {
+            error.Canceled => switch (wait) {
+                .stalled => full = true,
+                .done, .canceled, .not_started => {},
+            },
+            else => refused = true,
+        }
+        switch (wait) {
+            .canceled => return error.Canceled,
+            .not_started => return error.FillerNotStarted,
+            .done, .stalled => {},
         }
     }
     // A system that refuses instead of a silent drop cannot hold a connect open.
