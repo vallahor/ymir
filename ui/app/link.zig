@@ -549,7 +549,9 @@ fn perform_intent(
             app.end_taken = null;
             try end_session(app, client, arena, taken.session(), taken.trash);
         },
+        .read_plan => try read_plan(app, client, arena, project),
     }
+    if (app.plan.take_read()) try read_plan(app, client, arena, project);
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
     try paths_exist(app, client, arena);
     if (app.palette.providers.take_wanted()) |call| {
@@ -680,6 +682,18 @@ fn submit(
     const typed = app.composer.text();
     if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return;
     if (app.composer.editing != .none) return queue_link.save(app, client, arena);
+    const plan_view = @import("plan_view.zig");
+    if (try plan_view.local_action(
+        &app.plan,
+        app.gpa,
+        app.project_root(),
+        app.current(),
+        false,
+        typed,
+    )) {
+        try read_plan(app, client, arena, project);
+        return;
+    }
     // Opening the first session clears draft options. Capture this submission first.
     const exclude = app.composer.exclude;
     if (app.current() == null) {
@@ -1171,6 +1185,26 @@ pub fn list_paths(app: *App, client: *Client, arena: Allocator, session: ?[]cons
         return err;
     };
     app.files.receive(result.paths);
+}
+
+/// Read project plans via `plan/read` and update the plan cache and any pending `/plan` row.
+pub fn read_plan(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    _ = app.plan.take_read();
+    if (!client.serves(.@"plan/read")) return;
+    const root = app.project_root();
+    const params: wire.PlanReadParams = switch (project) {
+        .id => |id| .{ .project = id },
+        .root => |folder| .{ .root = if (folder.len > 0) folder else root },
+    };
+    const result = client.call(arena, .@"plan/read", params) catch |err| switch (err) {
+        error.Remote => return,
+        else => return err,
+    };
+    const outcome = try app.plan.apply_wire(app.gpa, arena, root, app.current(), result);
+    app.apply_plan_outcome(outcome) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooManyRows, error.TextTooLarge, error.BadData => {},
+    };
 }
 
 pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const u8) Error!void {
