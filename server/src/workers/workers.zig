@@ -24,6 +24,7 @@ pub const oracle = @import("oracle.zig");
 pub const resume_note = @import("resume_note.zig");
 pub const look = @import("look.zig");
 pub const info = @import("info.zig");
+pub const typed_wait_harness = @import("typed_wait_harness.zig");
 
 test {
     _ = Bus;
@@ -55,4 +56,5 @@ test {
     _ = Actor;
     _ = db;
     _ = info;
+    _ = typed_wait_harness;
 }

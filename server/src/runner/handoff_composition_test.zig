@@ -16,48 +16,13 @@ const Scheduler = @import("../workers/scheduler.zig");
 const worker_db = @import("../workers/db.zig");
 const worker = @import("../workers/run.zig");
 const wire = @import("../workers/wire.zig");
-const start_scout = @import("../workers/start_scout.zig");
+const codemode = @import("../codemode/codemode.zig");
+const codemode_catalog = @import("../codemode/catalog.zig");
+const Coordinator = @import("../workers/tools.zig");
+const worker_requests = @import("../workers/requests.zig");
 const store = @import("../store/store.zig");
 const codec = @import("../wire/codec.zig");
 
-const CHECKOUT_RUNS = [_]worker.Run{
-    .{ .id = "yw_supervisor", .role = .supervisor, .task = "Supervise source inspection." },
-    .{
-        .id = "yw_child",
-        .parent = "yw_supervisor",
-        .task = "Inspect only the assigned source.",
-        .role = .worker,
-        .specialty = .exploration,
-        .lessons = "scout parse budget",
-    },
-    .{
-        .id = "yw_review",
-        .parent = "yw_supervisor",
-        .of = "yw_child",
-        .agent = .reviewer,
-        .role = .worker,
-        .specialty = .review,
-        .task = "Review Worker_Checkout_Fact and its body.",
-    },
-    .{
-        .id = "yw_plain",
-        .parent = "yw_supervisor",
-        .task = "Inspect the assigned source without orientation.",
-    },
-};
-const CHECKOUT_RECIPES = [_][]const u8{
-    \\[ {"path":"src","mode":"tree"} ]
-    ,
-    \\[ {"path":"src/narrow","queries":[
-    \\  {"id":"fact","op":"symbols","symbol":"Worker_Checkout_Fact"}],
-    \\  "run":["fact"],"json":true} ]
-    ,
-    \\[ {"path":"src/narrow","queries":[
-    \\  {"id":"fact","op":"body","symbol":"Worker_Checkout_Fact"}],
-    \\  "run":["fact"],"view":"full"} ]
-    ,
-    "",
-};
 const CHECKOUT_SOURCE = "src/narrow/worker.odin";
 const CHECKOUT_FACT = "Worker_Checkout_Fact";
 const PARENT_FACT = "Parent_Only_Fact";
@@ -65,8 +30,7 @@ const REVIEW_MARKER = "REVIEW_BODY_BRANCH_ORACLE";
 const PROCESS_TIMEOUT_SECONDS_MAX = 15;
 
 // reference: src/agent_core/worker_scout_test.odin:90-180,186-269
-// This covers the receiving half. The start rows here do not exercise the Lua host receipt.
-test "worker scout: first request uses the receiver checkout" {
+test "worker_scout: first request uses the receiver checkout" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const executable = @import("test_options").runner_exe;
     if (executable.len == 0) return error.SkipZigTest;
@@ -118,8 +82,173 @@ test "worker scout: first request uses the receiver checkout" {
         0,
     ), .read_write, &refusal);
     defer db.close();
+    var planner_db = try store.open(.planner, try arena.printSentinel(
+        "{s}/.ymir/local/planner.db",
+        .{parent},
+        0,
+    ), .read_write, &refusal);
+    defer planner_db.close();
 
-    const replies: [CHECKOUT_RUNS.len]fake.Reply = @splat(.{ .script = .{ .text = "done" } });
+    // Real Lua worker_start helper + host receipt + project.db persistence.
+    const EmptyCatalog = struct {
+        fn list(_: *anyopaque) []const codemode_catalog.Tool {
+            return &.{};
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: codemode_catalog.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) codemode_catalog.StartError!codemode_catalog.CallId {
+            return error.UnknownTool;
+        }
+        fn wait(
+            _: *anyopaque,
+            _: codemode_catalog.CallId,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}!codemode_catalog.Result {
+            unreachable;
+        }
+    };
+    const NoRunners = struct {
+        fn spawn(_: *anyopaque, _: *const worker.Run) void {}
+        fn kill(_: *anyopaque, _: *const worker.Run) void {}
+        fn begin(_: *anyopaque, _: u32, _: *const worker.Run) void {}
+    };
+    const DirectControl = struct {
+        scheduler: *Scheduler,
+        fn control(self: *@This()) Coordinator.Control {
+            return .{ .context = self, .request_fn = request, .wait_fn = wait };
+        }
+        fn wait(_: *anyopaque, _: i64) void {}
+        fn request(
+            ctx: *anyopaque,
+            req_arena: std.mem.Allocator,
+            req: worker_requests.Request,
+        ) Coordinator.RequestError!worker_requests.Reply {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const call = try worker_requests.send(self.scheduler.db, req_arena, "test", req, 1);
+            _ = try worker_requests.serve(self.scheduler);
+            var reply = (try worker_db.reply_take(self.scheduler.db, req_arena, call)) orelse
+                return error.NoReply;
+            defer reply.deinit(req_arena);
+            return worker_requests.parse_reply(req_arena, try req_arena.dupe(u8, reply.text));
+        }
+    };
+    var fake_clock: FakeClock = .{ .wall = 1_000 };
+    var stub_ctx: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, db, fake_clock.clock(), .{
+        .runners = .{ .context = &stub_ctx, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &stub_ctx, .begin_fn = NoRunners.begin },
+    });
+    defer scheduler.deinit();
+    var direct: DirectControl = .{ .scheduler = &scheduler };
+    var coordinator: Coordinator = .{
+        .db = db,
+        .planner_db = planner_db,
+        .control = direct.control(),
+        .clock = fake_clock.clock(),
+        .caller = .{ .id = "sup:main", .session = "main", .cwd = parent, .policy = "{}" },
+        .seed = 42,
+    };
+    const inner_catalog: codemode_catalog.Catalog = .{
+        .context = &stub_ctx,
+        .vtable = &.{
+            .list = EmptyCatalog.list,
+            .start = EmptyCatalog.start,
+            .wait = EmptyCatalog.wait,
+        },
+    };
+    var coord: Coordinator.CoordCatalog = try .init(gpa, inner_catalog, &coordinator);
+    defer coord.deinit();
+    var stop_flag: std.atomic.Value(bool) = .init(false);
+
+    // 1. Main agent starts supervisor with mode="tree" on src.
+    const started = try codemode.run(
+        gpa,
+        arena,
+        coord.catalog(),
+        \\local id,receipt=worker_start{task="Supervise source inspection.",name="supervisor",worktree=false,scout={{path="src",mode="tree"}}}; assert(type(id)=="string" and id~="", receipt); text(id)
+    ,
+        .{ .stop = &stop_flag },
+    );
+    errdefer std.debug.print("supervisor start failed: {s}\n", .{started.text});
+    try testing.expect(!started.failed);
+    const supervisor_id = std.mem.trim(u8, started.text, " \r\n\t");
+    try testing.expect(supervisor_id.len > 0);
+
+    // Switch caller to the supervisor in the worker checkout.
+    coordinator.caller = .{ .id = supervisor_id, .session = supervisor_id, .cwd = checkout, .policy = "{}" };
+
+    // 2. Supervisor starts narrow child with lessons and symbols query.
+    const child_start = try codemode.run(
+        gpa,
+        arena,
+        coord.catalog(),
+        \\local id,receipt=worker_start{task="Inspect only the assigned source.",name="narrow child",worktree=false,lessons="scout parse budget",scout={{path="src/narrow",queries={{id="fact",op="symbols",symbol="Worker_Checkout_Fact"}},run={"fact"},json=true}}}; assert(type(id)=="string" and id~="", receipt); assert(not receipt:find("Worker_Checkout_Fact",1,true), receipt); text(id)
+    ,
+        .{ .stop = &stop_flag },
+    );
+    errdefer std.debug.print("child start failed: {s}\n", .{child_start.text});
+    try testing.expect(!child_start.failed);
+    const child_id = std.mem.trim(u8, child_start.text, " \r\n\t");
+    try testing.expect(std.mem.find(u8, child_start.text, CHECKOUT_FACT) == null);
+
+    // 3. Supervisor starts review child of the narrow child with body query and view="full".
+    const review_lua = try arena.print(
+        \\local id,receipt=worker_start{{task="Review Worker_Checkout_Fact and its body.",name="review child",of="{s}",worktree=false,scout={{{{path="src/narrow",queries={{{{id="fact",op="body",symbol="Worker_Checkout_Fact"}}}},run={{"fact"}},view="full"}}}}}}; assert(type(id)=="string" and id~="", receipt); text(id)
+    ,
+        .{child_id},
+    );
+    const review_start = try codemode.run(gpa, arena, coord.catalog(), review_lua, .{ .stop = &stop_flag });
+    errdefer std.debug.print("review start failed: {s}\n", .{review_start.text});
+    try testing.expect(!review_start.failed);
+    const review_id = std.mem.trim(u8, review_start.text, " \r\n\t");
+
+    // 4. Supervisor starts unscouted child with scout_skip; receipt must include the reason.
+    const omitted_start = try codemode.run(
+        gpa,
+        arena,
+        coord.catalog(),
+        \\local id,receipt=worker_start{task="Inspect the assigned source without orientation.",name="plain child",worktree=false,scout_skip="The assigned source is already specified; this fixture checks an unscouted first request."}; assert(receipt:find("Scout skipped:",1,true) and receipt:find("The assigned source is already specified",1,true),receipt); text(id)
+    ,
+        .{ .stop = &stop_flag },
+    );
+    errdefer std.debug.print("omitted start failed: {s}\n", .{omitted_start.text});
+    try testing.expect(!omitted_start.failed);
+    const plain_id = std.mem.trim(u8, omitted_start.text, " \r\n\t");
+
+    // Verify persisted rows: roles/agents, parent/of links, lessons, scopes, and no leaked child facts.
+    const parent_row = (try worker_db.run_get(db, arena, supervisor_id)) orelse
+        return error.MissingSupervisorRow;
+    const child_row = (try worker_db.run_get(db, arena, child_id)) orelse
+        return error.MissingChildRow;
+    const review_row = (try worker_db.run_get(db, arena, review_id)) orelse
+        return error.MissingReviewRow;
+    const plain_row = (try worker_db.run_get(db, arena, plain_id)) orelse
+        return error.MissingPlainRow;
+
+    try testing.expectEqualStrings("", parent_row.lessons);
+    try expect_contains(parent_row.scout_seed, "\"path\":\"src\"");
+
+    try testing.expectEqualStrings(supervisor_id, child_row.parent);
+    try testing.expectEqual(worker.Agent.worker, child_row.agent);
+    try testing.expectEqualStrings("scout parse budget", child_row.lessons);
+    try expect_contains(child_row.scout_seed, "\"path\":\"src/narrow\"");
+    try testing.expect(std.mem.find(u8, child_row.task, CHECKOUT_FACT) == null);
+
+    try testing.expectEqualStrings(child_id, review_row.of);
+    try testing.expectEqual(worker.Agent.reviewer, review_row.agent);
+
+    try testing.expectEqualStrings("", plain_row.scout_seed);
+
+    // Probe the first provider request for each of the 4 real persisted runs.
+    const started_rows = [_]worker.Run{ parent_row, child_row, review_row, plain_row };
+    const replies: [started_rows.len]fake.Reply = @splat(.{ .script = .{ .text = "done" } });
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
@@ -128,22 +257,7 @@ test "worker scout: first request uses the receiver checkout" {
     try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
     try env.put("YMIR_MODEL", "fake/m");
     const runner = try std.Io.Dir.cwd().realPathFileAlloc(io, executable, arena);
-    for (CHECKOUT_RUNS, CHECKOUT_RECIPES, 0..) |input, recipe, index| {
-        var row = input;
-        const selection = if (recipe.len != 0)
-            try std.json.parseFromSliceLeaky(std.json.Value, arena, recipe, .{})
-        else
-            null;
-        const seed = try start_scout.prepare(arena, null, selection, if (selection == null)
-            "The assigned source is already specified; " ++
-                "this fixture checks an unscouted first request."
-        else
-            null);
-        errdefer std.debug.print("fixture selection: {s}\n", .{seed.text});
-        try testing.expect(!seed.failed);
-        row.scout_seed = seed.text;
-        row.worktree = false;
-        try worker_db.run_put(db, arena, &row, row.id, null);
+    for (started_rows, 0..) |row, index| {
         const session_db = try arena.print("{s}/{s}.db", .{ root, row.id });
         const child = try std.process.run(arena, io, .{
             .argv = &.{
@@ -227,7 +341,7 @@ fn expect_checkout_request(
         return;
     }
     try expect_contains(evidence, "<scout_map>");
-    if (row.role == .supervisor) {
+    if (std.mem.find(u8, row.scout_seed, "\"mode\":\"tree\"") != null) {
         try expect_contains(evidence, "narrow");
         return;
     }
