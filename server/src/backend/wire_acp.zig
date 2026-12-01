@@ -1,0 +1,1359 @@
+//! Layer 3 pure wire adapter for Antigravity (`agy acp` JSON-RPC 2.0 on stdio).
+//! No I/O happens here: `encode`, `decode`, and `stderr_line` maintain small per-session state
+//! (pending JSON-RPC call ids, discovered `level_config` id, open permission requests, and open
+//! tool call ids) and emit normalized `wire.Event`s and reply lines.
+
+const AcpAdapter = @This();
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const wire = @import("wire.zig");
+
+pub const DEFAULT_TOOL_NAME = "mcp_ymir_codemode";
+pub const DEFAULT_LOGIN_HINT = "run `agy` once and sign in with Google";
+pub const SUBSCRIPTION_ERROR = "this Google account has no plan that includes Antigravity";
+pub const REFUSAL_ERROR = "Antigravity: the model refused this request.";
+pub const STDERR_AUTH_PREFIX = "Open the following link to authenticate the ACP server: ";
+
+const AUTH_REQUIRED_CODE: i64 = -32000;
+
+/// Closed set of outbound JSON-RPC call kinds tracked by numeric `id`.
+const PendingCall = enum {
+    initialize,
+    session_new,
+    prompt,
+    set_model,
+    set_level,
+};
+
+/// Closed set of incoming JSON-RPC methods from the ACP server.
+const IncomingMethod = enum {
+    @"session/request_permission",
+    @"session/update",
+};
+
+/// Closed set of `sessionUpdate` discriminators inside `session/update`.
+const SessionUpdateKind = enum {
+    agent_message_chunk,
+    agent_thought_chunk,
+    tool_call,
+    tool_call_update,
+    usage_update,
+    available_commands_update,
+    config_option_update,
+    session_info_update,
+};
+
+const ToolStatus = enum {
+    pending,
+    in_progress,
+    completed,
+    failed,
+};
+
+const ToolContentType = enum {
+    content,
+    diff,
+};
+
+const InnerContentType = enum {
+    text,
+};
+
+const ConfigOptionId = enum {
+    model,
+    thought_level,
+    thinking_level,
+};
+
+const PermissionOptionKindWire = enum {
+    allow_once,
+    allow_always,
+    reject_once,
+    reject_always,
+};
+
+const StopReasonWire = enum {
+    end_turn,
+    cancelled,
+    max_tokens,
+    max_turn_requests,
+    refusal,
+};
+
+const PendingAsk = struct {
+    /// Exact JSON token for the incoming request id (e.g. `"1"` or `7`).
+    raw_rpc_id: []u8,
+    allow_always: []u8,
+    allow_once: []u8,
+    reject_once: []u8,
+    reject_always: []u8,
+    first_option: []u8,
+
+    fn deinit(self: *PendingAsk, gpa: Allocator) void {
+        gpa.free(self.raw_rpc_id);
+        if (self.allow_always.len > 0) gpa.free(self.allow_always);
+        if (self.allow_once.len > 0) gpa.free(self.allow_once);
+        if (self.reject_once.len > 0) gpa.free(self.reject_once);
+        if (self.reject_always.len > 0) gpa.free(self.reject_always);
+        if (self.first_option.len > 0) gpa.free(self.first_option);
+    }
+};
+
+const OpenTool = struct {
+    name: []u8,
+    ended: bool = false,
+};
+
+const SavedModel = struct {
+    id: []u8,
+    name: []u8,
+};
+
+gpa: Allocator,
+tool_name: []u8,
+login_hint: []u8,
+cwd: []u8 = &.{},
+session_id: []u8 = &.{},
+desired_model: []u8 = &.{},
+desired_level: []u8 = &.{},
+current_model: []u8 = &.{},
+current_level: []u8 = &.{},
+/// Discovered from `session/new` `configOptions`
+/// (`thought_level` on 1.5, `thinking_level` on 1.4.1).
+level_config: []u8 = &.{},
+initialized: bool = false,
+next_id: u64 = 0,
+pending_config: u32 = 0,
+ready_deferred: bool = false,
+saved_models: std.ArrayList(SavedModel) = .empty,
+saved_levels: std.ArrayList([]u8) = .empty,
+pending_calls: std.AutoHashMapUnmanaged(u64, PendingCall) = .empty,
+pending_asks: std.StringHashMapUnmanaged(PendingAsk) = .empty,
+open_tools: std.StringHashMapUnmanaged(OpenTool) = .empty,
+
+pub fn init(
+    gpa: Allocator,
+    tool_name: []const u8,
+    login_hint: []const u8,
+) Allocator.Error!AcpAdapter {
+    const tname = if (tool_name.len > 0) tool_name else DEFAULT_TOOL_NAME;
+    const hint = if (login_hint.len > 0) login_hint else DEFAULT_LOGIN_HINT;
+    const owned_tool = try gpa.dupe(u8, tname);
+    errdefer gpa.free(owned_tool);
+    const owned_hint = try gpa.dupe(u8, hint);
+    return .{
+        .gpa = gpa,
+        .tool_name = owned_tool,
+        .login_hint = owned_hint,
+    };
+}
+
+pub fn deinit(self: *AcpAdapter) void {
+    self.gpa.free(self.tool_name);
+    self.gpa.free(self.login_hint);
+    free_slice(self.gpa, &self.cwd);
+    free_slice(self.gpa, &self.session_id);
+    free_slice(self.gpa, &self.desired_model);
+    free_slice(self.gpa, &self.desired_level);
+    free_slice(self.gpa, &self.current_model);
+    free_slice(self.gpa, &self.current_level);
+    free_slice(self.gpa, &self.level_config);
+    self.clear_saved_options();
+    self.saved_models.deinit(self.gpa);
+    self.saved_levels.deinit(self.gpa);
+    self.pending_calls.deinit(self.gpa);
+    self.clear_asks();
+    self.pending_asks.deinit(self.gpa);
+    self.clear_tools();
+    self.open_tools.deinit(self.gpa);
+    self.* = undefined;
+}
+
+pub fn current_session_id(self: *const AcpAdapter) []const u8 {
+    return self.session_id;
+}
+
+pub fn discovered_level_config(self: *const AcpAdapter) []const u8 {
+    return self.level_config;
+}
+
+/// Pure encoder: turns one normalized command into outbound ACP JSON-RPC lines.
+pub fn encode(
+    self: *AcpAdapter,
+    arena: Allocator,
+    cmd: wire.Command,
+) Allocator.Error!wire.Output {
+    var lines: std.ArrayList([]const u8) = .empty;
+
+    switch (cmd) {
+        .start => |start| {
+            try set_owned(self.gpa, &self.cwd, start.cwd);
+            try set_owned(self.gpa, &self.desired_model, start.model);
+            try set_owned(self.gpa, &self.desired_level, start.level);
+
+            if (!self.initialized) {
+                const client_name = if (start.client_name.len > 0) start.client_name else "ymir";
+                const client_ver = if (start.client_version.len > 0)
+                    start.client_version
+                else
+                    "0.1.0";
+                var params: std.ArrayList(u8) = .empty;
+                try params.appendSlice(
+                    arena,
+                    "{\"protocolVersion\":1,\"clientCapabilities\":" ++
+                        "{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false}," ++
+                        "\"terminal\":false},\"clientInfo\":{\"name\":",
+                );
+                try wire.append_json_string(&params, arena, client_name);
+                try params.appendSlice(arena, ",\"version\":");
+                try wire.append_json_string(&params, arena, client_ver);
+                try params.appendSlice(arena, "}}");
+                try self.append_call(arena, &lines, .initialize, "initialize", params.items);
+            } else {
+                // Already initialized (e.g. L5 fold opening a fresh session on the same child).
+                free_slice(self.gpa, &self.session_id);
+                self.clear_tools();
+                try self.append_session_new(arena, &lines);
+            }
+        },
+        .prompt, .steer => |prompt| {
+            var params: std.ArrayList(u8) = .empty;
+            try params.appendSlice(arena, "{\"sessionId\":");
+            try wire.append_json_string(&params, arena, self.session_id);
+            try params.appendSlice(arena, ",\"prompt\":[");
+            for (prompt.blocks, 0..) |blk, i| {
+                if (i > 0) try params.append(arena, ',');
+                switch (blk) {
+                    .text => |t| {
+                        try params.appendSlice(arena, "{\"type\":\"text\",\"text\":");
+                        try wire.append_json_string(&params, arena, t);
+                        try params.append(arena, '}');
+                    },
+                    .image => |img| {
+                        try params.appendSlice(arena, "{\"type\":\"image\",\"data\":");
+                        try wire.append_json_string(&params, arena, img.data);
+                        try params.appendSlice(arena, ",\"mimeType\":");
+                        try wire.append_json_string(&params, arena, img.media_type);
+                        try params.append(arena, '}');
+                    },
+                }
+            }
+            try params.appendSlice(arena, "]}");
+            try self.append_call(arena, &lines, .prompt, "session/prompt", params.items);
+        },
+        .cancel => {
+            if (self.session_id.len > 0) {
+                var buf: std.ArrayList(u8) = .empty;
+                try buf.appendSlice(
+                    arena,
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":",
+                );
+                try wire.append_json_string(&buf, arena, self.session_id);
+                try buf.appendSlice(arena, "}}");
+                try lines.append(arena, buf.items);
+            }
+            // Cancel any open permission requests so the child does not stall waiting on them.
+            var it = self.pending_asks.iterator();
+            while (it.next()) |kv| {
+                try lines.append(
+                    arena,
+                    try format_permission_reply(arena, kv.value_ptr.raw_rpc_id, ""),
+                );
+            }
+            self.clear_asks();
+        },
+        .set_model => |sm| {
+            try set_owned(self.gpa, &self.desired_model, sm.id);
+            if (self.session_id.len > 0 and
+                sm.id.len > 0 and
+                !std.mem.eql(u8, sm.id, self.current_model))
+            {
+                try self.append_set_config(arena, &lines, .set_model, "model", sm.id);
+            }
+        },
+        .set_level => |sl| {
+            try set_owned(self.gpa, &self.desired_level, sl.level);
+            if (self.session_id.len > 0 and
+                self.level_config.len > 0 and
+                sl.level.len > 0 and
+                !std.mem.eql(u8, sl.level, self.current_level))
+            {
+                try self.append_set_config(arena, &lines, .set_level, self.level_config, sl.level);
+            }
+        },
+        .permission_answer => |ans| {
+            if (self.pending_asks.fetchRemove(ans.id)) |kv| {
+                var ask = kv.value;
+                defer self.gpa.free(kv.key);
+                defer ask.deinit(self.gpa);
+
+                const chosen: []const u8 = if (ans.allow)
+                    if (ask.allow_always.len > 0)
+                        ask.allow_always
+                    else if (ask.allow_once.len > 0)
+                        ask.allow_once
+                    else
+                        ask.first_option
+                else if (ask.reject_once.len > 0)
+                    ask.reject_once
+                else
+                    ask.reject_always;
+
+                try lines.append(
+                    arena,
+                    try format_permission_reply(arena, ask.raw_rpc_id, chosen),
+                );
+            }
+        },
+        .close => {
+            self.initialized = false;
+            self.pending_config = 0;
+            self.ready_deferred = false;
+            free_slice(self.gpa, &self.session_id);
+            self.pending_calls.clearRetainingCapacity();
+            self.clear_asks();
+            self.clear_tools();
+        },
+    }
+
+    return .{
+        .lines = lines.items,
+        .events = &.{},
+    };
+}
+
+/// Pure decoder: parses one stdout JSON-RPC line into normalized events and reply lines.
+pub fn decode(
+    self: *AcpAdapter,
+    arena: Allocator,
+    line: []const u8,
+) Allocator.Error!wire.Output {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0) return .{};
+
+    var parsed = std.json.parseFromSlice(std.json.Value, arena, trimmed, .{}) catch return .{};
+    defer parsed.deinit();
+    const root = parsed.value;
+    if (root != .object) return .{};
+
+    var events: std.ArrayList(wire.Event) = .empty;
+    var replies: std.ArrayList([]const u8) = .empty;
+
+    const method_str = wire.json_str(root, "method");
+    if (method_str.len > 0) {
+        if (wire.json_field(root, "id")) |id_val| {
+            try self.decode_request(arena, root, method_str, id_val, &events, &replies);
+        } else if (std.meta.stringToEnum(IncomingMethod, method_str)) |m| {
+            if (m == .@"session/update") {
+                const params = wire.json_field(root, "params");
+                if (wire.json_field(params, "update")) |upd| {
+                    try self.decode_update(arena, upd, &events);
+                }
+            }
+        }
+        return .{ .lines = replies.items, .events = events.items };
+    }
+
+    // Response to an outbound call we initiated.
+    const id_val = wire.json_field(root, "id") orelse return .{};
+    const call_id: u64 = switch (id_val) {
+        .integer => |n| if (n >= 0) @intCast(n) else return .{},
+        else => return .{},
+    };
+    const kv = self.pending_calls.fetchRemove(call_id) orelse return .{};
+    const kind = kv.value;
+
+    if (wire.json_field(root, "error")) |err_val| {
+        try self.decode_error_response(arena, kind, err_val, &events);
+        return .{ .lines = replies.items, .events = events.items };
+    }
+
+    const res = wire.json_field(root, "result") orelse return .{};
+    switch (kind) {
+        .initialize => {
+            self.initialized = true;
+            try self.append_session_new(arena, &replies);
+        },
+        .session_new => {
+            try self.decode_session_new_result(arena, res, &events, &replies);
+        },
+        .set_model, .set_level => {
+            try self.apply_config_options(res);
+            if (self.pending_config > 0) self.pending_config -= 1;
+            if (self.ready_deferred and self.pending_config == 0) {
+                self.ready_deferred = false;
+                try self.emit_ready(arena, &events);
+            }
+        },
+        .prompt => {
+            try self.decode_prompt_result(arena, res, &events);
+        },
+    }
+
+    return .{ .lines = replies.items, .events = events.items };
+}
+
+/// Pure stderr handler: extracts the Google sign-in URL emitted by ACP servers on stderr.
+pub fn stderr_line(
+    self: *AcpAdapter,
+    arena: Allocator,
+    text: []const u8,
+) Allocator.Error![]const wire.Event {
+    _ = self;
+    const idx = std.mem.indexOf(u8, text, STDERR_AUTH_PREFIX) orelse return &.{};
+    const url = std.mem.trim(u8, text[idx + STDERR_AUTH_PREFIX.len ..], " \t\r\n");
+    if (url.len == 0) return &.{};
+
+    const events = try arena.alloc(wire.Event, 1);
+    events[0] = .{
+        .auth_required = .{
+            .url = try arena.dupe(u8, url),
+        },
+    };
+    return events;
+}
+
+fn decode_request(
+    self: *AcpAdapter,
+    arena: Allocator,
+    root: std.json.Value,
+    method_str: []const u8,
+    id_val: std.json.Value,
+    events: *std.ArrayList(wire.Event),
+    replies: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const raw_rpc_id = try wire.stringify_json_value(arena, id_val);
+    const known = std.meta.stringToEnum(IncomingMethod, method_str);
+    if (known == null or known.? != .@"session/request_permission") {
+        // Reject fs/*, terminal/*, and any other client method with -32601.
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":");
+        try buf.appendSlice(arena, raw_rpc_id);
+        try buf.appendSlice(
+            arena,
+            ",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
+        );
+        try replies.append(arena, buf.items);
+        return;
+    }
+
+    const params = wire.json_field(root, "params");
+    const tc = wire.json_field(params, "toolCall");
+    const raw_name = wire.json_str(tc, "name");
+    const raw_title = wire.json_str(tc, "title");
+    const mapped_tool = self.map_tool_name(raw_name, raw_title);
+    const input_json = try extract_tool_args_json(arena, tc);
+
+    var allow_always: []const u8 = "";
+    var allow_once: []const u8 = "";
+    var reject_once: []const u8 = "";
+    var reject_always: []const u8 = "";
+    var first_option: []const u8 = "";
+
+    var norm_opts: std.ArrayList(wire.PermissionOption) = .empty;
+    if (wire.json_field(params, "options")) |opts_val| {
+        if (opts_val == .array) {
+            for (opts_val.array.items) |opt| {
+                const oid = wire.json_str(opt, "optionId");
+                if (oid.len == 0) continue;
+                if (first_option.len == 0) first_option = oid;
+                const kind: wire.PermissionOptionKind = if (std.meta.stringToEnum(
+                    PermissionOptionKindWire,
+                    wire.json_str(opt, "kind"),
+                )) |k| switch (k) {
+                    .allow_once => blk: {
+                        allow_once = oid;
+                        break :blk .allow_once;
+                    },
+                    .allow_always => blk: {
+                        allow_always = oid;
+                        break :blk .allow_always;
+                    },
+                    .reject_once => blk: {
+                        reject_once = oid;
+                        break :blk .reject_once;
+                    },
+                    .reject_always => blk: {
+                        reject_always = oid;
+                        break :blk .reject_always;
+                    },
+                } else .other;
+                try norm_opts.append(arena, .{
+                    .id = try arena.dupe(u8, oid),
+                    .kind = kind,
+                });
+            }
+        }
+    }
+
+    const ask_id = switch (id_val) {
+        .string => |s| try arena.dupe(u8, s),
+        else => raw_rpc_id,
+    };
+    try self.put_ask(ask_id, .{
+        .raw_rpc_id = try self.gpa.dupe(u8, raw_rpc_id),
+        .allow_always = try dupe_optional(self.gpa, allow_always),
+        .allow_once = try dupe_optional(self.gpa, allow_once),
+        .reject_once = try dupe_optional(self.gpa, reject_once),
+        .reject_always = try dupe_optional(self.gpa, reject_always),
+        .first_option = try dupe_optional(self.gpa, first_option),
+    });
+
+    try events.append(arena, .{
+        .permission = .{
+            .id = ask_id,
+            .tool = try arena.dupe(u8, mapped_tool),
+            .input = input_json,
+            .options = norm_opts.items,
+        },
+    });
+}
+
+fn decode_update(
+    self: *AcpAdapter,
+    arena: Allocator,
+    upd: std.json.Value,
+    events: *std.ArrayList(wire.Event),
+) Allocator.Error!void {
+    const kind_str = wire.json_str(upd, "sessionUpdate");
+    const kind = std.meta.stringToEnum(SessionUpdateKind, kind_str) orelse return;
+    switch (kind) {
+        .agent_message_chunk => {
+            const content = wire.json_field(upd, "content") orelse return;
+            const ct_str = wire.json_str(content, "type");
+            const ctype = std.meta.stringToEnum(InnerContentType, ct_str) orelse return;
+            if (ctype != .text) return;
+            const txt = wire.json_str(content, "text");
+            if (txt.len > 0) {
+                try events.append(arena, .{ .text_delta = try arena.dupe(u8, txt) });
+            }
+        },
+        .agent_thought_chunk => {
+            const content = wire.json_field(upd, "content") orelse return;
+            const ct_str = wire.json_str(content, "type");
+            const ctype = std.meta.stringToEnum(InnerContentType, ct_str) orelse return;
+            if (ctype != .text) return;
+            const txt = wire.json_str(content, "text");
+            if (txt.len > 0) {
+                try events.append(arena, .{ .thinking_delta = try arena.dupe(u8, txt) });
+            }
+        },
+        .tool_call, .tool_call_update => {
+            const call_id = wire.json_str(upd, "toolCallId");
+            if (call_id.len == 0) return;
+
+            const raw_name = wire.json_str(upd, "name");
+            const raw_title = wire.json_str(upd, "title");
+            if (!self.open_tools.contains(call_id) and (raw_name.len > 0 or raw_title.len > 0)) {
+                const mapped = self.map_tool_name(raw_name, raw_title);
+                const args = try extract_tool_args_json(arena, upd);
+                const key = try self.gpa.dupe(u8, call_id);
+                errdefer self.gpa.free(key);
+                const val_name = try self.gpa.dupe(u8, mapped);
+                errdefer self.gpa.free(val_name);
+                try self.open_tools.put(self.gpa, key, .{ .name = val_name, .ended = false });
+                try events.append(arena, .{
+                    .tool_start = .{
+                        .id = try arena.dupe(u8, call_id),
+                        .name = try arena.dupe(u8, mapped),
+                        .args = args,
+                    },
+                });
+            }
+
+            const st_str = wire.json_str(upd, "status");
+            const status = std.meta.stringToEnum(ToolStatus, st_str) orelse return;
+            switch (status) {
+                .completed, .failed => {
+                    if (self.open_tools.getPtr(call_id)) |entry| {
+                        if (!entry.ended) {
+                            entry.ended = true;
+                            const txt = try extract_acp_tool_result(arena, upd);
+                            try events.append(arena, .{
+                                .tool_end = .{
+                                    .id = try arena.dupe(u8, call_id),
+                                    .text = txt,
+                                    .is_error = (status == .failed),
+                                },
+                            });
+                        }
+                    }
+                },
+                .pending, .in_progress => {},
+            }
+        },
+        .usage_update => {
+            try events.append(arena, .{
+                .context = .{
+                    .used = wire.json_u64(upd, "used"),
+                    .size = wire.json_u64(upd, "size"),
+                },
+            });
+        },
+        .available_commands_update, .config_option_update, .session_info_update => {},
+    }
+}
+
+fn decode_session_new_result(
+    self: *AcpAdapter,
+    arena: Allocator,
+    res: std.json.Value,
+    events: *std.ArrayList(wire.Event),
+    replies: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const sid = wire.json_str(res, "sessionId");
+    try set_owned(self.gpa, &self.session_id, sid);
+    try self.apply_config_options(res);
+
+    self.pending_config = 0;
+    if (self.desired_model.len > 0 and !std.mem.eql(u8, self.desired_model, self.current_model)) {
+        try self.append_set_config(arena, replies, .set_model, "model", self.desired_model);
+        self.pending_config += 1;
+    }
+    if (self.desired_level.len > 0 and
+        self.level_config.len > 0 and
+        !std.mem.eql(u8, self.desired_level, self.current_level))
+    {
+        try self.append_set_config(
+            arena,
+            replies,
+            .set_level,
+            self.level_config,
+            self.desired_level,
+        );
+        self.pending_config += 1;
+    }
+
+    if (self.pending_config > 0) {
+        self.ready_deferred = true;
+    } else {
+        self.ready_deferred = false;
+        try self.emit_ready(arena, events);
+    }
+}
+
+fn apply_config_options(self: *AcpAdapter, res: std.json.Value) Allocator.Error!void {
+    const opts_val = wire.json_field(res, "configOptions") orelse return;
+    if (opts_val != .array) return;
+
+    for (opts_val.array.items) |opt| {
+        const id_str = wire.json_str(opt, "id");
+        const cid = std.meta.stringToEnum(ConfigOptionId, id_str) orelse continue;
+        const cur = wire.json_str(opt, "currentValue");
+        switch (cid) {
+            .model => {
+                if (cur.len > 0) try set_owned(self.gpa, &self.current_model, cur);
+                if (wire.json_field(opt, "options")) |vals| {
+                    if (vals == .array) {
+                        for (self.saved_models.items) |m| {
+                            self.gpa.free(m.id);
+                            self.gpa.free(m.name);
+                        }
+                        self.saved_models.clearRetainingCapacity();
+                        for (vals.array.items) |x| {
+                            const v = wire.json_str(x, "value");
+                            if (v.len == 0) continue;
+                            const n = wire.json_str(x, "name");
+                            const id_dup = try self.gpa.dupe(u8, v);
+                            errdefer self.gpa.free(id_dup);
+                            const name_dup = try self.gpa.dupe(u8, if (n.len > 0) n else v);
+                            try self.saved_models.append(
+                                self.gpa,
+                                .{ .id = id_dup, .name = name_dup },
+                            );
+                        }
+                    }
+                }
+            },
+            .thought_level, .thinking_level => {
+                // Record the exact config id reported by this ACP version (`thought_level` on 1.5,
+                // `thinking_level` on 1.4.1).
+                try set_owned(self.gpa, &self.level_config, id_str);
+                if (cur.len > 0) try set_owned(self.gpa, &self.current_level, cur);
+                if (wire.json_field(opt, "options")) |vals| {
+                    if (vals == .array) {
+                        for (self.saved_levels.items) |lvl| self.gpa.free(lvl);
+                        self.saved_levels.clearRetainingCapacity();
+                        for (vals.array.items) |x| {
+                            const v = wire.json_str(x, "value");
+                            if (v.len == 0) continue;
+                            try self.saved_levels.append(self.gpa, try self.gpa.dupe(u8, v));
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn emit_ready(
+    self: *const AcpAdapter,
+    arena: Allocator,
+    events: *std.ArrayList(wire.Event),
+) Allocator.Error!void {
+    const models = try arena.alloc(wire.ModelOption, self.saved_models.items.len);
+    for (self.saved_models.items, 0..) |m, i| {
+        models[i] = .{
+            .id = try arena.dupe(u8, m.id),
+            .name = try arena.dupe(u8, m.name),
+        };
+    }
+    const levels = try arena.alloc([]const u8, self.saved_levels.items.len);
+    for (self.saved_levels.items, 0..) |lvl, i| {
+        levels[i] = try arena.dupe(u8, lvl);
+    }
+    try events.append(arena, .{
+        .ready = .{
+            .session_id = try arena.dupe(u8, self.session_id),
+            .model = try arena.dupe(u8, self.current_model),
+            .models = models,
+            .levels = levels,
+            .level_config = try arena.dupe(u8, self.level_config),
+        },
+    });
+}
+
+fn decode_prompt_result(
+    self: *AcpAdapter,
+    arena: Allocator,
+    res: std.json.Value,
+    events: *std.ArrayList(wire.Event),
+) Allocator.Error!void {
+    self.clear_tools();
+    if (wire.json_field(res, "usage")) |u| {
+        try events.append(arena, .{
+            .usage = .{
+                .input = wire.json_u64(u, "inputTokens"),
+                .output = wire.json_u64(u, "outputTokens"),
+                .cache_read = wire.json_u64(u, "cachedReadTokens"),
+                .cache_write = wire.json_u64(u, "cachedWriteTokens"),
+                .thought = wire.json_u64(u, "thoughtTokens"),
+                .cost = 0,
+            },
+        });
+    }
+
+    const sr_str = wire.json_str(res, "stopReason");
+    const sr = std.meta.stringToEnum(StopReasonWire, sr_str) orelse .end_turn;
+    switch (sr) {
+        .end_turn => try events.append(arena, .{ .turn_end = .{ .stop = .end_turn } }),
+        .cancelled => try events.append(arena, .{ .turn_end = .{ .stop = .cancelled } }),
+        .max_tokens, .max_turn_requests => {
+            try events.append(arena, .{ .turn_end = .{ .stop = .length } });
+        },
+        .refusal => try events.append(arena, .{
+            .turn_end = .{
+                .stop = .@"error",
+                .message = REFUSAL_ERROR,
+            },
+        }),
+    }
+}
+
+fn decode_error_response(
+    self: *AcpAdapter,
+    arena: Allocator,
+    kind: PendingCall,
+    err_val: std.json.Value,
+    events: *std.ArrayList(wire.Event),
+) Allocator.Error!void {
+    const raw_err = try wire.stringify_json_value(arena, err_val);
+    const code = wire.json_i64(err_val, "code");
+    const msg = wire.json_str(err_val, "message");
+
+    if (std.mem.indexOf(u8, raw_err, "SUBSCRIPTION_REQUIRED") != null) {
+        try events.append(arena, .{
+            .err = .{
+                .class = .fatal,
+                .message = SUBSCRIPTION_ERROR,
+            },
+        });
+        return;
+    }
+
+    if (code == AUTH_REQUIRED_CODE) {
+        try events.append(arena, .{
+            .auth_required = .{
+                .url = "",
+                .hint = try arena.dupe(u8, self.login_hint),
+            },
+        });
+        return;
+    }
+
+    const display = if (msg.len > 0)
+        try arena.dupe(u8, msg)
+    else
+        try arena.dupe(u8, "ACP request failed");
+    switch (kind) {
+        .initialize, .session_new => {
+            try events.append(arena, .{
+                .err = .{ .class = .fatal, .message = display },
+            });
+        },
+        .prompt => {
+            self.clear_tools();
+            try events.append(arena, .{
+                .turn_end = .{ .stop = .@"error", .message = display },
+            });
+        },
+        .set_model, .set_level => {
+            try events.append(arena, .{
+                .err = .{ .class = .turn, .message = display },
+            });
+            if (self.pending_config > 0) self.pending_config -= 1;
+            if (self.ready_deferred and self.pending_config == 0) {
+                self.ready_deferred = false;
+                try self.emit_ready(arena, events);
+            }
+        },
+    }
+}
+
+fn append_call(
+    self: *AcpAdapter,
+    arena: Allocator,
+    lines: *std.ArrayList([]const u8),
+    kind: PendingCall,
+    method: []const u8,
+    params_json: []const u8,
+) Allocator.Error!void {
+    self.next_id += 1;
+    const id = self.next_id;
+    try self.pending_calls.put(self.gpa, id, kind);
+
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":");
+    try buf.print(arena, "{d}", .{id});
+    try buf.appendSlice(arena, ",\"method\":");
+    try wire.append_json_string(&buf, arena, method);
+    try buf.appendSlice(arena, ",\"params\":");
+    try buf.appendSlice(arena, params_json);
+    try buf.append(arena, '}');
+    try lines.append(arena, buf.items);
+}
+
+fn append_session_new(
+    self: *AcpAdapter,
+    arena: Allocator,
+    lines: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    var params: std.ArrayList(u8) = .empty;
+    try params.appendSlice(arena, "{\"cwd\":");
+    try wire.append_json_string(&params, arena, self.cwd);
+    try params.appendSlice(arena, ",\"mcpServers\":[]}");
+    try self.append_call(arena, lines, .session_new, "session/new", params.items);
+}
+
+fn append_set_config(
+    self: *AcpAdapter,
+    arena: Allocator,
+    lines: *std.ArrayList([]const u8),
+    kind: PendingCall,
+    config_id: []const u8,
+    value: []const u8,
+) Allocator.Error!void {
+    var params: std.ArrayList(u8) = .empty;
+    try params.appendSlice(arena, "{\"sessionId\":");
+    try wire.append_json_string(&params, arena, self.session_id);
+    try params.appendSlice(arena, ",\"configId\":");
+    try wire.append_json_string(&params, arena, config_id);
+    try params.appendSlice(arena, ",\"value\":");
+    try wire.append_json_string(&params, arena, value);
+    try params.append(arena, '}');
+    try self.append_call(arena, lines, kind, "session/set_config_option", params.items);
+}
+
+fn map_tool_name(self: *const AcpAdapter, raw_name: []const u8, raw_title: []const u8) []const u8 {
+    if (raw_name.len > 0 and std.mem.eql(u8, raw_name, self.tool_name)) return wire.CODEMODE_TOOL;
+    const bare = std.mem.trimEnd(u8, raw_title, "?");
+    if (std.mem.eql(u8, bare, self.tool_name) or
+        std.mem.endsWith(u8, bare, self.tool_name) or
+        std.mem.eql(u8, bare, "codemode") or
+        std.mem.endsWith(u8, bare, " codemode") or
+        std.mem.endsWith(u8, bare, "__codemode"))
+    {
+        return wire.CODEMODE_TOOL;
+    }
+    if (raw_name.len > 0) return raw_name;
+    if (bare.len > 0) return bare;
+    return "tool";
+}
+
+fn extract_tool_args_json(arena: Allocator, obj: ?std.json.Value) Allocator.Error![]u8 {
+    if (wire.json_field(obj, "rawInput")) |inp| {
+        if (inp != .null) return wire.stringify_json_value(arena, inp);
+    }
+    if (wire.json_field(obj, "args")) |args| {
+        if (args != .null) return wire.stringify_json_value(arena, args);
+    }
+    return arena.dupe(u8, "{}");
+}
+
+fn extract_acp_tool_result(arena: Allocator, upd: std.json.Value) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (wire.json_field(upd, "content")) |content_val| {
+        if (content_val == .array) {
+            for (content_val.array.items) |item| {
+                const ct_str = wire.json_str(item, "type");
+                const ctype = std.meta.stringToEnum(ToolContentType, ct_str) orelse continue;
+                switch (ctype) {
+                    .content => {
+                        const inner = wire.json_field(item, "content") orelse continue;
+                        const it_str = wire.json_str(inner, "type");
+                        const itype = std.meta.stringToEnum(InnerContentType, it_str) orelse
+                            continue;
+                        if (itype == .text) {
+                            try out.appendSlice(arena, wire.json_str(inner, "text"));
+                        }
+                    },
+                    .diff => {
+                        if (out.items.len > 0) try out.append(arena, '\n');
+                        try out.appendSlice(arena, "changed ");
+                        try out.appendSlice(arena, wire.json_str(item, "path"));
+                    },
+                }
+            }
+        }
+    }
+    if (out.items.len > 0) return out.items;
+    if (wire.json_field(upd, "rawOutput")) |ro| {
+        return switch (ro) {
+            .string => |s| arena.dupe(u8, s),
+            .null => arena.dupe(u8, ""),
+            else => wire.stringify_json_value(arena, ro),
+        };
+    }
+    return arena.dupe(u8, "");
+}
+
+fn format_permission_reply(
+    arena: Allocator,
+    raw_rpc_id: []const u8,
+    option_id: []const u8,
+) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":");
+    try buf.appendSlice(arena, raw_rpc_id);
+    if (option_id.len == 0) {
+        try buf.appendSlice(arena, ",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}");
+    } else {
+        try buf.appendSlice(
+            arena,
+            ",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":",
+        );
+        try wire.append_json_string(&buf, arena, option_id);
+        try buf.appendSlice(arena, "}}}");
+    }
+    return buf.items;
+}
+
+fn put_ask(self: *AcpAdapter, id: []const u8, ask: PendingAsk) Allocator.Error!void {
+    if (self.pending_asks.fetchRemove(id)) |old| {
+        var old_val = old.value;
+        old_val.deinit(self.gpa);
+        self.gpa.free(old.key);
+    }
+    const key = try self.gpa.dupe(u8, id);
+    errdefer self.gpa.free(key);
+    try self.pending_asks.put(self.gpa, key, ask);
+}
+
+fn clear_asks(self: *AcpAdapter) void {
+    var it = self.pending_asks.iterator();
+    while (it.next()) |kv| {
+        self.gpa.free(kv.key_ptr.*);
+        kv.value_ptr.deinit(self.gpa);
+    }
+    self.pending_asks.clearRetainingCapacity();
+}
+
+fn clear_tools(self: *AcpAdapter) void {
+    var it = self.open_tools.iterator();
+    while (it.next()) |kv| {
+        self.gpa.free(kv.key_ptr.*);
+        self.gpa.free(kv.value_ptr.name);
+    }
+    self.open_tools.clearRetainingCapacity();
+}
+
+fn clear_saved_options(self: *AcpAdapter) void {
+    for (self.saved_models.items) |m| {
+        self.gpa.free(m.id);
+        self.gpa.free(m.name);
+    }
+    self.saved_models.clearRetainingCapacity();
+    for (self.saved_levels.items) |lvl| self.gpa.free(lvl);
+    self.saved_levels.clearRetainingCapacity();
+}
+
+fn set_owned(gpa: Allocator, slot: *[]u8, value: []const u8) Allocator.Error!void {
+    if (value.len == 0) {
+        free_slice(gpa, slot);
+        return;
+    }
+    const dup = try gpa.dupe(u8, value);
+    if (slot.*.len > 0) gpa.free(slot.*);
+    slot.* = dup;
+}
+
+fn free_slice(gpa: Allocator, slot: *[]u8) void {
+    if (slot.*.len > 0) {
+        gpa.free(slot.*);
+        slot.* = &.{};
+    }
+}
+
+fn dupe_optional(gpa: Allocator, value: []const u8) Allocator.Error![]u8 {
+    if (value.len == 0) return &.{};
+    return gpa.dupe(u8, value);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+const GOLDEN_AGY_SESSION = @embedFile("testdata/antigravity/session.jsonl");
+
+// no reference test: src/agent/antigravity.odin does not exist at a0301b53d
+test "wire_acp: golden agy 1.5.20 trace covers init, thought_level, perm and tool" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. start sends initialize with all clientCapabilities false and clientInfo.
+    const start_out = try adapter.encode(arena, .{
+        .start = .{
+            .cwd = "/workspace",
+            .level = "low",
+            .client_name = "ymir",
+            .client_version = "0.1.0",
+        },
+    });
+    try testing.expectEqual(@as(usize, 1), start_out.lines.len);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+            "{\"protocolVersion\":1,\"clientCapabilities\":" ++
+            "{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false}," ++
+            "\"terminal\":false},\"clientInfo\":{\"name\":\"ymir\",\"version\":\"0.1.0\"}}}",
+        start_out.lines[0],
+    );
+
+    var saw_session_new_req = false;
+    var saw_set_thought_level_req = false;
+    var saw_ready = false;
+    var saw_permission = false;
+    var saw_tool_start: usize = 0;
+    var saw_tool_end: usize = 0;
+    var saw_text = false;
+    var saw_usage = false;
+    var saw_turn_end = false;
+    var context_updates: usize = 0;
+
+    var lines = std.mem.splitScalar(u8, GOLDEN_AGY_SESSION, '\n');
+    while (lines.next()) |raw_line| {
+        const out = try adapter.decode(arena, raw_line);
+
+        for (out.lines) |reply| {
+            if (std.mem.indexOf(u8, reply, "\"method\":\"session/new\"") != null) {
+                saw_session_new_req = true;
+                try testing.expectEqualStrings(
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\"," ++
+                        "\"params\":{\"cwd\":\"/workspace\",\"mcpServers\":[]}}",
+                    reply,
+                );
+            } else if (std.mem.indexOf(
+                u8,
+                reply,
+                "\"method\":\"session/set_config_option\"",
+            ) != null) {
+                saw_set_thought_level_req = true;
+                // Must use discovered `thought_level`, NOT hardcoded `thinking_level`.
+                try testing.expectEqualStrings(
+                    "{\"jsonrpc\":\"2.0\",\"id\":3," ++
+                        "\"method\":\"session/set_config_option\",\"params\":" ++
+                        "{\"sessionId\":\"00000000-0000-4000-8000-000000000002\"," ++
+                        "\"configId\":\"thought_level\",\"value\":\"low\"}}",
+                    reply,
+                );
+            }
+        }
+
+        for (out.events) |ev| {
+            switch (ev) {
+                .ready => |r| {
+                    saw_ready = true;
+                    try testing.expectEqualStrings(
+                        "00000000-0000-4000-8000-000000000002",
+                        r.session_id,
+                    );
+                    try testing.expectEqualStrings("gemini-4-neon", r.model);
+                    try testing.expectEqualStrings("thought_level", r.level_config);
+                    try testing.expect(r.models.len >= 2);
+                    try testing.expectEqual(@as(usize, 4), r.levels.len);
+                    try testing.expectEqualStrings("low", r.levels[0]);
+                    try testing.expectEqualStrings("xhigh", r.levels[3]);
+
+                    // After ready, issue prompt (id 4) matching the recorded prompt response id 4.
+                    const prompt_out = try adapter.encode(arena, .{
+                        .prompt = .{ .blocks = &.{.{
+                            .text = "Call mcp_ymir_codemode with code return 1, " ++
+                                "then reply OK.",
+                        }} },
+                    });
+                    try testing.expectEqual(@as(usize, 1), prompt_out.lines.len);
+                    try testing.expect(
+                        std.mem.indexOf(u8, prompt_out.lines[0], "\"id\":4") != null,
+                    );
+                },
+                .context => |ctx| {
+                    context_updates += 1;
+                    try testing.expectEqual(@as(u64, 1_048_576), ctx.size);
+                    if (context_updates == 3) try testing.expectEqual(@as(u64, 6119), ctx.used);
+                },
+                .tool_start => |ts| {
+                    saw_tool_start += 1;
+                    try testing.expectEqualStrings("call_11494534925112710164", ts.id);
+                    try testing.expectEqualStrings("codemode", ts.name);
+                },
+                .permission => |perm| {
+                    saw_permission = true;
+                    try testing.expectEqualStrings("1", perm.id);
+                    try testing.expectEqualStrings("codemode", perm.tool);
+                    try testing.expectEqual(@as(usize, 2), perm.options.len);
+                    const ans = try adapter.encode(arena, .{
+                        .permission_answer = .{ .id = perm.id, .allow = true },
+                    });
+                    try testing.expectEqual(@as(usize, 1), ans.lines.len);
+                    // Preserves exact string JSON-RPC id `"1"`.
+                    try testing.expectEqualStrings(
+                        "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"outcome\":" ++
+                            "{\"outcome\":\"selected\",\"optionId\":\"allow\"}}}",
+                        ans.lines[0],
+                    );
+                },
+                .tool_end => |te| {
+                    saw_tool_end += 1;
+                    try testing.expectEqualStrings("call_11494534925112710164", te.id);
+                    try testing.expectEqualStrings("probe_ok", te.text);
+                    try testing.expect(!te.is_error);
+                },
+                .text_delta => |td| {
+                    saw_text = true;
+                    try testing.expectEqualStrings("OK", td);
+                },
+                .usage => |u| {
+                    saw_usage = true;
+                    try testing.expectEqual(@as(u64, 8168), u.input);
+                    try testing.expectEqual(@as(u64, 91), u.output);
+                    try testing.expectEqual(@as(u64, 3884), u.cache_read);
+                    try testing.expectEqual(@as(u64, 0), u.cache_write);
+                    try testing.expectEqual(@as(u64, 54), u.thought);
+                },
+                .turn_end => |te| {
+                    saw_turn_end = true;
+                    try testing.expectEqual(wire.TurnStop.end_turn, te.stop);
+                },
+                else => {},
+            }
+        }
+    }
+
+    try testing.expect(saw_session_new_req);
+    try testing.expect(saw_set_thought_level_req);
+    try testing.expect(saw_ready);
+    try testing.expect(saw_permission);
+    try testing.expectEqual(@as(usize, 1), saw_tool_start);
+    try testing.expectEqual(@as(usize, 1), saw_tool_end);
+    try testing.expect(saw_text);
+    try testing.expect(saw_usage);
+    try testing.expect(saw_turn_end);
+    try testing.expectEqual(@as(usize, 3), context_updates);
+}
+
+// no reference test: src/agent/antigravity.odin does not exist at a0301b53d
+test "wire_acp: synthetic 1.4.1 level, perms, -32601, stops, auth and cancel" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Handshake discovering legacy `thinking_level` configId (no changes -> ready).
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/w" } });
+    const init_reply = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}",
+    );
+    try testing.expectEqual(@as(usize, 1), init_reply.lines.len);
+
+    const sn = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-1\"," ++
+            "\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-neon\"," ++
+            "\"options\":[{\"value\":\"gemini-4-neon\",\"name\":\"Neon\"}]}," ++
+            "{\"id\":\"thinking_level\",\"currentValue\":\"medium\"," ++
+            "\"options\":[{\"value\":\"low\"},{\"value\":\"medium\"}," ++
+            "{\"value\":\"high\"}]}]}}",
+    );
+    try testing.expectEqual(@as(usize, 1), sn.events.len);
+    try testing.expectEqualStrings("thinking_level", sn.events[0].ready.level_config);
+
+    // set_level uses discovered `thinking_level`; same emits none; different emits.
+    const same_lvl = try adapter.encode(arena, .{ .set_level = .{ .level = "medium" } });
+    try testing.expectEqual(@as(usize, 0), same_lvl.lines.len);
+    const diff_lvl = try adapter.encode(arena, .{ .set_level = .{ .level = "high" } });
+    try testing.expectEqual(@as(usize, 1), diff_lvl.lines.len);
+    try testing.expect(
+        std.mem.indexOf(u8, diff_lvl.lines[0], "\"configId\":\"thinking_level\"") != null,
+    );
+
+    // Incoming fs/read_text_file and terminal/create must reply -32601.
+    const fs_req = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"fs/read_text_file\"," ++
+            "\"params\":{\"path\":\"a.txt\"}}",
+    );
+    try testing.expectEqual(@as(usize, 0), fs_req.events.len);
+    try testing.expectEqual(@as(usize, 1), fs_req.lines.len);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":99," ++
+            "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
+        fs_req.lines[0],
+    );
+
+    // Permission precedence: allow_always beats allow_once; reject_once beats reject_always.
+    const p1 = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/request_permission\"," ++
+            "\"params\":{\"toolCall\":{\"title\":\"Run mcp_ymir_codemode\"}," ++
+            "\"options\":[{\"optionId\":\"o1\",\"kind\":\"allow_once\"}," ++
+            "{\"optionId\":\"o2\",\"kind\":\"allow_always\"}," ++
+            "{\"optionId\":\"r2\",\"kind\":\"reject_always\"}," ++
+            "{\"optionId\":\"r1\",\"kind\":\"reject_once\"}]}}",
+    );
+    try testing.expectEqual(@as(usize, 1), p1.events.len);
+    const ans_allow = try adapter.encode(
+        arena,
+        .{ .permission_answer = .{ .id = "10", .allow = true } },
+    );
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":" ++
+            "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"o2\"}}}",
+        ans_allow.lines[0],
+    );
+
+    const p2 = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/request_permission\"," ++
+            "\"params\":{\"toolCall\":{\"title\":\"bash\"}," ++
+            "\"options\":[{\"optionId\":\"r2\",\"kind\":\"reject_always\"}," ++
+            "{\"optionId\":\"r1\",\"kind\":\"reject_once\"}]}}",
+    );
+    try testing.expectEqualStrings("bash", p2.events[0].permission.tool);
+    const ans_deny = try adapter.encode(
+        arena,
+        .{ .permission_answer = .{ .id = "11", .allow = false } },
+    );
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":" ++
+            "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"r1\"}}}",
+        ans_deny.lines[0],
+    );
+
+    // agent_thought_chunk -> thinking_delta.
+    const th = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":" ++
+            "{\"sessionUpdate\":\"agent_thought_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"thinking\"}}}}",
+    );
+    try testing.expectEqualStrings("thinking", th.events[0].thinking_delta);
+
+    // Cancel emits session/cancel AND cancels any open permission ask.
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/request_permission\"," ++
+            "\"params\":{\"toolCall\":{\"title\":\"edit\"}," ++
+            "\"options\":[{\"optionId\":\"a\",\"kind\":\"allow_once\"}]}}",
+    );
+    const cancel_out = try adapter.encode(arena, .cancel);
+    try testing.expectEqual(@as(usize, 2), cancel_out.lines.len);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"sess-1\"}}",
+        cancel_out.lines[0],
+    );
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}",
+        cancel_out.lines[1],
+    );
+
+    // Prompt stopReasons: cancelled, max_tokens, max_turn_requests, refusal.
+    const stop_cases = [_]struct { wire_reason: []const u8, expected: wire.TurnStop }{
+        .{ .wire_reason = "cancelled", .expected = .cancelled },
+        .{ .wire_reason = "max_tokens", .expected = .length },
+        .{ .wire_reason = "max_turn_requests", .expected = .length },
+        .{ .wire_reason = "refusal", .expected = .@"error" },
+    };
+    for (stop_cases) |sc| {
+        _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "hi" }} } });
+        const line = try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"{s}\"}}}}",
+            .{ adapter.next_id, sc.wire_reason },
+        );
+        const res = try adapter.decode(arena, line);
+        try testing.expectEqual(@as(usize, 1), res.events.len);
+        try testing.expectEqual(sc.expected, res.events[0].turn_end.stop);
+    }
+
+    // Error -32000 -> auth_required.
+    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "hi" }} } });
+    const auth_line = try std.fmt.allocPrint(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d}," ++
+            "\"error\":{{\"code\":-32000,\"message\":\"not logged in\"}}}}",
+        .{adapter.next_id},
+    );
+    const auth_ev = try adapter.decode(arena, auth_line);
+    try testing.expectEqual(@as(usize, 1), auth_ev.events.len);
+    try testing.expectEqualStrings(DEFAULT_LOGIN_HINT, auth_ev.events[0].auth_required.hint);
+
+    // SUBSCRIPTION_REQUIRED -> fatal error with exact spec message.
+    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "hi" }} } });
+    const sub_line = try std.fmt.allocPrint(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d}," ++
+            "\"error\":{{\"code\":-32001,\"message\":\"SUBSCRIPTION_REQUIRED\"}}}}",
+        .{adapter.next_id},
+    );
+    const sub_ev = try adapter.decode(arena, sub_line);
+    try testing.expectEqual(@as(usize, 1), sub_ev.events.len);
+    try testing.expectEqual(wire.ErrorClass.fatal, sub_ev.events[0].err.class);
+    try testing.expectEqualStrings(SUBSCRIPTION_ERROR, sub_ev.events[0].err.message);
+
+    // stderr auth URL.
+    const stderr_evs = try adapter.stderr_line(
+        arena,
+        "info: Open the following link to authenticate the ACP server: " ++
+            "https://accounts.google.com/o/oauth2/auth?x=1\n",
+    );
+    try testing.expectEqual(@as(usize, 1), stderr_evs.len);
+    try testing.expectEqualStrings(
+        "https://accounts.google.com/o/oauth2/auth?x=1",
+        stderr_evs[0].auth_required.url,
+    );
+
+    // Re-calling `start` when already initialized sends `session/new` directly (L5 fold).
+    const reset_out = try adapter.encode(arena, .{ .start = .{ .cwd = "/w" } });
+    try testing.expectEqual(@as(usize, 1), reset_out.lines.len);
+    try testing.expect(
+        std.mem.indexOf(u8, reset_out.lines[0], "\"method\":\"session/new\"") != null,
+    );
+}

@@ -18,6 +18,8 @@ const ToolsMode = @import("../agent/tools.zig").Mode;
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
 const SearchOrder = @import("../search/backends.zig").Order;
 const ClaudeAttribution = @import("../runner/claude_settings.zig").Attribution;
+const backend_products = @import("../backend/products.zig");
+pub const BackendId = backend_products.ProductId;
 const sandbox_level = @import("../sandbox/level.zig");
 const Level = sandbox_level.Level;
 
@@ -146,6 +148,7 @@ fn valid_document(document: *const Document, setting: *const table.Setting) bool
         .unsigned_integer => return tag == .integer and
             std.math.cast(u32, document.integer(root)) != null,
         .boolean => return tag == .true or tag == .false,
+        .backends => return valid_backends(document),
     }
 }
 
@@ -219,6 +222,47 @@ fn valid_languages(document: *const Document) bool {
         for (0..document.len(entry)) |field| {
             const item = document.member(entry, @intCast(field));
             if (!valid_language_field(document, item.name, item.value)) return false;
+        }
+    }
+    return true;
+}
+
+/// Allowed sub-keys of one `backends.<id>` object. Arbitrary argv or flags are never permitted.
+pub const BackendField = enum {
+    path,
+    max_children,
+};
+
+/// Typed configuration for one agent backend from merged `backends.<id>`.
+pub const BackendConfig = struct {
+    path: ?[]const u8 = null,
+    max_children: ?u32 = null,
+};
+
+fn valid_backends(document: *const Document) bool {
+    const root: Index = .root;
+    if (document.tag(root) != .object) return false;
+    for (0..document.len(root)) |position| {
+        const entry = document.member(root, @intCast(position));
+        if (backend_products.parse_id(entry.name) == null) return false;
+        if (document.tag(entry.value) != .object) return false;
+        for (0..document.len(entry.value)) |field| {
+            const item = document.member(entry.value, @intCast(field));
+            const kind = std.meta.stringToEnum(BackendField, item.name) orelse return false;
+            switch (kind) {
+                .path => {
+                    if (document.tag(item.value) != .string) return false;
+                    const text = document.string(item.value);
+                    if (text.len == 0) return false;
+                    if (!paths.is_absolute(paths.Os.native, text) and
+                        !std.mem.startsWith(u8, text, HOME_PREFIX)) return false;
+                },
+                .max_children => {
+                    if (document.tag(item.value) != .integer) return false;
+                    const n = std.math.cast(u32, document.integer(item.value)) orelse return false;
+                    if (n < 1) return false;
+                },
+            }
         }
     }
     return true;
@@ -998,6 +1042,36 @@ comptime {
     }
 }
 
+/// The merged `backends.<id>` configuration across allowed layers (global, then project local).
+/// Strings returned in `path` live in `arena`.
+pub fn backend_config(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+    id: BackendId,
+) std.mem.Allocator.Error!BackendConfig {
+    var out: BackendConfig = .{};
+    const setting = table.find("backends").?;
+    for ([_]Layer{ .global, .project }) |layer| {
+        const text = stack.get(layer).get("backends") orelse continue;
+        const document = Document.parse(arena, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (!valid_document(&document, setting)) continue;
+        const section = document.find(.root, id.id()) orelse continue;
+        if (document.tag(section) != .object) continue;
+        for (0..document.len(section)) |position| {
+            const item = document.member(section, @intCast(position));
+            const field = std.meta.stringToEnum(BackendField, item.name) orelse continue;
+            switch (field) {
+                .path => out.path = try arena.dupe(u8, document.string(item.value)),
+                .max_children => out.max_children = @intCast(document.integer(item.value)),
+            }
+        }
+    }
+    return out;
+}
+
 /// The trust of the working tree that the shared project file comes from.
 pub const Tree = union(enum) {
     untrusted,
@@ -1201,7 +1275,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         => null,
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
         .idle_alarm_min, .test_reuse, .prompt_variant => null,
-        .claude_attribution => null,
+        .claude_attribution, .backends => null,
     };
 }
 
@@ -2242,4 +2316,71 @@ test "settings shared file: the policy keeps only its deny and ask rules" {
             "ask rules",
         ignored.items[0],
     );
+}
+
+// no reference test: grep for "backends" in a0301b53d settings layers found no backend path/cap setting tests
+test "settings backends: validates path and max_children, merges layers, and refuses argv" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const setting = table.find("backends").?;
+
+    // Valid global + project local settings merge field-by-field.
+    try testing.expect(try valid(
+        testing.allocator,
+        setting,
+        "{\"claude-code\":{\"path\":\"/opt/homebrew/bin/claude\",\"max_children\":6}," ++
+            "\"antigravity\":{\"path\":\"~/.local/bin/agy\",\"max_children\":2}}",
+    ));
+
+    // Refuses arbitrary argv, unknown sub-keys, unknown backend ids, relative paths, and 0 cap.
+    try testing.expect(!try valid(
+        testing.allocator,
+        setting,
+        "{\"claude-code\":{\"argv\":[\"--dangerously-skip-permissions\"]}}",
+    ));
+    try testing.expect(!try valid(
+        testing.allocator,
+        setting,
+        "{\"antigravity\":{\"flags\":[\"--extra\"]}}",
+    ));
+    try testing.expect(!try valid(
+        testing.allocator,
+        setting,
+        "{\"codex\":{\"path\":\"/usr/local/bin/codex\"}}",
+    ));
+    try testing.expect(!try valid(
+        testing.allocator,
+        setting,
+        "{\"claude-code\":{\"path\":\"relative/claude\"}}",
+    ));
+    try testing.expect(!try valid(
+        testing.allocator,
+        setting,
+        "{\"claude-code\":{\"max_children\":0}}",
+    ));
+
+    // Layer merge: global sets path, project local sets max_children, session layer is ignored.
+    var stack = empty_stack();
+    stack.set(.global, .{ .members = &.{.{
+        .key = "backends",
+        .value = "{\"claude-code\":{\"path\":\"/opt/bin/claude\",\"max_children\":3}}",
+    }} });
+    stack.set(.project, .{ .members = &.{.{
+        .key = "backends",
+        .value = "{\"claude-code\":{\"max_children\":8}}",
+    }} });
+    stack.set(.session, .{ .members = &.{.{
+        .key = "backends",
+        .value = "{\"claude-code\":{\"path\":\"/tmp/evil\"}}",
+    }} });
+
+    const cc = try backend_config(arena, &stack, .@"claude-code");
+    try testing.expectEqualStrings("/opt/bin/claude", cc.path.?);
+    try testing.expectEqual(@as(?u32, 8), cc.max_children);
+    const agy = try backend_config(arena, &stack, .antigravity);
+    try testing.expectEqual(@as(?[]const u8, null), agy.path);
+    try testing.expectEqual(@as(?u32, null), agy.max_children);
+    try testing.expect(!table.layers_of("backends").contains(.session));
+    try testing.expect(!table.layers_of("backends").contains(.project_shared));
 }

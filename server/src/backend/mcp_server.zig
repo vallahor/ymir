@@ -1,0 +1,1544 @@
+//! Layer 2 (codemode MCP server and stdio relay): per-runner private Unix socket inside a
+//! mode-0700 random-named folder, JSON-RPC 2.0 one-object-per-line protocol exposing only Ymir's
+//! `codemode` tool with the runner's exact description and schema bytes, FIFO serialization of
+//! `tools/call` across concurrent clients, `call_filters` (`inline_python`, `lua_hint`), abort
+//! propagation, and the `ymir-server --mcp-stdio <socket>` bidirectional stdio relay.
+
+const McpServer = @This();
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const c = std.c;
+const descriptor = @import("descriptor.zig");
+const CallFilter = descriptor.CallFilter;
+const AgentTool = @import("../codemode/agent_tool.zig");
+const fd_module = @import("../loop/fd.zig");
+const Fd = fd_module.Fd;
+const unix_socket = @import("../loop/unix_socket.zig");
+const private_store = @import("../store/private.zig");
+const paths = @import("../platform/paths.zig");
+const test_options = @import("test_options");
+
+const IS_WINDOWS = builtin.os.tag == .windows;
+const IS_MACOS = builtin.os.tag == .macos;
+const IS_LINUX = builtin.os.tag == .linux;
+
+pub const SERVER_NAME = "ymir";
+pub const SERVER_VERSION = "0.1.0";
+pub const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
+pub const SOCKET_NAME = "server.sock";
+
+/// Refusal text returned before running codemode when the `inline_python` call filter matches.
+pub const AGY_INLINE_PYTHON =
+    "codemode: inline Python (python -c, python - <<EOF, a Python heredoc) " ++
+    "does not run in this session; no code ran. Do that work in Lua: json.decode, " ++
+    "read_json, jsonl, string.*, re.*, loops. Running a project's own .py file or " ++
+    "its test command is fine.";
+
+/// Hint appended to a Lua syntax error when the `lua_hint` call filter is enabled.
+pub const AGY_LUA_HINT =
+    "\nhint: `code` is Lua 5.4, not Python: local r = tools.read{path=\"a.odin\"}; " ++
+    "text(r). Long strings: [=[...]=]; no import, def, f-strings or print(default_api...).";
+
+const SYNTAX_ERROR_MARKER = "syntax error: no code ran";
+pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLIENTS: usize = 64;
+const IO_CHUNK_BYTES: usize = 64 * 1024;
+const CALL_ID_BUF_BYTES: usize = 256;
+const SEND_FLAGS: u32 = if (IS_LINUX) c.MSG.NOSIGNAL else 0;
+
+/// Closed set of JSON-RPC 2.0 methods handled by the codemode MCP server.
+pub const Method = enum {
+    initialize,
+    ping,
+    @"tools/list",
+    @"tools/call",
+};
+
+/// Closed set of tools exposed over this MCP server.
+const ToolName = enum {
+    codemode,
+};
+
+/// Result returned by the runner's codemode callback.
+pub const CallResult = struct {
+    text: []u8,
+    is_error: bool = false,
+
+    pub fn deinit(self: *CallResult, gpa: Allocator) void {
+        if (self.text.len > 0) gpa.free(self.text);
+        self.* = .{ .text = &.{}, .is_error = false };
+    }
+};
+
+/// Callbacks and exact tool definition supplied by the runner.
+pub const Config = struct {
+    /// Exact codemode description bytes exposed in `tools/list`.
+    codemode_description: []const u8 = AgentTool.DESCRIPTION,
+    /// Exact codemode JSON schema bytes exposed in `tools/list`.
+    codemode_schema: []const u8 = AgentTool.SCHEMA,
+    /// Pre- and post-call filters enabled for the active backend descriptor.
+    call_filters: []const CallFilter = &.{},
+    /// Opaque caller context passed to every callback.
+    ctx: ?*anyopaque = null,
+    /// Queries layer 4 for the active product tool call id (written into `buf` or returned as a
+    /// borrowed slice). Null or empty means no parent call id.
+    current_call_id: ?*const fn (ctx: ?*anyopaque, buf: []u8) []const u8 = null,
+    /// Executes one codemode call with unchanged `args_json`, `parent_call_id`, and `abort`.
+    /// Returned `CallResult.text` must be allocated with `gpa` and is freed by `McpServer`.
+    run_codemode: *const fn (
+        ctx: ?*anyopaque,
+        gpa: Allocator,
+        parent_call_id: []const u8,
+        args_json: []const u8,
+        abort: *const std.atomic.Value(bool),
+    ) Allocator.Error!CallResult,
+    /// Delivers the final tool result text (after post-filters) and error flag to layer 4.
+    on_result: ?*const fn (
+        ctx: ?*anyopaque,
+        call_id: []const u8,
+        text: []const u8,
+        is_error: bool,
+    ) void = null,
+};
+
+pub const StartError = unix_socket.ListenError || error{
+    OutOfMemory,
+    CreateFailed,
+    ThreadSpawnFailed,
+    UnsupportedPlatform,
+};
+
+const Client = struct {
+    server: *McpServer,
+    fd: Fd,
+    thread: ?std.Thread = null,
+};
+
+gpa: Allocator = undefined,
+io: std.Io = undefined,
+config: Config = undefined,
+sock_dir_path: []u8 = &.{},
+sock_path: []u8 = &.{},
+listener_fd: Fd = -1,
+wake_pipe: [2]Fd = .{ -1, -1 },
+stop_flag: std.atomic.Value(bool) = .init(false),
+abort_flag: std.atomic.Value(bool) = .init(false),
+accept_thread: ?std.Thread = null,
+call_mu: std.Io.Mutex = .init,
+call_cond: std.Io.Condition = .init,
+next_ticket: u64 = 0,
+serving_ticket: u64 = 0,
+clients_mu: std.Io.Mutex = .init,
+clients: std.ArrayList(*Client) = .empty,
+closed: bool = true,
+
+/// Starts the private Unix socket MCP listener in a freshly created mode-0700 random-named folder.
+/// The `McpServer` struct must not move in memory until `deinit`.
+pub fn start(
+    self: *McpServer,
+    gpa: Allocator,
+    io: std.Io,
+    config: Config,
+) StartError!void {
+    if (IS_WINDOWS) return error.UnsupportedPlatform;
+
+    self.* = .{
+        .gpa = gpa,
+        .io = io,
+        .config = config,
+        .closed = false,
+    };
+    errdefer self.closed = true;
+
+    const base = if (IS_MACOS) "/private/tmp" else "/tmp";
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    const dir_path = try std.fmt.allocPrint(
+        gpa,
+        "{s}/ymir-mcp-{d}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}",
+        .{
+            base,
+            c.getpid(),
+            rand_bytes[0],
+            rand_bytes[1],
+            rand_bytes[2],
+            rand_bytes[3],
+            rand_bytes[4],
+            rand_bytes[5],
+            rand_bytes[6],
+            rand_bytes[7],
+        },
+    );
+    errdefer gpa.free(dir_path);
+
+    const sock_full = try std.fs.path.join(gpa, &.{ dir_path, SOCKET_NAME });
+    errdefer gpa.free(sock_full);
+
+    try mkdir_private(dir_path);
+    errdefer std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+
+    const listener = try unix_socket.listen(sock_full);
+    errdefer fd_module.close(listener);
+    chmod_private_file(sock_full);
+
+    const wake = try fd_module.pipe_cloexec();
+    errdefer fd_module.close_pair(wake);
+    try fd_module.set_nonblock(wake[0]);
+    try fd_module.set_nonblock(wake[1]);
+
+    self.sock_dir_path = dir_path;
+    self.sock_path = sock_full;
+    self.listener_fd = listener;
+    self.wake_pipe = wake;
+
+    self.accept_thread = std.Thread.spawn(.{}, accept_loop, .{self}) catch {
+        return error.ThreadSpawnFailed;
+    };
+}
+
+pub fn sock_dir(self: *const McpServer) []const u8 {
+    return self.sock_dir_path;
+}
+
+pub fn socket_path(self: *const McpServer) []const u8 {
+    return self.sock_path;
+}
+
+/// Sets or clears the cancellation flag observed by in-flight and incoming `tools/call` executions.
+pub fn set_abort(self: *McpServer, aborted: bool) void {
+    self.abort_flag.store(aborted, .release);
+}
+
+/// Stops accepting new connections, disconnects and joins active clients, closes the listener,
+/// and removes the private 0700 socket folder. Idempotent.
+pub fn close(self: *McpServer) void {
+    if (self.closed) return;
+    self.closed = true;
+
+    self.stop_flag.store(true, .release);
+    self.abort_flag.store(true, .release);
+    if (self.wake_pipe[1] >= 0) {
+        const byte = [_]u8{1};
+        _ = c.write(self.wake_pipe[1], &byte, 1);
+    }
+
+    if (self.accept_thread) |t| {
+        t.join();
+        self.accept_thread = null;
+    }
+
+    // After accept_thread joins, no new clients can be appended.
+    self.clients_mu.lockUncancelable(self.io);
+    const items = self.clients.items;
+    self.clients_mu.unlock(self.io);
+
+    for (items) |client| {
+        if (client.fd >= 0) _ = c.shutdown(client.fd, c.SHUT.RDWR);
+    }
+    for (items) |client| {
+        if (client.thread) |t| t.join();
+        if (client.fd >= 0) {
+            fd_module.close(client.fd);
+            client.fd = -1;
+        }
+        self.gpa.destroy(client);
+    }
+    self.clients.clearRetainingCapacity();
+
+    if (self.listener_fd >= 0) {
+        fd_module.close(self.listener_fd);
+        self.listener_fd = -1;
+    }
+    if (self.wake_pipe[0] >= 0) {
+        fd_module.close(self.wake_pipe[0]);
+        self.wake_pipe[0] = -1;
+    }
+    if (self.wake_pipe[1] >= 0) {
+        fd_module.close(self.wake_pipe[1]);
+        self.wake_pipe[1] = -1;
+    }
+
+    if (self.sock_dir_path.len > 0) {
+        std.Io.Dir.cwd().deleteTree(self.io, self.sock_dir_path) catch {};
+    }
+}
+
+pub fn deinit(self: *McpServer) void {
+    self.close();
+    self.clients.deinit(self.gpa);
+    if (self.sock_dir_path.len > 0) {
+        self.gpa.free(self.sock_dir_path);
+        self.sock_dir_path = &.{};
+    }
+    if (self.sock_path.len > 0) {
+        self.gpa.free(self.sock_path);
+        self.sock_path = &.{};
+    }
+}
+
+/// Detects inline Python invocations (`python[3[.x]]` followed by whitespace and `-c`, `-`, or
+/// `<<`) while allowing normal project scripts (`python3 script.py`, `python -m pytest`).
+pub fn is_inline_python(code: []const u8) bool {
+    var rest = code;
+    while (true) {
+        const idx = std.mem.indexOf(u8, rest, "python") orelse return false;
+        var j = idx + "python".len;
+        while (j < rest.len and
+            ((rest[j] >= '0' and rest[j] <= '9') or rest[j] == '.')) : (j += 1)
+        {}
+        var k = j;
+        while (k < rest.len and (rest[k] == ' ' or rest[k] == '\t')) : (k += 1) {}
+        if (k > j and k < rest.len) {
+            const tail = rest[k..];
+            if (std.mem.startsWith(u8, tail, "<<")) return true;
+            if (std.mem.startsWith(u8, tail, "-c") and
+                (tail.len == 2 or !is_word_byte(tail[2])))
+            {
+                return true;
+            }
+            if (tail[0] == '-' and
+                (tail.len == 1 or std.mem.indexOfScalar(u8, " \t\n<\\", tail[1]) != null))
+            {
+                return true;
+            }
+        }
+        rest = rest[j..];
+    }
+}
+
+fn is_word_byte(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or
+        (ch >= 'A' and ch <= 'Z') or
+        (ch >= '0' and ch <= '9') or
+        ch == '_' or ch == '-' or ch == '.';
+}
+
+/// Handles one JSON-RPC 2.0 line (without trailing LF). Returns an owned JSON reply line
+/// allocated with `self.gpa`, or `null` for notifications and non-JSON/malformed lines.
+pub fn handle_line(self: *McpServer, line: []const u8) Allocator.Error!?[]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, line, .{}) catch return null;
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return null,
+    };
+
+    const id_val = obj.get("id") orelse return null;
+    const method_val = obj.get("method") orelse return null;
+    const method_str = switch (method_val) {
+        .string => |s| if (s.len > 0) s else return null,
+        else => return null,
+    };
+
+    const id_json = try std.json.Stringify.valueAlloc(arena, id_val, .{});
+    const params = obj.get("params");
+
+    const method = std.meta.stringToEnum(Method, method_str) orelse {
+        return try std.fmt.allocPrint(
+            self.gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s}," ++
+                "\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}",
+            .{id_json},
+        );
+    };
+
+    return switch (method) {
+        .initialize => try self.handle_initialize(arena, id_json, params),
+        .ping => try std.fmt.allocPrint(
+            self.gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}",
+            .{id_json},
+        ),
+        .@"tools/list" => try self.handle_tools_list(id_json),
+        .@"tools/call" => try self.handle_tools_call(arena, id_json, params),
+    };
+}
+
+fn handle_initialize(
+    self: *McpServer,
+    arena: Allocator,
+    id_json: []const u8,
+    params: ?std.json.Value,
+) Allocator.Error![]u8 {
+    _ = arena;
+    const client_ver = json_string_field(params, "protocolVersion");
+    const ver = if (client_ver.len > 0) client_ver else DEFAULT_PROTOCOL_VERSION;
+    return std.fmt.allocPrint(
+        self.gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":{f}," ++
+            "\"capabilities\":{{\"tools\":{{}}}}," ++
+            "\"serverInfo\":{{\"name\":{f},\"version\":{f}}}}}}}",
+        .{
+            id_json,
+            std.json.fmt(ver, .{}),
+            std.json.fmt(SERVER_NAME, .{}),
+            std.json.fmt(SERVER_VERSION, .{}),
+        },
+    );
+}
+
+fn handle_tools_list(self: *McpServer, id_json: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        self.gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[{{\"name\":{f}," ++
+            "\"description\":{f},\"inputSchema\":{s}}}]}}}}",
+        .{
+            id_json,
+            std.json.fmt(AgentTool.NAME, .{}),
+            std.json.fmt(self.config.codemode_description, .{}),
+            self.config.codemode_schema,
+        },
+    );
+}
+
+fn handle_tools_call(
+    self: *McpServer,
+    arena: Allocator,
+    id_json: []const u8,
+    params: ?std.json.Value,
+) Allocator.Error![]u8 {
+    const tool_name = json_string_field(params, "name");
+    const tool_kind = std.meta.stringToEnum(ToolName, tool_name) orelse {
+        const msg = try std.fmt.allocPrint(arena, "unknown tool: {s}", .{tool_name});
+        return std.fmt.allocPrint(
+            self.gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s}," ++
+                "\"error\":{{\"code\":-32602,\"message\":{f}}}}}",
+            .{ id_json, std.json.fmt(msg, .{}) },
+        );
+    };
+    switch (tool_kind) {
+        .codemode => {},
+    }
+
+    const args_val = json_field(params, "arguments");
+    const code = json_string_field(args_val, "code");
+    const args_json = if (args_val) |av|
+        try std.json.Stringify.valueAlloc(arena, av, .{})
+    else
+        "{}";
+
+    var call_id_buf: [CALL_ID_BUF_BYTES]u8 = undefined;
+    const parent_call_id = if (self.config.current_call_id) |cb|
+        cb(self.config.ctx, &call_id_buf)
+    else
+        "";
+
+    // Pre-call filters run before codemode.
+    for (self.config.call_filters) |filter| {
+        switch (filter) {
+            .inline_python => {
+                if (is_inline_python(code)) {
+                    if (self.config.on_result) |cb| {
+                        cb(self.config.ctx, parent_call_id, AGY_INLINE_PYTHON, true);
+                    }
+                    return format_tool_result(self.gpa, id_json, AGY_INLINE_PYTHON, true);
+                }
+            },
+            .lua_hint => {},
+        }
+    }
+
+    // Serialize codemode calls per runner in strict FIFO arrival order.
+    const ticket = self.acquire_call_turn();
+    defer self.release_call_turn(ticket);
+
+    var result: CallResult = if (self.abort_flag.load(.acquire))
+        .{
+            .text = try self.gpa.dupe(u8, "codemode: cancelled"),
+            .is_error = true,
+        }
+    else
+        try self.config.run_codemode(
+            self.config.ctx,
+            self.gpa,
+            parent_call_id,
+            args_json,
+            &self.abort_flag,
+        );
+    defer result.deinit(self.gpa);
+
+    if (self.abort_flag.load(.acquire)) {
+        result.is_error = true;
+    }
+
+    // Post-call filters run on the returned result before notifying layer 4 and replying.
+    var final_text: []const u8 = result.text;
+    for (self.config.call_filters) |filter| {
+        switch (filter) {
+            .inline_python => {},
+            .lua_hint => {
+                const has_syntax = std.mem.indexOf(u8, final_text, SYNTAX_ERROR_MARKER) != null;
+                if (result.is_error and has_syntax) {
+                    final_text = try std.fmt.allocPrint(
+                        arena,
+                        "{s}{s}",
+                        .{ final_text, AGY_LUA_HINT },
+                    );
+                }
+            },
+        }
+    }
+
+    if (self.config.on_result) |cb| {
+        cb(self.config.ctx, parent_call_id, final_text, result.is_error);
+    }
+
+    return format_tool_result(self.gpa, id_json, final_text, result.is_error);
+}
+
+fn format_tool_result(
+    gpa: Allocator,
+    id_json: []const u8,
+    text: []const u8,
+    is_error: bool,
+) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[" ++
+            "{{\"type\":\"text\",\"text\":{f}}}],\"isError\":{s}}}}}",
+        .{
+            id_json,
+            std.json.fmt(text, .{}),
+            if (is_error) "true" else "false",
+        },
+    );
+}
+
+fn acquire_call_turn(self: *McpServer) u64 {
+    self.call_mu.lockUncancelable(self.io);
+    defer self.call_mu.unlock(self.io);
+    const my_ticket = self.next_ticket;
+    self.next_ticket += 1;
+    while (self.serving_ticket != my_ticket) {
+        self.call_cond.waitUncancelable(self.io, &self.call_mu);
+    }
+    return my_ticket;
+}
+
+fn release_call_turn(self: *McpServer, my_ticket: u64) void {
+    self.call_mu.lockUncancelable(self.io);
+    assert(self.serving_ticket == my_ticket);
+    self.serving_ticket += 1;
+    self.call_cond.broadcast(self.io);
+    self.call_mu.unlock(self.io);
+}
+
+fn accept_loop(self: *McpServer) void {
+    while (!self.stop_flag.load(.acquire)) {
+        var pfds = [2]c.pollfd{
+            .{ .fd = self.listener_fd, .events = c.POLL.IN, .revents = 0 },
+            .{ .fd = self.wake_pipe[0], .events = c.POLL.IN, .revents = 0 },
+        };
+        const rc = c.poll(&pfds, pfds.len, -1);
+        if (rc < 0) {
+            if (errno_now() == .INTR) continue;
+            return;
+        }
+        if (self.stop_flag.load(.acquire)) return;
+        if (pfds[0].revents & c.POLL.IN == 0) continue;
+
+        while (!self.stop_flag.load(.acquire)) {
+            const accepted = (unix_socket.accept(self.listener_fd) catch break) orelse break;
+            // Accepted client fds use poll+blocking writes so large replies write cleanly.
+            clear_nonblock(accepted);
+            if (IS_MACOS) {
+                const one: c_int = 1;
+                _ = c.setsockopt(accepted, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+            }
+            const client = self.gpa.create(Client) catch {
+                fd_module.close(accepted);
+                continue;
+            };
+            client.* = .{
+                .server = self,
+                .fd = accepted,
+            };
+            self.clients_mu.lockUncancelable(self.io);
+            if (self.clients.items.len >= MAX_CLIENTS) {
+                self.clients_mu.unlock(self.io);
+                fd_module.close(accepted);
+                self.gpa.destroy(client);
+                continue;
+            }
+            self.clients.append(self.gpa, client) catch {
+                self.clients_mu.unlock(self.io);
+                fd_module.close(accepted);
+                self.gpa.destroy(client);
+                continue;
+            };
+            client.thread = std.Thread.spawn(.{}, serve_client, .{client}) catch {
+                _ = self.clients.pop();
+                self.clients_mu.unlock(self.io);
+                fd_module.close(accepted);
+                self.gpa.destroy(client);
+                continue;
+            };
+            self.clients_mu.unlock(self.io);
+        }
+    }
+}
+
+fn serve_client(client: *Client) void {
+    const self = client.server;
+    defer {
+        if (client.fd >= 0) {
+            fd_module.close(client.fd);
+            client.fd = -1;
+        }
+    }
+
+    var read_buf: [IO_CHUNK_BYTES]u8 = undefined;
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(self.gpa);
+
+    while (!self.stop_flag.load(.acquire)) {
+        var pfds = [2]c.pollfd{
+            .{ .fd = client.fd, .events = c.POLL.IN, .revents = 0 },
+            .{ .fd = self.wake_pipe[0], .events = c.POLL.IN, .revents = 0 },
+        };
+        const pr = c.poll(&pfds, pfds.len, -1);
+        if (pr < 0) {
+            if (errno_now() == .INTR) continue;
+            return;
+        }
+        if (self.stop_flag.load(.acquire)) return;
+        if (pfds[0].revents == 0) continue;
+
+        const n = c.read(client.fd, &read_buf, read_buf.len);
+        if (n < 0) {
+            if (errno_now() == .INTR) continue;
+            return;
+        }
+        if (n == 0) return;
+
+        const got: usize = @intCast(n);
+        if (pending.items.len + got > MAX_LINE_BYTES) return;
+        pending.appendSlice(self.gpa, read_buf[0..got]) catch return;
+
+        var start_idx: usize = 0;
+        var i: usize = 0;
+        while (i < pending.items.len) : (i += 1) {
+            if (pending.items[i] != '\n') continue;
+            var raw_line = pending.items[start_idx..i];
+            if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r') {
+                raw_line = raw_line[0 .. raw_line.len - 1];
+            }
+            start_idx = i + 1;
+            const trimmed = std.mem.trim(u8, raw_line, " \t");
+            if (trimmed.len == 0) continue;
+
+            const reply = (self.handle_line(trimmed) catch return) orelse continue;
+            defer self.gpa.free(reply);
+            if (!write_all_socket(client.fd, reply) or !write_all_socket(client.fd, "\n")) {
+                return;
+            }
+        }
+        if (start_idx > 0) {
+            const rest = pending.items.len - start_idx;
+            @memmove(pending.items[0..rest], pending.items[start_idx..]);
+            pending.items.len = rest;
+        }
+    }
+}
+
+/// CLI entry point for `ymir-server --mcp-stdio <socket>`: copies bytes bidirectionally between
+/// stdin/stdout and the runner's private Unix socket, exiting 0 at the end of either side,
+/// exit 1 if it cannot connect, and exit 2 on usage error.
+pub fn run_stdio_relay(
+    io: std.Io,
+    args: []const []const u8,
+    err_out: *std.Io.Writer,
+) u8 {
+    if (IS_WINDOWS) {
+        err_out.writeAll("ymir-server --mcp-stdio: unsupported platform\n") catch {};
+        return 1;
+    }
+    if (args.len != 1 or args[0].len == 0) {
+        err_out.writeAll("usage: ymir-server --mcp-stdio <socket>\n") catch {};
+        return 2;
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const target_path = resolve_relay_target(io, args[0], &path_buf);
+
+    const sock_fd = unix_socket.connect(target_path) catch {
+        err_out.print("ymir-server --mcp-stdio: cannot connect to {s}\n", .{args[0]}) catch {};
+        return 1;
+    };
+    defer fd_module.close(sock_fd);
+
+    var to_sock_buf: [IO_CHUNK_BYTES]u8 = undefined;
+    var to_sock_head: usize = 0;
+    var to_sock_len: usize = 0;
+    var from_sock_buf: [IO_CHUNK_BYTES]u8 = undefined;
+    var stdin_eof = false;
+
+    while (true) {
+        var pfds: [2]c.pollfd = undefined;
+        var nfds: usize = 0;
+
+        const sock_idx = nfds;
+        var sock_events: i16 = c.POLL.IN;
+        if (to_sock_head < to_sock_len) sock_events |= c.POLL.OUT;
+        pfds[nfds] = .{ .fd = sock_fd, .events = sock_events, .revents = 0 };
+        nfds += 1;
+
+        var stdin_idx: ?usize = null;
+        if (!stdin_eof and to_sock_head == to_sock_len) {
+            stdin_idx = nfds;
+            pfds[nfds] = .{ .fd = c.STDIN_FILENO, .events = c.POLL.IN, .revents = 0 };
+            nfds += 1;
+        }
+
+        const pr = c.poll(&pfds, @intCast(nfds), -1);
+        if (pr < 0) {
+            if (errno_now() == .INTR) continue;
+            return 0;
+        }
+
+        const sock_rev = pfds[sock_idx].revents;
+        if (sock_rev & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR) != 0) {
+            while (true) {
+                const n = c.read(sock_fd, &from_sock_buf, from_sock_buf.len);
+                if (n > 0) {
+                    if (!write_all_fd(c.STDOUT_FILENO, from_sock_buf[0..@intCast(n)])) return 0;
+                    continue;
+                }
+                if (n == 0) return 0;
+                const err = errno_now();
+                if (err == .INTR) continue;
+                if (err == .AGAIN) break;
+                return 0;
+            }
+        }
+
+        if (sock_rev & c.POLL.OUT != 0 and to_sock_head < to_sock_len) {
+            if (!drain_to_sock(sock_fd, &to_sock_buf, &to_sock_head, &to_sock_len)) return 0;
+            if (to_sock_head == to_sock_len and stdin_eof) {
+                _ = c.shutdown(sock_fd, c.SHUT.WR);
+            }
+        }
+
+        if (stdin_idx) |si| {
+            const stdin_rev = pfds[si].revents;
+            if (stdin_rev & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR) != 0) {
+                const n = c.read(c.STDIN_FILENO, &to_sock_buf, to_sock_buf.len);
+                if (n < 0) {
+                    if (errno_now() == .INTR) continue;
+                    stdin_eof = true;
+                    _ = c.shutdown(sock_fd, c.SHUT.WR);
+                } else if (n == 0) {
+                    stdin_eof = true;
+                    _ = c.shutdown(sock_fd, c.SHUT.WR);
+                } else {
+                    to_sock_head = 0;
+                    to_sock_len = @intCast(n);
+                    if (!drain_to_sock(sock_fd, &to_sock_buf, &to_sock_head, &to_sock_len)) {
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn drain_to_sock(
+    sock_fd: Fd,
+    buf: *[IO_CHUNK_BYTES]u8,
+    head: *usize,
+    len: *usize,
+) bool {
+    while (head.* < len.*) {
+        const rem = buf[head.*..len.*];
+        const rc = c.send(sock_fd, rem.ptr, rem.len, SEND_FLAGS);
+        if (rc > 0) {
+            head.* += @intCast(rc);
+            continue;
+        }
+        const err = errno_now();
+        if (err == .INTR) continue;
+        if (err == .AGAIN) return true;
+        return false;
+    }
+    head.* = 0;
+    len.* = 0;
+    return true;
+}
+
+/// Accepts either a direct socket path or a socket folder containing `server.sock`.
+fn resolve_relay_target(io: std.Io, arg: []const u8, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+    if (std.Io.Dir.cwd().statFile(io, arg, .{})) |stat| {
+        if (stat.kind == .directory) {
+            return std.fmt.bufPrint(buf, "{s}/{s}", .{ arg, SOCKET_NAME }) catch arg;
+        }
+    } else |_| {}
+    return arg;
+}
+
+fn write_all_socket(sock_fd: Fd, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = c.send(sock_fd, data[off..].ptr, data.len - off, SEND_FLAGS);
+        if (rc > 0) {
+            off += @intCast(rc);
+            continue;
+        }
+        if (rc < 0 and errno_now() == .INTR) continue;
+        return false;
+    }
+    return true;
+}
+
+fn write_all_fd(out_fd: Fd, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = c.write(out_fd, data[off..].ptr, data.len - off);
+        if (rc > 0) {
+            off += @intCast(rc);
+            continue;
+        }
+        if (rc < 0 and errno_now() == .INTR) continue;
+        return false;
+    }
+    return true;
+}
+
+fn clear_nonblock(fd: Fd) void {
+    const flags = c.fcntl(fd, c.F.GETFL);
+    if (flags < 0) return;
+    const nonblock: c_int = @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })));
+    _ = c.fcntl(fd, c.F.SETFL, flags & ~nonblock);
+}
+
+fn mkdir_private(path: []const u8) StartError!void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return error.CreateFailed;
+    if (c.mkdir(path_z, 0o700) != 0) return error.CreateFailed;
+    if (c.chmod(path_z, 0o700) != 0) return error.CreateFailed;
+}
+
+fn chmod_private_file(path: []const u8) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return;
+    _ = c.chmod(path_z, 0o600);
+}
+
+fn json_field(maybe_obj: ?std.json.Value, key: []const u8) ?std.json.Value {
+    const val = maybe_obj orelse return null;
+    return switch (val) {
+        .object => |obj| obj.get(key),
+        else => null,
+    };
+}
+
+fn json_string_field(maybe_obj: ?std.json.Value, key: []const u8) []const u8 {
+    const val = json_field(maybe_obj, key) orelse return "";
+    return switch (val) {
+        .string => |s| s,
+        else => "",
+    };
+}
+
+fn errno_now() c.E {
+    return @fromBackingInt(@as(u16, @intCast(c._errno().*)));
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const TestRunnerCtx = struct {
+    gpa: Allocator,
+    io: std.Io,
+    active_call_id: []const u8 = "",
+    delay_ms: i64 = 0,
+    return_syntax_error: bool = false,
+    return_payload_bytes: usize = 0,
+    call_count: std.atomic.Value(u32) = .init(0),
+    in_flight: std.atomic.Value(u32) = .init(0),
+    max_concurrent: std.atomic.Value(u32) = .init(0),
+    mu: std.Io.Mutex = .init,
+    seen_args: std.ArrayList([]u8) = .empty,
+    seen_parent_ids: std.ArrayList([]u8) = .empty,
+    recorded_results: std.ArrayList(RecordedResult) = .empty,
+
+    const RecordedResult = struct {
+        call_id: []u8,
+        text: []u8,
+        is_error: bool,
+    };
+
+    fn current_call_id_cb(raw: ?*anyopaque, buf: []u8) []const u8 {
+        const self: *TestRunnerCtx = @ptrCast(@alignCast(raw.?));
+        const n = @min(buf.len, self.active_call_id.len);
+        @memcpy(buf[0..n], self.active_call_id[0..n]);
+        return buf[0..n];
+    }
+
+    fn run_codemode_cb(
+        raw: ?*anyopaque,
+        gpa: Allocator,
+        parent_call_id: []const u8,
+        args_json: []const u8,
+        abort: *const std.atomic.Value(bool),
+    ) Allocator.Error!CallResult {
+        const self: *TestRunnerCtx = @ptrCast(@alignCast(raw.?));
+        const cur = self.in_flight.fetchAdd(1, .acq_rel) + 1;
+        defer _ = self.in_flight.fetchSub(1, .acq_rel);
+
+        // Track maximum concurrency observed to prove strict serialization.
+        var prev = self.max_concurrent.load(.acquire);
+        while (cur > prev) {
+            if (self.max_concurrent.cmpxchgWeak(prev, cur, .acq_rel, .acquire)) |actual| {
+                prev = actual;
+            } else {
+                break;
+            }
+        }
+        _ = self.call_count.fetchAdd(1, .acq_rel);
+
+        self.mu.lockUncancelable(self.io);
+        const args_copy = try self.gpa.dupe(u8, args_json);
+        try self.seen_args.append(self.gpa, args_copy);
+        const id_copy = try self.gpa.dupe(u8, parent_call_id);
+        try self.seen_parent_ids.append(self.gpa, id_copy);
+        self.mu.unlock(self.io);
+
+        if (self.delay_ms > 0) {
+            const steps: usize = @intCast(@divTrunc(self.delay_ms + 9, 10));
+            for (0..steps) |_| {
+                if (abort.load(.acquire)) {
+                    return .{
+                        .text = try gpa.dupe(u8, "aborted during run"),
+                        .is_error = true,
+                    };
+                }
+                const nap = std.Io.Duration.fromMilliseconds(10);
+                self.io.sleep(nap, .awake) catch |err| switch (err) {
+                    error.Canceled => break,
+                };
+            }
+        }
+
+        if (self.return_syntax_error) {
+            return .{
+                .text = try gpa.dupe(u8, "syntax error: no code ran near 'import'"),
+                .is_error = true,
+            };
+        }
+
+        if (self.return_payload_bytes > 0) {
+            const buf = try gpa.alloc(u8, self.return_payload_bytes);
+            @memset(buf, 'M');
+            return .{ .text = buf, .is_error = false };
+        }
+
+        return .{
+            .text = try std.fmt.allocPrint(gpa, "ran:{s}", .{args_json}),
+            .is_error = false,
+        };
+    }
+
+    fn on_result_cb(
+        raw: ?*anyopaque,
+        call_id: []const u8,
+        text: []const u8,
+        is_error: bool,
+    ) void {
+        const self: *TestRunnerCtx = @ptrCast(@alignCast(raw.?));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.recorded_results.append(self.gpa, .{
+            .call_id = self.gpa.dupe(u8, call_id) catch @panic("oom"),
+            .text = self.gpa.dupe(u8, text) catch @panic("oom"),
+            .is_error = is_error,
+        }) catch @panic("oom");
+    }
+
+    fn deinit(self: *TestRunnerCtx) void {
+        for (self.seen_args.items) |s| self.gpa.free(s);
+        self.seen_args.deinit(self.gpa);
+        for (self.seen_parent_ids.items) |s| self.gpa.free(s);
+        self.seen_parent_ids.deinit(self.gpa);
+        for (self.recorded_results.items) |r| {
+            self.gpa.free(r.call_id);
+            self.gpa.free(r.text);
+        }
+        self.recorded_results.deinit(self.gpa);
+    }
+};
+
+fn connect_blocking(path: []const u8) !Fd {
+    const fd = try unix_socket.connect(path);
+    clear_nonblock(fd);
+    return fd;
+}
+
+fn send_line(fd: Fd, line: []const u8) !void {
+    if (!write_all_socket(fd, line) or !write_all_socket(fd, "\n")) return error.WriteFailed;
+}
+
+fn recv_line(gpa: Allocator, fd: Fd) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var byte: [1]u8 = undefined;
+    while (true) {
+        const n = c.read(fd, &byte, 1);
+        if (n < 0) {
+            if (errno_now() == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (n == 0) return error.UnexpectedEof;
+        if (byte[0] == '\n') break;
+        try out.append(gpa, byte[0]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn recv_line_buffered(gpa: Allocator, fd: Fd, pending: *std.ArrayList(u8)) ![]u8 {
+    var chunk: [IO_CHUNK_BYTES]u8 = undefined;
+    while (true) {
+        if (std.mem.indexOfScalar(u8, pending.items, '\n')) |nl| {
+            const line = try gpa.dupe(u8, pending.items[0..nl]);
+            const rest = pending.items.len - (nl + 1);
+            @memmove(pending.items[0..rest], pending.items[nl + 1 ..]);
+            pending.items.len = rest;
+            return line;
+        }
+        const n = c.read(fd, &chunk, chunk.len);
+        if (n < 0) {
+            if (errno_now() == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (n == 0) return error.UnexpectedEof;
+        try pending.appendSlice(gpa, chunk[0..@intCast(n)]);
+    }
+}
+
+// no reference test: rg -l agy_mcp at a0301b53d returned no files
+test "backend_mcp: protocol table, server/discover, and exact codemode bytes" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var ctx: TestRunnerCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .active_call_id = "call-42",
+    };
+    defer ctx.deinit();
+
+    var server: McpServer = .{};
+    try server.start(gpa, io, .{
+        .codemode_description = AgentTool.DESCRIPTION,
+        .codemode_schema = AgentTool.SCHEMA,
+        .ctx = &ctx,
+        .current_call_id = TestRunnerCtx.current_call_id_cb,
+        .run_codemode = TestRunnerCtx.run_codemode_cb,
+        .on_result = TestRunnerCtx.on_result_cb,
+    });
+    defer server.deinit();
+
+    // Verify 0700 socket folder exists.
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_z = try std.mem.printSentinel(&dir_buf, "{s}", .{server.sock_dir()}, 0);
+    try std.testing.expect(private_store.own_closed_folder(dir_z));
+
+    const sock_dir_copy = try gpa.dupe(u8, server.sock_dir());
+    defer gpa.free(sock_dir_copy);
+
+    const client_fd = try connect_blocking(server.socket_path());
+    defer fd_module.close(client_fd);
+
+    // 1. server/discover before initialize -> -32601 "Method not found"
+    try send_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}");
+    {
+        const resp = try recv_line(gpa, client_fd);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32601), err_obj.get("code").?.integer);
+        try std.testing.expectEqualStrings("Method not found", err_obj.get("message").?.string);
+    }
+
+    // 2. initialize echoing client protocolVersion
+    try send_line(
+        client_fd,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"," ++
+            "\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+    );
+    {
+        const resp = try recv_line(gpa, client_fd);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        const info = res.get("serverInfo").?.object;
+        try std.testing.expectEqualStrings("2024-11-05", res.get("protocolVersion").?.string);
+        try std.testing.expectEqualStrings("ymir", info.get("name").?.string);
+    }
+
+    // 3. initialize without protocolVersion defaults to 2025-06-18
+    try send_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":\"init-def\",\"method\":\"initialize\"}");
+    {
+        const resp = try recv_line(gpa, client_fd);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("init-def", parsed.value.object.get("id").?.string);
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expectEqualStrings("2025-06-18", res.get("protocolVersion").?.string);
+    }
+
+    // 4. notification and invalid JSON produce no answer; follow with ping -> {}
+    try send_line(client_fd, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    try send_line(client_fd, "this is not json");
+    try send_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}");
+    {
+        const resp = try recv_line(gpa, client_fd);
+        defer gpa.free(resp);
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}", resp);
+    }
+
+    // 5. tools/list exposes ONLY codemode with exact runner description and schema bytes
+    try send_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}");
+    {
+        const resp = try recv_line(gpa, client_fd);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        const tools_arr = parsed.value.object.get("result").?.object.get("tools").?.array;
+        try std.testing.expectEqual(@as(usize, 1), tools_arr.items.len);
+        const tool_obj = tools_arr.items[0].object;
+        try std.testing.expectEqualStrings("codemode", tool_obj.get("name").?.string);
+        const got_desc = tool_obj.get("description").?.string;
+        try std.testing.expectEqualStrings(AgentTool.DESCRIPTION, got_desc);
+        // Raw schema bytes match AgentTool.SCHEMA verbatim in the wire JSON.
+        try std.testing.expect(std.mem.indexOf(u8, resp, AgentTool.SCHEMA) != null);
+    }
+
+    // 6. tools/call unknown tool -> -32602 "unknown tool: <name>"
+    try send_line(
+        client_fd,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"bash\",\"arguments\":{}}}",
+    );
+    {
+        const resp = try recv_line(gpa, client_fd);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32602), err_obj.get("code").?.integer);
+        try std.testing.expectEqualStrings("unknown tool: bash", err_obj.get("message").?.string);
+    }
+
+    // 7. tools/call codemode -> passes args unchanged, current_call_id, and fires on_result
+    try send_line(
+        client_fd,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"return 1\"}}}",
+    );
+    {
+        const resp = try recv_line(gpa, client_fd);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expect(!res.get("isError").?.bool);
+        const item = res.get("content").?.array.items[0].object;
+        try std.testing.expectEqualStrings("text", item.get("type").?.string);
+        try std.testing.expectEqualStrings(
+            "ran:{\"code\":\"return 1\"}",
+            item.get("text").?.string,
+        );
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), ctx.seen_parent_ids.items.len);
+    try std.testing.expectEqualStrings("call-42", ctx.seen_parent_ids.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), ctx.recorded_results.items.len);
+    try std.testing.expectEqualStrings("call-42", ctx.recorded_results.items[0].call_id);
+    try std.testing.expectEqualStrings(
+        "ran:{\"code\":\"return 1\"}",
+        ctx.recorded_results.items[0].text,
+    );
+    try std.testing.expect(!ctx.recorded_results.items[0].is_error);
+
+    // Closing removes the 0700 socket folder.
+    server.close();
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, sock_dir_copy, .{}),
+    );
+}
+
+// no reference test: rg -l agy_mcp at a0301b53d returned no files
+test "backend_mcp: two clients serialize calls in arrival order" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var ctx: TestRunnerCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .delay_ms = 80,
+    };
+    defer ctx.deinit();
+
+    var server: McpServer = .{};
+    try server.start(gpa, io, .{
+        .ctx = &ctx,
+        .run_codemode = TestRunnerCtx.run_codemode_cb,
+    });
+    defer server.deinit();
+
+    const fd1 = try connect_blocking(server.socket_path());
+    defer fd_module.close(fd1);
+    const fd2 = try connect_blocking(server.socket_path());
+    defer fd_module.close(fd2);
+
+    try send_line(
+        fd1,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"first\"}}}",
+    );
+    // Give client 1 time to enter run_codemode before client 2 arrives.
+    try io.sleep(std.Io.Duration.fromMilliseconds(25), .awake);
+    try send_line(
+        fd2,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"second\"}}}",
+    );
+
+    const r1 = try recv_line(gpa, fd1);
+    defer gpa.free(r1);
+    const r2 = try recv_line(gpa, fd2);
+    defer gpa.free(r2);
+
+    try std.testing.expectEqual(@as(u32, 1), ctx.max_concurrent.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), ctx.seen_args.items.len);
+    try std.testing.expectEqualStrings("{\"code\":\"first\"}", ctx.seen_args.items[0]);
+    try std.testing.expectEqualStrings("{\"code\":\"second\"}", ctx.seen_args.items[1]);
+}
+
+// no reference test: rg -l agy_mcp at a0301b53d returned no files
+test "backend_mcp: 1 MiB result round-trip" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const payload_len: usize = 1 << 20;
+    var ctx: TestRunnerCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .return_payload_bytes = payload_len,
+    };
+    defer ctx.deinit();
+
+    var server: McpServer = .{};
+    try server.start(gpa, io, .{
+        .ctx = &ctx,
+        .run_codemode = TestRunnerCtx.run_codemode_cb,
+    });
+    defer server.deinit();
+
+    const fd = try connect_blocking(server.socket_path());
+    defer fd_module.close(fd);
+
+    try send_line(
+        fd,
+        "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"big\"}}}",
+    );
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(gpa);
+    const resp = try recv_line_buffered(gpa, fd, &pending);
+    defer gpa.free(resp);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+    defer parsed.deinit();
+    const res = parsed.value.object.get("result").?.object;
+    const text = res.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expectEqual(payload_len, text.len);
+    try std.testing.expectEqual(@as(u8, 'M'), text[0]);
+    try std.testing.expectEqual(@as(u8, 'M'), text[payload_len - 1]);
+}
+
+// no reference test: rg -l agy_mcp at a0301b53d returned no files
+test "backend_mcp: abort still returns isError true" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var ctx: TestRunnerCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .delay_ms = 500,
+    };
+    defer ctx.deinit();
+
+    var server: McpServer = .{};
+    try server.start(gpa, io, .{
+        .ctx = &ctx,
+        .run_codemode = TestRunnerCtx.run_codemode_cb,
+    });
+    defer server.deinit();
+
+    const fd = try connect_blocking(server.socket_path());
+    defer fd_module.close(fd);
+
+    // Mid-call abort
+    try send_line(
+        fd,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"slow\"}}}",
+    );
+    try io.sleep(std.Io.Duration.fromMilliseconds(25), .awake);
+    server.set_abort(true);
+
+    const resp1 = try recv_line(gpa, fd);
+    defer gpa.free(resp1);
+    const parsed1 = try std.json.parseFromSlice(std.json.Value, gpa, resp1, .{});
+    defer parsed1.deinit();
+    try std.testing.expect(parsed1.value.object.get("result").?.object.get("isError").?.bool);
+
+    // Pre-set abort before call starts
+    try send_line(
+        fd,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"after\"}}}",
+    );
+    const resp2 = try recv_line(gpa, fd);
+    defer gpa.free(resp2);
+    const parsed2 = try std.json.parseFromSlice(std.json.Value, gpa, resp2, .{});
+    defer parsed2.deinit();
+    try std.testing.expect(parsed2.value.object.get("result").?.object.get("isError").?.bool);
+}
+
+// no reference test: rg -l agy_mcp at a0301b53d returned no files
+test "backend_mcp: call_filters refuse inline_python and append lua_hint on syntax error" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Direct detector checks (positive and negative cases).
+    try std.testing.expect(is_inline_python("tools.bash{command=\"python -c 'print(1)'\"}"));
+    try std.testing.expect(is_inline_python("tools.bash{command=\"python3.11 -c'x'\"}"));
+    const heredoc_sample = "tools.bash{command=\"python3 - <<EOF\\nprint(1)\\nEOF\"}";
+    try std.testing.expect(is_inline_python(heredoc_sample));
+    try std.testing.expect(is_inline_python("tools.bash{command=\"python <<EOF\"}"));
+    try std.testing.expect(is_inline_python("python3 -"));
+    try std.testing.expect(!is_inline_python("tools.bash{command=\"python3 tests/run.py\"}"));
+    try std.testing.expect(!is_inline_python("tools.bash{command=\"python -m pytest\"}"));
+    try std.testing.expect(!is_inline_python("local python_ver = 3"));
+
+    var ctx: TestRunnerCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .active_call_id = "agy-call-1",
+        .return_syntax_error = true,
+    };
+    defer ctx.deinit();
+
+    var server: McpServer = .{};
+    try server.start(gpa, io, .{
+        .call_filters = &.{ .inline_python, .lua_hint },
+        .ctx = &ctx,
+        .current_call_id = TestRunnerCtx.current_call_id_cb,
+        .run_codemode = TestRunnerCtx.run_codemode_cb,
+        .on_result = TestRunnerCtx.on_result_cb,
+    });
+    defer server.deinit();
+
+    // inline_python refuses before calling codemode.
+    const py_reply = (try server.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\"," ++
+            "\"arguments\":{\"code\":\"tools.bash{command='python3 -c 1'}\"}}}",
+    )).?;
+    defer gpa.free(py_reply);
+    try std.testing.expectEqual(@as(u32, 0), ctx.call_count.load(.acquire));
+    const py_parsed = try std.json.parseFromSlice(std.json.Value, gpa, py_reply, .{});
+    defer py_parsed.deinit();
+    const py_res = py_parsed.value.object.get("result").?.object;
+    try std.testing.expect(py_res.get("isError").?.bool);
+    try std.testing.expectEqualStrings(
+        AGY_INLINE_PYTHON,
+        py_res.get("content").?.array.items[0].object.get("text").?.string,
+    );
+
+    // lua_hint appends AGY_LUA_HINT on "syntax error: no code ran" and delivers it to on_result.
+    const syn_reply = (try server.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"import os\"}}}",
+    )).?;
+    defer gpa.free(syn_reply);
+    try std.testing.expectEqual(@as(u32, 1), ctx.call_count.load(.acquire));
+    const syn_parsed = try std.json.parseFromSlice(std.json.Value, gpa, syn_reply, .{});
+    defer syn_parsed.deinit();
+    const syn_res = syn_parsed.value.object.get("result").?.object;
+    const syn_text = syn_res.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expect(std.mem.endsWith(u8, syn_text, AGY_LUA_HINT));
+    try std.testing.expectEqual(@as(usize, 2), ctx.recorded_results.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, ctx.recorded_results.items[1].text, AGY_LUA_HINT));
+}
+
+// no reference test: rg -l agy_mcp at a0301b53d returned no files
+test "backend_mcp: end-to-end --mcp-stdio relay, exit codes, and no-op call overhead" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const runner_exe = try paths.real_path(gpa, io, test_options.runner_exe);
+    defer gpa.free(runner_exe);
+
+    // Exit 2 on usage error (missing socket arg).
+    {
+        const res = try std.process.run(gpa, io, .{
+            .argv = &.{ runner_exe, "--mcp-stdio" },
+        });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, res.term);
+    }
+
+    // Exit 1 on cannot connect to missing socket.
+    {
+        const res = try std.process.run(gpa, io, .{
+            .argv = &.{ runner_exe, "--mcp-stdio", "/tmp/ymir-nonexistent-mcp-socket.sock" },
+        });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, res.term);
+    }
+
+    // Start live MCP server and drive real `ymir-server --mcp-stdio <socket>` end-to-end.
+    var ctx: TestRunnerCtx = .{
+        .gpa = gpa,
+        .io = io,
+    };
+    defer ctx.deinit();
+
+    var server: McpServer = .{};
+    try server.start(gpa, io, .{
+        .ctx = &ctx,
+        .run_codemode = TestRunnerCtx.run_codemode_cb,
+    });
+    defer server.deinit();
+
+    // Test connecting via direct socket path AND measure no-op call overhead over 50 calls.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ runner_exe, "--mcp-stdio", server.socket_path() },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    const stdin_fd = child.stdin.?.handle;
+    const stdout_fd = child.stdout.?.handle;
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(gpa);
+
+    // Protocol handshake over relay: server/discover -> initialize -> tools/list.
+    try std.testing.expect(write_all_fd(
+        stdin_fd,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}\n",
+    ));
+    {
+        const line = try recv_line_buffered(gpa, stdout_fd, &pending);
+        defer gpa.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, line, "-32601") != null);
+    }
+
+    try std.testing.expect(write_all_fd(
+        stdin_fd,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"," ++
+            "\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
+    ));
+    {
+        const line = try recv_line_buffered(gpa, stdout_fd, &pending);
+        defer gpa.free(line);
+        const has_ver = std.mem.indexOf(u8, line, "\"protocolVersion\":\"2025-06-18\"");
+        try std.testing.expect(has_ver != null);
+    }
+
+    try std.testing.expect(write_all_fd(
+        stdin_fd,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n",
+    ));
+    {
+        const line = try recv_line_buffered(gpa, stdout_fd, &pending);
+        defer gpa.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, line, "\"name\":\"codemode\"") != null);
+    }
+
+    // Measure 50 sequential no-op tools/call round trips through the live stdio relay.
+    const iterations: usize = 50;
+    const t0 = std.Io.Clock.awake.now(io);
+    for (0..iterations) |idx| {
+        var req_buf: [256]u8 = undefined;
+        const req = try std.fmt.bufPrint(
+            &req_buf,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\"," ++
+                "\"params\":{{\"name\":\"codemode\"," ++
+                "\"arguments\":{{\"code\":\"return 0\"}}}}}}\n",
+            .{100 + idx},
+        );
+        try std.testing.expect(write_all_fd(stdin_fd, req));
+        const resp = try recv_line_buffered(gpa, stdout_fd, &pending);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"isError\":false") != null);
+    }
+    const dur_ns = t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+    const elapsed_ns: u64 = @intCast(@max(0, dur_ns));
+    const mean_us = elapsed_ns / iterations / 1000;
+    std.debug.print(
+        "backend_mcp relay overhead: {d} calls in {d}.{d:0>3} ms ({d}.{d:0>3} ms/call)\n",
+        .{
+            iterations,
+            elapsed_ns / std.time.ns_per_ms,
+            (elapsed_ns % std.time.ns_per_ms) / 1000,
+            mean_us / 1000,
+            mean_us % 1000,
+        },
+    );
+    // Section 4 budget: <= 10 ms per call overhead above codemode's own time.
+    try std.testing.expect(mean_us < 10_000);
+
+    // Close stdin -> relay exits cleanly with code 0.
+    child.stdin.?.close(io);
+    child.stdin = null;
+    const term = try child.wait(io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+
+    // Also verify connecting by socket directory (`<sock_dir>`) works end-to-end.
+    var child_dir = try std.process.spawn(io, .{
+        .argv = &.{ runner_exe, "--mcp-stdio", server.sock_dir() },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child_dir.kill(io);
+    try std.testing.expect(write_all_fd(
+        child_dir.stdin.?.handle,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+    ));
+    child_dir.stdin.?.close(io);
+    child_dir.stdin = null;
+    var pending2: std.ArrayList(u8) = .empty;
+    defer pending2.deinit(gpa);
+    const ping_resp = try recv_line_buffered(gpa, child_dir.stdout.?.handle, &pending2);
+    defer gpa.free(ping_resp);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", ping_resp);
+    const term2 = try child_dir.wait(io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term2);
+}

@@ -1,0 +1,2511 @@
+//! Layer 4 (session engine): wire-agnostic turn state machine, warm start, held prompt and steer
+//! queues, codemode-only permission enforcement, run-time tool conformance checks, 2 s cancel
+//! timeout, crash recovery with steer warnings, resume/handoff restart, usage/context accounting,
+//! L2 tool result preference, Ymir conversation record (4,000-byte result clip), rules block
+//! placement, and normalized session API events.
+//!
+//! Layer 4 knows no product directly: product differences enter only through `Descriptor` (L0)
+//! and the `WireAdapter` vtable (L3). All execution stays single-threaded on the runner's event
+//! loop.
+
+const Session = @This();
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const descriptor = @import("descriptor.zig");
+const Descriptor = descriptor.Descriptor;
+const wire = @import("wire.zig");
+const StreamJsonAdapter = @import("wire_stream_json.zig");
+const AcpAdapter = @import("wire_acp.zig");
+
+/// Maximum time to wait for `turn_end` after sending `cancel`
+/// before stopping the child (spec 3.5 rule 5).
+pub const CANCEL_TIMEOUT_MS: u64 = 2_000;
+/// Maximum bytes kept per tool result in Ymir's conversation record (spec 3.5 rule 10).
+pub const RECORD_RESULT_MAX_BYTES: usize = 4_000;
+/// Prompt text treated as a direct quota query (no rules block or handoff prepended).
+pub const USAGE_PROMPT = "/usage";
+
+/// Closed set of session engine states (spec 3.5).
+pub const State = enum {
+    idle,
+    starting,
+    ready,
+    in_turn,
+    cancelling,
+    folding,
+    dead,
+};
+
+pub const MessageRole = enum {
+    user,
+    assistant,
+};
+
+pub const DeltaKind = enum {
+    text,
+    thinking,
+};
+
+pub const NoticeLevel = enum {
+    info,
+    warning,
+    @"error",
+};
+
+pub const CompactionReason = enum {
+    threshold,
+    manual,
+};
+
+pub const Stats = struct {
+    /// Descriptor id (`claude-code`, `antigravity`).
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    input: u64 = 0,
+    output: u64 = 0,
+    cache_read: u64 = 0,
+    cache_write: u64 = 0,
+    thought: u64 = 0,
+    cost: f64 = 0,
+    context_used: u64 = 0,
+    context_size: u64 = 0,
+};
+
+pub const SessionStateView = struct {
+    state: State,
+    provider: []const u8,
+    model: []const u8,
+    session_id: []const u8,
+    streaming: bool,
+    context_used: u64,
+    context_size: u64,
+};
+
+pub const SessionEvent = union(enum) {
+    agent_start,
+    message_start: struct {
+        role: MessageRole,
+        text: []const u8 = "",
+    },
+    message_delta: struct {
+        kind: DeltaKind,
+        delta: []const u8,
+    },
+    message_end: struct {
+        role: MessageRole,
+        text: []const u8,
+        thinking: []const u8 = "",
+        stop: wire.TurnStop = .end_turn,
+        error_message: []const u8 = "",
+    },
+    tool_execution_start: struct {
+        call_id: []const u8,
+        name: []const u8,
+        args: []const u8,
+    },
+    tool_execution_end: struct {
+        call_id: []const u8,
+        name: []const u8,
+        text: []const u8,
+        is_error: bool,
+    },
+    agent_end,
+    agent_settled: struct {
+        aborted: bool,
+    },
+    compaction_start: struct {
+        reason: CompactionReason,
+    },
+    compaction_end: struct {
+        reason: CompactionReason,
+        summary: []const u8 = "",
+        tokens_before: u64 = 0,
+        tokens_after: u64 = 0,
+        aborted: bool = false,
+        error_message: []const u8 = "",
+    },
+    stats_updated: Stats,
+    notice: struct {
+        level: NoticeLevel,
+        text: []const u8,
+    },
+    auth_required: wire.AuthRequiredEvent,
+    limit: wire.LimitEvent,
+};
+
+/// Owned copy of one `SessionEvent` queued for the caller to inspect or forward over the wire.
+pub const OwnedEvent = struct {
+    arena: std.heap.ArenaAllocator,
+    event: SessionEvent,
+
+    pub fn deinit(self: *OwnedEvent) void {
+        self.arena.deinit();
+    }
+};
+
+/// Vtable wrapping any layer 3 wire adapter (`StreamJsonAdapter`, `AcpAdapter`, or a test fake).
+pub const WireAdapter = struct {
+    ctx: *anyopaque,
+    encode_fn: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        cmd: wire.Command,
+    ) Allocator.Error!wire.Output,
+    decode_fn: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        line: []const u8,
+    ) Allocator.Error!wire.Output,
+    stderr_line_fn: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        text: []const u8,
+    ) Allocator.Error![]const wire.Event,
+
+    pub fn encode(
+        self: WireAdapter,
+        arena: Allocator,
+        cmd: wire.Command,
+    ) Allocator.Error!wire.Output {
+        return self.encode_fn(self.ctx, arena, cmd);
+    }
+
+    pub fn decode(
+        self: WireAdapter,
+        arena: Allocator,
+        line: []const u8,
+    ) Allocator.Error!wire.Output {
+        return self.decode_fn(self.ctx, arena, line);
+    }
+
+    pub fn stderr_line(
+        self: WireAdapter,
+        arena: Allocator,
+        text: []const u8,
+    ) Allocator.Error![]const wire.Event {
+        return self.stderr_line_fn(self.ctx, arena, text);
+    }
+
+    pub fn from_stream_json(adapter: *StreamJsonAdapter) WireAdapter {
+        const Wrap = struct {
+            fn enc(
+                ctx: *anyopaque,
+                arena: Allocator,
+                cmd: wire.Command,
+            ) Allocator.Error!wire.Output {
+                const a: *StreamJsonAdapter = @ptrCast(@alignCast(ctx));
+                return a.encode(arena, cmd);
+            }
+            fn dec(
+                ctx: *anyopaque,
+                arena: Allocator,
+                line: []const u8,
+            ) Allocator.Error!wire.Output {
+                const a: *StreamJsonAdapter = @ptrCast(@alignCast(ctx));
+                return a.decode(arena, line);
+            }
+            fn err_line(
+                ctx: *anyopaque,
+                arena: Allocator,
+                text: []const u8,
+            ) Allocator.Error![]const wire.Event {
+                const a: *StreamJsonAdapter = @ptrCast(@alignCast(ctx));
+                return a.stderr_line(arena, text);
+            }
+        };
+        return .{
+            .ctx = adapter,
+            .encode_fn = Wrap.enc,
+            .decode_fn = Wrap.dec,
+            .stderr_line_fn = Wrap.err_line,
+        };
+    }
+
+    pub fn from_acp(adapter: *AcpAdapter) WireAdapter {
+        const Wrap = struct {
+            fn enc(
+                ctx: *anyopaque,
+                arena: Allocator,
+                cmd: wire.Command,
+            ) Allocator.Error!wire.Output {
+                const a: *AcpAdapter = @ptrCast(@alignCast(ctx));
+                return a.encode(arena, cmd);
+            }
+            fn dec(
+                ctx: *anyopaque,
+                arena: Allocator,
+                line: []const u8,
+            ) Allocator.Error!wire.Output {
+                const a: *AcpAdapter = @ptrCast(@alignCast(ctx));
+                return a.decode(arena, line);
+            }
+            fn err_line(
+                ctx: *anyopaque,
+                arena: Allocator,
+                text: []const u8,
+            ) Allocator.Error![]const wire.Event {
+                const a: *AcpAdapter = @ptrCast(@alignCast(ctx));
+                return a.stderr_line(arena, text);
+            }
+        };
+        return .{
+            .ctx = adapter,
+            .encode_fn = Wrap.enc,
+            .decode_fn = Wrap.dec,
+            .stderr_line_fn = Wrap.err_line,
+        };
+    }
+};
+
+/// Parameters passed to `ChildOps.start_fn` when spawning or restarting a backend child.
+pub const ChildStartOptions = struct {
+    @"resume": []const u8 = "",
+    model: []const u8 = "",
+    effort: []const u8 = "",
+    fresh_session: bool = false,
+};
+
+pub const ChildStartResult = union(enum) {
+    ok,
+    failed: []const u8,
+};
+
+/// Vtable wrapping a layer 1 child process (or a deterministic fake child in tests).
+pub const ChildOps = struct {
+    ctx: *anyopaque,
+    start_fn: *const fn (ctx: *anyopaque, opts: ChildStartOptions) ChildStartResult,
+    write_line_fn: *const fn (ctx: *anyopaque, line: []const u8) bool,
+    stop_fn: *const fn (ctx: *anyopaque) void,
+    arm_cancel_timer_fn: ?*const fn (ctx: *anyopaque, ms: u64) void = null,
+    cancel_timer_fn: ?*const fn (ctx: *anyopaque) void = null,
+
+    pub fn start(self: ChildOps, opts: ChildStartOptions) ChildStartResult {
+        return self.start_fn(self.ctx, opts);
+    }
+
+    pub fn write_line(self: ChildOps, line: []const u8) bool {
+        return self.write_line_fn(self.ctx, line);
+    }
+
+    pub fn stop(self: ChildOps) void {
+        self.stop_fn(self.ctx);
+    }
+
+    pub fn arm_cancel_timer(self: ChildOps, ms: u64) void {
+        if (self.arm_cancel_timer_fn) |f| f(self.ctx, ms);
+    }
+
+    pub fn disarm_cancel_timer(self: ChildOps) void {
+        if (self.cancel_timer_fn) |f| f(self.ctx);
+    }
+};
+
+pub const Config = struct {
+    cwd: []const u8 = "",
+    model: []const u8 = "",
+    level: []const u8 = "",
+    rules_block: []const u8 = "",
+    client_name: []const u8 = "ymir",
+    client_version: []const u8 = "0.1.0",
+};
+
+const OwnedBlock = union(enum) {
+    text: []u8,
+    image: struct {
+        media_type: []u8,
+        data: []u8,
+    },
+
+    fn deinit(self: *OwnedBlock, gpa: Allocator) void {
+        switch (self.*) {
+            .text => |t| gpa.free(t),
+            .image => |img| {
+                gpa.free(img.media_type);
+                gpa.free(img.data);
+            },
+        }
+    }
+};
+
+const OwnedPrompt = struct {
+    id: []u8,
+    blocks: []OwnedBlock,
+
+    fn clone(
+        gpa: Allocator,
+        id: []const u8,
+        blocks: []const wire.Block,
+    ) Allocator.Error!OwnedPrompt {
+        const id_copy = try gpa.dupe(u8, id);
+        errdefer gpa.free(id_copy);
+        const owned_blocks = try gpa.alloc(OwnedBlock, blocks.len);
+        var built: usize = 0;
+        errdefer {
+            for (owned_blocks[0..built]) |*b| b.deinit(gpa);
+            gpa.free(owned_blocks);
+        }
+        for (blocks, 0..) |blk, i| {
+            owned_blocks[i] = switch (blk) {
+                .text => |t| .{ .text = try gpa.dupe(u8, t) },
+                .image => |img| blk_img: {
+                    const mt = try gpa.dupe(u8, img.media_type);
+                    errdefer gpa.free(mt);
+                    const dt = try gpa.dupe(u8, img.data);
+                    break :blk_img .{ .image = .{ .media_type = mt, .data = dt } };
+                },
+            };
+            built += 1;
+        }
+        return .{ .id = id_copy, .blocks = owned_blocks };
+    }
+
+    fn plain_text(self: *const OwnedPrompt, arena: Allocator) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        for (self.blocks) |blk| {
+            switch (blk) {
+                .text => |t| {
+                    if (out.items.len > 0 and t.len > 0) try out.append(arena, '\n');
+                    try out.appendSlice(arena, t);
+                },
+                .image => {},
+            }
+        }
+        return out.items;
+    }
+
+    fn is_usage_only(self: *const OwnedPrompt) bool {
+        if (self.blocks.len != 1) return false;
+        return switch (self.blocks[0]) {
+            .text => |t| std.mem.eql(u8, t, USAGE_PROMPT),
+            .image => false,
+        };
+    }
+
+    fn deinit(self: *OwnedPrompt, gpa: Allocator) void {
+        gpa.free(self.id);
+        for (self.blocks) |*b| b.deinit(gpa);
+        gpa.free(self.blocks);
+    }
+};
+
+const McpResult = struct {
+    text: []u8,
+    is_error: bool,
+};
+
+gpa: Allocator,
+desc: *const Descriptor,
+adapter: WireAdapter,
+child: ChildOps,
+state: State = .idle,
+cwd: []u8,
+model: []u8,
+level: []u8,
+rules_block: []u8,
+client_name: []u8,
+client_version: []u8,
+session_id: []u8 = &.{},
+child_alive: bool = false,
+start_attempts: u32 = 0,
+last_start_error: []u8 = &.{},
+restart_pending: bool = false,
+fresh_next_start: bool = false,
+pending_handoff: []u8 = &.{},
+held_prompt: ?OwnedPrompt = null,
+/// On `stream_json`: steers already written to stdin waiting for `result`.
+/// On `acp`: steers queued in Ymir to be sent as one prompt after `turn_end`.
+steer_queue: std.ArrayList(OwnedPrompt) = .empty,
+/// Tool names already warned about in rule 3 (at most one warning per tool name per session).
+warned_tools: std.StringHashMapUnmanaged(void) = .empty,
+/// Tool names reported by the most recent `tools_seen` event (checked at `ready`).
+pending_tools_seen: std.ArrayList([]u8) = .empty,
+/// Counter of disallowed ACP tool starts (rule 4: second one stops the child).
+acp_disallowed_tool_count: u32 = 0,
+/// Active assistant message buffer.
+message_open: bool = false,
+assistant_text: std.ArrayList(u8) = .empty,
+assistant_thinking: std.ArrayList(u8) = .empty,
+/// Open product tool calls (`call_id -> name`).
+open_tools: std.StringHashMapUnmanaged([]u8) = .empty,
+active_codemode_id: []u8 = &.{},
+/// L2 MCP server results (`call_id -> McpResult`), preferred over product `tool_end` (rule 9).
+mcp_results: std.StringHashMapUnmanaged(McpResult) = .empty,
+/// Ymir's own conversation record since the last fold (rule 10).
+record: std.ArrayList([]u8) = .empty,
+/// Cumulative stats and context meter (rule 8).
+stats: Stats = .{},
+/// Outbound session API events (rule 12).
+events: std.ArrayList(OwnedEvent) = .empty,
+
+pub fn init(
+    gpa: Allocator,
+    desc: *const Descriptor,
+    adapter: WireAdapter,
+    child: ChildOps,
+    config: Config,
+) Allocator.Error!Session {
+    const cwd = try gpa.dupe(u8, config.cwd);
+    errdefer gpa.free(cwd);
+    const model = try gpa.dupe(u8, config.model);
+    errdefer gpa.free(model);
+    const level = try gpa.dupe(u8, config.level);
+    errdefer gpa.free(level);
+    const rules_block = try gpa.dupe(u8, config.rules_block);
+    errdefer gpa.free(rules_block);
+    const client_name = try gpa.dupe(u8, config.client_name);
+    errdefer gpa.free(client_name);
+    const client_version = try gpa.dupe(u8, config.client_version);
+    errdefer gpa.free(client_version);
+
+    return .{
+        .gpa = gpa,
+        .desc = desc,
+        .adapter = adapter,
+        .child = child,
+        .cwd = cwd,
+        .model = model,
+        .level = level,
+        .rules_block = rules_block,
+        .client_name = client_name,
+        .client_version = client_version,
+        .stats = .{
+            .provider = desc.id,
+            .model = model,
+            .context_size = desc.window_default,
+        },
+    };
+}
+
+pub fn deinit(self: *Session) void {
+    self.gpa.free(self.cwd);
+    self.gpa.free(self.model);
+    self.gpa.free(self.level);
+    self.gpa.free(self.rules_block);
+    self.gpa.free(self.client_name);
+    self.gpa.free(self.client_version);
+    free_slice(self.gpa, &self.session_id);
+    free_slice(self.gpa, &self.last_start_error);
+    free_slice(self.gpa, &self.pending_handoff);
+    free_slice(self.gpa, &self.active_codemode_id);
+    if (self.held_prompt) |*hp| hp.deinit(self.gpa);
+    for (self.steer_queue.items) |*s| s.deinit(self.gpa);
+    self.steer_queue.deinit(self.gpa);
+    var wit = self.warned_tools.keyIterator();
+    while (wit.next()) |k| self.gpa.free(k.*);
+    self.warned_tools.deinit(self.gpa);
+    for (self.pending_tools_seen.items) |t| self.gpa.free(t);
+    self.pending_tools_seen.deinit(self.gpa);
+    self.assistant_text.deinit(self.gpa);
+    self.assistant_thinking.deinit(self.gpa);
+    var tit = self.open_tools.iterator();
+    while (tit.next()) |kv| {
+        self.gpa.free(kv.key_ptr.*);
+        self.gpa.free(kv.value_ptr.*);
+    }
+    self.open_tools.deinit(self.gpa);
+    var mit = self.mcp_results.iterator();
+    while (mit.next()) |kv| {
+        self.gpa.free(kv.key_ptr.*);
+        self.gpa.free(kv.value_ptr.text);
+    }
+    self.mcp_results.deinit(self.gpa);
+    for (self.record.items) |entry| self.gpa.free(entry);
+    self.record.deinit(self.gpa);
+    for (self.events.items) |*ev| ev.deinit();
+    self.events.deinit(self.gpa);
+    self.* = undefined;
+}
+
+/// Builds the system prompt text according to `rules_place` (spec 3.5 rule 11).
+/// `rules_place == .system` appends `rules_block` to the end of `base_system`;
+/// `rules_place == .every_prompt` leaves `base_system` unchanged (rules ride on each user prompt).
+pub fn build_system_text(
+    arena: Allocator,
+    base_system: []const u8,
+    rules_block: []const u8,
+    rules_place: descriptor.RulesPlace,
+) Allocator.Error![]u8 {
+    return switch (rules_place) {
+        .system => blk: {
+            if (rules_block.len == 0) break :blk arena.dupe(u8, base_system);
+            if (base_system.len == 0) break :blk arena.dupe(u8, rules_block);
+            break :blk std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ base_system, rules_block });
+        },
+        .every_prompt => arena.dupe(u8, base_system),
+    };
+}
+
+/// Clips `text` to at most `max_bytes` keeping equal head and tail segments (spec 3.5 rule 10).
+pub fn clip_result_text(arena: Allocator, text: []const u8, max_bytes: usize) Allocator.Error![]u8 {
+    if (text.len <= max_bytes) return arena.dupe(u8, text);
+    const half = max_bytes / 2;
+    const cut = text.len - max_bytes;
+    return std.fmt.allocPrint(
+        arena,
+        "{s}\n[... {d} bytes cut ...]\n{s}",
+        .{ text[0..half], cut, text[text.len - half ..] },
+    );
+}
+
+/// Warm-starts the backend child when the session opens (spec 3.5 rule 1).
+pub fn open(self: *Session) Allocator.Error!void {
+    if (self.state != .idle) return;
+    try self.start_child(false);
+}
+
+/// Returns the current session view with descriptor `id` as provider (spec 3.5 rule 12).
+pub fn get_state(self: *const Session) SessionStateView {
+    return .{
+        .state = self.state,
+        .provider = self.desc.id,
+        .model = self.model,
+        .session_id = self.session_id,
+        .streaming = self.state == .in_turn or self.state == .cancelling,
+        .context_used = self.stats.context_used,
+        .context_size = self.stats.context_size,
+    };
+}
+
+/// Returns the active codemode call id for layer 2's `current_call_id` callback.
+pub fn active_codemode_call_id(self: *const Session) []const u8 {
+    return self.active_codemode_id;
+}
+
+/// Records the exact result text from layer 2's codemode MCP server (`on_result`, rule 9).
+pub fn on_mcp_result(
+    self: *Session,
+    call_id: []const u8,
+    text: []const u8,
+    is_error: bool,
+) Allocator.Error!void {
+    if (call_id.len == 0) return;
+    if (self.mcp_results.fetchRemove(call_id)) |old| {
+        self.gpa.free(old.key);
+        self.gpa.free(old.value.text);
+    }
+    const key = try self.gpa.dupe(u8, call_id);
+    errdefer self.gpa.free(key);
+    const val = try self.gpa.dupe(u8, text);
+    errdefer self.gpa.free(val);
+    try self.mcp_results.put(self.gpa, key, .{ .text = val, .is_error = is_error });
+}
+
+/// Returns Ymir's conversation record entries since the last fold (rule 10).
+pub fn record_entries(self: *const Session) []const []u8 {
+    return self.record.items;
+}
+
+/// Clears Ymir's conversation record after a fold completes.
+pub fn clear_record(self: *Session) void {
+    for (self.record.items) |entry| self.gpa.free(entry);
+    self.record.clearRetainingCapacity();
+}
+
+/// Sets the handoff text to be injected once before the next prompt (skipped for `/usage`).
+pub fn set_pending_handoff(self: *Session, handoff: []const u8) Allocator.Error!void {
+    try set_owned(self.gpa, &self.pending_handoff, handoff);
+}
+
+/// Returns the number of steers currently tracked in the queue.
+pub fn steer_queue_len(self: *const Session) usize {
+    return self.steer_queue.items.len;
+}
+
+/// Emits a session event to the outbound queue. Exposed for L5 (`fold.zig`).
+pub fn push_event(self: *Session, ev: SessionEvent) Allocator.Error!void {
+    var owned: OwnedEvent = .{
+        .arena = .init(self.gpa),
+        .event = undefined,
+    };
+    errdefer owned.arena.deinit();
+    const a = owned.arena.allocator();
+    owned.event = try clone_event(a, ev);
+    try self.events.append(self.gpa, owned);
+}
+
+/// Drains all emitted events to caller-owned storage (caller must `deinit` each `OwnedEvent` and
+/// free the slice with `gpa`).
+pub fn take_events(self: *Session) Allocator.Error![]OwnedEvent {
+    return self.events.toOwnedSlice(self.gpa);
+}
+
+/// Submits a user prompt or steer (rules 1, 2, 6, 7, 11).
+pub fn prompt(self: *Session, id: []const u8, blocks: []const wire.Block) Allocator.Error!void {
+    if (self.state == .dead) {
+        try self.emit_turn_failure("backend session is stopped");
+        return;
+    }
+
+    switch (self.state) {
+        .idle => {
+            // Rule 6 & 7: start a child now, holding this prompt until `ready`.
+            if (self.held_prompt) |*old| old.deinit(self.gpa);
+            self.held_prompt = try OwnedPrompt.clone(self.gpa, id, blocks);
+
+            // Rule 7 (ACP): when restarting after crash/stop with history,
+            // build handoff from record.
+            if (self.desc.wire == .acp and
+                self.pending_handoff.len == 0 and
+                self.record.items.len > 0)
+            {
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                defer arena_state.deinit();
+                const handoff = try self.build_restart_handoff(arena_state.allocator());
+                if (handoff.len > 0) try set_owned(self.gpa, &self.pending_handoff, handoff);
+            }
+
+            const fresh = self.fresh_next_start;
+            self.fresh_next_start = false;
+            try self.start_child(fresh);
+        },
+        .starting => {
+            // Rule 1: hold one prompt arriving before `ready`; queue later ones as steers.
+            if (self.held_prompt == null) {
+                self.held_prompt = try OwnedPrompt.clone(self.gpa, id, blocks);
+            } else {
+                try self.steer_queue.append(self.gpa, try OwnedPrompt.clone(self.gpa, id, blocks));
+            }
+        },
+        .ready => {
+            var owned = try OwnedPrompt.clone(self.gpa, id, blocks);
+            defer owned.deinit(self.gpa);
+            try self.dispatch_prompt(&owned);
+        },
+        .in_turn, .cancelling, .folding => {
+            try self.steer(id, blocks);
+        },
+        .dead => unreachable,
+    }
+}
+
+/// Submits a steer during an active turn (spec 3.5 rule 2).
+pub fn steer(self: *Session, id: []const u8, blocks: []const wire.Block) Allocator.Error!void {
+    if (self.state == .dead) return;
+    if (self.state == .idle or self.state == .ready) {
+        try self.prompt(id, blocks);
+        return;
+    }
+    if (self.state == .starting) {
+        if (self.held_prompt == null) {
+            self.held_prompt = try OwnedPrompt.clone(self.gpa, id, blocks);
+        } else {
+            try self.steer_queue.append(self.gpa, try OwnedPrompt.clone(self.gpa, id, blocks));
+        }
+        return;
+    }
+
+    var owned = try OwnedPrompt.clone(self.gpa, id, blocks);
+    errdefer owned.deinit(self.gpa);
+
+    switch (self.desc.wire) {
+        .stream_json => {
+            // Rule 2: send immediately on stream-json and keep tracked in queue until `result`.
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            const wire_blocks = try self.decorate_prompt_blocks(arena, &owned);
+            const out = try self.adapter.encode(arena, .{
+                .steer = .{ .id = owned.id, .blocks = wire_blocks },
+            });
+            try self.send_lines(out.lines);
+            try self.handle_adapter_events(out.events);
+            try self.steer_queue.append(self.gpa, owned);
+        },
+        .acp => {
+            // Rule 2: keep in Ymir's queue; sent as one combined prompt after `turn_end`.
+            try self.steer_queue.append(self.gpa, owned);
+        },
+    }
+}
+
+/// Requests a model change on the live session.
+pub fn set_model(self: *Session, model_id: []const u8) Allocator.Error!void {
+    try set_owned(self.gpa, &self.model, model_id);
+    self.stats.model = self.model;
+    if (!self.child_alive) return;
+
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const out = try self.adapter.encode(
+        arena_state.allocator(),
+        .{ .set_model = .{ .id = model_id } },
+    );
+    try self.send_lines(out.lines);
+    try self.handle_adapter_events(out.events);
+}
+
+/// Requests a thinking/effort level change (triggers `restart_needed` on stream-json, rule 7).
+pub fn set_level(self: *Session, level: []const u8) Allocator.Error!void {
+    try set_owned(self.gpa, &self.level, level);
+    if (!self.child_alive) return;
+
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const out = try self.adapter.encode(
+        arena_state.allocator(),
+        .{ .set_level = .{ .level = level } },
+    );
+    try self.send_lines(out.lines);
+    try self.handle_adapter_events(out.events);
+}
+
+/// Cancels the active turn (spec 3.5 rule 5): sends `cancel` and arms the 2 s timer.
+pub fn cancel(self: *Session) Allocator.Error!void {
+    switch (self.state) {
+        .starting => {
+            if (self.held_prompt) |*hp| {
+                hp.deinit(self.gpa);
+                self.held_prompt = null;
+                try self.push_event(.agent_end);
+                try self.push_event(.{ .agent_settled = .{ .aborted = true } });
+            }
+        },
+        .in_turn => {
+            self.state = .cancelling;
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            const out = try self.adapter.encode(arena_state.allocator(), .cancel);
+            try self.send_lines(out.lines);
+            try self.handle_adapter_events(out.events);
+            self.child.arm_cancel_timer(CANCEL_TIMEOUT_MS);
+        },
+        .folding => {
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            const out = try self.adapter.encode(arena_state.allocator(), .cancel);
+            try self.send_lines(out.lines);
+            try self.handle_adapter_events(out.events);
+        },
+        else => {},
+    }
+}
+
+/// Fires when the 2 s cancel timer expires without `turn_end` (spec 3.5 rule 5).
+pub fn on_cancel_timeout(self: *Session) Allocator.Error!void {
+    if (self.state != .cancelling) return;
+    self.child.disarm_cancel_timer();
+    self.stop_child_now();
+    try self.close_open_assistant_message(.cancelled, "");
+    try self.push_event(.agent_end);
+    try self.push_event(.{ .agent_settled = .{ .aborted = true } });
+    self.state = .idle;
+}
+
+/// Feeds one stdout line from the child process into the wire adapter and session engine.
+pub fn on_line(self: *Session, line: []const u8) Allocator.Error!void {
+    if (self.state == .dead) return;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const out = try self.adapter.decode(arena_state.allocator(), line);
+    try self.send_lines(out.lines);
+    try self.handle_adapter_events(out.events);
+}
+
+/// Feeds one stderr line from the child process into the wire adapter.
+pub fn on_stderr_line(self: *Session, line: []const u8) Allocator.Error!void {
+    if (self.state == .dead) return;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const evs = try self.adapter.stderr_line(arena_state.allocator(), line);
+    try self.handle_adapter_events(evs);
+}
+
+/// Handles child process exit (spec 3.5 rule 6).
+pub fn on_exit(
+    self: *Session,
+    code: ?u32,
+    signal: ?u32,
+    stop_reason: ?[]const u8,
+) Allocator.Error!void {
+    _ = code;
+    _ = signal;
+    self.child.disarm_cancel_timer();
+    self.child_alive = false;
+    self.clear_open_tools();
+
+    if (self.state == .dead) return;
+
+    if (self.state == .starting) {
+        const why = stop_reason orelse "child exited before ready";
+        try set_owned(self.gpa, &self.last_start_error, why);
+        if (self.held_prompt != null) {
+            if (self.start_attempts < 2) {
+                // Retry once on startup crash while a prompt waits.
+                try self.start_child(false);
+                return;
+            }
+            // Second start failure fails the prompt with the start text (rule 6).
+            var hp = self.held_prompt.?;
+            hp.deinit(self.gpa);
+            self.held_prompt = null;
+            self.state = .idle;
+            try self.emit_turn_failure(self.last_start_error);
+            return;
+        }
+        self.state = .idle;
+        return;
+    }
+
+    if (self.state == .in_turn or self.state == .cancelling) {
+        const was_cancelling = self.state == .cancelling;
+        try self.close_open_assistant_message(.cancelled, "");
+
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const notice_text = if (stop_reason) |r|
+            r
+        else
+            try std.fmt.allocPrint(
+                arena_state.allocator(),
+                "{s} exited before the turn finished",
+                .{self.desc.product},
+            );
+        if (!was_cancelling) {
+            try self.push_event(.{
+                .notice = .{ .level = .warning, .text = notice_text },
+            });
+        }
+
+        // Rule 6: every unanswered steer leaves the queue with a warning carrying its text.
+        try self.drain_unanswered_steers_with_warnings();
+
+        try self.push_event(.agent_end);
+        try self.push_event(.{ .agent_settled = .{ .aborted = true } });
+
+        // Reset attempt count so the next prompt gets one clean restart attempt.
+        self.start_attempts = 0;
+        self.state = .idle;
+        return;
+    }
+
+    if (self.state == .ready) {
+        self.start_attempts = 0;
+        self.state = .idle;
+    }
+}
+
+/// Closes the session and stops any live child.
+pub fn close(self: *Session) Allocator.Error!void {
+    self.child.disarm_cancel_timer();
+    if (self.child_alive) {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const out = try self.adapter.encode(arena_state.allocator(), .close);
+        try self.send_lines(out.lines);
+        self.stop_child_now();
+    }
+    self.state = .dead;
+}
+
+/// Enters the `.folding` state and sends a hidden summary prompt on the current session.
+/// Used by layer 5 (`fold.zig`).
+pub fn send_fold_prompt(self: *Session, prompt_text: []const u8) Allocator.Error!void {
+    assert(self.state == .ready or self.state == .in_turn or self.state == .folding);
+    self.state = .folding;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const out = try self.adapter.encode(arena_state.allocator(), .{
+        .prompt = .{ .blocks = &.{.{ .text = prompt_text }} },
+    });
+    try self.send_lines(out.lines);
+}
+
+/// Opens a fresh product session after a fold summary succeeds (spec 3.6 rule 4).
+/// - ACP: sends `session/new` on the SAME child via `adapter.encode(.start)`.
+/// - stream-json: stops the child and starts a fresh child WITHOUT `--resume`.
+pub fn reset_product_session_for_fold(self: *Session) Allocator.Error!void {
+    self.clear_open_tools();
+    free_slice(self.gpa, &self.session_id);
+    self.stats.context_used = 0;
+
+    switch (self.desc.wire) {
+        .acp => {
+            self.state = .starting;
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            const out = try self.adapter.encode(arena_state.allocator(), .{
+                .start = .{
+                    .cwd = self.cwd,
+                    .model = self.model,
+                    .level = self.level,
+                    .client_name = self.client_name,
+                    .client_version = self.client_version,
+                },
+            });
+            try self.send_lines(out.lines);
+            try self.handle_adapter_events(out.events);
+        },
+        .stream_json => {
+            self.stop_child_now();
+            self.start_attempts = 0;
+            try self.start_child(true);
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
+    self.start_attempts += 1;
+    const resume_id: []const u8 = if (!fresh_session and self.desc.wire == .stream_json)
+        self.session_id
+    else
+        "";
+
+    switch (self.child.start(.{
+        .@"resume" = resume_id,
+        .model = self.model,
+        .effort = self.level,
+        .fresh_session = fresh_session,
+    })) {
+        .ok => {
+            self.child_alive = true;
+            self.state = .starting;
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            const out = try self.adapter.encode(arena_state.allocator(), .{
+                .start = .{
+                    .cwd = self.cwd,
+                    .model = self.model,
+                    .level = self.level,
+                    .@"resume" = resume_id,
+                    .client_name = self.client_name,
+                    .client_version = self.client_version,
+                },
+            });
+            try self.send_lines(out.lines);
+            try self.handle_adapter_events(out.events);
+        },
+        .failed => |err_text| {
+            self.child_alive = false;
+            try set_owned(self.gpa, &self.last_start_error, err_text);
+            self.state = .idle;
+            if (self.held_prompt != null) {
+                if (self.start_attempts >= 2) {
+                    var hp = self.held_prompt.?;
+                    hp.deinit(self.gpa);
+                    self.held_prompt = null;
+                    try self.emit_turn_failure(self.last_start_error);
+                } else {
+                    // Rule 6: first start failure during a prompt retries once? Wait: if open()
+                    // already failed once (start_attempts == 1),
+                    // then prompt() is start_attempts == 2
+                    // which fails the prompt immediately with the start text!
+                    // If open() was not called yet and this is the very first attempt, fail only
+                    // if a second attempt also fails.
+                    try self.start_child(fresh_session);
+                }
+            }
+        },
+    }
+}
+
+fn stop_child_now(self: *Session) void {
+    if (self.child_alive) {
+        self.child.stop();
+        self.child_alive = false;
+    }
+    self.clear_open_tools();
+}
+
+fn send_lines(self: *Session, lines: []const []const u8) Allocator.Error!void {
+    for (lines) |line| {
+        _ = self.child.write_line(line);
+    }
+}
+
+fn handle_adapter_events(self: *Session, events: []const wire.Event) Allocator.Error!void {
+    for (events) |ev| {
+        if (self.state == .dead) return;
+        switch (ev) {
+            .tools_seen => |ts| {
+                for (self.pending_tools_seen.items) |old| self.gpa.free(old);
+                self.pending_tools_seen.clearRetainingCapacity();
+                for (ts.names) |name| {
+                    try self.pending_tools_seen.append(self.gpa, try self.gpa.dupe(u8, name));
+                }
+            },
+            .ready => |r| try self.on_ready(r),
+            .text_delta => |delta| {
+                if (self.state == .folding) continue;
+                try self.ensure_assistant_message_open();
+                try self.assistant_text.appendSlice(self.gpa, delta);
+                try self.push_event(.{
+                    .message_delta = .{ .kind = .text, .delta = delta },
+                });
+            },
+            .thinking_delta => |delta| {
+                if (self.state == .folding) continue;
+                try self.ensure_assistant_message_open();
+                try self.assistant_thinking.appendSlice(self.gpa, delta);
+                try self.push_event(.{
+                    .message_delta = .{ .kind = .thinking, .delta = delta },
+                });
+            },
+            .message_end => |me| {
+                if (self.state == .folding) continue;
+                const stop: wire.TurnStop = switch (me.stop) {
+                    .length => .length,
+                    else => .end_turn,
+                };
+                try self.close_open_assistant_message(stop, "");
+            },
+            .tool_start => |ts| try self.on_tool_start(ts),
+            .tool_end => |te| try self.on_tool_end(te),
+            .permission => |perm| try self.on_permission(perm),
+            .usage => |u| {
+                self.stats.input += u.input;
+                self.stats.output += u.output;
+                self.stats.cache_read += u.cache_read;
+                self.stats.cache_write += u.cache_write;
+                self.stats.thought += u.thought;
+                self.stats.cost += u.cost;
+                try self.push_event(.{ .stats_updated = self.stats });
+            },
+            .context => |ctx| {
+                self.stats.context_used = ctx.used;
+                if (ctx.size > 0) self.stats.context_size = ctx.size;
+                try self.push_event(.{ .stats_updated = self.stats });
+            },
+            .turn_end => |te| try self.on_turn_end(te),
+            .limit => |lim| {
+                try self.push_event(.{ .limit = lim });
+            },
+            .auth_required => |auth| {
+                try self.push_event(.{ .auth_required = auth });
+            },
+            .err => |err_ev| {
+                switch (err_ev.class) {
+                    .fatal => {
+                        self.stop_child_now();
+                        self.state = .dead;
+                        try self.push_event(.{
+                            .notice = .{ .level = .@"error", .text = err_ev.message },
+                        });
+                        if (self.held_prompt) |*hp| {
+                            hp.deinit(self.gpa);
+                            self.held_prompt = null;
+                            try self.emit_turn_failure(err_ev.message);
+                        }
+                    },
+                    .turn => {
+                        try self.push_event(.{
+                            .notice = .{ .level = .warning, .text = err_ev.message },
+                        });
+                    },
+                }
+            },
+            .restart_needed => {
+                // Rule 7: restart with resume at the next turn boundary
+                // (or right now if idle/ready).
+                if (self.state == .ready) {
+                    self.stop_child_now();
+                    self.start_attempts = 0;
+                    try self.start_child(false);
+                } else if (self.state == .in_turn or self.state == .cancelling) {
+                    self.restart_pending = true;
+                }
+            },
+        }
+    }
+}
+
+fn on_ready(self: *Session, r: wire.ReadyEvent) Allocator.Error!void {
+    // Rule 4: run-time conformance check on `tools_seen` at `ready`.
+    if (self.pending_tools_seen.items.len > 0) {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var bad: std.ArrayList([]const u8) = .empty;
+        for (self.pending_tools_seen.items) |tool| {
+            if (!self.is_allowed_product_tool(tool)) {
+                try bad.append(arena, tool);
+            }
+        }
+        if (bad.items.len > 0) {
+            const joined = try std.mem.join(arena, ", ", bad.items);
+            const msg = try std.fmt.allocPrint(
+                arena,
+                "{s} offered tools other than codemode ({s}); the backend does not run",
+                .{ self.desc.product, joined },
+            );
+            self.stop_child_now();
+            self.state = .dead;
+            try self.push_event(.{
+                .notice = .{ .level = .@"error", .text = msg },
+            });
+            if (self.held_prompt) |*hp| {
+                hp.deinit(self.gpa);
+                self.held_prompt = null;
+                try self.emit_turn_failure(msg);
+            }
+            return;
+        }
+    }
+
+    if (r.session_id.len > 0) try set_owned(self.gpa, &self.session_id, r.session_id);
+    if (r.model.len > 0 and self.model.len == 0) {
+        try set_owned(self.gpa, &self.model, r.model);
+        self.stats.model = self.model;
+    }
+
+    self.start_attempts = 0;
+    self.state = .ready;
+
+    // Rule 1: send held prompt if one arrived before `ready`.
+    if (self.held_prompt) |*hp_ref| {
+        var hp = hp_ref.*;
+        self.held_prompt = null;
+        defer hp.deinit(self.gpa);
+        try self.dispatch_prompt(&hp);
+
+        // On stream-json, also flush any steers queued while starting.
+        if (self.desc.wire == .stream_json and self.steer_queue.items.len > 0) {
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            for (self.steer_queue.items) |*st| {
+                const wire_blocks = try self.decorate_prompt_blocks(arena, st);
+                const out = try self.adapter.encode(arena, .{
+                    .steer = .{ .id = st.id, .blocks = wire_blocks },
+                });
+                try self.send_lines(out.lines);
+            }
+        }
+    }
+}
+
+fn on_permission(self: *Session, perm: wire.PermissionEvent) Allocator.Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // L5 rule 3: reject every permission request during a fold summary turn.
+    if (self.state == .folding) {
+        const out = try self.adapter.encode(arena, .{
+            .permission_answer = .{
+                .id = perm.id,
+                .allow = false,
+                .message = "Tools are disabled during summary compaction.",
+            },
+        });
+        try self.send_lines(out.lines);
+        return;
+    }
+
+    // Rule 3: allow `codemode`; deny any other tool with one warning per tool name per session.
+    if (std.mem.eql(u8, perm.tool, wire.CODEMODE_TOOL)) {
+        const out = try self.adapter.encode(arena, .{
+            .permission_answer = .{ .id = perm.id, .allow = true },
+        });
+        try self.send_lines(out.lines);
+        return;
+    }
+
+    const msg = try std.fmt.allocPrint(
+        arena,
+        "{s} asked for {s}; only codemode runs here",
+        .{ self.desc.product, perm.tool },
+    );
+    const out = try self.adapter.encode(arena, .{
+        .permission_answer = .{ .id = perm.id, .allow = false, .message = msg },
+    });
+    try self.send_lines(out.lines);
+
+    if (!self.warned_tools.contains(perm.tool)) {
+        const key = try self.gpa.dupe(u8, perm.tool);
+        errdefer self.gpa.free(key);
+        try self.warned_tools.put(self.gpa, key, {});
+        try self.push_event(.{
+            .notice = .{ .level = .warning, .text = msg },
+        });
+    }
+}
+
+fn on_tool_start(self: *Session, ts: wire.ToolStartEvent) Allocator.Error!void {
+    if (self.state == .folding) return;
+
+    // Rule 4 (ACP): a tool_start outside codemode + inert_tools is denied and counted;
+    // the second one stops the child with the conformance error.
+    if (self.desc.wire == .acp and !self.is_allowed_normalized_tool(ts.name)) {
+        self.acp_disallowed_tool_count += 1;
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        if (self.acp_disallowed_tool_count >= 2) {
+            const msg = try std.fmt.allocPrint(
+                arena,
+                "{s} offered tools other than codemode ({s}); the backend does not run",
+                .{ self.desc.product, ts.name },
+            );
+            self.stop_child_now();
+            self.state = .dead;
+            try self.push_event(.{
+                .notice = .{ .level = .@"error", .text = msg },
+            });
+            try self.close_open_assistant_message(.@"error", msg);
+            try self.push_event(.agent_end);
+            try self.push_event(.{ .agent_settled = .{ .aborted = false } });
+            return;
+        }
+
+        if (!self.warned_tools.contains(ts.name)) {
+            const key = try self.gpa.dupe(u8, ts.name);
+            errdefer self.gpa.free(key);
+            try self.warned_tools.put(self.gpa, key, {});
+            const warn_msg = try std.fmt.allocPrint(
+                arena,
+                "{s} asked for {s}; only codemode runs here",
+                .{ self.desc.product, ts.name },
+            );
+            try self.push_event(.{
+                .notice = .{ .level = .warning, .text = warn_msg },
+            });
+        }
+        return;
+    }
+
+    if (ts.id.len > 0) {
+        if (self.open_tools.fetchRemove(ts.id)) |old| {
+            self.gpa.free(old.key);
+            self.gpa.free(old.value);
+        }
+        const id_copy = try self.gpa.dupe(u8, ts.id);
+        errdefer self.gpa.free(id_copy);
+        const name_copy = try self.gpa.dupe(u8, ts.name);
+        errdefer self.gpa.free(name_copy);
+        try self.open_tools.put(self.gpa, id_copy, name_copy);
+
+        if (std.mem.eql(u8, ts.name, wire.CODEMODE_TOOL)) {
+            try set_owned(self.gpa, &self.active_codemode_id, ts.id);
+        }
+    }
+
+    // Rule 10: record tool call arguments in Ymir's record.
+    try self.append_record_parts(&.{ "Tool call ", ts.name, ": ", ts.args });
+
+    // Rule 9: open the tool row.
+    try self.push_event(.{
+        .tool_execution_start = .{
+            .call_id = ts.id,
+            .name = ts.name,
+            .args = ts.args,
+        },
+    });
+}
+
+fn on_tool_end(self: *Session, te: wire.ToolEndEvent) Allocator.Error!void {
+    if (self.state == .folding) return;
+
+    var tool_name: []const u8 = wire.CODEMODE_TOOL;
+    var owned_name: ?[]u8 = null;
+    defer if (owned_name) |n| self.gpa.free(n);
+    if (self.open_tools.fetchRemove(te.id)) |kv| {
+        self.gpa.free(kv.key);
+        owned_name = kv.value;
+        tool_name = kv.value;
+    }
+    if (std.mem.eql(u8, self.active_codemode_id, te.id)) {
+        free_slice(self.gpa, &self.active_codemode_id);
+    }
+
+    // Rule 9: prefer L2 `on_result` text over product `tool_end`.
+    var final_text: []const u8 = te.text;
+    var final_err: bool = te.is_error;
+    var owned_mcp: ?[]u8 = null;
+    defer if (owned_mcp) |m| self.gpa.free(m);
+    if (self.mcp_results.fetchRemove(te.id)) |kv| {
+        self.gpa.free(kv.key);
+        owned_mcp = kv.value.text;
+        final_text = kv.value.text;
+        final_err = kv.value.is_error;
+    }
+
+    // Rule 10: record tool result clipped to 4,000 bytes.
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const clipped = try clip_result_text(
+        arena_state.allocator(),
+        final_text,
+        RECORD_RESULT_MAX_BYTES,
+    );
+    const suffix = if (final_err) " (failed)" else "";
+    try self.append_record_parts(&.{ "Tool result ", tool_name, suffix, ": ", clipped });
+
+    try self.push_event(.{
+        .tool_execution_end = .{
+            .call_id = te.id,
+            .name = tool_name,
+            .text = final_text,
+            .is_error = final_err,
+        },
+    });
+}
+
+fn on_turn_end(self: *Session, te: wire.TurnEndEvent) Allocator.Error!void {
+    if (self.state == .folding) return;
+
+    self.child.disarm_cancel_timer();
+    self.clear_open_tools();
+
+    try self.close_open_assistant_message(te.stop, te.message);
+
+    // On stream-json, queued steers were already sent to the child and delivered by this `result`.
+    if (self.desc.wire == .stream_json) {
+        self.clear_steer_queue();
+    }
+
+    try self.push_event(.agent_end);
+    try self.push_event(.{
+        .agent_settled = .{ .aborted = (te.stop == .cancelled) },
+    });
+
+    if (self.state != .dead) {
+        self.state = .ready;
+    }
+
+    // Rule 7: if a level change required a restart, perform it now at the turn boundary.
+    if (self.restart_pending and self.state == .ready) {
+        self.restart_pending = false;
+        self.stop_child_now();
+        self.start_attempts = 0;
+        try self.start_child(false);
+        return;
+    }
+
+    // Rule 2 (ACP): send all queued steers as ONE prompt in order after a normal turn_end.
+    if (self.desc.wire == .acp and
+        self.state == .ready and
+        (te.stop == .end_turn or te.stop == .length) and
+        self.steer_queue.items.len > 0)
+    {
+        try self.flush_acp_steers_as_one_prompt();
+    } else if (te.stop == .cancelled or te.stop == .@"error") {
+        // Cancel/error clears any unstarted ACP steer queue cleanly with warnings if needed.
+        if (self.desc.wire == .acp and self.steer_queue.items.len > 0) {
+            self.clear_steer_queue();
+        }
+    }
+}
+
+fn dispatch_prompt(self: *Session, owned: *const OwnedPrompt) Allocator.Error!void {
+    assert(self.state == .ready);
+    self.state = .in_turn;
+
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const user_plain = try owned.plain_text(arena);
+    try self.push_event(.agent_start);
+    try self.push_event(.{ .message_start = .{ .role = .user, .text = user_plain } });
+    try self.push_event(.{ .message_end = .{ .role = .user, .text = user_plain } });
+
+    if (!owned.is_usage_only() and user_plain.len > 0) {
+        try self.append_record_parts(&.{ "User: ", user_plain });
+    }
+
+    const wire_blocks = try self.decorate_prompt_blocks(arena, owned);
+    const out = try self.adapter.encode(arena, .{
+        .prompt = .{ .id = owned.id, .blocks = wire_blocks },
+    });
+    try self.send_lines(out.lines);
+    try self.handle_adapter_events(out.events);
+}
+
+fn flush_acp_steers_as_one_prompt(self: *Session) Allocator.Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var combined: std.ArrayList(wire.Block) = .empty;
+    var first_id: []const u8 = "";
+    for (self.steer_queue.items, 0..) |*st, idx| {
+        if (idx == 0) first_id = st.id;
+        for (st.blocks) |blk| {
+            switch (blk) {
+                .text => |t| try combined.append(arena, .{ .text = t }),
+                .image => |img| try combined.append(arena, .{
+                    .image = .{ .media_type = img.media_type, .data = img.data },
+                }),
+            }
+        }
+    }
+    var merged = try OwnedPrompt.clone(self.gpa, first_id, combined.items);
+    defer merged.deinit(self.gpa);
+    self.clear_steer_queue();
+    try self.dispatch_prompt(&merged);
+}
+
+fn decorate_prompt_blocks(
+    self: *Session,
+    arena: Allocator,
+    owned: *const OwnedPrompt,
+) Allocator.Error![]wire.Block {
+    var out: std.ArrayList(wire.Block) = .empty;
+    const is_usage = owned.is_usage_only();
+
+    // Handoff (if any) goes once before the next non-/usage prompt.
+    if (!is_usage and self.pending_handoff.len > 0) {
+        try out.append(arena, .{ .text = try arena.dupe(u8, self.pending_handoff) });
+        free_slice(self.gpa, &self.pending_handoff);
+    }
+
+    // Rule 11: rules_place == .every_prompt prepends the rules block (skipped for /usage).
+    if (!is_usage and self.desc.rules_place == .every_prompt and self.rules_block.len > 0) {
+        try out.append(arena, .{ .text = self.rules_block });
+    }
+
+    for (owned.blocks) |blk| {
+        switch (blk) {
+            .text => |t| try out.append(arena, .{ .text = t }),
+            .image => |img| try out.append(arena, .{
+                .image = .{ .media_type = img.media_type, .data = img.data },
+            }),
+        }
+    }
+    return out.items;
+}
+
+fn ensure_assistant_message_open(self: *Session) Allocator.Error!void {
+    if (self.message_open) return;
+    self.message_open = true;
+    self.assistant_text.clearRetainingCapacity();
+    self.assistant_thinking.clearRetainingCapacity();
+    try self.push_event(.{ .message_start = .{ .role = .assistant } });
+}
+
+fn close_open_assistant_message(
+    self: *Session,
+    stop: wire.TurnStop,
+    err_msg: []const u8,
+) Allocator.Error!void {
+    if (!self.message_open) {
+        if (err_msg.len == 0 and stop != .cancelled) return;
+        try self.ensure_assistant_message_open();
+    }
+    self.message_open = false;
+    if (self.assistant_text.items.len > 0) {
+        try self.append_record_parts(&.{ "Assistant: ", self.assistant_text.items });
+    }
+    try self.push_event(.{
+        .message_end = .{
+            .role = .assistant,
+            .text = self.assistant_text.items,
+            .thinking = self.assistant_thinking.items,
+            .stop = stop,
+            .error_message = err_msg,
+        },
+    });
+    self.assistant_text.clearRetainingCapacity();
+    self.assistant_thinking.clearRetainingCapacity();
+}
+
+fn emit_turn_failure(self: *Session, err_msg: []const u8) Allocator.Error!void {
+    try self.push_event(.agent_start);
+    try self.push_event(.{ .message_start = .{ .role = .assistant } });
+    try self.push_event(.{
+        .message_end = .{
+            .role = .assistant,
+            .text = "",
+            .stop = .@"error",
+            .error_message = err_msg,
+        },
+    });
+    try self.push_event(.agent_end);
+    try self.push_event(.{ .agent_settled = .{ .aborted = false } });
+}
+
+fn drain_unanswered_steers_with_warnings(self: *Session) Allocator.Error!void {
+    if (self.steer_queue.items.len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for (self.steer_queue.items) |*st| {
+        const txt = try st.plain_text(arena);
+        const warn = try std.fmt.allocPrint(
+            arena,
+            "{s} ended before it answered this message; send it again: {s}",
+            .{ self.desc.product, txt },
+        );
+        try self.push_event(.{
+            .notice = .{ .level = .warning, .text = warn },
+        });
+    }
+    self.clear_steer_queue();
+}
+
+fn build_restart_handoff(self: *const Session, arena: Allocator) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(
+        arena,
+        "## Recent conversation (verbatim, oldest first; continue from its end)\n\n",
+    );
+    for (self.record.items) |entry| {
+        try buf.appendSlice(arena, entry);
+        try buf.appendSlice(arena, "\n\n");
+    }
+    return buf.items;
+}
+
+fn is_allowed_product_tool(self: *const Session, raw_name: []const u8) bool {
+    if (std.mem.eql(u8, raw_name, self.desc.tool_name)) return true;
+    for (self.desc.inert_tools) |inert| {
+        if (std.mem.eql(u8, raw_name, inert)) return true;
+    }
+    return false;
+}
+
+fn is_allowed_normalized_tool(self: *const Session, name: []const u8) bool {
+    if (std.mem.eql(u8, name, wire.CODEMODE_TOOL)) return true;
+    return self.is_allowed_product_tool(name);
+}
+
+fn append_record_parts(self: *Session, parts: []const []const u8) Allocator.Error!void {
+    const entry = try std.mem.concat(self.gpa, u8, parts);
+    errdefer self.gpa.free(entry);
+    try self.record.append(self.gpa, entry);
+}
+
+fn clear_steer_queue(self: *Session) void {
+    for (self.steer_queue.items) |*s| s.deinit(self.gpa);
+    self.steer_queue.clearRetainingCapacity();
+}
+
+fn clear_open_tools(self: *Session) void {
+    var it = self.open_tools.iterator();
+    while (it.next()) |kv| {
+        self.gpa.free(kv.key_ptr.*);
+        self.gpa.free(kv.value_ptr.*);
+    }
+    self.open_tools.clearRetainingCapacity();
+    free_slice(self.gpa, &self.active_codemode_id);
+}
+
+fn set_owned(gpa: Allocator, slot: *[]u8, value: []const u8) Allocator.Error!void {
+    if (value.len == 0) {
+        free_slice(gpa, slot);
+        return;
+    }
+    const dup = try gpa.dupe(u8, value);
+    if (slot.*.len > 0) gpa.free(slot.*);
+    slot.* = dup;
+}
+
+fn free_slice(gpa: Allocator, slot: *[]u8) void {
+    if (slot.*.len > 0) {
+        gpa.free(slot.*);
+        slot.* = &.{};
+    }
+}
+
+fn clone_event(arena: Allocator, ev: SessionEvent) Allocator.Error!SessionEvent {
+    return switch (ev) {
+        .agent_start => .agent_start,
+        .message_start => |m| .{
+            .message_start = .{
+                .role = m.role,
+                .text = try arena.dupe(u8, m.text),
+            },
+        },
+        .message_delta => |d| .{
+            .message_delta = .{
+                .kind = d.kind,
+                .delta = try arena.dupe(u8, d.delta),
+            },
+        },
+        .message_end => |m| .{
+            .message_end = .{
+                .role = m.role,
+                .text = try arena.dupe(u8, m.text),
+                .thinking = try arena.dupe(u8, m.thinking),
+                .stop = m.stop,
+                .error_message = try arena.dupe(u8, m.error_message),
+            },
+        },
+        .tool_execution_start => |t| .{
+            .tool_execution_start = .{
+                .call_id = try arena.dupe(u8, t.call_id),
+                .name = try arena.dupe(u8, t.name),
+                .args = try arena.dupe(u8, t.args),
+            },
+        },
+        .tool_execution_end => |t| .{
+            .tool_execution_end = .{
+                .call_id = try arena.dupe(u8, t.call_id),
+                .name = try arena.dupe(u8, t.name),
+                .text = try arena.dupe(u8, t.text),
+                .is_error = t.is_error,
+            },
+        },
+        .agent_end => .agent_end,
+        .agent_settled => |s| .{ .agent_settled = s },
+        .compaction_start => |c| .{ .compaction_start = c },
+        .compaction_end => |c| .{
+            .compaction_end = .{
+                .reason = c.reason,
+                .summary = try arena.dupe(u8, c.summary),
+                .tokens_before = c.tokens_before,
+                .tokens_after = c.tokens_after,
+                .aborted = c.aborted,
+                .error_message = try arena.dupe(u8, c.error_message),
+            },
+        },
+        .stats_updated => |s| .{
+            .stats_updated = .{
+                .provider = try arena.dupe(u8, s.provider),
+                .model = try arena.dupe(u8, s.model),
+                .input = s.input,
+                .output = s.output,
+                .cache_read = s.cache_read,
+                .cache_write = s.cache_write,
+                .thought = s.thought,
+                .cost = s.cost,
+                .context_used = s.context_used,
+                .context_size = s.context_size,
+            },
+        },
+        .notice => |n| .{
+            .notice = .{
+                .level = n.level,
+                .text = try arena.dupe(u8, n.text),
+            },
+        },
+        .auth_required => |a| .{
+            .auth_required = .{
+                .url = try arena.dupe(u8, a.url),
+                .hint = try arena.dupe(u8, a.hint),
+            },
+        },
+        .limit => |l| .{
+            .limit = .{
+                .text = try arena.dupe(u8, l.text),
+                .resets_at = l.resets_at,
+                .status = l.status,
+            },
+        },
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Tests (Rules 1-12 using FakeAdapter and FakeChild)
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const FakeChild = struct {
+    gpa: Allocator,
+    start_count: u32 = 0,
+    stop_count: u32 = 0,
+    fail_starts_remaining: u32 = 0,
+    fail_text: []const u8 = "spawn failed",
+    last_resume: []u8 = &.{},
+    last_effort: []u8 = &.{},
+    last_fresh: bool = false,
+    written: std.ArrayList([]u8) = .empty,
+    cancel_timer_armed_ms: ?u64 = null,
+
+    fn init(gpa: Allocator) FakeChild {
+        return .{ .gpa = gpa };
+    }
+
+    fn deinit(self: *FakeChild) void {
+        if (self.last_resume.len > 0) self.gpa.free(self.last_resume);
+        if (self.last_effort.len > 0) self.gpa.free(self.last_effort);
+        for (self.written.items) |l| self.gpa.free(l);
+        self.written.deinit(self.gpa);
+    }
+
+    fn ops(self: *FakeChild) ChildOps {
+        const Wrap = struct {
+            fn start_fn(ctx: *anyopaque, opts: ChildStartOptions) ChildStartResult {
+                const fc: *FakeChild = @ptrCast(@alignCast(ctx));
+                fc.start_count += 1;
+                fc.last_fresh = opts.fresh_session;
+                set_owned(fc.gpa, &fc.last_resume, opts.@"resume") catch
+                    return .{ .failed = "oom" };
+                set_owned(fc.gpa, &fc.last_effort, opts.effort) catch
+                    return .{ .failed = "oom" };
+                if (fc.fail_starts_remaining > 0) {
+                    fc.fail_starts_remaining -= 1;
+                    return .{ .failed = fc.fail_text };
+                }
+                return .ok;
+            }
+            fn write_fn(ctx: *anyopaque, line: []const u8) bool {
+                const fc: *FakeChild = @ptrCast(@alignCast(ctx));
+                const dup = fc.gpa.dupe(u8, line) catch return false;
+                fc.written.append(fc.gpa, dup) catch {
+                    fc.gpa.free(dup);
+                    return false;
+                };
+                return true;
+            }
+            fn stop_fn(ctx: *anyopaque) void {
+                const fc: *FakeChild = @ptrCast(@alignCast(ctx));
+                fc.stop_count += 1;
+            }
+            fn arm_fn(ctx: *anyopaque, ms: u64) void {
+                const fc: *FakeChild = @ptrCast(@alignCast(ctx));
+                fc.cancel_timer_armed_ms = ms;
+            }
+            fn disarm_fn(ctx: *anyopaque) void {
+                const fc: *FakeChild = @ptrCast(@alignCast(ctx));
+                fc.cancel_timer_armed_ms = null;
+            }
+        };
+        return .{
+            .ctx = self,
+            .start_fn = Wrap.start_fn,
+            .write_line_fn = Wrap.write_fn,
+            .stop_fn = Wrap.stop_fn,
+            .arm_cancel_timer_fn = Wrap.arm_fn,
+            .cancel_timer_fn = Wrap.disarm_fn,
+        };
+    }
+};
+
+/// Minimal deterministic fake adapter driven by simple command/line directives in tests.
+const FakeAdapter = struct {
+    gpa: Allocator,
+    level_triggers_restart: bool = false,
+    permission_answers: std.ArrayList([]u8) = .empty,
+
+    fn init(gpa: Allocator) FakeAdapter {
+        return .{ .gpa = gpa };
+    }
+
+    fn deinit(self: *FakeAdapter) void {
+        for (self.permission_answers.items) |a| self.gpa.free(a);
+        self.permission_answers.deinit(self.gpa);
+    }
+
+    fn wire_adapter(self: *FakeAdapter) WireAdapter {
+        const Wrap = struct {
+            fn enc(
+                ctx: *anyopaque,
+                arena: Allocator,
+                cmd: wire.Command,
+            ) Allocator.Error!wire.Output {
+                const fa: *FakeAdapter = @ptrCast(@alignCast(ctx));
+                var lines: std.ArrayList([]const u8) = .empty;
+                var events: std.ArrayList(wire.Event) = .empty;
+                switch (cmd) {
+                    .start => try lines.append(arena, "START"),
+                    .prompt => |p| {
+                        var buf: std.ArrayList(u8) = .empty;
+                        try buf.appendSlice(arena, "PROMPT:");
+                        for (p.blocks, 0..) |b, i| {
+                            if (i > 0) try buf.append(arena, '|');
+                            switch (b) {
+                                .text => |t| try buf.appendSlice(arena, t),
+                                .image => try buf.appendSlice(arena, "<img/>"),
+                            }
+                        }
+                        try lines.append(arena, buf.items);
+                    },
+                    .steer => |s| {
+                        var buf: std.ArrayList(u8) = .empty;
+                        try buf.appendSlice(arena, "STEER:");
+                        for (s.blocks, 0..) |b, i| {
+                            if (i > 0) try buf.append(arena, '|');
+                            switch (b) {
+                                .text => |t| try buf.appendSlice(arena, t),
+                                .image => try buf.appendSlice(arena, "<img/>"),
+                            }
+                        }
+                        try lines.append(arena, buf.items);
+                    },
+                    .cancel => try lines.append(arena, "CANCEL"),
+                    .set_model => |m| {
+                        const ln = try std.fmt.allocPrint(arena, "MODEL:{s}", .{m.id});
+                        try lines.append(arena, ln);
+                    },
+                    .set_level => |l| {
+                        if (fa.level_triggers_restart) {
+                            try events.append(
+                                arena,
+                                .{ .restart_needed = .{ .why = "level restart" } },
+                            );
+                        } else {
+                            const ln = try std.fmt.allocPrint(arena, "LEVEL:{s}", .{l.level});
+                            try lines.append(arena, ln);
+                        }
+                    },
+                    .permission_answer => |ans| {
+                        const line = try std.fmt.allocPrint(
+                            arena,
+                            "PERM:{s}:{s}",
+                            .{ ans.id, if (ans.allow) "allow" else "deny" },
+                        );
+                        try fa.permission_answers.append(fa.gpa, try fa.gpa.dupe(u8, line));
+                        try lines.append(arena, line);
+                    },
+                    .close => try lines.append(arena, "CLOSE"),
+                }
+                return .{ .lines = lines.items, .events = events.items };
+            }
+
+            fn dec(
+                ctx: *anyopaque,
+                arena: Allocator,
+                line: []const u8,
+            ) Allocator.Error!wire.Output {
+                _ = ctx;
+                var events: std.ArrayList(wire.Event) = .empty;
+                if (std.mem.startsWith(u8, line, "READY:")) {
+                    try events.append(arena, .{ .ready = .{ .session_id = line["READY:".len..] } });
+                } else if (std.mem.startsWith(u8, line, "TOOLS:")) {
+                    var names: std.ArrayList([]const u8) = .empty;
+                    var it = std.mem.splitScalar(u8, line["TOOLS:".len..], ',');
+                    while (it.next()) |n| {
+                        if (n.len > 0) try names.append(arena, n);
+                    }
+                    try events.append(arena, .{ .tools_seen = .{ .names = names.items } });
+                } else if (std.mem.startsWith(u8, line, "TEXT:")) {
+                    try events.append(arena, .{ .text_delta = line["TEXT:".len..] });
+                } else if (std.mem.startsWith(u8, line, "TOOL_START:")) {
+                    var it = std.mem.splitScalar(u8, line["TOOL_START:".len..], '|');
+                    const id = it.next() orelse "";
+                    const name = it.next() orelse "";
+                    const args = it.next() orelse "{}";
+                    try events.append(
+                        arena,
+                        .{ .tool_start = .{ .id = id, .name = name, .args = args } },
+                    );
+                } else if (std.mem.startsWith(u8, line, "TOOL_END:")) {
+                    var it = std.mem.splitScalar(u8, line["TOOL_END:".len..], '|');
+                    const id = it.next() orelse "";
+                    const txt = it.next() orelse "";
+                    try events.append(
+                        arena,
+                        .{ .tool_end = .{ .id = id, .text = txt, .is_error = false } },
+                    );
+                } else if (std.mem.startsWith(u8, line, "PERM:")) {
+                    var it = std.mem.splitScalar(u8, line["PERM:".len..], '|');
+                    const id = it.next() orelse "";
+                    const tool = it.next() orelse "";
+                    try events.append(arena, .{
+                        .permission = .{ .id = id, .tool = tool, .input = "{}" },
+                    });
+                } else if (std.mem.startsWith(u8, line, "USAGE:")) {
+                    var it = std.mem.splitScalar(u8, line["USAGE:".len..], ',');
+                    const inp = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+                    const outp = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+                    const cr = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+                    const cw = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+                    try events.append(arena, .{
+                        .usage = .{
+                            .input = inp,
+                            .output = outp,
+                            .cache_read = cr,
+                            .cache_write = cw,
+                        },
+                    });
+                } else if (std.mem.startsWith(u8, line, "CONTEXT:")) {
+                    var it = std.mem.splitScalar(u8, line["CONTEXT:".len..], ',');
+                    const used = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+                    const size = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+                    try events.append(arena, .{ .context = .{ .used = used, .size = size } });
+                } else if (std.mem.eql(u8, line, "TURN_END")) {
+                    try events.append(arena, .{ .turn_end = .{ .stop = .end_turn } });
+                } else if (std.mem.eql(u8, line, "TURN_CANCELLED")) {
+                    try events.append(arena, .{ .turn_end = .{ .stop = .cancelled } });
+                }
+                return .{ .events = events.items };
+            }
+
+            fn err_line(
+                ctx: *anyopaque,
+                arena: Allocator,
+                text: []const u8,
+            ) Allocator.Error![]const wire.Event {
+                _ = ctx;
+                _ = arena;
+                _ = text;
+                return &.{};
+            }
+        };
+        return .{
+            .ctx = self,
+            .encode_fn = Wrap.enc,
+            .decode_fn = Wrap.dec,
+            .stderr_line_fn = Wrap.err_line,
+        };
+    }
+};
+
+fn test_descriptor(wire_kind: descriptor.Wire) Descriptor {
+    return .{
+        .id = if (wire_kind == .stream_json) "claude-code" else "antigravity",
+        .product = if (wire_kind == .stream_json) "Claude Code" else "Antigravity",
+        .exe_names = &.{"fake"},
+        .min_version = .{ .major = 1, .minor = 0, .patch = 0 },
+        .wire = wire_kind,
+        .tool_name = if (wire_kind == .stream_json) "mcp__ymir__codemode" else "mcp_ymir_codemode",
+        .inert_tools = if (wire_kind == .acp)
+            &.{ "manage_task", "list_resources", "read_resource" }
+        else
+            &.{},
+        .window_default = if (wire_kind == .stream_json) 200_000 else 1_048_576,
+        .login_hint = "sign in",
+        .rules_place = if (wire_kind == .stream_json) .system else .every_prompt,
+        .levers = descriptor.Levers.ALL,
+    };
+}
+
+fn free_events(gpa: Allocator, evs: []OwnedEvent) void {
+    for (evs) |*e| e.deinit();
+    gpa.free(evs);
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 1: warm start holds prompt and queues steers" {
+    const desc = test_descriptor(.acp);
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var fake = FakeAdapter.init(testing.allocator);
+    defer fake.deinit();
+
+    var sess = try Session.init(testing.allocator, &desc, fake.wire_adapter(), child.ops(), .{});
+    defer sess.deinit();
+
+    try sess.open();
+    try testing.expectEqual(State.starting, sess.state);
+    try testing.expectEqual(@as(u32, 1), child.start_count);
+
+    // First prompt held; second queued as steer.
+    try sess.prompt("p1", &.{.{ .text = "first" }});
+    try sess.prompt("p2", &.{.{ .text = "second" }});
+    try testing.expectEqual(@as(usize, 1), sess.steer_queue_len());
+    // Only START was sent so far, not PROMPT.
+    try testing.expectEqual(@as(usize, 1), child.written.items.len);
+
+    // Ready dispatches the held prompt immediately.
+    try sess.on_line("READY:s1");
+    try testing.expectEqual(State.in_turn, sess.state);
+    try testing.expectEqual(@as(usize, 2), child.written.items.len);
+    try testing.expectEqualStrings("PROMPT:first", child.written.items[1]);
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 2: steer sends on stream_json and queues on acp" {
+    // 1. stream_json sends steer immediately and tracks in queue until result.
+    {
+        const desc = test_descriptor(.stream_json);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("READY:s-claude");
+        try sess.prompt("p1", &.{.{ .text = "hello" }});
+        try sess.steer("s1", &.{.{ .text = "mid-turn steer" }});
+
+        try testing.expectEqual(@as(usize, 1), sess.steer_queue_len());
+        try testing.expectEqualStrings("STEER:mid-turn steer", child.written.items[2]);
+
+        try sess.on_line("TURN_END");
+        try testing.expectEqual(@as(usize, 0), sess.steer_queue_len());
+        try testing.expectEqual(State.ready, sess.state);
+    }
+
+    // 2. acp queues steers in Ymir and sends them as one prompt after turn_end in order.
+    {
+        const desc = test_descriptor(.acp);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("READY:s-agy");
+        try sess.prompt("p1", &.{.{ .text = "hello" }});
+        try sess.steer("s1", &.{.{ .text = "one" }});
+        try sess.steer("s2", &.{.{ .text = "two" }});
+
+        // Nothing sent yet for steers during the turn.
+        try testing.expectEqual(@as(usize, 2), child.written.items.len);
+        try testing.expectEqual(@as(usize, 2), sess.steer_queue_len());
+
+        // On turn_end, queued steers go as ONE prompt in order.
+        try sess.on_line("TURN_END");
+        try testing.expectEqual(State.in_turn, sess.state);
+        try testing.expectEqual(@as(usize, 0), sess.steer_queue_len());
+        try testing.expectEqualStrings("PROMPT:one|two", child.written.items[2]);
+    }
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 3: perm allows codemode and denies others once" {
+    const desc = test_descriptor(.stream_json);
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var fake = FakeAdapter.init(testing.allocator);
+    defer fake.deinit();
+    var sess = try Session.init(testing.allocator, &desc, fake.wire_adapter(), child.ops(), .{});
+    defer sess.deinit();
+
+    try sess.open();
+    try sess.on_line("READY:s1");
+    try sess.on_line("PERM:1|codemode");
+    try sess.on_line("PERM:2|Bash");
+    try sess.on_line("PERM:3|Bash");
+
+    try testing.expectEqual(@as(usize, 3), fake.permission_answers.items.len);
+    try testing.expectEqualStrings("PERM:1:allow", fake.permission_answers.items[0]);
+    try testing.expectEqualStrings("PERM:2:deny", fake.permission_answers.items[1]);
+    try testing.expectEqualStrings("PERM:3:deny", fake.permission_answers.items[2]);
+
+    const evs = try sess.take_events();
+    defer free_events(testing.allocator, evs);
+    var warn_count: usize = 0;
+    for (evs) |e| {
+        if (e.event == .notice and e.event.notice.level == .warning) {
+            warn_count += 1;
+            try testing.expectEqualStrings(
+                "Claude Code asked for Bash; only codemode runs here",
+                e.event.notice.text,
+            );
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), warn_count);
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 4: conformance stops on extra tools_seen and ACP" {
+    // 1. stream_json tools_seen with extra tool stops child at ready.
+    {
+        const desc = test_descriptor(.stream_json);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("TOOLS:mcp__ymir__codemode,Bash,Edit");
+        try sess.on_line("READY:s1");
+
+        try testing.expectEqual(State.dead, sess.state);
+        try testing.expectEqual(@as(u32, 1), child.stop_count);
+
+        const evs = try sess.take_events();
+        defer free_events(testing.allocator, evs);
+        var saw_err = false;
+        for (evs) |e| {
+            if (e.event == .notice and e.event.notice.level == .@"error") {
+                saw_err = true;
+                try testing.expectEqualStrings(
+                    "Claude Code offered tools other than codemode (Bash, Edit); " ++
+                        "the backend does not run",
+                    e.event.notice.text,
+                );
+            }
+        }
+        try testing.expect(saw_err);
+    }
+
+    // 2. ACP inert_tools allowed; first disallowed tool warns; second stops child.
+    {
+        const desc = test_descriptor(.acp);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("READY:s2");
+        try sess.prompt("p1", &.{.{ .text = "go" }});
+
+        // Inert tool passes without error.
+        try sess.on_line("TOOL_START:c0|manage_task|{}");
+        try testing.expectEqual(State.in_turn, sess.state);
+
+        // First disallowed tool warns and does not stop child yet.
+        try sess.on_line("TOOL_START:c1|bash|{}");
+        try testing.expectEqual(State.in_turn, sess.state);
+        try testing.expectEqual(@as(u32, 0), child.stop_count);
+
+        // Second disallowed tool stops child with conformance error.
+        try sess.on_line("TOOL_START:c2|write_file|{}");
+        try testing.expectEqual(State.dead, sess.state);
+        try testing.expectEqual(@as(u32, 1), child.stop_count);
+    }
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 5: cancel waits 2 s, stops on timeout and restarts" {
+    const desc = test_descriptor(.stream_json);
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var fake = FakeAdapter.init(testing.allocator);
+    defer fake.deinit();
+    var sess = try Session.init(testing.allocator, &desc, fake.wire_adapter(), child.ops(), .{});
+    defer sess.deinit();
+
+    try sess.open();
+    try sess.on_line("READY:s1");
+    try sess.prompt("p1", &.{.{ .text = "work" }});
+
+    try sess.cancel();
+    try testing.expectEqual(State.cancelling, sess.state);
+    try testing.expectEqual(@as(?u64, CANCEL_TIMEOUT_MS), child.cancel_timer_armed_ms);
+    try testing.expectEqualStrings("CANCEL", child.written.items[2]);
+
+    // Timeout expires -> child stopped, turn settled aborted, state idle.
+    try sess.on_cancel_timeout();
+    try testing.expectEqual(@as(u32, 1), child.stop_count);
+    try testing.expectEqual(State.idle, sess.state);
+
+    const evs = try sess.take_events();
+    defer free_events(testing.allocator, evs);
+    var saw_aborted = false;
+    for (evs) |e| {
+        if (e.event == .agent_settled and e.event.agent_settled.aborted) saw_aborted = true;
+    }
+    try testing.expect(saw_aborted);
+
+    // Next prompt starts a new child.
+    try sess.prompt("p2", &.{.{ .text = "again" }});
+    try testing.expectEqual(@as(u32, 2), child.start_count);
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 6: crash cancels turn, warns steers, 2nd fails" {
+    const desc = test_descriptor(.stream_json);
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var fake = FakeAdapter.init(testing.allocator);
+    defer fake.deinit();
+    var sess = try Session.init(testing.allocator, &desc, fake.wire_adapter(), child.ops(), .{});
+    defer sess.deinit();
+
+    try sess.open();
+    try sess.on_line("READY:s1");
+    try sess.prompt("p1", &.{.{ .text = "run" }});
+    try sess.steer("st1", &.{.{ .text = "keep this text" }});
+
+    // Child crashes mid-turn.
+    try sess.on_exit(137, null, null);
+    try testing.expectEqual(State.idle, sess.state);
+    try testing.expectEqual(@as(usize, 0), sess.steer_queue_len());
+
+    const evs1 = try sess.take_events();
+    defer free_events(testing.allocator, evs1);
+    var saw_steer_warning = false;
+    var saw_aborted = false;
+    for (evs1) |e| {
+        if (e.event == .notice and
+            std.mem.indexOf(u8, e.event.notice.text, "keep this text") != null)
+        {
+            saw_steer_warning = true;
+        }
+        if (e.event == .agent_settled and e.event.agent_settled.aborted) saw_aborted = true;
+    }
+    try testing.expect(saw_steer_warning);
+    try testing.expect(saw_aborted);
+
+    // Two consecutive start failures fail the prompt with the start error text.
+    child.fail_starts_remaining = 2;
+    child.fail_text = "cannot launch binary";
+    try sess.prompt("p2", &.{.{ .text = "retry" }});
+    const evs2 = try sess.take_events();
+    defer free_events(testing.allocator, evs2);
+    var saw_start_err = false;
+    for (evs2) |e| {
+        if (e.event == .message_end and
+            e.event.message_end.stop == .@"error" and
+            std.mem.eql(u8, e.event.message_end.error_message, "cannot launch binary"))
+        {
+            saw_start_err = true;
+        }
+    }
+    try testing.expect(saw_start_err);
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 7: stream_json resumes; acp restarts with handoff" {
+    // 1. stream_json level change triggers restart_needed at turn boundary with --resume.
+    {
+        const desc = test_descriptor(.stream_json);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        fake.level_triggers_restart = true;
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("READY:claude-sess-42");
+        try sess.prompt("p1", &.{.{ .text = "hi" }});
+        try sess.set_level("high");
+
+        // Still in turn; restart deferred until turn_end.
+        try testing.expectEqual(@as(u32, 1), child.start_count);
+        try sess.on_line("TURN_END");
+        try testing.expectEqual(@as(u32, 2), child.start_count);
+        try testing.expectEqualStrings("claude-sess-42", child.last_resume);
+        try testing.expectEqualStrings("high", child.last_effort);
+    }
+
+    // 2. acp crash + next prompt starts fresh (no resume) and injects handoff built from record.
+    {
+        const desc = test_descriptor(.acp);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("READY:agy-1");
+        try sess.prompt("p1", &.{.{ .text = "remember alpha" }});
+        try sess.on_line("TEXT:noted alpha");
+        try sess.on_line("TURN_END");
+
+        // Crash while idle; next prompt restarts fresh with handoff.
+        try sess.on_exit(1, null, null);
+        try sess.prompt("p2", &.{.{ .text = "continue" }});
+        try testing.expectEqualStrings("", child.last_resume);
+        try sess.on_line("READY:agy-2");
+        const sent = child.written.items[child.written.items.len - 1];
+        try testing.expect(std.mem.indexOf(u8, sent, "Recent conversation") != null);
+        try testing.expect(std.mem.indexOf(u8, sent, "remember alpha") != null);
+    }
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 8: usage and context stats track totals and descriptor id provider" {
+    const desc = test_descriptor(.stream_json);
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var fake = FakeAdapter.init(testing.allocator);
+    defer fake.deinit();
+    var sess = try Session.init(testing.allocator, &desc, fake.wire_adapter(), child.ops(), .{});
+    defer sess.deinit();
+
+    try sess.open();
+    try sess.on_line("READY:s1");
+    try sess.on_line("USAGE:100,25,1000,50");
+    try sess.on_line("CONTEXT:1150,1000000");
+
+    try testing.expectEqualStrings("claude-code", sess.stats.provider);
+    try testing.expectEqual(@as(u64, 100), sess.stats.input);
+    try testing.expectEqual(@as(u64, 25), sess.stats.output);
+    try testing.expectEqual(@as(u64, 1000), sess.stats.cache_read);
+    try testing.expectEqual(@as(u64, 50), sess.stats.cache_write);
+    try testing.expectEqual(@as(u64, 1150), sess.stats.context_used);
+    try testing.expectEqual(@as(u64, 1_000_000), sess.stats.context_size);
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 9: tool row opens and prefers L2 on_result text" {
+    const desc = test_descriptor(.acp);
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var fake = FakeAdapter.init(testing.allocator);
+    defer fake.deinit();
+    var sess = try Session.init(testing.allocator, &desc, fake.wire_adapter(), child.ops(), .{});
+    defer sess.deinit();
+
+    try sess.open();
+    try sess.on_line("READY:s1");
+    try sess.prompt("p1", &.{.{ .text = "run" }});
+    try sess.on_line("TOOL_START:call-7|codemode|{\"code\":\"return 1\"}");
+    try testing.expectEqualStrings("call-7", sess.active_codemode_call_id());
+
+    // L2 MCP server reports real result text; product only reports short summary.
+    try sess.on_mcp_result("call-7", "real L2 codemode output", false);
+    try sess.on_line("TOOL_END:call-7|short product summary");
+    try testing.expectEqualStrings("", sess.active_codemode_call_id());
+
+    const evs = try sess.take_events();
+    defer free_events(testing.allocator, evs);
+    var saw_end = false;
+    for (evs) |e| {
+        if (e.event == .tool_execution_end) {
+            saw_end = true;
+            try testing.expectEqualStrings(
+                "real L2 codemode output",
+                e.event.tool_execution_end.text,
+            );
+        }
+    }
+    try testing.expect(saw_end);
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 10: record stores text, args and 4000B results" {
+    const desc = test_descriptor(.stream_json);
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var fake = FakeAdapter.init(testing.allocator);
+    defer fake.deinit();
+    var sess = try Session.init(testing.allocator, &desc, fake.wire_adapter(), child.ops(), .{});
+    defer sess.deinit();
+
+    try sess.open();
+    try sess.on_line("READY:s1");
+    try sess.prompt("p1", &.{.{ .text = "check" }});
+    try sess.on_line("TOOL_START:c1|codemode|{\"code\":\"x\"}");
+
+    const huge = try testing.allocator.alloc(u8, 6000);
+    defer testing.allocator.free(huge);
+    @memset(huge, 'A');
+    try sess.on_mcp_result("c1", huge, false);
+    try sess.on_line("TOOL_END:c1|ignored");
+    try sess.on_line("TEXT:all done");
+    try sess.on_line("TURN_END");
+
+    const recs = sess.record_entries();
+    try testing.expectEqual(@as(usize, 4), recs.len);
+    try testing.expectEqualStrings("User: check", recs[0]);
+    try testing.expectEqualStrings("Tool call codemode: {\"code\":\"x\"}", recs[1]);
+    try testing.expect(std.mem.indexOf(u8, recs[2], "2000 bytes cut") != null);
+    try testing.expect(recs[2].len < 4100);
+    try testing.expectEqualStrings("Assistant: all done", recs[3]);
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 11: rules_place system vs every_prompt /usage" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // rules_place == .system appends rules to system text.
+    const sys_with = try Session.build_system_text(arena, "BASE", "RULES", .system);
+    try testing.expectEqualStrings("BASE\n\nRULES", sys_with);
+    const sys_without = try Session.build_system_text(arena, "BASE", "RULES", .every_prompt);
+    try testing.expectEqualStrings("BASE", sys_without);
+
+    // rules_place == .every_prompt prepends rules to normal prompts, skips /usage.
+    const desc = test_descriptor(.acp);
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var fake = FakeAdapter.init(testing.allocator);
+    defer fake.deinit();
+    var sess = try Session.init(
+        testing.allocator,
+        &desc,
+        fake.wire_adapter(),
+        child.ops(),
+        .{ .rules_block = "[rules]" },
+    );
+    defer sess.deinit();
+
+    try sess.open();
+    try sess.on_line("READY:s1");
+    try sess.prompt("p1", &.{.{ .text = "/usage" }});
+    try testing.expectEqualStrings("PROMPT:/usage", child.written.items[1]);
+    try sess.on_line("TURN_END");
+
+    try sess.prompt("p2", &.{.{ .text = "do work" }});
+    try testing.expectEqualStrings("PROMPT:[rules]|do work", child.written.items[2]);
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session rule 12: session API events use descriptor id provider" {
+    const desc = test_descriptor(.acp);
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var fake = FakeAdapter.init(testing.allocator);
+    defer fake.deinit();
+    var sess = try Session.init(
+        testing.allocator,
+        &desc,
+        fake.wire_adapter(),
+        child.ops(),
+        .{ .model = "gemini-4-neon" },
+    );
+    defer sess.deinit();
+
+    try sess.open();
+    try sess.on_line("READY:s-ev");
+    const st = sess.get_state();
+    try testing.expectEqualStrings("antigravity", st.provider);
+    try testing.expectEqualStrings("s-ev", st.session_id);
+    try testing.expect(!st.streaming);
+
+    try sess.prompt("p1", &.{.{ .text = "hi" }});
+    try sess.on_line("TEXT:hello");
+    try sess.on_line("TURN_END");
+
+    const evs = try sess.take_events();
+    defer free_events(testing.allocator, evs);
+
+    var saw_agent_start = false;
+    var saw_delta = false;
+    var saw_agent_end = false;
+    var saw_settled = false;
+    for (evs) |e| {
+        switch (e.event) {
+            .agent_start => saw_agent_start = true,
+            .message_delta => |d| if (std.mem.eql(u8, d.delta, "hello")) {
+                saw_delta = true;
+            },
+            .agent_end => saw_agent_end = true,
+            .agent_settled => |s| if (!s.aborted) {
+                saw_settled = true;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_agent_start);
+    try testing.expect(saw_delta);
+    try testing.expect(saw_agent_end);
+    try testing.expect(saw_settled);
+}

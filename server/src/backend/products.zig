@@ -1,0 +1,892 @@
+//! Layer 6 (product descriptors): static descriptors, file template rendering, environment
+//! helpers, and `/usage` passthrough for Claude Code (`claude-code`) and Antigravity (`antigravity`).
+//!
+//! Every product runs with Ymir's codemode MCP server as the sole effect path. Built-in write and
+//! shell tools are disabled, user config is excluded, API-key environment variables are stripped so
+//! the product keeps its own subscription login, and all paths stay confined to the per-session
+//! folder.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const descriptor = @import("descriptor.zig");
+const Descriptor = descriptor.Descriptor;
+const ArgvPart = descriptor.ArgvPart;
+const EnvSet = descriptor.EnvSet;
+const FileSpec = descriptor.FileSpec;
+const Levers = descriptor.Levers;
+const PlaceholderValues = descriptor.PlaceholderValues;
+const RulesPlace = descriptor.RulesPlace;
+const TemplateId = descriptor.TemplateId;
+const BackendChild = @import("child.zig");
+const SessionFile = BackendChild.SessionFile;
+const wire = @import("wire.zig");
+const Session = @import("session.zig");
+const fold = @import("fold.zig");
+const host = @import("../host/host.zig");
+
+/// Closed set of built-in backend product identifiers.
+pub const ProductId = enum {
+    @"claude-code",
+    antigravity,
+
+    pub fn id(self: ProductId) []const u8 {
+        return switch (self) {
+            .@"claude-code" => CLAUDE_CODE_ID,
+            .antigravity => ANTIGRAVITY_ID,
+        };
+    }
+};
+
+pub const CLAUDE_CODE_ID = "claude-code";
+pub const ANTIGRAVITY_ID = "antigravity";
+
+/// Environment variable set on Claude Code ONLY when the user explicitly configured an OAuth
+/// token in Ymir's settings (`claude setup-token`).
+pub const CLAUDE_OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// MCP tool call timeout (ms) passed to Claude Code; codemode enforces its own bounds.
+pub const CLAUDE_MCP_TOOL_TIMEOUT_MS = "86400000";
+
+/// Maximum MCP output tokens passed to Claude Code; exceeds codemode's output bound.
+pub const CLAUDE_MAX_MCP_OUTPUT_TOKENS = "200000";
+
+/// ACP `clientInfo.name` sent to `agy` 1.5+.
+pub const CLIENT_NAME = "ymir";
+
+/// ACP `clientInfo.version` sent to `agy` 1.5+.
+pub const CLIENT_VERSION = host.VERSION;
+
+/// Brief bridge prepended before Ymir's system prompt when running through Antigravity ACP with
+/// the codemode MCP server.
+pub const AGY_YMIR_BRIDGE =
+    "You are running inside Ymir. Ymir's `codemode` tool is exposed as the eager MCP tool " ++
+    "`mcp_ymir_codemode`; built-in Antigravity file, search, shell, artifact, and subagent tools " ++
+    "are disabled. Use `mcp_ymir_codemode` for all reading, searching, editing, shell, ask_user, " ++
+    "planning, and worker actions, and follow the Ymir instructions below over any conflicting " ++
+    "generic harness instructions.\n\n" ++
+    "Its `code` argument is a Lua 5.4 script, never Python: " ++
+    "`local r = tools.read{path=\"src/a.zig\"}; text(r)`. Write no Python anywhere: no " ++
+    "`print(default_api...)`, `import`, `def` or f-strings, no inline Python flags or heredocs " ++
+    "in tools.bash, no scratch scripts. Process data in Lua (json.decode, read_json, jsonl, " ++
+    "string.*, re.*, loops). Ignore the harness's <artifacts> scratch-script guidance, its " ++
+    "list_resources/read_resource tools and its rule to link files and symbols with file:// " ++
+    "links and line ranges: plain paths are enough, and never spend a call to find line numbers. " ++
+    "Keep `toolAction` and `toolSummary` to a few words.\n\n";
+
+/// Claude Code backend descriptor (`claude-code`, verified against Claude Code 2.1.332).
+/// Never passes `--bare`, `--no-session-persistence`, `--allow-dangerously-skip-permissions`,
+/// `--dangerously-skip-permissions`, or `--settings`.
+pub const CLAUDE_CODE: Descriptor = .{
+    .id = CLAUDE_CODE_ID,
+    .product = "Claude Code",
+    .exe_names = &.{"claude"},
+    .exe_paths = &.{},
+    .version_args = &.{"--version"},
+    .min_version = .{ .major = 2, .minor = 1, .patch = 332 },
+    .wire = .stream_json,
+    .files = &.{
+        .{ .path = "mcp.json", .template = .mcp_json },
+        .{ .path = "system.md", .template = .system_md },
+    },
+    .argv = &.{
+        .{ .tokens = &.{
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--permission-prompt-tool",
+            "stdio",
+            "--tools",
+            "",
+            "--mcp-config",
+            "{mcp_config}",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+            "--disable-slash-commands",
+            "--system-prompt-file",
+            "{system_file}",
+            "--allowedTools",
+            "mcp__ymir__codemode",
+        } },
+        .{ .tokens = &.{ "--model", "{model}" }, .optional = true },
+        .{ .tokens = &.{ "--effort", "{effort}" }, .optional = true },
+        .{ .tokens = &.{ "--resume", "{resume}" }, .optional = true },
+        .{ .tokens = &.{ "--autocompact", "{autocompact}" }, .optional = true },
+    },
+    .env_drop = &.{
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+    },
+    .env_drop_prefix = &.{"ANTHROPIC_"},
+    .env_set = &.{
+        .{ .key = "MCP_TOOL_TIMEOUT", .value = CLAUDE_MCP_TOOL_TIMEOUT_MS },
+        .{ .key = "MAX_MCP_OUTPUT_TOKENS", .value = CLAUDE_MAX_MCP_OUTPUT_TOKENS },
+        .{ .key = "CLAUDE_CODE_DISABLE_AUTO_MEMORY", .value = "1" },
+        .{ .key = "CLAUDE_CODE_DISABLE_CLAUDE_MDS", .value = "1" },
+        .{ .key = "DISABLE_TELEMETRY", .value = "1" },
+    },
+    .tool_name = "mcp__ymir__codemode",
+    .inert_tools = &.{},
+    .levels = &.{ "low", "medium", "high", "xhigh", "max" },
+    .level_config = "--effort",
+    .window_default = 200_000,
+    .login_hint = "claude auth login",
+    .rules_place = .system,
+    .call_filters = &.{},
+    .max_children = descriptor.DEFAULT_MAX_CHILDREN,
+    .sandbox_trees = &.{
+        "~/.claude",
+        "~/.claude.json",
+        "~/.local/share/claude",
+        "~/.local/state/claude",
+        "~/.cache/claude",
+    },
+    .levers = Levers.ALL,
+};
+
+/// Antigravity `agy` backend descriptor (`antigravity`, verified against `agy` 1.5.20).
+pub const ANTIGRAVITY: Descriptor = .{
+    .id = ANTIGRAVITY_ID,
+    .product = "Antigravity",
+    .exe_names = &.{"agy"},
+    .exe_paths = &.{"$HOME/.local/bin/agy"},
+    .version_args = &.{"--version"},
+    .min_version = .{ .major = 1, .minor = 5, .patch = 20 },
+    .wire = .acp,
+    .files = &.{
+        .{ .path = "config/agents/ymir.md", .template = .agy_agent_md },
+        .{ .path = "config/mcp_config.json", .template = .agy_mcp_config_json },
+    },
+    .argv = &.{
+        .{ .tokens = &.{
+            "acp",
+            "--gemini-dir",
+            "{folder_rel_home}",
+            "--agent",
+            "ymir",
+            "--disable-telemetry",
+            "--dangerously-skip-permissions",
+        } },
+    },
+    .env_drop = &.{
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GCLOUD_PROJECT",
+        "CLOUDSDK_CORE_PROJECT",
+        "GEMINI_HOME",
+        "BROWSER",
+        "TMPDIR",
+        "PYTHONUNBUFFERED",
+        "ANTIGRAVITY_HARNESS_PATH",
+    },
+    .env_drop_prefix = &.{
+        "GOOGLE_CLOUD_",
+        "AGY_ACP_",
+    },
+    .env_set = &.{},
+    .tool_name = "mcp_ymir_codemode",
+    .inert_tools = &.{
+        "manage_task",
+        "list_resources",
+        "read_resource",
+    },
+    .levels = &.{ "low", "medium", "high", "xhigh" },
+    .level_config = "thought_level",
+    .window_default = 1_048_576,
+    .login_hint = "run `agy` once and sign in with Google",
+    .rules_place = .every_prompt,
+    .call_filters = &.{ .inline_python, .lua_hint },
+    .max_children = descriptor.DEFAULT_MAX_CHILDREN,
+    .sandbox_trees = &.{
+        "~/.config/antigravity-cli",
+        "~/.local/share/antigravity-cli",
+        "~/.cache/antigravity-cli",
+        "~/Library/Application Support/antigravity-cli",
+    },
+    .levers = Levers.ALL,
+};
+
+/// All built-in backend product descriptors in deterministic order.
+pub const ALL: []const *const Descriptor = &.{ &CLAUDE_CODE, &ANTIGRAVITY };
+
+/// Parses a closed backend product id string.
+pub fn parse_id(id: []const u8) ?ProductId {
+    return std.meta.stringToEnum(ProductId, id);
+}
+
+/// Returns the static descriptor for `id`.
+pub fn descriptor_for(id: ProductId) *const Descriptor {
+    return switch (id) {
+        .@"claude-code" => &CLAUDE_CODE,
+        .antigravity => &ANTIGRAVITY,
+    };
+}
+
+/// Looks up a built-in descriptor by provider id (`claude-code`, `antigravity`).
+pub fn descriptor_by_id(id: []const u8) ?*const Descriptor {
+    const pid = parse_id(id) orelse return null;
+    return descriptor_for(pid);
+}
+
+/// Validates every built-in descriptor through layer 0's `descriptor.validate`.
+pub fn validate_all(diag: *descriptor.Validation) descriptor.ValidateError!void {
+    for (ALL) |desc| {
+        try descriptor.validate(desc, diag);
+    }
+}
+
+/// Returns extra environment entries for Claude Code. Adds `CLAUDE_CODE_OAUTH_TOKEN` ONLY when
+/// `oauth_token` is non-empty (user-configured in settings).
+pub fn claude_extra_env(
+    arena: Allocator,
+    oauth_token: ?[]const u8,
+) Allocator.Error![]const EnvSet {
+    const token = oauth_token orelse return &.{};
+    const trimmed = std.mem.trim(u8, token, " \t\r\n");
+    if (trimmed.len == 0) return &.{};
+    const out = try arena.alloc(EnvSet, 1);
+    out[0] = .{
+        .key = CLAUDE_OAUTH_TOKEN_ENV,
+        .value = try arena.dupe(u8, trimmed),
+    };
+    return out;
+}
+
+/// Inputs used to render a backend's session-folder files.
+pub const FileRenderContext = struct {
+    /// Absolute path to the `ymir-server` binary.
+    ymir_server_exe: []const u8 = "",
+    /// Private Unix socket path passed to `ymir-server --mcp-stdio <socket>`.
+    /// When empty for `agy_mcp_config_json`, writes `{"mcpServers":{}}` (used by `/usage`).
+    mcp_socket: []const u8 = "",
+    /// Ymir's system prompt text.
+    system_prompt: []const u8 = "",
+    /// Ymir's rules block (appended to `system_md` when `rules_place == .system`).
+    rules_block: []const u8 = "",
+};
+
+/// Renders one session-folder file template into `arena`.
+pub fn render_template(
+    arena: Allocator,
+    template: TemplateId,
+    rules_place: RulesPlace,
+    ctx: FileRenderContext,
+) Allocator.Error![]u8 {
+    return switch (template) {
+        .mcp_json => render_claude_mcp_json(arena, ctx.ymir_server_exe, ctx.mcp_socket),
+        .system_md => Session.build_system_text(
+            arena,
+            ctx.system_prompt,
+            ctx.rules_block,
+            rules_place,
+        ),
+        .agy_agent_md => render_agy_agent_md(arena, ctx.system_prompt),
+        .agy_mcp_config_json => render_agy_mcp_config_json(
+            arena,
+            ctx.ymir_server_exe,
+            ctx.mcp_socket,
+        ),
+    };
+}
+
+/// Renders all files declared in `desc.files` into `arena`.
+pub fn render_files(
+    arena: Allocator,
+    desc: *const Descriptor,
+    ctx: FileRenderContext,
+) Allocator.Error![]SessionFile {
+    const out = try arena.alloc(SessionFile, desc.files.len);
+    for (desc.files, 0..) |spec, i| {
+        out[i] = .{
+            .path = spec.path,
+            .content = try render_template(arena, spec.template, desc.rules_place, ctx),
+        };
+    }
+    return out;
+}
+
+fn render_claude_mcp_json(
+    arena: Allocator,
+    ymir_server_exe: []const u8,
+    mcp_socket: []const u8,
+) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "{\"mcpServers\":{\"ymir\":{\"command\":");
+    try wire.append_json_string(&out, arena, ymir_server_exe);
+    try out.appendSlice(arena, ",\"args\":[\"--mcp-stdio\",");
+    try wire.append_json_string(&out, arena, mcp_socket);
+    try out.appendSlice(arena, "]}}}");
+    return out.toOwnedSlice(arena);
+}
+
+fn render_agy_agent_md(
+    arena: Allocator,
+    system_prompt: []const u8,
+) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        arena,
+        "---\n" ++
+            "name: ymir\n" ++
+            "description: Ymir's agent, every action goes through Ymir's codemode MCP tool.\n" ++
+            "tools: []\n" ++
+            "subagent: false\n" ++
+            "mainAgent: true\n" ++
+            "---\n" ++
+            "# System Prompt\n" ++
+            "{s}\n",
+        .{system_prompt},
+    );
+}
+
+fn render_agy_mcp_config_json(
+    arena: Allocator,
+    ymir_server_exe: []const u8,
+    mcp_socket: []const u8,
+) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (ymir_server_exe.len == 0 or mcp_socket.len == 0) {
+        try out.appendSlice(arena, "{\"mcpServers\":{}}");
+        return out.toOwnedSlice(arena);
+    }
+    try out.appendSlice(arena, "{\"mcpServers\":{\"ymir\":{\"command\":");
+    try wire.append_json_string(&out, arena, ymir_server_exe);
+    try out.appendSlice(arena, ",\"args\":[\"--mcp-stdio\",");
+    try wire.append_json_string(&out, arena, mcp_socket);
+    try out.appendSlice(
+        arena,
+        "],\"timeoutSeconds\":-1,\"tools\":{\"codemode\":{\"eager\":true}}}}}",
+    );
+    return out.toOwnedSlice(arena);
+}
+
+/// Inputs used to compute argv placeholder values for one backend child start.
+pub const LaunchValues = struct {
+    /// Absolute session folder path (`<ymir_home>/backends/<id>/<session>`).
+    folder: []const u8,
+    /// User's HOME directory (used to compute `{folder_rel_home}`).
+    home: []const u8,
+    /// Active model id (without the `<provider>/` prefix).
+    model: []const u8 = "",
+    /// Active thinking / effort level (empty when unset).
+    effort: []const u8 = "",
+    /// Product session id to resume (Claude `--resume`; empty for fresh session).
+    @"resume": []const u8 = "",
+    /// Effective context window for Claude `--autocompact` (0 uses `desc.window_default`).
+    context_window: u64 = 0,
+};
+
+/// Builds `PlaceholderValues` for `desc` from `launch`, allocating strings in `arena`.
+pub fn build_placeholder_values(
+    arena: Allocator,
+    desc: *const Descriptor,
+    launch: LaunchValues,
+) error{ OutOfMemory, InvalidPath }!PlaceholderValues {
+    const rel_home: []const u8 = if (desc.wire == .acp and launch.home.len > 0)
+        try BackendChild.folder_rel_home(arena, launch.home, launch.folder)
+    else
+        "";
+
+    var mcp_config: []const u8 = "";
+    var system_file: []const u8 = "";
+    for (desc.files) |f| {
+        switch (f.template) {
+            .mcp_json, .agy_mcp_config_json => {
+                mcp_config = try std.fs.path.join(arena, &.{ launch.folder, f.path });
+            },
+            .system_md, .agy_agent_md => {
+                system_file = try std.fs.path.join(arena, &.{ launch.folder, f.path });
+            },
+        }
+    }
+
+    var autocompact: []const u8 = "";
+    if (desc.wire == .stream_json) {
+        var ac_buf: [32]u8 = undefined;
+        const formatted = fold.format_claude_autocompact(
+            &ac_buf,
+            launch.context_window,
+            desc.window_default,
+        ) catch unreachable;
+        autocompact = try arena.dupe(u8, formatted);
+    }
+
+    return .{
+        .folder = launch.folder,
+        .folder_rel_home = rel_home,
+        .mcp_config = mcp_config,
+        .system_file = system_file,
+        .model = launch.model,
+        .effort = launch.effort,
+        .@"resume" = launch.@"resume",
+        .autocompact = autocompact,
+    };
+}
+
+/// True when `blocks` is a `/usage` quota passthrough prompt for an ACP backend (`agy`).
+/// Passthrough prompts skip Ymir's rules block and fold handoff so `agy` answers directly
+/// without calling the model.
+pub fn is_usage_passthrough(desc: *const Descriptor, blocks: []const wire.Block) bool {
+    if (desc.wire != .acp) return false;
+    if (blocks.len != 1) return false;
+    return switch (blocks[0]) {
+        .text => |t| std.mem.eql(u8, t, Session.USAGE_PROMPT),
+        .image => false,
+    };
+}
+
+/// Returns the canonical single-block `/usage` prompt payload.
+pub fn usage_prompt_blocks() []const wire.Block {
+    const S = struct {
+        const blocks = [_]wire.Block{.{ .text = Session.USAGE_PROMPT }};
+    };
+    return &S.blocks;
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const testing = std.testing;
+const AcpAdapter = @import("wire_acp.zig");
+
+// no reference test: `git grep -n "backend_products\|CLAUDE_CODE_DISABLE_AUTO_MEMORY" a0301b53d`
+// finds nothing; layer 6 codemode-only product descriptors are new in the Zig backend library.
+test "backend_products: claude-code and antigravity pass L0 validation" {
+    var diag: descriptor.Validation = .{};
+    try validate_all(&diag);
+    try testing.expectEqualStrings("", diag.field);
+
+    try testing.expect(parse_id("claude-code") == .@"claude-code");
+    try testing.expect(parse_id("antigravity") == .antigravity);
+    try testing.expect(parse_id("codex") == null);
+    try testing.expectEqual(&CLAUDE_CODE, descriptor_by_id("claude-code").?);
+    try testing.expectEqual(&ANTIGRAVITY, descriptor_by_id("antigravity").?);
+    try testing.expect(descriptor_by_id("unknown") == null);
+
+    // Verify exact descriptor metadata against spec 3.7.
+    try testing.expectEqual(descriptor.Wire.stream_json, CLAUDE_CODE.wire);
+    try testing.expectEqualStrings("mcp__ymir__codemode", CLAUDE_CODE.tool_name);
+    try testing.expectEqual(@as(usize, 0), CLAUDE_CODE.inert_tools.len);
+    try testing.expectEqual(@as(u32, 200_000), CLAUDE_CODE.window_default);
+    try testing.expectEqual(RulesPlace.system, CLAUDE_CODE.rules_place);
+    try testing.expectEqual(@as(u32, 4), CLAUDE_CODE.max_children);
+    try testing.expectEqualStrings("claude auth login", CLAUDE_CODE.login_hint);
+    try testing.expectEqual(@as(usize, 5), CLAUDE_CODE.levels.len);
+    try testing.expectEqual(@as(usize, 5), CLAUDE_CODE.sandbox_trees.len);
+
+    try testing.expectEqual(descriptor.Wire.acp, ANTIGRAVITY.wire);
+    try testing.expectEqualStrings("mcp_ymir_codemode", ANTIGRAVITY.tool_name);
+    try testing.expectEqual(@as(usize, 3), ANTIGRAVITY.inert_tools.len);
+    try testing.expectEqualStrings("manage_task", ANTIGRAVITY.inert_tools[0]);
+    try testing.expectEqualStrings("list_resources", ANTIGRAVITY.inert_tools[1]);
+    try testing.expectEqualStrings("read_resource", ANTIGRAVITY.inert_tools[2]);
+    try testing.expectEqual(@as(u32, 1_048_576), ANTIGRAVITY.window_default);
+    try testing.expectEqual(RulesPlace.every_prompt, ANTIGRAVITY.rules_place);
+    try testing.expectEqual(@as(u32, 4), ANTIGRAVITY.max_children);
+    try testing.expectEqualStrings("run `agy` once and sign in with Google", ANTIGRAVITY.login_hint);
+    try testing.expectEqual(@as(usize, 2), ANTIGRAVITY.call_filters.len);
+    try testing.expectEqual(descriptor.CallFilter.inline_python, ANTIGRAVITY.call_filters[0]);
+    try testing.expectEqual(descriptor.CallFilter.lua_hint, ANTIGRAVITY.call_filters[1]);
+    try testing.expectEqualStrings("$HOME/.local/bin/agy", ANTIGRAVITY.exe_paths[0]);
+}
+
+// no reference test: `git grep -n "backend_products\|--strict-mcp-config" a0301b53d` finds nothing;
+// codemode-only Claude argv construction is new for P8.
+test "backend_products: claude-code argv expansion and forbidden flags" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Forbidden flags must never appear in CLAUDE_CODE.argv.
+    const forbidden = [_][]const u8{
+        "--bare",
+        "--no-session-persistence",
+        "--allow-dangerously-skip-permissions",
+        "--dangerously-skip-permissions",
+        "--settings",
+    };
+    for (CLAUDE_CODE.argv) |part| {
+        for (part.tokens) |tok| {
+            for (forbidden) |bad| {
+                try testing.expect(!std.mem.eql(u8, tok, bad));
+            }
+        }
+    }
+
+    // Full launch with model, effort, resume, and autocompact.
+    const values = try build_placeholder_values(arena, &CLAUDE_CODE, .{
+        .folder = "/tmp/ymir/backends/claude-code/s1",
+        .home = "/Users/alice",
+        .model = "claude-haiku-5-5",
+        .effort = "low",
+        .@"resume" = "sess-42",
+        .context_window = 200_000,
+    });
+    const argv = try descriptor.resolve_argv(arena, "/opt/homebrew/bin/claude", &CLAUDE_CODE, values);
+
+    const expected = [_][]const u8{
+        "/opt/homebrew/bin/claude",
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+        "--tools",
+        "",
+        "--mcp-config",
+        "/tmp/ymir/backends/claude-code/s1/mcp.json",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--disable-slash-commands",
+        "--system-prompt-file",
+        "/tmp/ymir/backends/claude-code/s1/system.md",
+        "--allowedTools",
+        "mcp__ymir__codemode",
+        "--model",
+        "claude-haiku-5-5",
+        "--effort",
+        "low",
+        "--resume",
+        "sess-42",
+        "--autocompact",
+        "200000",
+    };
+    try testing.expectEqual(expected.len, argv.len);
+    for (expected, argv) |want, got| {
+        try testing.expectEqualStrings(want, got);
+    }
+
+    // Optional groups (--effort, --resume) drop when empty.
+    const minimal_values = try build_placeholder_values(arena, &CLAUDE_CODE, .{
+        .folder = "/tmp/ymir/backends/claude-code/s2",
+        .home = "/Users/alice",
+        .model = "claude-sonnet-4-6",
+    });
+    const minimal_argv = try descriptor.resolve_argv(arena, "claude", &CLAUDE_CODE, minimal_values);
+    for (minimal_argv) |tok| {
+        try testing.expect(!std.mem.eql(u8, tok, "--effort"));
+        try testing.expect(!std.mem.eql(u8, tok, "--resume"));
+    }
+    try testing.expectEqualStrings("200000", minimal_argv[minimal_argv.len - 1]);
+}
+
+// no reference test: `git grep -n "backend_products\|--dangerously-skip-permissions" a0301b53d`
+// finds nothing for agy CLI; agy 1.5.20 argv template is new for P8.
+test "backend_products: antigravity argv expansion with folder_rel_home" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Folder under HOME.
+    const under_home = try build_placeholder_values(arena, &ANTIGRAVITY, .{
+        .folder = "/Users/alice/.ymir/backends/antigravity/s1",
+        .home = "/Users/alice",
+    });
+    const argv1 = try descriptor.resolve_argv(
+        arena,
+        "/Users/alice/.local/bin/agy",
+        &ANTIGRAVITY,
+        under_home,
+    );
+    const want1 = [_][]const u8{
+        "/Users/alice/.local/bin/agy",
+        "acp",
+        "--gemini-dir",
+        ".ymir/backends/antigravity/s1",
+        "--agent",
+        "ymir",
+        "--disable-telemetry",
+        "--dangerously-skip-permissions",
+    };
+    try testing.expectEqual(want1.len, argv1.len);
+    for (want1, argv1) |w, g| try testing.expectEqualStrings(w, g);
+
+    // Folder outside HOME (under /tmp) uses ../ traversal.
+    const under_tmp = try build_placeholder_values(arena, &ANTIGRAVITY, .{
+        .folder = "/tmp/ymir-probe/antigravity/s2",
+        .home = "/Users/alice",
+    });
+    const argv2 = try descriptor.resolve_argv(arena, "agy", &ANTIGRAVITY, under_tmp);
+    try testing.expectEqualStrings("../../tmp/ymir-probe/antigravity/s2", argv2[3]);
+}
+
+// no reference test: `git grep -n "render_template\|agy_agent_md" a0301b53d` finds nothing;
+// descriptor file template rendering is new for P8.
+test "backend_products: file rendering for claude-code and antigravity" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Claude Code files: mcp.json + system.md (rules appended because rules_place == .system).
+    const claude_files = try render_files(arena, &CLAUDE_CODE, .{
+        .ymir_server_exe = "/usr/local/bin/ymir-server",
+        .mcp_socket = "/tmp/sock/server.sock",
+        .system_prompt = "Base system prompt.",
+        .rules_block = "<rules>Keep it short.</rules>",
+    });
+    try testing.expectEqual(@as(usize, 2), claude_files.len);
+    try testing.expectEqualStrings("mcp.json", claude_files[0].path);
+    try testing.expectEqualStrings(
+        "{\"mcpServers\":{\"ymir\":{\"command\":\"/usr/local/bin/ymir-server\"," ++
+            "\"args\":[\"--mcp-stdio\",\"/tmp/sock/server.sock\"]}}}",
+        claude_files[0].content,
+    );
+    // Validate JSON parses cleanly.
+    const parsed_claude = try std.json.parseFromSlice(std.json.Value, arena, claude_files[0].content, .{});
+    const ymir_srv = parsed_claude.value.object.get("mcpServers").?.object.get("ymir").?.object;
+    try testing.expectEqualStrings("/usr/local/bin/ymir-server", ymir_srv.get("command").?.string);
+
+    try testing.expectEqualStrings("system.md", claude_files[1].path);
+    try testing.expectEqualStrings(
+        "Base system prompt.\n\n<rules>Keep it short.</rules>",
+        claude_files[1].content,
+    );
+
+    // Antigravity files: config/agents/ymir.md + config/mcp_config.json.
+    const agy_files = try render_files(arena, &ANTIGRAVITY, .{
+        .ymir_server_exe = "/usr/local/bin/ymir-server",
+        .mcp_socket = "/tmp/sock/agy.sock",
+        .system_prompt = "Ymir system text.",
+        .rules_block = "<rules>Per prompt.</rules>",
+    });
+    try testing.expectEqual(@as(usize, 2), agy_files.len);
+    try testing.expectEqualStrings("config/agents/ymir.md", agy_files[0].path);
+    try testing.expectEqualStrings(
+        "---\n" ++
+            "name: ymir\n" ++
+            "description: Ymir's agent, every action goes through Ymir's codemode MCP tool.\n" ++
+            "tools: []\n" ++
+            "subagent: false\n" ++
+            "mainAgent: true\n" ++
+            "---\n" ++
+            "# System Prompt\n" ++
+            "Ymir system text.\n",
+        agy_files[0].content,
+    );
+    // Rules block must NOT be baked into ymir.md (rules_place == .every_prompt).
+    try testing.expect(std.mem.find(u8, agy_files[0].content, "<rules>") == null);
+
+    try testing.expectEqualStrings("config/mcp_config.json", agy_files[1].path);
+    const parsed_agy = try std.json.parseFromSlice(std.json.Value, arena, agy_files[1].content, .{});
+    const agy_ymir = parsed_agy.value.object.get("mcpServers").?.object.get("ymir").?.object;
+    try testing.expectEqual(@as(i64, -1), agy_ymir.get("timeoutSeconds").?.integer);
+    try testing.expect(
+        agy_ymir.get("tools").?.object.get("codemode").?.object.get("eager").?.bool,
+    );
+
+    // Empty MCP socket renders empty mcpServers (used for /usage probe).
+    const empty_mcp = try render_template(arena, .agy_mcp_config_json, .every_prompt, .{});
+    try testing.expectEqualStrings("{\"mcpServers\":{}}", empty_mcp);
+}
+
+fn env_has_key(env_list: []const []const u8, key: []const u8) bool {
+    for (env_list) |item| {
+        if (std.mem.startsWith(u8, item, key) and item.len > key.len and item[key.len] == '=') {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn env_get_value(env_list: []const []const u8, key: []const u8) ?[]const u8 {
+    for (env_list) |item| {
+        if (std.mem.startsWith(u8, item, key) and item.len > key.len and item[key.len] == '=') {
+            return item[key.len + 1 ..];
+        }
+    }
+    return null;
+}
+
+// no reference test: `git grep -n "CLAUDE_CODE_USE_BEDROCK\|AGY_ACP_" a0301b53d` only tests
+// AGY_ENV_DROP inline in Odin; Zig build_env filtering of both descriptors is verified here.
+test "backend_products: env filtering drops API keys and sets oauth only when configured" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runner_env: std.process.Environ.Map = .init(testing.allocator);
+    defer runner_env.deinit();
+    try runner_env.put("HOME", "/Users/alice");
+    try runner_env.put("PATH", "/usr/bin:/bin");
+    try runner_env.put("TMPDIR", "/var/folders/old");
+    // Claude dropped keys + prefix:
+    try runner_env.put("ANTHROPIC_API_KEY", "sk-ant-secret");
+    try runner_env.put("ANTHROPIC_AUTH_TOKEN", "tok-secret");
+    try runner_env.put("ANTHROPIC_BASE_URL", "https://proxy.invalid");
+    try runner_env.put("ANTHROPIC_CUSTOM_HEADER", "x");
+    try runner_env.put("CLAUDE_CONFIG_DIR", "/tmp/other-claude");
+    try runner_env.put("CLAUDE_CODE_USE_BEDROCK", "1");
+    try runner_env.put("CLAUDE_CODE_USE_VERTEX", "1");
+    // Antigravity dropped keys + prefixes:
+    try runner_env.put("GEMINI_API_KEY", "gem-secret");
+    try runner_env.put("GOOGLE_API_KEY", "goog-secret");
+    try runner_env.put("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/creds.json");
+    try runner_env.put("GCLOUD_PROJECT", "proj-1");
+    try runner_env.put("CLOUDSDK_CORE_PROJECT", "proj-2");
+    try runner_env.put("GEMINI_HOME", "/tmp/gem");
+    try runner_env.put("BROWSER", "/usr/bin/open");
+    try runner_env.put("PYTHONUNBUFFERED", "1");
+    try runner_env.put("ANTIGRAVITY_HARNESS_PATH", "/tmp/harness");
+    try runner_env.put("GOOGLE_CLOUD_PROJECT", "proj-3");
+    try runner_env.put("AGY_ACP_FORCE_FILE_STORAGE", "1");
+
+    // Claude without configured oauth token:
+    const no_oauth = try claude_extra_env(arena, null);
+    try testing.expectEqual(@as(usize, 0), no_oauth.len);
+    const claude_env = try BackendChild.build_env(
+        arena,
+        &runner_env,
+        &CLAUDE_CODE,
+        "/tmp/session/tmp",
+        no_oauth,
+    );
+    try testing.expect(!env_has_key(claude_env, "ANTHROPIC_API_KEY"));
+    try testing.expect(!env_has_key(claude_env, "ANTHROPIC_AUTH_TOKEN"));
+    try testing.expect(!env_has_key(claude_env, "ANTHROPIC_BASE_URL"));
+    try testing.expect(!env_has_key(claude_env, "ANTHROPIC_CUSTOM_HEADER"));
+    try testing.expect(!env_has_key(claude_env, "CLAUDE_CONFIG_DIR"));
+    try testing.expect(!env_has_key(claude_env, "CLAUDE_CODE_USE_BEDROCK"));
+    try testing.expect(!env_has_key(claude_env, "CLAUDE_CODE_USE_VERTEX"));
+    try testing.expect(!env_has_key(claude_env, CLAUDE_OAUTH_TOKEN_ENV));
+    try testing.expectEqualStrings("/tmp/session/tmp", env_get_value(claude_env, "TMPDIR").?);
+    try testing.expectEqualStrings("1", env_get_value(claude_env, "CLAUDE_CODE_DISABLE_AUTO_MEMORY").?);
+    try testing.expectEqualStrings("1", env_get_value(claude_env, "CLAUDE_CODE_DISABLE_CLAUDE_MDS").?);
+    try testing.expectEqualStrings("1", env_get_value(claude_env, "DISABLE_TELEMETRY").?);
+    try testing.expectEqualStrings(CLAUDE_MCP_TOOL_TIMEOUT_MS, env_get_value(claude_env, "MCP_TOOL_TIMEOUT").?);
+    try testing.expectEqualStrings(CLAUDE_MAX_MCP_OUTPUT_TOKENS, env_get_value(claude_env, "MAX_MCP_OUTPUT_TOKENS").?);
+
+    // Claude with configured oauth token:
+    const with_oauth = try claude_extra_env(arena, "  oauth-user-token  ");
+    try testing.expectEqual(@as(usize, 1), with_oauth.len);
+    const claude_env_oauth = try BackendChild.build_env(
+        arena,
+        &runner_env,
+        &CLAUDE_CODE,
+        "/tmp/session/tmp",
+        with_oauth,
+    );
+    try testing.expectEqualStrings(
+        "oauth-user-token",
+        env_get_value(claude_env_oauth, CLAUDE_OAUTH_TOKEN_ENV).?,
+    );
+
+    // Antigravity env filtering:
+    const agy_env = try BackendChild.build_env(
+        arena,
+        &runner_env,
+        &ANTIGRAVITY,
+        "/tmp/agy/tmp",
+        &.{},
+    );
+    try testing.expect(!env_has_key(agy_env, "GEMINI_API_KEY"));
+    try testing.expect(!env_has_key(agy_env, "GOOGLE_API_KEY"));
+    try testing.expect(!env_has_key(agy_env, "GOOGLE_APPLICATION_CREDENTIALS"));
+    try testing.expect(!env_has_key(agy_env, "GCLOUD_PROJECT"));
+    try testing.expect(!env_has_key(agy_env, "CLOUDSDK_CORE_PROJECT"));
+    try testing.expect(!env_has_key(agy_env, "GEMINI_HOME"));
+    try testing.expect(!env_has_key(agy_env, "BROWSER"));
+    try testing.expect(!env_has_key(agy_env, "PYTHONUNBUFFERED"));
+    try testing.expect(!env_has_key(agy_env, "ANTIGRAVITY_HARNESS_PATH"));
+    try testing.expect(!env_has_key(agy_env, "GOOGLE_CLOUD_PROJECT"));
+    try testing.expect(!env_has_key(agy_env, "AGY_ACP_FORCE_FILE_STORAGE"));
+    try testing.expectEqualStrings("/tmp/agy/tmp", env_get_value(agy_env, "TMPDIR").?);
+    try testing.expectEqualStrings("/Users/alice", env_get_value(agy_env, "HOME").?);
+}
+
+// no reference test: `git grep -n "is_usage_passthrough" a0301b53d` finds nothing; `/usage`
+// passthrough skips rules and handoff on ACP sessions in the Zig backend library.
+test "backend_products: /usage passthrough bypasses rules and handoff on antigravity" {
+    const usage = usage_prompt_blocks();
+    const normal = [_]wire.Block{.{ .text = "hello" }};
+    try testing.expect(is_usage_passthrough(&ANTIGRAVITY, usage));
+    try testing.expect(!is_usage_passthrough(&ANTIGRAVITY, &normal));
+    try testing.expect(!is_usage_passthrough(&CLAUDE_CODE, usage));
+
+    // Verify through a real AcpAdapter + Session that /usage skips rules and handoff and
+    // sends clientInfo {name: "ymir", version: CLIENT_VERSION}.
+    const MockChild = struct {
+        written: std.ArrayList([]u8) = .empty,
+        gpa: Allocator,
+
+        fn start(_: *anyopaque, _: Session.ChildStartOptions) Session.ChildStartResult {
+            return .ok;
+        }
+        fn write_line(ctx: *anyopaque, line: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const copy = self.gpa.dupe(u8, line) catch return false;
+            self.written.append(self.gpa, copy) catch {
+                self.gpa.free(copy);
+                return false;
+            };
+            return true;
+        }
+        fn stop(_: *anyopaque) void {}
+        fn deinit(self: *@This()) void {
+            for (self.written.items) |l| self.gpa.free(l);
+            self.written.deinit(self.gpa);
+        }
+    };
+
+    var mock: MockChild = .{ .gpa = testing.allocator };
+    defer mock.deinit();
+
+    var acp = try AcpAdapter.init(testing.allocator, ANTIGRAVITY.tool_name, ANTIGRAVITY.login_hint);
+    defer acp.deinit();
+
+    var sess = try Session.init(
+        testing.allocator,
+        &ANTIGRAVITY,
+        Session.WireAdapter.from_acp(&acp),
+        .{
+            .ctx = &mock,
+            .start_fn = MockChild.start,
+            .write_line_fn = MockChild.write_line,
+            .stop_fn = MockChild.stop,
+        },
+        .{
+            .cwd = "/workspace",
+            .rules_block = "<rules>MUST NOT APPEAR IN /usage</rules>",
+            .client_name = CLIENT_NAME,
+            .client_version = CLIENT_VERSION,
+        },
+    );
+    defer sess.deinit();
+
+    try sess.open();
+    // First line must be initialize with clientInfo {"name":"ymir","version":CLIENT_VERSION}.
+    try testing.expectEqual(@as(usize, 1), mock.written.items.len);
+    try testing.expect(std.mem.find(u8, mock.written.items[0], "\"name\":\"ymir\"") != null);
+    try testing.expect(std.mem.find(u8, mock.written.items[0], CLIENT_VERSION) != null);
+
+    // Complete handshake: initialize -> session/new -> ready.
+    try sess.on_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}",
+    );
+    try sess.on_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sid-1\",\"configOptions\":[]}}",
+    );
+    try testing.expectEqual(Session.State.ready, sess.state);
+
+    // Stage a pending handoff too, then send /usage: neither rules nor handoff may be prepended.
+    try sess.set_pending_handoff("HANDOFF MUST NOT APPEAR");
+    try sess.prompt("u1", usage);
+    const sent = mock.written.items[mock.written.items.len - 1];
+    try testing.expect(std.mem.find(u8, sent, "\"text\":\"/usage\"") != null);
+    try testing.expect(std.mem.find(u8, sent, "MUST NOT APPEAR") == null);
+    // Pending handoff must remain preserved for the next normal prompt.
+    try testing.expectEqualStrings("HANDOFF MUST NOT APPEAR", sess.pending_handoff);
+}

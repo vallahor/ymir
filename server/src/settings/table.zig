@@ -64,6 +64,8 @@ pub const Kind = enum {
     unsigned_integer,
     /// true or false.
     boolean,
+    /// An object of backend id to `{path, max_children}`.
+    backends,
 };
 
 pub const Setting = struct {
@@ -102,6 +104,7 @@ pub const Setting = struct {
             .positive_integer => "an integer of 1 or more",
             .unsigned_integer => "an integer from 0 to 4294967295",
             .boolean => "true or false",
+            .backends => "an object of backend id (\"claude-code\", \"antigravity\") to {path, max_children}",
         };
     }
 };
@@ -139,7 +142,7 @@ const PROMPT_VARIANT_VALUES = values: {
     break :values names;
 };
 pub const EFFORT_ESCALATE_VALUES = [_][]const u8{ "off", "on", "force" };
-pub const DRIVER_VALUES = [_][]const u8{ "ymir", "claude-code" };
+pub const DRIVER_VALUES = [_][]const u8{ "ymir", "claude-code", "antigravity" };
 pub const SESSION_START_VALUES = [_][]const u8{ "launch_folder", "git_root" };
 /// The tags of `backends.Order` (search/backends.zig; layers.zig checks that they agree).
 pub const SEARCH_VALUES = [_][]const u8{ "fff", "rg", "builtin" };
@@ -243,6 +246,7 @@ pub const Key = enum(u8) {
     search,
     theme,
     claude_attribution,
+    backends,
 };
 
 pub const IDLE_ALARM_DEFAULT_MIN: u32 = 20;
@@ -532,6 +536,14 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
                 "settings decide; off sets the commit and pr texts to empty and " ++
                 "includeCoAuthoredBy to false; on adds nothing either and leaves Claude's " ++
                 "default attribution.",
+        },
+        .backends = .{
+            .kind = .backends,
+            .layers = NO_SESSION,
+            .effect = "Agent backend overrides by backend id (claude-code, antigravity): path " ++
+                "overrides the discovered executable (absolute path or starting with ~/), and " ++
+                "max_children sets the concurrent child limit (positive integer). No setting " ++
+                "adds argv.",
         },
     });
     for (std.enums.values(Key)) |key| keys.getPtr(key).name = @tagName(key);

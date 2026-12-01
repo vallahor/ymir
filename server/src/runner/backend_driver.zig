@@ -1,0 +1,1635 @@
+//! Layer 7 runtime driver connecting the `server/src/backend/` library (L0–L6) to Ymir's
+//! runner `Agent` seam, model catalog, codemode policy gate, worker steers, and session API.
+//!
+//! Design invariants:
+//! - Model routing: `claude-code/<m>` routes to `.native` when an enabled provider plugin uses
+//!   the `claude-subscription` credential strategy, else `.backend(.@"claude-code")` when L0
+//!   discovery finds a valid `claude` binary (`>= min_version`). `antigravity/<m>` routes to
+//!   `.backend(.antigravity)` when L0 discovery finds a valid `agy` binary (`>= min_version`).
+//!   API-key providers NEVER route through a backend.
+//! - Policy / ask flow: Backend product permission prompts are answered internally by L4
+//!   `Session` (codemode auto-allowed, every other tool denied) and NEVER emit an approval card.
+//!   When a codemode Lua script invoked over L2 `McpServer` calls a nested tool that triggers
+//!   an `ask` rule in Ymir's `Gate`, `NestedPolicy` waits on this driver's `ApprovalWait`, which
+//!   emits ONE `Output.approval` to `Runner` and blocks until `answer`/`deny`/`abort`.
+//! - Rate limits & subscription cost: `limit` rejected events and turn errors stop the turn
+//!   with the product text (no retry, no account switch). Usage records subscription cost as
+//!   included (`cost = 0`, `reported >= 1`, `unknown = 0`).
+
+const BackendDriver = @This();
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const backend = @import("../backend/root.zig");
+const descriptor = backend.descriptor;
+const products = backend.products;
+const child_module = backend.child;
+const BackendChild = child_module;
+const McpServer = backend.mcp_server;
+const wire = backend.wire;
+const StreamJsonAdapter = backend.wire_stream_json;
+const AcpAdapter = backend.wire_acp;
+const Session = backend.session;
+const FoldController = backend.fold;
+
+const agent_module = @import("agent.zig");
+const Output = agent_module.Output;
+const claude_module = @import("claude.zig");
+const protocol = @import("../wire/protocol.zig");
+const plugin = @import("../plugin/root.zig");
+const settings_layers = @import("../settings/layers.zig");
+const notes_module = @import("../agent/notes.zig");
+const agent_tools = @import("../agent/tools.zig");
+const codemode_tool_module = @import("../codemode/agent_tool.zig");
+const guard_module = @import("../sandbox/guard.zig");
+const Loop = @import("../loop/loop.zig");
+const Clock = @import("../clock.zig").Clock;
+
+pub const ANTIGRAVITY_PROVIDER = products.ANTIGRAVITY_ID;
+pub const ANTIGRAVITY_WINDOW: i64 = products.ANTIGRAVITY.window_default;
+
+/// Published Antigravity model rows (`antigravity/<id>`), offered only when L0 discovery succeeds.
+pub const ANTIGRAVITY_MODELS = [_]agent_module.Model{
+    .{
+        .provider = ANTIGRAVITY_PROVIDER,
+        .id = "gemini-4-neon",
+        .name = "Gemini 4 Neon (Antigravity)",
+        .context_window = ANTIGRAVITY_WINDOW,
+    },
+    .{
+        .provider = ANTIGRAVITY_PROVIDER,
+        .id = "gemini-4-carbon",
+        .name = "Gemini 4 Carbon (Antigravity)",
+        .context_window = ANTIGRAVITY_WINDOW,
+    },
+    .{
+        .provider = ANTIGRAVITY_PROVIDER,
+        .id = "gemini-4-argon",
+        .name = "Gemini 4 Argon (Antigravity)",
+        .context_window = ANTIGRAVITY_WINDOW,
+    },
+    .{
+        .provider = ANTIGRAVITY_PROVIDER,
+        .id = "gemini-4-hydrogen",
+        .name = "Gemini 4 Hydrogen (Antigravity)",
+        .context_window = ANTIGRAVITY_WINDOW,
+    },
+    .{
+        .provider = ANTIGRAVITY_PROVIDER,
+        .id = "gemini-3.8-flash",
+        .name = "Gemini 3.8 Flash (Antigravity)",
+        .context_window = ANTIGRAVITY_WINDOW,
+    },
+    .{
+        .provider = ANTIGRAVITY_PROVIDER,
+        .id = "claude-opus-5-5",
+        .name = "Claude Opus 5.5 (Antigravity)",
+        .context_window = ANTIGRAVITY_WINDOW,
+    },
+    .{
+        .provider = ANTIGRAVITY_PROVIDER,
+        .id = "claude-sonnet-5-5",
+        .name = "Claude Sonnet 5.5 (Antigravity)",
+        .context_window = ANTIGRAVITY_WINDOW,
+    },
+    .{
+        .provider = ANTIGRAVITY_PROVIDER,
+        .id = "gpt-oss-120b-medium",
+        .name = "GPT-OSS 120B Medium (Antigravity)",
+        .context_window = ANTIGRAVITY_WINDOW,
+    },
+};
+
+/// Closed routing decision for a `provider/model` identifier.
+pub const RouteDecision = union(enum) {
+    native,
+    backend: products.ProductId,
+};
+
+/// Resolves whether `model` (`provider/id`) runs on Ymir's native agent or an external product
+/// backend. API-key providers ALWAYS resolve to `.native`. When a `claude-subscription` provider
+/// plugin is enabled, `claude-code/<model>` stays on `.native`.
+pub fn resolve_route(
+    model: []const u8,
+    entries: []const plugin.Registry.Entry,
+) RouteDecision {
+    const slash = std.mem.findScalar(u8, model, '/') orelse return .native;
+    if (slash == 0 or slash + 1 >= model.len) return .native;
+    const provider = model[0..slash];
+    const id = products.parse_id(provider) orelse return .native;
+    return switch (id) {
+        .@"claude-code" => switch (claude_module.route_of(entries)) {
+            .native => .native,
+            .child => .{ .backend = .@"claude-code" },
+        },
+        .antigravity => .{ .backend = .antigravity },
+    };
+}
+
+/// Maps a `ProductId` to the runner's `Backend` tag.
+pub fn backend_for_product(id: products.ProductId) claude_module.Backend {
+    return switch (id) {
+        .@"claude-code" => .@"claude-code",
+        .antigravity => .antigravity,
+    };
+}
+
+/// Maps a runner `Backend` tag to a `ProductId`, or null for native/fake backends.
+pub fn product_for_backend(b: claude_module.Backend) ?products.ProductId {
+    return switch (b) {
+        .@"claude-code" => .@"claude-code",
+        .antigravity => .antigravity,
+        .ymir, .fake => null,
+    };
+}
+
+/// Per-product settings overrides read from `settings/layers.zig` (`backends.<id>`).
+pub const BackendOverrides = struct {
+    claude_code: settings_layers.BackendConfig = .{},
+    antigravity: settings_layers.BackendConfig = .{},
+
+    pub fn for_id(self: BackendOverrides, id: products.ProductId) settings_layers.BackendConfig {
+        return switch (id) {
+            .@"claude-code" => self.claude_code,
+            .antigravity => self.antigravity,
+        };
+    }
+
+    pub fn from_stack(
+        arena: Allocator,
+        stack: *const settings_layers.Stack,
+    ) Allocator.Error!BackendOverrides {
+        return .{
+            .claude_code = try settings_layers.backend_config(arena, stack, .@"claude-code"),
+            .antigravity = try settings_layers.backend_config(arena, stack, .antigravity),
+        };
+    }
+};
+
+/// Returns the static model catalog rows for a backend product.
+pub fn models_for(id: products.ProductId) []const agent_module.Model {
+    return switch (id) {
+        .@"claude-code" => &claude_module.MODELS,
+        .antigravity => &ANTIGRAVITY_MODELS,
+    };
+}
+
+/// Discovers installed backend products through L0 `DiscoveryCache` (respecting
+/// `backends.<id>.path`) and returns ONLY the model rows whose binary passed validation.
+/// Skips `claude-code` when an enabled `claude-subscription` provider plugin handles it natively.
+pub fn discovered_models(
+    arena: Allocator,
+    io: std.Io,
+    clock: Clock,
+    cache: *descriptor.DiscoveryCache,
+    environ: *const std.process.Environ.Map,
+    overrides: BackendOverrides,
+    entries: []const plugin.Registry.Entry,
+) Allocator.Error![]const agent_module.Model {
+    const probe_guard = guard_module.detect(arena, io, guard_module.Kind.native());
+    var list: std.ArrayList(agent_module.Model) = .empty;
+    for ([_]products.ProductId{ .@"claude-code", .antigravity }) |id| {
+        if (id == .@"claude-code" and claude_module.route_of(entries) == .native) continue;
+        const desc = products.descriptor_for(id);
+        const cfg = overrides.for_id(id);
+        const found = try cache.discover(io, clock, &probe_guard, .full, desc, environ, cfg.path);
+        if (found.is_offered()) {
+            try list.appendSlice(arena, models_for(id));
+        }
+    }
+    return list.items;
+}
+
+/// Test callback signature allowing deterministic codemode execution without a full harness.
+pub const TestCodemodeFn = *const fn (
+    ctx: ?*anyopaque,
+    gpa: Allocator,
+    parent_call_id: []const u8,
+    args_json: []const u8,
+    approval: agent_module.ApprovalWait,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!McpServer.CallResult;
+
+pub const Config = struct {
+    product: products.ProductId,
+    cwd: []const u8,
+    home: []const u8 = "",
+    ymir_home: []const u8 = "",
+    session_id: []const u8 = "session",
+    ymir_server_exe: []const u8 = "",
+    path_env: []const u8 = "",
+    runner_env: []const []const u8 = &.{},
+    system_prompt: []const u8 = "",
+    rules_block: []const u8 = "",
+    codemode_tool: ?*codemode_tool_module = null,
+    codemode_description: []const u8 = codemode_tool_module.DESCRIPTION,
+    codemode_schema: []const u8 = codemode_tool_module.SCHEMA,
+    path_override: ?[]const u8 = null,
+    max_children_override: ?u32 = null,
+    /// Only set when user configured `CLAUDE_CODE_OAUTH_TOKEN` in Ymir settings.
+    oauth_token: ?[]const u8 = null,
+    sandbox_guard: ?*const guard_module.Guard = null,
+    sandbox_enabled: bool = false,
+    fold_at_tokens: u64 = 0,
+    fold_keep_tokens: u64 = FoldController.DEFAULT_KEEP_TOKENS,
+    default_model: []const u8 = "",
+    thinking_level: []const u8 = "",
+    start_refusal: ?[]const u8 = null,
+    /// Worker mail/steer source (spec 3.8 #3: pushed mail becomes a steer).
+    notes: ?notes_module.Sources = null,
+    /// Optional L4 child seam override for deterministic unit/integration tests.
+    test_child_ops: ?Session.ChildOps = null,
+    /// Optional codemode execution hook for deterministic tests.
+    test_codemode_run: ?TestCodemodeFn = null,
+    test_codemode_ctx: ?*anyopaque = null,
+};
+
+const WireStorage = union(enum) {
+    stream_json: StreamJsonAdapter,
+    acp: AcpAdapter,
+
+    fn init(gpa: Allocator, desc: *const descriptor.Descriptor) Allocator.Error!WireStorage {
+        return switch (desc.wire) {
+            .stream_json => .{ .stream_json = try StreamJsonAdapter.init(
+                gpa,
+                desc.tool_name,
+            ) },
+            .acp => .{ .acp = try AcpAdapter.init(
+                gpa,
+                desc.tool_name,
+                desc.login_hint,
+            ) },
+        };
+    }
+
+    fn deinit(self: *WireStorage) void {
+        switch (self.*) {
+            .stream_json => |*a| a.deinit(),
+            .acp => |*a| a.deinit(),
+        }
+    }
+
+    fn wire_adapter(self: *WireStorage) Session.WireAdapter {
+        return switch (self.*) {
+            .stream_json => |*a| Session.WireAdapter.from_stream_json(a),
+            .acp => |*a| Session.WireAdapter.from_acp(a),
+        };
+    }
+};
+
+const OwnedOutput = struct {
+    arena: std.heap.ArenaAllocator,
+    output: Output,
+
+    fn deinit(self: *OwnedOutput) void {
+        self.arena.deinit();
+    }
+};
+
+const PendingApproval = struct {
+    nonce: agent_module.ApprovalNonce,
+    decided: bool = false,
+    outcome: agent_module.ApprovalWait.Outcome = .deny,
+};
+
+const ChildAction = union(enum) {
+    start: struct {
+        @"resume": []u8,
+        model: []u8,
+        effort: []u8,
+        fresh_session: bool,
+    },
+    write_line: []u8,
+    stop,
+    arm_cancel_timer: u64,
+    disarm_cancel_timer,
+    shutdown,
+
+    fn deinit(self: ChildAction, gpa: Allocator) void {
+        switch (self) {
+            .start => |s| {
+                if (s.@"resume".len > 0) gpa.free(s.@"resume");
+                if (s.model.len > 0) gpa.free(s.model);
+                if (s.effort.len > 0) gpa.free(s.effort);
+            },
+            .write_line => |line| gpa.free(line),
+            .stop, .arm_cancel_timer, .disarm_cancel_timer, .shutdown => {},
+        }
+    }
+};
+
+const ACTION_WAKE_TOKEN: Loop.Token = 10;
+const CANCEL_TIMER_TOKEN: Loop.Token = 11;
+const CHILD_TOKEN_BASE: Loop.Token = 100;
+
+gpa: Allocator,
+io: std.Io,
+clock: Clock,
+desc: *const descriptor.Descriptor,
+config: Config,
+
+mu: std.Io.Mutex = .init,
+approval_cond: std.Io.Condition = .init,
+stop_flag: std.atomic.Value(bool) = .init(false),
+wake: agent_module.Wake = .none,
+
+wire_storage: WireStorage = undefined,
+session: Session = undefined,
+fold_ctrl: FoldController = undefined,
+initialized: bool = false,
+opened: bool = false,
+
+mcp: ?McpServer = null,
+limiter: child_module.Limiter = .{},
+discovery: descriptor.DiscoveryCache = undefined,
+
+/// Background thread driving L1 `BackendChild` + `Loop` when running a real product child.
+child_thread: ?std.Thread = null,
+child_loop: ?*Loop = null,
+child_actions: std.ArrayList(ChildAction) = .empty,
+child_shutdown: bool = false,
+
+/// Tracked turn and approval state under `mu`.
+turn_active: bool = false,
+turn_terminal_emitted: bool = false,
+prompt_seq: u64 = 0,
+next_approval_nonce: u64 = 1,
+pending_approval: ?PendingApproval = null,
+/// Count of backend turns/calls with subscription usage reported (keeps cost accounting known $0).
+usage_reports: i64 = 0,
+
+/// FIFO outputs for `Runner.step()`, plus the most recent output kept alive until next call.
+outputs: std.ArrayList(OwnedOutput) = .empty,
+current_output: ?OwnedOutput = null,
+
+/// Selected model (`provider/id`) and cached stats strings owned by the driver.
+selected_model: std.ArrayList(u8) = .empty,
+stats_model_buf: std.ArrayList(u8) = .empty,
+stats_snapshot: agent_module.Stats = .{},
+
+pub fn init(
+    gpa: Allocator,
+    io: std.Io,
+    clock: Clock,
+    config: Config,
+) BackendDriver {
+    const desc = products.descriptor_for(config.product);
+    return .{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock,
+        .desc = desc,
+        .config = config,
+        .discovery = .init(gpa),
+        .stats_snapshot = .{
+            .provider = desc.id,
+            .context_window = desc.window_default,
+        },
+    };
+}
+
+/// Initializes the internal L3/L4/L5 objects in-place (requires a stable pointer to `self`).
+pub fn prepare(self: *BackendDriver) Allocator.Error!void {
+    if (self.initialized) return;
+    self.wire_storage = try WireStorage.init(self.gpa, self.desc);
+    errdefer self.wire_storage.deinit();
+
+    const child_ops = self.config.test_child_ops orelse self.real_child_ops();
+    const initial_model = strip_provider(self.desc.id, self.config.default_model);
+    self.session = try Session.init(
+        self.gpa,
+        self.desc,
+        self.wire_storage.wire_adapter(),
+        child_ops,
+        .{
+            .cwd = self.config.cwd,
+            .model = initial_model,
+            .level = self.config.thinking_level,
+            .rules_block = self.config.rules_block,
+            .client_name = products.CLIENT_NAME,
+            .client_version = products.CLIENT_VERSION,
+        },
+    );
+    errdefer self.session.deinit();
+
+    self.fold_ctrl = FoldController.init(self.gpa, &self.session, .{
+        .at_tokens = self.config.fold_at_tokens,
+        .keep_tokens = self.config.fold_keep_tokens,
+    });
+    if (self.config.default_model.len > 0) {
+        try self.selected_model.appendSlice(self.gpa, self.config.default_model);
+    }
+    self.initialized = true;
+}
+
+/// Starts the MCP server and background child loop (in real-child mode) and opens the L4 session.
+pub fn open(self: *BackendDriver) Allocator.Error!void {
+    try self.prepare();
+    if (self.opened) return;
+    self.opened = true;
+
+    if (self.config.test_child_ops == null) {
+        // Start L2 local MCP server in-place so its accept thread keeps a stable pointer.
+        self.mcp = .{};
+        self.mcp.?.start(self.gpa, self.io, self.mcp_config()) catch |err| {
+            self.mcp = null;
+            std.log.warn("backend_driver: mcp start failed: {t}", .{err});
+        };
+        try self.start_child_thread();
+    }
+
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    self.session.open() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    _ = try self.drain_session_events_locked();
+}
+
+/// Starts the L2 MCP server directly (useful for integration tests with a fake child + real MCP).
+pub fn start_mcp_for_test(self: *BackendDriver) McpServer.StartError![]const u8 {
+    if (self.mcp == null) {
+        self.mcp = .{};
+        errdefer self.mcp = null;
+        try self.mcp.?.start(self.gpa, self.io, self.mcp_config());
+    }
+    return self.mcp.?.socket_path();
+}
+
+pub fn set_wake(self: *BackendDriver, wake: agent_module.Wake) void {
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    self.wake = wake;
+}
+
+pub fn set_notes(self: *BackendDriver, notes: ?notes_module.Sources) void {
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    self.config.notes = notes;
+}
+
+pub fn close(self: *BackendDriver) void {
+    self.stop_flag.store(true, .release);
+    self.mu.lockUncancelable(self.io);
+    if (self.pending_approval) |*pending| {
+        pending.outcome = .stopped;
+        pending.decided = true;
+        self.approval_cond.broadcast(self.io);
+    }
+    if (self.initialized) {
+        self.session.close() catch |err| {
+            std.log.warn("backend_driver: session close failed: {t}", .{err});
+        };
+    }
+    self.child_shutdown = true;
+    const loop_ptr = self.child_loop;
+    self.mu.unlock(self.io);
+
+    if (loop_ptr) |lp| lp.post(ACTION_WAKE_TOKEN) catch |err| {
+        std.log.warn("backend_driver: loop post failed: {t}", .{err});
+    };
+    if (self.child_thread) |thread| {
+        thread.join();
+        self.child_thread = null;
+    }
+    if (self.mcp) |*srv| {
+        srv.set_abort(true);
+        srv.deinit();
+        self.mcp = null;
+    }
+    self.opened = false;
+}
+
+pub fn deinit(self: *BackendDriver) void {
+    self.close();
+    if (self.current_output) |*out| {
+        out.deinit();
+        self.current_output = null;
+    }
+    for (self.outputs.items) |*item| item.deinit();
+    self.outputs.deinit(self.gpa);
+    for (self.child_actions.items) |act| act.deinit(self.gpa);
+    self.child_actions.deinit(self.gpa);
+    self.selected_model.deinit(self.gpa);
+    self.stats_model_buf.deinit(self.gpa);
+    if (self.initialized) {
+        self.fold_ctrl.deinit();
+        self.session.deinit();
+        self.wire_storage.deinit();
+        self.initialized = false;
+    }
+    self.limiter.deinit(self.gpa);
+    self.discovery.deinit();
+}
+
+/// Returns the `runner/agent.zig` `Agent` vtable interface backed by this driver.
+pub fn agent(self: *BackendDriver) agent_module.Agent {
+    return .{ .context = self, .vtable = &vtable };
+}
+
+/// Test/driver entry point: feeds one stdout line from the child through L5 -> L4 -> outputs.
+pub fn feed_line(self: *BackendDriver, line: []const u8) Allocator.Error!void {
+    var should_wake = false;
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.fold_ctrl.on_line(line);
+        should_wake = try self.drain_session_events_locked();
+    }
+    if (should_wake) self.notify_wake();
+}
+
+/// Test/driver entry point: feeds one stderr line from the child into L4 -> outputs.
+pub fn feed_stderr_line(self: *BackendDriver, line: []const u8) Allocator.Error!void {
+    var should_wake = false;
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.session.on_stderr_line(line);
+        should_wake = try self.drain_session_events_locked();
+    }
+    if (should_wake) self.notify_wake();
+}
+
+/// Test/driver entry point: feeds child exit into L5 -> L4 -> outputs.
+pub fn feed_exit(self: *BackendDriver, info: BackendChild.ExitInfo) Allocator.Error!void {
+    var should_wake = false;
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.fold_ctrl.on_exit(info.code, info.signal, info.stop_reason);
+        should_wake = try self.drain_session_events_locked();
+    }
+    if (should_wake) self.notify_wake();
+}
+
+/// Test/driver entry point: fires the 2-second cancel timeout into L4.
+pub fn fire_cancel_timeout(self: *BackendDriver) Allocator.Error!void {
+    var should_wake = false;
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.session.on_cancel_timeout();
+        should_wake = try self.drain_session_events_locked();
+    }
+    if (should_wake) self.notify_wake();
+}
+
+/// Polls worker `notes` for pushed steers and delivers them to the backend session (spec 3.8 #3).
+pub fn poll_worker_steers(self: *BackendDriver) Allocator.Error!u32 {
+    const sources = blk: {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        break :blk self.config.notes;
+    } orelse return 0;
+
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const texts = try sources.vtable.take_steers(sources.context, arena_state.allocator());
+    if (texts.len == 0) return 0;
+
+    var delivered: u32 = 0;
+    var should_wake = false;
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (texts) |msg| {
+            const blocks = [_]wire.Block{.{ .text = msg }};
+            self.prompt_seq += 1;
+            var id_buf: [32]u8 = undefined;
+            const pid = std.fmt.bufPrint(&id_buf, "steer-{d}", .{self.prompt_seq}) catch "steer";
+            try self.session.steer(pid, &blocks);
+            delivered += 1;
+        }
+        should_wake = try self.drain_session_events_locked();
+    }
+    if (should_wake) self.notify_wake();
+    return delivered;
+}
+
+// ---------------------------------------------------------------------------
+// Agent VTable implementation
+// ---------------------------------------------------------------------------
+
+const vtable: agent_module.Agent.VTable = .{
+    .prompt = vt_prompt,
+    .steer = vt_steer,
+    .steer_pending = vt_steer_pending,
+    .abort = vt_abort,
+    .next = vt_next,
+    .answer = vt_answer,
+    .deny_note = vt_deny_note,
+    .stats = vt_stats,
+    .select_model = vt_select_model,
+    .models = vt_models,
+    .usable = vt_usable,
+    .selected = vt_selected,
+    .compact = vt_compact,
+};
+
+fn from(context: *anyopaque) *BackendDriver {
+    return @ptrCast(@alignCast(context));
+}
+
+fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
+    const self = from(context);
+    try self.prepare();
+    if (self.config.start_refusal) |why| {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.push_failure_locked(why);
+        return;
+    }
+    if (!self.opened) try self.open();
+
+    self.stop_flag.store(false, .release);
+    if (self.mcp) |*srv| srv.set_abort(false);
+
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const blocks = try input_to_blocks(arena_state.allocator(), input);
+
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    self.turn_active = true;
+    self.turn_terminal_emitted = false;
+    self.prompt_seq += 1;
+    var id_buf: [32]u8 = undefined;
+    const pid = std.fmt.bufPrint(&id_buf, "p-{d}", .{self.prompt_seq}) catch "p";
+    try self.session.prompt(pid, blocks);
+    _ = try self.drain_session_events_locked();
+}
+
+fn vt_steer(context: *anyopaque, input: protocol.Input) Allocator.Error!bool {
+    const self = from(context);
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const blocks = try input_to_blocks(arena_state.allocator(), input);
+
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (!self.initialized or !self.turn_active) return false;
+    self.prompt_seq += 1;
+    var id_buf: [32]u8 = undefined;
+    const pid = std.fmt.bufPrint(&id_buf, "s-{d}", .{self.prompt_seq}) catch "s";
+    try self.session.steer(pid, blocks);
+    _ = try self.drain_session_events_locked();
+    return true;
+}
+
+fn vt_steer_pending(context: *anyopaque) bool {
+    const self = from(context);
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (!self.initialized) return false;
+    return self.session.steer_queue_len() > 0;
+}
+
+fn vt_abort(context: *anyopaque) bool {
+    const self = from(context);
+    self.stop_flag.store(true, .release);
+    if (self.mcp) |*srv| srv.set_abort(true);
+
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (self.pending_approval) |*pending| {
+        pending.outcome = .stopped;
+        pending.decided = true;
+        self.approval_cond.broadcast(self.io);
+    }
+    if (!self.initialized or !self.turn_active) return false;
+    self.fold_ctrl.cancel() catch |err| {
+        std.log.warn("backend_driver: cancel failed: {t}", .{err});
+    };
+    _ = self.drain_session_events_locked() catch |err| {
+        std.log.warn("backend_driver: drain on abort failed: {t}", .{err});
+    };
+    return true;
+}
+
+fn vt_next(context: *anyopaque) ?Output {
+    const self = from(context);
+    // Deliver any pushed worker mail as steers before returning the next step.
+    _ = self.poll_worker_steers() catch |err| {
+        std.log.warn("backend_driver: poll steers failed: {t}", .{err});
+    };
+
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+
+    if (self.current_output) |*prev| {
+        prev.deinit();
+        self.current_output = null;
+    }
+    if (self.outputs.items.len > 0) {
+        self.current_output = self.outputs.orderedRemove(0);
+        return self.current_output.?.output;
+    }
+    if (self.turn_active) return .pending;
+    return null;
+}
+
+fn vt_answer(context: *anyopaque, key: agent_module.ApprovalKey, allow: bool) void {
+    const self = from(context);
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (self.pending_approval) |*pending| {
+        if (key.nonce == .none or key.nonce == pending.nonce) {
+            pending.outcome = if (allow) .allow else .deny;
+            pending.decided = true;
+            self.approval_cond.broadcast(self.io);
+        }
+    }
+}
+
+fn vt_deny_note(context: *anyopaque, key: agent_module.ApprovalKey, _: []const u8) void {
+    vt_answer(context, key, false);
+}
+
+fn vt_stats(context: *anyopaque) agent_module.Stats {
+    const self = from(context);
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    return self.stats_snapshot;
+}
+
+fn vt_select_model(context: *anyopaque, model: []const u8) Allocator.Error!void {
+    const self = from(context);
+    try self.prepare();
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    self.selected_model.clearRetainingCapacity();
+    if (model.len > 0) try self.selected_model.appendSlice(self.gpa, model);
+    const bare = strip_provider(self.desc.id, model);
+    if (bare.len > 0) {
+        try self.session.set_model(bare);
+        self.stats_model_buf.clearRetainingCapacity();
+        try self.stats_model_buf.appendSlice(self.gpa, bare);
+        self.stats_snapshot.model = self.stats_model_buf.items;
+        _ = try self.drain_session_events_locked();
+    }
+}
+
+fn vt_models(
+    context: *anyopaque,
+    _: Allocator,
+) Allocator.Error![]const agent_module.Model {
+    const self = from(context);
+    return models_for(self.config.product);
+}
+
+fn vt_usable(
+    context: *anyopaque,
+    _: Allocator,
+    model: []const u8,
+) Allocator.Error!bool {
+    const self = from(context);
+    return agent_module.listed(models_for(self.config.product), model);
+}
+
+fn vt_selected(context: *anyopaque) []const u8 {
+    const self = from(context);
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    return self.selected_model.items;
+}
+
+fn vt_compact(
+    context: *anyopaque,
+    _: Allocator,
+) Allocator.Error!agent_module.Compact {
+    const self = from(context);
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (!self.initialized) return .none;
+    try self.fold_ctrl.request_manual_fold();
+    _ = try self.drain_session_events_locked();
+    return .none;
+}
+
+// ---------------------------------------------------------------------------
+// L4 SessionEvent -> Runner Output translation (under `mu`)
+// ---------------------------------------------------------------------------
+
+fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
+    const events = try self.session.take_events();
+    defer self.gpa.free(events);
+    if (events.len == 0) return false;
+
+    var emitted = false;
+    for (events) |*owned| {
+        defer owned.deinit();
+        switch (owned.event) {
+            .agent_start => {
+                self.turn_active = true;
+                self.turn_terminal_emitted = false;
+            },
+            .message_start => |m| {
+                if (m.role == .assistant) {
+                    try self.push_simple_output_locked(.message_start);
+                    emitted = true;
+                }
+            },
+            .message_delta => |d| {
+                if (d.kind == .text and d.delta.len > 0) {
+                    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                    errdefer arena_state.deinit();
+                    const copy = try arena_state.allocator().dupe(u8, d.delta);
+                    try self.outputs.append(self.gpa, .{
+                        .arena = arena_state,
+                        .output = .{ .delta = copy },
+                    });
+                    emitted = true;
+                }
+            },
+            .message_end => |m| {
+                if (m.role != .assistant) continue;
+                if (m.stop == .@"error") {
+                    const msg = if (m.error_message.len > 0)
+                        m.error_message
+                    else
+                        "backend turn failed";
+                    try self.push_failure_locked(msg);
+                    emitted = true;
+                } else {
+                    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                    errdefer arena_state.deinit();
+                    const copy = try arena_state.allocator().dupe(u8, m.text);
+                    try self.outputs.append(self.gpa, .{
+                        .arena = arena_state,
+                        .output = .{ .message_end = copy },
+                    });
+                    emitted = true;
+                }
+            },
+            .tool_execution_start => |t| {
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                errdefer arena_state.deinit();
+                const a = arena_state.allocator();
+                const call_id = try a.dupe(u8, t.call_id);
+                const name = try a.dupe(u8, t.name);
+                const args = try a.dupe(u8, t.args);
+                try self.outputs.append(self.gpa, .{
+                    .arena = arena_state,
+                    .output = .{ .tool_start = .{
+                        .call_id = call_id,
+                        .name = name,
+                        .args = args,
+                    } },
+                });
+                emitted = true;
+            },
+            .tool_execution_end => |t| {
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                errdefer arena_state.deinit();
+                const a = arena_state.allocator();
+                const call_id = try a.dupe(u8, t.call_id);
+                const output_text = try a.dupe(u8, t.text);
+                try self.outputs.append(self.gpa, .{
+                    .arena = arena_state,
+                    .output = .{ .tool_end = .{
+                        .call_id = call_id,
+                        .output = output_text,
+                        .is_error = t.is_error,
+                    } },
+                });
+                emitted = true;
+            },
+            .compaction_start => {},
+            .compaction_end => |c| {
+                if (!c.aborted and c.error_message.len == 0) {
+                    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                    errdefer arena_state.deinit();
+                    const a = arena_state.allocator();
+                    const summary = try a.dupe(u8, c.summary);
+                    try self.outputs.append(self.gpa, .{
+                        .arena = arena_state,
+                        .output = .{ .compaction = .{
+                            .summary = summary,
+                            .tokens_before = @intCast(c.tokens_before),
+                            .tokens_after = @intCast(c.tokens_after),
+                        } },
+                    });
+                    emitted = true;
+                } else if (c.error_message.len > 0) {
+                    try self.push_warning_locked(c.error_message);
+                    emitted = true;
+                }
+            },
+            .stats_updated => |s| {
+                self.stats_model_buf.clearRetainingCapacity();
+                if (s.model.len > 0) {
+                    try self.stats_model_buf.appendSlice(self.gpa, s.model);
+                }
+                if (s.input > 0 or s.output > 0 or s.cache_read > 0 or s.cache_write > 0) {
+                    self.usage_reports += 1;
+                }
+                // Subscription backend: cost is included ($0 known, never reported as unknown).
+                self.stats_snapshot = .{
+                    .provider = self.desc.id,
+                    .model = self.stats_model_buf.items,
+                    .context_window = @intCast(if (s.context_size > 0)
+                        s.context_size
+                    else
+                        self.desc.window_default),
+                    .streaming = self.turn_active,
+                    .context_tokens = if (s.context_used > 0) @intCast(s.context_used) else null,
+                    .input = @intCast(s.input),
+                    .output = @intCast(s.output),
+                    .cache_read = @intCast(s.cache_read),
+                    .cache_write = @intCast(s.cache_write),
+                    .cost = 0,
+                    .estimated = 0,
+                    .reported = @max(self.usage_reports, 1),
+                    .estimates = 0,
+                    .unknown = 0,
+                };
+            },
+            .notice => |n| {
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                errdefer arena_state.deinit();
+                const copy = try arena_state.allocator().dupe(u8, n.text);
+                try self.outputs.append(self.gpa, .{
+                    .arena = arena_state,
+                    .output = .{ .note = .{
+                        .level = map_notice_level(n.level),
+                        .text = copy,
+                    } },
+                });
+                emitted = true;
+            },
+            .auth_required => |auth| {
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                errdefer arena_state.deinit();
+                const a = arena_state.allocator();
+                const msg = if (auth.url.len > 0)
+                    try std.fmt.allocPrint(a, "{s}: {s} ({s})", .{
+                        self.desc.product,
+                        auth.hint,
+                        auth.url,
+                    })
+                else
+                    try std.fmt.allocPrint(a, "{s}: {s}", .{ self.desc.product, auth.hint });
+                self.turn_active = false;
+                self.turn_terminal_emitted = true;
+                try self.outputs.append(self.gpa, .{
+                    .arena = arena_state,
+                    .output = .{ .failure = .{ .text = msg } },
+                });
+                emitted = true;
+            },
+            .limit => |lim| {
+                // Spec 3.8 #4: rate-limit / rejected quota stops the turn with product text
+                // (no retry and no account switch). Warnings surface as notice without stopping.
+                switch (lim.status) {
+                    .rejected => {
+                        const msg = if (lim.text.len > 0)
+                            lim.text
+                        else
+                            "Rate limit reached";
+                        try self.push_failure_locked(msg);
+                        emitted = true;
+                    },
+                    .allowed_warning, .allowed, .other => {
+                        if (lim.text.len > 0) {
+                            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                            errdefer arena_state.deinit();
+                            const copy = try arena_state.allocator().dupe(u8, lim.text);
+                            try self.outputs.append(self.gpa, .{
+                                .arena = arena_state,
+                                .output = .{ .note = .{
+                                    .level = .warning,
+                                    .text = copy,
+                                } },
+                            });
+                            emitted = true;
+                        }
+                    },
+                }
+            },
+            .agent_end => {},
+            .agent_settled => |s| {
+                self.turn_active = false;
+                self.stats_snapshot.streaming = false;
+                if (!self.turn_terminal_emitted) {
+                    self.turn_terminal_emitted = true;
+                    if (s.aborted) {
+                        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                        errdefer arena_state.deinit();
+                        const a = arena_state.allocator();
+                        const copy = try a.dupe(u8, "the turn was interrupted");
+                        try self.outputs.append(self.gpa, .{
+                            .arena = arena_state,
+                            .output = .{ .ended = copy },
+                        });
+                    } else {
+                        try self.push_simple_output_locked(.done);
+                    }
+                    emitted = true;
+                }
+            },
+        }
+    }
+    return emitted;
+}
+
+fn push_simple_output_locked(self: *BackendDriver, out: Output) Allocator.Error!void {
+    try self.outputs.append(self.gpa, .{
+        .arena = .init(self.gpa),
+        .output = out,
+    });
+}
+
+fn push_failure_locked(self: *BackendDriver, text: []const u8) Allocator.Error!void {
+    if (self.turn_terminal_emitted) return;
+    self.turn_active = false;
+    self.turn_terminal_emitted = true;
+    self.stats_snapshot.streaming = false;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    errdefer arena_state.deinit();
+    const copy = try arena_state.allocator().dupe(u8, text);
+    try self.outputs.append(self.gpa, .{
+        .arena = arena_state,
+        .output = .{ .failure = .{ .text = copy } },
+    });
+}
+
+fn push_warning_locked(self: *BackendDriver, text: []const u8) Allocator.Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    errdefer arena_state.deinit();
+    const copy = try arena_state.allocator().dupe(u8, text);
+    try self.outputs.append(self.gpa, .{
+        .arena = arena_state,
+        .output = .{ .warning = copy },
+    });
+}
+
+fn notify_wake(self: *BackendDriver) void {
+    self.mu.lockUncancelable(self.io);
+    const wake = self.wake;
+    self.mu.unlock(self.io);
+    wake.call();
+}
+
+// ---------------------------------------------------------------------------
+// L2 McpServer integration & Ymir Policy ApprovalWait
+// ---------------------------------------------------------------------------
+
+fn mcp_config(self: *BackendDriver) McpServer.Config {
+    return .{
+        .codemode_description = self.config.codemode_description,
+        .codemode_schema = self.config.codemode_schema,
+        .call_filters = self.desc.call_filters,
+        .ctx = self,
+        .current_call_id = current_call_id_cb,
+        .run_codemode = run_codemode_cb,
+        .on_result = on_mcp_result_cb,
+    };
+}
+
+fn current_call_id_cb(ctx: ?*anyopaque, buf: []u8) []const u8 {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (!self.initialized) return "";
+    const active = self.session.active_codemode_call_id();
+    const n = @min(active.len, buf.len);
+    @memcpy(buf[0..n], active[0..n]);
+    return buf[0..n];
+}
+
+fn approval_wait(self: *BackendDriver) agent_module.ApprovalWait {
+    return .{
+        .context = self,
+        .wait = wait_approval_cb,
+    };
+}
+
+fn wait_approval_cb(
+    ctx: *anyopaque,
+    approval: agent_module.Approval,
+) Allocator.Error!agent_module.ApprovalWait.Outcome {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx));
+    if (self.stop_flag.load(.acquire)) return .stopped;
+
+    self.mu.lockUncancelable(self.io);
+    if (self.stop_flag.load(.acquire)) {
+        self.mu.unlock(self.io);
+        return .stopped;
+    }
+
+    const nonce: agent_module.ApprovalNonce = @fromBackingInt(@intCast(self.next_approval_nonce));
+    self.next_approval_nonce += 1;
+
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    errdefer {
+        arena_state.deinit();
+        self.mu.unlock(self.io);
+    }
+    const a = arena_state.allocator();
+    const owned_approval: agent_module.Approval = .{
+        .call_id = try a.dupe(u8, approval.call_id),
+        .tool = try a.dupe(u8, approval.tool),
+        .what = try a.dupe(u8, approval.what),
+        .policy = try a.dupe(u8, approval.policy),
+        .audit_id = approval.audit_id,
+        .nonce = nonce,
+        .asked = try a.dupe(u8, approval.asked),
+        .refused = try a.dupe(u8, approval.refused),
+    };
+    try self.outputs.append(self.gpa, .{
+        .arena = arena_state,
+        .output = .{ .approval = owned_approval },
+    });
+    self.pending_approval = .{ .nonce = nonce };
+    const wake = self.wake;
+    self.mu.unlock(self.io);
+
+    // Wake runner so it opens the single Ymir policy approval card.
+    wake.call();
+
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    while (self.pending_approval) |pending| {
+        if (pending.decided or self.stop_flag.load(.acquire)) break;
+        self.approval_cond.waitUncancelable(self.io, &self.mu);
+    }
+    const outcome: agent_module.ApprovalWait.Outcome = if (self.stop_flag.load(.acquire))
+        .stopped
+    else if (self.pending_approval) |pending|
+        pending.outcome
+    else
+        .deny;
+    self.pending_approval = null;
+    return outcome;
+}
+
+fn run_codemode_cb(
+    ctx: ?*anyopaque,
+    gpa: Allocator,
+    parent_call_id: []const u8,
+    args_json: []const u8,
+    abort: *const std.atomic.Value(bool),
+) Allocator.Error!McpServer.CallResult {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
+    if (self.config.test_codemode_run) |hook| {
+        return hook(
+            self.config.test_codemode_ctx,
+            gpa,
+            parent_call_id,
+            args_json,
+            self.approval_wait(),
+            abort,
+        );
+    }
+    const tool = self.config.codemode_tool orelse {
+        return .{
+            .text = try gpa.dupe(u8, "codemode tool is not attached"),
+            .is_error = true,
+        };
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const res = tool.tools().run(arena_state.allocator(), .{
+        .id = if (parent_call_id.len > 0) parent_call_id else "codemode",
+        .name = codemode_tool_module.NAME,
+        .args_json = args_json,
+        .approval = self.approval_wait(),
+    }, abort);
+    return .{
+        .text = try gpa.dupe(u8, res.text),
+        .is_error = res.is_error,
+    };
+}
+
+fn on_mcp_result_cb(
+    ctx: ?*anyopaque,
+    call_id: []const u8,
+    text: []const u8,
+    is_error: bool,
+) void {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (!self.initialized) return;
+    self.session.on_mcp_result(call_id, text, is_error) catch |err| {
+        std.log.warn("backend_driver: on_mcp_result failed: {t}", .{err});
+    };
+}
+
+// ---------------------------------------------------------------------------
+// L1 Background child loop (real subprocess mode)
+// ---------------------------------------------------------------------------
+
+fn real_child_ops(self: *BackendDriver) Session.ChildOps {
+    return .{
+        .ctx = self,
+        .start_fn = child_start_cb,
+        .write_line_fn = child_write_line_cb,
+        .stop_fn = child_stop_cb,
+        .arm_cancel_timer_fn = child_arm_cancel_cb,
+        .cancel_timer_fn = child_disarm_cancel_cb,
+    };
+}
+
+fn push_child_action_locked(self: *BackendDriver, action: ChildAction) Allocator.Error!void {
+    try self.child_actions.append(self.gpa, action);
+    if (self.child_loop) |lp| lp.post(ACTION_WAKE_TOKEN) catch |err| {
+        std.log.warn("backend_driver: child loop wake failed: {t}", .{err});
+    };
+}
+
+fn make_env_map(
+    self: *BackendDriver,
+    arena: Allocator,
+) Allocator.Error!std.process.Environ.Map {
+    var env_map: std.process.Environ.Map = .init(arena);
+    for (self.config.runner_env) |entry| {
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+        if (eq == 0) continue;
+        try env_map.put(entry[0..eq], entry[eq + 1 ..]);
+    }
+    if (self.config.home.len > 0) try env_map.put("HOME", self.config.home);
+    if (self.config.path_env.len > 0) try env_map.put("PATH", self.config.path_env);
+    return env_map;
+}
+
+fn child_start_cb(
+    ctx: *anyopaque,
+    opts: Session.ChildStartOptions,
+) Session.ChildStartResult {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx));
+    // Verify binary discovery up front so missing/too-old products fail with exact L0 text.
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    var env_map = self.make_env_map(arena_state.allocator()) catch {
+        return .{ .failed = "out of memory preparing backend environment" };
+    };
+    const fallback_guard = guard_module.detect(
+        arena_state.allocator(),
+        self.io,
+        guard_module.Kind.native(),
+    );
+    const found = self.discovery.discover(
+        self.io,
+        self.clock,
+        self.config.sandbox_guard orelse &fallback_guard,
+        .full,
+        self.desc,
+        &env_map,
+        self.config.path_override,
+    ) catch {
+        return .{ .failed = "out of memory probing backend executable" };
+    };
+    if (!found.is_offered()) {
+        return .{ .failed = found.error_message() orelse "backend executable not found" };
+    }
+    const resume_dup: []u8 = if (opts.@"resume".len > 0)
+        self.gpa.dupe(u8, opts.@"resume") catch return .{ .failed = "out of memory" }
+    else
+        &.{};
+    const model_dup: []u8 = if (opts.model.len > 0)
+        self.gpa.dupe(u8, opts.model) catch {
+            if (resume_dup.len > 0) self.gpa.free(resume_dup);
+            return .{ .failed = "out of memory" };
+        }
+    else
+        &.{};
+    const effort_dup: []u8 = if (opts.effort.len > 0)
+        self.gpa.dupe(u8, opts.effort) catch {
+            if (resume_dup.len > 0) self.gpa.free(resume_dup);
+            if (model_dup.len > 0) self.gpa.free(model_dup);
+            return .{ .failed = "out of memory" };
+        }
+    else
+        &.{};
+
+    self.push_child_action_locked(.{ .start = .{
+        .@"resume" = resume_dup,
+        .model = model_dup,
+        .effort = effort_dup,
+        .fresh_session = opts.fresh_session,
+    } }) catch {
+        if (resume_dup.len > 0) self.gpa.free(resume_dup);
+        if (model_dup.len > 0) self.gpa.free(model_dup);
+        if (effort_dup.len > 0) self.gpa.free(effort_dup);
+        return .{ .failed = "out of memory queuing backend start" };
+    };
+    return .ok;
+}
+
+fn child_write_line_cb(ctx: *anyopaque, line: []const u8) bool {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx));
+    const dup = self.gpa.dupe(u8, line) catch return false;
+    self.push_child_action_locked(.{ .write_line = dup }) catch {
+        self.gpa.free(dup);
+        return false;
+    };
+    return true;
+}
+
+fn child_stop_cb(ctx: *anyopaque) void {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx));
+    self.push_child_action_locked(.stop) catch |err| {
+        std.log.warn("backend_driver: queue stop failed: {t}", .{err});
+    };
+}
+
+fn child_arm_cancel_cb(ctx: *anyopaque, timeout_ms: u64) void {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx));
+    self.push_child_action_locked(.{ .arm_cancel_timer = timeout_ms }) catch |err| {
+        std.log.warn("backend_driver: queue cancel timer failed: {t}", .{err});
+    };
+}
+
+fn child_disarm_cancel_cb(ctx: *anyopaque) void {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx));
+    self.push_child_action_locked(.disarm_cancel_timer) catch |err| {
+        std.log.warn("backend_driver: queue disarm timer failed: {t}", .{err});
+    };
+}
+
+fn start_child_thread(self: *BackendDriver) Allocator.Error!void {
+    if (self.child_thread != null) return;
+    self.child_shutdown = false;
+    self.child_thread = std.Thread.spawn(.{}, child_thread_main, .{self}) catch {
+        return error.OutOfMemory;
+    };
+}
+
+const ChildThreadState = struct {
+    driver: *BackendDriver,
+    loop: *Loop,
+    child: BackendChild = undefined,
+    child_live: bool = false,
+    cancel_timer: ?Loop.TimerId = null,
+
+    fn callbacks(self: *ChildThreadState) BackendChild.Callbacks {
+        return .{
+            .ctx = self,
+            .on_line = on_line_cb,
+            .on_err_line = on_err_line_cb,
+            .on_exit = on_exit_cb,
+        };
+    }
+
+    fn on_line_cb(ctx: ?*anyopaque, line: []const u8) void {
+        const st: *ChildThreadState = @ptrCast(@alignCast(ctx.?));
+        st.driver.feed_line(line) catch |err| {
+            std.log.warn("backend_driver: feed_line failed: {t}", .{err});
+        };
+    }
+
+    fn on_err_line_cb(ctx: ?*anyopaque, line: []const u8) void {
+        const st: *ChildThreadState = @ptrCast(@alignCast(ctx.?));
+        st.driver.feed_stderr_line(line) catch |err| {
+            std.log.warn("backend_driver: feed_stderr_line failed: {t}", .{err});
+        };
+    }
+
+    fn on_exit_cb(ctx: ?*anyopaque, info: BackendChild.ExitInfo) void {
+        const st: *ChildThreadState = @ptrCast(@alignCast(ctx.?));
+        st.driver.feed_exit(info) catch |err| {
+            std.log.warn("backend_driver: feed_exit failed: {t}", .{err});
+        };
+    }
+
+    fn launch_child(
+        self: *ChildThreadState,
+        resume_id: []const u8,
+        model: []const u8,
+        effort: []const u8,
+    ) void {
+        if (self.child_live) {
+            self.child.close();
+            self.child.deinit();
+            self.child_live = false;
+        }
+        var arena_state: std.heap.ArenaAllocator = .init(self.driver.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const desc = self.driver.desc;
+        var env_map = self.driver.make_env_map(arena) catch return;
+        const probe_guard = guard_module.detect(arena, self.driver.io, guard_module.Kind.native());
+        const found = self.driver.discovery.discover(
+            self.driver.io,
+            self.driver.clock,
+            self.driver.config.sandbox_guard orelse &probe_guard,
+            .full,
+            desc,
+            &env_map,
+            self.driver.config.path_override,
+        ) catch {
+            self.driver.feed_exit(.{
+                .failed_start = .{ .reason = .not_found, .code = 0 },
+                .stop_reason = "backend discovery failed",
+            }) catch |err| {
+                std.log.warn("backend_driver: feed_exit failed: {t}", .{err});
+            };
+            return;
+        };
+        const exe_path = switch (found) {
+            .ready => |r| r.exe_path,
+            else => {
+                self.driver.feed_exit(.{
+                    .failed_start = .{ .reason = .not_found, .code = 0 },
+                    .stop_reason = found.error_message() orelse "backend executable not found",
+                }) catch |err| {
+                    std.log.warn("backend_driver: feed_exit failed: {t}", .{err});
+                };
+                return;
+            },
+        };
+
+        const ymir_home = if (self.driver.config.ymir_home.len > 0)
+            self.driver.config.ymir_home
+        else
+            "/tmp/ymir-backends";
+        const session_dir = std.fs.path.join(
+            arena,
+            &.{ ymir_home, "backends", desc.id, self.driver.config.session_id },
+        ) catch return;
+
+        const mcp_sock = if (self.driver.mcp) |*srv| srv.socket_path() else "";
+        const files = products.render_files(arena, desc, .{
+            .ymir_server_exe = self.driver.config.ymir_server_exe,
+            .mcp_socket = mcp_sock,
+            .system_prompt = self.driver.config.system_prompt,
+            .rules_block = self.driver.config.rules_block,
+        }) catch return;
+
+        const values = products.build_placeholder_values(arena, desc, .{
+            .folder = session_dir,
+            .home = self.driver.config.home,
+            .model = model,
+            .effort = effort,
+            .@"resume" = resume_id,
+            .context_window = desc.window_default,
+        }) catch return;
+        const argv = descriptor.resolve_argv(arena, exe_path, desc, values) catch return;
+
+        const extra_env = if (self.driver.config.product == .@"claude-code")
+            products.claude_extra_env(arena, self.driver.config.oauth_token) catch return
+        else
+            &[_]descriptor.EnvSet{};
+
+        const fallback_guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+        var err_buf: [256]u8 = undefined;
+        var err_msg: []const u8 = "";
+        self.child.start(
+            self.driver.gpa,
+            self.driver.io,
+            self.loop,
+            &self.driver.limiter,
+            desc,
+            .{
+                .argv = argv,
+                .cwd = self.driver.config.cwd,
+                .ymir_home = ymir_home,
+                .session_id = self.driver.config.session_id,
+                .home = self.driver.config.home,
+                .runner_env = &env_map,
+                .extra_env_set = extra_env,
+                .files = files,
+                .guard = self.driver.config.sandbox_guard orelse &fallback_guard,
+                .sandbox_enabled = self.driver.config.sandbox_enabled,
+                .max_children_override = self.driver.config.max_children_override,
+                .callbacks = self.callbacks(),
+            },
+            CHILD_TOKEN_BASE,
+            &err_buf,
+            &err_msg,
+        ) catch {
+            const reason = if (err_msg.len > 0) err_msg else "backend child failed to start";
+            self.driver.feed_exit(.{
+                .failed_start = .{ .reason = .not_found, .code = 0 },
+                .stop_reason = reason,
+            }) catch |err| {
+                std.log.warn("backend_driver: feed_exit failed: {t}", .{err});
+            };
+            return;
+        };
+        self.child_live = true;
+    }
+};
+
+fn child_thread_main(driver: *BackendDriver) void {
+    var loop = Loop.init(driver.gpa, driver.io, driver.clock, .{}) catch return;
+    defer loop.deinit();
+
+    {
+        driver.mu.lockUncancelable(driver.io);
+        driver.child_loop = &loop;
+        driver.mu.unlock(driver.io);
+    }
+    defer {
+        driver.mu.lockUncancelable(driver.io);
+        driver.child_loop = null;
+        driver.mu.unlock(driver.io);
+    }
+
+    var st: ChildThreadState = .{ .driver = driver, .loop = &loop };
+    defer {
+        if (st.cancel_timer) |tid| _ = loop.timer_cancel(tid) catch false;
+        if (st.child_live) {
+            st.child.close();
+            st.child.deinit();
+        }
+    }
+
+    var events: [16]Loop.Event = undefined;
+    while (true) {
+        // Drain queued actions from driver.
+        var batch: std.ArrayList(ChildAction) = .empty;
+        defer {
+            for (batch.items) |act| act.deinit(driver.gpa);
+            batch.deinit(driver.gpa);
+        }
+        var should_exit = false;
+        {
+            driver.mu.lockUncancelable(driver.io);
+            defer driver.mu.unlock(driver.io);
+            should_exit = driver.child_shutdown;
+            batch = driver.child_actions;
+            driver.child_actions = .empty;
+        }
+        for (batch.items) |act| {
+            switch (act) {
+                .start => |s| st.launch_child(s.@"resume", s.model, s.effort),
+                .write_line => |line| if (st.child_live) {
+                    st.child.write_line(line) catch |err| {
+                        std.log.warn("backend_driver: write_line failed: {t}", .{err});
+                    };
+                },
+                .stop => if (st.child_live) st.child.stop(),
+                .arm_cancel_timer => |ms| {
+                    if (st.cancel_timer) |tid| _ = loop.timer_cancel(tid) catch false;
+                    const delay_ns = ms * std.time.ns_per_ms;
+                    st.cancel_timer = loop.timer_after(delay_ns, CANCEL_TIMER_TOKEN) catch null;
+                },
+                .disarm_cancel_timer => {
+                    if (st.cancel_timer) |tid| {
+                        _ = loop.timer_cancel(tid) catch false;
+                        st.cancel_timer = null;
+                    }
+                },
+                .shutdown => should_exit = true,
+            }
+        }
+        if (should_exit) break;
+
+        const ready = loop.wait(&events, 100 * std.time.ns_per_ms) catch continue;
+        for (ready) |ev| {
+            if (ev.token == CANCEL_TIMER_TOKEN) {
+                st.cancel_timer = null;
+                driver.fire_cancel_timeout() catch |err| {
+                    std.log.warn("backend_driver: cancel timeout failed: {t}", .{err});
+                };
+            } else if (st.child_live and st.child.owns(ev.token)) {
+                st.child.handle(ev);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn strip_provider(provider: []const u8, full: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, full, provider) and
+        full.len > provider.len and full[provider.len] == '/')
+    {
+        return full[provider.len + 1 ..];
+    }
+    return full;
+}
+
+fn input_to_blocks(arena: Allocator, input: protocol.Input) Allocator.Error![]const wire.Block {
+    var list: std.ArrayList(wire.Block) = .empty;
+    if (input.text.len > 0) {
+        try list.append(arena, .{ .text = input.text });
+    }
+    for (input.images) |img| {
+        try list.append(arena, .{ .image = .{
+            .media_type = img.mime_type,
+            .data = img.base64,
+        } });
+    }
+    if (list.items.len == 0) {
+        try list.append(arena, .{ .text = "" });
+    }
+    return list.items;
+}
+
+fn map_notice_level(level: Session.NoticeLevel) protocol.NoticeLevel {
+    return switch (level) {
+        .info => .info,
+        .warning => .warning,
+        .@"error" => .@"error",
+    };
+}

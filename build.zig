@@ -68,6 +68,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     fixture_options.addOptionPath("fake_rg", fake_rg.getEmittedBin());
+    // The fake backend child for the L1 agent backend tests (server/src/backend/child.zig).
+    const fake_backend = b.addExecutable(.{
+        .name = "fake-backend",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/tests/backend/fake_backend.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    fixture_options.addOptionPath("fake_backend", fake_backend.getEmittedBin());
 
     // The native plugin ABI: the server reads the header's own translation.
     const plugin_header = b.addTranslateC(.{
@@ -1075,6 +1085,7 @@ const FIXTURE_NAMES = [_][]const u8{
     "hello_c",
     "fake_fff",
     "fake_rg",
+    "fake_backend",
 };
 
 /// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].
