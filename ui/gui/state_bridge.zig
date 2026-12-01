@@ -28,8 +28,21 @@ pub fn restore_with_images(
     app.shadows = state.settings.shadows;
     app.reduce_motion = state.settings.reduce_motion;
     app.status_format.restore(state.settings.status_format);
+    app.fonts.set_family(.ui, state.settings.font_ui);
+    app.fonts.set_family(.code, state.settings.font_code);
     app.ui_font = state.settings.ui_font;
     app.code_font = state.settings.code_font;
+    app.workers_max = state.settings.workers_max;
+    app.workers_max_session = state.settings.workers_max_session;
+    app.workers_extra = state.settings.workers_extra;
+    app.worker_quota_confirm = state.settings.worker_quota_confirm;
+    app.workers_cleanup_s = state.settings.workers_cleanup_s;
+    app.quit_workers = switch (state.settings.quit_workers) {
+        .ask => .ask,
+        .stop => .stop,
+        .keep => .keep,
+    };
+    app.prewalk = state.settings.prewalk;
     const Selection = @TypeOf(app.window_themes.selected.get(.interface));
     if (Selection.parse(state.settings.theme_ui.bytes)) |choice| {
         app.window_themes.select(.interface, choice);
@@ -110,8 +123,21 @@ pub fn capture(
     next.settings.shadows = app.shadows;
     if (app.reduce_motion_changed) next.settings.reduce_motion = app.reduce_motion;
     next.settings.status_format = try arena.dupe(u8, app.status_format.value());
+    next.settings.font_ui = try arena.dupe(u8, app.fonts.family(.ui));
+    next.settings.font_code = try arena.dupe(u8, app.fonts.family(.code));
     next.settings.ui_font = app.ui_font;
     next.settings.code_font = app.code_font;
+    next.settings.workers_max = app.workers_max;
+    next.settings.workers_max_session = app.workers_max_session;
+    next.settings.workers_extra = app.workers_extra;
+    next.settings.worker_quota_confirm = app.worker_quota_confirm;
+    next.settings.workers_cleanup_s = app.workers_cleanup_s;
+    next.settings.quit_workers = switch (app.quit_workers) {
+        .ask => .ask,
+        .stop => .stop,
+        .keep => .keep,
+    };
+    next.settings.prewalk = app.prewalk;
     var theme_id: [screens.state.THEME_ID_MAX]u8 = undefined;
     const interface = app.window_themes.selected.get(.interface);
     const code = app.window_themes.selected.get(.code);

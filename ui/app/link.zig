@@ -710,6 +710,24 @@ fn submit(
         app.composer.sent(false);
         return;
     }
+    switch (@import("SandboxView.zig").parse_command(app.composer.text())) {
+        .not_command => {},
+        .invalid => {
+            app.composer.set_notice(.failure, "Usage: /ymir-sandbox on|off", .{});
+            return;
+        },
+        .set => |sb_mode| {
+            try write_sandbox(app, client, arena, session, .{
+                .set = .{
+                    .scope = .session,
+                    .key = .sandbox,
+                    .value = .{ .sandbox = sb_mode },
+                },
+            });
+            app.composer.sent(false);
+            return;
+        },
+    }
     if (mode == .queue and (app.turn_running() or app.command_running())) {
         return queue_link.enqueue(app, session);
     }
@@ -1024,7 +1042,7 @@ fn write_project_draft(
     switch (chosen) {
         .setting => |setting| if (setting.setting != status_file.MODE_SETTING) return,
         .model, .typed, .thinking => {},
-        .toggle, .number, .text, .reset, .model_of, .context, .model_tools => return,
+        .toggle, .number, .text, .reset, .model_of, .context, .model_tools, .sandbox => return,
     }
     const write = app.palette.write_of(chosen) orelse return;
     var params: wire.SettingsWriteParams = .{
@@ -1126,6 +1144,7 @@ fn write_setting(
     switch (chosen) {
         .context => |edit| return write_context(app, client, arena, session, edit),
         .model_tools => |edit| return write_model_tools(app, client, arena, session, edit),
+        .sandbox => |edit| return write_sandbox(app, client, arena, session, edit),
         else => {},
     }
     const write = app.palette.write_of(chosen) orelse return;
@@ -1167,6 +1186,70 @@ fn write_setting(
     // A null value removes the key at its layer: the layers below count again.
     if (value == .null) return app.composer.set_notice(.info, "{s}: reset {s}", .{ key, place });
     app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, shown, place });
+}
+
+/// Write a scoped sandbox setting or revoke a secret grant on the host.
+fn write_sandbox(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    edit: @import("SandboxView.zig").Edit,
+) Error!void {
+    switch (edit) {
+        .set => |set| {
+            const key = set.key.wire_key();
+            const val = set.value.wire_value();
+            const params: wire.Params(.@"settings/write") = .{
+                .session = session,
+                .scope = set.scope.write_scope(),
+                .key = key,
+                .value = val,
+            };
+            _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+                error.Remote => return app.composer.refused(&client.last_error),
+                else => |other| return other,
+            };
+            app.sandbox_view.apply_write(set.scope, set.key, set.value);
+            const eff = app.sandbox_view.combine_layers();
+            const eff_val: wire.Value = switch (set.key) {
+                .sandbox => .{ .string = eff.sandbox.wire_str() },
+                .sandbox_net => .{ .string = eff.net.wire_str() },
+                .sandbox_bash => .{ .string = eff.bash.wire_str() },
+            };
+            app.status.set_setting(.{ .key = key, .value = eff_val });
+            const place = switch (set.scope) {
+                .project => "for the project",
+                .session => "for this session",
+            };
+            if (val == .null) {
+                app.composer.set_notice(.info, "{s}: reset {s}", .{ key, place });
+            } else {
+                app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, val.string, place });
+            }
+        },
+        .revoke_grant => |rev| {
+            const list = app.sandbox_view.grants.getPtr(rev.scope);
+            if (rev.index >= list.count) return;
+            var arr = std.json.Array.init(arena);
+            for (list.slice(), 0..) |grant, idx| {
+                if (idx == rev.index) continue;
+                try arr.append(.{ .string = try arena.dupe(u8, grant.slice()) });
+            }
+            const val: wire.Value = if (arr.items.len == 0) .null else .{ .array = arr };
+            const params: wire.Params(.@"settings/write") = .{
+                .session = session,
+                .scope = rev.scope.write_scope(),
+                .key = "secret_grants",
+                .value = val,
+            };
+            _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+                error.Remote => return app.composer.refused(&client.last_error),
+                else => |other| return other,
+            };
+            list.remove_at(rev.index);
+        },
+    }
 }
 
 /// The session selects the host's project for both Files operations.

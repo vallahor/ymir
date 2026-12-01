@@ -211,6 +211,26 @@ pub const Fonts = struct {
         fonts.roles.getPtr(.mono).size = @floatFromInt(size);
     }
 
+    pub const FamilyResult = struct {
+        found: bool = true,
+        changed: bool = false,
+    };
+
+    /// Set the interface or code font family in CoreText. Empty restores the system default.
+    pub fn set_family(fonts: *Fonts, code: bool, name: []const u8) FamilyResult {
+        if (system.available) if (fonts.native) |set| {
+            const len: c_uint = @intCast(@min(name.len, 127));
+            const empty: [1]u8 = .{0};
+            const ptr: [*]const u8 = if (len > 0) name.ptr else &empty;
+            const bits = system.ym_fonts_set_family(set, code, ptr, len);
+            return .{
+                .found = (bits & 1) != 0,
+                .changed = (bits & 2) != 0,
+            };
+        };
+        return .{};
+    }
+
     /// The role at its logical size and the given display density.
     pub fn sized(fonts: *const Fonts, role: TextRole, density: f32) Sized {
         return fonts.sized_scaled(role, 1, density);
@@ -1239,7 +1259,7 @@ pub const Atlas = struct {
 
     /// Drops every entry and clears the bitmap. A draw already sent keeps its pixels: the
     /// window uploads the cleared bitmap before the next draw from it.
-    fn reset(atlas: *Atlas) void {
+    pub fn reset(atlas: *Atlas) void {
         atlas.entries.clearRetainingCapacity();
         atlas.shelf_x = 0;
         atlas.shelf_y = 0;

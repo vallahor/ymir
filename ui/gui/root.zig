@@ -39,5 +39,6 @@ test {
     _ = @import("input_test.zig");
     _ = @import("font_test.zig");
     _ = @import("system_font_test.zig");
+    _ = @import("checks_io.zig");
     _ = @import("golden_test.zig");
 }

@@ -656,47 +656,47 @@ src/gui/app_settings_models.odin:88	page_tools_mode	Set tool mode globally and a
 src/gui/app_settings_models.odin:97	page_tools_mode.label	Find the display name for a model or show its identifier	-	ui/app/settings_window.zig:1121; ui/app/settings_window.zig:1389	done	G6	-
 src/gui/app_settings_models.odin:102	page_tools_mode.add	Add a valid model to the shown set once	-	ui/app/settings_window.zig:1022; ui/app/model_tools.zig:27	done	G6	-
 src/gui/app_settings_models.odin:152	project_label	Use the folder name as the project label on the model row	-	-	missing	G6	-
-src/gui/app_settings_workers.odin:54	workers_ui_destroy	Free the worker profile editor state	-	ui/app/WorkerProfiles.zig:18	done	G6	-
-src/gui/app_settings_workers.odin:61	role_color	Choose the settings table and map color for a role	-	-	missing	G6	-
-src/gui/app_settings_workers.odin:73	role_name	Name a worker role	wk_role_main, wk_role_oracle, wk_role_planner, wk_role_researcher, wk_role_reviewer, wk_role_scout, wk_role_worker	ui/app/WorkerProfiles.zig:76	done	G6	-
-src/gui/app_settings_workers.odin:87	model_short	Show a short model name or the agent default	wk_default	ui/app/WorkerProfiles.zig:73	partial	G6	Shows the full model identifier.
-src/gui/app_settings_workers.odin:100	page_workers	Set worker limits, quota confirmation, cleanup, quit behavior, and thinking	set_is_default, wk_cleanup, wk_cleanup_note, wk_max_extra, wk_max_extra_note, wk_max_global, wk_max_global_note, wk_max_session, wk_max_session_note, wk_prewalk, wk_prewalk_note, wk_quit, wk_quit_ask, wk_quit_keep, wk_quit_note, wk_quit_stop, wk_quota, wk_quota_note	-	missing	G6	-
-src/gui/app_settings_workers.odin:102	page_workers.limit_row	Pick a worker limit and keep a custom value visible	set_is_default	-	missing	G6	-
-src/gui/app_settings_workers.odin:128	page_workers.name	Show a worker quota threshold or Off	wk_quota_off	-	missing	G6	-
-src/gui/app_settings_workers.odin:149	page_workers.name	Show worker cleanup intervals, including Never and Right away	wk_cleanup_never, wk_cleanup_now, wk_cleanup_s	-	missing	G6	-
-src/gui/app_settings_workers.odin:176	settings_workers	Set profile scopes, edit profiles and routes, and show usage and the route map	set_workers_note, wk_auto, wk_auto_note, wk_copy, wk_delete, wk_delete_ask, wk_global, wk_global_note, wk_name, wk_project, wk_project_note, wk_rename, wk_same_global, wk_same_project, wk_session, wk_session_note, wk_table_note	ui/app/WorkerProfiles.zig:23; ui/gui/persistence.zig:175	partial	G6	Profiles can be selected and duplicated. Routes are read-only. No scope editor, rename, delete, usage section, or map.
-src/gui/app_settings_workers.odin:250	settings_workers.draw_cb	Edit the profile name and accept the change	-	-	missing	G6	-
-src/gui/app_settings_workers.odin:305	wk_field	Draw a scope row that opens its profile choices	-	-	missing	G6	-
-src/gui/app_settings_workers.odin:311	wk_field.draw_cb	Draw the profile choice field and pass focus and input to it	-	-	missing	G6	-
-src/gui/app_settings_workers.odin:323	wk_button	Open or close a worker profile or model list	-	-	missing	G6	-
-src/gui/app_settings_workers.odin:341	wk_table_draw	Draw role, primary model, and fallback cells	wk_col_fallback, wk_col_model, wk_col_role, wk_main_no_fallback, wk_none	ui/app/WorkerProfiles.zig:70	partial	G6	Read-only rows. No adaptive table or fallback policy cues.
-src/gui/app_settings_workers.odin:365	wk_table_draw.cell	Compute the inset bounds of a route table cell	-	-	missing	G6	-
-src/gui/app_settings_workers.odin:389	settings_workers_menu	Pick a scoped profile, role model, or fallback and save it	wk_default, wk_filter, wk_none, wk_same_global, wk_same_project	-	missing	G6	-
-src/gui/app_settings_workers.odin:456	wk_map_draw	Map worker roles to accounts and show the active route and quota	wk_default, wk_map_accounts, wk_map_roles	-	missing	G6	-
-src/gui/app_settings_workers.odin:471	wk_map_draw.add	Collect the providers in the worker routes without duplicates	-	-	missing	G6	-
-src/gui/app_settings_workers.odin:484	wk_map_draw.acct_at	Find the connection point of a provider card	-	-	missing	G6	-
-src/gui/app_settings_workers.odin:552	wk_curve	Draw a solid or dashed curve between cards	-	-	missing	G6	-
-src/gui/app_settings_workers.odin:570	pill_name	Shorten a worker profile pill label at a rune boundary	-	ui/app/WorkerProfiles.zig:44	partial	G6	Pills use the full profile name.
+src/gui/app_settings_workers.odin:54	workers_ui_destroy	Free the worker profile editor state	-	ui/app/WorkerProfiles.zig:98	done	G6	-
+src/gui/app_settings_workers.odin:61	role_color	Choose the settings table and map color for a role	-	ui/app/WorkerProfiles.zig:104	done	G6	-
+src/gui/app_settings_workers.odin:73	role_name	Name a worker role	wk_role_main, wk_role_oracle, wk_role_planner, wk_role_researcher, wk_role_reviewer, wk_role_scout, wk_role_worker	ui/app/WorkerProfiles.zig:117	done	G6	-
+src/gui/app_settings_workers.odin:87	model_short	Show a short model name or the agent default	wk_default	ui/app/WorkerProfiles.zig:130	done	G6	-
+src/gui/app_settings_workers.odin:100	page_workers	Set worker limits, quota confirmation, cleanup, quit behavior, and thinking	set_is_default, wk_cleanup, wk_cleanup_note, wk_max_extra, wk_max_extra_note, wk_max_global, wk_max_global_note, wk_max_session, wk_max_session_note, wk_prewalk, wk_prewalk_note, wk_quit, wk_quit_ask, wk_quit_keep, wk_quit_note, wk_quit_stop, wk_quota, wk_quota_note	ui/app/WorkerProfiles.zig:1260	done	G6	-
+src/gui/app_settings_workers.odin:102	page_workers.limit_row	Pick a worker limit and keep a custom value visible	set_is_default	ui/app/WorkerProfiles.zig:1309	done	G6	-
+src/gui/app_settings_workers.odin:128	page_workers.name	Show a worker quota threshold or Off	wk_quota_off	ui/app/WorkerProfiles.zig:160	done	G6	-
+src/gui/app_settings_workers.odin:149	page_workers.name	Show worker cleanup intervals, including Never and Right away	wk_cleanup_never, wk_cleanup_now, wk_cleanup_s	ui/app/WorkerProfiles.zig:166	done	G6	-
+src/gui/app_settings_workers.odin:176	settings_workers	Set profile scopes, edit profiles and routes, and show usage and the route map	set_workers_note, wk_auto, wk_auto_note, wk_copy, wk_delete, wk_delete_ask, wk_global, wk_global_note, wk_name, wk_project, wk_project_note, wk_rename, wk_same_global, wk_same_project, wk_session, wk_session_note, wk_table_note	ui/app/WorkerProfiles.zig:262; ui/gui/persistence.zig:175	done	G6	-
+src/gui/app_settings_workers.odin:250	settings_workers.draw_cb	Edit the profile name and accept the change	-	ui/app/WorkerProfiles.zig:409	done	G6	-
+src/gui/app_settings_workers.odin:305	wk_field	Draw a scope row that opens its profile choices	-	ui/app/WorkerProfiles.zig:508	done	G6	-
+src/gui/app_settings_workers.odin:311	wk_field.draw_cb	Draw the profile choice field and pass focus and input to it	-	ui/app/WorkerProfiles.zig:508	done	G6	-
+src/gui/app_settings_workers.odin:323	wk_button	Open or close a worker profile or model list	-	ui/app/WorkerProfiles.zig:541	done	G6	-
+src/gui/app_settings_workers.odin:341	wk_table_draw	Draw role, primary model, and fallback cells	wk_col_fallback, wk_col_model, wk_col_role, wk_main_no_fallback, wk_none	ui/app/WorkerProfiles.zig:608	done	G6	-
+src/gui/app_settings_workers.odin:365	wk_table_draw.cell	Compute the inset bounds of a route table cell	-	ui/app/WorkerProfiles.zig:173	done	G6	-
+src/gui/app_settings_workers.odin:389	settings_workers_menu	Pick a scoped profile, role model, or fallback and save it	wk_default, wk_filter, wk_none, wk_same_global, wk_same_project	ui/app/WorkerProfiles.zig:788	done	G6	-
+src/gui/app_settings_workers.odin:456	wk_map_draw	Map worker roles to accounts and show the active route and quota	wk_default, wk_map_accounts, wk_map_roles	ui/app/WorkerProfiles.zig:1069	done	G6	-
+src/gui/app_settings_workers.odin:471	wk_map_draw.add	Collect the providers in the worker routes without duplicates	-	ui/app/WorkerProfiles.zig:178	done	G6	-
+src/gui/app_settings_workers.odin:484	wk_map_draw.acct_at	Find the connection point of a provider card	-	ui/app/WorkerProfiles.zig:199	done	G6	-
+src/gui/app_settings_workers.odin:552	wk_curve	Draw a solid or dashed curve between cards	-	ui/app/WorkerProfiles.zig:216	done	G6	-
+src/gui/app_settings_workers.odin:570	pill_name	Shorten a worker profile pill label at a rune boundary	-	ui/app/WorkerProfiles.zig:137	done	G6	-
 src/gui/app_settings_plugins.odin:11	page_plugins	List plugins and set their sandbox policy with confirmation before disabling it	cancel, plg_active, plg_disabled, plg_inactive, plg_none, plg_note, plg_off_confirm, plg_off_warn, plg_sandbox, plg_sandbox_off, plg_untrusted	-	missing	G6	The Plugins page has no manager at this revision.
 src/gui/app_context_settings.odin:17	state_db_env	Get the state database path for the local agent environment	-	-	out	G6	Local agent launch contract.
 src/gui/app_context_settings.odin:22	state_db_env_of	Encode the state database path as an environment value	-	-	out	G6	Local agent launch contract.
 src/gui/app_context_settings.odin:26	ctx_settings_rows	Set the global context summary threshold and retained token count	ctx_at, ctx_at_default, ctx_at_note, ctx_keep, ctx_keep_note, ctx_sec	ui/app/settings_window.zig:838; ui/app/link.zig:828	done	G6	-
 src/gui/app_context_settings.odin:31	ctx_settings_rows.pick	Pick a context token limit with an unset default	set_is_default	ui/app/settings_window.zig:849	done	G6	-
 src/gui/app_context_settings.odin:32	ctx_settings_rows.pick.tok	Show a context limit in thousands of tokens or show the default	-	ui/app/settings_window.zig:867	done	G6	-
-src/gui/app_fonts.odin:28	font_menu_destroy	Free the font list and its control state	-	-	missing	G6	-
-src/gui/app_fonts.odin:35	settings_fonts	Set interface and code font families and sizes	sec_fonts, set_code_font, set_code_font_note, set_font_code, set_font_ui, set_ui_font, set_ui_font_note	ui/app/spacing_settings.zig:17	partial	ST1	sizes with notes done; the family fields (font_field, settings_fonts_menu) need the installed font list
-src/gui/app_fonts.odin:72	font_field	Draw the font family field with a reset action	set_font_note	-	missing	G6	-
-src/gui/app_fonts.odin:85	font_field_draw	Draw the family name, warn if missing, and open its list	font_not_found, font_system_mono, font_system_ui	-	missing	G6	-
-src/gui/app_fonts.odin:117	settings_fonts_menu	Filter installed families and save the selected family	font_filter, font_system_mono, font_system_ui	-	missing	G6	-
+src/gui/app_fonts.odin:28	font_menu_destroy	Free the font list and its control state	-	ui/app/FontSettings.zig:68	done	G6	-
+src/gui/app_fonts.odin:35	settings_fonts	Set interface and code font families and sizes	sec_fonts, set_code_font, set_code_font_note, set_font_code, set_font_ui, set_ui_font, set_ui_font_note	ui/app/spacing_settings.zig:19; ui/app/FontSettings.zig:159	done	G6	-
+src/gui/app_fonts.odin:72	font_field	Draw the font family field with a reset action	set_font_note	ui/app/FontSettings.zig:159	done	G6	-
+src/gui/app_fonts.odin:85	font_field_draw	Draw the family name, warn if missing, and open its list	font_not_found, font_system_mono, font_system_ui	ui/app/FontSettings.zig:179	done	G6	-
+src/gui/app_fonts.odin:117	settings_fonts_menu	Filter installed families and save the selected family	font_filter, font_system_mono, font_system_ui	ui/app/FontSettings.zig:248; ui/gui/system_font.zig:1	done	G6	-
 src/gui/app_storage.odin:21	storage_path	Find the session and paste storage folders	-	ui/gui/main.zig:reveal_storage; ui/gui/persistence.zig:refresh_storage	done	ST1	-
 src/gui/app_storage.odin:30	dir_size	Sum regular file sizes without following symbolic links	-	ui/gui/storage_scan.zig:10	done	G6	-
 src/gui/app_storage.odin:38	storage_scan	Measure session and paste storage on open or refresh	-	ui/gui/persistence.zig:refresh_storage	done	ST1	-
 src/gui/app_storage.odin:44	storage_drop_pastes	Remove saved paste text older than one day	-	ui/gui/persistence.zig:drop_pastes	done	ST1	-
 src/gui/app_storage.odin:53	storage_worktrees	List worktree size and state, and remove clean or finished worktrees	cancel_btn, disk_clean, disk_confirm, disk_dirty, disk_idle, disk_keep, disk_merged, disk_no_trees, disk_not_merged, disk_remove, disk_remove_all, disk_scanning, disk_trees, disk_trees_note	-	missing	G6	-
 src/gui/app_storage.odin:105	page_storage	Show storage sizes and refresh, reveal, or clean the folders	storage_delete, storage_none, storage_note, storage_pastes, storage_pastes_note, storage_refresh, storage_sessions, storage_sessions_note, storage_show	ui/app/StoragePage.zig:draw	done	ST1	the Worktrees section (storage_worktrees) stays open
-src/gui/app_settings_checks.odin:14	page_checks	List checkers, formatters, and language servers with enable controls	ck_checks_head, ck_format, ck_format_note, ck_missing, ck_note, ck_servers_head	-	missing	G6	-
-src/gui/app_settings_checks.odin:20	page_checks.cmd	Join command arguments for display	-	-	missing	G6	-
-src/gui/app_settings_checks.odin:21	page_checks.flag	Save a check or server switch and report write errors	ck_failed	-	missing	G6	-
+src/gui/app_settings_checks.odin:14	page_checks	List checkers, formatters, and language servers with enable controls	ck_checks_head, ck_format, ck_format_note, ck_missing, ck_note, ck_servers_head	ui/app/CodeChecks.zig:268; ui/gui/checks_io.zig:38	done	G6	-
+src/gui/app_settings_checks.odin:20	page_checks.cmd	Join command arguments for display	-	ui/app/CodeChecks.zig:207	done	G6	-
+src/gui/app_settings_checks.odin:21	page_checks.flag	Save a check or server switch and report write errors	ck_failed	ui/app/CodeChecks.zig:403; ui/gui/checks_io.zig:143	done	G6	-
 src/gui/app_skills.odin:37	skills_all	Get the active session skill list for the popover	-	ui/app/app.zig:1431; ui/app/app.zig:1441	done	G6	-
 src/gui/app_skills.odin:42	skills_reload	Reload installed sources and group members	-	-	missing	G6	-
 src/gui/app_skills.odin:55	skills_free_srcs	Free installed source and group data	-	-	missing	G6	-
@@ -739,14 +739,14 @@ src/gui/app_model_prices.odin:80	prices_destroy	Cancel the job and free its stat
 src/gui/app_model_prices.odin:90	prices_settings	Show price coverage and let the user update or cancel	cancel_btn, prices_coverage, prices_note, prices_title, prices_unavailable, prices_update, prices_updating	-	missing	G6	-
 src/gui/app_sandbox.odin:36	sandbox_view_destroy	Free cached sandbox view data	-	-	out	G6	Local view allocation ownership.
 src/gui/app_sandbox.odin:49	sandbox_session_id	Find the active host session with a local session database	-	-	out	G6	Local session database lookup.
-src/gui/app_sandbox.odin:58	sandbox_view_read	Read and cache project and session sandbox values and grants	-	ui/app/settings_window.zig:902; ui/app/schema.zig:1	partial	G6	Reads host schema values, not both stored layers or their grants.
+src/gui/app_sandbox.odin:58	sandbox_view_read	Read and cache project and session sandbox values and grants	-	ui/app/SandboxView.zig:282	done	G6	-
 src/gui/app_sandbox.odin:76	sandbox_on	Report whether the session sandbox is on	-	ui/app/status.zig:313	done	G6	-
-src/gui/app_sandbox.odin:85	sandbox_command	Handle a composer command to set sandbox state for the session	sandbox_cmd_usage	-	missing	G6	-
-src/gui/app_sandbox.odin:99	sandbox_view_layers	Combine the global, shared project, local project, and session layers	-	ui/app/settings_window.zig:958	partial	G6	Uses host schema values. Does not show the layer stack.
-src/gui/app_sandbox.odin:122	sandbox_view_write	Set or clear one scoped sandbox value	-	ui/app/settings_window.zig:958	partial	G6	Supports schema edits but no dedicated project and session controls.
-src/gui/app_sandbox.odin:129	sandbox_view_put	Save a scoped setting and refresh the sandbox view	-	ui/app/settings_window.zig:958	partial	G6	No dedicated sandbox or grant editor that targets both scopes.
-src/gui/app_sandbox.odin:150	layer_name	Name the layer that supplied a value	set_layer_default, set_layer_global, set_layer_project, set_layer_project_shared, set_layer_session	-	missing	G6	No sandbox summary that names the source of each effective value.
-src/gui/app_sandbox.odin:163	sandbox_rows	Show and edit sandbox layers, effective values, and secret grants	set_sandbox_bash_all, set_sandbox_bash_ask, set_sandbox_bash_effective, set_sandbox_bash_read, set_sandbox_effective, set_sandbox_inherit, set_sandbox_layer_note, set_sandbox_net_local, set_sandbox_net_off, set_sandbox_net_on, set_sandbox_project, set_sandbox_project_bash, set_sandbox_project_net, set_sandbox_session, set_sandbox_session_bash, set_sandbox_session_net, set_secret_grant_note, set_secret_grant_project, set_secret_grant_revoke, set_secret_grant_session	ui/app/settings_window.zig:902	partial	G6	General schema controls exist. No separate layer rows, effective summary, or grant removal.
+src/gui/app_sandbox.odin:85	sandbox_command	Handle a composer command to set sandbox state for the session	sandbox_cmd_usage	ui/app/SandboxView.zig:259; ui/app/link.zig:695	done	G6	-
+src/gui/app_sandbox.odin:99	sandbox_view_layers	Combine the global, shared project, local project, and session layers	-	ui/app/SandboxView.zig:376	done	G6	-
+src/gui/app_sandbox.odin:122	sandbox_view_write	Set or clear one scoped sandbox value	-	ui/app/SandboxView.zig:352; ui/app/link.zig:1174	done	G6	-
+src/gui/app_sandbox.odin:129	sandbox_view_put	Save a scoped setting and refresh the sandbox view	-	ui/app/link.zig:1174	done	G6	-
+src/gui/app_sandbox.odin:150	layer_name	Name the layer that supplied a value	set_layer_default, set_layer_global, set_layer_project, set_layer_project_shared, set_layer_session	ui/app/SandboxView.zig:271	done	G6	-
+src/gui/app_sandbox.odin:163	sandbox_rows	Show and edit sandbox layers, effective values, and secret grants	set_sandbox_bash_all, set_sandbox_bash_ask, set_sandbox_bash_effective, set_sandbox_bash_read, set_sandbox_effective, set_sandbox_inherit, set_sandbox_layer_note, set_sandbox_net_local, set_sandbox_net_off, set_sandbox_net_on, set_sandbox_project, set_sandbox_project_bash, set_sandbox_project_net, set_sandbox_session, set_sandbox_session_bash, set_sandbox_session_net, set_secret_grant_note, set_secret_grant_project, set_secret_grant_revoke, set_secret_grant_session	ui/app/SandboxView.zig:459; ui/app/settings_window.zig:937	done	G6	-
 src/gui/app_sandbox.odin:208	sandbox_net_name	Return the sandbox network policy name for tests	-	-	out	G6	Reference test helper.
 src/gui/app_providers.odin:87	job_new	Copy inputs into a provider job	-	server/src/host/provider_settings.zig:37; server/src/host/provider_settings.zig:56	partial	G6	Providers lane (ymir/yw_560a4cb5471190f9, 15c81d83). The host stores a typed change in an arena, not a command and its environment.
 src/gui/app_providers.odin:101	job_go	Start the provider job outside the GUI thread	-	server/src/host/provider_settings.zig:70; server/src/runner/chatgpt_signin.zig:103	partial	G6	Providers lane (ymir/yw_560a4cb5471190f9, 15c81d83). Key changes and browser sign-in use separate jobs.

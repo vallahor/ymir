@@ -549,11 +549,19 @@ pub const ModelListResult = struct {
     models: []const ModelInfo = &.{},
 };
 
+/// One layer in the resolution chain of a setting from `settings/read`.
+pub const SettingLayerValue = struct {
+    scope: SettingLayer,
+    value: Value = .null,
+    refused: bool = false,
+};
+
 /// A setting in force. A snapshot without its source leaves the layer unknown.
 pub const SettingValue = struct {
     scope: ?SettingLayer = null,
     key: []const u8,
     value: Value = .null,
+    chain: []const SettingLayerValue = &.{},
 };
 
 pub const SessionReadResult = struct {
