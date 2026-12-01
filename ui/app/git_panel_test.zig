@@ -1,0 +1,347 @@
+//! Unit and headless draw tests for `git_panel.zig` and `diff_view.zig` staging/view_keep.
+
+const std = @import("std");
+const ymui = @import("ymui");
+const git_panel = @import("git_panel.zig");
+const diff_view = @import("diff_view.zig");
+
+const testing = std.testing;
+const gpa = testing.allocator;
+const Context = ymui.Context;
+const Testing = ymui.testing.Testing;
+
+const Harness = struct {
+    panel: git_panel.Panel,
+    ctx: *Context,
+    t: Testing,
+
+    fn init(h: *Harness) !void {
+        h.panel = git_panel.Panel.init(gpa);
+        errdefer h.panel.deinit();
+        h.ctx = try Context.create(gpa, .{});
+        errdefer h.ctx.destroy(gpa);
+        h.t = Testing.init(gpa, .pixels(.{ .width = 640, .height = 800 }, 1));
+    }
+
+    fn deinit(h: *Harness) void {
+        h.t.deinit();
+        h.ctx.destroy(gpa);
+        h.panel.deinit();
+    }
+
+    fn draw(h: *Harness) !void {
+        const Draw = struct {
+            panel: *git_panel.Panel,
+            pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+                try self.panel.draw(ctx, 640);
+            }
+        };
+        var d = Draw{ .panel = &h.panel };
+        _ = try h.t.settle(h.ctx, &d);
+    }
+
+    fn click(h: *Harness, tag: []const u8) !void {
+        try h.t.click_tag(h.ctx, tag);
+        try h.draw();
+    }
+
+    fn shows(h: *Harness, needle: []const u8) bool {
+        return std.mem.find(u8, h.t.recorded(), needle) != null;
+    }
+};
+
+// reference: src/gui/app_git_tabs.odin:441-460
+test "git_panel: tab names adapt between Git and jj modes" {
+    try testing.expectEqualStrings("Status", git_panel.Tab.status.label(false));
+    try testing.expectEqualStrings("Files", git_panel.Tab.files.label(false));
+    try testing.expectEqualStrings("Branches", git_panel.Tab.branches.label(false));
+    try testing.expectEqualStrings("Commits", git_panel.Tab.commits.label(false));
+    try testing.expectEqualStrings("Stash", git_panel.Tab.stash.label(false));
+
+    try testing.expectEqualStrings("Status", git_panel.Tab.status.label(true));
+    try testing.expectEqualStrings("Changes", git_panel.Tab.files.label(true));
+    try testing.expectEqualStrings("Bookmarks", git_panel.Tab.branches.label(true));
+    try testing.expectEqualStrings("Log", git_panel.Tab.commits.label(true));
+    try testing.expectEqualStrings("Operations", git_panel.Tab.stash.label(true));
+}
+
+// reference: src/gui/app_git_panel.odin:35-60
+test "git_panel: merge_files merges staged and working changes sorted by path" {
+    const staged = [_]git_panel.StatInput{
+        .{ .path = "b.txt", .status = .modified, .add = 2, .del = 1 },
+        .{ .path = "new.md", .status = .added, .add = 5, .del = 0 },
+    };
+    const working = [_]git_panel.StatInput{
+        .{ .path = "b.txt", .status = .modified, .add = 3, .del = 0 },
+        .{ .path = "a.txt", .status = .modified, .add = 1, .del = 1 },
+    };
+    const merged = try git_panel.merge_files(gpa, &staged, &working, false);
+    defer gpa.free(merged);
+
+    try testing.expectEqual(@as(usize, 3), merged.len);
+    try testing.expectEqualStrings("a.txt", merged[0].path);
+    try testing.expect(!merged[0].staged and merged[0].working);
+    try testing.expectEqualStrings("b.txt", merged[1].path);
+    try testing.expect(merged[1].staged and merged[1].working);
+    try testing.expectEqual(@as(u32, 5), merged[1].add);
+    try testing.expectEqual(@as(u32, 1), merged[1].del);
+    try testing.expectEqualStrings("new.md", merged[2].path);
+    try testing.expect(merged[2].staged and !merged[2].working);
+}
+
+// reference: src/gui/app_git_tabs.odin:836-1065
+test "git_panel: stage, unstage, hunk actions and discard confirm" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.panel.set_branch("feat", false, 0, 0, true);
+    h.panel.set_tab(.files);
+    const hunks = [_]git_panel.Hunk{
+        .{ .header = "@@ -1,3 +1,4 @@", .preview = "+LINE THREE", .staged = false },
+    };
+    try h.panel.set_files(&.{
+        .{ .path = "a.txt", .working = true, .hunks = &hunks },
+        .{ .path = "b.txt", .staged = true, .working = false },
+    });
+
+    try h.draw();
+    try testing.expect(h.shows("Staged changes (1)"));
+    try testing.expect(h.shows("Changes (1)"));
+    try testing.expect(h.shows("Stage all"));
+    try testing.expect(h.shows("Unstage all"));
+
+    try h.click("git_stage_btn");
+    const act1 = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("a.txt", act1.stage_file);
+
+    try h.click("git_unstage_btn");
+    const act2 = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("b.txt", act2.unstage_file);
+
+    // Expand a.txt to reveal its hunk and click Stage hunk
+    try h.click("git_working_file");
+    try testing.expect(h.shows("Stage hunk"));
+    try h.click("git_stage_hunk");
+    const act3 = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("a.txt", act3.stage_hunk.path);
+    try testing.expectEqual(@as(u32, 0), act3.stage_hunk.hunk);
+
+    // Discard asks confirmation first, Esc cancels it
+    try h.click("git_discard_btn");
+    try testing.expect(h.shows("Discard changes to a.txt?"));
+    try testing.expect(h.panel.handle_key(.{ .code = .escape }));
+    try testing.expectEqual(git_panel.Confirm.none, h.panel.confirm);
+}
+
+// reference: src/gui/app_git_panel.odin:200-205
+test "git_panel: commit composer validates message, staged count, amend and push" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.panel.set_branch("main", false, 1, 0, true);
+    h.panel.set_tab(.files);
+    try h.panel.set_files(&.{
+        .{ .path = "a.txt", .staged = true },
+        .{ .path = "b.txt", .staged = true },
+    });
+
+    try h.draw();
+    try testing.expect(h.shows("Commit 2 files"));
+    try testing.expect(h.shows("Push ↑1"));
+
+    // Empty message is refused
+    try testing.expect(!h.panel.submit_commit());
+    try testing.expectEqualStrings("Write a commit message first", h.panel.last_toast.?);
+
+    // Non-empty message commits
+    h.panel.set_commit_msg("Add things");
+    try testing.expect(h.panel.submit_commit());
+    const act = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Add things", act.commit.message);
+    try testing.expect(!act.commit.amend);
+
+    // Amend allowed even with 0 staged files
+    try h.panel.set_files(&.{});
+    h.panel.amend = true;
+    try testing.expect(h.panel.submit_commit());
+    const act2 = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expect(act2.commit.amend);
+}
+
+// reference: src/gui/app_git_tabs.odin:1103-1235
+test "git_panel: branches list, checkout and delete confirmation" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.panel.set_branch("main", false, 0, 0, true);
+    h.panel.set_tab(.branches);
+    try h.panel.set_branches(&.{
+        .{ .name = "main", .current = true },
+        .{ .name = "older", .current = false },
+        .{ .name = "origin/far", .remote = true },
+    });
+
+    try h.draw();
+    try testing.expect(h.shows("main"));
+    try testing.expect(h.shows("older"));
+    try testing.expect(h.shows("origin/far"));
+
+    // Open remote branch and checkout
+    h.panel.toggle_open("b", "origin/far");
+    try h.draw();
+    try h.click("git_br_checkout");
+    const act = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("origin/far", act.checkout_branch);
+
+    // Open local branch and delete requires confirmation
+    h.panel.toggle_open("b", "origin/far");
+    h.panel.toggle_open("b", "older");
+    try h.draw();
+    try h.click("git_br_delete");
+    try testing.expect(h.shows("Delete branch older? Unmerged commits on it are lost."));
+    try h.click("git_confirm_yes");
+    const del_act = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("older", del_act.delete_branch);
+}
+
+// reference: src/gui/app_commits.odin:249-310
+test "git_panel: commits list, cherry-pick and conflict op banner" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.panel.set_branch("main", false, 0, 0, true);
+    h.panel.op_state = .cherry_picking;
+    h.panel.unmerged_count = 1;
+    h.panel.set_tab(.commits);
+    try h.panel.set_commits(&.{
+        .{ .hash = "abc123456789", .short = "abc1234", .subject = "add f1 file" },
+    }, false);
+
+    h.panel.toggle_open("c", "abc123456789");
+    try h.draw();
+    try testing.expect(h.shows("Cherry-pick in progress"));
+    try testing.expect(h.shows("Resolve with agent"));
+    try testing.expect(h.shows("add f1 file"));
+    try testing.expect(h.shows("Cherry-pick"));
+
+    try h.click("git_cm_cherry");
+    const act = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("abc123456789", act.cherry_pick);
+}
+
+// reference: src/gui/app_git_tabs.odin:1455-1560
+test "git_panel: stash create, apply, pop and drop confirmation" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.panel.set_branch("main", false, 0, 0, true);
+    h.panel.set_tab(.stash);
+    try h.panel.set_stashes(&.{
+        .{ .ref = "stash@{0}", .message = "WIP on main" },
+    });
+
+    h.panel.toggle_open("z", "stash@{0}");
+    try h.draw();
+    try testing.expect(h.shows("Untracked files"));
+    try testing.expect(h.shows("Staged only"));
+    try testing.expect(h.shows("Keep index"));
+    try testing.expect(h.shows("Apply"));
+    try testing.expect(h.shows("Pop"));
+    try testing.expect(h.shows("Drop"));
+
+    try h.click("git_stash_pop");
+    const pop_act = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("stash@{0}", pop_act.stash_pop);
+
+    try h.click("git_stash_drop");
+    try testing.expect(h.shows("Drop stash@{0}? Its changes are lost."));
+    try h.click("git_confirm_yes");
+    const drop_act = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("stash@{0}", drop_act.stash_drop);
+}
+
+// reference: src/gui/app_panel_keep_test.odin:17-52
+test "git_panel: view_keep saves and restores per-session tab and DiffView state" {
+    var panel = git_panel.Panel.init(gpa);
+    defer panel.deinit();
+
+    var keep_a: git_panel.Keep = .{};
+    var keep_b: git_panel.Keep = .{};
+
+    panel.set_tab(.commits);
+    panel.set_commit_msg("draft msg");
+    panel.toggle_open("c", "deadbeef");
+    panel.save_keep(&keep_a);
+
+    // Unseen session resets to Status tab
+    panel.load_keep(&keep_b);
+    try testing.expectEqual(git_panel.Tab.status, panel.tab);
+    try testing.expectEqualStrings("", panel.commit_msg());
+    try testing.expect(!panel.is_open("c", "deadbeef"));
+
+    // Returning to session A restores Commits tab and draft
+    panel.load_keep(&keep_a);
+    try testing.expectEqual(git_panel.Tab.commits, panel.tab);
+    try testing.expectEqualStrings("draft msg", panel.commit_msg());
+    try testing.expect(panel.is_open("c", "deadbeef"));
+
+    // DiffView PanelKeep preserves pick, picked_file, and open states
+    var dv: diff_view.DiffView = .{ .gpa = gpa };
+    defer dv.clear();
+    try dv.load(&.{
+        .{ .path = "x.zig", .add = 1, .del = 0, .patch = "" },
+    }, "feat", "main");
+    dv.pick = .uncommitted;
+    dv.files[0].open = false;
+    dv.picked_file = 0;
+
+    var pk1: diff_view.PanelKeep = .{};
+    dv.save_keep(&pk1, 300, 2000);
+
+    dv.pick = .all;
+    dv.files[0].open = true;
+    dv.picked_file = null;
+
+    dv.load_keep(&pk1);
+    try testing.expectEqual(diff_view.Pick.uncommitted, dv.pick);
+    try testing.expect(!dv.files[0].open);
+    try testing.expectEqual(@as(?u32, 0), dv.picked_file);
+    try testing.expectEqual(@as(f32, 300), pk1.scroll);
+    try testing.expect(pk1.scroll_h >= 2000);
+}
+
+// reference: src/gui/app_panel_keep_test.odin:56-75
+test "git_panel: GitParkStore parks per project, tracks held and stale, and bounds LRU" {
+    var store: diff_view.GitParkStore = .{};
+    var have_unc: diff_view.GitHoldSet = .empty;
+    have_unc.insert(.unc);
+
+    store.park("/p", "a.txt", 1, have_unc);
+    store.park("/q", "b.txt", 1, have_unc);
+
+    const p = store.unpark("/p") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("a.txt", p.first_path());
+    try testing.expect(store.hold.contains(.unc) and !store.hold.contains(.br));
+    try testing.expect(store.check_held(.unc, true));
+    try testing.expect(store.stale.count() == 0);
+    try testing.expect(!store.check_held(.unc, false));
+
+    store.park("/p", "a.txt", 1, have_unc);
+    _ = store.unpark("/q") orelse return error.TestUnexpectedResult;
+    try testing.expect(store.check_held(.unc, false));
+    try testing.expect(store.stale.contains(.unc));
+
+    // Bounding at PARK_MAX
+    var i: u8 = 0;
+    while (i < git_panel.PARK_MAX + 2) : (i += 1) {
+        var dir_buf: [8]u8 = undefined;
+        const dir = std.mem.print(&dir_buf, "/x{c}", .{'a' + i}) catch unreachable;
+        store.park(dir, "f.txt", 1, have_unc);
+    }
+    try testing.expectEqual(git_panel.PARK_MAX, store.len);
+}
