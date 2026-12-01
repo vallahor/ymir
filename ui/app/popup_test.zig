@@ -644,6 +644,32 @@ test "model picker receiver: anchor, bands, and live choices" {
     try testing.expect(!app.palette.shown);
 }
 
+// reference: src/gui/app_header.odin:279 (the filter is a focused text area; a click puts the
+// caret under the pointer)
+test "model picker: a click in the filter field puts the caret there" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "zai", .id = "glm-first", .name = "Live GLM One" },
+    } }, &.{});
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "zai/glm-first" } });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try screen.t.write_text("glm");
+    try screen.settle();
+    try testing.expectEqualStrings("glm", app.palette.filter());
+    const field = try picker_box(&screen, "palette_filter");
+    try screen.t.click(.{ .x = field.x + 1, .y = field.y + field.height / 2 });
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    try screen.t.write_text("z");
+    try screen.settle();
+    try testing.expectEqualStrings("zglm", app.palette.filter());
+}
+
 // no reference test: the reference reads its models in process and has no host to lose
 // (`git grep -n model_loading a0301b53d -- src/gui`); the user's trial saw "Loading models…"
 // forever with an incompatible host.
