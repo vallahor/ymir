@@ -1063,6 +1063,7 @@ pub const Window = struct {
         const pixel = ctx.metrics.unit == .pixel;
         if (page == .appearance and pixel) {
             try controls.section_header(ctx, @src(), "Display", .{});
+            try SettingsPages.draw_appearance_scale(ctx, client_settings, contrast);
             try rich_blocks_row(ctx, chat_rich_blocks);
             try shadows_row(ctx, shadows);
             try reduce_motion_row(ctx, motion);
@@ -1071,7 +1072,6 @@ pub const Window = struct {
             else
                 null;
             try @import("settings_themes.zig").draw(ctx, &window.select, themes);
-            try SettingsPages.draw_appearance_scale(ctx, client_settings, contrast);
             try @import("spacing_settings.zig").draw(ctx, spacing, fonts, ui_font, code_font);
             try controls.section_header(ctx, @src(), "Layout", .{});
             try SettingsPages.draw_appearance_layout(ctx, client_settings);

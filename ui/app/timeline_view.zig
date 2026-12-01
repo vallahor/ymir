@@ -389,6 +389,7 @@ pub const View = struct {
     goto_target: ?u32 = null,
     /// Stepped fold state for long user messages (`timeline_layout.UserFoldState`).
     user_folds: timeline_layout.UserFoldState = .{},
+    user_fold_clicked: bool = false,
     /// Per-row `Details` / `Hide details` toggle state for condensed error notices.
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Self-contained timeline context menu (image chips and text selection).
@@ -674,6 +675,12 @@ pub const View = struct {
         if (len == 0) return null;
         view.open_image_len = 0;
         return view.open_image_bytes[0..len];
+    }
+
+    pub fn take_user_fold_clicked(view: *View) bool {
+        const clicked = view.user_fold_clicked;
+        view.user_fold_clicked = false;
+        return clicked;
     }
 
     fn request_open_image(view: *View, path: []const u8) void {
@@ -4299,6 +4306,7 @@ fn draw_line(
                 can_more,
                 ctx.metrics.chat.action_line,
             );
+            if (fold_action != .none) view.user_fold_clicked = true;
             switch (fold_action) {
                 .none => {},
                 .more => {
