@@ -796,6 +796,7 @@ fn app_loop(
     var terminals: @import("TerminalRuntime.zig") = .{};
     defer terminals.deinit(app.gpa);
     app.terminals.available = @TypeOf(terminals).supported;
+    if (loop.state_root) |root| app.composer.set_paste_dir(root);
     const home = loop.environ.get("HOME");
     app.install_skills.available = home != null;
     const frames_max = loop.frames_max;
@@ -833,6 +834,7 @@ fn app_loop(
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
             @import("session_path.zig").find(app, renderer.io, .{ .project = folder });
+            app.composer.dialog_open = renderer.file_dialog_open or renderer.folder_dialog_open;
             const frame = try renderer.draw(ctx, app, loop.report, reason);
             const image_opened = @import("composer_image.zig").open(app, renderer);
             if (app.take_folder_picker()) {
@@ -845,7 +847,7 @@ fn app_loop(
             }
             if (app.composer.pick_files) {
                 app.composer.pick_files = false;
-                renderer.pick_files();
+                renderer.pick_files(folder);
             }
             const web_urls = [_]?[:0]const u8{
                 app.pulls.take_url(),

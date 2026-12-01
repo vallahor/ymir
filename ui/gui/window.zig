@@ -129,6 +129,7 @@ pub const Renderer = struct {
     quit_requested: bool = false,
     /// The SDL event type of the host watch's wake.
     wake_type: u32,
+    file_dialog_open: bool = false,
     folder_dialog_open: bool = false,
     picked_folder: [std.fs.max_path_bytes]u8 = undefined,
     picked_folder_len: u16 = 0,
@@ -935,6 +936,7 @@ pub const Renderer = struct {
             return true;
         }
         if (sdl_event.type == r.wake_type + 1) {
+            r.file_dialog_open = false;
             const raw: [*:0]const u8 = @ptrCast(sdl_event.user.data1 orelse return false);
             defer c.SDL_free(sdl_event.user.data1);
             const span = try r.event_list.append_text(r.gpa, std.mem.span(raw));
@@ -1021,9 +1023,17 @@ pub const Renderer = struct {
         }
     }
 
-    pub fn pick_files(r: *Renderer) void {
+    pub fn pick_files(r: *Renderer, start: []const u8) void {
+        if (r.file_dialog_open) return;
+        r.file_dialog_open = true;
+        var location: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const initial: ?[*:0]const u8 = if (start.len > 0 and start.len < location.len) blk: {
+            @memcpy(location[0..start.len], start);
+            location[start.len] = 0;
+            break :blk location[0..start.len :0].ptr;
+        } else null;
         const tag: *anyopaque = @ptrFromInt(r.wake_type + 1);
-        c.SDL_ShowOpenFileDialog(files_picked, tag, r.window, null, 0, null, true);
+        c.SDL_ShowOpenFileDialog(files_picked, tag, r.window, null, 0, initial, true);
     }
 
     pub fn pick_folder(r: *Renderer, start: []const u8) void {
@@ -1061,20 +1071,31 @@ pub const Renderer = struct {
     const FILE_SELECTION_MAX = 32;
 
     fn files_picked(tag: ?*anyopaque, files: [*c]const [*c]const u8, _: c_int) callconv(.c) void {
-        if (files == null) return;
-        for (0..FILE_SELECTION_MAX) |index| {
-            const path = files[index];
-            if (path == null) break;
-            const limit = input.TEXT_BYTES_MAX;
-            var len: u32 = 0;
-            while (len <= limit and path[len] != 0) len += 1;
-            if (len > limit) continue;
-            const copy = c.SDL_strdup(path);
-            if (copy == null) break;
+        var pushed: u32 = 0;
+        if (files != null) {
+            for (0..FILE_SELECTION_MAX) |index| {
+                const path = files[index];
+                if (path == null) break;
+                const limit = input.TEXT_BYTES_MAX;
+                var len: u32 = 0;
+                while (len <= limit and path[len] != 0) len += 1;
+                if (len > limit) continue;
+                const copy = c.SDL_strdup(path);
+                if (copy == null) break;
+                var event = std.mem.zeroes(c.SDL_Event);
+                event.user.type = @intCast(@intFromPtr(tag));
+                event.user.data1 = copy;
+                if (c.SDL_PushEvent(&event)) {
+                    pushed += 1;
+                } else {
+                    c.SDL_free(copy);
+                }
+            }
+        }
+        if (pushed == 0) {
             var event = std.mem.zeroes(c.SDL_Event);
             event.user.type = @intCast(@intFromPtr(tag));
-            event.user.data1 = copy;
-            if (!c.SDL_PushEvent(&event)) c.SDL_free(copy);
+            _ = c.SDL_PushEvent(&event);
         }
     }
 

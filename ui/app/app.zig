@@ -37,6 +37,7 @@ const EndSession = @import("EndSession.zig");
 const worker_tabs = @import("worker_tabs.zig");
 const session_views = @import("session_views.zig");
 const start_view = @import("start_view.zig");
+const ImagePipeline = @import("ImagePipeline.zig");
 
 const wire = ymir_client.wire;
 const queue_file = @import("queue.zig");
@@ -229,6 +230,7 @@ pub const App = struct {
     /// `STOP_WAIT_MS` pass.
     stopping_ms: ?u64 = null,
     composer: composer_file.Composer = .{},
+    images: ImagePipeline = .empty,
     queues: queue_file.Sessions = .{},
     pending: queue_file.Queue = .{},
     side: sidebar.Side = .{},
@@ -318,6 +320,7 @@ pub const App = struct {
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
+        app.images.deinit(app.gpa);
         app.paths.deinit(app.gpa);
         app.files.deinit(app.gpa);
         app.pulls.deinit();
@@ -574,6 +577,7 @@ pub const App = struct {
         if (path.len > app.project_root_bytes.len) return;
         @memcpy(app.project_root_bytes[0..path.len], path);
         app.project_root_len = @intCast(path.len);
+        app.composer.set_project_root(path);
     }
 
     pub fn project_root(app: *const App) []const u8 {
@@ -881,6 +885,7 @@ pub const App = struct {
 
     /// The views of the left session go: its diff, files, title and workers.
     fn clear_session_view(app: *App) void {
+        app.images.close_all(app.gpa);
         app.diff.clear();
         app.diff_pending = false;
         app.turn_reveal_len = 0;
@@ -1111,8 +1116,15 @@ pub const App = struct {
 
     /// The toggle of a side card; the sidebar takes the keys when it shows, and gives them to
     /// the composer when it hides.
+    /// True while a modal, settings page or OS file/folder dialog blocks attachments.
+    /// reference: src/gui/app_attach.odin:163 (`attach_blocked`)
+    pub fn attach_blocked(app: *const App) bool {
+        return app.composer.dialog_open or app.modal_shown or app.settings_window.shown;
+    }
+
     pub fn show_image(app: *App) void {
         app.composer.image_preview.shown = true;
+        app.images.panel_on = true;
         if (!app.panels.shown(.right)) app.toggle_side(.right);
     }
 
@@ -1141,6 +1153,18 @@ pub const App = struct {
         app.panels.fit(sizes, frame_metrics.size.width);
         var title_buffer: [WINDOW_TITLE_BYTES_MAX]u8 = undefined;
         try ctx.set_title(app.window_title(&title_buffer));
+        try app.images.begin_frame(
+            app.gpa,
+            @intFromPtr(&app.view),
+            app.view.link_epoch,
+            &app.timeline,
+            &app.paths,
+        );
+        if (app.images.next_wake_ms != 0) ctx.wake_at(app.images.next_wake_ms, @src());
+        if (app.images.take_goto()) |row| {
+            app.view.goto_row(row);
+            ctx.refresh(@src());
+        }
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
         if (app.diff.terminal_requested) {
@@ -1477,7 +1501,7 @@ pub const App = struct {
             defer ctx.zone_end(zone);
             try frame_layout.card_begin(ctx, @src(), .right, cards.right);
             const pane_action: diff_view.Action = if (app.composer.image_preview.shown) image: {
-                try app.composer.image_preview.draw(ctx, cards.right);
+                try app.composer.image_preview.draw(app.gpa, &app.images, ctx, cards.right);
                 break :image .none;
             } else if (app.terminals.selected != null)
                 try app.draw_terminal(ctx)
@@ -2044,7 +2068,7 @@ pub const App = struct {
             return;
         }
         const typed = try app.composer.draw(app.gpa, ctx, .{
-            .allow_drop = popup == .none,
+            .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,
             .project_draft = pixels and app.current() == null,
             .focused = !app.files.finder_shown and !app.view.find.shown and
@@ -2076,7 +2100,9 @@ pub const App = struct {
                     ctx.refresh(@src());
                 }
             },
-            .pick_files => app.composer.pick_files = true,
+            .pick_files => if (!app.attach_blocked()) {
+                app.composer.pick_files = true;
+            },
             .send => app.ask(.{ .submit = .queue }),
             .steer => app.ask(.{ .submit = .steer }),
             .stop => if (!stopping) {
@@ -2568,6 +2594,7 @@ pub const App = struct {
         app.diff.launcher = .closed;
         app.terminals.selected = null;
         app.composer.image_preview.shown = false;
+        app.images.panel_on = false;
         if (!app.panels.shown(.right)) app.toggle_side(.right);
         app.diff_pending = app.current() != null;
         ctx.refresh(@src());
@@ -2581,6 +2608,7 @@ pub const App = struct {
         app.diff.launcher = .closed;
         app.terminals.selected = null;
         app.composer.image_preview.shown = false;
+        app.images.panel_on = false;
         if (changes or !shown) app.toggle_side(.right);
         ctx.refresh(@src());
     }
@@ -2621,6 +2649,7 @@ pub const App = struct {
                                 app.diff.surface = .pulls;
                                 app.diff.pull_tab = null;
                                 app.composer.image_preview.shown = false;
+                                app.images.panel_on = false;
                             },
                         }
                         if (!app.panels.shown(.right)) app.toggle_side(.right);
@@ -2693,6 +2722,7 @@ pub const App = struct {
             },
         };
         app.composer.image_preview.shown = false;
+        app.images.panel_on = false;
         if (!app.panels.shown(.right)) app.toggle_side(.right);
         app.focus_terminal(ctx);
     }
@@ -2807,6 +2837,7 @@ pub const App = struct {
         app.diff.surface = .files;
         app.diff.launcher = .closed;
         app.composer.image_preview.shown = false;
+        app.images.panel_on = false;
         if (!app.panels.shown(.right)) app.toggle_side(.right);
     }
 

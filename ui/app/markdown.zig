@@ -406,7 +406,7 @@ pub fn link_source(token: []const u8) ?SourceTarget {
 
 /// A `/` or a known extension, no spaces or shell characters, not a URL.
 /// reference: src/md/paths.odin:78-90 (`looks_like_path`)
-fn looks_like_path(token: []const u8) bool {
+pub fn looks_like_path(token: []const u8) bool {
     const path = split_line(token).path;
     if (path.len < 2 or path.len > LINK_PATH_BYTES_MAX) return false;
     if (std.mem.findAny(u8, path, " \t\n<>|*?\"'`$\\") != null) return false;
@@ -423,10 +423,10 @@ fn looks_like_path(token: []const u8) bool {
 }
 
 /// A path and its `line[:column]` (without the first colon); no suffix: the token and "".
-const SplitLine = struct { path: []const u8, line: []const u8 };
+pub const SplitLine = struct { path: []const u8, line: []const u8 };
 
 /// reference: src/md/paths.odin:93-103 (`split_line`)
-fn split_line(token: []const u8) SplitLine {
+pub fn split_line(token: []const u8) SplitLine {
     var end = token.len;
     for (0..2) |_| { // line, column
         var i = end;
