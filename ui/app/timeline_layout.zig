@@ -417,9 +417,10 @@ pub fn draw_system_details(
         .gap = .xs,
     });
     defer ymui.column_end(ctx);
-    const clicked = try ymui.button(ctx, @src(), label, .{
+    const clicked = try ymui.buttons.button(ctx, @src(), label, .{
         .tag = "err_details",
-        .style = .subtle,
+        .variant = .subtle,
+        .size = .compact,
     });
     var toggled = false;
     if (clicked) {
@@ -698,6 +699,324 @@ pub fn layout_item_height(
     return if (should_draw_unseen(index, new_at)) entry_height + divider_height else entry_height;
 }
 
+/// Action returned by `draw_user_fold_buttons` when the user clicks a fold control.
+pub const UserFoldAction = enum(u8) { none, less, more, full };
+
+/// Draws the stepped fold controls under a long user bubble in exact order:
+/// `Show less` (when stepped open or whole), `Show more` and `Show full message` (when cut).
+/// reference: src/gui/app_layout.odin (user_more stepped fold).
+pub fn draw_user_fold_buttons(
+    ctx: *Context,
+    row_index: u32,
+    can_less: bool,
+    can_more: bool,
+    height: f32,
+) Error!UserFoldAction {
+    if (!can_less and !can_more) return .none;
+    var action: UserFoldAction = .none;
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .number = row_index },
+        .tag = "user_fold_bar",
+        .width = .{ .percent = 1 },
+        .height = .{ .fixed = height },
+        .gap = .sm,
+        .align_x = .end,
+        .align_y = .center,
+    });
+    defer ymui.row_end(ctx);
+    if (can_less) {
+        if (try ymui.buttons.button(ctx, @src(), "Show less", .{
+            .key = .{ .number = row_index },
+            .tag = "user_show_less",
+            .variant = .link,
+            .size = .compact,
+        })) action = .less;
+    }
+    if (can_more) {
+        if (try ymui.buttons.button(ctx, @src(), "Show more", .{
+            .key = .{ .number = row_index },
+            .tag = "user_show_more",
+            .variant = .link,
+            .size = .compact,
+        })) action = .more;
+        if (try ymui.buttons.button(ctx, @src(), "Show full message", .{
+            .key = .{ .number = row_index },
+            .tag = "user_show_full",
+            .variant = .link,
+            .size = .compact,
+        })) action = .full;
+    }
+    return action;
+}
+
+/// Computes the step count to fall back to when clicking "Show less" from a fully opened message:
+/// the largest step `k` whose `USER_FOLD_H + k * USER_MORE_H` stays strictly below `full_h`.
+pub fn step_below_full(full_h: f32, scale: f32) u8 {
+    const base = USER_FOLD_H * scale;
+    const step = USER_MORE_H * scale;
+    if (full_h <= base or step <= 0) return 0;
+    const raw: u32 = @intFromFloat(@floor((full_h - base - 0.001) / step));
+    return @intCast(@min(raw, USER_MORE_MAX));
+}
+
+/// Parsed compact header and body for an automatic mail/steer/wake/oracle notice row.
+pub const AutoNotice = struct {
+    header: []const u8,
+    body: []const u8,
+};
+
+fn notice_sender_label(sender: []const u8, workers: []const WorkerRef) []const u8 {
+    if (std.mem.startsWith(u8, sender, "sup:")) return "supervisor";
+    if (std.mem.eql(u8, sender, "oracle")) return "oracle";
+    for (workers) |w| {
+        if (std.mem.eql(u8, w.id, sender)) return w.label;
+    }
+    return sender;
+}
+
+/// Parses an automatic notice body (`x-ymir/notice`) into a compact `<sender> · <kind>` header
+/// and remaining message body.
+/// reference: ui/gui/testdata/headless/mail_from.txt
+pub fn parse_automatic_notice(
+    raw: []const u8,
+    workers: []const WorkerRef,
+    header_buf: *[256]u8,
+) AutoNotice {
+    var text = std.mem.trim(u8, raw, " \t\r\n");
+
+    // Unwrap `[ymir wake] a message came\n\n...` wrapper when mail follows it.
+    if (std.mem.startsWith(u8, text, "[ymir wake]")) {
+        const after_tag = std.mem.trimStart(u8, text["[ymir wake]".len..], " \t");
+        if (std.mem.find(u8, after_tag, "\n\n")) |sep| {
+            const rest = std.mem.trimStart(u8, after_tag[sep + 2 ..], " \t\r\n");
+            if (rest.len > 0) text = rest;
+        } else {
+            return .{ .header = "ymir · Wake", .body = after_tag };
+        }
+    }
+
+    // Unwrap `[ymir urgent message] ` prefix.
+    if (std.mem.startsWith(u8, text, "[ymir urgent message]")) {
+        text = std.mem.trimStart(u8, text["[ymir urgent message]".len..], " \t\r\n");
+    }
+
+    // `[ymir steer from <sender>]\n<body>`
+    if (std.mem.startsWith(u8, text, "[ymir steer from ")) {
+        if (std.mem.findScalar(u8, text, ']')) |close| {
+            const raw_sender = std.mem.trim(u8, text["[ymir steer from ".len..close], " \t");
+            const sender = notice_sender_label(raw_sender, workers);
+            const body = std.mem.trimStart(u8, text[close + 1 ..], " \t\r\n");
+            const header = std.fmt.bufPrint(header_buf, "{s} · Message → me", .{sender}) catch
+                "supervisor · Message → me";
+            return .{ .header = header, .body = body };
+        }
+    }
+
+    // `[ymir oracle] <body>`
+    if (std.mem.startsWith(u8, text, "[ymir oracle]")) {
+        const body = std.mem.trimStart(u8, text["[ymir oracle]".len..], " \t\r\n");
+        return .{ .header = "oracle · Message → me", .body = body };
+    }
+
+    // `Your turn: <body>`
+    if (std.mem.startsWith(u8, text, "Your turn:")) {
+        const body = std.mem.trimStart(u8, text["Your turn:".len..], " \t\r\n");
+        return .{ .header = "ymir · Claim granted", .body = body };
+    }
+
+    // `#<N> from <sender>[, the answer to your #<M>]:\n<body>`
+    if (text.len > 1 and text[0] == '#') {
+        const first_nl = std.mem.findScalar(u8, text, '\n') orelse text.len;
+        const first_line = std.mem.trimEnd(u8, text[0..first_nl], " \t\r");
+        if (std.mem.find(u8, first_line, " from ")) |from_pos| {
+            const after_from = first_line[from_pos + " from ".len ..];
+            const colon = std.mem.findScalarLast(u8, after_from, ':') orelse after_from.len;
+            const clause = std.mem.trim(u8, after_from[0..colon], " \t");
+            const body = if (first_nl < text.len)
+                std.mem.trimStart(u8, text[first_nl + 1 ..], "\r\n")
+            else
+                "";
+            const answer_marker = ", the answer to your #";
+            if (std.mem.find(u8, clause, answer_marker)) |ans_pos| {
+                const raw_sender = std.mem.trim(u8, clause[0..ans_pos], " \t");
+                const reply_num = std.mem.trim(u8, clause[ans_pos + answer_marker.len ..], " \t");
+                const sender = notice_sender_label(raw_sender, workers);
+                const header = std.fmt.bufPrint(
+                    header_buf,
+                    "{s} · Reply to #{s} → me",
+                    .{ sender, reply_num },
+                ) catch sender;
+                return .{ .header = header, .body = body };
+            }
+            const sender = notice_sender_label(clause, workers);
+            const header = std.fmt.bufPrint(
+                header_buf,
+                "{s} · Message → me",
+                .{sender},
+            ) catch sender;
+            return .{ .header = header, .body = body };
+        }
+    }
+
+    return .{ .header = "ymir · Notice", .body = text };
+}
+
+/// Condensed one-line error notice and whether raw details should offer a `Details` toggle.
+pub const ErrorSummary = struct {
+    summary: []const u8,
+    has_details: bool,
+};
+
+/// Condenses a retry / provider / proxy JSON error notice into one readable line so the raw
+/// payload stays behind `Details` / `Hide details`.
+/// reference: ui/gui/testdata/headless/error_line.txt
+pub fn condense_error_notice(raw: []const u8, buf: *[512]u8) ErrorSummary {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return .{ .summary = "", .has_details = false };
+
+    // Retry form: `Retrying in 2s (attempt 1 of 10): <err>`
+    if (std.mem.startsWith(u8, trimmed, "Retrying in ")) {
+        if (std.mem.find(u8, trimmed, "(attempt ")) |att_start| {
+            const after_att = trimmed[att_start + "(attempt ".len ..];
+            if (std.mem.find(u8, after_att, " of ")) |of_pos| {
+                const attempt = after_att[0..of_pos];
+                const after_of = after_att[of_pos + " of ".len ..];
+                if (std.mem.find(u8, after_of, "): ")) |close_pos| {
+                    const max_att = after_of[0..close_pos];
+                    const rest = after_of[close_pos + "): ".len ..];
+                    const err_body = std.mem.trimStart(u8, rest, " \t");
+                    var inner_buf: [384]u8 = undefined;
+                    const inner = condense_error_payload(err_body, &inner_buf);
+                    const out = std.fmt.bufPrint(buf, "retry {s}/{s}: {s}", .{
+                        attempt, max_att, inner.summary,
+                    }) catch trimmed;
+                    return .{ .summary = out, .has_details = true };
+                }
+            }
+        }
+    }
+
+    return condense_error_payload(trimmed, buf);
+}
+
+fn condense_error_payload(raw: []const u8, buf: []u8) ErrorSummary {
+    const brace = std.mem.findScalar(u8, raw, '{') orelse {
+        return .{ .summary = raw, .has_details = false };
+    };
+    const status = std.mem.trim(u8, raw[0..brace], " \t:");
+    const json_slice = raw[brace..];
+    var fba_buf: [8192]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&fba_buf);
+    const parsed = std.json.parseFromSlice(
+        std.json.Value,
+        fba.allocator(),
+        json_slice,
+        .{},
+    ) catch {
+        return .{ .summary = raw, .has_details = false };
+    };
+    if (parsed.value != .object) return .{ .summary = raw, .has_details = false };
+    const obj = parsed.value.object;
+
+    var hint: []const u8 = "";
+    if (obj.get("upstreamFailure")) |uf| {
+        if (uf == .object) {
+            if (uf.object.get("hint")) |h| {
+                if (h == .string and h.string.len > 0) hint = h.string;
+            }
+            if (hint.len == 0) {
+                if (uf.object.get("code")) |c| {
+                    if (c == .string and c.string.len > 0) hint = c.string;
+                }
+            }
+        }
+    }
+    if (hint.len == 0) {
+        if (obj.get("error")) |ev| {
+            switch (ev) {
+                .object => |eo| {
+                    if (eo.get("message")) |m| {
+                        if (m == .string and m.string.len > 0) hint = m.string;
+                    }
+                },
+                .string => |es| if (es.len > 0) {
+                    hint = es;
+                },
+                else => {},
+            }
+        }
+    }
+    if (hint.len == 0) {
+        if (obj.get("message")) |m| {
+            if (m == .string and m.string.len > 0) hint = m.string;
+        }
+    }
+    if (hint.len == 0) return .{ .summary = raw, .has_details = false };
+
+    // Keep the concise lead before an em-dash remediation clause if present.
+    if (std.mem.find(u8, hint, " — ")) |dash| hint = hint[0..dash];
+
+    const out = if (status.len > 0)
+        std.fmt.bufPrint(buf, "{s} · {s}", .{ status, hint }) catch hint
+    else
+        std.fmt.bufPrint(buf, "{s}", .{hint}) catch hint;
+    return .{ .summary = out, .has_details = true };
+}
+
+/// Formats the "New since HH:MM — N turns · M files changed · K failed" divider label.
+/// reference: ui/gui/testdata/headless/vis3_new.txt
+pub fn format_unseen_label(
+    buf: *[160]u8,
+    since_s: i64,
+    turns: u32,
+    files_changed: u32,
+    failed: u32,
+) []const u8 {
+    var writer: std.Io.Writer = .fixed(buf);
+    if (since_s > 0) {
+        const minutes: u16 = @intCast(@mod(@divFloor(since_s, 60), 24 * 60));
+        writer.print("New since {d:0>2}:{d:0>2}", .{
+            minutes / 60,
+            minutes % 60,
+        }) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+    } else {
+        writer.writeAll("New since last view") catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+    }
+    var has_part = false;
+    if (turns > 0) {
+        writer.print(" — {d} {s}", .{
+            turns,
+            if (turns == 1) "turn" else "turns",
+        }) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        has_part = true;
+    }
+    if (files_changed > 0) {
+        writer.print("{s}{d} {s} changed", .{
+            if (has_part) " · " else " — ",
+            files_changed,
+            if (files_changed == 1) "file" else "files",
+        }) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        has_part = true;
+    }
+    if (failed > 0) {
+        writer.print("{s}{d} failed", .{
+            if (has_part) " · " else " — ",
+            failed,
+        }) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+    }
+    return writer.buffered();
+}
+
 /// Draws the optional "New since" divider above an item when `index + 1 == new_at`.
 pub fn draw_unseen_divider(ctx: *Context, label: []const u8) Error!f32 {
     const h = ctx.metrics.line;
@@ -916,4 +1235,60 @@ test "timeline layout: system_details toggle, card fold fade, image chips and to
     _ = try t.settle(ctx, &harness);
     try std.testing.expect(harness.open);
     try std.testing.expect(ctx.find_tag("err_details_raw") != null);
+}
+
+// reference: ui/gui/testdata/headless/mail_from.txt, error_line.txt, user_more.txt, vis3_new.txt
+test "timeline layout: automatic notices, error condensation, fold steps and unseen label" {
+    const workers = [_]WorkerRef{.{ .id = "yw_abc", .label = "lexer" }};
+    var hbuf: [256]u8 = undefined;
+
+    const m1 = parse_automatic_notice("#35 from yw_abc:\nDone parsing.", &workers, &hbuf);
+    try std.testing.expectEqualStrings("lexer · Message → me", m1.header);
+    try std.testing.expectEqualStrings("Done parsing.", m1.body);
+
+    const steer_in = "[ymir steer from sup:/s/main.jsonl]\nuse the v2 API";
+    const m2 = parse_automatic_notice(steer_in, &workers, &hbuf);
+    try std.testing.expectEqualStrings("supervisor · Message → me", m2.header);
+
+    const wake_reply =
+        "[ymir wake] a message came\n\n" ++
+        "#8 from yw_2, the answer to your #3:\nok";
+    const m2b = parse_automatic_notice(wake_reply, &workers, &hbuf);
+    try std.testing.expectEqualStrings("yw_2 · Reply to #3 → me", m2b.header);
+
+    const m3 = parse_automatic_notice("[ymir wake] yw_2 ended", &workers, &hbuf);
+    try std.testing.expectEqualStrings("ymir · Wake", m3.header);
+
+    const oracle_in =
+        "[ymir oracle] While you were busy, your oracle answered #9 from yw_4.\n" ++
+        "Q: which API?\nA: v2";
+    const m4 = parse_automatic_notice(oracle_in, &workers, &hbuf);
+    try std.testing.expectEqualStrings("oracle · Message → me", m4.header);
+
+    var ebuf: [512]u8 = undefined;
+    const raw_err =
+        "Retrying in 2s (attempt 1 of 10): 502 " ++
+        "{\"error\":\"acp-proxy failure: upstream-reset\"," ++
+        "\"upstreamFailure\":{\"code\":\"ECONNRESET\"," ++
+        "\"hint\":\"upstream/network reset before the response — check upstream\"}}";
+    const condensed = condense_error_notice(raw_err, &ebuf);
+    try std.testing.expect(condensed.has_details);
+    const want_prefix = "retry 1/10: 502 · upstream/network reset";
+    try std.testing.expect(std.mem.startsWith(u8, condensed.summary, want_prefix));
+    try std.testing.expect(std.mem.find(u8, condensed.summary, "acp-proxy failure") == null);
+
+    const plain = condense_error_notice("Plain notice line", &ebuf);
+    try std.testing.expect(!plain.has_details);
+    try std.testing.expectEqualStrings("Plain notice line", plain.summary);
+
+    try std.testing.expectEqual(@as(u8, 0), step_below_full(300, 1.0));
+    try std.testing.expectEqual(@as(u8, 1), step_below_full(700, 1.0));
+    try std.testing.expectEqual(@as(u8, 2), step_below_full(1200, 1.0));
+
+    var ubuf: [160]u8 = undefined;
+    const ul = format_unseen_label(&ubuf, 0, 1, 1, 1);
+    try std.testing.expect(std.mem.find(u8, ul, "New since") != null);
+    try std.testing.expect(std.mem.find(u8, ul, "1 turn") != null);
+    try std.testing.expect(std.mem.find(u8, ul, "1 file changed") != null);
+    try std.testing.expect(std.mem.find(u8, ul, "1 failed") != null);
 }

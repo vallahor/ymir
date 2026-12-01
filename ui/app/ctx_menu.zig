@@ -108,6 +108,30 @@ pub const Action = enum(u8) {
             else => "",
         };
     }
+
+    /// Stable UI element tag for a context menu action.
+    pub fn tag(act: Action) []const u8 {
+        return switch (act) {
+            .stop_turn => "session_stop_turn",
+            .close_session => "session_close",
+            .end_session => "session_end",
+            .rename_session => "session_rename",
+            .mark_unread => "session_mark_unread",
+            .copy_session_id => "session_copy_id",
+            .dismiss_workers => "session_dismiss_workers",
+            .reveal_finder => "session_reveal_finder",
+            .toggle_pin_session => "session_pin",
+            .hide_session => "session_hide",
+            .trash_session => "session_trash",
+            .new_session_here => "project_new_session",
+            .copy_project_path => "project_copy_path",
+            .toggle_pin_project => "project_pin",
+            .hide_project => "project_hide",
+            .show_hidden_sessions => "project_show_hidden",
+            .worker_cleanup => "project_worker_cleanup",
+            else => "ctxm_row",
+        };
+    }
 };
 
 pub const TargetKind = enum(u8) {
@@ -350,14 +374,14 @@ pub const CtxMenu = struct {
             .action = .export_session,
         });
         append_item(out, &n, .{ .label = "Continue in…", .action = .continue_in });
-        append_item(out, &n, .{ .label = "Copy session ID", .action = .copy_session_id });
-        append_item(out, &n, .{ .label = "Show in Finder", .action = .reveal_finder });
+        append_item(out, &n, .{ .label = "Copy ID", .action = .copy_session_id });
+        append_item(out, &n, .{ .label = "Reveal in Finder", .action = .reveal_finder });
         append_item(out, &n, .{
             .label = if (s.pinned) "Unpin" else "Pin",
             .action = .toggle_pin_session,
         });
         append_item(out, &n, .{
-            .label = "Hide",
+            .label = "Hide session",
             .action = .hide_session,
             .enabled = !s.is_listed_current,
             .disabled_tip = if (s.is_listed_current) "The session on screen stays listed" else "",
@@ -586,14 +610,16 @@ pub const CtxMenu = struct {
         items: []const MenuItem,
     ) Error!?Action {
         if (!menu.open or items.len == 0) return null;
+        const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / 20.0 else 1.0;
         const pop = menu.popup_rect(
             items.len,
-            ctx.metrics.viewport.width,
-            ctx.metrics.viewport.height,
-            ctx.metrics.pixel_scale,
+            ctx.metrics.size.width,
+            ctx.metrics.size.height,
+            scale,
         );
         menu.card_id = try ymui.layer_begin(ctx, @src(), .{
-            .placement = .below,
+            .origin = .{ .x = pop.x, .y = pop.y },
+            .trap = true,
             .card = .{
                 .tag = "ctx_menu",
                 .direction = .column,
@@ -610,21 +636,23 @@ pub const CtxMenu = struct {
         for (items, 0..) |item, i| {
             const lit = menu.kb and menu.cursor == i;
             const key: ymui.id.Key = .{ .number = @intCast(i) };
-            const row_id = try ctx.make_id(@src(), key);
+            const opts: ymui.component.ListItemOptions = .{
+                .height = CTX_ROW,
+                .key = key,
+                .tag = item.action.tag(),
+                .selected = lit,
+                .disabled = !item.enabled,
+            };
+            const row_src = @src();
+            const clicked = if (item.shortcut.len > 0)
+                try ymui.component.menu_item(ctx, row_src, item.label, item.shortcut, opts)
+            else
+                try ymui.list_item(ctx, row_src, item.label, opts);
+            const row_id = ymui.id.make(menu.card_id, row_src, key);
             const tip_text = if (!item.enabled) item.disabled_tip else item.action.tip();
             if (tip_text.len > 0) {
                 try ymui.tooltip(ctx, row_id, tip_text, .beside);
             }
-            const opts: ymui.component.ListItemOptions = .{
-                .key = key,
-                .tag = "ctxm_row",
-                .selected = lit,
-                .disabled = !item.enabled,
-            };
-            const clicked = if (item.shortcut.len > 0)
-                try ymui.component.menu_item(ctx, @src(), item.label, item.shortcut, opts)
-            else
-                try ymui.list_item(ctx, @src(), item.label, opts);
             if (clicked and item.enabled) picked = item.action;
         }
         if (picked) |act| {
@@ -750,4 +778,70 @@ test "ctx menu: keyboard Up/Down/Enter picks enabled action and Escape dismisses
     const dismissed = h2.picked;
     try testing.expectEqual(@as(?Action, null), dismissed);
     try testing.expect(!menu.open);
+}
+
+// reference: ui/gui/testdata/headless/sidebar_menus.txt
+test "ctx menu: session and project rows carry expected labels and tags" {
+    var menu: CtxMenu = .{};
+    menu.open_row("s_1", "/work/projB", .{ .x = 20, .y = 30 }, false);
+    var sbuf: [ROWS_MAX]MenuItem = undefined;
+    const srows = menu.session_rows(.{
+        .is_current = false,
+        .is_open = true,
+        .has_workers = true,
+    }, &sbuf);
+    var saw_rename = false;
+    var saw_unread = false;
+    var saw_copy = false;
+    var saw_reveal = false;
+    var saw_hide = false;
+    var saw_dismiss = false;
+    for (srows) |row| {
+        if (row.action == .rename_session) {
+            try testing.expectEqualStrings("Rename", row.label);
+            try testing.expectEqualStrings("session_rename", row.action.tag());
+            saw_rename = true;
+        } else if (row.action == .mark_unread) {
+            try testing.expectEqualStrings("Mark as unread", row.label);
+            try testing.expectEqualStrings("session_mark_unread", row.action.tag());
+            saw_unread = true;
+        } else if (row.action == .copy_session_id) {
+            try testing.expectEqualStrings("Copy ID", row.label);
+            try testing.expectEqualStrings("session_copy_id", row.action.tag());
+            saw_copy = true;
+        } else if (row.action == .reveal_finder) {
+            try testing.expectEqualStrings("Reveal in Finder", row.label);
+            saw_reveal = true;
+        } else if (row.action == .hide_session) {
+            try testing.expectEqualStrings("Hide session", row.label);
+            saw_hide = true;
+        } else if (row.action == .dismiss_workers) {
+            try testing.expectEqualStrings("Dismiss workers", row.label);
+            try testing.expectEqualStrings("session_dismiss_workers", row.action.tag());
+            saw_dismiss = true;
+        }
+    }
+    try testing.expect(saw_rename and saw_unread and saw_copy);
+    try testing.expect(saw_reveal and saw_hide and saw_dismiss);
+
+    var pbuf: [ROWS_MAX]MenuItem = undefined;
+    var hbuf: [64]u8 = undefined;
+    var cbuf: [64]u8 = undefined;
+    const prows = CtxMenu.project_rows(
+        .{ .pinned = false, .is_current_dir = false },
+        &pbuf,
+        &hbuf,
+        &cbuf,
+    );
+    try testing.expectEqualStrings("New session", prows[0].label);
+    try testing.expectEqualStrings("Copy path", prows[1].label);
+    try testing.expectEqualStrings("Pin project", prows[2].label);
+    try testing.expectEqualStrings("Hide project", prows[3].label);
+    const prows_pinned = CtxMenu.project_rows(
+        .{ .pinned = true, .is_current_dir = false },
+        &pbuf,
+        &hbuf,
+        &cbuf,
+    );
+    try testing.expectEqualStrings("Unpin project", prows_pinned[2].label);
 }
