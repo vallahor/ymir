@@ -2247,6 +2247,7 @@ fn filler_connect(
     return address.connect(io, .{ .mode = .stream });
 }
 
+// no reference test: git grep -niE 'backlog|cancel.*connect' a0301b53d -- 'src/llm/*_test.odin'
 test "providers transport: a cancel during the connect returns at once and the detached task ends" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2263,17 +2264,25 @@ test "providers transport: a cancel during the connect returns at once and the d
     while (!full and filled < FILLERS_MAX) {
         var done: std.Io.Event = .unset;
         var connecting = try io.concurrent(filler_connect, .{ io, &bound, &done });
+        var canceled = false;
         done.waitTimeout(
             io,
             .{ .duration = .{ .raw = .fromMilliseconds(FILL_WAIT_MS), .clock = .awake } },
         ) catch |err| switch (err) {
             error.Timeout => full = true,
-            error.Canceled => return error.Canceled,
+            error.Canceled => canceled = true,
         };
         if (connecting.cancel(io)) |stream| {
             fillers[filled] = stream;
             filled += 1;
-        } else |err| if (!full) return err;
+            if (canceled) return error.Canceled;
+        } else |err| {
+            if (canceled) return error.Canceled;
+            if (!full) switch (err) {
+                error.Canceled => return error.Canceled,
+                else => break,
+            };
+        }
     }
     // A system that refuses instead of a silent drop cannot hold a connect open.
     if (!full) return error.SkipZigTest;
