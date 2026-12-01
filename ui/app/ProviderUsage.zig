@@ -28,6 +28,19 @@ open_ms: i64 = 0,
 fresh_until_ms: i64 = 0,
 retry_ms: u32 = RETRY_MS_MIN,
 now_ms: i64 = 0,
+/// The hours left at the rate so far, for a spend alert the app has not shown yet.
+burn_alert: ?f64 = null,
+/// The resets of the windows that alerted: one alert per window period.
+burn_fired: [BURN_FIRED_MAX]i64 = undefined,
+burn_fired_len: u8 = 0,
+
+/// A window this long or longer is weekly (reference: src/agent/usage_read.odin:35).
+const WEEK_MS: i64 = 7 * 24 * 60 * 60_000;
+const BURN_FIRED_MAX = 8;
+/// reference: src/i18n/i18n.odin:887 (spend_burn)
+pub const BURN_TEXT = "at this rate the weekly limit runs out in {d:.0}h, before it resets";
+/// reference: src/gui/app_spend_watch.odin:13 (SPEND_TOAST_MS)
+pub const SPEND_TOAST_MS = 30_000;
 
 pub const Source = enum {
     quota,
@@ -170,6 +183,7 @@ fn publish(usage: *ProviderUsage, reply: wire.Outcome, now: i64) void {
         .snapshot => |snapshot| {
             // An unavailable reply is authoritative. Do not show a prior account.
             usage.snapshot = snapshot;
+            if (snapshot.state == .fresh) usage.watch_burn(&snapshot);
             switch (snapshot.state) {
                 .fresh => {
                     usage.fresh_until_ms = now + FRESH_MS;
@@ -180,6 +194,53 @@ fn publish(usage: *ProviderUsage, reply: wire.Outcome, now: i64) void {
             }
         },
     }
+}
+
+/// Hours until a window at `percent` since its start runs out at the rate so far. Null: it
+/// will not before `resets_at_ms`, or it is too early to say (under 5 % or an hour in).
+/// reference: src/spend/spend.odin:245-254 (burn_hours)
+pub fn burn_hours(percent: f64, resets_at_ms: i64, period_ms: i64, now_ms: i64) ?f64 {
+    const start = resets_at_ms - period_ms;
+    const elapsed_ms = now_ms - start;
+    if (percent < 5 or percent >= 100 or elapsed_ms < 3_600_000 or now_ms >= resets_at_ms) {
+        return null;
+    }
+    // The milliseconds to 100 % at this rate.
+    const left = (100 - percent) * @as(f64, @floatFromInt(elapsed_ms)) / percent;
+    if (now_ms + @as(i64, @intFromFloat(left)) >= resets_at_ms) return null;
+    return left / 3_600_000;
+}
+
+/// A weekly window whose rate so far runs it out before it resets raises one alert.
+/// reference: src/gui/app_spend_watch.odin:83-90 (spend_watch_burn)
+fn watch_burn(usage: *ProviderUsage, snapshot: *const wire.Snapshot) void {
+    for (snapshot.rows()) |row| {
+        const quota = switch (row.data) {
+            .quota => |quota| quota,
+            .balance => continue,
+        };
+        const resets_at = quota.reset orelse continue;
+        const period = quota.period orelse continue;
+        if (period < WEEK_MS) continue;
+        const percent = quota.fraction * 100;
+        const hours = burn_hours(percent, resets_at, period, usage.now_ms) orelse continue;
+        const fired = usage.burn_fired[0..usage.burn_fired_len];
+        if (std.mem.findScalar(i64, fired, resets_at) != null) continue;
+        if (usage.burn_fired_len == BURN_FIRED_MAX) {
+            @memmove(usage.burn_fired[0 .. BURN_FIRED_MAX - 1], usage.burn_fired[1..]);
+            usage.burn_fired_len -= 1;
+        }
+        usage.burn_fired[usage.burn_fired_len] = resets_at;
+        usage.burn_fired_len += 1;
+        usage.burn_alert = hours;
+    }
+}
+
+/// The spend alert that a read raised, once.
+pub fn take_burn_alert(usage: *ProviderUsage) ?f64 {
+    const hours = usage.burn_alert orelse return null;
+    usage.burn_alert = null;
+    return hours;
 }
 
 fn keep_stale(usage: *ProviderUsage, now: i64) void {
@@ -392,6 +453,21 @@ fn duration_text(buf: *[TEXT_BYTES_MAX]u8, ms: i64) []const u8 {
         unreachable;
     if (minutes > 0) return std.mem.print(buf, "{d}m", .{minutes}) catch unreachable;
     return std.mem.print(buf, "{d} s", .{seconds}) catch unreachable;
+}
+
+// reference: src/spend/spend_test.odin:86-100 (test_burn_hours)
+test "ProviderUsage: burn_hours" {
+    const hour: i64 = 3_600_000;
+    const week: i64 = 7 * 24 * 60 * 60_000;
+    const start: i64 = 1793790000000;
+    // 50 % in 24 h: 100 % in 24 more, long before the reset (6 days on)
+    const hours = burn_hours(50, start + 7 * 24 * hour, week, start + 24 * hour) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(@abs(hours - 24) < 1e-9);
+    // 10 % in 3 days: the week ends first
+    try std.testing.expectEqual(null, burn_hours(10, start + 7 * 24 * hour, week, start + 72 * hour));
+    // too early to say
+    try std.testing.expectEqual(null, burn_hours(3, start + 7 * 24 * hour, week, start + 2 * hour));
 }
 
 // no reference test: Zig GUI ProviderUsage title formats Antigravity alongside Claude Code

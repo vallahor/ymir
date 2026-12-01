@@ -2139,6 +2139,24 @@ test "usage popup: anchored above its chip with the reference rows" {
     }
 }
 
+// reference: src/gui/app_spend_watch.odin:84-89 (spend_watch_burn: a toast once per weekly
+// window) and src/i18n/i18n.odin:887; the window at 97 % after 137 h runs out in 4.2 h.
+test "usage: a weekly window that runs out before its reset alerts once" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const app = &screen.app;
+    const text = "at this rate the weekly limit runs out in 4h, before it resets";
+    try usage_at_97(&screen);
+    try screen.settle();
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expectEqualStrings(text, app.toasts.list[0].text());
+    try testing.expectEqual(.info, app.toasts.list[0].kind);
+    try usage_at_97(&screen);
+    try screen.settle();
+    try testing.expectEqual(1, app.toasts.count);
+}
+
 test "direct ChatGPT usage: do not send quota reads or publish a previous reply" {
     var screen: Screen = .{};
     try screen.init(pixels);
