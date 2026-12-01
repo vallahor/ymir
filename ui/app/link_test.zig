@@ -1013,7 +1013,8 @@ test "link: quit_pause_workers calls workers/pause for running workers and settl
 }
 
 // reference: src/gui/app_worker_model.odin:177 (worker_resume), :218 (toast "%s: %s").
-// no reference test: git grep -n -E 'target_resume|worker_resume\(' a0301b53d -- 'src/gui/*_test.odin'
+// no reference test: git grep -n -E 'target_resume|worker_resume\(' a0301b53d
+//   -- 'src/gui/*_test.odin'
 test "link: worker_resume calls workers/resume and toasts Resume with the run" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
