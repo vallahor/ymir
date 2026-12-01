@@ -885,10 +885,17 @@ fn app_loop(
             if (app.storage_page.take_show()) |item| {
                 if (loop.state_root) |root| reveal_storage(renderer.io, arena, root, item);
             }
+            const fonts_loaded = load_system_font_catalog(app, arena);
+            const checks_changed = @import("checks_io.zig").perform(
+                app,
+                renderer.io,
+                arena,
+                loop.environ,
+            );
             const storage_changed = Persistence.refresh_storage(renderer.io, app, loop.state_dir);
             const skill_added = @import("skill_install.zig").perform(app, renderer.io, home);
             pending = if (app.intent != .none or export_request != null or
-                image_opened or storage_changed or skill_added)
+                image_opened or storage_changed or skill_added or fonts_loaded or checks_changed)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;
@@ -943,4 +950,33 @@ fn app_loop(
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
         if (wake == .input) schedule.input = true;
     }
+}
+
+fn load_system_font_catalog(app: *App, arena: std.mem.Allocator) bool {
+    if (!app.fonts.take_catalog_request()) return false;
+    const system_font = @import("system_font.zig");
+    if (!system_font.available) {
+        app.fonts.set_catalog(app.gpa, &.{}) catch return false;
+        return true;
+    }
+    const cat = system_font.ym_fonts_catalog_open() orelse {
+        app.fonts.set_catalog(app.gpa, &.{}) catch return false;
+        return true;
+    };
+    defer system_font.ym_fonts_catalog_close(cat);
+    const Entry = @TypeOf(app.fonts).Entry;
+    const count = system_font.ym_fonts_catalog_count(cat);
+    const items = arena.alloc(Entry, count) catch return false;
+    var filled: usize = 0;
+    for (0..count) |i| {
+        const idx: c_uint = @intCast(i);
+        const name_z = system_font.ym_fonts_catalog_name(cat, idx) orelse continue;
+        items[filled] = .{
+            .name = std.mem.span(name_z),
+            .mono = system_font.ym_fonts_catalog_mono(cat, idx),
+        };
+        filled += 1;
+    }
+    app.fonts.set_catalog(app.gpa, items[0..filled]) catch return false;
+    return true;
 }

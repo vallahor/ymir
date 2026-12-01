@@ -942,11 +942,12 @@ test "app settings window: Shadows is on by default and does not send a host wri
     try testing.expect(screen.app.shadows);
 }
 
+// reference: src/gui/app_fonts.odin:39,49 (font family rows precede spacing)
 test "GUI spacing: edit the scale and individual sizes, then restore defaults" {
     var screen: Screen = undefined;
     try screen.init();
     defer screen.deinit();
-    screen.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    screen.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1100 }, 1);
     screen.app.settings_window.open_page(.appearance);
     try screen.settle();
     const slider = try screen.rect("spacing_scale");
@@ -1334,4 +1335,368 @@ test "settings nav: page order, labels and group headings match the reference" {
     try testing.expect(index.Page.keyboard.group() != index.Page.providers.group());
     try testing.expect(index.Page.context.group() != index.Page.projects.group());
     try testing.expect(index.Page.storage.group() != index.Page.advanced.group());
+}
+
+// reference: src/gui/app_settings_workers.odin:61 (role_color, model_short, pill_name,
+// quota/cleanup labels, cell_bounds, collect_providers, account_anchor, curve_points).
+test "settings workers: role color, model_short, pill_name, labels, map providers, and curves" {
+    const WorkerProfiles = @import("WorkerProfiles.zig");
+    const workers_model = @import("workers.zig");
+
+    // role_color: distinct tokens per role
+    try testing.expectEqual(ymui.command.ColorToken.accent, WorkerProfiles.role_color(.main));
+    try testing.expectEqual(ymui.command.ColorToken.success, WorkerProfiles.role_color(.worker));
+    try testing.expectEqual(ymui.command.ColorToken.warning, WorkerProfiles.role_color(.scout));
+    try testing.expectEqual(ymui.command.ColorToken.danger, WorkerProfiles.role_color(.oracle));
+
+    // model_short
+    try testing.expectEqualStrings("Agent's default", WorkerProfiles.model_short(""));
+    try testing.expectEqualStrings("gpt-6", WorkerProfiles.model_short("openai/gpt-6"));
+    try testing.expectEqualStrings("bare-model", WorkerProfiles.model_short("bare-model"));
+
+    // pill_name: exact 32 codepoints stays intact; 33 codepoints truncates at 31 + ellipsis
+    var pill_buf: [WorkerProfiles.PILL_BYTES_MAX]u8 = undefined;
+    const exact_32 = "12345678901234567890123456789012";
+    try testing.expectEqualStrings(exact_32, WorkerProfiles.pill_name(&pill_buf, exact_32));
+    const over_32 = "123456789012345678901234567890123";
+    try testing.expectEqualStrings(
+        "1234567890123456789012345678901\u{2026}",
+        WorkerProfiles.pill_name(&pill_buf, over_32),
+    );
+    // Multi-byte UTF-8 codepoint boundary check: 33 two-byte characters ("é" x 33)
+    var utf8_33: [66]u8 = undefined;
+    var expected_31: [62 + 3]u8 = undefined;
+    for (0..33) |idx| {
+        @memcpy(utf8_33[idx * 2 ..][0..2], "é");
+        if (idx < 31) @memcpy(expected_31[idx * 2 ..][0..2], "é");
+    }
+    @memcpy(expected_31[62..65], "\u{2026}");
+    const shortened = WorkerProfiles.pill_name(&pill_buf, &utf8_33);
+    try testing.expect(std.unicode.utf8ValidateSlice(shortened));
+    try testing.expectEqualStrings(&expected_31, shortened);
+
+    // quota_label and cleanup_label
+    var qbuf: [16]u8 = undefined;
+    try testing.expectEqualStrings("off", WorkerProfiles.quota_label(&qbuf, 0));
+    try testing.expectEqualStrings("80 %", WorkerProfiles.quota_label(&qbuf, 80));
+    var cbuf: [24]u8 = undefined;
+    try testing.expectEqualStrings("never", WorkerProfiles.cleanup_label(&cbuf, -1));
+    try testing.expectEqualStrings("right away", WorkerProfiles.cleanup_label(&cbuf, 0));
+    try testing.expectEqualStrings("after 30 s", WorkerProfiles.cleanup_label(&cbuf, 30));
+
+    // cell_bounds vertical inset
+    const cell = WorkerProfiles.cell_bounds(10, 20, 100, 30, 1.0);
+    try testing.expectApproxEqAbs(@as(f32, 10), cell.x, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 22), cell.y, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 26), cell.height, 0.01);
+
+    // collect_providers deduplicates providers across primary and fallback routes
+    var profile: workers_model.Profile = .{ .name = "Test", .routes = .initFill(.{}) };
+    profile.routes.set(.main, .{ .model = "anthropic/claude-opus" });
+    profile.routes.set(.worker, .{
+        .model = "openai/gpt-5",
+        .fallback = "anthropic/claude-sonnet",
+    });
+    profile.routes.set(.scout, .{ .model = "openai/gpt-5-mini" });
+    var prov_buf: [WorkerProfiles.PROVIDERS_MAX][]const u8 = undefined;
+    const prov_count = WorkerProfiles.collect_providers(&profile, &prov_buf);
+    const provs = prov_buf[0..prov_count];
+    try testing.expect(prov_count >= 2);
+    try testing.expectEqualStrings("anthropic", provs[0]);
+    try testing.expectEqualStrings("openai", provs[1]);
+
+    // account_anchor and curve_points
+    const anchor = WorkerProfiles.account_anchor(provs, "openai", 300, 10, 34, 28);
+    try testing.expectApproxEqAbs(@as(f32, 300), anchor.x, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 10 + 34 + 14), anchor.y, 0.01);
+    const fallback_anchor = WorkerProfiles.account_anchor(provs, "missing", 300, 10, 34, 28);
+    try testing.expectApproxEqAbs(@as(f32, 10 + 14), fallback_anchor.y, 0.01);
+
+    var pts: [WorkerProfiles.CURVE_POINTS]ymui.Canvas.Point = undefined;
+    WorkerProfiles.curve_points(.{ .x = 0, .y = 0 }, .{ .x = 100, .y = 50 }, &pts);
+    try testing.expectApproxEqAbs(@as(f32, 0), pts[0].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 100), pts[pts.len - 1].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 50), pts[pts.len - 1].y, 0.01);
+}
+
+// reference: src/gui/app_settings_workers.odin:100 (page_workers, settings_workers,
+// rename, wk_field, wk_table_draw, settings_workers_menu, wk_map_draw).
+test "settings workers: profiles, rename, delete, scopes, route picker, route map, and limits" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
+    s.app.settings_window.open_page(.workers);
+    try s.settle();
+
+    // Sections, route table, route map, and limits render
+    try testing.expect(s.shows("Worker profiles"));
+    try testing.expect(s.shows("Worker limits"));
+    try testing.expect(s.has("wk_table"));
+    try testing.expect(s.has("wk_map"));
+    try testing.expect(s.has("wk_scope_global"));
+    try testing.expect(s.has("wk_scope_project"));
+    try testing.expect(s.has("wk_scope_session"));
+    try testing.expect(s.has("wk_max"));
+    try testing.expect(s.has("wk_quota"));
+    try testing.expect(s.has("wk_cleanup"));
+    try testing.expect(s.has("wk_quit"));
+    try testing.expect(s.has("wk_prewalk"));
+
+    // Duplicate -> Rename inline -> Commit with Enter -> Delete with confirmation
+    try s.click("worker_profile_duplicate");
+    try testing.expectEqual(@as(usize, 5), s.app.worker_profiles.config.profiles.items.len);
+    try s.click("worker_profile_rename");
+    try testing.expect(s.has("worker_profile_name"));
+    try s.renderer.write_text(" Custom");
+    try s.press(.enter);
+    try testing.expect(!s.app.worker_profiles.renaming);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        s.app.worker_profiles.config.profiles.items[4].name,
+        " Custom",
+    ));
+    // Two-click delete confirmation
+    try s.click("worker_profile_delete");
+    try testing.expect(s.app.worker_profiles.deleting);
+    try s.click("worker_profile_delete");
+    try testing.expectEqual(@as(usize, 4), s.app.worker_profiles.config.profiles.items.len);
+
+    // Select profile 0, open route model menu, and pick "Agent's default" via Enter
+    try s.click("worker_profile_0");
+    try s.click("wk_model_worker");
+    try testing.expect(s.has("wk_menu"));
+    try testing.expect(s.has("wk_menu_filter"));
+    try s.press(.enter);
+    try testing.expectEqualStrings(
+        "",
+        s.app.worker_profiles.config.profiles.items[0].routes.get(.worker).model,
+    );
+
+    // Prewalk toggle updates app.prewalk
+    try testing.expect(!s.app.prewalk);
+    try s.click("wk_prewalk");
+    try testing.expect(s.app.prewalk);
+}
+
+// reference: src/gui/app_fonts.odin:35 (settings_fonts); :72 (font_field);
+// :85 (font_field_draw); :117 (settings_fonts_menu).
+test "settings fonts: family picker, filter, missing font warning, and reset" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1800 }, 1);
+    const FontSettings = @import("FontSettings.zig");
+    try s.app.fonts.set_catalog(gpa, &.{
+        .{ .name = "Inter", .mono = false },
+        .{ .name = "JetBrains Mono", .mono = true },
+        .{ .name = "Fira Code", .mono = true },
+    });
+    s.app.settings_window.open_page(.appearance);
+    try s.settle();
+
+    try testing.expect(s.has("font_field_ui"));
+    try testing.expect(s.has("font_field_code"));
+    try testing.expect(s.shows("System (SF Pro)"));
+    try testing.expect(s.shows("System (SF Mono)"));
+
+    // Open code font picker, filter for "Jet", and select with Enter
+    try s.click("font_field_code");
+    try testing.expect(s.has("font_menu"));
+    try testing.expect(s.has("font_filter"));
+    try s.renderer.write_text("Jet");
+    try s.settle();
+    try testing.expect(s.shows("JetBrains Mono"));
+    try s.press(.enter);
+    try testing.expectEqualStrings("JetBrains Mono", s.app.fonts.family(.code));
+    try testing.expect(s.app.fonts.open == null);
+
+    // Missing font warning appears when the chosen family is not found
+    s.app.fonts.set_family(.ui, "MissingFont");
+    s.app.fonts.set_found(.ui, false);
+    try s.settle();
+    try testing.expect(s.shows("MissingFont (not found)"));
+
+    // Reset all clears both families back to empty (system default)
+    s.app.fonts.reset_all();
+    try s.settle();
+    try testing.expectEqualStrings("", s.app.fonts.family(.ui));
+    try testing.expectEqualStrings("", s.app.fonts.family(.code));
+    _ = FontSettings;
+}
+
+// reference: src/gui/app_sandbox.odin:58 (sandbox_view_read); :85 (sandbox_command);
+// :99 (sandbox_view_layers); :150 (layer_name); :163 (sandbox_rows).
+test "settings sandbox: layers, shared narrowing, command parse, summary, and grants" {
+    const SandboxView = @import("SandboxView.zig");
+    const wire = @import("ymir_client").wire;
+
+    // layer_name covers every layer
+    try testing.expectEqualStrings("the default", SandboxView.layer_name(.default));
+    try testing.expectEqualStrings("the global setting", SandboxView.layer_name(.global));
+    try testing.expectEqualStrings(
+        "the project's shared file",
+        SandboxView.layer_name(.project_shared),
+    );
+    try testing.expectEqualStrings("the project", SandboxView.layer_name(.project));
+    try testing.expectEqualStrings("the session", SandboxView.layer_name(.session));
+
+    // parse_command
+    const Cmd = SandboxView.CommandResult;
+    try testing.expectEqual(Cmd.not_command, SandboxView.parse_command("hello"));
+    try testing.expectEqual(Cmd.invalid, SandboxView.parse_command("/ymir-sandbox"));
+    try testing.expectEqual(Cmd.invalid, SandboxView.parse_command("/ymir-sandbox maybe"));
+    try testing.expectEqual(Cmd{ .set = .on }, SandboxView.parse_command(" /ymir-sandbox on "));
+    try testing.expectEqual(Cmd{ .set = .off }, SandboxView.parse_command("/ymir-sandbox off"));
+
+    // Shared project layer can narrow (global off -> shared on; global net on -> shared localhost)
+    // but cannot widen (global sandbox on -> shared off or global bash ask -> shared all).
+    var view: SandboxView = .{};
+    view.take_setting(.{
+        .key = "sandbox",
+        .chain = &.{
+            .{ .scope = .global, .value = .{ .string = "off" } },
+            .{ .scope = .project_shared, .value = .{ .string = "on" } },
+        },
+    });
+    view.take_setting(.{
+        .key = "sandbox_net",
+        .chain = &.{
+            .{ .scope = .global, .value = .{ .string = "on" } },
+            .{ .scope = .project_shared, .value = .{ .string = "localhost" } },
+        },
+    });
+    view.take_setting(.{
+        .key = "sandbox_bash",
+        .chain = &.{
+            .{ .scope = .global, .value = .{ .string = "ask" } },
+            .{ .scope = .project_shared, .value = .{ .string = "all" } },
+        },
+    });
+    const eff1 = view.combine_layers();
+    try testing.expectEqual(SandboxView.SandboxMode.on, eff1.sandbox);
+    try testing.expectEqual(SandboxView.Layer.project_shared, eff1.sandbox_from);
+    try testing.expectEqual(SandboxView.NetPolicy.localhost, eff1.net);
+    try testing.expectEqual(SandboxView.Layer.project_shared, eff1.net_from);
+    try testing.expectEqual(SandboxView.BashPolicy.ask, eff1.bash);
+    try testing.expectEqual(SandboxView.Layer.global, eff1.bash_from);
+
+    // Local session layer overrides project and global
+    view.apply_write(.session, .sandbox_bash, .{ .bash = .read });
+    const eff2 = view.combine_layers();
+    try testing.expectEqual(SandboxView.BashPolicy.read, eff2.bash);
+    try testing.expectEqual(SandboxView.Layer.session, eff2.bash_from);
+
+    // Render Security page through Screen with grants and verify effective lines + Revoke button
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1800 }, 1);
+    s.app.sandbox_view = view;
+    var grant_arr = std.json.Array.init(gpa);
+    defer grant_arr.deinit();
+    try grant_arr.append(.{ .string = "/Users/me/.ssh/config" });
+    s.app.sandbox_view.take_setting(.{
+        .key = "secret_grants",
+        .scope = .project,
+        .value = .{ .array = grant_arr },
+    });
+    s.app.settings_window.open_page(.security);
+    try s.settle();
+
+    try testing.expect(s.has("sandbox_0_0"));
+    try testing.expect(s.has("sandbox_1_0"));
+    try testing.expect(s.has("sandbox_effective"));
+    try testing.expect(s.has("sandbox_bash_effective"));
+    try testing.expect(try s.shows_wrapped(
+        "Now: sandbox On (from the project's shared file), " ++
+            "network localhost (from the project's shared file)",
+    ));
+    try testing.expect(s.shows("Bash without asking: read (from the session)"));
+    try testing.expect(s.has("secret_grant_0_0"));
+    try testing.expect(s.shows("Allowed for this project: /Users/me/.ssh/config"));
+    _ = wire;
+}
+
+// reference: src/gui/app_settings_checks.odin:14 (page_checks); :20 (page_checks.cmd);
+// :21 (page_checks.flag).
+test "settings code checks: checkers, formatters, servers, missing note, toggles, errors" {
+    const CodeChecks = @import("CodeChecks.zig");
+
+    // join_cmd
+    var cmd_buf: [CodeChecks.CMD_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings(
+        "odin check {dir} -vet -no-entry-point",
+        CodeChecks.join_cmd(&cmd_buf, &.{ "odin", "check", "{dir}", "-vet", "-no-entry-point" }),
+    );
+
+    // Layer merging: defaults -> user -> project (project wins)
+    var cc: CodeChecks = .{};
+    defer cc.deinit();
+    try cc.load_from_texts(
+        gpa,
+        "{\"checks\":[{\"id\":\"odin\",\"enabled\":false,\"format_on\":true}]," ++
+            "\"servers\":[{\"id\":\"ols\",\"enabled\":false}]}",
+        "{\"checks\":[{\"id\":\"odin\",\"enabled\":true}]}",
+    );
+    var odin_checker: ?CodeChecks.Checker = null;
+    for (cc.checks) |ch| {
+        if (std.mem.eql(u8, ch.id, "odin")) odin_checker = ch;
+    }
+    try testing.expect(odin_checker != null);
+    try testing.expect(odin_checker.?.enabled);
+    try testing.expect(odin_checker.?.format_on);
+
+    // Opens without requiring a main session and renders all sections & rows
+    var s: Screen = undefined;
+    try s.workspace();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
+    s.app.settings_window.open_page(.code_checks);
+    try s.settle();
+
+    try testing.expect(s.has("checks_note"));
+    try testing.expect(s.has("checks_head"));
+    try testing.expect(s.has("servers_head"));
+    try testing.expect(s.shows("Checkers"));
+    try testing.expect(s.shows("Language servers"));
+    try testing.expect(s.shows("odin check {dir} -vet -no-entry-point"));
+    try testing.expect(s.shows("Format odin files"));
+    try testing.expect(s.shows("ols (lsp)"));
+
+    // Mark a checker missing and record a write error; both appear in the page
+    for (s.app.code_checks.checks) |*ch| {
+        if (std.mem.eql(u8, ch.id, "odin")) ch.found = false;
+    }
+    s.app.code_checks.set_write_error("/tmp/checks.json", "permission denied");
+    try s.settle();
+    try testing.expect(s.shows("not installed: odin"));
+    try testing.expect(s.has("checks_error"));
+    try testing.expect(s.shows("Could not save /tmp/checks.json: permission denied"));
+
+    // Toggling formatter queues a format_on edit
+    try s.click("ck_fmt_odin");
+    const fmt_toggle = s.app.code_checks.take_pending_toggle();
+    try testing.expect(fmt_toggle != null);
+    try testing.expectEqual(CodeChecks.Kind.checks, fmt_toggle.?.kind);
+    try testing.expectEqualStrings("odin", fmt_toggle.?.id());
+    try testing.expectEqual(CodeChecks.FlagKey.format_on, fmt_toggle.?.key);
+    try testing.expect(fmt_toggle.?.value);
+
+    // Disabling checker queues enabled=false and hides its formatter row
+    try s.click("ck_on_odin");
+    const chk_toggle = s.app.code_checks.take_pending_toggle();
+    try testing.expect(chk_toggle != null);
+    try testing.expectEqual(CodeChecks.FlagKey.enabled, chk_toggle.?.key);
+    try testing.expect(!chk_toggle.?.value);
+    try testing.expect(!s.has("ck_fmt_odin"));
+
+    // Toggling language server queues servers/enabled=false
+    try s.click("ck_srv_ols");
+    const srv_toggle = s.app.code_checks.take_pending_toggle();
+    try testing.expect(srv_toggle != null);
+    try testing.expectEqual(CodeChecks.Kind.servers, srv_toggle.?.kind);
+    try testing.expectEqualStrings("ols", srv_toggle.?.id());
+    try testing.expectEqual(CodeChecks.FlagKey.enabled, srv_toggle.?.key);
+    try testing.expect(!srv_toggle.?.value);
 }

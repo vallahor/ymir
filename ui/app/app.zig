@@ -202,6 +202,11 @@ pub const App = struct {
     workers_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).workers_cleanup_s,
     /// At most this many workers run at once: the note of a queued worker names it.
     workers_max: i32 = @as(@import("state.zig").Settings, .{}).workers_max,
+    workers_max_session: i32 = @as(@import("state.zig").Settings, .{}).workers_max_session,
+    workers_extra: i32 = @as(@import("state.zig").Settings, .{}).workers_extra,
+    worker_quota_confirm: i32 = @as(@import("state.zig").Settings, .{}).worker_quota_confirm,
+    quit_workers: @import("state.zig").QuitWorkers = .ask,
+    prewalk: bool = false,
     /// The worker whose own session fills `worker_timeline`, and how far its read came.
     worker_load: WorkerLoad = .{},
     /// The timeline of the worker on screen, read only.
@@ -237,6 +242,8 @@ pub const App = struct {
     palette: palette_file.Palette = .{},
     settings_window: SettingsWindow = .{},
     install_skills: @import("InstallSkills.zig") = .{},
+    sandbox_view: @import("SandboxView.zig") = .{},
+    code_checks: @import("CodeChecks.zig") = .{},
     /// Only a change in Settings is saved; a startup flag is temporary.
     chat_rich_blocks_changed: bool = false,
     shadows: bool = true,
@@ -245,6 +252,7 @@ pub const App = struct {
     reduce_motion_changed: bool = false,
     status_format: settings_file.StatusFormat = .{},
     spacing: @import("spacing.zig") = .{},
+    fonts: @import("FontSettings.zig") = .{},
     ui_font: i32 = @import("spacing.zig").UI_FONT_DEFAULT,
     code_font: i32 = @import("spacing.zig").CODE_FONT_DEFAULT,
     menu: slash_menu_file.SlashMenu = .{},
@@ -323,6 +331,8 @@ pub const App = struct {
         app.pulls.deinit();
         app.settings_window.deinit(app.gpa);
         app.worker_profiles.deinit();
+        app.fonts.deinit(app.gpa);
+        app.code_checks.deinit();
         app.terminals.deinit(app.gpa);
         app.window_themes.deinit(app.gpa);
         app.palette.deinit(app.gpa);
@@ -975,6 +985,7 @@ pub const App = struct {
         const value = setting.value;
         app.status.set_setting(setting);
         app.palette.schema.take_layer(key, value, setting.scope);
+        app.sandbox_view.take_setting(setting);
         const Setting = enum { worker_bar_bottom, theme };
         switch (std.meta.stringToEnum(Setting, key) orelse return) {
             .worker_bar_bottom => {
@@ -1190,6 +1201,17 @@ pub const App = struct {
                     .enabled = ctx.reduce_motion,
                     .system_default = app.system_reduce_motion orelse false,
                 };
+                var worker_opts: @import("WorkerProfiles.zig").PageOptions = .{
+                    .workers_max = app.workers_max,
+                    .workers_max_session = app.workers_max_session,
+                    .workers_extra = app.workers_extra,
+                    .worker_quota_confirm = app.worker_quota_confirm,
+                    .workers_cleanup_s = app.workers_cleanup_s,
+                    .quit_workers = app.quit_workers,
+                    .prewalk = app.prewalk,
+                    .project_root = app.project_root(),
+                    .session_id = app.current() orelse "",
+                };
                 const action = try app.settings_window.draw(
                     app.gpa,
                     ctx,
@@ -1200,15 +1222,26 @@ pub const App = struct {
                     &motion,
                     &app.status_format,
                     &app.spacing,
+                    &app.fonts,
                     &app.ui_font,
                     &app.code_font,
                     &app.window_themes,
                     &app.worker_profiles,
+                    &worker_opts,
+                    &app.sandbox_view,
+                    &app.code_checks,
                     &app.storage_page,
                     &app.install_skills,
                     &app.pulls,
                     app.current() != null and !worker_view,
                 );
+                app.workers_max = worker_opts.workers_max;
+                app.workers_max_session = worker_opts.workers_max_session;
+                app.workers_extra = worker_opts.workers_extra;
+                app.worker_quota_confirm = worker_opts.worker_quota_confirm;
+                app.workers_cleanup_s = worker_opts.workers_cleanup_s;
+                app.quit_workers = worker_opts.quit_workers;
+                app.prewalk = worker_opts.prewalk;
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;
                     app.reduce_motion_changed = true;

@@ -28,6 +28,7 @@ pub const tabs = @import("tabs.zig");
 pub const binding = @import("binding.zig");
 pub const sidebar_plan = @import("sidebar_plan.zig");
 pub const workers = @import("workers.zig");
+pub const CodeChecks = @import("CodeChecks.zig");
 
 pub const App = app.App;
 pub const frame = app.frame;
