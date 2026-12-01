@@ -194,6 +194,15 @@ pub const Owner = struct {
 
 pub fn init(io: Io, temp: []const u8) Owner {
     mutex.lockUncancelable(io);
+    const stale = if (process_owner.dir) |dir|
+        !matches(io, .cwd(), process_owner.path, dir)
+    else
+        false;
+    if (stale) {
+        if (process_owner.dir) |dir| dir.close(io);
+        if (process_owner.base) |base| base.close(io);
+        process_owner = .{};
+    }
     const fresh = process_owner.dir == null;
     if (fresh) process_owner = Owner.create(io, temp, &owner_buffer);
     const owner = process_owner;
@@ -368,4 +377,54 @@ test "bash tool status: sweep removes only private directories of dead owners" {
     sweep(io, base, SWEEP_ENTRIES_MAX);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, gone, .{}));
     for ([_][]const u8{ live, unknown, shared }) |name| try tmp.dir.access(io, name, .{});
+}
+
+test "bash tool status: init recovers after a prior owner directory is removed" {
+    if (WINDOWS) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    mutex.lockUncancelable(io);
+    const saved_owner = process_owner;
+    const saved_buffer = owner_buffer;
+    process_owner = .{};
+    mutex.unlock(io);
+    defer {
+        mutex.lockUncancelable(io);
+        if (process_owner.dir) |dir| dir.close(io);
+        if (process_owner.base) |base| base.close(io);
+        owner_buffer = saved_buffer;
+        process_owner = saved_owner;
+        mutex.unlock(io);
+    }
+
+    var first_tmp = testing.tmpDir(.{});
+    var first_cleaned = false;
+    defer if (!first_cleaned) first_tmp.cleanup();
+    const first_base = try first_tmp.dir.realPathFileAlloc(io, ".", arena);
+    const first = init(io, first_base);
+    try testing.expect(first.dir != null);
+    try testing.expect(std.mem.startsWith(u8, first.path, first_base));
+    const first_path = try arena.dupe(u8, first.path);
+
+    first_tmp.cleanup();
+    first_cleaned = true;
+    const stale_call = try Call.open(arena, io, first);
+    try testing.expect(stale_call.dir == null);
+
+    var second_tmp = testing.tmpDir(.{});
+    defer second_tmp.cleanup();
+    const second_base = try second_tmp.dir.realPathFileAlloc(io, ".", arena);
+    const recovered = init(io, second_base);
+    try testing.expect(recovered.dir != null);
+    try testing.expect(std.mem.startsWith(u8, recovered.path, second_base));
+    try testing.expect(!std.mem.eql(u8, first_path, recovered.path));
+
+    var call = try Call.open(arena, io, recovered);
+    defer call.close(io);
+    try testing.expect(call.dir != null);
+    try testing.expect(call.path.len > 0);
 }

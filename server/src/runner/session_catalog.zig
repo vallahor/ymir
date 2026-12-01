@@ -7537,7 +7537,11 @@ test "reference scout: host LSP rows are bounded and busy does not wait" {
     };
     try testing.expect(!busy.failed);
     try reference_contains(busy.text, "\"status\":\"busy\"");
-    const executable = @import("test_options").fake_lsp;
+    const executable = try std.Io.Dir.cwd().realPathFileAlloc(
+        testing.io,
+        @import("test_options").fake_lsp,
+        arena,
+    );
     try project.write(".ymir/checks.json", try std.json.Stringify.valueAlloc(arena, .{
         .servers = .{.{
             .id = "fixture",
@@ -8262,7 +8266,11 @@ fn ledger_language_table(
     mode: []const u8,
 ) !languages.Table {
     const arena = project.memory.allocator();
-    const program = @import("test_options").fake_lsp;
+    const program = try std.Io.Dir.cwd().realPathFileAlloc(
+        testing.io,
+        @import("test_options").fake_lsp,
+        arena,
+    );
     const server = .{ .id = id, .command = .{ program, mode } };
     try project.write(".ymir/checks.json", try std.json.Stringify.valueAlloc(arena, .{
         .servers = .{.{ .id = id, .command = server.command, .include = .{"*.fixture"} }},
@@ -8347,14 +8355,18 @@ test "ledger tools: unanswered diagnostics do not give a clean check" {
     try project.write("a.fixture", "x\n");
     try project.write("a.dead", "x\n");
     try project.write("a.fake", "synthetic");
-    const program = @import("test_options").fake_lsp;
+    const arena = project.memory.allocator();
+    const program = try std.Io.Dir.cwd().realPathFileAlloc(
+        testing.io,
+        @import("test_options").fake_lsp,
+        arena,
+    );
     const silent = .{
         .id = "silentls",
         .command = .{ program, "ledger_silent" },
         .push_grace_ms = 300,
     };
     const dead = .{ .id = "deadls", .command = .{"/usr/bin/true"} };
-    const arena = project.memory.allocator();
     try project.write(".ymir/checks.json", try std.json.Stringify.valueAlloc(arena, .{
         .checks = .{.{
             .id = "evidence-fake",

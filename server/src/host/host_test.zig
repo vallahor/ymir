@@ -80,6 +80,8 @@ const StubStarter = struct {
     /// The session of the last start; read after `starts` changes.
     session: [32]u8 = undefined,
     session_len: usize = 0,
+    /// The backend of the last start; read after `starts` changes.
+    backend: ?host.Backend = null,
     /// Whether the last start carried an invocation trust grant.
     granted: std.atomic.Value(bool) = .init(false),
 
@@ -118,6 +120,7 @@ const StubStarter = struct {
         const length = @min(request.session.len, self.session.len);
         @memcpy(self.session[0..length], request.session[0..length]);
         self.session_len = length;
+        self.backend = request.backend;
         self.granted.store(request.invocation_root != null, .release);
         self.runner_fd.store(pair[1], .release);
         _ = self.starts.fetchAdd(1, .acq_rel);
@@ -4901,4 +4904,168 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
     thread.join();
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
+}
+
+test "host: session/create accepts antigravity and claude-code backends and passes --backend" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yt_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const root = try paths.real_path(arena, io, base);
+    const listen_dir = try paths.join(arena, .native, &.{ root, "l" });
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [1024]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    const id_key = "\"session\":\"";
+    const store = @import("../store/store.zig");
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    const db_path_z = try arena.dupeSentinel(u8, db_path, 0);
+
+    const cases = [_]struct {
+        req_id: u32,
+        name: []const u8,
+        expected: host.Backend,
+        start_count: u32,
+    }{
+        .{ .req_id = 2, .name = "antigravity", .expected = .antigravity, .start_count = 1 },
+        .{ .req_id = 3, .name = "claude-code", .expected = .@"claude-code", .start_count = 2 },
+    };
+
+    var runner_fds: [cases.len]c.fd_t = .{ -1, -1 };
+    defer for (runner_fds) |fd| {
+        if (fd >= 0) host.fd_module.close(fd);
+    };
+
+    for (cases, 0..) |case, idx| {
+        const params = try arena.print(
+            "{{\"project\":\"{s}\",\"backend\":\"{s}\"}}",
+            .{ &resolved.id, case.name },
+        );
+        const created = try send_request(&client, &line, case.req_id, "session/create", params);
+        const id_start = (std.mem.find(u8, created, id_key) orelse return error.NoSession) + id_key.len;
+        const session = try arena.dupe(u8, created[id_start..][0..18]);
+        try testing.expect(starts_reach(&stub, case.start_count));
+        runner_fds[idx] = stub.runner_fd.load(.acquire);
+        try testing.expectEqual(@as(?host.Backend, case.expected), stub.backend);
+
+        var refusal: store.Refusal = undefined;
+        var db = try store.open(.project, db_path_z, .read_only, &refusal);
+        defer db.close();
+        var statement = try db.prepare("SELECT backend FROM session WHERE id = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, session);
+        try testing.expect(try statement.step());
+        try testing.expectEqualStrings(case.name, statement.column_text(0));
+    }
+
+    // Negative cases: client cannot ask for fake or unknown backends.
+    for ([_][]const u8{ "fake", "bogus" }, 4..) |bad, req_id| {
+        const params = try arena.print(
+            "{{\"project\":\"{s}\",\"backend\":\"{s}\"}}",
+            .{ &resolved.id, bad },
+        );
+        const reply = try send_request(&client, &line, @intCast(req_id), "session/create", params);
+        try testing.expect(std.mem.find(u8, reply, "\"error\"") != null);
+        try testing.expect(std.mem.find(
+            u8,
+            reply,
+            "backend: ymir, claude-code or antigravity",
+        ) != null);
+    }
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+
+    // Verify ProcessStarter passes --backend <name> for antigravity and claude-code, and omits it for ymir.
+    const probe = try paths.join(arena, .native, &.{ root, "record_argv.sh" });
+    const argv_file = try paths.join(arena, .native, &.{ root, "argv.txt" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = probe,
+        .data = "#!/bin/sh\nprintf '%s\\n' \"$@\" > argv.txt\n",
+    });
+    try std.Io.Dir.cwd().setFilePermissions(io, probe, .fromMode(0o700), .{});
+
+    var process_starter: @import("runners.zig").ProcessStarter = .{
+        .exe = probe,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .log_dir = "",
+    };
+    const starter_iface = process_starter.starter();
+
+    const argv_cases = [_]struct {
+        backend: ?host.Backend,
+        expect_flag: ?[]const u8,
+    }{
+        .{ .backend = .antigravity, .expect_flag = "--backend\nantigravity\n" },
+        .{ .backend = .@"claude-code", .expect_flag = "--backend\nclaude-code\n" },
+        .{ .backend = .ymir, .expect_flag = null },
+    };
+    for (argv_cases) |argv_case| {
+        std.Io.Dir.cwd().deleteFile(io, argv_file) catch {};
+        const started = starter_iface.vtable.start(starter_iface.context, .{
+            .gpa = gpa,
+            .root = root,
+            .session = "s_probe",
+            .backend = argv_case.backend,
+            .cwd = "",
+        }) orelse return error.ProcessStartFailed;
+        host.fd_module.close(started.fd);
+        if (started.pid) |pid| {
+            var status_word: c_int = 0;
+            _ = c.waitpid(pid, &status_word, 0);
+        }
+        const recorded = try std.Io.Dir.cwd().readFileAlloc(io, argv_file, arena, .limited(4096));
+        if (argv_case.expect_flag) |needle| {
+            try testing.expect(std.mem.find(u8, recorded, needle) != null);
+        } else {
+            try testing.expect(std.mem.find(u8, recorded, "--backend") == null);
+        }
+    }
 }
