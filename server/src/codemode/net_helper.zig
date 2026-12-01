@@ -7,9 +7,8 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
-const lua_engine = @import("../lua/engine.zig");
-const lua_host = @import("../lua/host.zig");
 const catalog_module = @import("catalog.zig");
+const helpers = @import("helpers.zig");
 const seam = @import("../runner/agent.zig");
 const clock_module = @import("../clock.zig");
 const store_module = @import("../store/store.zig");
@@ -37,9 +36,6 @@ const FIELDS_SCAN_MAX: u32 = 64;
 const START_ROUNDS_MAX: u32 = 256;
 const DRIVE_ROUNDS_MAX: u32 = 64;
 const LIST_RUNS_MAX: u32 = 256;
-const ARGS_ENTRIES_MAX: u32 = 64;
-const ARGS_PATHS_MAX: u32 = 1024;
-const ARGS_EVAL_MEM_MAX: usize = 1 << 20;
 const RECEIPT_DIGEST_PREFIX: usize = 12;
 
 /// Fallback sequence when `io` is absent so generated run ids never collide in one process.
@@ -150,6 +146,7 @@ const ParsedCall = union(Action) {
 pub fn call(
     ev: *Eval,
     runtime: Runtime,
+    coordination: ?helpers.Coordination,
     stop: *const std.atomic.Value(bool),
     table: TableId,
     from_lua: bool,
@@ -164,7 +161,7 @@ pub fn call(
         .resume_run => |run_id| op_control(ev, runtime, run_id, .resume_run, from_lua),
         .stop => |run_id| op_control(ev, runtime, run_id, .stop, from_lua),
         .step => |run_id| op_step(ev, runtime, run_id, from_lua),
-        .drive => |run_id| op_drive(ev, runtime, stop, run_id, from_lua),
+        .drive => |run_id| op_drive(ev, runtime, coordination, stop, run_id, from_lua),
         .list => op_list(ev, runtime, from_lua),
     };
 }
@@ -516,6 +513,7 @@ fn op_step(
 fn op_drive(
     ev: *Eval,
     runtime: Runtime,
+    coordination: ?helpers.Coordination,
     stop: *const std.atomic.Value(bool),
     run_id: []const u8,
     from_lua: bool,
@@ -564,7 +562,16 @@ fn op_drive(
                 op_pos += 1;
                 continue;
             }
-            const driven = try drive_one_op(&run, gpa, db, runtime, stop, op, now_ms);
+            const driven = try drive_one_op(
+                &run,
+                gpa,
+                db,
+                runtime,
+                coordination,
+                stop,
+                op,
+                now_ms,
+            );
             switch (driven) {
                 .settled => {
                     settled_here += 1;
@@ -659,15 +666,21 @@ fn drive_one_op(
     gpa: Allocator,
     db: store_module.Db,
     runtime: Runtime,
+    coordination: ?helpers.Coordination,
     stop: *const std.atomic.Value(bool),
     op: engine.Op,
     now_ms: i64,
 ) Allocator.Error!DriveResult {
+    const handler = run.handler_of(op);
+    assert(handler != .lua);
+    assert(op.number >= 1);
+    // Timers settle through `engine.tick` once their deadline passes.
+    if (handler == .timer) return .left_open;
+
     var scratch_state: std.heap.ArenaAllocator = .init(gpa);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
 
-    const handler = run.handler_of(op);
     const op_id = try run.op_id(scratch, op.number);
     const policy: handlers.Policy = .{
         .gate = runtime.gate,
@@ -675,31 +688,54 @@ fn drive_one_op(
         .stop = stop,
     };
 
-    const record: ?handlers.Record = switch (handler) {
+    const driven: ?handlers.Result = switch (handler) {
         .bash => blk: {
             const io = runtime.io orelse break :blk null;
             const cat = runtime.catalog orelse break :blk null;
             if (runtime.workspace.len == 0) break :blk null;
             if (!std.fs.path.isAbsolute(runtime.workspace)) {
-                break :blk .{ .outcome = .refused, .tail = "bash: workspace is not absolute" };
+                break :blk .{ .record = .{
+                    .outcome = .refused,
+                    .tail = "bash: workspace is not absolute",
+                } };
             }
-            const parsed = try decode_bash_args(gpa, scratch, op.args);
-            const args = switch (parsed) {
-                .ok => |a| a,
-                .err => |why| break :blk .{ .outcome = .refused, .tail = why },
+            const args = switch (try engine.parse_op_args(gpa, scratch, .bash, op.args)) {
+                .args => |parsed| parsed.bash,
+                .refused => |why| break :blk .{ .record = .{
+                    .outcome = .refused,
+                    .tail = try why.text(scratch, .bash),
+                } },
             };
-            break :blk try handlers.bash(scratch, io, policy, cat, runtime.workspace, args, op_id);
+            break :blk .{ .record = try handlers.bash(
+                scratch,
+                io,
+                policy,
+                cat,
+                runtime.workspace,
+                args,
+                op_id,
+            ) };
         },
         .check => blk: {
             const io = runtime.io orelse break :blk null;
             const checker = runtime.checker orelse break :blk null;
             const admission = runtime.admission orelse break :blk null;
-            const parsed = try decode_check_args(gpa, scratch, op.args);
-            const paths = switch (parsed) {
-                .ok => |p| p,
-                .err => |why| break :blk .{ .outcome = .refused, .tail = why },
+            const args = switch (try engine.parse_op_args(gpa, scratch, .check, op.args)) {
+                .args => |parsed| parsed.check,
+                .refused => |why| break :blk .{ .record = .{
+                    .outcome = .refused,
+                    .tail = try why.text(scratch, .check),
+                } },
             };
-            break :blk try handlers.check(scratch, io, policy, checker, admission, paths, op_id);
+            break :blk .{ .record = try handlers.check(
+                scratch,
+                io,
+                policy,
+                checker,
+                admission,
+                args.paths,
+                op_id,
+            ) };
         },
         .worker => blk: {
             const io = runtime.io orelse break :blk null;
@@ -714,29 +750,66 @@ fn drive_one_op(
                 };
             if (existing) |row| {
                 if (row.state.terminal()) {
-                    break :blk try handlers.worker_end(scratch, io, row);
+                    break :blk .{ .record = try handlers.worker_end(scratch, io, row) };
                 }
                 break :blk null;
             }
-            const parsed = try decode_worker_args(gpa, scratch, op.args);
-            const args = switch (parsed) {
-                .ok => |a| a,
-                .err => |why| break :blk .{ .outcome = .refused, .tail = why },
+            const args = switch (try engine.parse_op_args(gpa, scratch, .worker, op.args)) {
+                .args => |parsed| parsed.worker,
+                .refused => |why| break :blk .{ .record = .{
+                    .outcome = .refused,
+                    .tail = try why.text(scratch, .worker),
+                } },
             };
             const started = try handlers.worker_start(scratch, policy, coordinator, args, op_id);
             // A running worker settles later once its run row reaches a terminal state.
             if (started.outcome == .ok and started.status == .running) break :blk null;
-            break :blk started;
+            break :blk .{ .record = started };
         },
-        // Timers settle through `engine.tick` once their deadline passes.
-        .timer => null,
-        // Plug-in points for msg, ask_user, and wait once their native handlers merge.
-        .msg, .ask_user, .wait => null,
-        .lua => unreachable,
+        .msg => blk: {
+            const coord = coordination orelse break :blk null;
+            const args = switch (try engine.parse_op_args(gpa, scratch, .msg, op.args)) {
+                .args => |parsed| parsed.msg,
+                .refused => |why| break :blk .{ .msg = .{
+                    .outcome = .refused,
+                    .tail = try why.text(scratch, .msg),
+                } },
+            };
+            break :blk .{ .msg = try handlers.msg(scratch, policy, coord, args, op_id) };
+        },
+        .ask_user => blk: {
+            const coord = coordination orelse break :blk null;
+            const args = switch (try engine.parse_op_args(gpa, scratch, .ask_user, op.args)) {
+                .args => |parsed| parsed.ask_user,
+                .refused => |why| break :blk .{ .ask_user = .{
+                    .outcome = .refused,
+                    .tail = try why.text(scratch, .ask_user),
+                } },
+            };
+            break :blk .{ .ask_user = try handlers.ask_user(
+                scratch,
+                policy,
+                coord,
+                args,
+                op_id,
+            ) };
+        },
+        .wait => blk: {
+            const coord = coordination orelse break :blk null;
+            const args = switch (try engine.parse_op_args(gpa, scratch, .wait, op.args)) {
+                .args => |parsed| parsed.wait,
+                .refused => |why| break :blk .{ .wait = .{
+                    .outcome = .refused,
+                    .tail = try why.text(scratch, .wait),
+                } },
+            };
+            break :blk .{ .wait = try handlers.wait(scratch, policy, coord, args, null) };
+        },
+        .timer, .lua => unreachable,
     };
 
-    const rec = record orelse return .left_open;
-    const res = try engine.res_of_record(scratch, rec);
+    const result = driven orelse return .left_open;
+    const res = try engine.res_of(scratch, result);
     const settled = engine.settle(run, gpa, db, op.number, res, now_ms) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .failed_settle,
@@ -746,223 +819,6 @@ fn drive_one_op(
         .failed => .failed_settle,
         .unknown => .left_open,
     };
-}
-
-// ---- Op argument decoding on the one Lua evaluator
-
-const BashKey = enum { cmd, cwd, timeout };
-const CheckKey = enum { paths };
-const WorkerKey = enum { task, model };
-
-const DecodedBash = union(enum) { ok: handlers.BashArgs, err: []const u8 };
-const DecodedCheck = union(enum) { ok: []const []const u8, err: []const u8 };
-const DecodedWorker = union(enum) { ok: handlers.WorkerArgs, err: []const u8 };
-
-const EvalArgsState = struct {
-    arena: Allocator,
-    kind: enum { bash, check, worker },
-    bash: DecodedBash = .{ .err = "bash: invalid arguments" },
-    check: DecodedCheck = .{ .err = "check: invalid arguments" },
-    worker: DecodedWorker = .{ .err = "worker: invalid arguments" },
-};
-
-const ARGS_HOST: lua_host.Host.VTable = .{ .out = args_host_out, .stop = args_host_stop };
-
-fn args_host_out(_: *anyopaque, _: lua_host.Kind, _: []const u8) Writer.Error!void {}
-
-fn args_host_stop(_: *anyopaque) bool {
-    return false;
-}
-
-fn run_args_literal(
-    gpa: Allocator,
-    state: *EvalArgsState,
-    literal: []const u8,
-) Allocator.Error!void {
-    const source = try state.arena.print("return {s}", .{literal});
-    _ = lua_engine.run(gpa, .{ .ctx = state, .vtable = &ARGS_HOST }, source, .{
-        .chunk = "=net_args",
-        .mem_limit = ARGS_EVAL_MEM_MAX,
-        .lib_ctx = state,
-        .on_return = extract_args,
-        .prelude_sites = false,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.LuaError, error.WriteFailed => return,
-    };
-}
-
-fn extract_args(ev: *eval.Eval, results: []const Value) LuaFailure!void {
-    const state: *EvalArgsState = @ptrCast(@alignCast(ev.lib_ctx.?));
-    const first = if (results.len > 0) results[0] else NIL;
-    if (first.kind != .table) return;
-    switch (state.kind) {
-        .bash => state.bash = try extract_bash(state.arena, &ev.o, first.u.t),
-        .check => state.check = try extract_check(state.arena, &ev.o, first.u.t),
-        .worker => state.worker = try extract_worker(state.arena, &ev.o, first.u.t),
-    }
-}
-
-fn extract_bash(
-    arena: Allocator,
-    objects: *const value.Objects,
-    table: TableId,
-) Allocator.Error!DecodedBash {
-    var cmd: []const u8 = "";
-    var cwd: []const u8 = "";
-    var timeout_s: u32 = handlers.TIMEOUT_S_DEFAULT;
-    var key = NIL;
-    var count: u32 = 0;
-    while (count < ARGS_ENTRIES_MAX) : (count += 1) {
-        const next = value.table_next(objects, table, key) orelse break;
-        if (next.k.kind == .nil) break;
-        key = next.k;
-        if (next.k.kind != .string) continue;
-        const k_str = value.as_str(objects, next.k);
-        const field = std.meta.stringToEnum(BashKey, k_str) orelse continue;
-        switch (field) {
-            .cmd => {
-                if (next.v.kind != .string) return .{ .err = "bash: cmd must be a string" };
-                cmd = try arena.dupe(u8, value.as_str(objects, next.v));
-            },
-            .cwd => {
-                if (next.v.kind != .string) return .{ .err = "bash: cwd must be a string" };
-                cwd = try arena.dupe(u8, value.as_str(objects, next.v));
-            },
-            .timeout => {
-                const max_f: f64 = @floatFromInt(handlers.TIMEOUT_S_MAX);
-                const raw: i64 = switch (next.v.kind) {
-                    .int => next.v.u.i,
-                    .float => blk: {
-                        const f = next.v.u.f;
-                        if (!std.math.isFinite(f) or f < 1 or f > max_f) {
-                            return .{ .err = "bash: timeout must be 1 to 3600 seconds" };
-                        }
-                        break :blk @intFromFloat(@round(f));
-                    },
-                    else => return .{ .err = "bash: timeout must be a number" },
-                };
-                if (raw < 1 or raw > handlers.TIMEOUT_S_MAX) {
-                    return .{ .err = "bash: timeout must be 1 to 3600 seconds" };
-                }
-                timeout_s = @intCast(raw);
-            },
-        }
-    }
-    if (count == ARGS_ENTRIES_MAX) {
-        if (value.table_next(objects, table, key)) |extra| {
-            if (extra.k.kind != .nil) return .{ .err = "bash: too many arguments" };
-        }
-    }
-    if (cmd.len == 0) return .{ .err = "bash: cmd is required" };
-    return .{ .ok = .{ .cmd = cmd, .cwd = cwd, .timeout_s = timeout_s } };
-}
-
-fn extract_check(
-    arena: Allocator,
-    objects: *const value.Objects,
-    table: TableId,
-) Allocator.Error!DecodedCheck {
-    var paths: std.ArrayList([]const u8) = .empty;
-    var key = NIL;
-    var count: u32 = 0;
-    while (count < ARGS_ENTRIES_MAX) : (count += 1) {
-        const next = value.table_next(objects, table, key) orelse break;
-        if (next.k.kind == .nil) break;
-        key = next.k;
-        if (next.k.kind != .string) continue;
-        const k_str = value.as_str(objects, next.k);
-        const field = std.meta.stringToEnum(CheckKey, k_str) orelse continue;
-        switch (field) {
-            .paths => {
-                if (next.v.kind != .table) {
-                    return .{ .err = "check: paths must be a list of strings" };
-                }
-                const n = value.raw_len(objects, next.v.u.t);
-                if (n > ARGS_PATHS_MAX) return .{ .err = "check: too many paths" };
-                var i: i64 = 1;
-                while (i <= n) : (i += 1) {
-                    const item = value.raw_get(objects, next.v.u.t, value.int_value(i));
-                    if (item.kind != .string) {
-                        return .{ .err = "check: paths entries must be strings" };
-                    }
-                    try paths.append(arena, try arena.dupe(u8, value.as_str(objects, item)));
-                }
-            },
-        }
-    }
-    if (count == ARGS_ENTRIES_MAX) {
-        if (value.table_next(objects, table, key)) |extra| {
-            if (extra.k.kind != .nil) return .{ .err = "check: too many arguments" };
-        }
-    }
-    return .{ .ok = paths.items };
-}
-
-fn extract_worker(
-    arena: Allocator,
-    objects: *const value.Objects,
-    table: TableId,
-) Allocator.Error!DecodedWorker {
-    var task: []const u8 = "";
-    var model: []const u8 = "";
-    var key = NIL;
-    var count: u32 = 0;
-    while (count < ARGS_ENTRIES_MAX) : (count += 1) {
-        const next = value.table_next(objects, table, key) orelse break;
-        if (next.k.kind == .nil) break;
-        key = next.k;
-        if (next.k.kind != .string) continue;
-        const k_str = value.as_str(objects, next.k);
-        const field = std.meta.stringToEnum(WorkerKey, k_str) orelse continue;
-        switch (field) {
-            .task => {
-                if (next.v.kind != .string) return .{ .err = "worker: task must be a string" };
-                task = try arena.dupe(u8, value.as_str(objects, next.v));
-            },
-            .model => {
-                if (next.v.kind != .string) return .{ .err = "worker: model must be a string" };
-                model = try arena.dupe(u8, value.as_str(objects, next.v));
-            },
-        }
-    }
-    if (count == ARGS_ENTRIES_MAX) {
-        if (value.table_next(objects, table, key)) |extra| {
-            if (extra.k.kind != .nil) return .{ .err = "worker: too many arguments" };
-        }
-    }
-    if (task.len == 0) return .{ .err = "worker: task is required" };
-    return .{ .ok = .{ .task = task, .model = model } };
-}
-
-fn decode_bash_args(
-    gpa: Allocator,
-    arena: Allocator,
-    literal: []const u8,
-) Allocator.Error!DecodedBash {
-    var state: EvalArgsState = .{ .arena = arena, .kind = .bash };
-    try run_args_literal(gpa, &state, literal);
-    return state.bash;
-}
-
-fn decode_check_args(
-    gpa: Allocator,
-    arena: Allocator,
-    literal: []const u8,
-) Allocator.Error!DecodedCheck {
-    var state: EvalArgsState = .{ .arena = arena, .kind = .check };
-    try run_args_literal(gpa, &state, literal);
-    return state.check;
-}
-
-fn decode_worker_args(
-    gpa: Allocator,
-    arena: Allocator,
-    literal: []const u8,
-) Allocator.Error!DecodedWorker {
-    var state: EvalArgsState = .{ .arena = arena, .kind = .worker };
-    try run_args_literal(gpa, &state, literal);
-    return state.worker;
 }
 
 // ---- Shared helpers

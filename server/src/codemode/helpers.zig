@@ -7534,7 +7534,14 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
 fn lua_net(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try check_named(ev, .net, lib.arg(args, 0), c.from_lua);
-    return net_helper.call(ev, c.context.net, c.context.stop, t, c.from_lua);
+    return net_helper.call(
+        ev,
+        c.context.net,
+        c.context.coordination,
+        c.context.stop,
+        t,
+        c.from_lua,
+    );
 }
 
 /// claim's argument table: a string or a list is paths; paths= a string is a list of one.

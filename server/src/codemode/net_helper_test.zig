@@ -5,7 +5,9 @@ const std = @import("std");
 const testing = std.testing;
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
+const helpers = @import("helpers.zig");
 const net_helper = @import("net_helper.zig");
+const seam = @import("../runner/agent.zig");
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
 const nets = @import("../nets/root.zig");
@@ -278,9 +280,263 @@ const NET_TIMER =
     \\
 ;
 
+const StubCoordination = struct {
+    gpa: std.mem.Allocator,
+    calls: u32 = 0,
+    last_helper: ?helpers.Helper = null,
+    last_args: []const u8 = "",
+    msg_result: catalog_module.Result = .{ .text = "#42 to yw_peer: queued\n" },
+    ask_result: catalog_module.Result = .{
+        .text = "The user answered:\nQ: Ship?\nA: yes\n",
+    },
+    wait_result: catalog_module.Result = .{
+        .text = "ended",
+        .details_json = "{\"yw_a\":{\"id\":\"yw_a\",\"state\":\"ended\",\"reason\":\"pass\"}," ++
+            "\"yw_b\":{\"id\":\"yw_b\",\"state\":\"ended\",\"reason\":\"issues\"}}",
+    },
+
+    fn deinit(self: *StubCoordination) void {
+        if (self.last_args.len > 0) self.gpa.free(self.last_args);
+    }
+
+    fn coordination(self: *StubCoordination) helpers.Coordination {
+        return .{ .context = self, .call = call };
+    }
+
+    fn call(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        helper: helpers.Helper,
+        args_json: []const u8,
+        _: *const std.atomic.Value(bool),
+        _: ?i64,
+    ) std.mem.Allocator.Error!catalog_module.Result {
+        _ = arena;
+        const self: *StubCoordination = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        self.last_helper = helper;
+        if (self.last_args.len > 0) self.gpa.free(self.last_args);
+        self.last_args = try self.gpa.dupe(u8, args_json);
+        return switch (helper) {
+            .msg => self.msg_result,
+            .ask_user => self.ask_result,
+            .wait => self.wait_result,
+            else => .{ .text = "unexpected helper", .failed = true },
+        };
+    }
+};
+
+const GateRecorder = struct {
+    answer: seam.GateResult = .allow,
+    calls: u32 = 0,
+    last_name: [32]u8 = @splat(0),
+    last_name_len: usize = 0,
+    last_args: [512]u8 = @splat(0),
+    last_args_len: usize = 0,
+
+    fn gate(self: *GateRecorder) seam.Gate {
+        return .{ .context = self, .check_fn = check };
+    }
+
+    fn name(self: *const GateRecorder) []const u8 {
+        return self.last_name[0..self.last_name_len];
+    }
+
+    fn check(context: ?*anyopaque, call_info: seam.ToolCall) seam.GateResult {
+        const self: *GateRecorder = @ptrCast(@alignCast(context.?));
+        self.calls += 1;
+        self.last_name_len = @min(call_info.name.len, self.last_name.len);
+        @memcpy(
+            self.last_name[0..self.last_name_len],
+            call_info.name[0..self.last_name_len],
+        );
+        self.last_args_len = @min(call_info.args.len, self.last_args.len);
+        @memcpy(
+            self.last_args[0..self.last_args_len],
+            call_info.args[0..self.last_args_len],
+        );
+        return self.answer;
+    }
+};
+
+const NET_MSG =
+    \\# net send-msg
+    \\
+    \\## Purpose
+    \\
+    \\Send one message and verify its typed receipt.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| inbox | 1 | payload |
+    \\| done | - | sent receipt |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| notify | inbox | done | msg | send message |
+    \\
+    \\## Code
+    \\
+    \\```lua notify.run
+    \\return {text = tok.inbox.text, to = tok.inbox.to}
+    \\```
+    \\
+    \\```lua notify.done
+    \\return {done = {{
+    \\  outcome = res.outcome,
+    \\  id = res.id,
+    \\  state = res.state,
+    \\  tail = res.tail or "",
+    \\}}}
+    \\```
+    \\
+;
+
+const NET_MSG_UNKNOWN_ARG =
+    \\# net bad-msg-arg
+    \\
+    \\## Purpose
+    \\
+    \\Return an unknown handler argument to verify refusal.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| inbox | 1 | payload |
+    \\| done | - | sent receipt |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| notify | inbox | done | msg | send message |
+    \\
+    \\## Code
+    \\
+    \\```lua notify.run
+    \\return {text = tok.inbox, bogus = 1}
+    \\```
+    \\
+;
+
+const NET_ASK_USER =
+    \\# net ask-decision
+    \\
+    \\## Purpose
+    \\
+    \\Ask one question and record the answer.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| prompt | 1 | question |
+    \\| done | - | answer |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| ask | prompt | done | ask_user | prompt user |
+    \\
+    \\## Code
+    \\
+    \\```lua ask.run
+    \\return {question = tok.prompt.q, choices = tok.prompt.choices}
+    \\```
+    \\
+    \\```lua ask.done
+    \\return {done = {{
+    \\  outcome = res.outcome,
+    \\  answer = res.answer,
+    \\  tail = res.tail or "",
+    \\}}}
+    \\```
+    \\
+;
+
+const NET_WAIT =
+    \\# net wait-workers
+    \\
+    \\## Purpose
+    \\
+    \\Wait for worker runs and record their ended statuses.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| pending | 1 | run ids |
+    \\| done | - | wait result |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| join | pending | done | wait | await workers |
+    \\
+    \\## Code
+    \\
+    \\```lua join.run
+    \\return {runs = tok.pending}
+    \\```
+    \\
+    \\```lua join.done
+    \\return {done = {{outcome = res.outcome, ended = res.ended}}}
+    \\```
+    \\
+;
+
+const NET_TIMER_CHECK_AT =
+    \\# net timer-drive
+    \\
+    \\## Purpose
+    \\
+    \\Wait 10 seconds and check res.at on settlement.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| wait_in | 1 | waiting |
+    \\| done | - | settled timestamp |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| delay | wait_in | done | timer | wait 10s |
+    \\
+    \\## Code
+    \\
+    \\```lua delay.run
+    \\return {seconds = 10}
+    \\```
+    \\
+    \\```lua delay.done
+    \\return {done = {{at = res.at}}}
+    \\```
+    \\
+;
+
 fn run_script(
     arena: std.mem.Allocator,
     fake: *FakeCatalog,
+    net_rt: net_helper.Runtime,
+    script: []const u8,
+) !codemode.Result {
+    return run_script_with(arena, fake, null, net_rt, script);
+}
+
+fn run_script_with(
+    arena: std.mem.Allocator,
+    fake: *FakeCatalog,
+    coord: ?helpers.Coordination,
     net_rt: net_helper.Runtime,
     script: []const u8,
 ) !codemode.Result {
@@ -288,6 +544,7 @@ fn run_script(
     return codemode.run(testing.allocator, arena, fake.catalog(), script, .{
         .stop = &stop,
         .io = testing.io,
+        .coordination = coord,
         .net = net_rt,
     });
 }
@@ -655,4 +912,329 @@ test "net helper: effect-bearing net persists across reopen and drives bash hand
     try testing.expectEqualStrings("ended:1", std.mem.trim(u8, r3.text, "\n"));
     try testing.expectEqual(@as(u32, 1), fake.bash_calls);
     try testing.expect(std.mem.find(u8, fake.last_args, "echo hello net") != null);
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "net helper: drive runs msg, ask_user, wait, and timer through Coordination and clock" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: FakeCatalog = .{ .gpa = gpa };
+    defer fake.deinit();
+    var stub: StubCoordination = .{ .gpa = gpa };
+    defer stub.deinit();
+    var gate: GateRecorder = .{ .answer = .allow };
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var clk: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+
+    const net_rt: net_helper.Runtime = .{
+        .db = tdb.db,
+        .gpa = gpa,
+        .owner = "tester",
+        .clock = clk.clock(),
+        .io = testing.io,
+        .gate = gate.gate(),
+    };
+
+    // 1. msg handler routes through Coordination + NestedPolicy and settles with typed receipt.
+    const msg_script = try std.fmt.allocPrint(
+        arena,
+        \\local s = net{{
+        \\  start = [===[{s}]===],
+        \\  tokens = {{inbox = {{{{text = "ready", to = "yw_peer"}}}}}},
+        \\}}
+        \\assert(s.state == "running" and #s.open == 1 and s.open[1].handler == "msg")
+        \\local d = net{{drive = s.run}}
+        \\assert(d.settled == 1, "msg settled=" .. tostring(d.settled))
+        \\assert(d.state == "ended" and d.places.done == 1 and #d.open == 0)
+        \\return s.run
+    ,
+        .{NET_MSG},
+    );
+    const msg_res = try run_script_with(arena, &fake, stub.coordination(), net_rt, msg_script);
+    try testing.expect(!msg_res.failed);
+    const msg_run_id = std.mem.trim(u8, msg_res.text, "\n");
+    try testing.expectEqual(@as(u32, 1), gate.calls);
+    try testing.expectEqualStrings("msg", gate.name());
+    try testing.expectEqual(@as(u32, 1), stub.calls);
+    try testing.expectEqual(helpers.Helper.msg, stub.last_helper.?);
+    try testing.expect(std.mem.find(u8, stub.last_args, "\"to\":\"yw_peer\"") != null);
+    try testing.expect(std.mem.find(u8, stub.last_args, "\"text\":\"ready\"") != null);
+    const msg_op_id = try arena.print("{s}.1", .{msg_run_id});
+    try testing.expect(std.mem.find(u8, stub.last_args, msg_op_id) != null);
+    var msg_run = try engine.recover(gpa, tdb.db, msg_run_id);
+    defer msg_run.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), msg_run.tokens.items.len);
+    try testing.expectEqualStrings(
+        "{id = 42, outcome = \"ok\", state = \"queued\", tail = \"\"}",
+        msg_run.tokens.items[0].text,
+    );
+
+    // 2. ask_user handler routes through Coordination + NestedPolicy and settles with answer.
+    gate.calls = 0;
+    stub.calls = 0;
+    const ask_script = try std.fmt.allocPrint(
+        arena,
+        \\local s = net{{
+        \\  start = [===[{s}]===],
+        \\  tokens = {{prompt = {{{{q = "Ship?", choices = {{"yes", "no"}}}}}}}},
+        \\}}
+        \\assert(s.state == "running" and #s.open == 1 and s.open[1].handler == "ask_user")
+        \\local d = net{{drive = s.run}}
+        \\assert(d.settled == 1, "ask_user settled=" .. tostring(d.settled))
+        \\assert(d.state == "ended" and d.places.done == 1 and #d.open == 0)
+        \\return s.run
+    ,
+        .{NET_ASK_USER},
+    );
+    const ask_res = try run_script_with(arena, &fake, stub.coordination(), net_rt, ask_script);
+    try testing.expect(!ask_res.failed);
+    const ask_run_id = std.mem.trim(u8, ask_res.text, "\n");
+    try testing.expectEqual(@as(u32, 1), gate.calls);
+    try testing.expectEqualStrings("ask_user", gate.name());
+    try testing.expectEqual(@as(u32, 1), stub.calls);
+    try testing.expectEqual(helpers.Helper.ask_user, stub.last_helper.?);
+    try testing.expect(std.mem.find(u8, stub.last_args, "\"Ship?\"") != null);
+    try testing.expect(std.mem.find(u8, stub.last_args, "\"yes\"") != null);
+    var ask_run = try engine.recover(gpa, tdb.db, ask_run_id);
+    defer ask_run.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), ask_run.tokens.items.len);
+    try testing.expectEqualStrings(
+        "{answer = \"yes\", outcome = \"ok\", tail = \"\"}",
+        ask_run.tokens.items[0].text,
+    );
+
+    // 3. wait handler routes through Coordination without policy gate and settles with ended list.
+    gate.calls = 0;
+    stub.calls = 0;
+    const wait_script = try std.fmt.allocPrint(
+        arena,
+        \\local s = net{{
+        \\  start = [===[{s}]===],
+        \\  tokens = {{pending = {{{{"yw_a", "yw_b"}}}}}},
+        \\}}
+        \\assert(s.state == "running" and #s.open == 1 and s.open[1].handler == "wait")
+        \\local d = net{{drive = s.run}}
+        \\assert(d.settled == 1, "wait settled=" .. tostring(d.settled))
+        \\assert(d.state == "ended" and d.places.done == 1 and #d.open == 0)
+        \\return s.run
+    ,
+        .{NET_WAIT},
+    );
+    const wait_res = try run_script_with(arena, &fake, stub.coordination(), net_rt, wait_script);
+    try testing.expect(!wait_res.failed);
+    const wait_run_id = std.mem.trim(u8, wait_res.text, "\n");
+    try testing.expectEqual(@as(u32, 0), gate.calls);
+    try testing.expectEqual(@as(u32, 1), stub.calls);
+    try testing.expectEqual(helpers.Helper.wait, stub.last_helper.?);
+    try testing.expect(std.mem.find(u8, stub.last_args, "\"yw_a\"") != null);
+    try testing.expect(std.mem.find(u8, stub.last_args, "\"yw_b\"") != null);
+    var wait_run = try engine.recover(gpa, tdb.db, wait_run_id);
+    defer wait_run.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), wait_run.tokens.items.len);
+    try testing.expectEqualStrings(
+        "{ended = {{run = \"yw_a\", status = \"pass\"}, {run = \"yw_b\", status = \"issues\"}}, " ++
+            "outcome = \"ok\"}",
+        wait_run.tokens.items[0].text,
+    );
+
+    // 4. timer handler waits until deadline and settles with {at = N} via engine.tick on drive.
+    const timer_start = try std.fmt.allocPrint(
+        arena,
+        \\local s = net{{start = [===[{s}]===], tokens = {{wait_in = {{true}}}}}}
+        \\assert(s.state == "running" and #s.open == 1 and s.open[1].handler == "timer")
+        \\local early = net{{drive = s.run}}
+        \\assert(early.settled == 0 and early.state == "running" and #early.open == 1)
+        \\return s.run
+    ,
+        .{NET_TIMER_CHECK_AT},
+    );
+    const t1 = try run_script_with(arena, &fake, stub.coordination(), net_rt, timer_start);
+    try testing.expect(!t1.failed);
+    const timer_run_id = std.mem.trim(u8, t1.text, "\n");
+
+    clk.wall += 10_000;
+    const timer_drive = try std.fmt.allocPrint(
+        arena,
+        \\local d = net{{drive = "{s}"}}
+        \\assert(d.settled == 1, "timer settled=" .. tostring(d.settled))
+        \\assert(d.state == "ended" and d.places.done == 1 and #d.open == 0)
+        \\return d.state
+    ,
+        .{timer_run_id},
+    );
+    const t2 = try run_script_with(arena, &fake, stub.coordination(), net_rt, timer_drive);
+    try testing.expect(!t2.failed);
+    var timer_run = try engine.recover(gpa, tdb.db, timer_run_id);
+    defer timer_run.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), timer_run.tokens.items.len);
+    try testing.expectEqualStrings("{at = 1700000010}", timer_run.tokens.items[0].text);
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "net helper: drive settles policy refusal for msg and ask_user without running effect" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: FakeCatalog = .{ .gpa = gpa };
+    defer fake.deinit();
+    var stub: StubCoordination = .{ .gpa = gpa };
+    defer stub.deinit();
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var clk: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+
+    // msg denied by policy: settles with outcome="refused" and Coordination is never called.
+    var msg_deny: GateRecorder = .{ .answer = .{ .deny = "Blocked: msg denied by policy" } };
+    const msg_script = try std.fmt.allocPrint(
+        arena,
+        \\local s = net{{
+        \\  start = [===[{s}]===],
+        \\  tokens = {{inbox = {{{{text = "secret", to = "parent"}}}}}},
+        \\}}
+        \\local d = net{{drive = s.run}}
+        \\assert(d.settled == 1 and d.state == "ended" and d.places.done == 1)
+        \\return s.run
+    ,
+        .{NET_MSG},
+    );
+    const r1 = try run_script_with(arena, &fake, stub.coordination(), .{
+        .db = tdb.db,
+        .gpa = gpa,
+        .owner = "tester",
+        .clock = clk.clock(),
+        .io = testing.io,
+        .gate = msg_deny.gate(),
+    }, msg_script);
+    try testing.expect(!r1.failed);
+    try testing.expectEqual(@as(u32, 1), msg_deny.calls);
+    try testing.expectEqual(@as(u32, 0), stub.calls);
+    var msg_run = try engine.recover(gpa, tdb.db, std.mem.trim(u8, r1.text, "\n"));
+    defer msg_run.deinit(gpa);
+    try testing.expectEqualStrings(
+        "{id = 0, outcome = \"refused\", state = \"\", tail = \"Blocked: msg denied by policy\"}",
+        msg_run.tokens.items[0].text,
+    );
+
+    // ask_user denied by policy: settles with outcome="refused" and Coordination is never called.
+    var ask_deny: GateRecorder = .{ .answer = .{ .deny = "Blocked: ask denied by policy" } };
+    const ask_script = try std.fmt.allocPrint(
+        arena,
+        \\local s = net{{
+        \\  start = [===[{s}]===],
+        \\  tokens = {{prompt = {{{{q = "Proceed?", choices = {{}}}}}}}},
+        \\}}
+        \\local d = net{{drive = s.run}}
+        \\assert(d.settled == 1 and d.state == "ended" and d.places.done == 1)
+        \\return s.run
+    ,
+        .{NET_ASK_USER},
+    );
+    const r2 = try run_script_with(arena, &fake, stub.coordination(), .{
+        .db = tdb.db,
+        .gpa = gpa,
+        .owner = "tester",
+        .clock = clk.clock(),
+        .io = testing.io,
+        .gate = ask_deny.gate(),
+    }, ask_script);
+    try testing.expect(!r2.failed);
+    try testing.expectEqual(@as(u32, 1), ask_deny.calls);
+    try testing.expectEqual(@as(u32, 0), stub.calls);
+    var ask_run = try engine.recover(gpa, tdb.db, std.mem.trim(u8, r2.text, "\n"));
+    defer ask_run.deinit(gpa);
+    try testing.expectEqualStrings(
+        "{answer = \"\", outcome = \"refused\", tail = \"Blocked: ask denied by policy\"}",
+        ask_run.tokens.items[0].text,
+    );
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "net helper: refuses unknown handler arguments at fire and in drive" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: FakeCatalog = .{ .gpa = gpa };
+    defer fake.deinit();
+    var stub: StubCoordination = .{ .gpa = gpa };
+    defer stub.deinit();
+    var gate: GateRecorder = .{ .answer = .allow };
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var clk: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+
+    const net_rt: net_helper.Runtime = .{
+        .db = tdb.db,
+        .gpa = gpa,
+        .owner = "tester",
+        .clock = clk.clock(),
+        .io = testing.io,
+        .gate = gate.gate(),
+    };
+
+    // 1. Unknown argument returned by T.run fails the run before opening an op.
+    const bad_fire_script = try std.fmt.allocPrint(
+        arena,
+        \\local s = net{{start = [===[{s}]===], tokens = {{inbox = {{"hi"}}}}}}
+        \\assert(s.state == "failed", "expected failed, got " .. tostring(s.state))
+        \\assert(#s.open == 0)
+        \\assert(s.error and s.error:find('unknown argument "bogus" of msg', 1, true), s.error)
+        \\return s.error
+    ,
+        .{NET_MSG_UNKNOWN_ARG},
+    );
+    const r1 = try run_script_with(arena, &fake, stub.coordination(), net_rt, bad_fire_script);
+    try testing.expect(!r1.failed);
+    try testing.expectEqual(@as(u32, 0), stub.calls);
+
+    // 2. Stored open op with an unknown argument is refused by drive_one_op via parse_op_args.
+    const start_valid = try std.fmt.allocPrint(
+        arena,
+        \\local s = net{{
+        \\  start = [===[{s}]===],
+        \\  tokens = {{inbox = {{{{text = "hi", to = "parent"}}}}}},
+        \\}}
+        \\assert(s.state == "running" and #s.open == 1)
+        \\return s.run
+    ,
+        .{NET_MSG},
+    );
+    const r2 = try run_script_with(arena, &fake, stub.coordination(), net_rt, start_valid);
+    try testing.expect(!r2.failed);
+    const run_id = std.mem.trim(u8, r2.text, "\n");
+
+    // Inject an unknown key into the stored fired event's args literal before driving.
+    var upd = try tdb.db.prepare(
+        "UPDATE net_event SET data = replace(data, " ++
+            "'\"args\":\"{', '\"args\":\"{extra = 1, ') " ++
+            "WHERE run = ?1 AND kind = 'fired'",
+    );
+    defer upd.finalize();
+    try upd.bind_text(1, run_id);
+    _ = try upd.step();
+
+    const drive_bad = try std.fmt.allocPrint(
+        arena,
+        \\local d = net{{drive = "{s}"}}
+        \\assert(d.settled == 1, "expected 1 settled refusal, got " .. tostring(d.settled))
+        \\assert(d.state == "ended" and d.places.done == 1)
+        \\return d.state
+    ,
+        .{run_id},
+    );
+    const r3 = try run_script_with(arena, &fake, stub.coordination(), net_rt, drive_bad);
+    try testing.expect(!r3.failed);
+    try testing.expectEqual(@as(u32, 0), stub.calls);
+    try testing.expectEqual(@as(u32, 0), gate.calls);
+    var bad_run = try engine.recover(gpa, tdb.db, run_id);
+    defer bad_run.deinit(gpa);
+    try testing.expectEqualStrings(
+        "{id = 0, outcome = \"refused\", state = \"\", " ++
+            "tail = \"unknown argument \\\"extra\\\" of msg\"}",
+        bad_run.tokens.items[0].text,
+    );
 }
