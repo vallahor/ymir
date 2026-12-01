@@ -8,6 +8,11 @@ const Allocator = std.mem.Allocator;
 const Piece = ymui.text_wrap.Piece;
 pub const ROWS_MAX: u32 = 64;
 const GROUP_LIMIT = 3;
+pub const QUEUE_BUBBLE_LINES: u32 = 6;
+pub const QUEUE_THUMB_H: f32 = 96;
+pub const QUEUE_IMG_SCOPE: u64 = @as(u64, 1) << 40;
+pub const COMPOSER_IMG_SCOPE: u64 = @as(u64, 1) << 41;
+pub const STOP_WAIT_MS: u64 = 5000;
 pub const Key = enum(u32) { none = 0, _ };
 pub const Source = enum { local, remote };
 pub const Action = struct {
@@ -74,10 +79,17 @@ pub const Queue = struct {
     all: bool = false,
     width: f32 = -1,
     line: f32 = 0,
+    /// Snapshot of steer texts being pulled back (reference app_queue.odin:106).
+    pull_spans: [ROWS_MAX]Span = undefined,
+    pull_images: [ROWS_MAX]u8 = @splat(0),
+    pull_count: u32 = 0,
+    pull_edit: ?u32 = null,
+    pull_bytes: std.ArrayList(u8) = .empty,
 
     pub fn deinit(q: *Queue, gpa: Allocator) void {
         q.steered_clear();
         q.steered_bytes.deinit(gpa);
+        q.pull_bytes.deinit(gpa);
         q.hold.bytes.deinit(gpa);
         q.bytes.deinit(gpa);
         q.pieces.deinit(gpa);
@@ -223,6 +235,75 @@ pub const Queue = struct {
         q.awaiting_steer = false;
         q.bytes.clearRetainingCapacity();
         q.pieces.clearRetainingCapacity();
+        q.pull_clear();
+    }
+
+    /// Clears the temporary snapshot of steers being pulled back.
+    /// reference: src/gui/app_queue.odin:106 (pull_clear).
+    pub fn pull_clear(q: *Queue) void {
+        q.pull_count = 0;
+        q.pull_edit = null;
+        q.pull_bytes.clearRetainingCapacity();
+    }
+
+    /// Snapshots pending steers (and their attachment counts) before a pull request.
+    /// reference: src/gui/app_queue.odin:113 (steer_pull).
+    pub fn pull_begin(
+        q: *Queue,
+        gpa: Allocator,
+        steers: []const []const u8,
+        img_counts: []const u8,
+        edit_index: ?u32,
+    ) Allocator.Error!void {
+        q.pull_clear();
+        const n = @min(steers.len, ROWS_MAX);
+        for (steers[0..n], 0..) |body, i| {
+            const at: u32 = @intCast(q.pull_bytes.items.len);
+            try q.pull_bytes.appendSlice(gpa, body);
+            q.pull_spans[i] = .{ .at = at, .len = @intCast(body.len) };
+            q.pull_images[i] = if (i < img_counts.len) img_counts[i] else 0;
+        }
+        q.pull_count = @intCast(n);
+        q.pull_edit = edit_index;
+    }
+
+    pub const PulledResult = struct {
+        edit_key: ?Key = null,
+        inserted: u32 = 0,
+    };
+
+    /// Inserts withdrawn steers into the local queue preserving their attachment counts and
+    /// returns the key of the steer selected for editing, if still present.
+    /// reference: src/gui/app_queue.odin:127 (steer_pulled).
+    pub fn steer_pulled(
+        q: *Queue,
+        gpa: Allocator,
+        withdrawn: []const []const u8,
+    ) Error!PulledResult {
+        defer q.pull_clear();
+        var result: PulledResult = .{};
+        for (0..q.pull_count) |i| {
+            const sp = q.pull_spans[i];
+            const text_body = q.pull_bytes.items[sp.at..][0..sp.len];
+            var found = false;
+            for (withdrawn) |w| {
+                if (std.mem.eql(u8, w, text_body)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) continue;
+            try q.reserve_prompt(gpa, text_body);
+            const key = q.push_pulled(text_body);
+            if (q.find(key)) |row_idx| {
+                q.image_counts[row_idx] = q.pull_images[i];
+            }
+            if (q.pull_edit != null and q.pull_edit.? == @as(u32, @intCast(i))) {
+                result.edit_key = key;
+            }
+            result.inserted += 1;
+        }
+        return result;
     }
 
     pub fn delivered(q: *Queue, item: []const u8) void {
@@ -691,4 +772,241 @@ fn draw_control(
     ymui.box_end(ctx);
     if (options.tip) |tip| try ymui.tooltip(ctx, id, tip, .above);
     return hit.fired();
+}
+
+/// Suppresses duplicate Stop requests for `STOP_WAIT_MS` while an abort is pending.
+/// reference: src/gui/app_queue.odin:253 (stop_run), :266 (stop_pending).
+pub const StopGuard = struct {
+    stopping_ms: u64 = 0,
+
+    pub fn pending(guard: *const StopGuard, busy: bool, now_ms: u64) bool {
+        if (guard.stopping_ms == 0 or !busy) return false;
+        return now_ms < guard.stopping_ms + STOP_WAIT_MS;
+    }
+
+    pub fn wake_deadline(guard: *const StopGuard, busy: bool, now_ms: u64) ?u64 {
+        if (!guard.pending(busy, now_ms)) return null;
+        return guard.stopping_ms + STOP_WAIT_MS;
+    }
+
+    /// Returns whether a Stop request should be sent right now (clearing queue if busy).
+    pub const StopDecision = enum(u8) { ignored, abort_only, clear_and_abort };
+
+    pub fn request_stop(guard: *StopGuard, busy: bool, now_ms: u64) StopDecision {
+        if (guard.pending(busy, now_ms)) return .ignored;
+        if (busy) {
+            guard.stopping_ms = @max(now_ms, 1);
+            return .clear_and_abort;
+        }
+        return .abort_only;
+    }
+
+    pub fn clear(guard: *StopGuard) void {
+        guard.stopping_ms = 0;
+    }
+};
+
+/// Flattens newlines and carriage returns in a collapsed queue preview.
+/// reference: src/gui/app_queue.odin:309 (one_line).
+pub fn one_line(buf: []u8, raw: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    var len: usize = 0;
+    for (trimmed) |byte| {
+        if (byte == '\r') continue;
+        if (len >= buf.len) break;
+        buf[len] = if (byte == '\n') ' ' else byte;
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+/// Computes the left edge of a right-aligned bubble capped at 80% of `tw`.
+/// reference: src/gui/app_queue.odin:470 (queue_bubble_x), :476 (bubble_x).
+pub fn bubble_x(left: f32, tw: f32, text_width: f32, padx: f32) f32 {
+    return left + tw - @min(tw * 0.8, text_width + 2 * padx + 2);
+}
+
+/// Rebuilds editor text from a queued row by substituting `[Image #k]` placeholders with
+/// corresponding image tokens.
+/// reference: src/gui/app_queue.odin:199 (edit_text).
+pub fn edit_text(
+    gpa: Allocator,
+    raw: []const u8,
+    image_tokens: []const []const u8,
+) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var rest = raw;
+    const prefix = "[Image #";
+    while (std.mem.find(u8, rest, prefix)) |lo| {
+        try out.appendSlice(gpa, rest[0..lo]);
+        const after_prefix = rest[lo + prefix.len ..];
+        const close = std.mem.findScalar(u8, after_prefix, ']') orelse {
+            try out.appendSlice(gpa, rest[lo..]);
+            rest = "";
+            break;
+        };
+        const num = std.fmt.parseInt(usize, after_prefix[0..close], 10) catch 0;
+        if (num >= 1 and num <= image_tokens.len) {
+            try out.appendSlice(gpa, image_tokens[num - 1]);
+        } else {
+            try out.appendSlice(gpa, rest[lo .. lo + prefix.len + close + 1]);
+        }
+        rest = after_prefix[close + 1 ..];
+    }
+    try out.appendSlice(gpa, rest);
+    return out.toOwnedSlice(gpa);
+}
+
+/// Prepends `/skill:<name> ` to a draft while preserving the relative caret position.
+/// reference: src/gui/app_queue.odin:298 (insert_skill).
+pub fn insert_skill_prefix(
+    buf: []u8,
+    draft: []const u8,
+    caret: usize,
+    skill_name: []const u8,
+) struct { text: []const u8, caret: usize } {
+    var prefix_buf: [128]u8 = undefined;
+    const prefix = std.mem.print(&prefix_buf, "/skill:{s} ", .{skill_name}) catch return .{
+        .text = draft,
+        .caret = @min(caret, draft.len),
+    };
+    if (prefix.len + draft.len > buf.len) {
+        return .{ .text = draft, .caret = @min(caret, draft.len) };
+    }
+    @memcpy(buf[0..prefix.len], prefix);
+    @memcpy(buf[prefix.len .. prefix.len + draft.len], draft);
+    return .{
+        .text = buf[0 .. prefix.len + draft.len],
+        .caret = @min(caret, draft.len) + prefix.len,
+    };
+}
+
+/// Decides whether injecting a skill uses the silent RPC command or falls back to inserting
+/// `/skill:<name> ` into the composer.
+/// reference: src/gui/app_queue.odin:882 (inject_skill).
+pub const SkillInjectAction = enum(u8) { inject_rpc, insert_fallback };
+
+pub fn inject_skill_plan(ext_ok: bool, skill_path: []const u8) SkillInjectAction {
+    if (!ext_ok or skill_path.len == 0) return .insert_fallback;
+    return .inject_rpc;
+}
+
+/// Decides actions when removing a skill from context: disable project auto-load if active and
+/// notify the agent when extensions are supported.
+/// reference: src/gui/app_queue.odin:904 (remove_skill).
+pub const SkillRemovePlan = struct {
+    disable_auto_load: bool,
+    send_remove_rpc: bool,
+};
+
+pub fn remove_skill_plan(in_project_auto: bool, ext_ok: bool) SkillRemovePlan {
+    return .{
+        .disable_auto_load = in_project_auto,
+        .send_remove_rpc = ext_ok,
+    };
+}
+
+/// Applies an agent `set_editor_text` event: replaces the edit stash if currently editing a
+/// queued row, otherwise replaces the composer text and moves the caret to the end.
+/// reference: src/gui/app_queue.odin:920 (consume_editor_text).
+pub fn consume_editor_text(
+    editing: bool,
+    composer_buf: []u8,
+    composer_len: *u32,
+    composer_caret: *u32,
+    stash_buf: []u8,
+    stash_len: *u32,
+    incoming: []const u8,
+) void {
+    if (editing) {
+        const n = @min(incoming.len, stash_buf.len);
+        @memcpy(stash_buf[0..n], incoming[0..n]);
+        stash_len.* = @intCast(n);
+        return;
+    }
+    const n = @min(incoming.len, composer_buf.len);
+    @memcpy(composer_buf[0..n], incoming[0..n]);
+    composer_len.* = @intCast(n);
+    composer_caret.* = @intCast(n);
+}
+
+const testing = std.testing;
+
+// reference: src/gui/app_queue.odin:106
+test "queue: pull_begin, steer_pulled preserve image counts and pull_clear resets snapshot" {
+    const gpa = testing.allocator;
+    var q: Queue = .{};
+    defer q.deinit(gpa);
+    const steers = [_][]const u8{ "first steer", "second steer" };
+    const imgs = [_]u8{ 2, 1 };
+    try q.pull_begin(gpa, &steers, &imgs, 1);
+    try testing.expectEqual(@as(u32, 2), q.pull_count);
+
+    const withdrawn = [_][]const u8{ "second steer", "extra follow-up" };
+    const res = try q.steer_pulled(gpa, &withdrawn);
+    try testing.expectEqual(@as(u32, 0), q.pull_count);
+    try testing.expectEqual(@as(u32, 1), res.inserted);
+    try testing.expect(res.edit_key != null);
+    const idx = q.find(res.edit_key.?).?;
+    try testing.expectEqualStrings("second steer", q.text(idx));
+    try testing.expectEqual(@as(u8, 1), q.image_counts[idx]);
+}
+
+// reference: src/gui/app_queue.odin:199
+test "queue: edit_text rebuilds image tokens and one_line flattens line breaks" {
+    const gpa = testing.allocator;
+    const tokens = [_][]const u8{ "<IMG1>", "<IMG2>" };
+    const rebuilt = try edit_text(gpa, "See [Image #1] and [Image #2]!", &tokens);
+    defer gpa.free(rebuilt);
+    try testing.expectEqualStrings("See <IMG1> and <IMG2>!", rebuilt);
+
+    var line_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        "hello world",
+        one_line(&line_buf, "  hello\r\nworld \n"),
+    );
+    try testing.expectApproxEqAbs(@as(f32, 400), bubble_x(100, 500, 174, 12), 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 200), bubble_x(100, 500, 600, 12), 0.01);
+}
+
+// reference: src/gui/app_queue.odin:253
+test "queue: stop_run and stop_pending suppress duplicate Stop for 5 seconds" {
+    var guard: StopGuard = .{};
+    try testing.expect(!guard.pending(true, 100));
+    try testing.expectEqual(.clear_and_abort, guard.request_stop(true, 100));
+    try testing.expect(guard.pending(true, 1000));
+    try testing.expectEqual(.ignored, guard.request_stop(true, 1000));
+    try testing.expectEqual(@as(?u64, 5100), guard.wake_deadline(true, 1000));
+    try testing.expect(!guard.pending(true, 5100));
+    try testing.expectEqual(.clear_and_abort, guard.request_stop(true, 5100));
+    try testing.expectEqual(.abort_only, guard.request_stop(false, 5200));
+}
+
+// reference: src/gui/app_queue.odin:298
+test "queue: insert_skill_prefix, inject/remove plans, and consume_editor_text" {
+    var buf: [128]u8 = undefined;
+    const ins = insert_skill_prefix(&buf, "fix tests", 4, "zig-lang");
+    try testing.expectEqualStrings("/skill:zig-lang fix tests", ins.text);
+    try testing.expectEqual(@as(usize, "/skill:zig-lang ".len + 4), ins.caret);
+
+    try testing.expectEqual(SkillInjectAction.insert_fallback, inject_skill_plan(false, "/a/b"));
+    try testing.expectEqual(SkillInjectAction.insert_fallback, inject_skill_plan(true, ""));
+    try testing.expectEqual(SkillInjectAction.inject_rpc, inject_skill_plan(true, "/a/SKILL.md"));
+
+    const rem = remove_skill_plan(true, true);
+    try testing.expect(rem.disable_auto_load and rem.send_remove_rpc);
+
+    var comp: [64]u8 = undefined;
+    var stash: [64]u8 = undefined;
+    var comp_len: u32 = 0;
+    var caret: u32 = 0;
+    var stash_len: u32 = 0;
+    consume_editor_text(false, &comp, &comp_len, &caret, &stash, &stash_len, "agent text");
+    try testing.expectEqualStrings("agent text", comp[0..comp_len]);
+    try testing.expectEqual(@as(u32, 10), caret);
+
+    consume_editor_text(true, &comp, &comp_len, &caret, &stash, &stash_len, "stashed text");
+    try testing.expectEqualStrings("agent text", comp[0..comp_len]);
+    try testing.expectEqualStrings("stashed text", stash[0..stash_len]);
 }

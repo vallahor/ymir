@@ -790,22 +790,22 @@ fn sanitize_status(
         }
         const length = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
         const end = @min(i + length, text.len);
-        const rune: ?u21 = std.unicode.utf8Decode(text[i..end]) catch null;
-        i = if (rune == null) i + 1 else end;
-        const r = rune orelse continue;
-        if (keep_space and r == ' ') {
+        const codepoint: ?u21 = std.unicode.utf8Decode(text[i..end]) catch null;
+        i = if (codepoint == null) i + 1 else end;
+        const cp = codepoint orelse continue;
+        if (keep_space and cp == ' ') {
             try out.append(arena, ' ');
-        } else if (keep_space and r == '\t') {
+        } else if (keep_space and cp == '\t') {
             try out.appendSlice(arena, "    ");
-        } else if (r == '\t' or r == '\n' or r == '\r' or r == ' ') {
+        } else if (cp == '\t' or cp == '\n' or cp == '\r' or cp == ' ') {
             if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') {
                 try out.append(arena, ' ');
             }
-        } else if (r == 0x9b) {
+        } else if (cp == 0x9b) {
             i = skip_csi(text, i);
-        } else if (!hidden_rune(r)) {
+        } else if (!hidden_codepoint(cp)) {
             var bytes: [4]u8 = undefined;
-            const count = std.unicode.utf8Encode(r, &bytes) catch unreachable;
+            const count = std.unicode.utf8Encode(cp, &bytes) catch unreachable;
             try out.appendSlice(arena, bytes[0..count]);
         }
     }
@@ -813,11 +813,11 @@ fn sanitize_status(
 }
 
 /// Controls, private use, and the marks that hide or reorder text.
-fn hidden_rune(r: u21) bool {
-    return r < 0x20 or (r >= 0x7f and r <= 0x9f) or (r >= 0xe000 and r <= 0xf8ff) or
-        r >= 0xf0000 or r == 0x200b or r == 0xfeff or (r >= 0x202a and r <= 0x202e) or
-        (r >= 0x2066 and r <= 0x2069) or r == 0x200e or r == 0x200f or r == 0x061c or
-        r == 0x2060 or r == 0xad or (r >= 0xe0000 and r < 0xf0000);
+fn hidden_codepoint(cp: u21) bool {
+    return cp < 0x20 or (cp >= 0x7f and cp <= 0x9f) or (cp >= 0xe000 and cp <= 0xf8ff) or
+        cp >= 0xf0000 or cp == 0x200b or cp == 0xfeff or (cp >= 0x202a and cp <= 0x202e) or
+        (cp >= 0x2066 and cp <= 0x2069) or cp == 0x200e or cp == 0x200f or cp == 0x061c or
+        cp == 0x2060 or cp == 0xad or (cp >= 0xe0000 and cp < 0xf0000);
 }
 
 /// Just past the CSI introducer: parameters, intermediates, one final byte.
