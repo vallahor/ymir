@@ -883,6 +883,28 @@ test "settings window: Models lists the session's models; picks and resets write
     try testing.expectEqual(.project, restored.scope);
 }
 
+// reference: src/gui/app_context_settings.odin:45 (the rows; their texts: src/i18n/i18n.odin:1953)
+test "settings context: Summarize at and Keep show the reference titles and notes" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{ .key = "context", .type = .object, .scopes = &.{.global} },
+    });
+    try s.settle();
+    try s.nav("context");
+    for ([_][]const u8{ "\"Context summary\"", "\"Summarize at\"", "\"Keep\"" }) |text| {
+        try testing.expect(s.shows(text));
+    }
+    try testing.expect(try s.shows_wrapped("Context size where the model writes one summary of " ++
+        "the older steps. The default is the model's window less 15% (at least 16K), as in " ++
+        "opencode, but at most 180K; a set value may go up to that window limit. Agents and " ++
+        "workers read it at their next request"));
+    try testing.expect(try s.shows_wrapped("Tokens of the newest steps that stay as they are " ++
+        "after a summary (opencode: 15K). Agents and workers read it at their next request"));
+}
+
 test "settings window: the rich block toggle changes only the client preference" {
     var screen: Screen = undefined;
     try screen.init();
