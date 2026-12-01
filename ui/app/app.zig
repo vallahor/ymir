@@ -4657,6 +4657,7 @@ pub const App = struct {
 
     fn terminal_shortcut(app: *App, ctx: *Context) void {
         if (!app.terminals.available or ctx.metrics.unit != .pixel) return;
+        if (app.shortcuts_blocked()) return;
         for (ctx.frame_events()) |*event| {
             if (event.handled or event.data != .key) continue;
             const key = event.data.key;
@@ -4965,7 +4966,7 @@ pub const App = struct {
                 else => continue,
             };
             if (key.code != .escape or key.action != .press) continue;
-            if (key.mods.eql(.{ .shift = true })) {
+            if (key.mods.eql(.{ .shift = true }) and !app.shortcuts_blocked()) {
                 ctx.handle(event, @src());
                 app.panel_max_toggle();
                 ctx.refresh(@src());
@@ -5006,6 +5007,7 @@ pub const App = struct {
         var show_sidebar = app.panels.shown(.left);
         // A hidden sidebar gives its keys to the composer.
         if (!show_sidebar and app.focus == .sidebar) app.focus = .composer;
+        const blocked = app.shortcuts_blocked();
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
             const key = switch (event.data) {
@@ -5019,12 +5021,12 @@ pub const App = struct {
                 app.folder_picker_requested = true;
                 return;
             }
-            if (SettingsWindow.shortcut(key)) {
+            if (!blocked and SettingsWindow.shortcut(key)) {
                 ctx.handle(event, @src());
                 app.toggle_settings_window(ctx);
                 return;
             }
-            if (key.action == .press and key.code == .codepoint and
+            if (!blocked and key.action == .press and key.code == .codepoint and
                 key.codepoint == 'w' and key.mods.is_command())
             {
                 if (app.close_key(ctx)) {
@@ -5032,7 +5034,7 @@ pub const App = struct {
                     return;
                 }
             }
-            if (key.action == .press and key.code == .codepoint) {
+            if (!blocked and key.action == .press and key.code == .codepoint) {
                 var mods = key.mods;
                 mods.shift = false;
                 if ((key.codepoint == 'e' or key.codepoint == 'E') and
@@ -5061,7 +5063,7 @@ pub const App = struct {
             {
                 var mods = key.mods;
                 mods.shift = false;
-                if (key.mods.shift and mods.is_command()) {
+                if (!blocked and key.mods.shift and mods.is_command()) {
                     ctx.handle(event, @src());
                     app.ask(.create);
                     app.focus = .composer;
@@ -5069,7 +5071,9 @@ pub const App = struct {
                 }
             }
             // Control itself, with or without Shift (src/gui/app_input.odin:240).
-            if (key.code == .tab and key.mods.ctrl and !key.mods.super and !key.mods.alt) {
+            if (!blocked and key.code == .tab and key.mods.ctrl and !key.mods.super and
+                !key.mods.alt)
+            {
                 ctx.handle(event, @src());
                 if (key.action == .press) {
                     app.center_tab_step(if (key.mods.shift) .previous else .next);
@@ -5101,7 +5105,9 @@ pub const App = struct {
                 }
             }
             if (key.code == .enter and ctx.tabs.visible and app.status.more.focused(ctx)) continue;
-            if (session_jump.binding(key)) |jump| {
+            if (blocked) {
+                if (session_jump.binding(key) != null) continue;
+            } else if (session_jump.binding(key)) |jump| {
                 ctx.handle(event, @src());
                 if (app.intent != .none) continue;
                 const index = jump.target(app) orelse continue;
@@ -5113,6 +5119,10 @@ pub const App = struct {
             // A worker accepts session jumps, not keys for Main's draft or timeline.
             if (app.active_worker_tab() != null and pane != .sidebar) continue;
             const key_command = command_of(key, pane) orelse continue;
+            if (blocked) switch (key_command) {
+                .toggle_sidebar, .toggle_right => continue,
+                else => {},
+            };
             ctx.handle(event, @src());
             switch (key_command) {
                 .toggle_sidebar => {
@@ -5143,6 +5153,13 @@ pub const App = struct {
                 },
             }
         }
+    }
+
+    /// The shortcuts that act on the session are off while the queue editor owns the keys
+    /// (src/gui/app_popups.odin:120, keys_blocked; the Queue_Edit row of POPUP_TAKES). The
+    /// modals turn them off where the frame routes their keys.
+    fn shortcuts_blocked(app: *const App) bool {
+        return app.composer.editing != .none;
     }
 
     const TabStep = enum { previous, next };
