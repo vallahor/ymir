@@ -1012,6 +1012,45 @@ test "link: quit_pause_workers calls workers/pause for running workers and settl
     try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_run\"") != null);
 }
 
+// reference: src/gui/app_worker_model.odin:177 (worker_resume), :218 (toast "%s: %s").
+// no reference test: git grep -n -E 'target_resume|worker_resume\(' a0301b53d -- 'src/gui/*_test.odin'
+test "link: worker_resume calls workers/resume and toasts Resume with the run" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-resume-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"workers/resume");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.pending_resume = try .from("yw_p");
+    app.intent = .worker_resume;
+
+    try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
+    try testing.expectEqual(null, app.pending_resume);
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const req = try reader.interface.takeDelimiterExclusive('\n');
+    try testing.expect(std.mem.find(u8, req, "\"method\":\"workers/resume\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_p\"") != null);
+    try testing.expectEqual(@as(u32, 1), app.toasts.count);
+    try testing.expectEqualStrings("Resume: yw_p", app.toasts.items()[0].text());
+}
+
 // no reference test: Zig GUI link cleanup_request dispatches x-ymir/workers/cleanup
 test "link: cleanup_request dispatches x-ymir/workers/cleanup plan and discard results" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
