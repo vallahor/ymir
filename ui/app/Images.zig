@@ -16,13 +16,54 @@ pub const empty: Images = .{};
 pub const COUNT_MAX = 8;
 /// Allow base64 expansion and leave room for the prompt and the JSON envelope.
 pub const PROMPT_BYTES_MAX = 2 * 1024 * 1024;
+/// Maximum file size probed on attach (reference: `src/attach/attach.odin:14`, 8 * 5 MiB).
+pub const READ_BYTES_MAX: u32 = 40 * 1024 * 1024;
 const STORAGE_BYTES_MAX = 64 * 1024 * 1024;
 pub const STORAGE_COUNT_MAX = 512;
 const PATH_BYTES_MAX = 4096;
 const SELECTOR = "\u{fe00}";
 const ID_BYTES = 3 * SELECTOR.len;
 pub const ImageId = enum(u16) { _ };
-const Entry = struct { start: u32, len: u32, mime: Mime };
+const Entry = struct { start: u32, len: u32, mime: Mime, hash: u64 = 0 };
+
+pub const Attachment = struct {
+    id: ImageId,
+    name_buf: [mention.LABEL_BYTES_MAX - ID_BYTES]u8 = undefined,
+    name_len: u8 = 0,
+
+    pub fn name(att: *const Attachment) []const u8 {
+        return att.name_buf[0..att.name_len];
+    }
+
+    pub fn init(id: ImageId, label: []const u8) Attachment {
+        var result: Attachment = .{ .id = id };
+        const kept = markdown.clip_utf8(label, result.name_buf.len);
+        @memcpy(result.name_buf[0..kept.len], kept);
+        result.name_len = @intCast(kept.len);
+        return result;
+    }
+};
+
+pub const AttachmentList = struct {
+    items: [COUNT_MAX]Attachment = undefined,
+    count: u8 = 0,
+
+    pub const empty: AttachmentList = .{};
+
+    pub fn slice(list: *const AttachmentList) []const Attachment {
+        return list.items[0..list.count];
+    }
+
+    pub fn append(list: *AttachmentList, item: Attachment) void {
+        if (list.count >= COUNT_MAX) return;
+        list.items[list.count] = item;
+        list.count += 1;
+    }
+
+    pub fn append_slice(list: *AttachmentList, extra: []const Attachment) void {
+        for (extra) |item| list.append(item);
+    }
+};
 
 comptime {
     assert(STORAGE_COUNT_MAX <= 1 << 12);
@@ -63,6 +104,7 @@ pub const Error = Allocator.Error || error{
     NotImage,
     TooLarge,
     TooMany,
+    TooMuch,
     StorageFull,
     NoRoom,
     Unreadable,
@@ -95,17 +137,21 @@ fn open_file(io: std.Io, path: [:0]const u8) error{Unreadable}!std.Io.File {
     return .{ .handle = fd, .flags = .{ .nonblocking = true } };
 }
 
-pub fn read_file(io: std.Io, gpa: Allocator, path: []const u8) Error![]u8 {
+pub fn open_regular_file(io: std.Io, path: []const u8) error{Unreadable}!std.Io.File {
     if (path.len == 0 or path.len > PATH_BYTES_MAX) return error.Unreadable;
     if (std.mem.findScalar(u8, path, 0) != null) return error.Unreadable;
     var terminated: [PATH_BYTES_MAX + 1]u8 = undefined;
     @memcpy(terminated[0..path.len], path);
     terminated[path.len] = 0;
-    const file = try open_file(io, terminated[0..path.len :0]);
+    return open_file(io, terminated[0..path.len :0]);
+}
+
+pub fn read_file(io: std.Io, gpa: Allocator, path: []const u8) Error![]u8 {
+    const file = try open_regular_file(io, path);
     defer file.close(io);
     const stat = file.stat(io) catch return error.Unreadable;
     if (stat.kind != .file or stat.size == 0) return error.Unreadable;
-    if (stat.size > PROMPT_BYTES_MAX) return error.TooLarge;
+    if (stat.size > READ_BYTES_MAX or stat.size > PROMPT_BYTES_MAX) return error.TooLarge;
     var buffer: [4096]u8 = undefined;
     var reader = file.reader(io, &buffer);
     return reader.interface.allocRemaining(gpa, .limited(PROMPT_BYTES_MAX + 1)) catch |err|
@@ -138,7 +184,8 @@ pub fn insert(
     const mime = Mime.sniff(chip.data) orelse return error.NotImage;
     const active = images.scan(chip.text) catch |err| return err;
     if (active.count == COUNT_MAX) return error.TooMany;
-    if (chip.data.len > PROMPT_BYTES_MAX - active.bytes) return error.TooLarge;
+    if (chip.data.len > READ_BYTES_MAX or chip.data.len > PROMPT_BYTES_MAX) return error.TooLarge;
+    if (chip.data.len > PROMPT_BYTES_MAX - active.bytes) return error.TooMuch;
     if (images.entries.len == STORAGE_COUNT_MAX or
         chip.data.len > STORAGE_BYTES_MAX - images.bytes.items.len) return error.StorageFull;
     var name_buffer: [mention.LABEL_BYTES_MAX - ID_BYTES]u8 = undefined;
@@ -569,11 +616,231 @@ pub fn content(images: *const Images, id: ImageId) []const u8 {
     return images.bytes.items[row.start..][0..row.len];
 }
 
+/// FNV-1a 64-bit hash of an attached image's bytes, computed once and cached on its entry.
+/// reference: src/gui/app_images.odin:361 (`img_mem_src`)
+pub fn content_hash(images: *Images, id: ImageId) u64 {
+    const index = @backingInt(id);
+    const hashes = images.entries.items(.hash);
+    if (hashes[index] == 0) {
+        hashes[index] = std.hash.Fnv1a_64.hash(images.content(id));
+    }
+    return hashes[index];
+}
+
+/// Gather unique images referenced by `text` in chip order.
+/// reference: src/gui/app_attach.odin:55 (`take_chips`)
+pub fn take_chips(images: *const Images, text: []const u8) ScanError!AttachmentList {
+    const scanned = try images.scan(text);
+    var list: AttachmentList = .empty;
+    for (0..scanned.count) |idx| {
+        list.append(.init(scanned.ids[idx], scanned.names[idx]));
+    }
+    return list;
+}
+
+/// Replace `[Image #k]` markers in `text` with atomic chip tokens for `list`.
+/// reference: src/gui/app_attach.odin:142 (`restore_steered`)
+pub fn restore_markers(
+    images: *const Images,
+    arena: Allocator,
+    text: []const u8,
+    list: *const AttachmentList,
+) Allocator.Error![]const u8 {
+    if (list.count == 0) return arena.dupe(u8, text);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(arena);
+    var copied: u32 = 0;
+    var from: u32 = 0;
+    for (0..text.len) |_| {
+        const marker = sent_marker(text, from) orelse break;
+        from = marker.end;
+        if (marker.number == 0 or marker.number > list.count) continue;
+        const att = &list.items[marker.number - 1];
+        if (@backingInt(att.id) >= images.entries.len) continue;
+        try out.appendSlice(arena, text[copied..marker.start]);
+        var chip_buf: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+        const token = chip_text(&chip_buf, .{
+            .lead = false,
+            .name = att.name(),
+            .id = att.id,
+        }) orelse continue;
+        // Strip the trailing space emitted by `chip_text` so surrounding spacing stays intact.
+        try out.appendSlice(arena, token[0 .. token.len - 1]);
+        copied = marker.end;
+    }
+    try out.appendSlice(arena, text[copied..]);
+    return out.toOwnedSlice(arena);
+}
+
+/// Parse a dropped or pasted local path (`file://` URI or absolute `/` path).
+/// reference: src/attach/attach.odin:142 (`file_path`)
+pub fn parse_file_path(buf: []u8, text: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (std.mem.startsWith(u8, trimmed, "file://")) {
+        var rest = trimmed["file://".len..];
+        if (std.mem.startsWith(u8, rest, "localhost/")) {
+            rest = rest["localhost".len..];
+        }
+        if (!std.mem.startsWith(u8, rest, "/")) return null;
+        var out_len: usize = 0;
+        var i: usize = 0;
+        while (i < rest.len) {
+            if (out_len >= buf.len) return null;
+            if (rest[i] == '%') {
+                if (i + 2 >= rest.len) return null;
+                const hi = hex_digit(rest[i + 1]) orelse return null;
+                const lo = hex_digit(rest[i + 2]) orelse return null;
+                const byte = (@as(u8, hi) << 4) | lo;
+                if (byte == 0 or byte == '\n') return null;
+                buf[out_len] = byte;
+                out_len += 1;
+                i += 3;
+            } else {
+                if (rest[i] == 0 or rest[i] == '\n') return null;
+                buf[out_len] = rest[i];
+                out_len += 1;
+                i += 1;
+            }
+        }
+        return buf[0..out_len];
+    }
+    if (!std.mem.startsWith(u8, trimmed, "/")) return null;
+    if (trimmed.len > buf.len) return null;
+    if (std.mem.findAny(u8, trimmed, "\n\x00") != null) return null;
+    @memcpy(buf[0..trimmed.len], trimmed);
+    return buf[0..trimmed.len];
+}
+
+fn hex_digit(byte: u8) ?u4 {
+    return switch (byte) {
+        '0'...'9' => @intCast(byte - '0'),
+        'a'...'f' => @intCast(byte - 'a' + 10),
+        'A'...'F' => @intCast(byte - 'A' + 10),
+        else => null,
+    };
+}
+
+/// Recognize an existing local path dropped or pasted as text.
+/// reference: src/gui/app_attach.odin:169 (`attach_drop_path`)
+pub fn drop_path(io: std.Io, buf: []u8, text: []const u8) ?[]const u8 {
+    const parsed = parse_file_path(buf, text) orelse return null;
+    if (std.mem.findAny(u8, parsed, "\n\x00") != null) return null;
+    _ = std.Io.Dir.cwd().statFile(io, parsed, .{}) catch return null;
+    return parsed;
+}
+
+/// Format an `@path ` mention relative to `root` when inside it, appending `/` for folders
+/// and quoting paths with whitespace, `:` or backticks.
+/// reference: src/attach/attach.odin:131 (`mention`)
+pub fn format_mention(buf: []u8, path: []const u8, root: []const u8, is_dir: bool) ?[]const u8 {
+    var rel = path;
+    if (root.len > 0 and std.mem.startsWith(u8, rel, root) and
+        rel.len > root.len and rel[root.len] == '/')
+    {
+        rel = rel[root.len + 1 ..];
+    }
+    rel = std.mem.trimEnd(u8, rel, "/");
+    if (rel.len == 0) return null;
+    const slash: []const u8 = if (is_dir) "/" else "";
+    if (needs_mention_quotes(rel)) {
+        return std.mem.print(buf, "@\"{s}{s}\" ", .{ rel, slash }) catch null;
+    }
+    return std.mem.print(buf, "@{s}{s} ", .{ rel, slash }) catch null;
+}
+
+fn needs_mention_quotes(path: []const u8) bool {
+    var idx: usize = 0;
+    while (idx < path.len) {
+        const len = std.unicode.utf8ByteSequenceLength(path[idx]) catch 1;
+        const end = @min(idx + len, path.len);
+        const cp = std.unicode.utf8Decode(path[idx..end]) catch path[idx];
+        if (cp == ':' or cp == '`' or cp == ' ' or cp == '\t' or cp == '\n' or
+            cp == '\r' or cp == 0x00A0 or cp == 0x2000 or cp == 0x3000)
+        {
+            return true;
+        }
+        idx = end;
+    }
+    return false;
+}
+
+/// Whole-entry check inside blank-line-joined withdrawn text (`\n\n` separator).
+/// reference: src/attach/attach.odin:186 (`has_entry`)
+pub fn has_entry(restored: []const u8, entry: []const u8) bool {
+    if (entry.len == 0) return false;
+    return find_entry(restored, entry) != null;
+}
+
+fn find_entry(restored: []const u8, entry: []const u8) ?usize {
+    if (entry.len == 0 or restored.len < entry.len) return null;
+    var pos: usize = 0;
+    while (pos <= restored.len - entry.len) {
+        const found = std.mem.findPos(u8, restored, pos, entry) orelse return null;
+        const at_start = found == 0 or
+            (found >= 2 and std.mem.eql(u8, restored[found - 2 .. found], "\n\n"));
+        const after = found + entry.len;
+        const at_end = after == restored.len or
+            (after + 2 <= restored.len and std.mem.eql(u8, restored[after .. after + 2], "\n\n"));
+        if (at_start and at_end) return found;
+        pos = found + 1;
+    }
+    return null;
+}
+
+/// Remove a whole entry from blank-line-joined `restored`.
+/// reference: src/attach/attach.odin:162 (`drop_entry`)
+pub fn drop_entry(
+    arena: Allocator,
+    restored: []const u8,
+    entry: []const u8,
+) Allocator.Error![]const u8 {
+    const at = find_entry(restored, entry) orelse return arena.dupe(u8, restored);
+    if (restored.len == entry.len) return "";
+    const after = at + entry.len;
+    if (at == 0) return arena.dupe(u8, restored[after + 2 ..]);
+    if (after == restored.len) return arena.dupe(u8, restored[0 .. at - 2]);
+    return arena.print("{s}{s}", .{ restored[0..at], restored[after + 2 ..] });
+}
+
+/// Replace a whole entry inside blank-line-joined `restored` with `with`.
+/// reference: src/attach/attach.odin:173 (`replace_entry`)
+pub fn replace_entry(
+    arena: Allocator,
+    restored: []const u8,
+    entry: []const u8,
+    with: []const u8,
+) Allocator.Error![]const u8 {
+    const at = find_entry(restored, entry) orelse return arena.dupe(u8, restored);
+    const after = at + entry.len;
+    return arena.print("{s}{s}{s}", .{ restored[0..at], with, restored[after..] });
+}
+
+/// Format an attachment error using the reference message wording.
+/// reference: src/gui/app_attach.odin:175 (`attach_error`), src/i18n/i18n.odin:1796-1799
+pub fn format_error(buf: []u8, err: Error, name: []const u8) []const u8 {
+    const label = if (name.len > 0) name else "image";
+    const limit_mib: u32 = PROMPT_BYTES_MAX >> 20;
+    return switch (err) {
+        error.TooLarge => std.mem.print(buf, "{s} is over {d} MiB", .{ label, limit_mib }) catch
+            describe(err),
+        error.TooMany => std.mem.print(buf, "at most {d} images per message", .{COUNT_MAX}) catch
+            describe(err),
+        error.TooMuch => std.mem.print(
+            buf,
+            "images of one message are over {d} MiB together",
+            .{limit_mib},
+        ) catch describe(err),
+        error.Unreadable => std.mem.print(buf, "cannot read {s}", .{label}) catch describe(err),
+        else => describe(err),
+    };
+}
+
 pub fn describe(err: Error) []const u8 {
     return switch (err) {
         error.NotImage => "The file is not a supported image",
         error.TooLarge => "Images in one prompt must fit in 2 MiB",
         error.TooMany => "A prompt can have at most 8 images",
+        error.TooMuch => "images of one message are over 2 MiB together",
         error.StorageFull => "The image history is full",
         error.NoRoom => "There is no room for the image chip",
         error.Unreadable => "Could not read the image",

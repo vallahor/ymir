@@ -84,17 +84,37 @@ pub const DrawResult = struct {
     focused: bool = false,
 };
 
-/// A big paste goes in as a chip and a space. A paste past the chips' limits goes in as text.
+/// A big paste goes in as a chip (or pasted-text file mention) and a space.
+/// A paste past the chips' limits goes in as text.
 const PasteChip = struct {
-    tokens: *mention_file.Tokens,
+    composer: *Composer,
     gpa: Allocator,
-    bytes: [mention_file.CHIP_BYTES_MAX + 1]u8 = undefined,
+    now_ms: u64 = 0,
+    bytes: [mention_file.INSERT_BYTES_MAX + 2]u8 = undefined,
     failed: ?Allocator.Error = null,
 
     fn hook(context: *anyopaque, pasted: []const u8) ?[]const u8 {
         const paste_chip: *PasteChip = @ptrCast(@alignCast(context));
         if (!mention_file.big_paste(pasted)) return null;
-        const added = paste_chip.tokens.add_paste(paste_chip.gpa, pasted) catch |err| {
+        if (paste_chip.composer.paste_dir_len > 0 and paste_chip.composer.image_io != null) {
+            const mention_path = paste_chip.composer.paste_to_file(
+                paste_chip.gpa,
+                pasted,
+                paste_chip.now_ms,
+            ) catch |err| {
+                paste_chip.failed = err;
+                return null;
+            };
+            if (mention_path) |path| {
+                defer paste_chip.gpa.free(path);
+                if (path.len + 1 <= paste_chip.bytes.len) {
+                    @memcpy(paste_chip.bytes[0..path.len], path);
+                    paste_chip.bytes[path.len] = ' ';
+                    return paste_chip.bytes[0 .. path.len + 1];
+                }
+            }
+        }
+        const added = paste_chip.composer.tokens.add_paste(paste_chip.gpa, pasted) catch |err| {
             paste_chip.failed = err;
             return null;
         };
@@ -123,6 +143,7 @@ const Drop = struct {
         const composer = drop.composer;
         const room = TEXT_BYTES_MAX - text.len;
         const out = drop.scratch[0..@min(drop.scratch.len, room)];
+        const label = if (source == .clipboard_image) "" else std.fs.path.basenameWindows(data);
         const value = switch (source) {
             .clipboard_image => composer.images.insert(drop.gpa, out, .{
                 .source = null,
@@ -137,22 +158,32 @@ const Drop = struct {
                     return mention_file.format_drop(out, data, text, caret);
                 }
                 const io = composer.image_io orelse return null;
-                const bytes = Images.read_file(io, drop.gpa, data) catch |err|
+                const bytes = Images.read_file(io, drop.gpa, data) catch |err| {
+                    if (err == error.NotImage) {
+                        return mention_file.format_drop(out, data, text, caret);
+                    }
                     break :selected err;
+                };
                 defer drop.gpa.free(bytes);
                 break :selected composer.images.insert(drop.gpa, out, .{
-                    .source = std.fs.path.basenameWindows(data),
+                    .source = label,
                     .data = bytes,
                     .text = text,
                     .caret = caret,
                     .ctx = drop.ctx,
                     .width = drop.width,
-                });
+                }) catch |err| {
+                    if (err == error.NotImage) {
+                        return mention_file.format_drop(out, data, text, caret);
+                    }
+                    break :selected err;
+                };
             },
         };
         // The token and its space stay on the caret's line.
         return value catch |err| {
-            composer.set_notice(.failure, "{s}", .{Images.describe(err)});
+            var err_buf: [NOTICE_BYTES_MAX]u8 = undefined;
+            composer.set_notice(.failure, "{s}", .{Images.format_error(&err_buf, err, label)});
             return null;
         };
     }
@@ -165,6 +196,13 @@ pub const Composer = struct {
     image_io: ?std.Io = null,
     attach_open: bool = false,
     pick_files: bool = false,
+    dialog_open: bool = false,
+    in_flight: Images.AttachmentList = .empty,
+    stash_images: Images.AttachmentList = .empty,
+    paste_dir_bytes: [std.fs.max_path_bytes]u8 = undefined,
+    paste_dir_len: u16 = 0,
+    project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
+    project_root_len: u16 = 0,
     /// Exclusion is not part of a saved draft.
     exclude: bool = false,
     exclude_id: ymui.Id = .none,
@@ -216,6 +254,198 @@ pub const Composer = struct {
         composer.tokens.deinit(gpa);
         composer.images.deinit(gpa);
         composer.* = undefined;
+    }
+
+    pub fn set_paste_dir(composer: *Composer, dir: []const u8) void {
+        if (dir.len > composer.paste_dir_bytes.len) return;
+        @memcpy(composer.paste_dir_bytes[0..dir.len], dir);
+        composer.paste_dir_len = @intCast(dir.len);
+    }
+
+    pub fn set_project_root(composer: *Composer, dir: []const u8) void {
+        if (dir.len > composer.project_root_bytes.len) return;
+        @memcpy(composer.project_root_bytes[0..dir.len], dir);
+        composer.project_root_len = @intCast(dir.len);
+    }
+
+    /// Move the in-flight attachments captured on send to the caller.
+    /// reference: src/gui/app_attach.odin:48 (`take_sent`)
+    pub fn take_sent(composer: *Composer) Images.AttachmentList {
+        const list = composer.in_flight;
+        composer.in_flight = .empty;
+        return list;
+    }
+
+    /// Gather image chips from the current composer text into `composer.in_flight`.
+    /// reference: src/gui/app_attach.odin:55 (`take_chips`)
+    pub fn take_chips(composer: *Composer) Images.AttachmentList {
+        return composer.take_chips_for(composer.text());
+    }
+
+    /// Gather image chips from `body` into `composer.in_flight`.
+    pub fn take_chips_for(composer: *Composer, body: []const u8) Images.AttachmentList {
+        composer.in_flight = composer.images.take_chips(body) catch .empty;
+        return composer.in_flight;
+    }
+
+    /// Stash attachments alongside a stashed draft so restoring the draft keeps its chips.
+    /// reference: src/gui/app_attach.odin:74 (`stash_add`)
+    pub fn stash_add(composer: *Composer, attachments: *const Images.AttachmentList) void {
+        composer.stash_images.append_slice(attachments.slice());
+    }
+
+    /// Insert `insert` at the current caret position as a single undo step.
+    pub fn insert_at_caret(
+        composer: *Composer,
+        gpa: Allocator,
+        insert: []const u8,
+        now_ms: u64,
+    ) Allocator.Error!bool {
+        if (insert.len == 0) return false;
+        if (composer.history_cursor != null) composer.history_cancel();
+        if (insert.len > TEXT_BYTES_MAX - composer.len) return false;
+        try composer.undo.reserve(gpa);
+        const caret = @min(composer.caret_to orelse composer.caret, composer.len);
+        composer.undo.record(.{
+            .text = composer.text(),
+            .caret = caret,
+            .anchor = caret,
+            .typed_prefix = composer.typed_prefix,
+        }, .step, true, now_ms);
+        const tail = composer.bytes[caret..composer.len];
+        @memmove(composer.bytes[caret + insert.len ..][0..tail.len], tail);
+        @memcpy(composer.bytes[caret..][0..insert.len], insert);
+        composer.len += @intCast(insert.len);
+        composer.caret = caret + @as(u32, @intCast(insert.len));
+        composer.caret_to = composer.caret;
+        composer.undo_kept = true;
+        return true;
+    }
+
+    /// Attach a batch of dropped or picked file paths: images become chips, other files
+    /// (or files with image extensions whose bytes fail sniffing) become `@path` mentions.
+    /// reference: src/gui/app_attach.odin:186 (`attach_paths`)
+    pub fn attach_paths(
+        composer: *Composer,
+        gpa: Allocator,
+        paths: []const []const u8,
+        now_ms: u64,
+    ) Allocator.Error!u32 {
+        var added: u32 = 0;
+        const root = composer.project_root_bytes[0..composer.project_root_len];
+        var scratch: [mention_file.INSERT_BYTES_MAX + 2]u8 = undefined;
+        var err_buf: [NOTICE_BYTES_MAX]u8 = undefined;
+        for (paths) |raw_path| {
+            const path = std.mem.trim(u8, raw_path, " \t\r\n");
+            if (path.len == 0) continue;
+            const label = std.fs.path.basenameWindows(path);
+            const caret = @min(composer.caret_to orelse composer.caret, composer.len);
+            const cur = composer.text();
+            const room = TEXT_BYTES_MAX - cur.len;
+            const out = scratch[0..@min(scratch.len, room)];
+            if (Images.path_is_image(path)) {
+                const io = composer.image_io orelse continue;
+                const bytes = Images.read_file(io, gpa, path) catch |err| {
+                    if (err == error.NotImage) {
+                        if (format_path_insert(out, path, root, cur, caret, false)) |m| {
+                            if (try composer.insert_at_caret(gpa, m, now_ms)) added += 1;
+                        }
+                    } else {
+                        composer.set_notice(.failure, "{s}", .{
+                            Images.format_error(&err_buf, err, label),
+                        });
+                    }
+                    continue;
+                };
+                defer gpa.free(bytes);
+                const chip = composer.images.insert(gpa, out, .{
+                    .source = label,
+                    .data = bytes,
+                    .text = cur,
+                    .caret = caret,
+                }) catch |err| {
+                    if (err == error.NotImage) {
+                        if (format_path_insert(out, path, root, cur, caret, false)) |m| {
+                            if (try composer.insert_at_caret(gpa, m, now_ms)) added += 1;
+                        }
+                    } else {
+                        composer.set_notice(.failure, "{s}", .{
+                            Images.format_error(&err_buf, err, label),
+                        });
+                    }
+                    continue;
+                };
+                if (try composer.insert_at_caret(gpa, chip, now_ms)) added += 1;
+            } else {
+                const mention_text = format_path_insert(out, path, root, cur, caret, false) orelse
+                    continue;
+                if (try composer.insert_at_caret(gpa, mention_text, now_ms)) added += 1;
+            }
+        }
+        return added;
+    }
+
+    /// Write a large text paste to `<paste_dir>/pastes/<ms>/pasted-text.txt` and return
+    /// an `@<path>` mention (or null if writing fails).
+    /// reference: src/gui/app_attach.odin:227 (`paste_to_file`)
+    pub fn paste_to_file(
+        composer: *Composer,
+        gpa: Allocator,
+        pasted: []const u8,
+        now_ms: u64,
+    ) Allocator.Error!?[]u8 {
+        if (composer.paste_dir_len == 0) return null;
+        const io = composer.image_io orelse return null;
+        const base = composer.paste_dir_bytes[0..composer.paste_dir_len];
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_path = std.mem.print(&dir_buf, "{s}/pastes/{d}", .{ base, now_ms }) catch
+            return null;
+        std.Io.Dir.cwd().createDirPath(io, dir_path) catch return null;
+        var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const file_path = std.mem.print(
+            &file_buf,
+            "{s}/pasted-text.txt",
+            .{dir_path},
+        ) catch return null;
+        var file = std.Io.Dir.cwd().createFile(io, file_path, .{ .truncate = true }) catch
+            return null;
+        defer file.close(io);
+        file.writeStreamingAll(io, pasted) catch return null;
+        var mention_buf: [mention_file.INSERT_BYTES_MAX + 2]u8 = undefined;
+        const formatted = Images.format_mention(&mention_buf, file_path, "", false) orelse
+            return null;
+        return try gpa.dupe(u8, std.mem.trimEnd(u8, formatted, " "));
+    }
+
+    fn format_path_insert(
+        out: []u8,
+        path: []const u8,
+        root: []const u8,
+        cur: []const u8,
+        caret: u32,
+        is_dir: bool,
+    ) ?[]const u8 {
+        var mention_buf: [mention_file.INSERT_BYTES_MAX]u8 = undefined;
+        const raw_token = Images.format_mention(&mention_buf, path, root, is_dir) orelse
+            return null;
+        const token = std.mem.trimEnd(u8, raw_token, " ");
+        const need_before = caret > 0 and !std.ascii.isWhitespace(cur[caret - 1]);
+        const need_after = caret == cur.len or !std.ascii.isWhitespace(cur[caret]);
+        const total = @as(usize, @intFromBool(need_before)) + token.len +
+            @as(usize, @intFromBool(need_after));
+        if (total > out.len) return null;
+        var pos: usize = 0;
+        if (need_before) {
+            out[pos] = ' ';
+            pos += 1;
+        }
+        @memcpy(out[pos..][0..token.len], token);
+        pos += token.len;
+        if (need_after) {
+            out[pos] = ' ';
+            pos += 1;
+        }
+        return out[0..pos];
     }
 
     pub fn text(composer: *const Composer) []const u8 {
@@ -988,7 +1218,11 @@ pub const Composer = struct {
             });
         }
         try composer.undo.reserve(gpa);
-        var paste_chip: PasteChip = .{ .tokens = &composer.tokens, .gpa = gpa };
+        var paste_chip: PasteChip = .{
+            .composer = composer,
+            .gpa = gpa,
+            .now_ms = ctx.now_ms,
+        };
         var buffer: TextBuffer = .{
             .bytes = &composer.bytes,
             .len = composer.len,

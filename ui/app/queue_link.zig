@@ -96,7 +96,13 @@ fn send(
         try take_raced_prompt(app, client, arena, session, pending, q, i, started.item);
         return;
     }
-    if (mode == .steer and started.queued) q.awaiting_steer = true;
+    if (mode == .steer and started.queued) {
+        q.awaiting_steer = true;
+        if (app.composer.images.has_chip(body)) {
+            _ = app.composer.take_chips_for(body);
+            try q.steer_accepted(app.gpa, input.text, body, app.composer.take_sent());
+        }
+    }
     q.remove(i, .local);
 }
 
@@ -153,7 +159,13 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
         const session = app.current().?;
         try take_raced_prompt(app, client, arena, session, &app.pending, q, last, started.item);
     } else {
-        if (mode == .steer and started.queued) q.awaiting_steer = true;
+        if (mode == .steer and started.queued) {
+            q.awaiting_steer = true;
+            if (app.composer.images.has_chip(body)) {
+                _ = app.composer.take_chips_for(body);
+                try q.steer_accepted(app.gpa, input.text, body, app.composer.take_sent());
+            }
+        }
         app.composer.sent(started.queued);
     }
 }
@@ -180,15 +192,21 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
             const i = q.find(a.key) orelse return;
             if (a.kind == .send) return;
             const body = q.text(i);
+            const held = try app.queues.get(app.gpa, session);
+            const raw_len = held.steered_raw_len(body) orelse body.len;
             // No fallible work between cancellation and keeping the withdrawn text.
             const dest = if (a.kind != .remove) blk: {
                 if (q.modes[i] != .steer) return;
-                if (a.kind == .edit) try prepare_edit(app, body);
-                const local = try app.queues.get(app.gpa, session);
-                try local.reserve_prompt(app.gpa, body);
-                break :blk local;
+                if (a.kind == .edit) {
+                    if (raw_len > composer.TEXT_BYTES_MAX) return error.DraftTooLarge;
+                    try app.composer.stash.ensureTotalCapacity(app.gpa, composer.TEXT_BYTES_MAX);
+                }
+                try held.reserve_prompt(app.gpa, if (raw_len > body.len)
+                    try arena.alloc(u8, raw_len)
+                else
+                    body);
+                break :blk held;
             } else null;
-            const held = try app.queues.get(app.gpa, session);
             try held.hold.begin(client.io, app.gpa, body.len);
             const reply = client.call(arena, .@"queue/cancel", .{
                 .session = session,
@@ -203,9 +221,14 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                 return err;
             };
             if (dest) |local| {
-                const key = local.push_pulled(body);
+                const restored = (local.take_steered_raw(
+                    arena,
+                    body,
+                    &app.composer.images,
+                ) catch null) orelse body;
+                const key = local.push_pulled(restored);
                 if (a.kind == .edit) {
-                    app.composer.begin_edit(.{ .steer = key }, body);
+                    app.composer.begin_edit(.{ .steer = key }, restored);
                     app.focus = .composer;
                 }
             }
@@ -298,6 +321,8 @@ pub fn clear(app: *App, client: *Client, arena: Allocator) Error!void {
         return err;
     };
     for (cleared.withdrawn) |row| append_recovered(q, row.text);
+    restore_steered_recovered(app, q);
+    q.steered_clear();
     app.pending.reset();
     app.pending.floor_seq = cleared.seq;
     recover_local(app, q);
@@ -310,6 +335,20 @@ pub fn exited(app: *App) Error!void {
     if (app.pending.count == 0 and (local == null or local.?.count == 0)) return;
     const q = try reserve_recovery(app, app.pending.bytes.items.len + 2 * queue.ROWS_MAX);
     for (0..app.pending.count) |i| append_recovered(q, app.pending.text(@intCast(i)));
+    restore_steered_recovered(app, q);
+    q.steered_clear();
     app.pending.reset();
     recover_local(app, q);
+}
+
+fn restore_steered_recovered(app: *App, q: *queue.Queue) void {
+    if (q.steered_count == 0 or q.recovered.items.len == 0) return;
+    const rewritten = q.restore_steered(
+        app.gpa,
+        &app.composer.images,
+        q.recovered.items,
+    ) catch return;
+    defer app.gpa.free(rewritten);
+    q.recovered.clearRetainingCapacity();
+    q.recovered.appendSlice(app.gpa, rewritten) catch return;
 }
