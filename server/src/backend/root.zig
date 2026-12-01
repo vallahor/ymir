@@ -9,6 +9,7 @@ pub const wire_stream_json = @import("wire_stream_json.zig");
 pub const wire_acp = @import("wire_acp.zig");
 pub const session = @import("session.zig");
 pub const fold = @import("fold.zig");
+pub const products = @import("products.zig");
 
 test {
     _ = descriptor;
@@ -19,4 +20,5 @@ test {
     _ = wire_acp;
     _ = session;
     _ = fold;
+    _ = products;
 }

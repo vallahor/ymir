@@ -64,6 +64,13 @@ const PART_ERR: Token = Child.TOKEN_SPAN + 1;
 const PART_STDIN_TIMER: Token = Child.TOKEN_SPAN + 2;
 const PART_STOP_TIMER: Token = Child.TOKEN_SPAN + 3;
 
+/// One file written into the session folder before the child starts.
+pub const SessionFile = struct {
+    /// Relative path inside the session folder (validated with `descriptor.valid_relative_file`).
+    path: []const u8,
+    content: []const u8,
+};
+
 /// Session folder owned by one child start (`<ymir_home>/backends/<id>/<session>`).
 pub const SessionFolder = struct {
     folder: []u8,
@@ -196,6 +203,30 @@ fn mkdir_private(path: []const u8) FolderError!void {
     if (c.mkdir(path_z, 0o700) != 0) return error.CreateFailed;
     // Apply exact 0700 mode regardless of process umask.
     if (c.chmod(path_z, 0o700) != 0) return error.CreateFailed;
+}
+
+/// Writes `files` inside `folder`, creating intermediate subdirectories and setting owner-only
+/// file permissions (0600). Rejects any path that does not stay strictly inside `folder`.
+pub fn write_session_files(
+    gpa: Allocator,
+    io: std.Io,
+    folder_path: []const u8,
+    files: []const SessionFile,
+) FolderError!void {
+    for (files) |entry| {
+        if (!descriptor.valid_relative_file(entry.path)) return error.InvalidPath;
+        const full = try std.fs.path.join(gpa, &.{ folder_path, entry.path });
+        defer gpa.free(full);
+        if (std.fs.path.dirname(full)) |parent| {
+            std.Io.Dir.cwd().createDirPath(io, parent) catch return error.CreateFailed;
+        }
+        var f = std.Io.Dir.cwd().createFile(io, full, .{
+            .truncate = true,
+            .permissions = .fromMode(0o600),
+        }) catch return error.CreateFailed;
+        defer f.close(io);
+        f.writeStreamingAll(io, entry.content) catch return error.CreateFailed;
+    }
 }
 
 /// Builds the child environment from `runner_env` by removing `TMPDIR`, `lifeline.OWNER_ENV`,
@@ -427,6 +458,7 @@ pub const Plan = struct {
     home: []const u8,
     runner_env: *const std.process.Environ.Map,
     extra_env_set: []const EnvSet = &.{},
+    files: []const SessionFile = &.{},
     guard: *const Guard,
     accepted: Capabilities = .empty,
     sandbox_enabled: bool = true,
@@ -551,6 +583,8 @@ pub fn start(
         self.session_folder.cleanup(io);
         self.session_folder.deinit(gpa);
     }
+
+    try write_session_files(gpa, io, self.session_folder.folder, plan.files);
 
     const pair = try fd_module.stream_pair();
     errdefer fd_module.close(pair[0]);
