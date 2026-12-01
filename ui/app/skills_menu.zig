@@ -30,6 +30,11 @@ const SEPARATOR_HEIGHT = 9;
 const WIDTH_MIN = 200;
 const WIDTH_MAX = 310;
 const SUB_WIDTH_MAX = 340;
+pub const SKILL_CARD_W: f32 = 280;
+pub const SKILL_DESC_MAX: f32 = 200;
+pub const SKILL_SUB_GRACE_MS: u64 = 400;
+pub const SKILL_TIP_GRACE_MS: u64 = 250;
+pub const SKILL_TIP_SWITCH_MS: u64 = 300;
 /// The rows of a list in view.
 pub const ROWS_SHOWN = 10;
 
@@ -60,6 +65,11 @@ pub const SkillsMenu = struct {
     removable: bool = false,
     card: ymui.Id = .none,
     sub_card: ymui.Id = .none,
+    detail_card: ymui.Id = .none,
+    sub_grace_deadline: u64 = 0,
+    tip_grace_deadline: u64 = 0,
+    tip_switch_deadline: u64 = 0,
+    tip_skill: ?u32 = null,
 
     /// Opens the popover with its first row lit.
     pub fn open(menu: *SkillsMenu) void {
@@ -660,4 +670,135 @@ test "skills menu: Enter on a loaded skill, End and Enter manage, Escape closes 
     try testing.expect(menu.shown);
     _ = menu.press(.escape, &palette);
     try testing.expect(!menu.shown);
+}
+
+/// Counts down a grace deadline while the caller's condition holds: returns true once elapsed
+/// and resets `deadline` to 0.
+/// reference: src/gui/app_queue.odin:708 (grace).
+pub fn grace(deadline: *u64, now_ms: u64, duration_ms: u64) bool {
+    if (deadline.* == 0) deadline.* = now_ms + duration_ms;
+    if (now_ms >= deadline.*) {
+        deadline.* = 0;
+        return true;
+    }
+    return false;
+}
+
+pub const SkillCardInfo = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    path: []const u8 = "",
+    home: []const u8 = "",
+    available: bool = true,
+    pending_removed: bool = false,
+};
+
+/// Computes the skill hover card rect beside `col`, avoiding `other` and clamping to viewport.
+/// reference: src/gui/app_queue.odin:832 (skill_card).
+pub fn skill_card_rect(
+    row: ymui.metrics.Rect,
+    col: ymui.metrics.Rect,
+    other: ?ymui.metrics.Rect,
+    viewport_w: f32,
+    top_limit: f32,
+    card_h: f32,
+    scale: f32,
+) ymui.metrics.Rect {
+    const w = SKILL_CARD_W * scale;
+    const gap = 4 * scale;
+    const edge = 8 * scale;
+    const pad = 12 * scale;
+    var left = col.x;
+    var right = col.x + col.width;
+    if (other) |o| {
+        if (o.width > 0) {
+            left = @min(left, o.x);
+            right = @max(right, o.x + o.width);
+        }
+    }
+    var x = col.x + col.width + gap;
+    const other_right = if (other) |o| o.width > 0 and o.x > col.x else false;
+    if (other_right or x + w > viewport_w - edge) x = left - w - gap;
+    if (x < edge) x = right + gap;
+    const max_y = @max(top_limit - gap - card_h, edge);
+    const y = std.math.clamp(row.y - pad, edge, max_y);
+    return .{ .x = x, .y = y, .width = w, .height = card_h };
+}
+
+/// Formats the contextual hint shown at the bottom of a skill card.
+/// reference: src/gui/app_queue.odin:841 (skill_card).
+pub fn skill_card_hint(buf: []u8, info: SkillCardInfo) []const u8 {
+    if (info.available and info.pending_removed) {
+        return "Removed: the model disregards it, but its text stays in the payload until the " ++
+            "next cache rewrite (cold cache, fold or model change), then it is dropped. " ++
+            "Inject now brings it back with a short note.";
+    }
+    if (!info.available) {
+        return "In the context of this session. Click to insert it in the prompt again.";
+    }
+    return std.mem.print(
+        buf,
+        "Click to insert /skill:{s} in the prompt. Inject puts it in the context now, with " ++
+            "nothing posted in the chat.",
+        .{info.name},
+    ) catch "Click to insert in the prompt.";
+}
+
+/// Renders a hovered skill's detail card beside its menu.
+/// reference: src/gui/app_queue.odin:832 (skill_card).
+pub fn draw_skill_card(
+    ctx: *Context,
+    info: SkillCardInfo,
+    box: ymui.metrics.Rect,
+) Error!ymui.Id {
+    const id = try popup_begin(ctx, "skill_card", box);
+    defer ymui.layer_end(ctx);
+    _ = try ymui.label(ctx, @src(), info.name, .{ .role = .bold, .color = .strong, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), "Skill", .{ .role = .small, .color = .muted, .wrap = .none });
+    const desc = std.mem.trim(u8, info.description, " \t\r\n");
+    _ = try ymui.label(ctx, @src(), if (desc.len > 0) desc else "No description.", .{
+        .role = .small,
+    });
+    if (info.path.len > 0) {
+        var path_buf: [256]u8 = undefined;
+        const short = @import("settings_about.zig").home_short(&path_buf, info.path, info.home);
+        _ = try ymui.label(ctx, @src(), short, .{ .role = .small, .color = .muted });
+    }
+    var hint_buf: [256]u8 = undefined;
+    _ = try ymui.label(ctx, @src(), skill_card_hint(&hint_buf, info), .{
+        .role = .small,
+        .color = .muted,
+    });
+    return id;
+}
+
+// reference: src/gui/app_queue.odin:708
+test "skills menu: grace deadline waits duration and resets on expiry" {
+    var deadline: u64 = 0;
+    try testing.expect(!grace(&deadline, 1000, SKILL_SUB_GRACE_MS));
+    try testing.expectEqual(@as(u64, 1400), deadline);
+    try testing.expect(!grace(&deadline, 1399, SKILL_SUB_GRACE_MS));
+    try testing.expect(grace(&deadline, 1400, SKILL_SUB_GRACE_MS));
+    try testing.expectEqual(@as(u64, 0), deadline);
+}
+
+// reference: src/gui/app_queue.odin:832
+test "skills menu: skill_card avoids other menu, clamps to viewport, and formats pending hint" {
+    const col: ymui.metrics.Rect = .{ .x = 500, .y = 200, .width = 240, .height = 200 };
+    const other: ymui.metrics.Rect = .{ .x = 744, .y = 220, .width = 220, .height = 180 };
+    const row: ymui.metrics.Rect = .{ .x = 504, .y = 240, .width = 232, .height = 28 };
+    const rect = skill_card_rect(row, col, other, 1200, 450, 160, 1.0);
+    // Since `other` is on the right of `col`, card opens to the left of `col`.
+    try testing.expect(rect.x + rect.width <= col.x);
+    try testing.expect(rect.y >= 8);
+
+    var hint_buf: [256]u8 = undefined;
+    const h_av = skill_card_hint(&hint_buf, .{ .name = "zig-lang", .available = true });
+    try testing.expect(std.mem.find(u8, h_av, "/skill:zig-lang") != null);
+    const h_pend = skill_card_hint(&hint_buf, .{
+        .name = "zig-lang",
+        .available = true,
+        .pending_removed = true,
+    });
+    try testing.expect(std.mem.find(u8, h_pend, "cache rewrite") != null);
 }

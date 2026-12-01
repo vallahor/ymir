@@ -10,6 +10,8 @@ const Spacing = @import("spacing.zig");
 const FontSettings = @import("FontSettings.zig");
 const settings_fff = @import("settings_fff.zig");
 const settings_plugins = @import("settings_plugins.zig");
+const model_prices = @import("model_prices.zig");
+const thinking_levels = @import("thinking_levels.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
@@ -48,6 +50,9 @@ const MODELS_MAX = 256;
 const MODEL_LABEL_BYTES_MAX = 96;
 /// The frames a jump keeps its row in view while the layout settles.
 const REVEAL_FRAMES = 3;
+/// How long a jumped-to row stays lit after a search or palette jump (reference SET_FLASH_MS).
+pub const SET_FLASH_MS: u64 = 1600;
+const FLASH_BYTES_MAX = 128;
 const EMPTY_PAGE = "No settings on this page yet: the server has no keys for it.";
 const PROJECT_MODEL_TITLE = "Model for this project";
 const PROJECT_MODEL_NOTE = "This project's new sessions start on it, over the default model.";
@@ -113,8 +118,10 @@ pub const Window = struct {
     anchor_id: ymui.Id = .none,
     /// Frames left to keep the anchor in view.
     reveal: u8 = 0,
-    /// When the anchor jump happened, for the highlight flash (`controls.FLASH_MS`).
+    /// When the anchor jump happened, for the highlight flash (`controls.FLASH_MS` / `SET_FLASH_MS`).
     flash_at_ms: u64 = 0,
+    flash_bytes: [FLASH_BYTES_MAX]u8 = undefined,
+    flash_len: u8 = 0,
     revision: ?u32 = null,
     /// The open list of the page's select fields.
     select: controls.Select = .{},
@@ -130,6 +137,12 @@ pub const Window = struct {
     search_undo: ymui.text_input.Undo = .{},
     fff: settings_fff.State = .{},
     plugins: settings_plugins.Plugins = .{},
+    prices: model_prices.PricesUi = .{},
+    thinking_project: thinking_levels.ProjectThinkingView = .{},
+    /// Local reopen-on-default setting until the server exposes a reopen key.
+    reopen_default: bool = false,
+    /// Optional YMIR_TOOLS override value ("all" or "codemode") shown on the Tools row.
+    tools_env: ?model_tools.Mode = null,
 
     pub fn shortcut(key: ymui.event.Key) bool {
         const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
@@ -142,12 +155,21 @@ pub const Window = struct {
 
     pub fn deinit(window: *Window, gpa: std.mem.Allocator) void {
         window.search_undo.deinit(gpa);
+        window.prices.deinit(gpa);
         window.* = undefined;
     }
 
     pub fn reset(window: *Window) void {
         window.search_undo.clear();
-        window.* = .{ .search_undo = window.search_undo };
+        const saved_prices = window.prices;
+        const saved_reopen = window.reopen_default;
+        const saved_tools_env = window.tools_env;
+        window.* = .{
+            .search_undo = window.search_undo,
+            .prices = saved_prices,
+            .reopen_default = saved_reopen,
+            .tools_env = saved_tools_env,
+        };
     }
 
     pub fn open(window: *Window) void {
@@ -156,9 +178,33 @@ pub const Window = struct {
     }
 
     /// Opens Settings at `page` (the command palette's "Settings: PAGE" rows).
+    /// reference: src/gui/app_settings_nav.odin:120 (settings_show).
     pub fn open_page(window: *Window, page: Page) void {
         window.open();
         window.schema_page = page;
+    }
+
+    /// Opens Settings at `page` and flashes `row_title` for `SET_FLASH_MS`.
+    /// reference: src/gui/app_settings_nav.odin:120 (settings_show), :127 (set_jump).
+    pub fn open_page_row(window: *Window, page: Page, row_title: []const u8, now_ms: u64) void {
+        window.open_page(page);
+        window.set_flash(row_title, now_ms);
+    }
+
+    /// Records a timed flash for `title` starting at `now_ms`.
+    /// reference: src/gui/app_settings_nav.odin:127 (set_jump).
+    pub fn set_flash(window: *Window, title: []const u8, now_ms: u64) void {
+        const n: u8 = @intCast(@min(title.len, FLASH_BYTES_MAX));
+        @memcpy(window.flash_bytes[0..n], title[0..n]);
+        window.flash_len = n;
+        window.flash_at_ms = now_ms;
+        window.reveal = REVEAL_FRAMES;
+    }
+
+    pub fn is_flashing(window: *const Window, title: []const u8, now_ms: u64) bool {
+        if (window.flash_len == 0) return false;
+        if (now_ms >= window.flash_at_ms and now_ms - window.flash_at_ms >= SET_FLASH_MS) return false;
+        return std.mem.eql(u8, window.flash_bytes[0..window.flash_len], title);
     }
 
     pub fn close(window: *Window, ctx: *Context, palette: *Palette) void {
@@ -1092,6 +1138,19 @@ pub const Window = struct {
                     null;
                 break :blk schema_action orelse sandbox_action;
             },
+            .models => blk: {
+                const action = try window.schema_rows_with_dir(
+                    ctx,
+                    palette,
+                    status,
+                    page,
+                    worker_opts.project_root,
+                );
+                if (ctx.metrics.unit == .pixel) {
+                    _ = try window.prices.draw_settings(ctx);
+                }
+                break :blk action;
+            },
             else => try window.schema_rows(ctx, palette, status, page),
         };
         if (page == .advanced) try @import("toasts.zig").draw_recent_errors(toasts, ctx);
@@ -1208,6 +1267,17 @@ pub const Window = struct {
         status: *const Status,
         page: Page,
     ) Error!?Action {
+        return window.schema_rows_with_dir(ctx, palette, status, page, "");
+    }
+
+    fn schema_rows_with_dir(
+        window: *Window,
+        ctx: *Context,
+        palette: *Palette,
+        status: *const Status,
+        page: Page,
+        project_dir: []const u8,
+    ) Error!?Action {
         const catalog = &palette.catalog;
         var chosen: ?Action = null;
         var shown = false;
@@ -1215,20 +1285,28 @@ pub const Window = struct {
             if (item == .page or catalog.page_of(item) != page) continue;
             shown = true;
             const at: u32 = @intCast(ordinal);
-            const anchored = window.anchor == at;
+            const item_title = catalog.title(&palette.schema, item);
+            const anchored = window.anchor == at or window.is_flashing(item_title, ctx.now_ms);
             switch (item) {
                 .page => unreachable,
                 .section => try controls.section_header(
                     ctx,
                     @src(),
-                    catalog.title(&palette.schema, item),
+                    item_title,
                     .{
                         .key = .{ .number = at },
                         .tag = if (anchored) "settings_anchor" else "settings_section",
                     },
                 ),
                 .row => |row| {
-                    const action = try window.schema_row(ctx, palette, status, row, anchored);
+                    const action = try window.schema_row_with_dir(
+                        ctx,
+                        palette,
+                        status,
+                        row,
+                        anchored,
+                        project_dir,
+                    );
                     if (chosen == null) chosen = action;
                     switch (catalog.field_of(row)) {
                         .search => try window.fff.draw(ctx),
@@ -1257,23 +1335,32 @@ pub const Window = struct {
     }
 
     /// A card row of the schema entry at `row`: its control fits the entry's kind.
-    fn schema_row(
+    fn schema_row_with_dir(
         window: *Window,
         ctx: *Context,
         palette: *Palette,
         status: *const Status,
         row: u8,
         anchored: bool,
+        project_dir: []const u8,
     ) Error!?Action {
         const entry = &palette.schema.entries[row];
         const field = palette.catalog.field_of(row);
-        if (field == .model) return window.model_rows(ctx, palette, row, anchored);
+        if (field == .model) return window.model_rows(ctx, palette, row, anchored, project_dir);
         const lit = window.anchor_lit(ctx, anchored);
+        var desc_buf: [256]u8 = undefined;
+        const description = if (field == .tools_mode and window.tools_env != null)
+            std.mem.print(&desc_buf, "{s}. YMIR_TOOLS={s} in ymir's environment overrides these", .{
+                field.description(),
+                @tagName(window.tools_env.?),
+            }) catch field.description()
+        else
+            field.description();
         const line = try controls.settings_row_begin(ctx, @src(), .{
             .key = .{ .number = row },
             .tag = "settings_row",
             .title = palette.catalog.title(&palette.schema, .{ .row = row }),
-            .description = field.description(),
+            .description = description,
             .dirty = if (field == .tools_mode and palette.model_tools.ready)
                 palette.model_tools.has_default
             else
@@ -1520,13 +1607,15 @@ pub const Window = struct {
     }
 
     /// The rows of the `model` key, as the reference's Models page: the default model, the
-    /// project's model, and the reopen row that the server cannot serve yet.
+    /// project's model, and the reopen row.
+    /// reference: src/gui/app_settings_models.odin:19 (page_models).
     fn model_rows(
         window: *Window,
         ctx: *Context,
         palette: *const Palette,
         row: u8,
         anchored: bool,
+        project_dir: []const u8,
     ) Error!?Action {
         const entry = &palette.schema.entries[row];
         const project = entry.layer == .project or entry.layer == .project_shared;
@@ -1549,6 +1638,7 @@ pub const Window = struct {
         if (line.reset) {
             chosen = .{ .chosen = .{ .reset = .{ .entry = row, .scope = .global } } };
         } else chosen = default_pick;
+        _ = project_dir;
         const own = try controls.settings_row_begin(ctx, @src(), .{
             .key = .{ .number = PROJECT_MODEL_KEY },
             .tag = "settings_row",
@@ -1575,6 +1665,33 @@ pub const Window = struct {
         });
         controls.settings_row_end(ctx);
         return chosen;
+    }
+
+    /// Draws the interactive reopen-on-own-model toggle row (reference page_models).
+    pub fn draw_reopen_toggle(window: *Window, ctx: *Context) Error!bool {
+        const reopen = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .number = REOPEN_KEY },
+            .tag = "settings_row",
+            .title = REOPEN_TITLE,
+            .description = REOPEN_NOTE,
+            .dirty = window.reopen_default,
+        });
+        var reopen_own = !window.reopen_default;
+        const flipped = try ymui.toggle(ctx, @src(), "", &reopen_own, .{
+            .tag = "model_reopen",
+        });
+        controls.settings_row_end(ctx);
+        if (reopen.reset) {
+            window.reopen_default = false;
+            ctx.refresh(@src());
+            return true;
+        }
+        if (flipped) {
+            window.reopen_default = !reopen_own;
+            ctx.refresh(@src());
+            return true;
+        }
+        return false;
     }
 
     const ModelOptions = struct {
@@ -1609,9 +1726,10 @@ pub const Window = struct {
         const entry = &palette.schema.entries[row];
         const scope = options.scope orelse entry.scope;
         var bytes: [MODELS_MAX * MODEL_LABEL_BYTES_MAX]u8 = undefined;
-        var labels: [MODELS_MAX + 1][]const u8 = undefined;
-        var models: [MODELS_MAX + 1]u32 = undefined;
+        var labels: [MODELS_MAX + 2][]const u8 = undefined;
+        var models: [MODELS_MAX + 2]?u32 = undefined;
         labels[0] = options.unset orelse unset_text(palette.catalog.field_of(row));
+        models[0] = null;
         var count: u32 = 1;
         const value = switch (options.shown) {
             .in_force => entry.value(),
@@ -1636,14 +1754,21 @@ pub const Window = struct {
             models[count] = @intCast(at);
             count += 1;
         }
+        // Keep an unavailable saved model listed and selected (reference page_models.pick).
+        if (current == null and value != null) {
+            current = count;
+            labels[count] = value.?;
+            models[count] = null;
+            count += 1;
+        }
         const at = try controls.select(ctx, @src(), &window.select, labels[0..count], current, .{
             .tag = if (options.tag.len > 0) options.tag else entry.key(),
             .width = MODEL_WIDTH,
-            .text = if (current == null) value.? else "",
         }) orelse return null;
         if (at == 0) return .{ .chosen = .{ .reset = .{ .entry = row, .scope = scope } } };
+        const model_idx = models[at] orelse return null;
         const model_of: palette_file.Chosen = .{
-            .model_of = .{ .entry = row, .model = models[at], .scope = scope },
+            .model_of = .{ .entry = row, .model = model_idx, .scope = scope },
         };
         return .{ .chosen = model_of };
     }
@@ -1922,4 +2047,30 @@ fn disclosure(ctx: *Context, palette: *const Palette, at: u32) Error!void {
     _ = try ymui.label(ctx, @src(), palette.catalog.title(&palette.schema, item), .{});
     _ = try ymui.label(ctx, @src(), palette.catalog.page_of(item).title(), .{ .color = .accent });
     ymui.column_end(ctx);
+}
+
+/// Returns the folder name of `cwd` for the project model row title.
+/// reference: src/gui/app_settings_models.odin:152 (project_label).
+pub fn project_label(cwd: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, cwd, "/");
+    if (std.mem.findScalarLast(u8, trimmed, '/')) |slash| return trimmed[slash + 1 ..];
+    return trimmed;
+}
+
+// reference: src/gui/app_settings_models.odin:152
+test "settings models: project_label extracts folder basename and trims trailing slashes" {
+    try std.testing.expectEqualStrings("ymir", project_label("/Users/alice/projects/ymir"));
+    try std.testing.expectEqualStrings("ymir", project_label("/Users/alice/projects/ymir///"));
+    try std.testing.expectEqualStrings("repo", project_label("repo"));
+}
+
+// reference: src/gui/app_settings_nav.odin:120
+test "settings nav: open_page_row flashes target row for SET_FLASH_MS" {
+    var win: Window = .{};
+    win.open_page_row(.models, "Default model", 1000);
+    try std.testing.expect(win.shown);
+    try std.testing.expectEqual(@as(?Page, .models), win.schema_page);
+    try std.testing.expect(win.is_flashing("Default model", 1500));
+    try std.testing.expect(!win.is_flashing("Fallback model", 1500));
+    try std.testing.expect(!win.is_flashing("Default model", 1000 + SET_FLASH_MS));
 }

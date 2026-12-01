@@ -34,6 +34,16 @@ const ACTIVE = "active";
 const INACTIVE = "not active";
 const UNTRUSTED = "not trusted";
 const DISABLED = "disabled";
+const SANDBOX_LABEL = "Sandbox";
+const SANDBOX_OFF_TAG = "sandbox off";
+const SANDBOX_OFF_CONFIRM = "Turn sandbox off";
+const SANDBOX_OFF_WARN =
+    "Turn the sandbox off for {s}? Its io and os calls will run with your rights: it can " ++
+    "write any file you can, read hidden files and secrets, and run processes outside the " ++
+    "plugin sandbox. ymir's own state stays hidden: where an OS sandbox exists, its processes " ++
+    "run in one that keeps it hidden and blocks moving the project root, .ymir and the folders " ++
+    "above them. There setuid programs fail (macOS; Linux bwrap: expected, no_new_privs), and " ++
+    "on macOS so do tools that make their own sandbox. The other plugins stay sandboxed.";
 // No reference text: the reference page has no install or trust control.
 const INSTALL_TITLE = "Install a plugin";
 const INSTALL_NOTE = "Install copies a plugin folder into ymir's plugin folder. " ++
@@ -77,6 +87,8 @@ const Item = struct {
     trusted: bool = false,
     enabled: bool = false,
     active: bool = false,
+    /// Per-plugin sandbox override tracked in the UI (reference page_plugins).
+    sandbox_off: bool = false,
 
     fn id(item: *const Item) []const u8 {
         return item.id_bytes[0..item.id_len];
@@ -119,6 +131,21 @@ pub const Plugins = struct {
     /// The folder field's id from the last frame: while it has the focus, Settings leaves its
     /// keys to it ("/" does not go to the search field).
     field: ymui.Id = .none,
+    /// Plugin id currently awaiting confirmation to disable its sandbox.
+    confirm_bytes: [ID_BYTES_MAX]u8 = undefined,
+    confirm_len: u8 = 0,
+
+    pub fn confirming_id(plugins: *const Plugins) []const u8 {
+        return plugins.confirm_bytes[0..plugins.confirm_len];
+    }
+
+    pub fn set_confirm(plugins: *Plugins, plugin_id: []const u8) void {
+        plugins.confirm_len = copy(&plugins.confirm_bytes, plugin_id);
+    }
+
+    pub fn clear_confirm(plugins: *Plugins) void {
+        plugins.confirm_len = 0;
+    }
 
     /// The call the page asked for, once.
     pub fn take_wanted(plugins: *Plugins) ?Call {
@@ -217,7 +244,10 @@ pub fn draw(ctx: *ymui.Context, plugins: *Plugins) Error!void {
     var call: ?Call = null;
     for (plugins.items[0..plugins.count], 0..) |*item, index| {
         const at: u8 = @intCast(index);
-        if (try plugin_row(ctx, item, at, plugins.asked)) |wanted| call = wanted;
+        if (try plugin_row(ctx, plugins, item, at, plugins.asked)) |wanted| call = wanted;
+        if (plugins.confirm_len > 0 and std.mem.eql(u8, plugins.confirming_id(), item.id())) {
+            try sandbox_confirm_rows(ctx, plugins, item, at);
+        }
     }
     if (try install_row(ctx, plugins)) call = .install;
     if (plugins.message_len > 0) {
@@ -231,8 +261,15 @@ pub fn draw(ctx: *ymui.Context, plugins: *Plugins) Error!void {
     ctx.refresh(@src());
 }
 
-/// A plugin's row: its id, its description, then Trust (not trusted) or its switch.
-fn plugin_row(ctx: *ymui.Context, item: *const Item, index: u8, busy: bool) Error!?Call {
+/// A plugin's row: its id, its description, sandbox indicator/switch, then Trust or enable switch.
+/// reference: src/gui/app_settings_plugins.odin:11 (page_plugins).
+fn plugin_row(
+    ctx: *ymui.Context,
+    plugins: *Plugins,
+    item: *Item,
+    index: u8,
+    busy: bool,
+) Error!?Call {
     var buffer: [DESCRIPTION_BYTES_MAX]u8 = undefined;
     _ = try controls.settings_row_begin(ctx, @src(), .{
         .key = .{ .number = index },
@@ -240,6 +277,30 @@ fn plugin_row(ctx: *ymui.Context, item: *const Item, index: u8, busy: bool) Erro
         .description = item.description(&buffer),
     });
     defer controls.settings_row_end(ctx);
+    if (item.sandbox_off) {
+        _ = try ymui.label(ctx, @src(), SANDBOX_OFF_TAG, .{
+            .key = .{ .number = index },
+            .tag = "plugin_sandbox_warn",
+            .role = .small,
+            .color = .warning,
+            .wrap = .none,
+        });
+    }
+    var sandbox_on = !item.sandbox_off;
+    const sb_flipped = try ymui.toggle(ctx, @src(), SANDBOX_LABEL, &sandbox_on, .{
+        .key = .{ .number = index },
+        .tag = "plugin_sandbox",
+        .disabled = busy,
+    });
+    if (sb_flipped) {
+        if (item.sandbox_off) {
+            item.sandbox_off = false;
+            plugins.clear_confirm();
+        } else {
+            plugins.set_confirm(item.id());
+        }
+        ctx.refresh(@src());
+    }
     if (!item.trusted) {
         const trust = try ymui.button(ctx, @src(), "Trust", .{
             .key = .{ .number = index },
@@ -256,6 +317,41 @@ fn plugin_row(ctx: *ymui.Context, item: *const Item, index: u8, busy: bool) Erro
     });
     if (!flipped) return null;
     return if (on) .{ .enable = index } else .{ .disable = index };
+}
+
+fn sandbox_confirm_rows(
+    ctx: *ymui.Context,
+    plugins: *Plugins,
+    item: *Item,
+    index: u8,
+) Error!void {
+    var warn_buf: [SANDBOX_OFF_WARN.len + ID_BYTES_MAX]u8 = undefined;
+    const warn = std.mem.print(&warn_buf, SANDBOX_OFF_WARN, .{item.id()}) catch SANDBOX_OFF_WARN;
+    _ = try ymui.label(ctx, @src(), warn, .{
+        .key = .{ .number = index },
+        .tag = "plugin_sandbox_confirm_warn",
+        .color = .warning,
+    });
+    _ = try controls.settings_row_begin(ctx, @src(), .{
+        .key = .{ .number = 0x200 + @as(u32, index) },
+        .title = "",
+    });
+    defer controls.settings_row_end(ctx);
+    if (try ymui.button(ctx, @src(), SANDBOX_OFF_CONFIRM, .{
+        .key = .{ .number = index },
+        .tag = "plugin_sandbox_off",
+    })) {
+        item.sandbox_off = true;
+        plugins.clear_confirm();
+        ctx.refresh(@src());
+    }
+    if (try ymui.button(ctx, @src(), "Cancel", .{
+        .key = .{ .number = index },
+        .tag = "plugin_sandbox_keep",
+    })) {
+        plugins.clear_confirm();
+        ctx.refresh(@src());
+    }
 }
 
 /// The folder field with "Choose…" and "Install". True on Install or Enter with a folder.
@@ -357,4 +453,52 @@ test "settings plugins: a chosen folder installs; the reply clears it; a refusal
         plugins.message(),
     );
     try testing.expectEqual(1, plugins.count);
+}
+
+// reference: src/gui/app_settings_plugins.odin:11
+test "settings plugins: disabling sandbox asks confirmation before toggling off" {
+    const gpa = testing.allocator;
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 900, .height = 600 }, 1));
+    defer t.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+
+    var plugins: Plugins = .{};
+    const listed = [_]wire.PluginInfo{
+        .{
+            .id = "my-plugin",
+            .version = "1.0",
+            .runtime = .lua,
+            .roles = .server,
+            .trusted = true,
+            .enabled = true,
+            .active = true,
+        },
+    };
+    plugins.fill(.{ .value = .{ .plugins = &listed } }, .list);
+
+    const Harness = struct {
+        plugins: *Plugins,
+        pub fn run(h: *@This(), c: *ymui.Context) Error!void {
+            try draw(c, h.plugins);
+        }
+    };
+    var h: Harness = .{ .plugins = &plugins };
+    _ = try t.settle(ctx, &h);
+    try testing.expect(!plugins.items[0].sandbox_off);
+    try testing.expectEqualStrings("", plugins.confirming_id());
+
+    // Clicking the Sandbox toggle requests confirmation instead of disabling immediately.
+    try t.click_tag(ctx, "plugin_sandbox");
+    _ = try t.settle(ctx, &h);
+    try testing.expect(!plugins.items[0].sandbox_off);
+    try testing.expectEqualStrings("my-plugin", plugins.confirming_id());
+    try testing.expect(std.mem.find(u8, t.recorded(), SANDBOX_OFF_CONFIRM) != null);
+
+    // Confirming disables the sandbox and shows the "sandbox off" warning tag.
+    try t.click_tag(ctx, "plugin_sandbox_off");
+    _ = try t.settle(ctx, &h);
+    try testing.expect(plugins.items[0].sandbox_off);
+    try testing.expectEqualStrings("", plugins.confirming_id());
+    try testing.expect(std.mem.find(u8, t.recorded(), SANDBOX_OFF_TAG) != null);
 }

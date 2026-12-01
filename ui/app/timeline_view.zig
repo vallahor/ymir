@@ -4807,9 +4807,9 @@ fn code_role(role: wire.HighlightRole) CodeRole {
 const COMPACTED_ROW = "Context compacted";
 const REDUCTION_TIP = "Estimates describe active context. The session file keeps every message.";
 /// The code points of a custom row's first line that are shown.
-/// reference: src/gui/app_extra_rows.odin:43 (HEAD_RUNES)
-const HEAD_RUNES = 200;
-const HEAD_BYTES_MAX = HEAD_RUNES * 4;
+/// reference: src/gui/app_extra_rows.odin:43
+const HEAD_CODEPOINTS = 200;
+const HEAD_BYTES_MAX = HEAD_CODEPOINTS * 4;
 
 /// A compaction or custom row: a dim label (the text color under the pointer), then a custom
 /// row's head in faint text; a compaction has the reduction tip. The wire has no token counts
@@ -4831,20 +4831,20 @@ fn draw_extra(ctx: *Context, row: RowView) Error!void {
     if (compaction) try ymui.tooltip(ctx, id, REDUCTION_TIP, .above);
 }
 
-/// The first nonempty line of a custom row, cut to `HEAD_RUNES` code points, with no `**`.
+/// The first nonempty line of a custom row, cut to `HEAD_CODEPOINTS` code points, with no `**`.
 /// reference: src/gui/app_extra_rows.odin:46-56 (custom_head)
 fn custom_head(text: []const u8, buffer: *[HEAD_BYTES_MAX]u8) []const u8 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r\x0b\x0c");
         if (trimmed.len == 0) continue;
-        var runes: u32 = 0;
+        var codepoints: u32 = 0;
         var end: usize = 0;
         for (trimmed, 0..) |byte, index| {
             if (index == HEAD_BYTES_MAX) break;
             if (byte & 0xC0 != 0x80) {
-                if (runes == HEAD_RUNES) break;
-                runes += 1;
+                if (codepoints == HEAD_CODEPOINTS) break;
+                codepoints += 1;
             }
             end = index + 1;
         }
