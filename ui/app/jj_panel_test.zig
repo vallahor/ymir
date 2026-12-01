@@ -194,7 +194,7 @@ test "jj_panel: operations tab renders Undo last operation and Restore to here" 
     try testing.expectEqualStrings("op_prev_222", act.restore);
 }
 
-// reference: src/i18n/i18n.odin:gp_jj_no_git
+// reference: src/i18n/i18n.odin:1279
 test "jj_panel: bare jj without git shows colocate guidance" {
     var panel = git_panel.Panel.init(gpa);
     defer panel.deinit();

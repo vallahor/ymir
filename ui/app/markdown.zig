@@ -969,11 +969,10 @@ pub const CodeButtons = struct {
 /// Computes which hover buttons a fenced code block shows (`<Text_Wrap>`, `<Play>`, `<Copy>`).
 /// reference: src/gui/app_markdown.odin:1058-1096
 pub fn code_buttons(lang: []const u8, hovered: bool, copied: bool) CodeButtons {
-    const visible = hovered or copied;
     return .{
-        .show_wrap = visible,
-        .show_run = visible and is_shell_lang(lang),
-        .show_copy = visible,
+        .show_wrap = hovered,
+        .show_run = hovered and is_shell_lang(lang),
+        .show_copy = hovered or copied,
     };
 }
 

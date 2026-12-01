@@ -17,7 +17,7 @@ text 67,55 14x14 role=ui color=muted "◉" icon=eye
 text 101,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 135,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 104x670
-rectangle 10,84 104x126 color=hover radius=card
+rectangle 10,84 104x142 color=hover radius=card
 text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
 scissor_start 50,92 26x16
 text 50,92 64x16 role=bold color=strong "Sessions"
@@ -27,15 +27,15 @@ text 33,124 14x14 role=ui color=accent "△" icon=pyramid
 scissor_start 58,131 0x0
 scissor_end 0,0 0x0
 text 68,124 49x14 role=small color=accent "running"
-rectangle 14,146 96x30 color=selection radius=round tag=session_1
-text 33,154 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 58,161 6x0
+rectangle 14,146 96x46 color=selection radius=round tag=session_1
+text 33,162 14x14 role=ui color=danger "△" icon=pyramid
+scissor_start 58,169 6x0
 scissor_end 0,0 0x0
-text 74,154 28x14 role=small color=faint "idle"
-text 33,184 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,191 0x0
+text 74,162 28x14 role=small color=danger "idle"
+text 33,200 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,207 0x0
 scissor_end 0,0 0x0
-text 68,184 77x14 role=small color=warning "interrupted"
+text 68,200 77x14 role=small color=warning "interrupted"
 scissor_end 0,0 0x0
 text 19,769 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
@@ -61,13 +61,12 @@ text 152,227.25 8x16 role=ui color=muted "•"
 text 172,224.5 536x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines under"
 text 172,246 64x16 role=ui color=text "its text"
 text 148,277.5 560x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane"
-scissor_start 148,309 586x79
-rectangle 148,309 586x79 color=code radius=card tag=markdown_fence
-text 162,337 536x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do,"
-text 162,356.5 128x16 role=mono color=text "not, fit, here);"
+scissor_start 148,309 586x59.5
+rectangle 148,309 586x59.5 color=code radius=card tag=markdown_fence
+text 162,337 552x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, n"
 scissor_end 0,0 0x0
-text 148,388 568x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the"
-text 148,409.5 40x16 role=ui color=danger "reply"
+text 148,368.5 568x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the"
+text 148,390 40x16 role=ui color=danger "reply"
 scissor_end 0,0 0x0
 composer_hill 425,672 32x18
 text 434,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots

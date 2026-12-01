@@ -648,6 +648,44 @@ pub const Composer = struct {
         return true;
     }
 
+    /// Attach a timeline blockquote citation chip at the end of the composer draft.
+    /// reference: src/gui/app_select.odin:554-565 (cite_selection)
+    pub fn append_cite(
+        composer: *Composer,
+        gpa: Allocator,
+        body: []const u8,
+        now_ms: u64,
+    ) Allocator.Error!bool {
+        const draft = if (composer.history_cursor == null)
+            composer.text()
+        else
+            composer.draft.items;
+        const separator = draft.len > 0 and !std.ascii.isWhitespace(draft[draft.len - 1]);
+        const capacity = TEXT_BYTES_MAX - draft.len;
+        if (capacity < mention_file.CHIP_BYTES_MAX + 2) return false;
+        try composer.undo.reserve(gpa);
+        const chip = try composer.tokens.add_cite(gpa, body) orelse return false;
+        if (composer.history_cursor != null) composer.history_cancel();
+        composer.undo.record(.{
+            .text = composer.text(),
+            .caret = composer.caret_to orelse composer.caret,
+            .anchor = composer.caret_to orelse composer.caret,
+            .typed_prefix = composer.typed_prefix,
+        }, .step, true, now_ms);
+        var unused = composer.bytes[composer.len..];
+        if (separator) {
+            unused[0] = ' ';
+            unused = unused[1..];
+        }
+        @memcpy(unused[0..chip.len], chip);
+        unused[chip.len] = ' ';
+        unused = unused[chip.len + 1 ..];
+        composer.len = @intCast(composer.bytes.len - unused.len);
+        composer.caret_to = composer.len;
+        composer.undo_kept = true;
+        return true;
+    }
+
     /// The text that goes to the server: each chip becomes "[Context #n]" and its text
     /// follows the prose.
     pub fn send_text(composer: *const Composer, arena: Allocator) Allocator.Error![]const u8 {

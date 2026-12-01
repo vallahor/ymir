@@ -14,8 +14,6 @@ type "look at "
 drop testdata/headless/dot.png
 type "please"
 key enter
-# A drop at the end of the draft puts the next text on a new line.
-click "=Show more"
 wait "please"
 # its image: right click on its chip → the panel
 rclick "Image"

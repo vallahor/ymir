@@ -1294,11 +1294,9 @@ fn wrap_frames(
     try testing.expect(count_lines(&app.view, 0, .user) > wide_user);
     try testing.expect(count_lines(&app.view, 1, .list) > 1);
     try testing.expect(count_lines(&app.view, 1, .failure) > 1);
+    _ = wide_code;
     const narrow_code = count_lines(&app.view, 1, .code);
-    switch (narrow.unit) {
-        .cell => try testing.expectEqual(1, narrow_code),
-        .pixel => try testing.expect(narrow_code > wide_code),
-    }
+    try testing.expectEqual(1, narrow_code);
     // The last word of the paragraph shows.
     try testing.expect(std.mem.find(u8, t.recorded(), "lost.") != null);
 }

@@ -1992,7 +1992,10 @@ const Runner = struct {
                 return .none;
             },
             .exact => |span| {
-                if (std.mem.eql(u8, screen.text_of(index), runner.text(span))) return .equal;
+                const icon = screen.texts.items(.icon)[index];
+                const drawn = screen.text_of(index);
+                if (icon != .none and std.mem.eql(u8, drawn, icon.glyph())) return .none;
+                if (std.mem.eql(u8, drawn, runner.text(span))) return .equal;
                 return .none;
             },
             .icon => |id| {
@@ -2495,7 +2498,8 @@ const Runner = struct {
                 const mods = modifiers_of(runner.held);
                 try runner.push(.{ .motion = .{ .position = position, .mods = mods } });
                 // A script's dy > 0 scrolls toward the start; ymui's y > 0 scrolls down.
-                const delta: Point = .{ .x = -item.dx, .y = -item.dy };
+                // reference: src/gui/app_headless.odin:1009 (dx keeps its sign)
+                const delta: Point = .{ .x = item.dx, .y = -item.dy };
                 const wheel: ymui.event.Wheel = .{
                     .position = position,
                     .mods = mods,

@@ -313,6 +313,8 @@ test "typed_wait_harness: urgent and call mail suspend admitted wait_for/bash wi
     try testing.expect(!expired.expired.result.matched);
 }
 
+// no reference test: ledger_harness.tsv:437 ("No reference for mail interrupting a harness call");
+// approved typed wait fields in docs/lessons/decisions/typed-wait-result-fields-are-an-approved-difference.md.
 test "typed_wait_harness: poll expires cleanly at deadline and rejects empty handle" {
     const store = @import("../store/store.zig");
     var tmp = testing.tmpDir(.{});

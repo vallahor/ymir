@@ -7,10 +7,7 @@ a11y_keys_diff: git branches (the work folder is no git repo): does not draw "=f
 a11y_keys_menus: needs host state: workers
 a11y_keys_tips: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
 a11y_status: sidebar: no project groups: does not draw "No Project" (line 17)
-ask_long: timeline: no ask_user card (=Select, line 25)
-ask_other_grows: timeline: no ask_user card (Other row, line 15)
 ask_queue_gap: does not draw "queued while it works" (line 11)
-ask_rich: does not draw "=Embedded" (line 12)
 authorized_continuation: the Working-for status: does not draw "Working for" (line 4)
 automatic_notices: needs host state: workers
 bash_progress: the tool-group row (N tools): does not draw "1 tools" (line 8)
@@ -22,7 +19,6 @@ btw_tabs: needs host state: workers
 center_tabs: needs host state: workers
 claim_notices: does not draw "Working on it." (line 12)
 code_blocks: drawn 1 times, want none (line 18)
-code_checks: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 code_run: does not draw "<Play>" (line 11)
 compact_counts_zero: the Changes view (git): does not draw "=Changes" (line 12)
 compact_live_chat: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
@@ -30,7 +26,6 @@ complete_reference_chip: needs host state: workers
 context_meter_unknown: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 context_reduction_estimates: does not draw "History summarized · ~145,123 → ~98,765 tokens" (line 7)
 context_tokens: paste file src/gui/app_tokens.odin: FileNotFound (line 5)
-copy_turn_md: the Show Work toggle: does not draw "Show Work" (line 21)
 count_scope: the Changes view (git): does not draw "=Changes" (line 11)
 ctx_compress: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 dial: does not draw "Balanced ▾" (line 6)
@@ -48,7 +43,6 @@ error_line: does not draw "retry 1/10: 502 · upstream/network reset" (line 10)
 files_view: the view launcher does not offer "Pull requests" (line 8)
 find_tool_output: the tool-group row (N tools): does not draw "2 tools" (line 21)
 first_run: the reference start screen (the project name and the provider setup): does not draw "launch" (line 5)
-font_fallback: fonts: no fallback font for ⬡, Hangul and Georgian (20 missing-glyph boxes, line 9)
 footers: does not draw "what time is it" (line 18)
 git_branches: a git/jj view: stays skipped
 git_cherry_conflict: a git/jj view: stays skipped
@@ -109,10 +103,8 @@ panel_btn_style: right pane: the Changes view (git): does not draw "a_big.txt" (
 panel_keep: right pane: the Changes view (git): does not draw "a01.txt" (line 8)
 panel_keep_worker: needs host state: workers
 panel_max: right pane: the Changes view (git): does not draw "a_big.txt" (line 5)
-perf_resize: timeline: the find bar (cmd+f): does not draw "ZE059Z" (line 19)
 plan_running: needs host state: planner
 plan_tab: needs host state: planner
-plan_tool_summary: does not draw "Plan P81: Parser · 2 steps" (line 6)
 plugins_client: menus: no client plugins in the palette: does not draw "A client-only palette callback" (line 6)
 pr_detail: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 pr_error: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
@@ -126,18 +118,14 @@ qa_dialog_tall: the reference start screen (Main, the project header and Setting
 qa_steppers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 queue_images_sessions: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 5)
 queue_keep: needs host state: queue
-queue_scroll: does not draw "Long one" (line 18)
 rail: timeline: the message rail: the run times out after 180 s
 rail_long: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 8)
 sandbox_switch: the mode picker: does not draw "=Auto · sandbox ▾" (line 5)
 script_error: does not draw "=text" (line 12)
 select_bubble: the clipboard is "" (line 23)
 select_bubble_clipped: the tool-group row (N tools): does not draw "1 tools" (line 15)
-select_cite: the clipboard is "" (line 18)
-select_code_clipped: drawn 1 times, want none (line 18)
 select_units: the tool-group row (N tools): does not draw "1 tools" (line 16)
 settings_plugins: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-settings_quota: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 settings_quota_migrate: needs host state: workers
 settings_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 sidebar_dots: sidebar: no project groups: does not draw "No Project" (line 17)
@@ -158,7 +146,6 @@ tabs_order: needs host state: workers
 tabs_scroll: needs host state: workers
 tabs_scroll_reverse: needs host state: workers
 terminal_colors: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
-terminal_echo: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 themes_targino_source: settings: does not draw "<Oct_Gear>" (line 6)
 themes_workers: needs host state: workers
@@ -170,10 +157,8 @@ usage_gpt_error: needs host state: usage
 view_keep: right pane: no Git panel: does not draw "<Plus>" (line 13)
 vis2_agent_signal: does not draw "The agent was stopped by SIGKILL" (line 4)
 vis2_worker_result: needs host state: workers
-vis3_sidebar: sidebar: no waiting state in the row: does not draw "Awaiting: Allow rm" (line 9)
 vis3_turn: the Show Work toggle: does not draw "Show Work" (line 53)
 vis_delegate_wait: the tool-group row (N tools): does not draw "2 tools" (line 19)
-vis_failures: the Show Work toggle: does not draw "Show Work" (line 24)
 vis_working_holds: does not draw "error: 529 overloaded_error" (line 14)
 wave1_files_btns: right pane: no Files view: does not draw "=README.md" (line 6)
 wave1_pr_btns: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)

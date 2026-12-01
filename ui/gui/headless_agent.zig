@@ -124,6 +124,8 @@ pub const Tool = struct {
     args: Span = .empty,
     /// The text of the result (an update's partial result, an end's result).
     text: Span = .empty,
+    /// Unified diff patch from `result.details.patch`, when present.
+    patch: Span = .empty,
     /// An end's `isError`; an update's or a status line's text is in `text`.
     failed: bool = false,
 };
@@ -538,10 +540,14 @@ const Decoder = struct {
             result.text = try decoder.add(string_of(object.get("status")));
         } else {
             const holder = object_of(object.get(field));
-            result.text = if (holder) |item|
-                try decoder.content_text(item.get("content"), .text)
-            else
-                .empty;
+            if (holder) |item| {
+                result.text = try decoder.content_text(item.get("content"), .text);
+                if (object_of(item.get("details"))) |details| {
+                    result.patch = try decoder.add(string_of(details.get("patch")));
+                }
+            } else {
+                result.text = .empty;
+            }
         }
         return result;
     }
@@ -856,7 +862,20 @@ pub const Translator = struct {
                     try line.end_item();
                     translator.reasoning_open = false;
                 }
-                const failed = item.stop == .@"error";
+                const stop_error: []const u8 = switch (item.stop) {
+                    .@"error" => list.text(item.error_message),
+                    .aborted => if (item.error_message.len > 0)
+                        list.text(item.error_message)
+                    else
+                        "Interrupted",
+                    .length => if (item.error_message.len > 0)
+                        list.text(item.error_message)
+                    else
+                        "Cut off: the model reached its output limit",
+                    else => "",
+                };
+                const failed = item.stop == .@"error" or item.stop == .aborted or
+                    item.stop == .length;
                 try line.item(
                     .@"item.completed",
                     "a",
@@ -866,7 +885,7 @@ pub const Translator = struct {
                 );
                 try w.print("{{\"text\":{f},\"x-ymir/error\":{f}}}", .{
                     std.json.fmt(list.text(item.text), .{}),
-                    std.json.fmt(list.text(item.error_message), .{}),
+                    std.json.fmt(stop_error, .{}),
                 });
                 try line.end_item();
             },
@@ -909,6 +928,9 @@ pub const Translator = struct {
             try w.print(",\"error\":{f}", .{std.json.fmt(list.text(tool.text), .{})});
         } else if (tool.text.len > 0) {
             try w.print(",\"output\":{f}", .{std.json.fmt(list.text(tool.text), .{})});
+        }
+        if (tool.patch.len > 0) {
+            try w.print(",\"result\":{{\"patch\":{f}}}", .{std.json.fmt(list.text(tool.patch), .{})});
         }
         try w.writeAll("}");
         try line.end_item();
