@@ -9,6 +9,7 @@ const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const link = @import("link.zig");
 const sidebar = @import("sidebar.zig");
+const state_file = @import("state.zig");
 const status_file = @import("status.zig");
 
 const wire = ymir_client.wire;
@@ -495,6 +496,77 @@ test "app: a real host: an opened folder joins the sidebar and the launch projec
     try testing.expectEqualStrings(root, app.project_root());
     try testing.expectEqual(2, app.side.project_count);
     try testing.expectEqual(2, app.session_count());
+}
+
+// reference: src/gui/app_project_list.odin:17-31 (the launch dir, then each project of
+// state.projects; a cwd that is not a folder is left out) and src/gui/main.odin:359 (seed)
+test "app: a real host: at start each saved project loads into its own group" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var path_buffer: [256]u8 = undefined;
+    const other_folder = try std.mem.print(&path_buffer, "{s}/q", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), other_folder);
+    var folder_buffer: [256]u8 = undefined;
+    const other = try ymir_client.discover.real_folder(io, other_folder, &folder_buffer);
+    var gone_buffer: [256]u8 = undefined;
+    const gone = try std.mem.print(&gone_buffer, "{s}/gone", .{fixture.root()});
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client: Client = try .init(gpa, io, .{ .name = "app-test-s", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const launch: link.Project = .{ .id = hello.host.?.projects[0].id };
+    const root = hello.host.?.projects[0].root;
+
+    // A first run makes a session in each folder; the sidebar saves both folders.
+    var first: App = .init(gpa);
+    defer first.deinit();
+    first.set_project_root(root);
+    first.set_project(std.fs.path.basename(root));
+    try link.start_sessions(&first, &client, arena, launch);
+    first.intent = .create;
+    try link.perform(&first, &client, arena, launch);
+    const launch_session = try arena.dupe(u8, first.current().?);
+    try testing.expect(link.open_folder(&first, &client, arena, other));
+    first.intent = .create;
+    try link.perform(&first, &client, arena, .{ .root = other });
+    const other_session = try arena.dupe(u8, first.current().?);
+
+    // The next start reads the saved list, with a folder that is gone since.
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project_root(root);
+    app.set_project(std.fs.path.basename(root));
+    for (first.ui_state.projects.items) |key| {
+        try state_file.add_pin(gpa, &app.ui_state.projects, key);
+    }
+    try state_file.add_project(gpa, &app.ui_state, gone);
+    try state_file.seed_projects(gpa, &app.ui_state, root);
+    try link.load_project_groups(&app, &client, arena);
+    try link.start_sessions(&app, &client, arena, launch);
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqual(2, app.session_count());
+
+    sidebar.plan(&app);
+    var trace: std.ArrayList(u8) = .empty;
+    for (app.side.items[0..app.side.item_count]) |item| switch (item.line) {
+        .project => |head| try trace.print(arena, "[{s}]", .{
+            app.side.projects[head.project].name.get(),
+        }),
+        .session => |row| try trace.print(arena, " {s};", .{app.session_id(row.index)}),
+        else => {},
+    };
+    const expected = try std.mem.concat(arena, u8, &.{
+        "[q] ", other_session, ";[", std.fs.path.basename(root), "] ", launch_session, ";",
+    });
+    try testing.expectEqualStrings(expected, trace.items);
 }
 
 // no reference test: the reference makes a new session for a folder with none
