@@ -2114,6 +2114,38 @@ test "app Diff toolbar: Refresh spins while the diff load waits" {
     }
 }
 
+// reference: src/gui/app_panel_keep_test.odin:72 (a held answer that differs marks the view
+// stale); the toolbar follows src/gui/app_panel.odin:385-389, src/i18n/i18n.odin:1542.
+test "app Diff toolbar: a stale Git view says Changed until Refresh" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const inputs = [_]@import("diff_view.zig").FileInput{.{
+        .path = "a.txt",
+        .add = 1,
+        .patch = "@@ -0,0 +1 @@\n+a\n",
+    }};
+    try app.diff.load_ordered(&inputs, "feat", "main");
+    for ([_]Metrics{ .cells(150, 20), .pixels(.{ .width = 1400, .height = 500 }, 1) }) |metrics| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, metrics);
+        defer t.deinit();
+        app.diff.pick = .all;
+        app.diff.stale = true;
+        _ = try t.settle(ctx, &app);
+        try expect_recorded(&t, "\"Changed\"", false);
+        app.diff.pick = .changes;
+        ctx.refresh(@src());
+        _ = try t.settle(ctx, &app);
+        try expect_recorded(&t, "color=warning \"Changed\"", true);
+        try t.click_tag(ctx, "refresh");
+        _ = try t.settle(ctx, &app);
+        try testing.expect(!app.diff.stale);
+        try expect_recorded(&t, "\"Changed\"", false);
+    }
+}
+
 // no reference test: the DF1 repro (12 files of 8 lines, one frame, then a jump to file 10);
 // grep "test" in src/gui/app_diff.odin and app_panel.odin at a0301b53d finds no list test.
 test "app Diff list: a far jump after the first frame draws the file's section" {
