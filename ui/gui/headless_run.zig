@@ -1304,6 +1304,8 @@ const Runner = struct {
             .cancel_dialogs,
             .quit_pause_workers,
             .cleanup_request,
+            .rename_session,
+            .refresh_projects,
             => return .{},
         }
     }

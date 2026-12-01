@@ -1,87 +1,87 @@
 ref_file:line	ref_proc	what_it_does	i18n_keys	zig_where	status	lane	note
 src/gui/app_sidebar.odin:111	px	Scale logical dimensions to screen units	-	ui/app/sidebar.zig:116	done	G2	-
 src/gui/app_sidebar.odin:117	worker_icon	Choose the square and lifecycle color for a worker	-	ui/app/worker_tabs.zig:40; ui/app/sidebar.zig:963	done	G2	-
-src/gui/app_sidebar.odin:127	row_status	Combine live session state with unread state	-	ui/app/sidebar.zig:300	partial	G2	No separate waiting or failed status.
-src/gui/app_sidebar.odin:136	status_icon	Color the session pyramid by row status	-	ui/app/sidebar.zig:309; ui/app/sidebar.zig:815	partial	G2	Missing waiting and failed colors.
-src/gui/app_sidebar.odin:150	status_label	Name the non-idle session status	st_failed, st_running, st_unread, st_waiting	ui/app/sidebar.zig:815	partial	G2	Uses raw wire tags on ungrouped rows.
-src/gui/app_sidebar.odin:163	row_reason	Format why a session waits or failed	row_asked, row_awaiting, row_failed	-	missing	G2	-
-src/gui/app_sidebar.odin:179	urgency	Rank status for a folded header	-	ui/app/sidebar.zig:319	partial	G2	Waiting and failed are not separate ranks.
+src/gui/app_sidebar.odin:127	row_status	Combine live session state with unread state	-	ui/app/sidebar.zig:502	done	G2	-
+src/gui/app_sidebar.odin:136	status_icon	Color the session pyramid by row status	-	ui/app/sidebar.zig:201	done	G2	-
+src/gui/app_sidebar.odin:150	status_label	Name the non-idle session status	st_failed, st_running, st_unread, st_waiting	ui/app/sidebar.zig:209	done	G2	-
+src/gui/app_sidebar.odin:163	row_reason	Format why a session waits or failed	row_asked, row_awaiting, row_failed	ui/app/sidebar.zig:515	done	G2	-
+src/gui/app_sidebar.odin:179	urgency	Rank status for a folded header	-	ui/app/sidebar.zig:541	done	G2	-
 src/gui/app_sidebar.odin:191	age_short	Show compact age from now through weeks	-	ui/app/sidebar.zig:1226	done	G2	-
-src/gui/app_sidebar.odin:202	elapsed_short	Show elapsed run time in minutes and hours	-	-	missing	G2	-
-src/gui/app_sidebar.odin:212	worker_who	Choose the worker name or agent fallback	-	ui/app/app.zig:298	partial	G2	Zig uses plan step or Unnamed worker rather than the agent name.
-src/gui/app_sidebar.odin:217	fmt_worker	Combine worker name and display title	-	ui/app/app.zig:298; ui/app/worker_tabs.zig:62	partial	G2	Zig chooses a single label.
-src/gui/app_sidebar.odin:223	title_prose	Extract readable prose from a prompt title	-	ui/app/app.zig:829	partial	G2	No matching context-token normalization found.
-src/gui/app_sidebar.odin:239	new_title	Derive a new session title from its first user text	new_session	ui/app/app.zig:796; ui/app/app.zig:818	partial	G2	Crumb fallback exists, not the sidebar fallback.
-src/gui/app_sidebar.odin:252	toggle_collapsed	Toggle the session's worker fold	-	ui/app/sidebar.zig:815	partial	G2	Indexed fold bit, not a stable session key.
-src/gui/app_sidebar.odin:262	set_folded	Save a project fold choice and redraw	-	ui/app/state.zig:593; ui/app/sidebar.zig:744	partial	G2	State helper exists; live sidebar toggles its own flag.
+src/gui/app_sidebar.odin:202	elapsed_short	Show elapsed run time in minutes and hours	-	ui/app/sidebar.zig:560	done	G2	-
+src/gui/app_sidebar.odin:212	worker_who	Choose the worker name or agent fallback	-	ui/app/sidebar.zig:572	done	G2	-
+src/gui/app_sidebar.odin:217	fmt_worker	Combine worker name and display title	-	ui/app/sidebar.zig:578	done	G2	-
+src/gui/app_sidebar.odin:223	title_prose	Extract readable prose from a prompt title	-	ui/app/sidebar.zig:592	done	G2	-
+src/gui/app_sidebar.odin:239	new_title	Derive a new session title from its first user text	new_session	ui/app/sidebar.zig:614	done	G2	-
+src/gui/app_sidebar.odin:252	toggle_collapsed	Toggle the session's worker fold	-	ui/app/sidebar.zig:624	done	G2	-
+src/gui/app_sidebar.odin:262	set_folded	Save a project fold choice and redraw	-	ui/app/sidebar.zig:649; ui/app/state.zig:593	done	G2	-
 src/gui/app_sidebar.odin:269	find_ref	Find the listed session by key	-	ui/app/app.zig:549; ui/app/sidebar_plan.zig:129	done	G2	-
-src/gui/app_sidebar.odin:275	mark_unread	Reset visit time so a session becomes unread	-	-	missing	G2	-
-src/gui/app_sidebar.odin:283	rename_start	Start a focused inline rename from the row title	-	-	missing	G2	-
-src/gui/app_sidebar.odin:293	rename_end	Leave inline rename and clear its buffer	-	-	missing	G2	-
-src/gui/app_sidebar.odin:301	session_rename	Save a nonempty name through the live agent or local state	ymir_unreachable	-	missing	G2	Incoming title updates are not a rename action.
-src/gui/app_sidebar.odin:329	row_title	Resolve the sidebar title and fallbacks	empty_session	ui/app/sidebar.zig:815; ui/app/app.zig:485	partial	G2	No local rename precedence or empty/current prompt fallback in row.
+src/gui/app_sidebar.odin:275	mark_unread	Reset visit time so a session becomes unread	-	ui/app/sidebar.zig:678	done	G2	-
+src/gui/app_sidebar.odin:283	rename_start	Start a focused inline rename from the row title	-	ui/app/sidebar.zig:689	done	G2	-
+src/gui/app_sidebar.odin:293	rename_end	Leave inline rename and clear its buffer	-	ui/app/sidebar.zig:702	done	G2	-
+src/gui/app_sidebar.odin:301	session_rename	Save a nonempty name through the live agent or local state	ymir_unreachable	ui/app/sidebar.zig:711; ui/app/app.zig:533	done	G2	-
+src/gui/app_sidebar.odin:329	row_title	Resolve the sidebar title and fallbacks	empty_session	ui/app/sidebar.zig:721	done	G2	-
 src/gui/app_sidebar.odin:342	add_item	Append a typed sidebar item with a scaled height	-	ui/app/sidebar.zig:241; ui/app/sidebar.zig:604	done	G2	-
-src/gui/app_sidebar.odin:350	add_session	Add a numbered session row and its attached rows	-	ui/app/sidebar.zig:342; ui/app/sidebar.zig:424	partial	G2	No side conversations or shortcut numbers.
+src/gui/app_sidebar.odin:350	add_session	Add a numbered session row and its attached rows	-	ui/app/sidebar.zig:1048	done	G2	-
 src/gui/app_sidebar.odin:367	worker_card_row	Give a worker row two text lines	-	ui/app/sidebar.zig:604	done	G2	-
-src/gui/app_sidebar.odin:380	side_workers	Choose and order workers below a session	-	ui/app/sidebar.zig:424; ui/app/app.zig:335	partial	G2	No review tree, provider depth or reference selection ordering.
-src/gui/app_sidebar.odin:410	nest_reviews	Cache and nest review and spawn edges with cycle-safe flattening	-	-	missing	G2	-
-src/gui/app_sidebar.odin:510	worker_depth	Derive provider subagent depth from the session path	-	-	missing	G2	-
-src/gui/app_sidebar.odin:516	hidden_status	Keep the strongest status among noncurrent unpinned rows	-	ui/app/sidebar.zig:342	partial	G2	Status ranks and filter population differ.
-src/gui/app_sidebar.odin:524	side_lines	Assemble pinned, project and No Project sections	-	ui/app/sidebar.zig:342; ui/app/sidebar_plan.zig:152	partial	G2	Pure planner has loose rows; rendered plan does not use it.
+src/gui/app_sidebar.odin:380	side_workers	Choose and order workers below a session	-	ui/app/sidebar.zig:950	done	G2	-
+src/gui/app_sidebar.odin:410	nest_reviews	Cache and nest review and spawn edges with cycle-safe flattening	-	ui/app/sidebar.zig:767	done	G2	-
+src/gui/app_sidebar.odin:510	worker_depth	Derive provider subagent depth from the session path	-	ui/app/sidebar.zig:742	done	G2	-
+src/gui/app_sidebar.odin:516	hidden_status	Keep the strongest status among noncurrent unpinned rows	-	ui/app/sidebar.zig:552	done	G2	-
+src/gui/app_sidebar.odin:524	side_lines	Assemble pinned, project and No Project sections	-	ui/app/sidebar.zig:1081; ui/app/sidebar_plan.zig:152	done	G2	-
 src/gui/app_sidebar.odin:560	card_end	Mark the bottom of a project card and reserve its padding	-	ui/app/sidebar.zig:342; ui/app/sidebar.zig:711	done	G2	-
 src/gui/app_sidebar.odin:575	side_text	Draw a fitted sidebar label	-	ui/app/sidebar.zig:1190; ui/app/sidebar.zig:815	done	G2	-
 src/gui/app_sidebar.odin:577	side_text.<callback>	Draw the ellipsized row label	-	ui/app/sidebar.zig:1190	done	G2	Anonymous procedure in side_text.
-src/gui/app_sidebar.odin:584	side_icon	Draw a centered sidebar icon tile	-	ui/app/sidebar.zig:1150	partial	G2	No broom or per-font branches here.
-src/gui/app_sidebar.odin:590	side_icon.<callback>	Draw the broom in its custom painter	-	-	missing	G2	Anonymous procedure in side_icon.
-src/gui/app_sidebar.odin:599	worker_arrow_icon	Draw the optically centered nesting arrow	-	ui/app/sidebar.zig:974	partial	G2	Arrow icon in a 14 px slot; no ink-center correction.
-src/gui/app_sidebar.odin:600	worker_arrow_icon.<callback>	Align the nesting arrow to its ink center	-	-	missing	G2	No ink measure in ymui. Anonymous procedure in worker_arrow_icon.
-src/gui/app_sidebar.odin:616	worker_square_icon	Draw a centered square worker badge	-	-	missing	G2	Lesson 129: a default worker has no icon; the wire has no role (gap).
-src/gui/app_sidebar.odin:619	worker_square_icon.<callback>	Correct the square glyph optical center	-	ui/app/sidebar.zig:1150	partial	G2	Anonymous procedure in worker_square_icon.
+src/gui/app_sidebar.odin:584	side_icon	Draw a centered sidebar icon tile	-	ui/app/sidebar.zig:2718	done	G2	-
+src/gui/app_sidebar.odin:590	side_icon.<callback>	Draw the broom in its custom painter	-	ui/app/sidebar.zig:2718	done	G2	-
+src/gui/app_sidebar.odin:599	worker_arrow_icon	Draw the optically centered nesting arrow	-	ui/app/sidebar.zig:2335	done	G2	-
+src/gui/app_sidebar.odin:600	worker_arrow_icon.<callback>	Align the nesting arrow to its ink center	-	ui/app/sidebar.zig:2335	done	G2	-
+src/gui/app_sidebar.odin:616	worker_square_icon	Draw a centered square worker badge	-	ui/app/sidebar.zig:2352	done	G2	-
+src/gui/app_sidebar.odin:619	worker_square_icon.<callback>	Correct the square glyph optical center	-	ui/app/sidebar.zig:2352	done	G2	-
 src/gui/app_sidebar.odin:629	side_dot	Draw the folded project's colored status dot	-	ui/app/sidebar.zig:744	done	G2	-
-src/gui/app_sidebar.odin:643	side_name	Fit a project title and show full text on hover	-	ui/app/sidebar.zig:744; ui/app/sidebar.zig:1190	partial	G2	Not all reference name affordances on live path.
-src/gui/app_sidebar.odin:644	side_name.<callback>	Draw the measured project name and secondary text	-	ui/app/sidebar.zig:744	partial	G2	Anonymous procedure in side_name.
-src/gui/app_sidebar.odin:661	drop_line	Mark the active drop target with a top border	-	-	missing	G2	-
-src/gui/app_sidebar.odin:671	side_drag	Drag project cards to reorder and render the drop position	-	-	missing	G2	State move helper is not wired to sidebar drag.
+src/gui/app_sidebar.odin:643	side_name	Fit a project title and show full text on hover	-	ui/app/sidebar.zig:1726	done	G2	-
+src/gui/app_sidebar.odin:644	side_name.<callback>	Draw the measured project name and secondary text	-	ui/app/sidebar.zig:1726	done	G2	-
+src/gui/app_sidebar.odin:661	drop_line	Mark the active drop target with a top border	-	ui/app/sidebar.zig:1279	done	G2	-
+src/gui/app_sidebar.odin:671	side_drag	Drag project cards to reorder and render the drop position	-	ui/app/sidebar.zig:1285	done	G2	-
 src/gui/app_sidebar.odin:712	row_bg	Prefer selected fill to hover fill	-	ui/app/sidebar.zig:815; ui/app/sidebar.zig:963	done	G2	Inlined in row renderers.
-src/gui/app_sidebar.odin:717	draw_session	Draw and open a session row with status, fold and trailing controls	pin_session, unpin_session	ui/app/sidebar.zig:815	partial	G2	No inline rename, reason line, hover pin or shortcut swap.
-src/gui/app_sidebar.odin:797	side_rename_field	Edit an inline name with save and cancel keys	-	-	missing	G2	-
-src/gui/app_sidebar.odin:798	side_rename_field.<callback>	Handle focus and submit or cancel inline rename	-	-	missing	G2	Anonymous procedure in side_rename_field.
-src/gui/app_sidebar.odin:828	draw_worker	Draw and open a worker row with title and lifecycle detail	-	ui/app/sidebar.zig:974	partial	G2	Arrow, title, status and counts (lesson 129). Wire gaps: role, diff counts, run times, review/spawn parent. No target menu.
-src/gui/app_sidebar.odin:882	side_target_button	Draw the Oracle row's hover actions button	-	-	missing	G2	-
-src/gui/app_sidebar.odin:889	side_target_row	Open the target menu without activating its row	target_actions	-	missing	G2	-
-src/gui/app_sidebar.odin:909	draw_btw	Draw and open a Btw or Oracle child conversation	tab_btw	-	missing	G2	-
-src/gui/app_sidebar.odin:965	draw_project	Draw a foldable project header with status and actions	new_session_tip, pin, unpin	ui/app/sidebar.zig:744	partial	G2	No project context menu or drag insertion.
-src/gui/app_sidebar.odin:1012	draw_loose	Draw the separate No Project section header	no_project	-	missing	G2	Grouping exists in the pure planner, not this widget.
+src/gui/app_sidebar.odin:717	draw_session	Draw and open a session row with status, fold and trailing controls	pin_session, unpin_session	ui/app/sidebar.zig:1958	done	G2	-
+src/gui/app_sidebar.odin:797	side_rename_field	Edit an inline name with save and cancel keys	-	ui/app/sidebar.zig:1891	done	G2	-
+src/gui/app_sidebar.odin:798	side_rename_field.<callback>	Handle focus and submit or cancel inline rename	-	ui/app/sidebar.zig:1891	done	G2	-
+src/gui/app_sidebar.odin:828	draw_worker	Draw and open a worker row with title and lifecycle detail	-	ui/app/sidebar.zig:2368	done	G2	-
+src/gui/app_sidebar.odin:882	side_target_button	Draw the Oracle row's hover actions button	-	ui/app/sidebar.zig:2154	done	G2	-
+src/gui/app_sidebar.odin:889	side_target_row	Open the target menu without activating its row	target_actions	ui/app/sidebar.zig:2180	done	G2	-
+src/gui/app_sidebar.odin:909	draw_btw	Draw and open a Btw or Oracle child conversation	tab_btw	ui/app/sidebar.zig:2503	done	G2	-
+src/gui/app_sidebar.odin:965	draw_project	Draw a foldable project header with status and actions	new_session_tip, pin, unpin	ui/app/sidebar.zig:1763	done	G2	-
+src/gui/app_sidebar.odin:1012	draw_loose	Draw the separate No Project section header	no_project	ui/app/sidebar.zig:1837	done	G2	-
 src/gui/app_sidebar.odin:1035	draw_more	Expand or collapse the project's visible session count	show_less, show_n_more	ui/app/sidebar.zig:1068	done	G2	-
 src/gui/app_sidebar.odin:1053	draw_more.link	Draw a hoverable More or Less link	-	ui/app/sidebar.zig:1100	done	G2	Local to draw_more in Odin.
-src/gui/app_sidebar.odin:1071	draw_search	Draw search, filter, folder and new-session controls	-	ui/app/sidebar.zig:521	partial	G2	Reference busy reason and retained layout differ.
-src/gui/app_sidebar.odin:1083	search_build	Lay out and build the sidebar header controls	new_session_tip, open_folder_tip, search_label, side_active_only, side_show_all	ui/app/sidebar.zig:521	partial	G2	Separate retained builder is folded into Zig draw.
+src/gui/app_sidebar.odin:1071	draw_search	Draw search, filter, folder and new-session controls	-	ui/app/sidebar.zig:1470	done	G2	-
+src/gui/app_sidebar.odin:1083	search_build	Lay out and build the sidebar header controls	new_session_tip, open_folder_tip, search_label, side_active_only, side_show_all	ui/app/sidebar.zig:1502	done	G2	-
 src/gui/app_sidebar.odin:1114	draw_foot	Draw the settings button in the sidebar footer	settings	ui/app/sidebar.zig:589	done	G2	-
-src/gui/app_sidebar.odin:1134	sidebar_layout	Lay out a virtualized sidebar with search, cards and footer	-	ui/app/sidebar.zig:484; ui/app/sidebar.zig:672	partial	G2	Different row inventory and drag handling.
-src/gui/app_sidebar.odin:1213	side_card_color	Choose project card background from the theme	-	ui/app/sidebar.zig:711	partial	G2	Theme panel fill exists; no surface/hover fallback mix.
-src/gui/app_sidebar.odin:1220	side_item	Dispatch each sidebar line to its renderer	pinned	ui/app/sidebar.zig:711	partial	G2	No loose section, Oracle or Btw row.
-src/gui/app_sidebar.odin:1242	sidebar_post	Draw the hovered Worker or Oracle card above other columns	-	-	missing	G2	Simple transcript tooltip is not the overlay card.
-src/gui/app_sidebar.odin:1257	worker_card	Build and draw a hover card for a valid worker	-	-	missing	G2	-
-src/gui/app_sidebar_card.odin:20	worker_card_view	Build hover facts from worker identity, usage, objective and current state	wk_awaiting_you, wtip_ago, wtip_cleanup, wtip_click, wtip_click_cleanup, wtip_failed, wtip_no_activity, wtip_no_description, wtip_now, wtip_result	ui/app/sidebar_card.zig:57	partial	G2	Role, title, name and id, status, description, heading, click. Wire gap: no agent, usage, plan, result, activity or end time; no cleanup state.
-src/gui/app_sidebar_card.odin:57	oracle_card_view	Build an Oracle card from its own session status and usage	wk_role_oracle, wst_ctx, wst_in, wst_out, wst_tokens, wtip_conversation, wtip_failed, wtip_no_activity, wtip_no_description, wtip_now, wtip_unnamed_conversation	-	missing	G2	-
+src/gui/app_sidebar.odin:1134	sidebar_layout	Lay out a virtualized sidebar with search, cards and footer	-	ui/app/sidebar.zig:1348	done	G2	-
+src/gui/app_sidebar.odin:1213	side_card_color	Choose project card background from the theme	-	ui/app/sidebar.zig:1273	done	G2	-
+src/gui/app_sidebar.odin:1220	side_item	Dispatch each sidebar line to its renderer	pinned	ui/app/sidebar.zig:1676	done	G2	-
+src/gui/app_sidebar.odin:1242	sidebar_post	Draw the hovered Worker or Oracle card above other columns	-	ui/app/sidebar.zig:1386	done	G2	-
+src/gui/app_sidebar.odin:1257	worker_card	Build and draw a hover card for a valid worker	-	ui/app/sidebar.zig:1398; ui/app/sidebar.zig:1445	done	G2	-
+src/gui/app_sidebar_card.odin:20	worker_card_view	Build hover facts from worker identity, usage, objective and current state	wk_awaiting_you, wtip_ago, wtip_cleanup, wtip_click, wtip_click_cleanup, wtip_failed, wtip_no_activity, wtip_no_description, wtip_now, wtip_result	ui/app/sidebar_card.zig:108	done	G2	-
+src/gui/app_sidebar_card.odin:57	oracle_card_view	Build an Oracle card from its own session status and usage	wk_role_oracle, wst_ctx, wst_in, wst_out, wst_tokens, wtip_conversation, wtip_failed, wtip_no_activity, wtip_no_description, wtip_now, wtip_unnamed_conversation	ui/app/sidebar_card.zig:211	done	G2	-
 src/gui/app_sidebar_card.odin:96	side_card_inline	Normalize control characters in a bounded card string	-	ui/app/sidebar_card.zig:219	done	G2	-
 src/gui/app_sidebar_card.odin:116	side_card_line	Ellipsize a card line and signal truncated wrapping	-	ui/app/sidebar_card.zig:236	done	G2	-
 src/gui/app_sidebar_card.odin:123	side_card_center	Fit and center a line of hover card text	-	ui/app/sidebar_card.zig:183	done	G2	-
-src/gui/app_sidebar_card.odin:134	side_card_stats	Pack usage parts into lines without splitting counts from units	-	-	missing	G2	-
-src/gui/app_sidebar_card.odin:152	side_card	Render a bounded hover card beside the row without covering it	wtip_description	ui/app/sidebar_card.zig:89	partial	G2	No stats lines (wire has no usage); hidden while a menu is open.
-src/gui/app_sidebar_detail.odin:13	worker_detail_progress	Return display text for an available worker plan	-	-	missing	G2	-
-src/gui/app_sidebar_detail.odin:18	worker_plan_done	Require complete plan and clean review state before reporting done	-	-	missing	G2	-
-src/gui/app_sidebar_detail.odin:33	worker_shared_counts	Mark shared patch totals in the first present count	diff_shared_count	-	missing	G2	-
-src/gui/app_sidebar_detail.odin:40	worker_detail	Show lifecycle, plan hover and verified patch counts	wbar_status, wk_awaiting_you, wk_cleanup_pending, wk_paused, wk_queued, wk_waiting	ui/app/sidebar.zig:1047	partial	G2	Status and counts lane; counts stay "—" (wire has no diff counts); no planner hover.
-src/gui/app_sidebar_detail.odin:67	worker_detail.<callback>	Fit status around patch totals and show detailed tooltips	wk_waiting, worker_count_tip, worker_unavailable	ui/app/sidebar.zig:1047	partial	G2	Anonymous procedure in worker_detail. No count tooltips.
-src/gui/app_sidebar_actions.odin:19	side_target_clear	Release the menu's owned target identity	-	-	missing	G2	-
-src/gui/app_sidebar_actions.odin:25	side_target_resolve	Resolve stable owner and target IDs against live rows	-	-	missing	G2	-
-src/gui/app_sidebar_actions.odin:42	ctxm_open_target	Replace the row tooltip with a target context menu	-	-	missing	G2	-
-src/gui/app_sidebar_actions.odin:50	side_target_draft_reason	Explain why the owning Main draft cannot be edited	target_draft_busy, target_open_main	-	missing	G2	-
-src/gui/app_sidebar_actions.odin:58	side_target_ask_reason	Explain why a target cannot receive a draft message	target_no_message, target_oracle_no_message	-	missing	G2	-
-src/gui/app_sidebar_actions.odin:65	side_target_reference	Format a typed or human-readable target reference	-	-	missing	G2	-
-src/gui/app_sidebar_actions.odin:74	side_target_pick	Copy the ID or insert a cite or message draft into Main	target_message_template	-	missing	G2	-
-src/gui/app_sidebar_actions.odin:95	side_target_tip	Explain target menu actions and disabled reasons	target_ask_tip, target_cite_tip, target_copy_tip	-	missing	G2	-
+src/gui/app_sidebar_card.odin:134	side_card_stats	Pack usage parts into lines without splitting counts from units	-	ui/app/sidebar_card.zig:335	done	G2	-
+src/gui/app_sidebar_card.odin:152	side_card	Render a bounded hover card beside the row without covering it	wtip_description	ui/app/sidebar_card.zig:364	done	G2	-
+src/gui/app_sidebar_detail.odin:13	worker_detail_progress	Return display text for an available worker plan	-	ui/app/sidebar_detail.zig:24	done	G2	-
+src/gui/app_sidebar_detail.odin:18	worker_plan_done	Require complete plan and clean review state before reporting done	-	ui/app/sidebar_detail.zig:30	done	G2	-
+src/gui/app_sidebar_detail.odin:33	worker_shared_counts	Mark shared patch totals in the first present count	diff_shared_count	ui/app/sidebar_detail.zig:43	done	G2	-
+src/gui/app_sidebar_detail.odin:40	worker_detail	Show lifecycle, plan hover and verified patch counts	wbar_status, wk_awaiting_you, wk_cleanup_pending, wk_paused, wk_queued, wk_waiting	ui/app/sidebar_detail.zig:91; ui/app/sidebar_detail.zig:172	done	G2	-
+src/gui/app_sidebar_detail.odin:67	worker_detail.<callback>	Fit status around patch totals and show detailed tooltips	wk_waiting, worker_count_tip, worker_unavailable	ui/app/sidebar_detail.zig:172	done	G2	-
+src/gui/app_sidebar_actions.odin:19	side_target_clear	Release the menu's owned target identity	-	ui/app/sidebar_actions.zig:55	done	G2	-
+src/gui/app_sidebar_actions.odin:25	side_target_resolve	Resolve stable owner and target IDs against live rows	-	ui/app/sidebar_actions.zig:108	done	G2	-
+src/gui/app_sidebar_actions.odin:42	ctxm_open_target	Replace the row tooltip with a target context menu	-	ui/app/sidebar_actions.zig:60	done	G2	-
+src/gui/app_sidebar_actions.odin:50	side_target_draft_reason	Explain why the owning Main draft cannot be edited	target_draft_busy, target_open_main	ui/app/sidebar_actions.zig:141	done	G2	-
+src/gui/app_sidebar_actions.odin:58	side_target_ask_reason	Explain why a target cannot receive a draft message	target_no_message, target_oracle_no_message	ui/app/sidebar_actions.zig:153	done	G2	-
+src/gui/app_sidebar_actions.odin:65	side_target_reference	Format a typed or human-readable target reference	-	ui/app/sidebar_actions.zig:185	done	G2	-
+src/gui/app_sidebar_actions.odin:74	side_target_pick	Copy the ID or insert a cite or message draft into Main	target_message_template	ui/app/sidebar_actions.zig:218	done	G2	-
+src/gui/app_sidebar_actions.odin:95	side_target_tip	Explain target menu actions and disabled reasons	target_ask_tip, target_cite_tip, target_copy_tip	ui/app/sidebar_actions.zig:262	done	G2	-
 src/gui/app_ctxmenu.odin:44	ctxm_tip	Give context actions descriptive tooltips	fm_attach_tip, fm_clear_tip, fm_dictate_tip, fm_mention_tip, hide_project_tip, tip_clone_session, tip_close_session, tip_continue_in, tip_copy_project_path, tip_copy_session_id, tip_dismiss_workers, tip_end_session, tip_export_session, tip_hide_session, tip_mark_unread, tip_new_session_here, tip_pin_project, tip_pin_session, tip_rebuild, tip_rename_session, tip_reveal_session, tip_show_hidden, tip_stop_turn, tip_trash_session, tip_wcu_menu	ui/app/sidebar.zig:1018; ui/app/field_menu.zig:87	partial	G2	Zig has individual hints, not the reference menu's action coverage.
 src/gui/app_ctxmenu.odin:76	ctxm_close	Close the active context menu and clear its target	-	ui/app/app.zig:2312; ui/app/field_menu.zig:46	partial	G2	Separate launchers carry different target state.
 src/gui/app_ctxmenu.odin:93	ctxm_destroy	Dispose of context menu state	-	ui/app/app.zig:266; ui/app/app.zig:2312	partial	G2	No shared owned menu targets to release.
@@ -143,11 +143,11 @@ src/gui/app_sessions.odin:715	held_tick	Replay deferred send or Btw only for its
 src/gui/app_sessions.odin:744	driver_of	Read the stored backend from the session database	-	-	out	G2	The Zig UI does not read the session database to select a backend.
 src/gui/app_worker_activity.odin:11	worker_objective	Prefer display title, then name, then a non-prompt fallback	-	ui/app/app.zig:298	done	G2	-
 src/gui/app_worker_activity.odin:19	worker_unnamed_title	Show a plan step or an unnamed worker label	wtip_unnamed_worker	ui/app/app.zig:298	done	G2	Uses the plan label and then Unnamed worker.
-src/gui/app_worker_activity.odin:26	worker_footer_activity	Show model work only for a running eligible worker	thinking, working	-	missing	G2	-
-src/gui/app_worker_activity.odin:38	worker_activity_text	Report current activity with lifecycle overrides	activity_requesting, activity_retry, activity_tool, activity_writing, dialog_waiting, thinking, wbar_status, wk_cleaning_up, wk_cleanup_pending, wk_paused, wk_waiting	ui/app/worker_tabs.zig:28	partial	G2	Lifecycle captions exist; no request, writing, tool, approval or retry phase.
-src/gui/app_worker_activity.odin:62	worker_footer_slots	Reserve symmetric slots for usage, activity and model	-	-	missing	G2	-
+src/gui/app_worker_activity.odin:26	worker_footer_activity	Show model work only for a running eligible worker	thinking, working	ui/app/worker_activity.zig:280	done	G2	-
+src/gui/app_worker_activity.odin:38	worker_activity_text	Report current activity with lifecycle overrides	activity_requesting, activity_retry, activity_tool, activity_writing, dialog_waiting, thinking, wbar_status, wk_cleaning_up, wk_cleanup_pending, wk_paused, wk_waiting	ui/app/worker_activity.zig:257	done	G2	-
+src/gui/app_worker_activity.odin:62	worker_footer_slots	Reserve symmetric slots for usage, activity and model	-	ui/app/worker_activity.zig:301	done	G2	-
 src/gui/app_worker_activity.odin:73	worker_chrome_fit	Ellipsize text to fit a bounded worker slot	-	ui/app/sidebar.zig:1190	done	G2	Shared width-fit helper.
-src/gui/app_worker_activity.odin:82	worker_center_label	Center fitted worker text with a hover label	-	ui/app/app.zig:1566	partial	G2	Centered header and tooltip exist; not the footer slot.
+src/gui/app_worker_activity.odin:82	worker_center_label	Center fitted worker text with a hover label	-	ui/app/worker_activity.zig:327; ui/app/app.zig:2247	done	G2	-
 src/gui/app_queue.odin:91	queue_destroy	Release queue storage	-	ui/app/queue.zig:419	done	G1	-
 src/gui/app_queue.odin:106	pull_clear	Clear the temporary snapshot of steers being pulled back	-	ui/app/queue_link.zig:161	partial	G1	Zig cancels an individual pending ID instead of keeping a bulk snapshot.
 src/gui/app_queue.odin:113	steer_pull	Withdraw a pending steer for editing or return to queue	-	ui/app/queue_link.zig:161	done	G1	Zig cancels only the target ID instead of clearing every steer.
@@ -379,18 +379,18 @@ src/gui/app_workers.odin:16	worker_count	Count workers for the current session	-
 src/gui/app_workers.odin:18	worker_at	Read a worker from the current roster by index	-	ui/app/worker_tabs.zig:267; ui/app/app.zig:325	done	G5	-
 src/gui/app_workers.odin:21	ymir_worker_count	Count workers for a specified session	-	ui/app/app.zig:325; ui/app/worker_tabs.zig:222	done	G5	-
 src/gui/app_workers.odin:25	ymir_worker_at	Read a worker from a specified session roster	-	ui/app/app.zig:330; ui/app/worker_tabs.zig:222	done	G5	-
-src/gui/app_workers.odin:35	run_owner	Assign a run to its open root session	-	ui/app/link.zig:104; ui/app/worker_tabs.zig:229	partial	G5	Uses owner from the roster request. No side-session parent fallback found.
+src/gui/app_workers.odin:35	run_owner	Assign a run to its open root session	-	ui/app/worker_tabs.zig:1123	done	G5	-
 src/gui/app_workers.odin:50	same_session	Match a listed owner by session identity	-	ui/app/worker_tabs.zig:222	done	G5	-
 src/gui/app_workers.odin:54	subs_invalidate	Invalidate the local worker poll	-	-	out	G5	Zig reads the host roster instead.
-src/gui/app_workers.odin:63	subs_scan	Refresh workers for open sessions	-	ui/app/link.zig:104; ui/app/link.zig:343; ui/app/link.zig:1299	partial	G5	Uses roster reads and events. No matching periodic background refresh found.
-src/gui/app_workers.odin:125	worker_poll_apply	Install a worker snapshot without losing view state	-	ui/app/app.zig:382; ui/app/worker_tabs.zig:344	partial	G5	Restores order and dismissals. Does not install the plan or local scheduler data.
-src/gui/app_workers.odin:191	delegates_follow_runs	Update delegate rows with current run facts	-	ui/app/link.zig:1299; ui/app/worker_tabs.zig:316	partial	G5	Takes wire updates. No merge of delegate and registry data found.
-src/gui/app_workers.odin:269	worker_stats_same	Compare worker metrics for visible changes	-	-	missing	G5	-
-src/gui/app_workers.odin:283	model_window	Look up the context limit of a worker model	-	ui/app/link.zig:687; ui/app/status.zig:810	partial	G5	The active catalog has context sizes. No worker lookup across catalogs found.
-src/gui/app_workers.odin:287	model_window.find	Find a model by provider and model ID	-	ui/app/status.zig:810	partial	G5	Looks up the active model in one catalog.
-src/gui/app_workers.odin:301	worker_reason_text	Name the reason a worker needs attention	activity_retry, wk_limit, wk_needs_answer, wk_no_report, wk_provider_failed, wk_report_nudge, wk_reported_blocked, wk_stalled, wk_waiting_lock	-	missing	G5	-
-src/gui/app_workers.odin:318	worker_status_text	Show a worker state and its reason	-	ui/app/worker_tabs.zig:28; ui/app/app.zig:1596	partial	G5	No reason text.
-src/gui/app_workers.odin:325	worker_state_text	Name worker lifecycle and cleanup state	wbar_status, wk_awaiting_you, wk_cleaning_up, wk_cleanup_pending, wk_paused, wk_queued, wk_waiting	ui/app/worker_tabs.zig:28	partial	G5	No paused, cleanup, or needs-attention variants.
+src/gui/app_workers.odin:63	subs_scan	Refresh workers for open sessions	-	ui/app/worker_tabs.zig:1084; ui/app/link.zig:367	done	G5	-
+src/gui/app_workers.odin:125	worker_poll_apply	Install a worker snapshot without losing view state	-	ui/app/worker_tabs.zig:635; ui/app/worker_tabs.zig:683; ui/app/app.zig:626	done	G5	-
+src/gui/app_workers.odin:191	delegates_follow_runs	Update delegate rows with current run facts	-	ui/app/worker_tabs.zig:1160	done	G5	-
+src/gui/app_workers.odin:269	worker_stats_same	Compare worker metrics for visible changes	-	ui/app/worker_activity.zig:499	done	G5	-
+src/gui/app_workers.odin:283	model_window	Look up the context limit of a worker model	-	ui/app/worker_activity.zig:540	done	G5	-
+src/gui/app_workers.odin:287	model_window.find	Find a model by provider and model ID	-	ui/app/worker_activity.zig:530	done	G5	-
+src/gui/app_workers.odin:301	worker_reason_text	Name the reason a worker needs attention	activity_retry, wk_limit, wk_needs_answer, wk_no_report, wk_provider_failed, wk_report_nudge, wk_reported_blocked, wk_stalled, wk_waiting_lock	ui/app/worker_activity.zig:210	done	G5	-
+src/gui/app_workers.odin:318	worker_status_text	Show a worker state and its reason	-	ui/app/worker_activity.zig:245	done	G5	-
+src/gui/app_workers.odin:325	worker_state_text	Name worker lifecycle and cleanup state	wbar_status, wk_awaiting_you, wk_cleaning_up, wk_cleanup_pending, wk_paused, wk_queued, wk_waiting	ui/app/worker_activity.zig:226	done	G5	-
 src/gui/app_workers.odin:339	worker_empty_text	Explain why the worker timeline is empty	empty_session, gh_loading, wk_queued_extra_note, wk_queued_note, wk_queued_session_extra_note, wk_queued_session_note, wk_starting, worker_missing, worker_read_error, worker_unavailable	ui/app/worker_tabs.zig empty_text; ui/app/app.zig worker_empty_text	done	W1	held_session/held_extra/held_max not on the wire: queued note names workers_max
 src/gui/app_workers.odin:369	ymir_workers_dir	Resolve the current project's local worker directory	-	-	out	G5	Host owns this path.
 src/gui/app_workers.odin:377	session_workers_dir	Resolve the local worker directory for a session	-	-	out	G5	Host owns this path.
@@ -400,42 +400,42 @@ src/gui/app_workers.odin:402	subs_wait	Schedule or drain the local worker scan	-
 src/gui/app_workers.odin:420	subs_wait_live	Set the local poll interval from live activity	-	-	out	G5	Host events replace this scan.
 src/gui/app_workers.odin:435	viewing	Resolve the active worker by identity	-	ui/app/app.zig:450; ui/app/app.zig:434	done	G5	-
 src/gui/app_workers.odin:444	view	Use the selected worker as the timeline and file source	-	ui/app/app.zig draw_worker; ui/app/link.zig load_worker	done	W1	Files use the worker ID. The center draws the worker bar, not its transcript.
-src/gui/app_workers.odin:449	expanded	Keep expanded blocks for the active worker view	-	-	missing	G5	No worker timeline is drawn.
-src/gui/app_workers.odin:454	worker_running	Check whether the active worker runs	-	ui/app/worker_tabs.zig:28; ui/app/app.zig:1596	partial	G5	Displays state, but no worker timeline uses it.
+src/gui/app_workers.odin:449	expanded	Keep expanded blocks for the active worker view	-	ui/app/worker_tabs.zig:908; ui/app/app.zig:433	done	G5	-
+src/gui/app_workers.odin:454	worker_running	Check whether the active worker runs	-	ui/app/worker_tabs.zig:580; ui/app/app.zig:443	done	G5	-
 src/gui/app_workers.odin:460	worker_ticking	Decide whether to poll the local worker transcript	-	-	out	G5	Reads through the host wire.
-src/gui/app_workers.odin:465	open_worker	Open a worker view and restore its panel	-	ui/app/app.zig:315; ui/app/worker_tabs.zig:421	partial	G5	user decision zig-gui-tabs; opens a replaceable preview. No saved panel state restore found.
+src/gui/app_workers.odin:465	open_worker	Open a worker view and restore its panel	-	ui/app/app.zig:470; ui/app/worker_tabs.zig:815	done	G5	-
 src/gui/app_workers.odin:513	worker_stamp	Read transcript and WAL stamps	-	-	out	G5	The host supplies transcript rows.
 src/gui/app_workers.odin:535	wcache_free	Release a cached local worker transcript	-	-	out	G5	No local transcript cache.
 src/gui/app_workers.odin:544	wcache_clear	Clear the local worker view cache	-	-	out	G5	No local transcript cache.
-src/gui/app_workers.odin:550	wcache_put	Retain a worker view for a fast return	-	ui/app/link.zig load_worker	partial	W1	one view kept (the last worker), not 4
+src/gui/app_workers.odin:550	wcache_put	Retain a worker view for a fast return	-	ui/app/worker_tabs.zig:957; ui/app/app.zig:447	done	W1	-
 src/gui/app_workers.odin:585	worker_view_weight	Count retained worker view bytes	-	-	out	G5	No equivalent local cache.
 src/gui/app_workers.odin:594	worker_view_enter	Enter the worker timeline view	-	ui/app/link.zig load_worker, leave_worker	done	W1	Selects the worker and reads metadata, but does not restore timeline content.
-src/gui/app_workers.odin:603	wcache_take	Restore a cached worker view after a stamp check	-	ui/app/link.zig load_worker	partial	W1	one view kept (the last worker), not 4
-src/gui/app_workers.odin:633	worker_tabs	List worker tabs for the current session	-	ui/app/app.zig:429; ui/app/diff_view.zig:591	partial	G5	user decision zig-gui-tabs; supports preview and pin, but still adds running workers automatically.
-src/gui/app_workers.odin:639	ymir_worker_tabs	Restore the tab set for a specified session	-	ui/app/app.zig:683; ui/app/worker_tabs.zig:344	partial	G5	user decision zig-gui-tabs; saves order and pins, but still restores automatic tabs.
-src/gui/app_workers.odin:662	wtabs_adopt	Add a tab for a running worker	-	ui/app/worker_tabs.zig:386; ui/app/app.zig:382	partial	G5	user decision zig-gui-tabs; automatic adoption still runs and conflicts with click-only opening.
-src/gui/app_workers.odin:670	worker_listed	Decide whether to list a worker in the sidebar	-	ui/app/app.zig:335; ui/app/sidebar.zig:424	partial	G5	Uses dismissal state. Does not require a finished worker to have an open tab.
+src/gui/app_workers.odin:603	wcache_take	Restore a cached worker view after a stamp check	-	ui/app/worker_tabs.zig:1012; ui/app/app.zig:470	done	W1	-
+src/gui/app_workers.odin:633	worker_tabs	List worker tabs for the current session	-	ui/app/app.zig:722; ui/app/diff_view.zig:591	done	G5	-
+src/gui/app_workers.odin:639	ymir_worker_tabs	Restore the tab set for a specified session	-	ui/app/app.zig:747; ui/app/worker_tabs.zig:815	done	G5	-
+src/gui/app_workers.odin:662	wtabs_adopt	Add a tab for a running worker	-	ui/app/worker_tabs.zig:772; ui/app/app.zig:626	done	G5	-
+src/gui/app_workers.odin:670	worker_listed	Decide whether to list a worker in the sidebar	-	ui/app/app.zig:579	done	G5	-
 src/gui/app_workers.odin:679	dismissed	Check whether a worker is dismissed	-	ui/app/worker_tabs.zig:121	done	G5	-
 src/gui/app_workers.odin:684	dismiss	Dismiss a worker by ID and state	-	ui/app/worker_tabs.zig:138	done	G5	-
 src/gui/app_workers.odin:689	undismiss	Show a dismissed worker again	-	ui/app/worker_tabs.zig:153; ui/app/app.zig:315	done	G5	-
-src/gui/app_workers.odin:696	dismissals_follow_runs	Reconcile dismissals with run changes	-	ui/app/worker_tabs.zig:158; ui/app/worker_tabs.zig:178	partial	G5	Uses state from the wire, not the recorded end time.
+src/gui/app_workers.odin:696	dismissals_follow_runs	Reconcile dismissals with run changes	-	ui/app/worker_tabs.zig:413; ui/app/worker_tabs.zig:430	done	G5	-
 src/gui/app_workers.odin:717	slice_has	Find a stored run ID	-	ui/app/worker_tabs.zig:114	done	G5	-
 src/gui/app_workers.odin:723	slice_drop	Remove a stored dismissal by ID	-	ui/app/worker_tabs.zig:153	done	G5	-
-src/gui/app_workers.odin:731	wtab_open	Open or select a worker tab	-	ui/app/worker_tabs.zig:421; ui/app/worker_tabs.zig:438	partial	G5	user decision zig-gui-tabs; the preview can be replaced unless pinned.
+src/gui/app_workers.odin:731	wtab_open	Open or select a worker tab	-	ui/app/worker_tabs.zig:815	done	G5	-
 src/gui/app_workers.odin:739	wtab_close	Close a worker tab and block automatic reopening	-	ui/app/app.zig:460; ui/app/worker_tabs.zig:134	done	G5	-
-src/gui/app_workers.odin:748	dismiss_worker_id	Dismiss a resolved cleanup run from all open sessions	-	-	missing	G5	-
+src/gui/app_workers.odin:748	dismiss_worker_id	Dismiss a resolved cleanup run from all open sessions	-	ui/app/app.zig:502	done	G5	-
 src/gui/app_workers.odin:756	dismiss_workers	Dismiss the listed workers for a session	-	ui/app/app.zig:350	done	G5	-
-src/gui/app_workers.odin:776	wclean_add	Set a deadline for a finished worker to leave the list	-	ui/app/app.zig:399	partial	G5	Starts from the UI sweep, not the recorded end time.
+src/gui/app_workers.odin:776	wclean_add	Set a deadline for a finished worker to leave the list	-	ui/app/worker_tabs.zig:625	done	G5	-
 src/gui/app_workers.odin:784	ymir_worker_by_id	Find a worker in the current roster by ID	-	ui/app/worker_tabs.zig:307	done	G5	-
-src/gui/app_workers.odin:790	workers_sweep	Hide finished workers after a delay	-	ui/app/app.zig:399	partial	G5	Only sweeps open tabs of the current session and skips unconfirmed failures.
+src/gui/app_workers.odin:790	workers_sweep	Hide finished workers after a delay	-	ui/app/app.zig:645	done	G5	-
 src/gui/app_workers.odin:828	has_listed_workers	Check whether the session has workers to dismiss	-	ui/app/app.zig:341; ui/app/sidebar.zig:1018	done	G5	-
 src/gui/app_workers.odin:833	close_worker	Leave the worker view and return to Main	-	ui/app/app.zig:454; ui/app/app.zig:1604	done	G5	-
 src/gui/app_workers.odin:854	worker_publish	Install the selected worker's full transcript snapshot	-	ui/app/link.zig load_worker (set_worker_load ready/failed/missing)	done	W1	The worker read uses title and settings only.
 src/gui/app_workers.odin:867	load_worker	Load the selected worker's transcript	-	ui/app/link.zig load_worker	done	W1	session/subscribe full snapshot instead of a file read
 src/gui/app_workers.odin:902	worker_tick	Refresh the selected worker while it runs	-	ui/app/link.zig apply_worker	done	W1	live events of the subscription instead of a poll
-src/gui/app_workers.odin:908	refresh_projects	Refresh project sessions and their worker rosters	-	ui/app/link.zig:104; ui/app/link.zig:148	partial	G5	Uses host pages, not a scan of all local projects.
+src/gui/app_workers.odin:908	refresh_projects	Refresh project sessions and their worker rosters	-	ui/app/app.zig:553; ui/app/link.zig:923	done	G5	-
 src/gui/app_workers.odin:917	projects_drop_old	Release replaced session list storage	-	ui/app/app.zig:573	done	G5	-
-src/gui/app_workers.odin:927	reload_projects	Reload project session lists	-	ui/app/link.zig:83; ui/app/link.zig:148	partial	G5	Loads host pages instead of scanning local session file times.
+src/gui/app_workers.odin:927	reload_projects	Reload project session lists	-	ui/app/app.zig:564; ui/app/link.zig:923	done	G5	-
 src/gui/app_plan_popup.odin:45	worker_plan_default	Choose the worker's default plan or task page	-	ui/app/plan_popup.zig:220	done	G5	-
 src/gui/app_plan_popup.odin:52	plan_popup_ids	List the worker's owned and assigned plan pages	-	ui/app/plan_popup.zig:229	done	G5	-
 src/gui/app_plan_popup.odin:53	plan_popup_ids.add	Add a unique plan ID to the page list	-	ui/app/plan_popup.zig:74	done	G5	-

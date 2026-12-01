@@ -2,12 +2,13 @@
 const std = @import("std");
 const client = @import("ymir_client");
 const wire = client.wire;
+const worker_activity = @import("worker_activity.zig");
 const ID_MAX = client.client.SESSION_ID_BYTES_MAX;
-pub const WORKERS_MAX = 256;
-comptime {
-    std.debug.assert(ID_MAX <= std.math.maxInt(u8));
-}
-const Worker = enum(u16) { _ };
+
+/// The open session's workers, in roster order.
+pub const WORKERS_MAX: u32 = 64;
+pub const Worker = enum(u16) { _ };
+
 pub const State = enum(u8) {
     queued,
     running,
@@ -52,11 +53,13 @@ pub const Error = error{ TooManyWorkers, InvalidWorker };
 pub const Load = enum { loading, ready, failed, missing };
 
 const QUEUED_NOTE = "Queued: at most {d} workers run at once; it starts when one of them ends";
-pub const EMPTY_TEXT_BYTES_MAX = QUEUED_NOTE.len + 16;
+const QUEUED_SESSION_NOTE = "Queued: this session already has {d} workers running; it starts when one ends";
+const QUEUED_EXTRA_NOTE = "Queued: at most {d} workers (+{d} extra) run at once; it starts when one ends";
+const QUEUED_SESSION_EXTRA_NOTE = "Queued: this session already has {d} workers (+{d} extra) running; it starts when one ends";
+pub const EMPTY_TEXT_BYTES_MAX = QUEUED_SESSION_EXTRA_NOTE.len + 32;
 
 /// Why the timeline of the worker on screen has no rows; `state` null: no worker is on screen.
-/// The texts are src/i18n/i18n.odin:800-909 (EN). The wire does not give the held slots
-/// (held_session, held_extra, held_max): a queued worker names the `workers_max` setting.
+/// The texts are src/i18n/i18n.odin:800-909 (EN).
 // reference: src/gui/app_workers.odin:339 (worker_empty_text)
 pub fn empty_text(
     buffer: *[EMPTY_TEXT_BYTES_MAX]u8,
@@ -64,9 +67,31 @@ pub fn empty_text(
     load: Load,
     workers_max: i32,
 ) []const u8 {
+    return empty_text_held(buffer, state, load, workers_max, false, 0);
+}
+
+/// Queue-aware variant of `empty_text` when held-slot metadata is known.
+pub fn empty_text_held(
+    buffer: *[EMPTY_TEXT_BYTES_MAX]u8,
+    state: ?State,
+    load: Load,
+    held_max: i32,
+    held_session: bool,
+    held_extra: i32,
+) []const u8 {
     const worker = state orelse return "Transcript unavailable";
-    if (worker == .queued) return std.mem.print(buffer, QUEUED_NOTE, .{workers_max}) catch
-        unreachable;
+    if (worker == .queued) {
+        if (held_session and held_extra > 0) {
+            return std.mem.print(buffer, QUEUED_SESSION_EXTRA_NOTE, .{ held_max, held_extra }) catch unreachable;
+        }
+        if (held_session) {
+            return std.mem.print(buffer, QUEUED_SESSION_NOTE, .{held_max}) catch unreachable;
+        }
+        if (held_extra > 0) {
+            return std.mem.print(buffer, QUEUED_EXTRA_NOTE, .{ held_max, held_extra }) catch unreachable;
+        }
+        return std.mem.print(buffer, QUEUED_NOTE, .{held_max}) catch unreachable;
+    }
     return switch (load) {
         .loading => "Loading…",
         .missing => switch (worker) {
@@ -83,6 +108,171 @@ const DISPLAY_BYTES_MAX = 96;
 /// The host's limit of `display_description` (server/src/workers/tools.zig: "≤320 bytes").
 const DESCRIPTION_BYTES_MAX = 320;
 const PLAN_LABEL_BYTES_MAX = "P step ".len + 2 * 19; // Two positive i64 values.
+const AGENT_BYTES_MAX = 32;
+const MODEL_BYTES_MAX = 64;
+const THINKING_BYTES_MAX = 16;
+const RESULT_BYTES_MAX = 192;
+const PLAN_SUMMARY_BYTES_MAX = 96;
+
+/// Inline bounded UTF-8 text slot.
+fn InlineText(comptime max_bytes: usize) type {
+    return struct {
+        const Self = @This();
+        bytes: [max_bytes]u8 = undefined,
+        len: u16 = 0,
+
+        pub fn set(self: *Self, text: []const u8) void {
+            const clipped = @import("markdown.zig").clip_utf8(text, max_bytes);
+            @memcpy(self.bytes[0..clipped.len], clipped);
+            self.len = @intCast(clipped.len);
+        }
+
+        pub fn get(self: *const Self) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+}
+
+/// S8 wire metadata kept per worker in the open session's roster.
+pub const Meta = struct {
+    kind: worker_activity.WorkerKind = .ymir,
+    role: worker_activity.WorkerRole = .unknown,
+    specialty: worker_activity.WorkerSpecialty = .unknown,
+    activity: worker_activity.Activity = .unknown,
+    reason: worker_activity.Reason = .none,
+    cleanup: worker_activity.CleanupPhase = .none,
+    needs_you: bool = false,
+    paused: bool = false,
+    diff_add: i32 = 0,
+    diff_del: i32 = 0,
+    diff_files: i32 = 0,
+    diff_ready: bool = false,
+    diff_pending: bool = false,
+    diff_shared: bool = false,
+    depth: u8 = 0,
+    started_ms: i64 = 0,
+    ended_ms: i64 = 0,
+    input: i64 = 0,
+    output: i64 = 0,
+    ctx_tokens: i64 = 0,
+    ctx_window: i64 = 0,
+    cost: f64 = 0,
+    cost_kind: worker_activity.CostKind = .unknown,
+    agent: InlineText(AGENT_BYTES_MAX) = .{},
+    model: InlineText(MODEL_BYTES_MAX) = .{},
+    thinking: InlineText(THINKING_BYTES_MAX) = .{},
+    of: InlineText(ID_MAX) = .{},
+    parent_id: InlineText(ID_MAX) = .{},
+    result: InlineText(RESULT_BYTES_MAX) = .{},
+    plan_summary: InlineText(PLAN_SUMMARY_BYTES_MAX) = .{},
+    plan_done: u32 = 0,
+    plan_total: u32 = 0,
+    plan_in_progress: u32 = 0,
+    plan_blocked: u32 = 0,
+
+    pub fn from_wire(data: wire.WorkerInfo) Meta {
+        var meta: Meta = .{
+            .role = worker_activity.WorkerRole.parse(data.role),
+            .activity = worker_activity.Activity.parse(data.activity),
+            .reason = worker_activity.Reason.parse(data.reason),
+            .cleanup = parse_cleanup_phase(data.phase),
+            .needs_you = data.needs_you,
+            .paused = data.paused,
+            .diff_add = @intCast(std.math.clamp(data.diff_add, std.math.minInt(i32), std.math.maxInt(i32))),
+            .diff_del = @intCast(std.math.clamp(data.diff_del, std.math.minInt(i32), std.math.maxInt(i32))),
+            .diff_files = @intCast(std.math.clamp(data.diff_files, std.math.minInt(i32), std.math.maxInt(i32))),
+            .diff_ready = data.diff_ready,
+            .depth = @intCast(@min(@max(data.depth, 0), 255)),
+            .started_ms = data.started_ms,
+            .ended_ms = data.ended_ms,
+        };
+        if (std.mem.eql(u8, data.role, "reviewer") or std.mem.eql(u8, data.role, "review")) {
+            meta.role = .worker;
+            meta.specialty = .review;
+        }
+        if (data.agent.len > 0) meta.agent.set(data.agent);
+        if (data.model.len > 0) meta.model.set(data.model);
+        if (data.of.len > 0) meta.of.set(data.of);
+        if (data.parent_id.len > 0) meta.parent_id.set(data.parent_id);
+        const body = if (data.@"error".len > 0) data.@"error" else data.result;
+        if (body.len > 0) meta.result.set(body);
+        if (data.usage) |u| {
+            meta.input = u.input;
+            meta.output = u.output;
+            meta.cost = u.cost;
+            if (u.cost > 0) meta.cost_kind = .reported;
+            meta.ctx_tokens = u.input + u.cache_read;
+        }
+        if (data.plan_summary) |ps| {
+            meta.plan_done = @intCast(@max(ps.steps_done, 0));
+            meta.plan_total = @intCast(@max(ps.steps_total, 0));
+            if (ps.steps_total > 0) {
+                var ps_buf: [PLAN_SUMMARY_BYTES_MAX]u8 = undefined;
+                const formatted = if (ps.title.len > 0)
+                    std.mem.print(&ps_buf, "{s}: {d}/{d} done", .{ ps.title, ps.steps_done, ps.steps_total }) catch ""
+                else
+                    std.mem.print(&ps_buf, "Plan {d}/{d} done", .{ ps.steps_done, ps.steps_total }) catch "";
+                if (formatted.len > 0) meta.plan_summary.set(formatted);
+            }
+        }
+        return meta;
+    }
+
+    pub fn snapshot(self: *const Meta, state: State) worker_activity.Snapshot {
+        return .{
+            .kind = self.kind,
+            .state = state,
+            .role = self.role,
+            .specialty = self.specialty,
+            .activity = self.activity,
+            .reason = self.reason,
+            .cleanup = self.cleanup,
+            .needs_you = self.needs_you,
+            .paused = self.paused,
+            .model = self.model.get(),
+            .thinking = self.thinking.get(),
+            .input = self.input,
+            .output = self.output,
+            .ctx_tokens = self.ctx_tokens,
+            .ctx_window = self.ctx_window,
+            .cost = self.cost,
+            .cost_kind = self.cost_kind,
+        };
+    }
+};
+
+fn parse_cleanup_phase(phase: []const u8) worker_activity.CleanupPhase {
+    if (phase.len == 0) return .none;
+    const WirePhase = enum {
+        cleaning,
+        cleanup_active,
+        cleanup_waiting,
+        cleanup_pending,
+        awaiting_cleanup,
+    };
+    const parsed = std.meta.stringToEnum(WirePhase, phase) orelse return .none;
+    return switch (parsed) {
+        .cleaning, .cleanup_active => .active,
+        .cleanup_waiting, .cleanup_pending, .awaiting_cleanup => .waiting,
+    };
+}
+
+/// Compact sidebar metadata for background sessions' workers.
+pub const BackgroundMeta = struct {
+    role: worker_activity.WorkerRole = .unknown,
+    needs_you: bool = false,
+    paused: bool = false,
+    diff_add: i32 = 0,
+    diff_del: i32 = 0,
+    diff_files: i32 = 0,
+    diff_ready: bool = false,
+    started_ms: i64 = 0,
+    ended_ms: i64 = 0,
+    depth: u8 = 0,
+    name: InlineText(AGENT_BYTES_MAX) = .{},
+    of: InlineText(ID_MAX) = .{},
+    parent_id: InlineText(ID_MAX) = .{},
+};
 
 const Identity = struct {
     display: [DISPLAY_BYTES_MAX]u8 = undefined,
@@ -108,7 +298,7 @@ fn display_text(value: wire.Value) []const u8 {
     if (field != .string or field.string.len > DISPLAY_BYTES_MAX) return "";
     const view = std.unicode.Utf8View.init(field.string) catch return "";
     var it = view.iterator();
-    while (it.nextCodepoint()) |r| switch (r) {
+    while (it.nextCodepoint()) |cp| switch (cp) {
         0...0x1f,
         0x7f...0x9f,
         0x61c,
@@ -120,6 +310,7 @@ fn display_text(value: wire.Value) []const u8 {
     };
     return field.string;
 }
+
 pub const RunId = struct {
     bytes: [ID_MAX]u8 = undefined,
     len: u8,
@@ -179,7 +370,12 @@ pub const Dismissals = struct {
     }
 
     pub fn hide(list: *Dismissals, id: []const u8, state: State) void {
-        list.set(id, if (state.known_end()) .ended else .held);
+        list.hide_at(id, state, 0);
+    }
+
+    pub fn hide_at(list: *Dismissals, id: []const u8, state: State, ended_ms: i64) void {
+        const ended = state.known_end() or (state == .failed and ended_ms != 0);
+        list.set(id, if (ended) .ended else .held);
     }
 
     fn set(list: *Dismissals, id: []const u8, phase: Phase) void {
@@ -197,12 +393,19 @@ pub const Dismissals = struct {
         if (list.find(id)) |i| list.entries.swapRemove(i);
     }
 
-    /// A held dismissal survives both an ambiguous failure and a missing row.
-    fn observe(phase: *Phase, state: State) void {
-        if (phase.* == .closed) return;
-        if (state.known_end()) {
+    /// A held dismissal survives both an ambiguous failure (ended_ms == 0) and a missing row.
+    /// An end counts once recorded (`ended_ms != 0` or `state.known_end()`)
+    /// (dismissals_follow_runs, src/gui/app_workers.odin:696-715).
+    fn observe(phase: *Phase, state: State, ended_ms: i64, cleaning: bool) void {
+        if (phase.* == .closed) {
+            if (state != .running and (state.known_end() or ended_ms != 0)) {
+                phase.* = .reopen;
+            }
+            return;
+        }
+        if (state.known_end() or (state == .failed and ended_ms != 0)) {
             phase.* = .ended;
-        } else if (state == .running and phase.* == .ended) {
+        } else if (state == .running and !cleaning and phase.* == .ended) {
             phase.* = .reopen;
         }
     }
@@ -212,9 +415,15 @@ pub const Dismissals = struct {
         const id = tabs.session_id(index);
         const i = list.find(id) orelse return;
         const phase = &list.entries.items(.phase)[i];
-        observe(phase, tabs.states[index]);
+        const was_closed = phase.* == .closed;
+        observe(
+            phase,
+            tabs.states[index],
+            tabs.meta[index].ended_ms,
+            tabs.meta[index].cleanup != .none,
+        );
         if (phase.* != .reopen) return;
-        tabs.reopen(worker);
+        if (!was_closed) tabs.reopen(worker);
         list.entries.swapRemove(i);
     }
 
@@ -238,9 +447,10 @@ pub const Dismissals = struct {
             const id = list.entries.items(.id)[i].get();
             const phase = &list.entries.items(.phase)[i];
             const end = range.start + range.count;
-            for (rows.ids[range.start..end], rows.states[range.start..end]) |*row, state| {
+            for (rows.ids[range.start..end], rows.states[range.start..end], rows.meta[range.start..end]) |*row, state, meta| {
                 if (!std.mem.eql(u8, row.get(), id)) continue;
-                observe(phase, state);
+                observe(phase, state, meta.ended_ms, false);
+                if (phase.* == .reopen) list.entries.swapRemove(i);
                 break;
             } else if (phase.* != .held) {
                 list.entries.swapRemove(i);
@@ -260,6 +470,7 @@ pub const Background = struct {
     owner_count: u32 = 0,
     ids: [WORKERS_MAX]RunId = undefined,
     states: [WORKERS_MAX]State = undefined,
+    meta: [WORKERS_MAX]BackgroundMeta = undefined,
     count: u32 = 0,
 
     pub fn range(self: *const Background, owner: []const u8) Range {
@@ -282,12 +493,35 @@ pub const Background = struct {
                 return error.InvalidWorker;
             self.ids[self.count] = try RunId.from(entry.session);
             self.states[self.count] = state;
+            var bg_meta: BackgroundMeta = .{
+                .role = worker_activity.WorkerRole.parse(entry.role),
+                .needs_you = entry.needs_you,
+                .paused = entry.paused,
+                .diff_add = @intCast(std.math.clamp(entry.diff_add, std.math.minInt(i32), std.math.maxInt(i32))),
+                .diff_del = @intCast(std.math.clamp(entry.diff_del, std.math.minInt(i32), std.math.maxInt(i32))),
+                .diff_files = @intCast(std.math.clamp(entry.diff_files, std.math.minInt(i32), std.math.maxInt(i32))),
+                .diff_ready = entry.diff_ready,
+                .started_ms = entry.started_ms,
+                .ended_ms = entry.ended_ms,
+                .depth = @intCast(@min(@max(entry.depth, 0), 255)),
+            };
+            if (entry.name.len > 0) bg_meta.name.set(entry.name);
+            if (entry.of.len > 0) bg_meta.of.set(entry.of);
+            if (entry.parent_id.len > 0) bg_meta.parent_id.set(entry.parent_id);
+            self.meta[self.count] = bg_meta;
             self.count += 1;
         }
         self.owners[self.owner_count] = owner_id;
         self.ranges[self.owner_count] = .{ .start = start, .count = self.count - start };
         self.owner_count += 1;
     }
+};
+
+/// Scheduled auto-cleanup entry for a finished worker (Wclean, src/gui/app_workers.odin:769).
+pub const Wclean = struct {
+    id: RunId,
+    at: u64,
+    plan: bool = false,
 };
 
 pub const Tabs = struct {
@@ -298,7 +532,9 @@ pub const Tabs = struct {
     view_keys: [WORKERS_MAX]u64 = undefined,
     states: [WORKERS_MAX]State = undefined,
     cleanup_at: [WORKERS_MAX]?u64 = undefined,
+    cleanup_plan: [WORKERS_MAX]bool = @splat(false),
     identities: [WORKERS_MAX]Identity = undefined,
+    meta: [WORKERS_MAX]Meta = undefined,
     plan_labels: [WORKERS_MAX][PLAN_LABEL_BYTES_MAX]u8 = undefined,
     plan_lengths: [WORKERS_MAX]u8 = undefined,
     plans: [WORKERS_MAX]i64 = @splat(0),
@@ -322,6 +558,11 @@ pub const Tabs = struct {
         return @backingInt(self.opened[tab]);
     }
 
+    pub fn snapshot(self: *const Tabs, index: u32) worker_activity.Snapshot {
+        std.debug.assert(index < self.count);
+        return self.meta[index].snapshot(self.states[index]);
+    }
+
     pub fn status(self: *const Tabs, index: u32) []const u8 {
         return switch (self.states[index]) {
             .queued => "Queued",
@@ -334,8 +575,17 @@ pub const Tabs = struct {
         };
     }
 
+    /// True when the active worker tab is currently running
+    /// (worker_running, src/gui/app_workers.odin:454).
+    pub fn active_running(self: *const Tabs) bool {
+        const tab = self.active orelse return false;
+        return self.states[self.index_at(tab)] == .running;
+    }
+
     pub fn icon_color(self: *const Tabs, tab: u32) @import("ymui").command.ColorToken {
-        return self.states[self.index_at(tab)].color();
+        const idx = self.index_at(tab);
+        if (self.meta[idx].cleanup != .none and self.states[idx] != .failed) return .warning;
+        return self.states[idx].color();
     }
 
     pub fn set_name(self: *Tabs, worker: Worker, title: []const u8) void {
@@ -371,6 +621,17 @@ pub const Tabs = struct {
         return null;
     }
 
+    /// Schedule a finished worker for automatic cleanup (wclean_add, src/gui/app_workers.odin:776).
+    pub fn schedule_cleanup(self: *Tabs, index: u32, at: u64, from_plan: bool) void {
+        std.debug.assert(index < self.count);
+        if (self.cleanup_at[index] != null) {
+            self.cleanup_plan[index] = self.cleanup_plan[index] or from_plan;
+            return;
+        }
+        self.cleanup_at[index] = at;
+        self.cleanup_plan[index] = from_plan;
+    }
+
     pub fn update(self: *Tabs, data: wire.WorkerInfo) Error!void {
         const next = std.meta.stringToEnum(State, data.state) orelse return error.InvalidWorker;
         if (data.session.len == 0 or data.session.len > ID_MAX) return error.InvalidWorker;
@@ -381,7 +642,9 @@ pub const Tabs = struct {
             self.lengths[i] = @intCast(data.session.len);
             self.view_keys[i] = std.hash.Wyhash.hash(0, data.session);
             self.identities[i] = .{};
+            self.meta[i] = .{};
             self.cleanup_at[i] = null;
+            self.cleanup_plan[i] = false;
             self.plans[i] = 0;
             self.plan_steps[i] = 0;
             self.own_plans[i] = 0;
@@ -392,8 +655,19 @@ pub const Tabs = struct {
             break :add @as(Worker, @fromBackingInt(i));
         };
         const i = @backingInt(worker);
-        if (self.states[i] != next) self.cleanup_at[i] = null;
+        if (self.states[i] != next) {
+            self.cleanup_at[i] = null;
+            self.cleanup_plan[i] = false;
+        }
         self.states[i] = next;
+        const incoming_meta = Meta.from_wire(data);
+        self.meta[i] = incoming_meta;
+        if (self.meta[i].ctx_window <= 0 and self.meta[i].model.len > 0) {
+            self.meta[i].ctx_window = worker_activity.model_window(&.{}, self.meta[i].model.get());
+        }
+        if (data.name.len > 0 and self.identities[i].name_len == null) {
+            self.set_name(worker, data.name);
+        }
         const plan = data.plan orelse 0;
         const step = data.step orelse 0;
         self.plans[i] = plan;
@@ -407,35 +681,79 @@ pub const Tabs = struct {
 
     /// Rebuild by session id, not snapshot order. An absent worker loses its tab.
     pub fn load(self: *Tabs, list: []const wire.WorkerInfo) bool {
-        var next: Tabs = .{};
+        const Saved = struct {
+            id: RunId,
+            state: State,
+            identity: Identity,
+            own_plan: i64,
+            plan_pick: i64,
+            plan_popup: bool,
+            cleanup_at: ?u64,
+            cleanup_plan: bool,
+        };
+        const OpenSaved = struct { id: RunId, kind: Kind, active: bool };
+
+        var saved: [WORKERS_MAX]Saved = undefined;
+        const saved_count = self.count;
+        for (0..saved_count) |i| {
+            saved[i] = .{
+                .id = RunId.from(self.session_id(@intCast(i))) catch unreachable,
+                .state = self.states[i],
+                .identity = self.identities[i],
+                .own_plan = self.own_plans[i],
+                .plan_pick = self.plan_picks[i],
+                .plan_popup = self.plan_popups[i],
+                .cleanup_at = self.cleanup_at[i],
+                .cleanup_plan = self.cleanup_plan[i],
+            };
+        }
+        var open_saved: [WORKERS_MAX]OpenSaved = undefined;
+        const open_saved_count = self.open_count;
+        for (0..open_saved_count) |i| {
+            open_saved[i] = .{
+                .id = RunId.from(self.session_id(self.index_at(@intCast(i)))) catch unreachable,
+                .kind = self.kinds[i],
+                .active = self.active == @as(u32, @intCast(i)),
+            };
+        }
+
+        self.count = 0;
+        self.open_count = 0;
+        self.active = null;
+
         // workers/list is in start order. Keep the newest workers when history is long.
         const start = list.len -| WORKERS_MAX;
         var partial = start != 0;
         for (list[start..]) |entry| {
-            next.update(entry) catch {
+            self.update(entry) catch {
                 partial = true;
                 continue;
             };
-            if (self.find(entry.session)) |old| {
-                const i = @backingInt(next.find(entry.session).?);
-                const previous = @backingInt(old);
-                next.identities[i] = self.identities[previous];
-                next.own_plans[i] = self.own_plans[previous];
-                next.plan_picks[i] = self.plan_picks[previous];
-                next.plan_popups[i] = self.plan_popups[previous];
-                if (next.states[i] == self.states[previous]) {
-                    next.cleanup_at[i] = self.cleanup_at[previous];
+            const worker = self.find(entry.session) orelse continue;
+            const i = @backingInt(worker);
+            for (saved[0..saved_count]) |old| {
+                if (!std.mem.eql(u8, old.id.get(), entry.session)) continue;
+                self.identities[i] = old.identity;
+                if (entry.name.len > 0 and self.identities[i].name_len == null) {
+                    self.set_name(worker, entry.name);
                 }
+                self.own_plans[i] = old.own_plan;
+                self.plan_picks[i] = old.plan_pick;
+                self.plan_popups[i] = old.plan_popup;
+                if (self.states[i] == old.state) {
+                    self.cleanup_at[i] = old.cleanup_at;
+                    self.cleanup_plan[i] = old.cleanup_plan;
+                }
+                break;
             }
         }
-        for (0..self.open_count) |i| {
-            const worker = next.find(self.session_id(self.index_at(@intCast(i)))) orelse continue;
-            next.opened[next.open_count] = worker;
-            next.kinds[next.open_count] = self.kinds[i];
-            if (self.active == @as(u32, @intCast(i))) next.active = next.open_count;
-            next.open_count += 1;
+        for (open_saved[0..open_saved_count]) |old_tab| {
+            const worker = self.find(old_tab.id.get()) orelse continue;
+            self.opened[self.open_count] = worker;
+            self.kinds[self.open_count] = old_tab.kind;
+            if (old_tab.active) self.active = self.open_count;
+            self.open_count += 1;
         }
-        self.* = next;
         return partial;
     }
 
@@ -454,6 +772,7 @@ pub const Tabs = struct {
     pub fn adopt(self: *Tabs, list: *const Dismissals, index: u32) void {
         std.debug.assert(index < self.count);
         if (self.states[index] != .running) return;
+        if (self.meta[index].cleanup != .none) return;
         if (list.blocks_tab(self.session_id(index))) return;
         self.reopen(@fromBackingInt(@as(u16, @intCast(index))));
     }
@@ -484,6 +803,13 @@ pub const Tabs = struct {
 
     pub fn is_pinned(self: *const Tabs, tab: u32) bool {
         return tab < self.open_count and self.kinds[tab] == .pinned;
+    }
+
+    pub fn find_tab(self: *const Tabs, worker: Worker) ?u32 {
+        for (0..self.open_count) |i| {
+            if (self.opened[i] == worker) return @intCast(i);
+        }
+        return null;
     }
 
     pub fn open(self: *Tabs, index: u32) void {
@@ -559,3 +885,455 @@ pub const Tabs = struct {
         }
     }
 };
+
+// ---- Worker View Cache (wcache_put, wcache_take, src/gui/app_workers.odin:482-629) ----
+
+/// Maximum cached worker views retained for fast tab switching.
+pub const WCACHE_MAX: usize = 4;
+/// Maximum total payload budget across inactive cached worker views (32 MiB).
+pub const WCACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Validation stamp identifying an unchanged worker transcript snapshot.
+pub const ViewStamp = struct {
+    revision: u64 = 0,
+    row_count: usize = 0,
+    settled: bool = false,
+
+    pub fn eql(a: ViewStamp, b: ViewStamp) bool {
+        return a.revision == b.revision and a.row_count == b.row_count and a.settled == b.settled;
+    }
+};
+
+/// Expanded tool/thinking block set for a timeline view (expanded, src/gui/app_workers.odin:449).
+pub const ExpandedSet = std.AutoHashMapUnmanaged(u32, bool);
+
+/// Return the expanded block map for the active view (worker view vs main session).
+pub fn active_expanded(
+    viewing_worker: bool,
+    main_expanded: *ExpandedSet,
+    worker_expanded: *ExpandedSet,
+) *ExpandedSet {
+    return if (viewing_worker) worker_expanded else main_expanded;
+}
+
+/// Cached inactive worker view state kept across tab switches.
+pub const CachedView = struct {
+    kind: worker_activity.WorkerKind = .ymir,
+    id: RunId,
+    stamp: ViewStamp = .{},
+    weight: usize = 0,
+    timeline: client.timeline.Timeline,
+    expanded: ExpandedSet = .empty,
+
+    pub fn deinit(self: *CachedView, gpa: std.mem.Allocator) void {
+        self.timeline.deinit();
+        self.expanded.deinit(gpa);
+    }
+};
+
+/// Bounded LRU-FIFO cache of up to `WCACHE_MAX` worker views within `WCACHE_BYTES`.
+pub const WorkerViewCache = struct {
+    entries: std.ArrayList(CachedView) = .empty,
+
+    pub fn deinit(self: *WorkerViewCache, gpa: std.mem.Allocator) void {
+        self.clear(gpa);
+        self.entries.deinit(gpa);
+    }
+
+    pub fn clear(self: *WorkerViewCache, gpa: std.mem.Allocator) void {
+        for (self.entries.items) |*entry| entry.deinit(gpa);
+        self.entries.clearRetainingCapacity();
+    }
+
+    pub fn total_weight(self: *const WorkerViewCache) usize {
+        var total: usize = 0;
+        for (self.entries.items) |entry| total += entry.weight;
+        return total;
+    }
+
+    /// Retain `timeline` and `expanded` for `(kind, id)` if within budget, taking ownership.
+    /// Rejects oversized views (`weight > WCACHE_BYTES`) and frees them instead
+    /// (wcache_put, src/gui/app_workers.odin:550-585).
+    pub fn put(
+        self: *WorkerViewCache,
+        gpa: std.mem.Allocator,
+        kind: worker_activity.WorkerKind,
+        id_str: []const u8,
+        stamp: ViewStamp,
+        weight: usize,
+        timeline: *client.timeline.Timeline,
+        expanded: *ExpandedSet,
+    ) void {
+        const id = RunId.from(id_str) catch {
+            timeline.clear();
+            expanded.clearRetainingCapacity();
+            return;
+        };
+        if (weight > WCACHE_BYTES) {
+            timeline.clear();
+            expanded.clearRetainingCapacity();
+            return;
+        }
+        // Replace any older entry for the same worker first.
+        for (self.entries.items, 0..) |*entry, k| {
+            if (entry.kind == kind and std.mem.eql(u8, entry.id.get(), id.get())) {
+                entry.deinit(gpa);
+                _ = self.entries.orderedRemove(k);
+                break;
+            }
+        }
+        var used = self.total_weight();
+        while (self.entries.items.len > 0 and
+            (self.entries.items.len >= WCACHE_MAX or used + weight > WCACHE_BYTES))
+        {
+            used -= self.entries.items[0].weight;
+            self.entries.items[0].deinit(gpa);
+            _ = self.entries.orderedRemove(0);
+        }
+        self.entries.append(gpa, .{
+            .kind = kind,
+            .id = id,
+            .stamp = stamp,
+            .weight = weight,
+            .timeline = timeline.*,
+            .expanded = expanded.*,
+        }) catch {
+            timeline.clear();
+            expanded.clearRetainingCapacity();
+            return;
+        };
+        timeline.* = .init(gpa);
+        expanded.* = .empty;
+    }
+
+    /// Restore a cached view if its stamp matches `expected_stamp` (or if `expected_stamp == null`).
+    /// A mismatched entry is evicted instead of serving stale bytes
+    /// (wcache_take, src/gui/app_workers.odin:603-629).
+    pub fn take(
+        self: *WorkerViewCache,
+        gpa: std.mem.Allocator,
+        kind: worker_activity.WorkerKind,
+        id_str: []const u8,
+        expected_stamp: ?ViewStamp,
+        timeline: *client.timeline.Timeline,
+        expanded: *ExpandedSet,
+    ) ?ViewStamp {
+        for (self.entries.items, 0..) |*entry, k| {
+            if (entry.kind != kind or !std.mem.eql(u8, entry.id.get(), id_str)) continue;
+            if (expected_stamp) |want| {
+                if (!entry.stamp.eql(want)) {
+                    entry.deinit(gpa);
+                    _ = self.entries.orderedRemove(k);
+                    return null;
+                }
+            }
+            const restored = self.entries.orderedRemove(k);
+            timeline.deinit();
+            expanded.deinit(gpa);
+            timeline.* = restored.timeline;
+            expanded.* = restored.expanded;
+            return restored.stamp;
+        }
+        return null;
+    }
+};
+
+// ---- Panel keep per view (open_worker / close_worker, src/gui/app_workers.odin:465, 837) ----
+
+pub const PanelChoice = struct {
+    right_open: bool = false,
+    diff_tab: u8 = 0,
+};
+
+pub const PanelKeep = struct {
+    const Entry = struct {
+        key: RunId,
+        choice: PanelChoice,
+    };
+    entries: std.ArrayList(Entry) = .empty,
+
+    pub fn deinit(self: *PanelKeep, gpa: std.mem.Allocator) void {
+        self.entries.deinit(gpa);
+    }
+
+    pub fn save(self: *PanelKeep, gpa: std.mem.Allocator, id_str: []const u8, choice: PanelChoice) void {
+        const key = RunId.from(id_str) catch return;
+        for (self.entries.items) |*e| {
+            if (std.mem.eql(u8, e.key.get(), key.get())) {
+                e.choice = choice;
+                return;
+            }
+        }
+        self.entries.append(gpa, .{ .key = key, .choice = choice }) catch {};
+    }
+
+    pub fn load(self: *const PanelKeep, id_str: []const u8) ?PanelChoice {
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.key.get(), id_str)) return e.choice;
+        }
+        return null;
+    }
+};
+
+// ---- Session / Delegate / Poll helpers (src/gui/app_workers.odin:35-268) ----
+
+/// Poll cadence for refreshing open sessions' worker rosters (SUBS_MS, src/gui/app_workers.odin:59).
+pub const SUBS_MS: u64 = 2000;
+
+/// Generation-guarded polling cadence tracker (subs_invalidate, subs_scan, worker_poll_apply).
+pub const PollCadence = struct {
+    generation: u64 = 0,
+    next_ms: u64 = 0,
+    pending: bool = false,
+
+    pub fn invalidate(self: *PollCadence) void {
+        self.generation +%= 1;
+        self.next_ms = 0;
+    }
+
+    /// True when a new roster poll should be issued at `now_ms`.
+    pub fn start_scan(self: *PollCadence, now_ms: u64) ?u64 {
+        if (self.pending or now_ms < self.next_ms) return null;
+        self.next_ms = now_ms +| SUBS_MS;
+        self.pending = true;
+        return self.generation;
+    }
+
+    /// Complete a poll; returns false when the snapshot is from a stale generation.
+    pub fn finish_scan(self: *PollCadence, poll_generation: u64) bool {
+        self.pending = false;
+        if (poll_generation != self.generation) {
+            self.next_ms = 0;
+            return false;
+        }
+        return true;
+    }
+};
+
+/// Open session descriptor for `run_owner` (src/gui/app_workers.odin:35-46).
+pub const OpenSessionRef = struct {
+    id: []const u8,
+    is_btw: bool = false,
+    parent_id: []const u8 = "",
+};
+
+/// Assign a worker run's parent string to its open root session index.
+/// Strips the `"sup:"` prefix and resolves `/btw` side sessions to their parent root session
+/// (run_owner, src/gui/app_workers.odin:35-46).
+pub fn run_owner(
+    open_sessions: []const OpenSessionRef,
+    parent: []const u8,
+    side_parent_id: []const u8,
+) ?usize {
+    const file = if (std.mem.startsWith(u8, parent, "sup:")) parent["sup:".len..] else parent;
+    if (file.len == 0) return null;
+    for (open_sessions, 0..) |sess, i| {
+        if (!std.mem.eql(u8, file, sess.id)) continue;
+        if (sess.is_btw and sess.parent_id.len > 0) {
+            for (open_sessions, 0..) |root, ri| {
+                if (!root.is_btw and std.mem.eql(u8, root.id, sess.parent_id)) return ri;
+            }
+        }
+        return i;
+    }
+    // Closed /btw side session whose parent root session is still open.
+    if (side_parent_id.len > 0) {
+        for (open_sessions, 0..) |sess, i| {
+            if (!sess.is_btw and std.mem.eql(u8, sess.id, side_parent_id)) return i;
+        }
+    }
+    return null;
+}
+
+/// Mutable delegate row updated from a matching registry run
+/// (delegates_follow_runs, src/gui/app_workers.odin:191-265).
+pub const DelegateRow = struct {
+    id: RunId,
+    state: State = .running,
+    display_title: InlineText(DISPLAY_BYTES_MAX) = .{},
+    name: InlineText(TITLE_BYTES_MAX) = .{},
+    meta: Meta = .{},
+};
+
+/// Synchronize delegate rows with authoritative registry run facts in `runs`.
+/// Returns true when any delegate row changed.
+pub fn delegates_follow_runs(delegates: []DelegateRow, runs: *const Tabs) bool {
+    var changed = false;
+    for (delegates) |*d| {
+        const w = runs.find(d.id.get()) orelse continue;
+        const r_idx = @backingInt(w);
+        const r_ident = &runs.identities[r_idx];
+        const r_meta = &runs.meta[r_idx];
+        const r_state = runs.states[r_idx];
+
+        const r_display = r_ident.display[0..r_ident.display_len];
+        if (!std.mem.eql(u8, d.display_title.get(), r_display)) {
+            d.display_title.set(r_display);
+            changed = true;
+        }
+        if (r_ident.name_len) |nlen| {
+            const r_name = r_ident.name[0..nlen];
+            if (!std.mem.eql(u8, d.name.get(), r_name)) {
+                d.name.set(r_name);
+                changed = true;
+            }
+        }
+        if (d.meta.role != r_meta.role or d.meta.specialty != r_meta.specialty) {
+            d.meta.role = r_meta.role;
+            d.meta.specialty = r_meta.specialty;
+            changed = true;
+        }
+        if (!std.mem.eql(u8, d.meta.agent.get(), r_meta.agent.get())) {
+            d.meta.agent = r_meta.agent;
+            changed = true;
+        }
+        if (d.state != r_state or d.meta.cleanup != r_meta.cleanup or d.meta.needs_you != r_meta.needs_you or
+            (r_meta.cleanup != .none and !std.mem.eql(u8, d.meta.result.get(), r_meta.result.get())))
+        {
+            d.state = r_state;
+            d.meta.cleanup = r_meta.cleanup;
+            d.meta.needs_you = r_meta.needs_you;
+            if (r_meta.result.len > 0) d.meta.result = r_meta.result;
+            changed = true;
+        }
+        if (d.meta.diff_add != r_meta.diff_add or d.meta.diff_del != r_meta.diff_del or
+            d.meta.diff_ready != r_meta.diff_ready or d.meta.diff_pending != r_meta.diff_pending)
+        {
+            d.meta.diff_add = r_meta.diff_add;
+            d.meta.diff_del = r_meta.diff_del;
+            d.meta.diff_ready = r_meta.diff_ready;
+            d.meta.diff_pending = r_meta.diff_pending;
+            changed = true;
+        }
+        if (!worker_activity.worker_stats_same(d.meta.snapshot(d.state), r_meta.snapshot(r_state))) {
+            d.meta.model = r_meta.model;
+            d.meta.thinking = r_meta.thinking;
+            d.meta.input = r_meta.input;
+            d.meta.output = r_meta.output;
+            d.meta.cost = r_meta.cost;
+            d.meta.cost_kind = r_meta.cost_kind;
+            d.meta.ctx_tokens = r_meta.ctx_tokens;
+            d.meta.ctx_window = r_meta.ctx_window;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+const testing = std.testing;
+
+// reference: src/gui/app_workers.odin:35 (run_owner)
+test "worker_tabs: run_owner strips sup prefix and resolves btw parent" {
+    const open = [_]OpenSessionRef{
+        .{ .id = "ys_root" },
+        .{ .id = "ys_btw", .is_btw = true, .parent_id = "ys_root" },
+    };
+    try testing.expectEqual(@as(?usize, 0), run_owner(&open, "sup:ys_root", ""));
+    try testing.expectEqual(@as(?usize, 0), run_owner(&open, "ys_btw", ""));
+    try testing.expectEqual(@as(?usize, 0), run_owner(&open, "ys_closed_btw", "ys_root"));
+    try testing.expectEqual(@as(?usize, null), run_owner(&open, "ys_other", ""));
+}
+
+// reference: src/gui/app_workers.odin:191 (delegates_follow_runs)
+test "worker_tabs: delegates_follow_runs syncs metadata, status, diff and stats" {
+    var tabs: Tabs = .{};
+    try tabs.update(.{
+        .session = "yw_1",
+        .state = "done",
+        .role = "reviewer",
+        .agent = "review-bot",
+        .model = "anthropic/claude-sonnet-5-5",
+        .diff_add = 12,
+        .diff_del = 3,
+        .diff_ready = true,
+        .usage = .{ .input = 1000, .output = 250, .cost = 0.02 },
+    });
+    var delegates = [_]DelegateRow{.{ .id = try RunId.from("yw_1"), .state = .running }};
+    try testing.expect(delegates_follow_runs(&delegates, &tabs));
+    try testing.expectEqual(State.done, delegates[0].state);
+    try testing.expectEqual(worker_activity.WorkerRole.worker, delegates[0].meta.role);
+    try testing.expectEqual(worker_activity.WorkerSpecialty.review, delegates[0].meta.specialty);
+    try testing.expectEqual(@as(i32, 12), delegates[0].meta.diff_add);
+    try testing.expectEqual(@as(i64, 1000), delegates[0].meta.input);
+    // Second sync with unchanged data reports no change.
+    try testing.expect(!delegates_follow_runs(&delegates, &tabs));
+}
+
+// reference: src/gui/app_workers.odin:550 (wcache_put), :603 (wcache_take)
+test "worker_tabs: WorkerViewCache respects count and byte limits and validates stamps" {
+    var cache: WorkerViewCache = .{};
+    defer cache.deinit(testing.allocator);
+
+    // Oversized entry is rejected cleanly.
+    var big_tl = client.timeline.Timeline.init(testing.allocator);
+    defer big_tl.deinit();
+    var big_exp: ExpandedSet = .empty;
+    defer big_exp.deinit(testing.allocator);
+    cache.put(testing.allocator, .ymir, "yw_big", .{ .revision = 1 }, WCACHE_BYTES + 1, &big_tl, &big_exp);
+    try testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+
+    // Put 5 entries -> oldest is evicted to cap at WCACHE_MAX (4).
+    const ids = [_][]const u8{ "yw_1", "yw_2", "yw_3", "yw_4", "yw_5" };
+    for (ids, 0..) |id, idx| {
+        var tl = client.timeline.Timeline.init(testing.allocator);
+        var exp: ExpandedSet = .empty;
+        try exp.put(testing.allocator, @intCast(idx), true);
+        cache.put(testing.allocator, .ymir, id, .{ .revision = idx + 1, .settled = true }, 1024, &tl, &exp);
+        tl.deinit();
+        exp.deinit(testing.allocator);
+    }
+    try testing.expectEqual(WCACHE_MAX, cache.entries.items.len);
+
+    var out_tl = client.timeline.Timeline.init(testing.allocator);
+    defer out_tl.deinit();
+    var out_exp: ExpandedSet = .empty;
+    defer out_exp.deinit(testing.allocator);
+
+    // Evicted oldest returns null.
+    try testing.expectEqual(@as(?ViewStamp, null), cache.take(testing.allocator, .ymir, "yw_1", null, &out_tl, &out_exp));
+    // Mismatched stamp evicts and returns null.
+    try testing.expectEqual(@as(?ViewStamp, null), cache.take(testing.allocator, .ymir, "yw_2", .{ .revision = 999 }, &out_tl, &out_exp));
+    // Matching stamp restores timeline and expanded map.
+    const got = cache.take(testing.allocator, .ymir, "yw_5", .{ .revision = 5, .settled = true }, &out_tl, &out_exp);
+    try testing.expect(got != null);
+    try testing.expectEqual(@as(?bool, true), out_exp.get(4));
+}
+
+// reference: src/gui/app_workers.odin:63 (subs_scan), :125 (worker_poll_apply)
+test "worker_tabs: PollCadence enforces SUBS_MS and rejects stale generations" {
+    var cadence: PollCadence = .{};
+    const gen1 = cadence.start_scan(1000).?;
+    try testing.expectEqual(@as(?u64, null), cadence.start_scan(1500));
+    cadence.invalidate();
+    // Old poll finishes -> rejected and next_ms reset to 0 for immediate rescan.
+    try testing.expect(!cadence.finish_scan(gen1));
+    const gen2 = cadence.start_scan(1500).?;
+    try testing.expect(gen2 != gen1);
+    try testing.expect(cadence.finish_scan(gen2));
+    try testing.expectEqual(@as(?u64, null), cadence.start_scan(2000));
+    try testing.expect(cadence.start_scan(1500 + SUBS_MS) != null);
+}
+
+// reference: src/gui/app_workers.odin:696 (dismissals_follow_runs)
+test "worker_tabs: dismissals clear held state when failed run records ended_ms" {
+    var tabs: Tabs = .{};
+    try tabs.update(.{ .session = "yw_fail", .state = "running" });
+    var dismissals: Dismissals = .{};
+    defer dismissals.deinit(testing.allocator);
+    try dismissals.reserve(testing.allocator, 1);
+    dismissals.hide("yw_fail", .running);
+    try testing.expect(dismissals.hidden("yw_fail"));
+
+    // Ambiguous failure without ended_ms keeps held dismissal.
+    try tabs.update(.{ .session = "yw_fail", .state = "failed", .ended_ms = 0 });
+    dismissals.load(&tabs, true);
+    try testing.expect(dismissals.hidden("yw_fail"));
+
+    // Recorded ended_ms transitions held -> ended so a later resume reopens it.
+    try tabs.update(.{ .session = "yw_fail", .state = "failed", .ended_ms = 123456 });
+    dismissals.load(&tabs, true);
+    try testing.expect(dismissals.hidden("yw_fail"));
+    try tabs.update(.{ .session = "yw_fail", .state = "running" });
+    dismissals.update(&tabs, tabs.find("yw_fail").?);
+    try testing.expect(!dismissals.hidden("yw_fail"));
+}

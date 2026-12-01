@@ -1,10 +1,12 @@
-//! The hover card beside a sidebar worker row: its role, title, identity, status, description,
-//! what it does now or its result, and what a click does. Layout and texts follow
-//! src/gui/app_sidebar_card.odin (worker_card_view, side_card) at a0301b53d.
+//! The hover card beside a sidebar worker or Oracle row: its role, title, identity, usage stats,
+//! status, description, plan progress, what it does now or its result, and what a click does.
+//! Layout and texts follow src/gui/app_sidebar_card.odin (worker_card_view, oracle_card_view,
+//! side_card_stats, side_card) at a0301b53d.
 const std = @import("std");
 const ymui = @import("ymui");
 const app_file = @import("app.zig");
 const workers = @import("worker_tabs.zig");
+const worker_activity = @import("worker_activity.zig");
 
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
@@ -23,23 +25,45 @@ const MARGIN: f32 = 8;
 const DESCRIPTION_LINES_MAX = 3;
 /// "Description: " or a heading, a text of the host's limits, and "…".
 const LINE_BYTES_MAX = 512;
-/// The wrapped lines of one description; the bytes of the wrapper's list.
+/// The wrapped lines of one description or progress block; the bytes of the wrapper's list.
 const WRAP_BYTES_MAX = 4096;
+/// Bound inline normalization on long terminal results (src/gui/app_sidebar_card.odin:99).
+const INLINE_SCAN_MAX = 8192;
+/// Maximum packed stats lines in one hover card.
+pub const STATS_LINES_MAX = 8;
 /// "name · id".
 pub const IDENTITY_BYTES_MAX = app_file.TITLE_BYTES_MAX + " · ".len +
     app_file.SESSION_ID_BYTES_MAX;
+/// Status line with optional warning prefix, cleanup note and " · 5m ago".
+pub const METADATA_BYTES_MAX = worker_activity.STATUS_BYTES_MAX + 64;
+/// Prefix trimmed from cleanup result text (src/agent/worker_cleanup.odin).
+pub const AWAITING_YOU_PREFIX = "Awaiting you: ";
+
+/// Discriminator for a deferred sidebar hover card (src/gui/app_sidebar_card.odin:14).
+pub const CardKind = enum(u8) { worker, oracle };
 
 pub const View = struct {
     kind: []const u8,
     title: []const u8,
     identity: []const u8,
+    stats: []const u8 = "",
     metadata: []const u8,
     description: []const u8,
+    progress: []const u8 = "",
     heading: []const u8,
     body: []const u8,
     footer: []const u8,
     status_color: ColorToken,
     body_color: ColorToken,
+};
+
+/// Buffers holding formatted slices borrowed by `View` for one frame.
+pub const Buffers = struct {
+    kind: [worker_activity.METADATA_BYTES_MAX]u8 = undefined,
+    identity: [IDENTITY_BYTES_MAX]u8 = undefined,
+    stats: [worker_activity.STATS_BYTES_MAX]u8 = undefined,
+    metadata: [METADATA_BYTES_MAX]u8 = undefined,
+    activity: [worker_activity.STATUS_BYTES_MAX]u8 = undefined,
 };
 
 pub const Worker = struct {
@@ -50,38 +74,289 @@ pub const Worker = struct {
     id: []const u8,
     description: []const u8 = "",
     state: workers.State,
+    /// Full lifecycle and usage snapshot when S8 fields are available.
+    snapshot: ?worker_activity.Snapshot = null,
+    /// Terminal result or error text.
+    result: []const u8 = "",
+    /// Cached planner progress summary (not the human objective).
+    progress: []const u8 = "",
+    /// Unix timestamp in seconds when the worker ended (0 if unknown or still running).
+    ended_s: i64 = 0,
+    /// Current Unix timestamp in seconds (0 if unknown).
+    now_s: i64 = 0,
 };
 
-/// The card of a worker (src/gui/app_sidebar_card.odin:20-55). The wire has no agent, role,
-/// stats, plan progress, result, activity or end time: those parts are left out.
-pub fn worker_view(worker: Worker, identity_buffer: *[IDENTITY_BYTES_MAX]u8) View {
+pub const Oracle = struct {
+    display_title: []const u8 = "",
+    session_name: []const u8 = "",
+    session_id: []const u8,
+    description: []const u8 = "",
+    status: @import("sidebar.zig").RowStatus = .idle,
+    failed: bool = false,
+    fail_msg: []const u8 = "",
+    run_start_s: i64 = 0,
+    now_s: i64 = 0,
+    input: i64 = 0,
+    output: i64 = 0,
+    ctx_tokens: i64 = 0,
+    ctx_window: i64 = 0,
+    cost: f64 = 0,
+    cost_kind: worker_activity.CostKind = .unknown,
+};
+
+/// The card of a worker (src/gui/app_sidebar_card.odin:20-55).
+pub fn worker_view(worker: Worker, buffers: *Buffers) View {
+    const sidebar_mod = @import("sidebar.zig");
+    var snap = worker.snapshot orelse worker_activity.Snapshot{
+        .state = worker.state,
+    };
+    snap.state = worker.state;
+
     var identity: []const u8 = "";
     if (worker.display) {
         identity = worker.id;
         if (worker.name.len > 0 and !std.mem.eql(u8, worker.name, worker.id)) {
-            identity = std.mem.print(identity_buffer, "{s} · {s}", .{
+            identity = std.mem.print(&buffers.identity, "{s} · {s}", .{
                 worker.name,
                 worker.id,
-            }) catch unreachable; // Sized for the longest name and id.
+            }) catch unreachable;
         }
     }
-    const failed = worker.state == .failed;
+
+    const has_stats = snap.model.len > 0 or snap.thinking.len > 0 or
+        snap.cost_kind != .unknown or snap.cost > 0 or
+        snap.input > 0 or snap.output > 0 or
+        (snap.ctx_window > 0 and snap.ctx_tokens > 0);
+    const stats = if (has_stats)
+        worker_activity.worker_stats_line(snap, &buffers.stats)
+    else
+        "";
+
+    const failed = worker.state == .failed or worker.state == .died;
     const running = worker.state == .running;
+    const queued = snap.is_queued();
+
+    var status_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
+    const base_meta = worker_activity.worker_status_text(snap, &status_buf);
+
+    var status_color: ColorToken = if (failed)
+        .danger
+    else if (running and !queued)
+        .accent
+    else
+        .muted;
+    var body_color: ColorToken = if (failed) .danger else .text;
+    var heading: []const u8 = if (failed) "Why it failed" else "Result";
+    var body: []const u8 = worker.result;
+    var footer: []const u8 = "Click to open its transcript";
+
+    var took_buf: [sidebar_mod.TAG_BYTES_MAX + 8]u8 = undefined;
+    var took: []const u8 = "";
+    if (running) {
+        heading = "Now";
+        body_color = .muted;
+        if (snap.activity != .unknown or snap.paused or snap.is_cleaning() or
+            snap.is_queued() or snap.is_sleeping() or snap.reason != .none)
+        {
+            body = worker_activity.worker_activity_text(snap, &buffers.activity);
+        } else {
+            body = "No current activity.";
+        }
+    } else if (worker.ended_s > 0 and worker.now_s > 0) {
+        var age_buf: [sidebar_mod.TAG_BYTES_MAX]u8 = undefined;
+        const age = sidebar_mod.age_short(worker.now_s - worker.ended_s, &age_buf);
+        took = std.mem.print(&took_buf, "{s} ago", .{age}) catch "";
+    }
+
+    var meta_work: [METADATA_BYTES_MAX]u8 = undefined;
+    var metadata: []const u8 = base_meta;
+    if (snap.needs_you) {
+        heading = "Needs you";
+        body = trim_prefix(worker.result, AWAITING_YOU_PREFIX);
+        metadata = std.mem.print(&meta_work, "⚠ {s} · Awaiting cleanup", .{base_meta}) catch base_meta;
+        status_color = .warning;
+        footer = "Click to open and clean up";
+    }
+    if (took.len > 0) {
+        metadata = std.mem.print(&buffers.metadata, "{s} · {s}", .{ metadata, took }) catch metadata;
+    } else {
+        const take = @min(metadata.len, buffers.metadata.len);
+        @memcpy(buffers.metadata[0..take], metadata[0..take]);
+        metadata = buffers.metadata[0..take];
+    }
+
+    if (body.len == 0) body = "No current activity.";
+
     return .{
-        .kind = "Worker",
+        .kind = worker_activity.worker_metadata_label(snap, &buffers.kind),
         .title = worker.title,
         .identity = identity,
-        .metadata = worker.state.caption(),
+        .stats = stats,
+        .metadata = metadata,
         .description = if (worker.description.len > 0)
             worker.description
         else
             "No description available.",
-        .heading = if (running) "Now" else if (failed) "Why it failed" else "Result",
-        .body = "No current activity.",
-        .footer = "Click to open its transcript",
-        .status_color = if (failed) .danger else if (running) .accent else .muted,
-        .body_color = if (failed) .danger else if (running) .muted else .text,
+        .progress = worker.progress,
+        .heading = heading,
+        .body = body,
+        .footer = footer,
+        .status_color = status_color,
+        .body_color = body_color,
     };
+}
+
+/// Build an Oracle hover card from its own resident session status and usage
+/// (src/gui/app_sidebar_card.odin:57-93).
+pub fn oracle_view(oracle: Oracle, buffers: *Buffers) View {
+    const sidebar_mod = @import("sidebar.zig");
+    var title = oracle.session_name;
+    var identity: []const u8 = "";
+    if (oracle.display_title.len > 0) {
+        const legacy = oracle.session_name;
+        title = oracle.display_title;
+        identity = oracle.session_id;
+        if (legacy.len > 0 and !std.mem.eql(u8, legacy, oracle.session_id)) {
+            identity = std.mem.print(&buffers.identity, "{s} · {s}", .{
+                legacy,
+                oracle.session_id,
+            }) catch oracle.session_id;
+        }
+    }
+    if (title.len == 0) title = "Unnamed conversation";
+
+    // Resident session usage only: cost, context percentage, token totals (no model prefix).
+    var stats_len: usize = 0;
+    const push = struct {
+        fn add(out: *[worker_activity.STATS_BYTES_MAX]u8, cur: *usize, part: []const u8) void {
+            if (part.len == 0) return;
+            if (cur.* > 0) {
+                if (cur.* + " · ".len > out.len) return;
+                @memcpy(out[cur.*..][0.." · ".len], " · ");
+                cur.* += " · ".len;
+            }
+            const take = @min(part.len, out.len - cur.*);
+            @memcpy(out[cur.*..][0..take], part[0..take]);
+            cur.* += take;
+        }
+    }.add;
+
+    if (oracle.cost_kind != .unknown or oracle.cost > 0) {
+        var cost_buf: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
+        const ck: worker_activity.CostKind = if (oracle.cost_kind != .unknown)
+            oracle.cost_kind
+        else
+            .reported;
+        push(&buffers.stats, &stats_len, worker_activity.cost_text(ck, oracle.cost, &cost_buf));
+    }
+    if (oracle.ctx_window > 0 and oracle.ctx_tokens > 0) {
+        var ctx_buf: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
+        const pct: f64 = @as(f64, @floatFromInt(oracle.ctx_tokens)) /
+            @as(f64, @floatFromInt(oracle.ctx_window)) * 100.0;
+        const txt = std.mem.print(&ctx_buf, "ctx {d:.0}%", .{pct}) catch "";
+        push(&buffers.stats, &stats_len, txt);
+    }
+    var in_buf: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
+    var out_buf: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
+    var tok_buf: [2 * worker_activity.TOKEN_BYTES_MAX + 16]u8 = undefined;
+    if (oracle.input > 0 and oracle.output > 0) {
+        const tok = std.mem.print(&tok_buf, "{s} in / {s} out", .{
+            worker_activity.fmt_tokens(oracle.input, &in_buf),
+            worker_activity.fmt_tokens(oracle.output, &out_buf),
+        }) catch "";
+        push(&buffers.stats, &stats_len, tok);
+    } else if (oracle.input > 0) {
+        const tok = std.mem.print(&tok_buf, "{s} in", .{
+            worker_activity.fmt_tokens(oracle.input, &in_buf),
+        }) catch "";
+        push(&buffers.stats, &stats_len, tok);
+    } else if (oracle.output > 0) {
+        const tok = std.mem.print(&tok_buf, "{s} out", .{
+            worker_activity.fmt_tokens(oracle.output, &out_buf),
+        }) catch "";
+        push(&buffers.stats, &stats_len, tok);
+    }
+
+    const st_label = sidebar_mod.status_label(oracle.status);
+    var metadata: []const u8 = st_label;
+    if (oracle.run_start_s > 0 and oracle.now_s > 0 and oracle.status == .running) {
+        var elapsed_buf: [sidebar_mod.TAG_BYTES_MAX]u8 = undefined;
+        const elapsed = sidebar_mod.elapsed_short(oracle.now_s - oracle.run_start_s, &elapsed_buf);
+        metadata = std.mem.print(&buffers.metadata, "{s} · {s}", .{
+            st_label,
+            elapsed,
+        }) catch st_label;
+    }
+
+    var heading: []const u8 = "Now";
+    var body: []const u8 = st_label;
+    var body_color: ColorToken = .muted;
+    var status_color: ColorToken = if (oracle.status == .running) .accent else .muted;
+    if (oracle.failed) {
+        heading = "Why it failed";
+        body = oracle.fail_msg;
+        body_color = .danger;
+        status_color = .danger;
+    }
+    if (body.len == 0) body = "No current activity.";
+
+    return .{
+        .kind = "Oracle",
+        .title = title,
+        .identity = identity,
+        .stats = buffers.stats[0..stats_len],
+        .metadata = metadata,
+        .description = if (oracle.description.len > 0)
+            oracle.description
+        else
+            "No description available.",
+        .heading = heading,
+        .body = body,
+        .footer = "Click to open this conversation",
+        .status_color = status_color,
+        .body_color = body_color,
+    };
+}
+
+/// Packed usage lines produced by `pack_stats` (side_card_stats, src/gui/app_sidebar_card.odin:134).
+pub const StatsLines = struct {
+    buf: [STATS_LINES_MAX][LINE_BYTES_MAX]u8 = undefined,
+    lens: [STATS_LINES_MAX]u16 = @splat(0),
+    count: usize = 0,
+
+    pub fn slice(self: *const StatsLines, index: usize) []const u8 {
+        return self.buf[index][0..self.lens[index]];
+    }
+};
+
+/// Pack " · "-separated usage parts into lines without splitting a token count from its unit.
+/// An overwide logical part degrades to "…" rather than splitting mid-part
+/// (side_card_stats, src/gui/app_sidebar_card.odin:134-150).
+pub fn pack_stats(ctx: *const Context, stats: []const u8, width: f32, out: *StatsLines) void {
+    out.count = 0;
+    if (stats.len == 0) return;
+    var it = std.mem.splitSequence(u8, stats, " · ");
+    while (it.next()) |raw_part| {
+        const part = if (ctx.text_size(.small, raw_part).width > width) "…" else raw_part;
+        if (out.count > 0) {
+            const cur_idx = out.count - 1;
+            const cur = out.slice(cur_idx);
+            var joined_buf: [LINE_BYTES_MAX]u8 = undefined;
+            if (cur.len + " · ".len + part.len <= joined_buf.len) {
+                const candidate = std.mem.print(&joined_buf, "{s} · {s}", .{ cur, part }) catch "";
+                if (candidate.len > 0 and ctx.text_size(.small, candidate).width <= width) {
+                    @memcpy(out.buf[cur_idx][0..candidate.len], candidate);
+                    out.lens[cur_idx] = @intCast(candidate.len);
+                    continue;
+                }
+            }
+        }
+        if (out.count >= STATS_LINES_MAX) break;
+        const take = @min(part.len, LINE_BYTES_MAX);
+        @memcpy(out.buf[out.count][0..take], part[0..take]);
+        out.lens[out.count] = @intCast(take);
+        out.count += 1;
+    }
 }
 
 /// The card at the right of `row` (src/gui/app_sidebar_card.odin:152-213): none in cells, or
@@ -97,10 +372,14 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     // No card may cover its hovered row, even at the narrowest window.
     if (width < WIDTH_MIN * unit) return;
     const inner = width - 2 * pad;
+    var stats_lines: StatsLines = .{};
+    pack_stats(ctx, view.stats, inner, &stats_lines);
+
     const small = ctx.label_size(.{ .role = .small }, "H").height;
     const medium = ctx.label_size(.{ .role = .medium }, "H").height;
     const identity_height: f32 = if (view.identity.len > 0) small else 0;
-    const chrome = 2 * pad + medium + identity_height + 4 * small + 2 * gap_run + gap_reply;
+    const chrome = 2 * pad + medium + identity_height +
+        @as(f32, @floatFromInt(4 + stats_lines.count)) * small + 2 * gap_run + gap_reply;
     const available = frame.height - 2 * margin - chrome;
     if (available < small) return;
 
@@ -118,7 +397,28 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     try ymui.text_wrap.wrap(scratch, ctx.measure.?, description, &runs, inner, &pieces);
     const fit_lines: usize = @intFromFloat(@floor(available / small));
     const count = @min(pieces.items.len, DESCRIPTION_LINES_MAX, fit_lines);
-    const height = chrome + @as(f32, @floatFromInt(count)) * small;
+
+    var prog_pieces: std.ArrayList(Piece) = .empty;
+    var prog_count: usize = 0;
+    if (view.progress.len > 0) {
+        const prog_runs = [_]ymui.text_wrap.Run{.{
+            .start = 0,
+            .len = @intCast(view.progress.len),
+            .role = .small,
+        }};
+        ymui.text_wrap.wrap(scratch, ctx.measure.?, view.progress, &prog_runs, inner, &prog_pieces) catch {};
+        const remaining = available - @as(f32, @floatFromInt(count)) * small - gap_run;
+        if (remaining >= small) {
+            const prog_fit: usize = @intFromFloat(@floor(remaining / small));
+            prog_count = @min(prog_pieces.items.len, prog_fit);
+        }
+    }
+    const progress_height: f32 = if (prog_count > 0)
+        gap_run + @as(f32, @floatFromInt(prog_count)) * small
+    else
+        0;
+
+    const height = chrome + @as(f32, @floatFromInt(count)) * small + progress_height;
     const y = std.math.clamp(row.y, margin, @max(margin, frame.height - margin - height));
 
     _ = try ymui.layer_begin(ctx, @src(), .{
@@ -152,6 +452,16 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
         const shown = fit(ctx, identity, inner, false, &fit_buffer);
         try line(ctx, @src(), shown, .{ .role = .small, .color = .faint_text }, inner);
     }
+    for (0..stats_lines.count) |si| {
+        try line_keyed(
+            ctx,
+            @src(),
+            stats_lines.slice(si),
+            .{ .role = .small, .color = .muted, .center = true },
+            inner,
+            si,
+        );
+    }
     try line(ctx, @src(), view.metadata, .{
         .role = .small,
         .color = view.status_color,
@@ -162,6 +472,14 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
         const more = i + 1 == count and count < pieces.items.len;
         const text = fit(ctx, description[piece.start..piece.end], inner, more, &fit_buffer);
         try line_keyed(ctx, @src(), text, .{ .role = .small, .color = .text }, inner, i);
+    }
+    if (prog_count > 0) {
+        try space(ctx, @src(), gap_run);
+        for (prog_pieces.items[0..prog_count], 0..) |piece, i| {
+            const more = i + 1 == prog_count and prog_count < prog_pieces.items.len;
+            const text = fit(ctx, view.progress[piece.start..piece.end], inner, more, &fit_buffer);
+            try line_keyed(ctx, @src(), text, .{ .role = .small, .color = .text }, inner, i);
+        }
     }
     try space(ctx, @src(), gap_run);
     var body_buffer: [LINE_BYTES_MAX]u8 = undefined;
@@ -175,6 +493,11 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     }, inner);
     ymui.column_end(ctx);
     try space(ctx, @src(), pad);
+}
+
+fn trim_prefix(text: []const u8, prefix: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, text, prefix)) return text[prefix.len..];
+    return text;
 }
 
 const Look = struct { role: TextRole, color: ColorToken, center: bool = false };
@@ -231,9 +554,19 @@ fn inline_text(out: []u8, text: []const u8) []const u8 {
     var length: usize = 0;
     const view = std.unicode.Utf8View.init(text) catch return "";
     var it = view.iterator();
+    var scanned: usize = 0;
     while (it.nextCodepointSlice()) |bytes| {
-        const r = std.unicode.utf8Decode(bytes) catch unreachable; // A valid view.
-        const blank = r < 0x20 or (r >= 0x7f and r <= 0x9f) or r == 0x2028 or r == 0x2029;
+        if (scanned >= INLINE_SCAN_MAX) {
+            const ell = "…";
+            if (length + ell.len <= out.len) {
+                @memcpy(out[length..][0..ell.len], ell);
+                length += ell.len;
+            }
+            break;
+        }
+        scanned += bytes.len;
+        const cp = std.unicode.utf8Decode(bytes) catch unreachable; // A valid view.
+        const blank = cp < 0x20 or (cp >= 0x7f and cp <= 0x9f) or cp == 0x2028 or cp == 0x2029;
         const size = if (blank) 1 else bytes.len;
         if (length + size > out.len) break;
         if (blank) out[length] = ' ' else @memcpy(out[length..][0..bytes.len], bytes);
@@ -270,4 +603,109 @@ fn fit_role(
     buffer: *[LINE_BYTES_MAX]u8,
 ) []const u8 {
     return @import("sidebar.zig").fit_text(ctx, role, text, width, buffer);
+}
+
+const testing = std.testing;
+
+// reference: src/gui/app_sidebar_card.odin:20 (worker_card_view)
+test "sidebar_card: worker_view includes stats, activity, cleanup and age" {
+    var bufs: Buffers = .{};
+    const running = worker_view(.{
+        .title = "Implement parser",
+        .display = true,
+        .name = "parser",
+        .id = "yw_1",
+        .description = "Parse wire frames",
+        .state = .running,
+        .progress = "Plan 2/4",
+        .snapshot = .{
+            .state = .running,
+            .role = .supervisor,
+            .activity = .thinking,
+            .model = "anthropic/claude-sonnet-5-5",
+            .input = 12_000,
+            .output = 1_500,
+            .cost = 0.05,
+            .cost_kind = .reported,
+        },
+    }, &bufs);
+    try testing.expectEqualStrings("supervisor", running.kind);
+    try testing.expectEqualStrings("parser · yw_1", running.identity);
+    try testing.expectEqualStrings("Now", running.heading);
+    try testing.expectEqualStrings("Thinking", running.body);
+    try testing.expectEqualStrings("Plan 2/4", running.progress);
+    try testing.expect(std.mem.find(u8, running.stats, "claude-sonnet-5-5") != null);
+
+    var bufs2: Buffers = .{};
+    const cleanup = worker_view(.{
+        .title = "Cleanup lane",
+        .id = "yw_2",
+        .state = .done,
+        .result = "Awaiting you: merge conflict in main.zig",
+        .ended_s = 1000,
+        .now_s = 1300,
+        .snapshot = .{
+            .state = .done,
+            .needs_you = true,
+        },
+    }, &bufs2);
+    try testing.expectEqualStrings("Needs you", cleanup.heading);
+    try testing.expectEqualStrings("merge conflict in main.zig", cleanup.body);
+    try testing.expectEqual(.warning, cleanup.status_color);
+    try testing.expect(std.mem.find(u8, cleanup.metadata, "⚠") != null);
+    try testing.expect(std.mem.find(u8, cleanup.metadata, "5m ago") != null);
+}
+
+// reference: src/gui/app_sidebar_card.odin:57 (oracle_card_view)
+test "sidebar_card: oracle_view formats resident session status and usage" {
+    var bufs: Buffers = .{};
+    const view = oracle_view(.{
+        .display_title = "Architecture check",
+        .session_name = "arch",
+        .session_id = "ys_oracle_1",
+        .description = "Review design trade-offs",
+        .status = .running,
+        .run_start_s = 100,
+        .now_s = 280,
+        .input = 4_000,
+        .output = 800,
+        .ctx_tokens = 40_000,
+        .ctx_window = 200_000,
+        .cost = 0.02,
+        .cost_kind = .reported,
+    }, &bufs);
+    try testing.expectEqualStrings("Oracle", view.kind);
+    try testing.expectEqualStrings("Architecture check", view.title);
+    try testing.expectEqualStrings("arch · ys_oracle_1", view.identity);
+    try testing.expectEqualStrings("Running · 3m", view.metadata);
+    try testing.expect(std.mem.find(u8, view.stats, "ctx 20%") != null);
+    try testing.expect(std.mem.find(u8, view.stats, "4k in / 800 out") != null);
+    try testing.expectEqualStrings("Click to open this conversation", view.footer);
+}
+
+// reference: src/gui/app_sidebar_card.odin:134 (side_card_stats)
+test "sidebar_card: pack_stats wraps logical parts without splitting numbers from units" {
+    const ctx = try Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    ctx.metrics = ymui.Metrics.pixels(.{ .width = 1000, .height = 700 }, 1);
+    const measure = struct {
+        fn width(_: *anyopaque, _: TextRole, text: []const u8) ymui.metrics.Size {
+            return .{ .width = @as(f32, @floatFromInt(text.len)) * 8, .height = 16 };
+        }
+    };
+    var dummy: u8 = 0;
+    ctx.measure = .{ .function = measure.width, .renderer = &dummy };
+    ctx.in_frame = true;
+    defer ctx.in_frame = false;
+
+    var lines: StatsLines = .{};
+    pack_stats(ctx, "sonnet · $0.05 · ctx 20% · 12k in / 1k out", 160, &lines);
+    try testing.expect(lines.count >= 2);
+    try testing.expectEqualStrings("sonnet · $0.05", lines.slice(0));
+
+    // Overwide logical part degrades to "…".
+    pack_stats(ctx, "very-long-model-identifier · $0.05", 64, &lines);
+    try testing.expectEqual(@as(usize, 2), lines.count);
+    try testing.expectEqualStrings("…", lines.slice(0));
+    try testing.expectEqualStrings("$0.05", lines.slice(1));
 }
