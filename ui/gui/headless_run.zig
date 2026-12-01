@@ -1403,6 +1403,7 @@ const Runner = struct {
             .read_plan,
             .cancel_dialogs,
             .quit_pause_workers,
+            .worker_resume,
             .cleanup_request,
             .rename_session,
             .refresh_projects,
@@ -1573,6 +1574,8 @@ const Runner = struct {
             .end_request, .end_session => app.end_taken = null,
             .cancel_dialogs => app.pending_dialog_cancels.clear(),
             .quit_pause_workers => app.quit_dialog.pause_completed(),
+            // The scripted host does not serve `workers/resume`.
+            .worker_resume => app.pending_resume = null,
             .cleanup_request => {
                 if (app.cleanup.take_request()) |req| switch (req.action) {
                     .plan => app.cleanup.apply_plan(req.generation, &.{}, &.{}, "Unavailable"),
