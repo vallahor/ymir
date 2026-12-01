@@ -15,6 +15,8 @@ const worker_activity = @import("worker_activity.zig");
 const sidebar_card = @import("sidebar_card.zig");
 const sidebar_detail = @import("sidebar_detail.zig");
 const sidebar_actions = @import("sidebar_actions.zig");
+const sidebar_plan = @import("sidebar_plan.zig");
+const ctx_menu_file = @import("ctx_menu.zig");
 const state_file = @import("state.zig");
 
 const Context = ymui.Context;
@@ -339,6 +341,7 @@ pub const RenameState = struct {
     buf: [app_file.TITLE_BYTES_MAX]u8 = undefined,
     len: u16 = 0,
     focus: bool = false,
+    select_all: bool = false,
 
     pub fn active_for(self: *const RenameState, session_id: []const u8) bool {
         const t = self.target orelse return false;
@@ -389,6 +392,7 @@ pub const Side = struct {
     drag: DragState = .{},
     rename: RenameState = .{},
     target_menu: sidebar_actions.TargetMenu = .{},
+    ctx_menu: ctx_menu_file.CtxMenu = .{},
     items: [LINES_MAX]Item = undefined,
     item_count: u32 = 0,
 
@@ -705,6 +709,7 @@ pub fn rename_start(app: *App, ctx: ?*Context, index: u32) void {
     const current_title = row_title(app, index, &title_buf);
     app.side.rename.set_text(current_title);
     app.side.rename.focus = true;
+    app.side.rename.select_all = true;
     if (ctx) |c| c.refresh(@src());
 }
 
@@ -713,6 +718,7 @@ pub fn rename_end(app: *App, ctx: ?*Context) void {
     app.side.rename.target = null;
     app.side.rename.len = 0;
     app.side.rename.focus = false;
+    app.side.rename.select_all = false;
     if (ctx) |c| c.refresh(@src());
 }
 
@@ -1096,134 +1102,225 @@ fn add_session(app: *App, index: u32, show_project: bool, card: bool, jump_n: *u
 /// and "Show N more", then No Project for loose folders
 /// (side_lines, src/gui/app_sidebar.odin:524-563).
 pub fn plan(app: *App) void {
+    plan_inner(app) catch |err| {
+        std.log.warn("sidebar plan failed: {t}", .{err});
+    };
+}
+
+fn plan_inner(app: *App) std.mem.Allocator.Error!void {
     const side = &app.side;
     side.item_count = 0;
     const current: ?u32 = if (app.current()) |id| app.find_session(id) else null;
+    const current_id: []const u8 = if (current) |idx| app.session_id(idx) else "";
     const count = app.session_count();
-    var jump_n: u32 = 0;
-    var pins: u32 = 0;
+
+    var arena_state: std.heap.ArenaAllocator = .init(app.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Build `sidebar_plan.Project` inputs and a temporary overlay `state_file.State` that merges
+    // persistent `app.ui_state` with live fixture pins so both fixture rows and persisted UI state
+    // flow through `sidebar_plan.plan`.
+    var plan_projects: [PROJECTS_MAX]sidebar_plan.Project = undefined;
+    var project_indices: [PROJECTS_MAX]std.ArrayList(u32) = @splat(.empty);
+    var loose_flags: [PROJECTS_MAX]bool = @splat(false);
+    var toggled_buf: [PROJECTS_MAX + 1][]const u8 = undefined;
+    var toggled_n: usize = 0;
+    var shown_buf: [PROJECTS_MAX + 1]sidebar_plan.Shown = undefined;
+    var shown_n: usize = 0;
+    var keep_buf: [app_file.SESSIONS_MAX][]const u8 = undefined;
+    var keep_n: usize = 0;
+
+    for (0..count) |index_usize| {
+        const index: u32 = @intCast(index_usize);
+        if (in_live_roster(app, index, current)) continue;
+        const p = app.sessions.items[index].project;
+        if (p < side.project_count) {
+            try project_indices[p].append(arena, index);
+        }
+        if (kept(app, index, current) and keep_n < keep_buf.len) {
+            keep_buf[keep_n] = app.session_id(index);
+            keep_n += 1;
+        }
+    }
+
+    var key_bufs: [PROJECTS_MAX][NAME_BYTES_MAX + 12]u8 = undefined;
+    var proj_keys: [PROJECTS_MAX][]const u8 = undefined;
+    for (0..side.project_count) |pi| {
+        const p: u8 = @intCast(pi);
+        const st = &side.projects[p];
+        const raw_key = project_key(app, p);
+        proj_keys[p] = if (raw_key.len > 0)
+            raw_key
+        else
+            std.mem.print(&key_bufs[p], ":project:{d}", .{p}) catch ":project";
+        loose_flags[p] = st.loose;
+        if (st.toggled) {
+            toggled_buf[toggled_n] = proj_keys[p];
+            toggled_n += 1;
+        }
+        if (st.shown > 0) {
+            shown_buf[shown_n] = .{ .key = proj_keys[p], .rows = st.shown };
+            shown_n += 1;
+        }
+        const idxs = project_indices[p].items;
+        const refs = try arena.alloc(sidebar_plan.SessionRef, idxs.len);
+        for (idxs, 0..) |s_idx, ri| {
+            refs[ri] = .{
+                .path = app.session_id(s_idx),
+                .created = app.sessions.items[s_idx].active_s * 1000,
+            };
+        }
+        plan_projects[p] = .{
+            .cwd = proj_keys[p],
+            .dir = proj_keys[p],
+            .sessions = refs,
+        };
+    }
+    if (!side.loose_folded) {
+        toggled_buf[toggled_n] = sidebar_plan.NO_PROJECT;
+        toggled_n += 1;
+    }
+    if (side.loose_shown > 0) {
+        shown_buf[shown_n] = .{ .key = sidebar_plan.NO_PROJECT, .rows = side.loose_shown };
+        shown_n += 1;
+    }
+
+    var merged: state_file.State = .{};
+    // Merge persisted state + live fixture pins into `merged` (allocated from `arena`).
+    for (app.ui_state.pinned_sessions.items) |ps| {
+        try merged.pinned_sessions.append(arena, ps);
+    }
     for (0..count) |index_usize| {
         const index: u32 = @intCast(index_usize);
         if (!app.sessions.items[index].pinned) continue;
-        if (pins == 0) side.add(.{ .line = .pinned_head });
-        add_session(app, index, true, false, &jump_n);
-        pins += 1;
-    }
-    // The line before stands apart: a card, or the pinned list.
-    var card = pins > 0;
-    var loose_sessions: u32 = 0;
-    var loose_listable: u32 = 0;
-    var loose_holds_current = false;
-    var loose_status: RowStatus = .idle;
-
-    for (0..side.project_count) |project_usize| {
-        const project: u8 = @intCast(project_usize);
-        const state = &side.projects[project];
-        if (state.loose) {
-            for (app.sessions.items, 0..) |entry, index_usize| {
-                const index: u32 = @intCast(index_usize);
-                if (entry.project != project or in_live_roster(app, index, current)) continue;
-                loose_sessions += 1;
-                if (entry.pinned) continue;
-                if (current == index) loose_holds_current = true;
-                if (side.active_only and !kept(app, index, current)) continue;
-                loose_listable += 1;
-                loose_status = hidden_status(app, index, current, loose_status);
-            }
-            continue;
+        const sid = app.session_id(index);
+        if (!state_file.is_pinned(merged.pinned_sessions.items, sid)) {
+            try merged.pinned_sessions.append(arena, sid);
         }
-        var sessions: u32 = 0;
-        var listable: u32 = 0;
+    }
+    for (app.ui_state.pinned_projects.items) |pp| {
+        try merged.pinned_projects.append(arena, pp);
+    }
+    for (0..side.project_count) |pi| {
+        const p: u8 = @intCast(pi);
+        if (!side.projects[p].pinned) continue;
+        if (!state_file.is_pinned(merged.pinned_projects.items, proj_keys[p])) {
+            try merged.pinned_projects.append(arena, proj_keys[p]);
+        }
+    }
+    for (app.ui_state.hidden_sessions.items) |hs| {
+        try merged.hidden_sessions.append(arena, hs);
+    }
+    for (app.ui_state.hidden_projects.items) |hp| {
+        try merged.hidden_projects.append(arena, hp);
+    }
+    var fold_it = app.ui_state.folded.iterator();
+    while (fold_it.next()) |kv| {
+        try merged.folded.put(arena, kv.key_ptr.*, kv.value_ptr.*);
+    }
+    for (0..side.project_count) |pi| {
+        const p: u8 = @intCast(pi);
+        try merged.projects.append(arena, proj_keys[p]);
+    }
+
+    const planned = try sidebar_plan.plan(
+        arena,
+        &merged,
+        plan_projects[0..side.project_count],
+        .{
+            .current = current_id,
+            .launch_dir = proj_keys[0],
+            .keep = keep_buf[0..keep_n],
+            .toggled = toggled_buf[0..toggled_n],
+            .shown = shown_buf[0..shown_n],
+            .loose = loose_flags[0..side.project_count],
+            .active_only = side.active_only,
+        },
+    );
+
+    var jump_n: u32 = 0;
+    if (planned.pins.len > 0) {
+        side.add(.{ .line = .pinned_head });
+        for (planned.pins) |ref| {
+            const s_idx = project_indices[ref.project].items[ref.session];
+            add_session(app, s_idx, true, false, &jump_n);
+        }
+    }
+    var card = planned.pins.len > 0;
+
+    for (planned.projects) |prow| {
+        const project: u8 = @intCast(prow.project);
+        const st = &side.projects[project];
+        const idxs = project_indices[project].items;
         var holds_current = false;
         var status: RowStatus = .idle;
-        for (app.sessions.items, 0..) |entry, index_usize| {
-            const index: u32 = @intCast(index_usize);
-            if (entry.project != project or in_live_roster(app, index, current)) continue;
-            sessions += 1;
-            if (entry.pinned) continue;
-            if (current == index) holds_current = true;
-            if (side.active_only and !kept(app, index, current)) continue;
-            listable += 1;
-            status = hidden_status(app, index, current, status);
+        for (idxs) |s_idx| {
+            if (state_file.is_pinned(merged.pinned_sessions.items, app.session_id(s_idx))) continue;
+            if (current == s_idx) holds_current = true;
+            if (side.active_only and !kept(app, s_idx, current)) continue;
+            status = hidden_status(app, s_idx, current, status);
         }
-        if (side.active_only and listable == 0 and project != 0) continue;
-        const folded = (sessions == 0 and project != 0) != state.toggled;
-        const this = !folded or holds_current;
+        const this = !prow.folded or holds_current;
         if (side.item_count > 0) {
             side.add(.{ .line = .{ .gap = if (card or this) .folder else .folded } });
         }
         card = this;
         side.add(.{ .line = .{ .project = .{
             .project = project,
-            .folded = folded,
-            .sessions = sessions,
+            .folded = prow.folded,
+            .sessions = @intCast(idxs.len),
             .status = status,
-            .depth = state.depth,
-            .pinned = state.pinned,
+            .depth = st.depth,
+            .pinned = prow.pinned,
         } }, .card = card });
-        const limit = if (state.shown > 0) state.shown else PROJECT_ROWS;
-        var seen: u32 = 0;
-        var listed: u32 = 0;
-        for (app.sessions.items, 0..) |entry, index_usize| {
-            const index: u32 = @intCast(index_usize);
-            if (entry.project != project or entry.pinned) continue;
-            if (in_live_roster(app, index, current)) continue;
-            if (side.active_only and !kept(app, index, current)) continue;
-            seen += 1;
-            const shown = if (folded)
-                current == index
-            else
-                seen <= limit or kept(app, index, current);
-            if (!shown) continue;
-            listed += 1;
-            add_session(app, index, false, card, &jump_n);
+        for (prow.rows) |slot| {
+            const s_idx = idxs[slot];
+            add_session(app, s_idx, false, card, &jump_n);
         }
-        const more = if (folded) 0 else listable - listed;
-        const next = project == 0 and !folded and !side.active_only and
+        const next = project == 0 and !prow.folded and !side.active_only and
             side.next_cursor() != null and app.session_count() < app_file.SESSIONS_MAX;
-        if (more > 0 or next or (!folded and state.shown > 0)) {
+        if (prow.more > 0 or next or (!prow.folded and st.shown > 0)) {
             side.add(.{
-                .line = .{ .more = .{ .project = project, .count = more, .next_page = next } },
+                .line = .{ .more = .{ .project = project, .count = prow.more, .next_page = next } },
                 .card = card,
             });
         }
         if (card) side.items[side.item_count - 1].card_last = true;
     }
 
-    // Separate No Project section for loose folders (src/gui/app_sidebar.odin:547-555).
-    if (loose_listable > 0 or (loose_sessions > 0 and !side.active_only)) {
+    // Separate No Project section for loose folders (`sidebar_plan.Plan.loose`).
+    if (planned.loose.count > 0) {
+        var loose_holds_current = false;
+        var loose_status: RowStatus = .idle;
+        for (planned.loose.all) |ref| {
+            const s_idx = project_indices[ref.project].items[ref.session];
+            if (current == s_idx) loose_holds_current = true;
+            loose_status = hidden_status(app, s_idx, current, loose_status);
+        }
         if (side.item_count > 0) side.add(.{ .line = .divider });
-        const folded = side.loose_folded;
+        const folded = planned.loose.folded;
         card = !folded or loose_holds_current;
         side.add(.{
             .line = .{ .loose = .{
                 .folded = folded,
-                .sessions = loose_sessions,
+                .sessions = planned.loose.count,
                 .status = loose_status,
             } },
             .card = card,
         });
-        const limit = if (side.loose_shown > 0) side.loose_shown else PROJECT_ROWS;
-        var seen: u32 = 0;
-        var listed: u32 = 0;
-        for (app.sessions.items, 0..) |entry, index_usize| {
-            const index: u32 = @intCast(index_usize);
-            if (!side.projects[entry.project].loose or entry.pinned) continue;
-            if (in_live_roster(app, index, current)) continue;
-            if (side.active_only and !kept(app, index, current)) continue;
-            seen += 1;
-            const shown = if (folded)
-                current == index
-            else
-                seen <= limit or kept(app, index, current);
-            if (!shown) continue;
-            listed += 1;
-            add_session(app, index, true, card, &jump_n);
+        for (planned.loose.rows) |ref| {
+            const s_idx = project_indices[ref.project].items[ref.session];
+            add_session(app, s_idx, true, card, &jump_n);
         }
-        const more = if (folded) 0 else loose_listable - listed;
-        if (more > 0 or (!folded and side.loose_shown > 0)) {
+        if (planned.loose.more > 0 or (!folded and side.loose_shown > 0)) {
             side.add(.{
-                .line = .{ .more = .{ .project = 0, .loose = true, .count = more, .next_page = false } },
+                .line = .{ .more = .{
+                    .project = 0,
+                    .loose = true,
+                    .count = planned.loose.more,
+                    .next_page = false,
+                } },
                 .card = card,
             });
         }
@@ -1402,7 +1499,8 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
 /// (sidebar_post, worker_card, src/gui/app_sidebar.odin:1242-1260).
 pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
     try draw_target_menu(app, ctx);
-    if (!app.side.hover_card.active) return;
+    try draw_ctx_menu(app, ctx);
+    if (!app.side.hover_card.active or app.side.ctx_menu.open) return;
     if (app.side.drag.dragging or ctx.pointer_down) return;
     const hc = app.side.hover_card;
     switch (hc.kind) {
@@ -1786,6 +1884,16 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         app.side.drag.drag_y = ctx.pointer.y;
         app.side.drag.dragging = false;
     }
+    if (hit.target) |target| for (ctx.frame_events()) |*event| {
+        if (event.handled or event.data != .mouse) continue;
+        const mouse = event.data.mouse;
+        if (mouse.button != .right or mouse.action != .press) continue;
+        if (ctx.match(event, target, @src()) != .yes) continue;
+        ctx.handle(event, @src());
+        app.diff.launcher = .closed;
+        app.side.ctx_menu.open_row("", project_key(app, head.project), mouse.position, false);
+        ctx.refresh(@src());
+    };
     if (hit.fired() and !app.side.drag.dropped) {
         set_folded(app, ctx, project_key(app, head.project), !head.folded);
     }
@@ -1930,7 +2038,11 @@ fn side_rename_field(app: *App, ctx: *Context, session_id: []const u8) Error!voi
             },
             .backspace => {
                 ctx.handle(event, @src());
-                if (rename.len > 0) {
+                if (rename.select_all) {
+                    rename.len = 0;
+                    rename.select_all = false;
+                    ctx.refresh(@src());
+                } else if (rename.len > 0) {
                     var n: usize = rename.len - 1;
                     while (n > 0 and rename.buf[n] & 0xC0 == 0x80) n -= 1;
                     rename.len = @intCast(n);
@@ -1940,6 +2052,10 @@ fn side_rename_field(app: *App, ctx: *Context, session_id: []const u8) Error!voi
             else => if (key.codepoint >= 0x20 and !key.mods.super and !key.mods.ctrl) {
                 var enc: [4]u8 = undefined;
                 if (std.unicode.utf8Encode(key.codepoint, &enc)) |enc_len| {
+                    if (rename.select_all) {
+                        rename.len = 0;
+                        rename.select_all = false;
+                    }
                     if (rename.len + enc_len <= rename.buf.len) {
                         @memcpy(rename.buf[rename.len..][0..enc_len], enc[0..enc_len]);
                         rename.len += @intCast(enc_len);
@@ -2152,7 +2268,14 @@ fn draw_session(
     try space(ctx, @src(), sizes.row_right);
     if (hit.hovered and !renaming) {
         const cut = !std.mem.eql(u8, shown, title_or_id);
-        const why = if (status == .idle) "" else if (reason.len > 0) reason else status_label(status);
+        const why = if (status == .idle)
+            ""
+        else if (reason.len > 0)
+            reason
+        else if (status == .unread)
+            "Done"
+        else
+            status_label(status);
         var tip_buf: [2 * TEXT_BYTES_MAX + 2]u8 = undefined;
         const tip = if (cut and why.len > 0)
             std.mem.print(&tip_buf, "{s}\n{s}", .{ title_or_id, why }) catch title_or_id
@@ -2575,17 +2698,228 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
 
 fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: u32) Error!void {
     if (hit.target) |target| for (ctx.frame_events()) |*event| {
-        if (event.data != .mouse) continue;
+        if (event.handled or event.data != .mouse) continue;
         const mouse = event.data.mouse;
         if (mouse.button != .right or mouse.action != .press) continue;
         if (ctx.match(event, target, @src()) != .yes) continue;
         ctx.handle(event, @src());
-        app.diff.launcher = .session;
-        app.launcher_button = hit.id;
+        app.diff.launcher = .closed;
+        const sid = app.session_id(index);
+        const cwd = project_key(app, app.sessions.items[index].project);
+        const held = app.is_current(index) or app.session_status(index) == .running;
+        app.side.ctx_menu.open_row(sid, cwd, mouse.position, held);
         ctx.refresh(@src());
     };
     if (app.diff.launcher != .session or app.launcher_button != hit.id) return;
     try draw_session_menu_card(app, ctx, index, null);
+}
+
+fn find_project_by_key(app: *const App, key: []const u8) ?u8 {
+    for (0..app.side.project_count) |pi| {
+        const p: u8 = @intCast(pi);
+        if (std.mem.eql(u8, project_key(app, p), key)) return p;
+    }
+    return null;
+}
+
+/// Draws and dispatches the sidebar right-click context menu (`ctx_menu.CtxMenu`).
+fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
+    const menu = &app.side.ctx_menu;
+    if (!menu.open) return;
+    var items_buf: [ctx_menu_file.ROWS_MAX]ctx_menu_file.MenuItem = undefined;
+    var hidden_buf: [64]u8 = undefined;
+    var cleanup_buf: [64]u8 = undefined;
+    const items: []const ctx_menu_file.MenuItem = switch (menu.kind) {
+        .session => blk: {
+            const idx = app.find_session(menu.path()) orelse {
+                menu.close();
+                return;
+            };
+            const sid = app.session_id(idx);
+            const is_cur = app.is_current(idx);
+            const is_open = is_cur or app.find_open(sid) != null;
+            const pinned = app.sessions.items[idx].pinned or
+                state_file.is_pinned(app.ui_state.pinned_sessions.items, sid);
+            break :blk menu.session_rows(.{
+                .is_current = is_cur,
+                .is_open = is_open,
+                .has_workers = ctx.metrics.unit == .pixel and app.listed_worker_count(idx) > 0,
+                .turn_running = app.turn_runs(idx),
+                .is_listed_current = is_cur,
+                .pinned = pinned,
+            }, &items_buf);
+        },
+        .project => blk: {
+            const p_idx = find_project_by_key(app, menu.cwd()) orelse {
+                menu.close();
+                return;
+            };
+            const pkey = project_key(app, p_idx);
+            const pinned = app.side.projects[p_idx].pinned or
+                state_file.is_pinned(app.ui_state.pinned_projects.items, pkey);
+            var hidden_count: u32 = 0;
+            for (app.sessions.items, 0..) |entry, si| {
+                if (entry.project != p_idx) continue;
+                const sid = app.session_id(@intCast(si));
+                if (state_file.is_pinned(app.ui_state.hidden_sessions.items, sid)) {
+                    hidden_count += 1;
+                }
+            }
+            break :blk ctx_menu_file.CtxMenu.project_rows(.{
+                .pinned = pinned,
+                .is_current_dir = p_idx == 0,
+                .hidden_count = hidden_count,
+            }, &items_buf, &hidden_buf, &cleanup_buf);
+        },
+        else => {
+            menu.close();
+            return;
+        },
+    };
+
+    const raw_target = if (menu.kind == .project) menu.cwd() else menu.path();
+    var target_path_buf: [ctx_menu_file.TEXT_BYTES_MAX]u8 = undefined;
+    const target_path_len = raw_target.len;
+    @memcpy(target_path_buf[0..target_path_len], raw_target);
+    const target_path = target_path_buf[0..target_path_len];
+
+    const chosen = menu.take_input(ctx, items, false) orelse try menu.draw(ctx, items);
+    const action = chosen orelse return;
+
+    switch (action) {
+        .rename_session => {
+            if (app.find_session(target_path)) |idx| rename_start(app, ctx, idx);
+        },
+        .mark_unread => {
+            if (app.find_session(target_path)) |idx| {
+                mark_unread(app, idx);
+                ctx.refresh(@src());
+            }
+        },
+        .dismiss_workers => {
+            if (app.find_session(target_path)) |idx| {
+                app.dismiss_workers(idx) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.TooManyWorkers => app.composer.set_notice(
+                        .info,
+                        "Worker list is full",
+                        .{},
+                    ),
+                };
+                ctx.refresh(@src());
+            }
+        },
+        .stop_turn => {
+            if (app.find_session(target_path)) |idx| {
+                app.stop_turn(idx, ctx.now_ms);
+                ctx.refresh(@src());
+            }
+        },
+        .close_session => {
+            _ = app.close_session(target_path, true, ctx.now_ms);
+            ctx.refresh(@src());
+        },
+        .end_session => {
+            if (app.find_session(target_path)) |idx| {
+                app.request_end(idx);
+                ctx.refresh(@src());
+            }
+        },
+        .copy_session_id => {
+            try ctx.copy(target_path);
+            ctx.refresh(@src());
+        },
+        .reveal_finder => {
+            // Copy path as non-destructive fallback when host reveal is not wired.
+            try ctx.copy(target_path);
+            ctx.refresh(@src());
+        },
+        .toggle_pin_session => {
+            if (app.find_session(target_path)) |idx| {
+                const now_pinned = !app.sessions.items[idx].pinned;
+                app.sessions.items[idx].pinned = now_pinned;
+                _ = try state_file.toggle_pin(
+                    app.gpa,
+                    &app.ui_state.pinned_sessions,
+                    target_path,
+                );
+                ctx.refresh(@src());
+            }
+        },
+        .hide_session => {
+            if (app.find_session(target_path)) |idx| {
+                if (!app.is_current(idx)) {
+                    try state_file.add_pin(
+                        app.gpa,
+                        &app.ui_state.hidden_sessions,
+                        target_path,
+                    );
+                    ctx.refresh(@src());
+                }
+            }
+        },
+        .trash_session => {
+            if (app.find_session(target_path)) |idx| {
+                if (!app.is_current(idx)) {
+                    try state_file.add_pin(
+                        app.gpa,
+                        &app.ui_state.hidden_sessions,
+                        target_path,
+                    );
+                    ctx.refresh(@src());
+                }
+            }
+        },
+        .new_session_here => {
+            app.intent = .create;
+            app.focus = .composer;
+            ctx.refresh(@src());
+        },
+        .copy_project_path => {
+            try ctx.copy(target_path);
+            ctx.refresh(@src());
+        },
+        .toggle_pin_project => {
+            if (find_project_by_key(app, target_path)) |p_idx| {
+                app.side.projects[p_idx].pinned = !app.side.projects[p_idx].pinned;
+                _ = try state_file.toggle_pin(
+                    app.gpa,
+                    &app.ui_state.pinned_projects,
+                    target_path,
+                );
+                ctx.refresh(@src());
+            }
+        },
+        .hide_project => {
+            if (find_project_by_key(app, target_path)) |p_idx| {
+                if (p_idx != 0) {
+                    try state_file.add_pin(
+                        app.gpa,
+                        &app.ui_state.hidden_projects,
+                        target_path,
+                    );
+                    ctx.refresh(@src());
+                }
+            }
+        },
+        .show_hidden_sessions => {
+            if (find_project_by_key(app, target_path)) |p_idx| {
+                var i: usize = 0;
+                while (i < app.ui_state.hidden_sessions.items.len) {
+                    const sid = app.ui_state.hidden_sessions.items[i];
+                    if (app.find_session(sid)) |idx| {
+                        if (app.sessions.items[idx].project == p_idx) {
+                            app.gpa.free(app.ui_state.hidden_sessions.orderedRemove(i));
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                ctx.refresh(@src());
+            }
+        },
+        else => {},
+    }
 }
 
 pub fn draw_session_menu_card(

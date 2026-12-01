@@ -269,7 +269,9 @@ const LIVE_VERBS: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "fffind", "Finding" },                .{ "find", "Finding" },
     .{ "ls", "Listing" },                    .{ "codemode", "Running script" },
     .{ "ask_user", "Asking" },               .{ "acp_delegate", "Delegating" },
-    .{ "acp_delegate_wait", "Waiting for" },
+    .{ "acp_delegate_wait", "Waiting for" }, .{ "ymir_wait", "Waiting for" },
+    .{ "wait", "Waiting for" },              .{ "ymir_msg", "Sending to" },
+    .{ "msg", "Sending to" },                .{ "check", "Checking" },
 });
 
 /// The row's verb in the tense of its state: "Running" while it runs, "Ran" after; a failed
@@ -317,6 +319,145 @@ pub fn tool_verb_with_server(
         if (LIVE_VERBS.get(shown)) |verb| return verb;
     }
     return tool_label(shown, buffer);
+}
+
+/// Whether `name` is a communication tool row that stays visible outside a folded work group.
+pub fn is_visible_comm_tool(name: []const u8) bool {
+    const CommTool = enum { msg, ymir_msg };
+    return std.meta.stringToEnum(CommTool, name) != null;
+}
+
+/// Verb and human-readable subject derived from Ymir tool JSON arguments when the server does
+/// not supply preformatted verb/subject fields.
+pub const YmirSummary = struct {
+    verb: []const u8 = "",
+    subject: []const u8 = "",
+};
+
+const YmirArgTool = enum { msg, ymir_msg, wait, ymir_wait };
+const MsgAction = enum { call, reply, send, list, sent };
+
+/// Derives a readable verb and subject from a Ymir tool's JSON arguments (`row.extra`).
+/// Never returns raw JSON.
+pub fn ymir_tool_summary(
+    name: []const u8,
+    extra_json: []const u8,
+    state: State,
+    subject_buf: []u8,
+) YmirSummary {
+    const tool = std.meta.stringToEnum(YmirArgTool, name) orelse return .{};
+    const trimmed = std.mem.trim(u8, extra_json, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '{') return .{};
+    var fba_buf: [8192]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&fba_buf);
+    const parsed = std.json.parseFromSlice(
+        std.json.Value,
+        fba.allocator(),
+        trimmed,
+        .{},
+    ) catch return .{};
+    if (parsed.value != .object) return .{};
+    const obj = parsed.value.object;
+    const live = state == .running or state == .pending;
+
+    switch (tool) {
+        .msg, .ymir_msg => {
+            const action_str = json_string(obj, "action");
+            const action = std.meta.stringToEnum(MsgAction, action_str) orelse .send;
+            const verb: []const u8 = switch (action) {
+                .call => if (live) "Asking" else "Asked",
+                .reply => if (live) "Replying to" else "Replied to",
+                .send, .list, .sent => if (live) "Sending to" else "Sent to",
+            };
+            const raw_to = json_string(obj, "to");
+            const is_sup = raw_to.len == 0 or std.mem.startsWith(u8, raw_to, "sup:");
+            const to_label: []const u8 = if (is_sup)
+                "supervisor"
+            else if (std.mem.eql(u8, raw_to, "oracle"))
+                "oracle"
+            else
+                raw_to;
+            const text_val = json_string(obj, "text");
+            const line_end = std.mem.findScalar(u8, text_val, '\n') orelse text_val.len;
+            const first = std.mem.trim(u8, text_val[0..line_end], " \t\r");
+            var writer: std.Io.Writer = .fixed(subject_buf);
+            if (first.len > 0) {
+                writer.print("{s} · {s}", .{ to_label, first }) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            } else {
+                writer.writeAll(to_label) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            }
+            return .{ .verb = verb, .subject = writer.buffered() };
+        },
+        .wait, .ymir_wait => {
+            const verb: []const u8 = if (live) "Waiting for" else "Waited for";
+            const wait_for = json_string(obj, "for");
+            const arg = json_string(obj, "arg");
+            const secs = json_number(obj, "seconds");
+            var target_buf: [128]u8 = undefined;
+            var tw: std.Io.Writer = .fixed(&target_buf);
+            if (wait_for.len > 0 and arg.len > 0) {
+                tw.print("{s} #{s}", .{ wait_for, arg }) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            } else if (wait_for.len > 0) {
+                tw.writeAll(wait_for) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            } else if (obj.get("mail")) |mv| {
+                if (mv == .bool and mv.bool) tw.writeAll("mail") catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            }
+            const target = tw.buffered();
+            var dur_buf: [32]u8 = undefined;
+            const dur = if (secs) |s| format_wait_duration(&dur_buf, s) else "";
+            var writer: std.Io.Writer = .fixed(subject_buf);
+            if (target.len > 0 and dur.len > 0) {
+                writer.print("{s} · up to {s}", .{ target, dur }) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            } else if (target.len > 0) {
+                writer.writeAll(target) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            } else if (dur.len > 0) {
+                writer.print("up to {s}", .{dur}) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            }
+            return .{ .verb = verb, .subject = writer.buffered() };
+        },
+    }
+}
+
+fn json_string(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const val = obj.get(key) orelse return "";
+    return if (val == .string) val.string else "";
+}
+
+fn json_number(obj: std.json.ObjectMap, key: []const u8) ?f64 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+fn format_wait_duration(buf: *[32]u8, seconds: f64) []const u8 {
+    if (seconds <= 0) return "";
+    const total: u64 = @intFromFloat(@round(seconds));
+    if (total >= 3600 and total % 3600 == 0) {
+        return std.mem.print(buf, "{d} h", .{total / 3600}) catch "";
+    }
+    if (total >= 60 and total % 60 == 0) {
+        return std.mem.print(buf, "{d} min", .{total / 60}) catch "";
+    }
+    return std.mem.print(buf, "{d} s", .{total}) catch "";
 }
 
 /// Whether `name` is a delegate wait or cancel call whose title is a bare run id.
@@ -922,3 +1063,41 @@ pub const LuaDisplayCache = struct {
         return self.entries.getPtr(key).?.summary;
     }
 };
+
+// reference: ui/gui/testdata/headless/ymir_tool_rows.txt
+test "tool_row: comm tool visibility and ymir_tool_summary verbs and subjects" {
+    try std.testing.expect(is_visible_comm_tool("msg"));
+    try std.testing.expect(is_visible_comm_tool("ymir_msg"));
+    try std.testing.expect(!is_visible_comm_tool("wait"));
+    try std.testing.expect(!is_visible_comm_tool("bash"));
+
+    var sbuf: [256]u8 = undefined;
+    const ask_args =
+        "{\"to\":\"sup:/Users/x/.ymir/sessions/--p--/a.jsonl\"," ++
+        "\"action\":\"call\",\"text\":\"T2 scope question.\"}";
+    const asked = ymir_tool_summary("msg", ask_args, .completed, &sbuf);
+    try std.testing.expectEqualStrings("Asked", asked.verb);
+    try std.testing.expectEqualStrings("supervisor · T2 scope question.", asked.subject);
+
+    const asking = ymir_tool_summary(
+        "ymir_msg",
+        "{\"to\":\"sup:/s/a.jsonl\",\"action\":\"call\",\"text\":\"Ready?\"}",
+        .running,
+        &sbuf,
+    );
+    try std.testing.expectEqualStrings("Asking", asking.verb);
+
+    const waited = ymir_tool_summary(
+        "wait",
+        "{\"seconds\":600.0,\"arg\":\"56\",\"for\":\"reply\"}",
+        .completed,
+        &sbuf,
+    );
+    try std.testing.expectEqualStrings("Waited for", waited.verb);
+    try std.testing.expectEqualStrings("reply #56 · up to 10 min", waited.subject);
+
+    const wait_args = "{\"mail\":true,\"seconds\":30}";
+    const waiting = ymir_tool_summary("ymir_wait", wait_args, .running, &sbuf);
+    try std.testing.expectEqualStrings("Waiting for", waiting.verb);
+    try std.testing.expectEqualStrings("mail · up to 30 s", waiting.subject);
+}
