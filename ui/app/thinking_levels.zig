@@ -54,6 +54,7 @@ const PROVIDERS = std.StaticStringMap(ProviderKind).initComptime(.{
     .{ "zai", .glm },
     .{ "claude", .child },
     .{ "claude-code", .child },
+    .{ "antigravity", .child },
 });
 
 /// reference: src/gui/app_thinking_levels.odin:19 (THINKING_SOURCES)
@@ -86,7 +87,7 @@ pub const Source = enum(u8) {
     }
 };
 
-pub const Driver = enum(u8) { ymir, claude };
+pub const Driver = enum(u8) { ymir, claude, antigravity };
 
 /// Levels offered by a model (`provider/model_id`), adaptive first.
 /// reference: src/gui/app_thinking_levels.odin:29 (session_levels)
@@ -539,4 +540,17 @@ test "thinking levels: select list, general default, project cache, and badges" 
     try testing.expectEqualStrings("", chip_label(&buf, "adaptive", .default, .ymir));
     try testing.expectEqualStrings("high · Project", chip_label(&buf, "high", .project, .ymir));
     try testing.expectEqualStrings("Thinking · Project", band_label(&buf, .project, false));
+}
+
+// no reference test: Zig GUI thinking levels for antigravity backend driver and provider
+test "thinking levels: antigravity provider and driver behave as child backend" {
+    try testing.expectEqual(
+        LevelSet.initOne(.adaptive),
+        session_levels("antigravity/default", .ymir),
+    );
+    try testing.expectEqual(LevelSet.empty, session_levels("antigravity/default", .antigravity));
+    try testing.expectEqual(
+        LevelSet.empty,
+        session_levels("anthropic/claude-opus-4-6", .antigravity),
+    );
 }
