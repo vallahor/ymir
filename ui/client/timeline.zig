@@ -494,6 +494,7 @@ pub const Timeline = struct {
             .@"x-ymir/backlog.changed",
             .@"x-ymir/grammar.progress",
             .@"x-ymir/grammars.installed",
+            .@"x-ymir/net.updated",
             => .ignored,
         };
         if (event.seq) |seq| timeline.last_seq = seq;

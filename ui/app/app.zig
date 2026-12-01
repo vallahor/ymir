@@ -32,6 +32,7 @@ const frame_layout = @import("frame_layout.zig");
 const crumb_menu_file = @import("crumb_menu.zig");
 const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
+const net_panel = @import("net_panel.zig");
 const toasts_file = @import("toasts.zig");
 const EndSession = @import("EndSession.zig");
 const worker_tabs = @import("worker_tabs.zig");
@@ -62,7 +63,7 @@ const STOP_WAIT_MS: u64 = 5000;
 /// A longer project name in the breadcrumb shows its start.
 pub const PROJECT_NAME_BYTES_MAX: u32 = 128;
 
-pub const Error = @import("usage_view.zig").Error || Allocator.Error;
+pub const Error = @import("usage_view.zig").Error || net_panel.Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
 pub const SessionsError = Allocator.Error || error{
     TooManySessions,
@@ -285,6 +286,7 @@ pub const App = struct {
     /// Whether paths name files of the session's project (`x-ymir/fs/exists`).
     paths: @import("PathCache.zig") = .{},
     pulls: @import("PullRequests.zig") = .{},
+    nets: net_panel.Panel,
     toasts: toasts_file.Toasts = .{},
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
@@ -300,6 +302,7 @@ pub const App = struct {
             .worker_timeline = .init(gpa),
             .diff = .{ .gpa = gpa },
             .worker_profiles = .init(gpa),
+            .nets = .init(gpa),
         };
     }
 
@@ -321,6 +324,7 @@ pub const App = struct {
         app.paths.deinit(app.gpa);
         app.files.deinit(app.gpa);
         app.pulls.deinit();
+        app.nets.deinit();
         app.settings_window.deinit(app.gpa);
         app.worker_profiles.deinit();
         app.terminals.deinit(app.gpa);
@@ -888,6 +892,7 @@ pub const App = struct {
         app.session_path_checked = false;
         app.files.result = .loading;
         app.files.open_len = 0;
+        app.nets.on_session_change();
         app.crumb_title_len = 0;
         app.workers = .{};
         app.crumb_menu = .{};
@@ -1529,6 +1534,7 @@ pub const App = struct {
                     break :files strip;
                 },
                 .pulls => try app.draw_pulls(ctx, cards.right),
+                .nets => try app.draw_nets(ctx, cards.right),
             };
             if (pane_action != .none) ctx.refresh(@src());
             switch (pane_action) {
@@ -2617,6 +2623,7 @@ pub const App = struct {
                             .terminal => app.show_terminal(ctx, .new),
                             .diff => app.diff.surface = .diff,
                             .files => app.show_files(),
+                            .nets => app.show_nets(),
                             .pulls => {
                                 app.diff.surface = .pulls;
                                 app.diff.pull_tab = null;
@@ -2650,7 +2657,7 @@ pub const App = struct {
         const terminal = ctx.metrics.unit == .pixel and app.terminals.available;
         const last: diff_view.LauncherChoice = if (terminal)
             .terminal
-        else if (ctx.metrics.unit == .pixel) .pulls else .files;
+        else if (ctx.metrics.unit == .pixel) .pulls else .nets;
         const count = @as(u8, @backingInt(last)) + 1;
         const choice = app.diff.launcher_choice;
         switch (key.code) {
@@ -2658,6 +2665,7 @@ pub const App = struct {
             .codepoint => return switch (key.codepoint) {
                 'd', 'D' => .diff,
                 'f', 'F' => .files,
+                'n', 'N' => .nets,
                 'l', 'L' => if (ctx.metrics.unit == .pixel) .pulls else null,
                 't', 'T' => if (terminal) .terminal else null,
                 else => null,
@@ -2771,6 +2779,34 @@ pub const App = struct {
             app.show_settings_window(ctx, .github);
         }
         app.diff.pull_tab = app.pulls.selected;
+        return action;
+    }
+
+    pub fn show_nets(app: *App) void {
+        app.diff.surface = .nets;
+        app.terminals.selected = null;
+        app.composer.image_preview.shown = false;
+        if (!app.panels.shown(.right)) app.toggle_side(.right);
+        app.nets.request_refresh();
+    }
+
+    fn draw_nets(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "diff_view",
+            .width = .grow,
+            .height = .grow,
+        });
+        defer ymui.column_end(ctx);
+        const action = try diff_view.panel_strip(
+            &app.diff,
+            ctx,
+            .of(&ctx.metrics),
+            app.panel_maxed,
+            null,
+            &app.terminals,
+        );
+        if (app.diff.surface != .nets) return action;
+        try app.nets.draw(ctx, width, app.current() != null);
         return action;
     }
 
@@ -2941,7 +2977,9 @@ pub const App = struct {
                 }
             }
             const pane = app.focus;
-            if (app.diff.surface == .pulls and app.panels.shown(.right)) {
+            if ((app.diff.surface == .pulls or app.diff.surface == .nets) and
+                app.panels.shown(.right))
+            {
                 if (key.code == .tab) continue;
                 if (ctx.focus != .none and ctx.tabs.visible and key.code == .enter) continue;
             }
