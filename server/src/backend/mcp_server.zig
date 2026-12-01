@@ -102,6 +102,15 @@ pub const Config = struct {
         text: []const u8,
         is_error: bool,
     ) void = null,
+    /// Optional mid-turn envelope appended to `tools/call` responses (e.g. `[ymir mail]`).
+    post_call_envelope: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+    ) Allocator.Error![]const u8 = null,
+    /// Maximum response bytes returned to the backend before spilling full output (`0` = off).
+    max_response_bytes: u32 = 0,
+    /// Directory for spilled oversized responses when `max_response_bytes > 0`.
+    spill_dir: []const u8 = "",
 };
 
 pub const StartError = unix_socket.ListenError || error{
@@ -123,6 +132,7 @@ config: Config = undefined,
 sock_dir_path: []u8 = &.{},
 sock_path: []u8 = &.{},
 listener_fd: Fd = -1,
+spill_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 wake_pipe: [2]Fd = .{ -1, -1 },
 stop_flag: std.atomic.Value(bool) = .init(false),
 abort_flag: std.atomic.Value(bool) = .init(false),
@@ -486,11 +496,80 @@ fn handle_tools_call(
         }
     }
 
+    const envelope = if (self.config.post_call_envelope) |cb|
+        try cb(self.config.ctx, arena)
+    else
+        "";
+    final_text = try self.apply_response_cap_and_envelope(arena, final_text, envelope);
+
     if (self.config.on_result) |cb| {
         cb(self.config.ctx, parent_call_id, final_text, result.is_error);
     }
 
     return format_tool_result(self.gpa, id_json, final_text, result.is_error);
+}
+
+const MAX_PIGGYBACK_ENVELOPE_BYTES: usize = 1_500;
+
+fn apply_response_cap_and_envelope(
+    self: *McpServer,
+    arena: Allocator,
+    body: []const u8,
+    envelope: []const u8,
+) Allocator.Error![]const u8 {
+    if (self.config.max_response_bytes == 0) {
+        if (envelope.len == 0) return body;
+        return std.fmt.allocPrint(arena, "{s}{s}", .{ body, envelope });
+    }
+    const cap: usize = self.config.max_response_bytes;
+    if (body.len + envelope.len <= cap) {
+        if (envelope.len == 0) return body;
+        return std.fmt.allocPrint(arena, "{s}{s}", .{ body, envelope });
+    }
+
+    const env_limit = @min(cap / 2, MAX_PIGGYBACK_ENVELOPE_BYTES);
+    const env_slice = utf8_prefix(envelope, env_limit);
+    const spill_path = self.write_spill_file(arena, body);
+    const notice = if (spill_path.len > 0)
+        try std.fmt.allocPrint(
+            arena,
+            "\n... [truncated for ACP; full output ({d} B) saved to {s}]\n",
+            .{ body.len, spill_path },
+        )
+    else
+        try std.fmt.allocPrint(
+            arena,
+            "\n... [truncated for ACP; full output was {d} B]\n",
+            .{body.len},
+        );
+
+    const overhead = notice.len + env_slice.len;
+    const keep = if (cap > overhead) cap - overhead else 0;
+    const prefix = utf8_prefix(body, keep);
+    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, notice, env_slice });
+}
+
+fn utf8_prefix(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var n = max_bytes;
+    while (n > 0 and (s[n] & 0xC0) == 0x80) : (n -= 1) {}
+    return s[0..n];
+}
+
+fn write_spill_file(self: *McpServer, arena: Allocator, body: []const u8) []const u8 {
+    if (self.config.spill_dir.len == 0) return "";
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(self.io, self.config.spill_dir) catch return "";
+    const seq = self.spill_seq.fetchAdd(1, .monotonic) + 1;
+    const path = std.fmt.allocPrint(
+        arena,
+        "{s}/mcp-spill-{d}.txt",
+        .{ self.config.spill_dir, seq },
+    ) catch return "";
+    var file = cwd.createFile(self.io, path, .{ .truncate = true }) catch return "";
+    defer file.close(self.io);
+    file.writeStreamingAll(self.io, body) catch return "";
+    return path;
 }
 
 fn format_tool_result(

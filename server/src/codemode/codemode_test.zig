@@ -4929,3 +4929,90 @@ test "codemode job bytes: a result past the limit stops the run before the scrip
     try testing.expect(std.mem.find(u8, r.result.text, "after") == null);
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
 }
+
+// no reference test: grep for "mcp_call_budget_ms" in a0301b53d found none
+test "codemode mcp_call_budget_ms: wait returns slice_limited, clamps bash, native untouched" {
+    const TimeoutCoord = struct {
+        last_args: []u8 = &.{},
+
+        fn call(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            _: helpers_module.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.last_args.len > 0) testing.allocator.free(self.last_args);
+            self.last_args = try testing.allocator.dupe(u8, args_json);
+            return .{
+                .text = "waited: no mail",
+                .details_json = "{\"outcome\":\"timeout\"}",
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.last_args.len > 0) testing.allocator.free(self.last_args);
+        }
+    };
+
+    // (a) External MCP budget clamps wait{} and returns non-error slice_limited=true.
+    {
+        var r: Run = .init();
+        defer r.deinit();
+        var coord: TimeoutCoord = .{};
+        defer coord.deinit();
+        var o = r.opts();
+        o.io = testing.io;
+        o.coordination = .{ .context = &coord, .call = TimeoutCoord.call };
+        o.mcp_call_budget_ms = 200;
+        try r.go(
+            \\local res = wait{mail=true, seconds=600}
+            \\return tostring(res.woke)..":"..tostring(res.slice_limited)
+        , o);
+        try testing.expect(!r.result.failed);
+        try testing.expectEqualStrings("false:true", r.result.text);
+        try testing.expect(std.mem.find(u8, coord.last_args, "\"seconds\":0.") != null);
+        try testing.expect(std.mem.find(u8, coord.last_args, "600") == null);
+    }
+
+    // Thread-local CallBudgetGuard propagates budget and clamps foreground bash timeout.
+    {
+        var r: Run = .init();
+        defer r.deinit();
+        var o = r.opts();
+        o.io = testing.io;
+        const guard = codemode.CallBudgetGuard.enter(5_500);
+        defer guard.exit();
+        try r.go("tools.bash{command='echo hi', timeout=600}", o);
+        try testing.expect(!r.result.failed);
+        try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+        const args = r.fake.calls.items[0];
+        try testing.expect(std.mem.find(u8, args, "\"timeout\":5") != null);
+    }
+
+    // (d) Native mode (mcp_call_budget_ms == 0) is untouched: timeout returns nil, text
+    // and bash timeout is not clamped.
+    {
+        var r: Run = .init();
+        defer r.deinit();
+        var coord: TimeoutCoord = .{};
+        defer coord.deinit();
+        var o = r.opts();
+        o.io = testing.io;
+        o.coordination = .{ .context = &coord, .call = TimeoutCoord.call };
+        try r.go(
+            \\local v, msg = wait{mail=true, seconds=60}
+            \\tools.bash{command='echo hi', timeout=600}
+            \\return tostring(v)..":"..msg
+        , o);
+        try testing.expect(!r.result.failed);
+        try testing.expectEqualStrings("nil:waited: no mail", r.result.text);
+        try testing.expect(std.mem.find(u8, coord.last_args, "\"seconds\":60") != null);
+        try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+        try testing.expect(
+            std.mem.find(u8, r.fake.calls.items[0], "\"timeout\":600") != null,
+        );
+    }
+}
