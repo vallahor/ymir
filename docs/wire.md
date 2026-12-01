@@ -154,6 +154,10 @@ later `initialize` replies.
 | `x-ymir/providers/signin` | admin | runner | `session`, `provider`, `action` | `{url, list}` |
 | `x-ymir/providers/models` | view | runner | `session`, `provider` | `{models, message}` |
 | `x-ymir/providers/custom` | admin | runner | `session`, `name`, `url`, `key`, `models`, `remove` | `{providers, env_file, message, custom}` |
+| `x-ymir/net/list` | view | runner | `session`, `state`, `limit` | `{runs}` |
+| `x-ymir/net/get` | view | runner | `session`, `run`, `log_limit` | `{run, name, purpose, state, digest, seq, firings, markdown, places, open, error, log}` |
+| `x-ymir/net/edit` | drive | runner | `session`, `run`, `markdown`, `base`, `client_request_id` | `{ok, run, digest, state, seq, refusals}` |
+| `x-ymir/net/control` | drive | runner | `session`, `run`, `action`, `client_request_id` | `{run, state, digest, net_seq, firings, seq, progress, error}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/export` | view (file: drive) | runner | `session`, `target`, `path` (required for file) | `{text, more}` or `{path}` |
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
@@ -358,6 +362,19 @@ Notes on the served methods:
   and `message`. Test: `server/src/runner/chatgpt_signin.zig` "chatgpt signin: the browser's code gives tokens in
   the env file".
 
+- The `x-ymir/net/*` methods inspect, edit and control durable nets stored in project.db (see [nets.md](nets.md)).
+  `x-ymir/net/list` returns runs (`run`, `name`, `owner`, `state`, `started`, `updated`), newest updated first,
+  optionally filtered by `state` (`limit` 100 by default, at most 500). `x-ymir/net/get` folds a run and returns its
+  snapshot (`places` with tokens, `open` operations, `markdown`, `digest`, `seq`, `firings`, `error` and the last
+  `log_limit` log entries in ascending `seq` order, default 100, at most 1000). `x-ymir/net/edit` fences a live edit
+  by `base` digest; on stale digest, validation error or an in-use place or transition it replies `ok: false` with
+  structured `refusals` and changes nothing. `x-ymir/net/control` applies `action` (`pause`, `resume`, `stop` or
+  `step` on a paused run); disallowed transitions reply `conflict`. Mutations that change a run emit a durable
+  `x-ymir/net.updated` event stored in session.db and carry its `seq` in the reply. Tests:
+  `server/src/runner/runner_test.zig` "runner: x-ymir/net/list and get return runs, snapshot, places, open and log",
+  `server/src/runner/runner_test.zig` "runner: x-ymir/net/edit fences by digest and emits durable x-ymir/net.updated",
+  and `server/src/runner/runner_test.zig` "runner: x-ymir/net/control pauses, steps, resumes and stops with durable events".
+
 The method table is tested in `server/src/wire/methods.zig` "methods: table lookups and the advertised list".
 
 ## Events
@@ -403,11 +420,12 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/backlog.changed` | no | XBacklogChangedData: `change` (`added`, `answered`, `set`, `cleared`), `id` of the item, or `removed` of a clear |
 | `x-ymir/grammar.progress` | no | XGrammarProgressData: `id`, `state` (`running`, `installed`, `failed`), `note` (why it failed) of one grammar of an `x-ymir/grammars/install` |
 | `x-ymir/grammars.installed` | no | XGrammarsInstalledData: `installed` (ids), `failed` (`id`, `note` each) at the end of an `x-ymir/grammars/install` |
+| `x-ymir/net.updated` | yes | XNetUpdatedData: `run`, `name`, `kind`, `state`, `digest`, `net_seq`, `firings`, `error` when a durable net run changes |
 
 `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
-`x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress` and
-`x-ymir/grammars.installed` are not in the schema file. The schema includes `session/export`;
-the wire id identifies the current schema bytes.
+`x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress`,
+`x-ymir/grammars.installed`, the `x-ymir/net/*` methods and `x-ymir/net.updated` are not in the schema
+file. The schema includes `session/export`; the wire id identifies the current schema bytes.
 
 For `session/export` with `target: "stream"`, concatenate `result.text` from replies with
 the request ID in arrival order. The final reply has `more: false`. Use `target: "file"`
@@ -517,7 +535,7 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/nested` | script tool call item data | the writes and edits of the script: `{calls: [{id, name, status: "ok"\|"error", arguments: {path}, details?: {patch}}], complete, omitted}`. `patch` is a unified line diff; a long one ends with a `\ patch cut` line. The field holds whole records up to 64 KiB; `omitted` counts the others. The details of a write or edit tool call carry `patch_coarse: true` only when the patch is coarse (the diff search stopped at its budget and the patch removes and adds the changed middle whole); `x-ymir/nested` does not copy it |
 | `x-ymir/custom` | item kind | an item of an extension |
 | `x-ymir/highlight` | item data (`item.started`, `item.completed`, snapshot items), `item.updated` data | the code spans of the item's texts, from the server's tree-sitter grammars (see "Code spans") |
-| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/grammar.notice`, `x-ymir/grammar.progress`, `x-ymir/grammars.installed` | event types | terminal output, oracle progress, the grammar Install notice and the steps and end of a grammar install |
+| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/grammar.notice`, `x-ymir/grammar.progress`, `x-ymir/grammars.installed`, `x-ymir/net.updated` | event types | terminal output, oracle progress, the grammar Install notice, grammar install progress and durable net updates |
 | `x-ymir/...` methods | method table | experimental methods; their shapes are not fixed in version 1. The table marks them for `capabilities.experimental`; the host does not check that flag yet |
 
 ### Code spans

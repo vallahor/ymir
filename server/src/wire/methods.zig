@@ -154,6 +154,11 @@ pub const table = [_]Method{
     entry("x-ymir/providers/custom", .admin, .client, experimental, .runner),
     // "Refresh models": the list of a provider's API, read with its key.
     entry("x-ymir/providers/models", .view, .client, experimental, .runner),
+    // Durable nets (docs/nets.md): list, snapshot, digest-fenced edit and control.
+    entry("x-ymir/net/list", .view, .client, experimental, .runner),
+    entry("x-ymir/net/get", .view, .client, experimental, .runner),
+    entry("x-ymir/net/edit", .drive, .client, mutating_experimental, .runner),
+    entry("x-ymir/net/control", .drive, .client, mutating_experimental, .runner),
 };
 
 /// A method of `table`: the tag is the method name and the value is its position in `table`.
@@ -219,11 +224,11 @@ comptime {
     }
 }
 
-// no reference test: session/export in reference API and host tests.
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    // 89: x-ymir/fs/exists, the GUI's one read-only path check (user decision 2026-11-30).
-    try testing.expectEqual(@as(usize, 89), table.len);
+    // 93: 89 plus the four durable net methods (x-ymir/net/list, get, edit, control).
+    try testing.expectEqual(@as(usize, 93), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -237,7 +242,21 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 62), advertised.len);
+    try testing.expectEqual(@as(usize, 66), advertised.len);
+    for ([_][]const u8{ "x-ymir/net/list", "x-ymir/net/get" }) |name| {
+        const view_net = get(find(name).?);
+        try testing.expectEqual(Level.view, view_net.level);
+        try testing.expect(view_net.flags.experimental);
+        try testing.expect(!view_net.flags.mutating);
+        try testing.expectEqual(Served.runner, view_net.served);
+    }
+    for ([_][]const u8{ "x-ymir/net/edit", "x-ymir/net/control" }) |name| {
+        const drive_net = get(find(name).?);
+        try testing.expectEqual(Level.drive, drive_net.level);
+        try testing.expect(drive_net.flags.experimental);
+        try testing.expect(drive_net.flags.mutating);
+        try testing.expectEqual(Served.runner, drive_net.served);
+    }
     // The runner answers it: it holds the session's project root and read policy.
     const exists = get(find("x-ymir/fs/exists").?);
     try testing.expectEqual(Level.view, exists.level);

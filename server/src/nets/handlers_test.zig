@@ -5,7 +5,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const handlers = @import("handlers.zig");
+const blocks = @import("blocks.zig");
 const seam = @import("../runner/agent.zig");
+const Coordination = @import("../runner/coordination.zig");
+const ask_card = @import("../runner/ask_card.zig");
+const clock_module = @import("../clock.zig");
+const worker_db = @import("../workers/db.zig");
 const Harness = @import("../harness/harness.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const catalog = @import("../codemode/catalog.zig");
@@ -488,4 +493,519 @@ test "nets handlers: a denied bash gives the refusal record of the same codemode
     const tree = try fixture.tmp.dir.openDir(testing.io, "repo/wt", .{});
     defer tree.close(testing.io);
     try testing.expectError(error.FileNotFound, tree.access(testing.io, "marker", .{}));
+}
+
+fn eval_args(
+    arena: std.mem.Allocator,
+    handler: handlers.Handler,
+    expr: []const u8,
+) !handlers.ParsedArgs {
+    const src = try std.mem.concat(arena, u8, &.{ "return ", expr, "\n" });
+    const outcome = try blocks.run(testing.allocator, arena, .{ .block = src, .name = "args" });
+    return handlers.parse_args(handler, outcome.returned);
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets handlers: parse_args validates all 7 effect handlers and refuses unknown arguments" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Valid minimal and full arguments for every effect handler.
+    const bash_min = (try eval_args(arena, .bash, "{cmd = 'echo ok'}")).args.bash;
+    try testing.expectEqualStrings("echo ok", bash_min.cmd);
+    try testing.expectEqualStrings("", bash_min.cwd);
+    try testing.expectEqual(handlers.TIMEOUT_S_DEFAULT, bash_min.timeout_s);
+    const bash_full = (try eval_args(
+        arena,
+        .bash,
+        "{cmd = 'make', cwd = 'sub', timeout = 3600}",
+    )).args.bash;
+    try testing.expectEqualStrings("make", bash_full.cmd);
+    try testing.expectEqualStrings("sub", bash_full.cwd);
+    try testing.expectEqual(3600, bash_full.timeout_s);
+
+    const check_empty = (try eval_args(arena, .check, "{}")).args.check;
+    try testing.expectEqual(0, check_empty.paths.len);
+    const check_paths = (try eval_args(arena, .check, "{paths = {'a.zig', 'b.zig'}}")).args.check;
+    try testing.expectEqual(2, check_paths.paths.len);
+    try testing.expectEqualStrings("a.zig", check_paths.paths[0]);
+    try testing.expectEqualStrings("b.zig", check_paths.paths[1]);
+
+    const worker_full = (try eval_args(
+        arena,
+        .worker,
+        "{task = 'fix bug', model = 'fast'}",
+    )).args.worker;
+    try testing.expectEqualStrings("fix bug", worker_full.task);
+    try testing.expectEqualStrings("fast", worker_full.model);
+
+    const msg_min = (try eval_args(arena, .msg, "{text = 'done'}")).args.msg;
+    try testing.expectEqualStrings("done", msg_min.text);
+    try testing.expectEqualStrings("", msg_min.to);
+    const msg_to = (try eval_args(arena, .msg, "{text = 'hi', to = 'yw_1'}")).args.msg;
+    try testing.expectEqualStrings("yw_1", msg_to.to);
+
+    const ask_full = (try eval_args(
+        arena,
+        .ask_user,
+        "{question = 'Ship?', choices = {'yes', 'no'}}",
+    )).args.ask_user;
+    try testing.expectEqualStrings("Ship?", ask_full.question);
+    try testing.expectEqual(2, ask_full.choices.len);
+    try testing.expectEqualStrings("no", ask_full.choices[1]);
+
+    const wait_full = (try eval_args(arena, .wait, "{runs = {'yw_a', 'yw_b'}}")).args.wait;
+    try testing.expectEqual(2, wait_full.runs.len);
+    try testing.expectEqualStrings("yw_a", wait_full.runs[0]);
+    try testing.expectEqualStrings("yw_b", wait_full.runs[1]);
+    try testing.expectEqual(0, (try eval_args(arena, .wait, "{runs = {}}")).args.wait.runs.len);
+
+    try testing.expectEqual(0.0, (try eval_args(arena, .timer, "{seconds = 0}")).args.timer.seconds);
+    try testing.expectEqual(
+        604800.0,
+        (try eval_args(arena, .timer, "{seconds = 604800}")).args.timer.seconds,
+    );
+
+    // Unknown arguments must be refused with their exact name for all 7 handlers.
+    const unknown_cases = [_]struct {
+        handler: handlers.Handler,
+        expr: []const u8,
+        bad: []const u8,
+        want: []const u8,
+    }{
+        .{
+            .handler = .bash,
+            .expr = "{cmd = 'ls', bogus = 1}",
+            .bad = "bogus",
+            .want = "unknown argument \"bogus\" of bash",
+        },
+        .{
+            .handler = .check,
+            .expr = "{paths = {}, extra = true}",
+            .bad = "extra",
+            .want = "unknown argument \"extra\" of check",
+        },
+        .{
+            .handler = .worker,
+            .expr = "{task = 't', prompt = 'x'}",
+            .bad = "prompt",
+            .want = "unknown argument \"prompt\" of worker",
+        },
+        .{
+            .handler = .msg,
+            .expr = "{text = 'hi', urgent = true}",
+            .bad = "urgent",
+            .want = "unknown argument \"urgent\" of msg",
+        },
+        .{
+            .handler = .ask_user,
+            .expr = "{question = 'q', timeout = 5}",
+            .bad = "timeout",
+            .want = "unknown argument \"timeout\" of ask_user",
+        },
+        .{
+            .handler = .wait,
+            .expr = "{runs = {}, ids = {}}",
+            .bad = "ids",
+            .want = "unknown argument \"ids\" of wait",
+        },
+        .{
+            .handler = .timer,
+            .expr = "{seconds = 1, ms = 1000}",
+            .bad = "ms",
+            .want = "unknown argument \"ms\" of timer",
+        },
+    };
+    for (unknown_cases) |case| {
+        const refused = (try eval_args(arena, case.handler, case.expr)).refused;
+        try testing.expectEqualStrings(case.bad, refused.unknown);
+        try testing.expectEqualStrings(case.want, try refused.text(arena, case.handler));
+    }
+
+    // Non-table / positional key refusals and bad field values.
+    try testing.expectEqualStrings(
+        "the arguments of bash must be a table",
+        try (try eval_args(arena, .bash, "42")).refused.text(arena, .bash),
+    );
+    try testing.expectEqualStrings(
+        "the arguments of bash must be a table",
+        try (try eval_args(arena, .bash, "{cmd = 'ls', 'pos'}")).refused.text(arena, .bash),
+    );
+    const bad_cases = [_]struct {
+        handler: handlers.Handler,
+        expr: []const u8,
+        which: handlers.ArgsRefusal.BadArg,
+    }{
+        .{ .handler = .bash, .expr = "{}", .which = .cmd },
+        .{ .handler = .bash, .expr = "{cmd = ''}", .which = .cmd },
+        .{ .handler = .bash, .expr = "{cmd = 'ls', cwd = 1}", .which = .cwd },
+        .{ .handler = .bash, .expr = "{cmd = 'ls', timeout = 0}", .which = .timeout },
+        .{ .handler = .bash, .expr = "{cmd = 'ls', timeout = 3601}", .which = .timeout },
+        .{ .handler = .bash, .expr = "{cmd = 'ls', timeout = 1.5}", .which = .timeout },
+        .{ .handler = .check, .expr = "{paths = 'a.zig'}", .which = .paths },
+        .{ .handler = .check, .expr = "{paths = {1}}", .which = .paths },
+        .{ .handler = .worker, .expr = "{}", .which = .task },
+        .{ .handler = .worker, .expr = "{task = ''}", .which = .task },
+        .{ .handler = .worker, .expr = "{task = 'x', model = 1}", .which = .model },
+        .{ .handler = .msg, .expr = "{}", .which = .text },
+        .{ .handler = .msg, .expr = "{text = ''}", .which = .text },
+        .{ .handler = .msg, .expr = "{text = 'hi', to = 1}", .which = .to },
+        .{ .handler = .ask_user, .expr = "{}", .which = .question },
+        .{ .handler = .ask_user, .expr = "{question = ''}", .which = .question },
+        .{ .handler = .ask_user, .expr = "{question = 'q', choices = 'y'}", .which = .choices },
+        .{ .handler = .ask_user, .expr = "{question = 'q', choices = {1}}", .which = .choices },
+        .{ .handler = .wait, .expr = "{}", .which = .runs },
+        .{ .handler = .wait, .expr = "{runs = 'yw_1'}", .which = .runs },
+        .{ .handler = .wait, .expr = "{runs = {1}}", .which = .runs },
+        .{ .handler = .timer, .expr = "{}", .which = .seconds },
+        .{ .handler = .timer, .expr = "{seconds = -1}", .which = .seconds },
+        .{ .handler = .timer, .expr = "{seconds = 604801}", .which = .seconds },
+        .{ .handler = .timer, .expr = "{seconds = '5'}", .which = .seconds },
+    };
+    for (bad_cases) |case| {
+        const refused = (try eval_args(arena, case.handler, case.expr)).refused;
+        try testing.expectEqual(case.which, refused.bad_value);
+    }
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets handlers: msg routes through Coordination with policy and request-id dedup" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: clock_module.FakeClock = .{ .wall = 1_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_net", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coordination.deinit();
+    try worker_db.run_put(coordination.db, gpa, &.{
+        .id = "yw_net",
+        .parent = "sup:s_1",
+        .state = .running,
+    }, "s_1", null);
+    try worker_db.run_put(coordination.db, gpa, &.{
+        .id = "yw_peer",
+        .parent = "yw_net",
+        .state = .running,
+    }, "s_1", null);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var allow: Recorder = .{ .answer = .allow };
+    const coord = coordination.helpers();
+
+    // Default `to` goes to parent; same `op` deduplicates to the first mail id.
+    const first = try handlers.msg(
+        arena,
+        .{ .gate = allow.gate(), .stop = &stop },
+        coord,
+        .{ .text = "ready" },
+        "nr_1.1",
+    );
+    try testing.expectEqual(1, allow.calls);
+    try testing.expectEqualStrings("msg", allow.name[0..allow.name_len]);
+    try testing.expectEqual(handlers.Outcome.ok, first.outcome);
+    try testing.expectEqual(1, first.id);
+    try testing.expectEqual(handlers.MsgState.queued, first.state);
+
+    const dup = try handlers.msg(
+        arena,
+        .{ .gate = allow.gate(), .stop = &stop },
+        coord,
+        .{ .text = "ready", .to = "parent" },
+        "nr_1.1",
+    );
+    try testing.expectEqual(handlers.Outcome.ok, dup.outcome);
+    try testing.expectEqual(1, dup.id);
+    try testing.expectEqual(handlers.MsgState.queued, dup.state);
+
+    // Explicit run id sends a new message.
+    const to_peer = try handlers.msg(
+        arena,
+        .{ .gate = allow.gate(), .stop = &stop },
+        coord,
+        .{ .text = "check this", .to = "yw_peer" },
+        "nr_1.2",
+    );
+    try testing.expectEqual(handlers.Outcome.ok, to_peer.outcome);
+    try testing.expectEqual(2, to_peer.id);
+    try testing.expectEqual(handlers.MsgState.queued, to_peer.state);
+
+    // Policy deny and ask-stop refuse/interrupt before sending.
+    var deny: Recorder = .{ .answer = .{ .deny = "Blocked: msg denied" } };
+    const denied = try handlers.msg(
+        arena,
+        .{ .gate = deny.gate(), .stop = &stop },
+        coord,
+        .{ .text = "blocked" },
+        "nr_1.3",
+    );
+    try testing.expectEqual(handlers.Outcome.refused, denied.outcome);
+    try testing.expectEqualStrings("Blocked: msg denied", denied.tail);
+
+    const approval: seam.Approval = .{
+        .call_id = "nr_1.4",
+        .what = "msg parent",
+        .refused = "Blocked: ask",
+    };
+    var ask: Recorder = .{ .answer = .{ .ask = approval } };
+    var stopped: Answer = .{ .outcome = .stopped };
+    const interrupted = try handlers.msg(
+        arena,
+        .{ .gate = ask.gate(), .asker = stopped.asker(), .stop = &stop },
+        coord,
+        .{ .text = "ask" },
+        "nr_1.4",
+    );
+    try testing.expectEqual(handlers.Outcome.interrupted, interrupted.outcome);
+
+    // `record_of_msg` maps resumed details and refusal/error receipts.
+    const resumed = try handlers.record_of_msg(arena, .{
+        .text = "Resumed yw_old",
+        .details_json = "{\"resumed\":\"yw_old\"}",
+    }, false);
+    try testing.expectEqual(handlers.Outcome.ok, resumed.outcome);
+    try testing.expectEqual(handlers.MsgState.resumed, resumed.state);
+    const undeliv = try handlers.record_of_msg(arena, .{
+        .text = "Sent to yw_x:\n#9 to yw_x: undeliverable (stopped)\n",
+    }, false);
+    try testing.expectEqual(handlers.Outcome.ok, undeliv.outcome);
+    try testing.expectEqual(9, undeliv.id);
+    try testing.expectEqual(handlers.MsgState.undeliverable, undeliv.state);
+}
+
+const CardResponder = struct {
+    card: *ask_card.Card,
+    reply: ?[]const u8,
+    seen_question: bool = false,
+    seen_choice: bool = false,
+
+    fn run(self: *CardResponder) void {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var rounds: u32 = 0;
+        while (rounds < 200) : (rounds += 1) {
+            const posted = self.card.take_posted(arena) catch return;
+            if (posted) |text| {
+                self.seen_question = std.mem.find(u8, text, "Pick one?") != null;
+                self.seen_choice = std.mem.find(u8, text, "beta") != null;
+                self.card.resolve(self.reply) catch return;
+                return;
+            }
+            self.card.io.sleep(.fromMilliseconds(5), .awake) catch return;
+        }
+    }
+};
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets handlers: ask_user routes through Coordination with live card, dedup and outcomes" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: clock_module.FakeClock = .{ .wall = 1_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const coord = coordination.helpers();
+
+    // Without a card, ask_user is refused with NO_CARD.
+    const no_card = try handlers.ask_user(
+        arena,
+        .{ .gate = .none, .stop = &stop },
+        coord,
+        .{ .question = "Name?" },
+        "nr_2.0",
+    );
+    try testing.expectEqual(handlers.Outcome.refused, no_card.outcome);
+    try testing.expectEqualStrings(ask_card.NO_CARD, no_card.tail);
+
+    // Policy deny refuses before touching the card.
+    var deny: Recorder = .{ .answer = .{ .deny = "Blocked: no ask" } };
+    const denied = try handlers.ask_user(
+        arena,
+        .{ .gate = deny.gate(), .stop = &stop },
+        coord,
+        .{ .question = "Name?" },
+        "nr_2.deny",
+    );
+    try testing.expectEqual(handlers.Outcome.refused, denied.outcome);
+    try testing.expectEqualStrings("Blocked: no ask", denied.tail);
+
+    // Live card: answered with choice, then deduplicated on repeat `op` even without a card.
+    var card: ask_card.Card = .init(gpa, testing.io);
+    defer card.deinit();
+    coordination.ask_card = &card;
+    var responder: CardResponder = .{
+        .card = &card,
+        .reply = "{\"answers\":[{\"picked\":[1],\"text\":\"\"}]}",
+    };
+    const thread = try std.Thread.spawn(.{}, CardResponder.run, .{&responder});
+    const answered = try handlers.ask_user(
+        arena,
+        .{ .gate = .none, .stop = &stop },
+        coord,
+        .{ .question = "Pick one?", .choices = &.{ "alpha", "beta" } },
+        "nr_2.1",
+    );
+    thread.join();
+    try testing.expect(responder.seen_question);
+    try testing.expect(responder.seen_choice);
+    try testing.expectEqual(handlers.Outcome.ok, answered.outcome);
+    try testing.expectEqualStrings("beta", answered.answer);
+
+    // Detach card: same op returns cached answer via Coordination's request_id store.
+    coordination.ask_card = null;
+    const deduped = try handlers.ask_user(
+        arena,
+        .{ .gate = .none, .stop = &stop },
+        coord,
+        .{ .question = "Pick one?", .choices = &.{ "alpha", "beta" } },
+        "nr_2.1",
+    );
+    try testing.expectEqual(handlers.Outcome.ok, deduped.outcome);
+    try testing.expectEqualStrings("beta", deduped.answer);
+
+    // Dismissed card returns interrupted with DISMISSED text.
+    coordination.ask_card = &card;
+    var dismisser: CardResponder = .{ .card = &card, .reply = null };
+    const thread2 = try std.Thread.spawn(.{}, CardResponder.run, .{&dismisser});
+    const dismissed = try handlers.ask_user(
+        arena,
+        .{ .gate = .none, .stop = &stop },
+        coord,
+        .{ .question = "Pick one?" },
+        "nr_2.2",
+    );
+    thread2.join();
+    try testing.expectEqual(handlers.Outcome.interrupted, dismissed.outcome);
+    try testing.expectEqualStrings(ask_card.DISMISSED, dismissed.tail);
+
+    // `record_of_ask_user` handles multi-line answers, timeout and stopped text.
+    const multi = try handlers.record_of_ask_user(arena, .{
+        .text = "The user answered:\nQ: Why?\nA: first\n  second\n",
+    }, false);
+    try testing.expectEqual(handlers.Outcome.ok, multi.outcome);
+    try testing.expectEqualStrings("first\nsecond", multi.answer);
+    const timed = try handlers.record_of_ask_user(arena, .{ .text = ask_card.TIMED_OUT }, false);
+    try testing.expectEqual(handlers.Outcome.timeout, timed.outcome);
+    const stopped_res = try handlers.record_of_ask_user(arena, .{ .text = ask_card.STOPPED }, true);
+    try testing.expectEqual(handlers.Outcome.interrupted, stopped_res.outcome);
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets handlers: wait routes through Coordination and maps every worker status" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: clock_module.FakeClock = .{ .wall = 1_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    const rows = [_]struct {
+        id: []const u8,
+        state: run_module.State,
+        report: run_module.Report,
+        want: handlers.WorkerStatus,
+    }{
+        .{ .id = "yw_pass", .state = .done, .report = .pass, .want = .pass },
+        .{ .id = "yw_issues", .state = .done, .report = .issues, .want = .issues },
+        .{ .id = "yw_blocked", .state = .done, .report = .blocked, .want = .blocked },
+        .{ .id = "yw_cancel", .state = .cancelled, .report = .none, .want = .cancelled },
+        .{ .id = "yw_died", .state = .died, .report = .none, .want = .failed },
+    };
+    for (rows) |row| {
+        try worker_db.run_put(coordination.db, gpa, &.{
+            .id = row.id,
+            .parent = "sup:s_1",
+            .state = row.state,
+            .report = row.report,
+        }, "s_1", null);
+    }
+    var stop: std.atomic.Value(bool) = .init(false);
+    const coord = coordination.helpers();
+    const ids = [_][]const u8{ "yw_pass", "yw_issues", "yw_blocked", "yw_cancel", "yw_died" };
+    const waited = try handlers.wait(
+        arena,
+        .{ .gate = .none, .stop = &stop },
+        coord,
+        .{ .runs = &ids },
+        1,
+    );
+    try testing.expectEqual(handlers.Outcome.ok, waited.outcome);
+    try testing.expectEqual(rows.len, waited.ended.len);
+    for (rows, waited.ended) |row, entry| {
+        try testing.expectEqualStrings(row.id, entry.run);
+        try testing.expectEqual(row.want, entry.status);
+    }
+
+    // Empty run list succeeds with empty ended list.
+    const empty = try handlers.wait(
+        arena,
+        .{ .gate = .none, .stop = &stop },
+        coord,
+        .{ .runs = &.{} },
+        1,
+    );
+    try testing.expectEqual(handlers.Outcome.ok, empty.outcome);
+    try testing.expectEqual(0, empty.ended.len);
+
+    // Unknown run id fails with the coordinator's message.
+    const missing = try handlers.wait(
+        arena,
+        .{ .gate = .none, .stop = &stop },
+        coord,
+        .{ .runs = &.{"yw_missing"} },
+        1,
+    );
+    try testing.expectEqual(handlers.Outcome.failed, missing.outcome);
+    try testing.expect(std.mem.find(u8, missing.tail, "yw_missing") != null);
+
+    // Stopped flag interrupts before calling.
+    stop.store(true, .release);
+    const stopped = try handlers.wait(
+        arena,
+        .{ .gate = .none, .stop = &stop },
+        coord,
+        .{ .runs = &.{"yw_pass"} },
+        1,
+    );
+    try testing.expectEqual(handlers.Outcome.interrupted, stopped.outcome);
+
+    // `record_of_wait` maps timeout and incomplete states.
+    const timed = try handlers.record_of_wait(arena, &.{"yw_a"}, .{
+        .text = "timed out",
+        .details_json = "{\"yw_a\":{\"id\":\"yw_a\",\"state\":\"timeout\"}}",
+    }, false);
+    try testing.expectEqual(handlers.Outcome.timeout, timed.outcome);
+    try testing.expectEqual(0, timed.ended.len);
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets handlers: timer computes deadline and settles on the engine clock" {
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clk = clock.clock();
+    const deadline = handlers.timer_deadline_ms(clk.wall_ms(), .{ .seconds = 2.5 });
+    try testing.expectEqual(1_700_000_002_500, deadline);
+    clock.wall = deadline - 1;
+    try testing.expectEqual(@as(?handlers.TimerResult, null), handlers.timer_due(clk, deadline));
+    clock.wall = deadline;
+    const due = handlers.timer_due(clk, deadline).?;
+    try testing.expectEqual(1_700_000_002, due.at);
+    const zero = handlers.timer_deadline_ms(clk.wall_ms(), .{ .seconds = 0 });
+    try testing.expectEqual(1_700_000_002, handlers.timer_due(clk, zero).?.at);
 }

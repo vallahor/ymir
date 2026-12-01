@@ -78,6 +78,8 @@ pub const EventType = enum {
     @"x-ymir/grammar.progress",
     /// The end of an `x-ymir/grammars/install`: the grammars installed and the ones that failed.
     @"x-ymir/grammars.installed",
+    /// A durable net run changed (edit, pause, resume, stop, step, firing).
+    @"x-ymir/net.updated",
 
     /// A durable event has a seq and is stored in the session log.
     pub fn durable(event_type: EventType) bool {
@@ -93,6 +95,7 @@ pub const EventType = enum {
             .@"settings.updated",
             .@"inbox.updated",
             .@"worker.updated",
+            .@"x-ymir/net.updated",
             => true,
             .@"item.delta",
             .@"item.updated",
@@ -694,6 +697,48 @@ pub const XGrammarsInstalledData = struct {
     failed: []const XGrammarFailure,
 };
 
+/// The state of a durable net run (docs/nets.md, "Run states").
+pub const XNetRunState = enum { running, paused, failed, stopped, ended };
+
+/// The kind of an entry in a durable net's log (docs/nets.md, "The net log").
+pub const XNetEventKind = enum {
+    started,
+    fired,
+    settled,
+    failed,
+    edited,
+    paused,
+    resumed,
+    stopped,
+    ended,
+    checkpoint,
+};
+
+/// The handler of a net transition (docs/nets.md, "Handlers").
+pub const XNetHandler = enum { bash, check, worker, msg, ask_user, wait, timer, lua };
+
+/// The action of `x-ymir/net/control`.
+pub const XNetControlAction = enum { pause, @"resume", stop, step };
+
+/// The outcome of a `step` action on a paused net run.
+pub const XNetProgress = enum { fired, idle, ended, rate_limited, failed, not_running };
+
+/// The category of an `x-ymir/net/edit` refusal.
+pub const XNetRefusalKind = enum { refused, stale, not_live, in_use, parse };
+
+/// `x-ymir/net.updated`: a durable net run changed (edit, pause, resume, stop, step, firing).
+pub const XNetUpdatedData = struct {
+    run: []const u8,
+    name: []const u8,
+    kind: XNetEventKind,
+    state: XNetRunState,
+    digest: []const u8,
+    net_seq: i64,
+    firings: i64,
+    @"error": []const u8 = "",
+    pub const omit_empty = .{"error"};
+};
+
 /// The data type of an event type.
 pub fn EventData(comptime event_type: EventType) type {
     return switch (event_type) {
@@ -719,6 +764,7 @@ pub fn EventData(comptime event_type: EventType) type {
         .@"x-ymir/backlog.changed" => XBacklogChangedData,
         .@"x-ymir/grammar.progress" => XGrammarProgressData,
         .@"x-ymir/grammars.installed" => XGrammarsInstalledData,
+        .@"x-ymir/net.updated" => XNetUpdatedData,
     };
 }
 
@@ -1295,6 +1341,135 @@ pub const XProviderSigninParams = struct {
     /// A built-in provider with a sign-in: `openai-chatgpt`.
     provider: []const u8,
     action: XSigninAction,
+};
+
+pub const XNetListParams = struct {
+    session: []const u8,
+    /// Optional state filter; null lists every state.
+    state: ?XNetRunState = null,
+    /// Maximum runs to return (default 100, at most 500).
+    limit: ?i64 = null,
+};
+
+pub const XNetRunSummary = struct {
+    run: []const u8,
+    name: []const u8,
+    owner: []const u8,
+    state: XNetRunState,
+    started: i64,
+    updated: i64,
+};
+
+pub const XNetListResult = struct {
+    runs: []const XNetRunSummary,
+};
+
+pub const XNetGetParams = struct {
+    session: []const u8,
+    run: []const u8,
+    /// Maximum recent log entries to return (default 100, at most 1000).
+    log_limit: ?i64 = null,
+};
+
+pub const XNetPlace = struct {
+    name: []const u8,
+    /// 0 means unbounded (only the net's token limit holds).
+    capacity: i64 = 0,
+    note: []const u8 = "",
+    tokens: []const []const u8 = &.{},
+    pub const omit_empty = .{ "capacity", "note" };
+};
+
+pub const XNetBoundToken = struct {
+    place: []const u8,
+    token: []const u8,
+};
+
+pub const XNetOpenOp = struct {
+    /// Operation id `RUN.N`.
+    id: []const u8,
+    number: i64,
+    transition: []const u8,
+    handler: XNetHandler,
+    bound: []const XNetBoundToken = &.{},
+    args: []const u8 = "",
+    /// Timer deadline in epoch ms; 0 means none.
+    deadline_ms: i64 = 0,
+    /// Saved result of a failed `T.done` awaiting edit and resume; empty means none.
+    res: []const u8 = "",
+    pub const omit_empty = .{ "args", "deadline_ms", "res" };
+};
+
+pub const XNetLogEntry = struct {
+    seq: i64,
+    at: i64,
+    kind: XNetEventKind,
+    data: Raw,
+};
+
+pub const XNetGetResult = struct {
+    run: []const u8,
+    name: []const u8,
+    purpose: []const u8,
+    state: XNetRunState,
+    digest: []const u8,
+    seq: i64,
+    firings: i64,
+    markdown: []const u8,
+    places: []const XNetPlace,
+    open: []const XNetOpenOp,
+    @"error": []const u8 = "",
+    log: []const XNetLogEntry = &.{},
+    pub const omit_empty = .{"error"};
+};
+
+pub const XNetEditParams = struct {
+    session: []const u8,
+    run: []const u8,
+    /// New Markdown text of the net.
+    markdown: []const u8,
+    /// Expected 64-hex digest of the current canonical text (digest fencing).
+    base: []const u8,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const XNetRefusal = struct {
+    /// Markdown line number; 0 is a whole-net or runtime refusal.
+    line: i64 = 0,
+    kind: XNetRefusalKind = .refused,
+    text: []const u8,
+    pub const omit_empty = .{"line"};
+};
+
+pub const XNetEditResult = struct {
+    ok: bool,
+    run: []const u8,
+    digest: []const u8,
+    state: XNetRunState,
+    /// Session event seq of the emitted `x-ymir/net.updated` event; omitted when `ok` is false.
+    seq: ?i64 = null,
+    refusals: []const XNetRefusal = &.{},
+};
+
+pub const XNetControlParams = struct {
+    session: []const u8,
+    run: []const u8,
+    action: XNetControlAction,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const XNetControlResult = struct {
+    run: []const u8,
+    state: XNetRunState,
+    digest: []const u8,
+    net_seq: i64,
+    firings: i64,
+    /// Session event seq of the emitted `x-ymir/net.updated` event; omitted if nothing changed.
+    seq: ?i64 = null,
+    /// Present for `step` only.
+    progress: ?XNetProgress = null,
+    @"error": []const u8 = "",
+    pub const omit_empty = .{"error"};
 };
 
 pub const XProviderSigninResult = struct {
@@ -1935,6 +2110,10 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/providers/signin", XProviderSigninParams, XProviderSigninResult),
     types("x-ymir/providers/custom", XProviderCustomParams, XProvidersResult),
     types("x-ymir/providers/models", XProviderModelsParams, XProviderModelsResult),
+    types("x-ymir/net/list", XNetListParams, XNetListResult),
+    types("x-ymir/net/get", XNetGetParams, XNetGetResult),
+    types("x-ymir/net/edit", XNetEditParams, XNetEditResult),
+    types("x-ymir/net/control", XNetControlParams, XNetControlResult),
 };
 
 comptime {
@@ -2240,4 +2419,43 @@ test "protocol: plugins add no event type: no event name holds plugin" {
     for (std.meta.tags(EventType)) |tag| {
         try testing.expect(std.mem.find(u8, @tagName(tag), "plugin") == null);
     }
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "protocol: x-ymir/net.updated is durable and net control actions decode as an enum" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expect(EventType.@"x-ymir/net.updated".durable());
+    try expect_json("\"x-ymir/net.updated\"", EventType.@"x-ymir/net.updated");
+    try expect_json(
+        "{\"run\":\"n_1\",\"name\":\"demo\",\"kind\":\"edited\",\"state\":\"running\"," ++
+            "\"digest\":\"ab\",\"net_seq\":3,\"firings\":1}",
+        XNetUpdatedData{
+            .run = "n_1",
+            .name = "demo",
+            .kind = .edited,
+            .state = .running,
+            .digest = "ab",
+            .net_seq = 3,
+            .firings = 1,
+        },
+    );
+    const control = try codec.decode(
+        XNetControlParams,
+        arena,
+        "{\"session\":\"s_1\",\"run\":\"n_1\",\"action\":\"resume\"}",
+        null,
+    );
+    try testing.expectEqual(XNetControlAction.@"resume", control.action);
+    try testing.expectError(
+        error.UnknownName,
+        codec.decode(
+            XNetControlParams,
+            arena,
+            "{\"session\":\"s_1\",\"run\":\"n_1\",\"action\":\"bogus\"}",
+            null,
+        ),
+    );
 }
