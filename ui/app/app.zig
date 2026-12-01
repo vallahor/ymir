@@ -43,6 +43,7 @@ const dialogs_file = @import("dialogs.zig");
 const EndSession = @import("EndSession.zig");
 const QuitDialog = @import("QuitDialog.zig");
 const ProviderUsage = @import("ProviderUsage.zig");
+const spend_watch = @import("spend_watch.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 const Continuation = @import("Continuation.zig");
 const worker_tabs = @import("worker_tabs.zig");
@@ -451,6 +452,7 @@ pub const App = struct {
     plan: plan_view_file.PlanView = .{},
     plan_popup: plan_popup_file.PopupState = .{},
     toasts: toasts_file.Toasts = .{},
+    spend: spend_watch.SpendWatch = .{},
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
     end_taken: ?EndSession.Taken = null,
@@ -2779,6 +2781,7 @@ pub const App = struct {
                 unreachable;
             app.toasts.push(.info, burn, ctx.now_ms +| ProviderUsage.SPEND_TOAST_MS);
         }
+        app.spend.scan(&app.workers, &app.toasts, ctx.now_ms);
         app.status.usage_popover.keys(&app.status.usage, ctx);
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (card_row == null and !grammars_shown and !image_menu and !app.palette.shown and
