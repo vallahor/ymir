@@ -2326,6 +2326,46 @@ test "app Diff pixels: hovering a diff line shows the round + marker on the sepa
     try testing.expect(ctx.find_tag("diff_line_plus") == null);
 }
 
+// reference: src/gui/app_diff_text.odin:145-149 (a triple click selects a line's text, not
+// a line pick) and :199-203 (Cmd+C copies it without the mark).
+test "app Diff pixels: a triple click on code selects the line's text and Cmd+C copies it" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try with_hunks(&app);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const row = try box_of(ctx, "diff_line_2");
+    const at: ymui.metrics.Point = .{ .x = row.x + 120, .y = row.center().y };
+    for ([_]u8{ 1, 2, 3 }) |clicks| {
+        try t.push(.{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = at,
+            .clicks = clicks,
+        } });
+        try t.push(.{ .mouse = .{
+            .button = .left,
+            .action = .release,
+            .position = at,
+            .clicks = clicks,
+        } });
+    }
+    _ = try t.settle(ctx, &app);
+    const selection = app.diff.body.selection orelse return error.MissingSelection;
+    try testing.expect(!selection.lines);
+    try testing.expectEqual(@as(u32, 2), selection.anchor.row);
+    try testing.expectEqual(@as(u32, 0), @min(selection.anchor.byte, selection.end.byte));
+    try testing.expectEqual(@as(u32, 4), @max(selection.anchor.byte, selection.end.byte));
+    try testing.expect(ctx.find_tag("diff_selection_add") == null);
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'c', .mods = .{ .super = true } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("\tnew", t.clipboard_text());
+}
+
 test "app right pane: wheel over the diff does not move the timeline" {
     var app: App = undefined;
     try frame_app(&app);
