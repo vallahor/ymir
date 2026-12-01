@@ -29,6 +29,7 @@ pub const Toolbar = struct {
     compact: bool,
     /// The time while Refresh spins: each frame draws its next step.
     spin_ms: u64,
+    stale: bool,
 };
 
 pub const Composer = struct {
