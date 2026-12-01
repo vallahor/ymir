@@ -191,71 +191,71 @@ src/gui/app_queue.odin:882	inject_skill	Load a skill into context or insert a co
 src/gui/app_queue.odin:904	remove_skill	Remove a skill and disable its project auto-load	-	ui/app/link.zig:666; ui/app/state.zig:639	partial	G1	Host toggle and local state helper exist; no linked GUI update found.
 src/gui/app_queue.odin:920	consume_editor_text	Replace composer text from an agent editor event	-	-	missing	G1	-
 src/gui/app_queue.odin:937	refresh_title	Update the window title from the project and session	-	ui/app/app.zig:window_title	done	SS1	"ymir — project — title" as the reference; was the session title only.
-src/gui/app_images.odin:51	img_retry_ms	Back off and retry failed image loads	-	-	missing	G1	-
+src/gui/app_images.odin:51	img_retry_ms	Back off and retry failed image loads	-	ui/app/ImagePipeline.zig:168	done	G1	-
 src/gui/app_images.odin:56	img_from_transcript	Identify image sources that need transcript lookup	-	-	out	G1	Zig UI consumes the host wire instead of looking through transcript files.
-src/gui/app_images.odin:99	img_destroy	Dispose of image loaders, textures and source references	-	ui/app/Images.zig:71	partial	G1	Releases attachment storage; no equivalent transcript image pipeline.
-src/gui/app_images.odin:118	refs_drop	Drop indexed image references at and after a changed item	-	-	missing	G1	-
-src/gui/app_images.odin:127	item_size	Fingerprint item content size for incremental image indexing	-	-	missing	G1	-
-src/gui/app_images.odin:133	img_refs_update	Refresh and invalidate the visible transcript image index	-	-	missing	G1	-
-src/gui/app_images.odin:151	refs_of	Index distinct image sources from user, tool and assistant items	-	-	missing	G1	-
-src/gui/app_images.odin:152	refs_of.add	Add a distinct image source to the reference index	-	-	missing	G1	Local to refs_of, which is missing.
-src/gui/app_images.odin:172	img_name	Name an image by first appearance and source filename	img_name	-	missing	G1	-
-src/gui/app_images.odin:183	img_goto	Jump to the message that contains the image	-	-	missing	G1	-
-src/gui/app_images.odin:189	img_clear_cache	Clear cached textures and source keys	-	-	missing	G1	-
-src/gui/app_images.odin:198	img_close_all	Reset all expanded inline images	-	-	missing	G1	-
-src/gui/app_images.odin:206	img_frame	Age the image cache and refresh message references each frame	-	-	missing	G1	-
+src/gui/app_images.odin:99	img_destroy	Dispose of image loaders, textures and source references	-	ui/app/ImagePipeline.zig:175; ui/app/Images.zig:113	done	G1	-
+src/gui/app_images.odin:118	refs_drop	Drop indexed image references at and after a changed item	-	ui/app/ImagePipeline.zig:198	done	G1	-
+src/gui/app_images.odin:127	item_size	Fingerprint item content size for incremental image indexing	-	ui/app/ImagePipeline.zig:210	done	G1	-
+src/gui/app_images.odin:133	img_refs_update	Refresh and invalidate the visible transcript image index	-	ui/app/ImagePipeline.zig:228	done	G1	-
+src/gui/app_images.odin:151	refs_of	Index distinct image sources from user, tool and assistant items	-	ui/app/ImagePipeline.zig:285	done	G1	-
+src/gui/app_images.odin:152	refs_of.add	Add a distinct image source to the reference index	-	ui/app/ImagePipeline.zig:260	done	G1	-
+src/gui/app_images.odin:172	img_name	Name an image by first appearance and source filename	img_name	ui/app/ImagePipeline.zig:361	done	G1	-
+src/gui/app_images.odin:183	img_goto	Jump to the message that contains the image	-	ui/app/ImagePipeline.zig:376; ui/app/timeline_view.zig:349	done	G1	-
+src/gui/app_images.odin:189	img_clear_cache	Clear cached textures and source keys	-	ui/app/ImagePipeline.zig:388	done	G1	-
+src/gui/app_images.odin:198	img_close_all	Reset all expanded inline images	-	ui/app/ImagePipeline.zig:396; ui/app/app.zig:887	done	G1	-
+src/gui/app_images.odin:206	img_frame	Age the image cache and refresh message references each frame	-	ui/app/ImagePipeline.zig:406; ui/app/app.zig:1140	done	G1	-
 src/gui/app_images.odin:220	img_is_path	Recognize an image path from its suffix	-	ui/app/Images.zig:77	done	G1	-
-src/gui/app_images.odin:227	img_user_src	Identify a user image by entry or timestamp and ordinal	-	-	missing	G1	-
-src/gui/app_images.odin:233	img_tool_src	Identify a Read tool image from disk or tool result	-	-	missing	G1	-
-src/gui/app_images.odin:240	img_key	Key inline expansion by both source and item scope	-	-	missing	G1	-
-src/gui/app_images.odin:245	img_any	Check default and per-item inline image expansion	-	-	missing	G1	-
-src/gui/app_images.odin:250	img_shown	Test whether an inline image is expanded in this scope	-	-	missing	G1	-
-src/gui/app_images.odin:254	img_toggle	Toggle a scoped inline image and update layout	-	-	missing	G1	-
-src/gui/app_images.odin:277	img_panel_open	Open the source in the image panel and remember its origin	-	ui/app/ImagePreview.zig:48; ui/app/app.zig:976	partial	G1	Opens a single attachment preview without saved origin or tab state.
-src/gui/app_images.odin:288	img_tab_find	Find an existing image panel tab by source	-	-	missing	G1	-
-src/gui/app_images.odin:294	img_tab_show	Switch image tabs and restore the selected zoom and pan	-	-	missing	G1	-
-src/gui/app_images.odin:307	img_tab_close	Close an image tab and select the next or previous one	-	ui/app/ImagePreview.zig:88	partial	G1	Can close the single preview only.
-src/gui/app_images.odin:327	img_tab_name	Name the image tab from filename or transcript index	img_tab	-	missing	G1	-
-src/gui/app_images.odin:335	img_get	Resolve a cached or asynchronously loaded image texture	-	ui/app/ImagePreview.zig:88; ui/app/app.zig:976	partial	G1	Uses supplied preview pixels; no matching cache retry path.
-src/gui/app_images.odin:360	img_mem_src	Identify an in-memory composer or queue image	-	ui/app/Images.zig:130; ui/app/Images.zig:214	partial	G1	Uses stored attachment IDs rather than a content-hash texture source.
-src/gui/app_images.odin:374	img_mem_clear	Release copied bytes for in-memory sources	-	ui/app/Images.zig:71	partial	G1	Blob ownership differs and there is no corresponding cache clear.
-src/gui/app_images.odin:386	img_dims_trim	Remove dimensions for sources no longer cached	-	-	missing	G1	-
-src/gui/app_images.odin:396	img_dims	Look up known dimensions for an image	-	ui/app/ImagePreview.zig:88	partial	G1	Reads supplied dimensions for preview only.
-src/gui/app_images.odin:401	img_read	Read bounded file bytes or decode a transcript image	-	ui/app/Images.zig:98; ui/app/Images.zig:87	partial	G1	File path only; no equivalent transcript source route.
+src/gui/app_images.odin:227	img_user_src	Identify a user image by entry or timestamp and ordinal	-	ui/app/ImagePipeline.zig:447	done	G1	-
+src/gui/app_images.odin:233	img_tool_src	Identify a Read tool image from disk or tool result	-	ui/app/ImagePipeline.zig:457	done	G1	-
+src/gui/app_images.odin:240	img_key	Key inline expansion by both source and item scope	-	ui/app/ImagePipeline.zig:479	done	G1	-
+src/gui/app_images.odin:245	img_any	Check default and per-item inline image expansion	-	ui/app/ImagePipeline.zig:485	done	G1	-
+src/gui/app_images.odin:250	img_shown	Test whether an inline image is expanded in this scope	-	ui/app/ImagePipeline.zig:491	done	G1	-
+src/gui/app_images.odin:254	img_toggle	Toggle a scoped inline image and update layout	-	ui/app/ImagePipeline.zig:504	done	G1	-
+src/gui/app_images.odin:277	img_panel_open	Open the source in the image panel and remember its origin	-	ui/app/ImagePipeline.zig:535; ui/gui/composer_image.zig:9	done	G1	-
+src/gui/app_images.odin:288	img_tab_find	Find an existing image panel tab by source	-	ui/app/ImagePipeline.zig:526	done	G1	-
+src/gui/app_images.odin:294	img_tab_show	Switch image tabs and restore the selected zoom and pan	-	ui/app/ImagePipeline.zig:560	done	G1	-
+src/gui/app_images.odin:307	img_tab_close	Close an image tab and select the next or previous one	-	ui/app/ImagePipeline.zig:584; ui/app/ImagePreview.zig:95	done	G1	-
+src/gui/app_images.odin:327	img_tab_name	Name the image tab from filename or transcript index	img_tab	ui/app/ImagePipeline.zig:605	done	G1	-
+src/gui/app_images.odin:335	img_get	Resolve a cached or asynchronously loaded image texture	-	ui/app/ImagePipeline.zig:618; ui/gui/composer_image.zig:9	done	G1	-
+src/gui/app_images.odin:360	img_mem_src	Identify an in-memory composer or queue image	-	ui/app/ImagePipeline.zig:727; ui/app/Images.zig:621	done	G1	-
+src/gui/app_images.odin:374	img_mem_clear	Release copied bytes for in-memory sources	-	ui/app/ImagePipeline.zig:753	done	G1	-
+src/gui/app_images.odin:386	img_dims_trim	Remove dimensions for sources no longer cached	-	ui/app/ImagePipeline.zig:764	done	G1	-
+src/gui/app_images.odin:396	img_dims	Look up known dimensions for an image	-	ui/app/ImagePipeline.zig:782	done	G1	-
+src/gui/app_images.odin:401	img_read	Read bounded file bytes or decode a transcript image	-	ui/app/ImagePipeline.zig:788; ui/app/Images.zig:140	done	G1	Bounded 40 MiB local file and in-memory byte reads; legacy transcript files are out.
 src/gui/app_images.odin:434	transcript_lines_back	Scan backward for bounded matching transcript lines	-	-	out	G1	Legacy transcript storage reader is outside the host wire UI.
 src/gui/app_images.odin:490	img_transcript	Select the transcript file for the active session or worker	-	-	out	G1	Zig uses wire snapshots rather than a local transcript file.
 src/gui/app_images.odin:497	img_nth	Decode the Nth embedded image in a legacy transcript line	-	-	out	G1	The local transcript decoder is outside the wire UI; missing timeline display is tracked separately.
-src/gui/app_images.odin:518	img_thumb_size	Compute bounded thumbnail dimensions or loading placeholder size	-	-	missing	G1	-
-src/gui/app_images.odin:530	img_row	Pack visible inline thumbnails into rows	-	-	missing	G1	-
-src/gui/app_images.odin:556	img_thumb	Draw an inline thumbnail, loading state and image actions	img_hide, img_unreadable	-	missing	G1	-
-src/gui/app_images.odin:596	img_caption	Draw an image caption and link to its original message	img_first_here, img_go_first	-	missing	G1	-
-src/gui/app_images.odin:612	draw_image_view	Draw the image panel with pan, zoom, Fit and source navigation	img_fit, img_go_msg, img_unreadable	ui/app/ImagePreview.zig:88	partial	G1	Single preview; no functional pan, zoom, Fit action or source link.
+src/gui/app_images.odin:518	img_thumb_size	Compute bounded thumbnail dimensions or loading placeholder size	-	ui/app/ImagePipeline.zig:818	done	G1	-
+src/gui/app_images.odin:530	img_row	Pack visible inline thumbnails into rows	-	ui/app/ImagePipeline.zig:857	done	G1	-
+src/gui/app_images.odin:556	img_thumb	Draw an inline thumbnail, loading state and image actions	img_hide, img_unreadable	ui/app/ImagePipeline.zig:913	done	G1	-
+src/gui/app_images.odin:596	img_caption	Draw an image caption and link to its original message	img_first_here, img_go_first	ui/app/ImagePipeline.zig:1021	done	G1	-
+src/gui/app_images.odin:612	draw_image_view	Draw the image panel with pan, zoom, Fit and source navigation	img_fit, img_go_msg, img_unreadable	ui/app/ImagePreview.zig:95; ui/app/ImagePipeline.zig:1062	done	G1	-
 src/gui/app_attach.odin:36	attach_destroy	Release the composer attachment store	-	ui/app/Images.zig:71; ui/app/composer.zig:213	done	G1	-
 src/gui/app_attach.odin:43	free_imgs	Free stored image data	-	ui/app/Images.zig:71	done	G1	Zig owns the blobs centrally rather than freeing each row's slice.
-src/gui/app_attach.odin:48	take_sent	Transfer ownership of an in-flight image list	-	ui/app/composer.zig:552; ui/app/Images.zig:433	partial	G1	Zig transforms sent text and retains blobs instead of taking a list.
-src/gui/app_attach.odin:55	take_chips	Gather images referenced by the draft for send	-	ui/app/composer.zig:480; ui/app/Images.zig:414	partial	G1	Scans chips without removing a separate attachment list.
+src/gui/app_attach.odin:48	take_sent	Transfer ownership of an in-flight image list	-	ui/app/composer.zig:273	done	G1	-
+src/gui/app_attach.odin:55	take_chips	Gather images referenced by the draft for send	-	ui/app/composer.zig:281; ui/app/Images.zig:632	done	G1	-
 src/gui/app_attach.odin:63	return_chips	Keep a refused send's attachments available to the composer	-	ui/app/composer.zig:566; ui/app/Images.zig:414	done	G1	Zig retains draft and blob ownership until send succeeds.
-src/gui/app_attach.odin:74	stash_add	Store returned draft attachments while editing a queue row	-	ui/app/composer.zig:243; ui/app/composer.zig:269	partial	G1	Draft text preserves local chip IDs, not a returned remote image list.
+src/gui/app_attach.odin:74	stash_add	Store returned draft attachments while editing a queue row	-	ui/app/composer.zig:293	done	G1	-
 src/gui/app_attach.odin:86	rows_add	Enqueue prompt text with its attachments	-	ui/app/queue_link.zig:34; ui/app/queue.zig:162	done	G1	Local row carries attachment IDs in text.
 src/gui/app_attach.odin:91	rows_put	Retain or restore text and images on send failure	-	ui/app/queue_link.zig:65	done	G1	Uses the original row and chip IDs instead of a parallel slice.
 src/gui/app_attach.odin:97	rows_take	Take a row's attachments when dispatch removes the row	-	ui/app/queue_link.zig:65; ui/app/queue.zig:216	done	G1	Ownership stays in the common image store.
 src/gui/app_attach.odin:104	rows_clear	Clear queue rows and their attachment references	-	ui/app/queue.zig:72	done	G1	Blob storage is separate.
-src/gui/app_attach.odin:111	steering_to_rows	Put withdrawn steering text and attachments back into the queue	-	ui/app/queue_link.zig:161; ui/app/queue.zig:179	partial	G1	Per-ID cancel preserves returned text, not original image blobs by steer ID.
-src/gui/app_attach.odin:125	steered_clear	Clear tracked steer text and image ownership	-	ui/app/queue.zig:72	partial	G1	Clears pending rows; no separate steered-image store.
-src/gui/app_attach.odin:135	steer_accepted	Record attachments for an accepted steer	-	ui/app/queue_link.zig:65; ui/app/Images.zig:433	partial	G1	Send tracks remote delivery; no steer-to-image restoration mapping found.
-src/gui/app_attach.odin:142	restore_steered	Rebuild text and image chips for withdrawn steering	-	ui/app/queue_link.zig:279; ui/app/composer.zig:269	partial	G1	Recovers text, not a per-steer attachment payload.
+src/gui/app_attach.odin:111	steering_to_rows	Put withdrawn steering text and attachments back into the queue	-	ui/app/queue.zig:122; ui/app/queue_link.zig:173	done	G1	-
+src/gui/app_attach.odin:125	steered_clear	Clear tracked steer text and image ownership	-	ui/app/queue.zig:114; ui/app/queue_link.zig:325	done	G1	-
+src/gui/app_attach.odin:135	steer_accepted	Record attachments for an accepted steer	-	ui/app/queue.zig:89; ui/app/queue_link.zig:103	done	G1	-
+src/gui/app_attach.odin:142	restore_steered	Rebuild text and image chips for withdrawn steering	-	ui/app/queue.zig:170; ui/app/queue_link.zig:344	done	G1	-
 src/gui/app_attach.odin:154	image_payload	Build wire image inputs from draft attachments	-	ui/app/Images.zig:414; ui/app/composer.zig:480	done	G1	Uses typed image data inputs.
-src/gui/app_attach.odin:163	attach_blocked	Block attachments while a modal or settings hides the composer	-	ui/app/app.zig:1611; ui/app/composer.zig:918	partial	G1	Drop guard exists; not the same predicate for every attachment route.
-src/gui/app_attach.odin:169	attach_drop_path	Recognize a dropped or pasted path before attachment	-	ui/app/composer.zig:113	partial	G1	Drop formatter consumes native drop data; text path parity differs.
-src/gui/app_attach.odin:175	attach_error	Report attachment read and size or count failures	attach_too_big, attach_too_many, attach_too_much, attach_unreadable	ui/app/composer.zig:113; ui/app/Images.zig:130	partial	G1	Input validation exists; reference messages and limits differ.
-src/gui/app_attach.odin:186	attach_paths	Attach images and insert other paths as file references	-	ui/app/composer.zig:113; ui/app/composer.zig:331	partial	G1	Native path handling exists; multi-path parsing and selection differ.
+src/gui/app_attach.odin:163	attach_blocked	Block attachments while a modal or settings hides the composer	-	ui/app/app.zig:1121	done	G1	-
+src/gui/app_attach.odin:169	attach_drop_path	Recognize a dropped or pasted path before attachment	-	ui/app/Images.zig:677; ui/app/Images.zig:725	done	G1	-
+src/gui/app_attach.odin:175	attach_error	Report attachment read and size or count failures	attach_too_big, attach_too_many, attach_too_much, attach_unreadable	ui/app/Images.zig:820	done	G1	-
+src/gui/app_attach.odin:186	attach_paths	Attach images and insert other paths as file references	-	ui/app/composer.zig:328; ui/app/Images.zig:735	done	G1	-
 src/gui/app_attach.odin:210	insert_at_caret	Insert at the caret or replace the selection	-	ui/app/composer.zig:331; ui/app/field_menu.zig:167	done	G1	-
-src/gui/app_attach.odin:227	paste_to_file	Convert a large paste to a file-backed chip	-	ui/app/composer.zig:92	partial	G1	Large-paste chip exists; check persistence and threshold parity.
+src/gui/app_attach.odin:227	paste_to_file	Convert a large paste to a file-backed chip	-	ui/app/composer.zig:391	done	G1	-
 src/gui/app_attach.odin:238	paste_image	Attach PNG or JPEG data from the clipboard	-	ui/gui/window.zig:1006; ui/app/composer.zig:113	done	G1	PNG and JPEG clipboard data arrives as a clipboard_image drop.
-src/gui/app_attach.odin:267	pick_files	Open the native multi-file dialog	-	ui/app/prompt_footer.zig:88; ui/gui/window.zig:1024	partial	G1	Native multi-file picker does not start in the active project directory.
+src/gui/app_attach.odin:267	pick_files	Open the native multi-file dialog	-	ui/gui/window.zig:1026; ui/app/prompt_footer.zig:88	done	G1	-
 src/gui/app_attach.odin:277	files_picked	Deliver selected paths through the UI input route	-	ui/gui/window.zig:1063; ui/app/composer.zig:113	done	G1	Native callback posts one drop per path instead of a joined list.
-src/gui/app_attach.odin:299	attach_buttons_w	Reserve room for Attach and microphone controls	attach_btn, mic_btn	ui/app/prompt_footer.zig:35; ui/app/prompt_footer.zig:60	partial	G1	No microphone slot in the Zig footer.
-src/gui/app_attach.odin:305	draw_attach_buttons	Draw Attach and microphone controls	attach_btn, mic_btn	ui/app/prompt_footer.zig:88	partial	G1	Attach picker exists; microphone button missing.
+src/gui/app_attach.odin:299	attach_buttons_w	Reserve room for Attach and microphone controls	attach_btn, mic_btn	ui/app/prompt_footer.zig:35; ui/app/prompt_footer.zig:60	done	G1	Reserves both attach and mic control widths in footer layout.
+src/gui/app_attach.odin:305	draw_attach_buttons	Draw Attach and microphone controls	attach_btn, mic_btn	ui/app/prompt_footer.zig:88	done	G1	Draws both attach picker button and mic slot button in prompt footer.
 src/gui/app_ctxmeter.odin:17	draw_ring	Draw a context usage track and proportional arc	-	ui/app/status.zig:832	partial	G1	Uses a static meter glyph rather than a numeric sweep.
 src/gui/app_ctxmeter.odin:26	ctx_color	Change meter color at 70 and 90 percent	-	-	missing	G1	-
 src/gui/app_ctxmeter.odin:31	ctx_text	Format percent and used versus available tokens	-	ui/app/status.zig:832	done	G1	-

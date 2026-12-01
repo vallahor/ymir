@@ -3,6 +3,7 @@
 const std = @import("std");
 const wire = @import("ymir_client").wire;
 const ymui = @import("ymui");
+const Images = @import("Images.zig");
 const Allocator = std.mem.Allocator;
 const Piece = ymui.text_wrap.Piece;
 pub const ROWS_MAX: u32 = 64;
@@ -16,6 +17,15 @@ pub const Action = struct {
 };
 pub const Editor = union(enum) { none, queue: Key, steer: Key };
 const Span = struct { at: u32, len: u32 };
+
+/// A steered message accepted by the host while carrying image chips, so pulling it
+/// back or stopping the turn can restore the chips into the composer.
+/// reference: src/gui/app_attach.odin:135 (`steer_accepted`)
+pub const Steered = struct {
+    wire_text: Span,
+    raw_text: Span,
+    attachments: Images.AttachmentList = .empty,
+};
 pub const Error = Allocator.Error ||
     error{ InvalidQueue, QueueTooLarge, QueueSessionsFull, CheckDelivery };
 
@@ -50,6 +60,9 @@ pub const Queue = struct {
     bytes: std.ArrayList(u8) = .empty,
     pieces: std.ArrayList(Piece) = .empty,
     recovered: std.ArrayList(u8) = .empty,
+    steered: [ROWS_MAX]Steered = undefined,
+    steered_count: u32 = 0,
+    steered_bytes: std.ArrayList(u8) = .empty,
     awaiting_steer: bool = false,
     continuation: bool = false,
     count: u32 = 0,
@@ -63,10 +76,141 @@ pub const Queue = struct {
     line: f32 = 0,
 
     pub fn deinit(q: *Queue, gpa: Allocator) void {
+        q.steered_clear();
+        q.steered_bytes.deinit(gpa);
         q.hold.bytes.deinit(gpa);
         q.bytes.deinit(gpa);
         q.pieces.deinit(gpa);
         q.recovered.deinit(gpa);
+    }
+
+    /// Record an accepted steer's image attachments so withdrawal can restore its chips.
+    /// reference: src/gui/app_attach.odin:135 (`steer_accepted`)
+    pub fn steer_accepted(
+        q: *Queue,
+        gpa: Allocator,
+        wire_text: []const u8,
+        raw_text: []const u8,
+        attachments: Images.AttachmentList,
+    ) Allocator.Error!void {
+        if (attachments.count == 0) return;
+        if (q.steered_count >= ROWS_MAX) q.drop_steered(0);
+        const need = wire_text.len + raw_text.len;
+        try q.steered_bytes.ensureUnusedCapacity(gpa, need);
+        const w_at: u32 = @intCast(q.steered_bytes.items.len);
+        q.steered_bytes.appendSliceAssumeCapacity(wire_text);
+        const r_at: u32 = @intCast(q.steered_bytes.items.len);
+        q.steered_bytes.appendSliceAssumeCapacity(raw_text);
+        q.steered[q.steered_count] = .{
+            .wire_text = .{ .at = w_at, .len = @intCast(wire_text.len) },
+            .raw_text = .{ .at = r_at, .len = @intCast(raw_text.len) },
+            .attachments = attachments,
+        };
+        q.steered_count += 1;
+    }
+
+    /// Drop every retained steered-attachment entry.
+    /// reference: src/gui/app_attach.odin:125 (`steered_clear`)
+    pub fn steered_clear(q: *Queue) void {
+        q.steered_count = 0;
+        q.steered_bytes.clearRetainingCapacity();
+    }
+
+    /// Move unsent steering messages to the front of `q` in order, restoring each tracked
+    /// steer's image chips into the inserted row.
+    /// reference: src/gui/app_attach.odin:111 (`steering_to_rows`)
+    pub fn steering_to_rows(
+        q: *Queue,
+        gpa: Allocator,
+        images: *const Images,
+        steering: []const []const u8,
+    ) Error!void {
+        for (steering) |wire_text| {
+            const restored = try q.take_steered_raw(gpa, wire_text, images);
+            defer if (restored) |r| gpa.free(r);
+            const body = restored orelse wire_text;
+            try q.reserve_prompt(gpa, body);
+            _ = q.push_pulled(body);
+        }
+    }
+
+    /// Length of the raw chip text for a steered wire entry, if tracked.
+    pub fn steered_raw_len(q: *const Queue, wire_text: []const u8) ?usize {
+        for (0..q.steered_count) |i| {
+            const idx: u32 = @intCast(i);
+            if (std.mem.eql(u8, q.steered_wire(idx), wire_text)) {
+                return q.steered[idx].raw_text.len;
+            }
+        }
+        return null;
+    }
+
+    /// Pop the tracked steered entry matching `wire_text` and rewrite `[Image #k]` markers
+    /// back into atomic chip tokens allocated from `arena`.
+    pub fn take_steered_raw(
+        q: *Queue,
+        arena: Allocator,
+        wire_text: []const u8,
+        images: *const Images,
+    ) Allocator.Error!?[]const u8 {
+        for (0..q.steered_count) |i| {
+            const idx: u32 = @intCast(i);
+            if (!std.mem.eql(u8, q.steered_wire(idx), wire_text)) continue;
+            const entry = q.steered[idx];
+            const restored = try images.restore_markers(arena, wire_text, &entry.attachments);
+            q.drop_steered(idx);
+            return restored;
+        }
+        return null;
+    }
+
+    /// Replace matching steered wire entries inside blank-line-joined `text_in` with restored
+    /// image chips, dropping the matched steered records.
+    /// reference: src/gui/app_attach.odin:142 (`restore_steered`)
+    pub fn restore_steered(
+        q: *Queue,
+        gpa: Allocator,
+        images: *const Images,
+        text_in: []const u8,
+    ) Allocator.Error![]u8 {
+        var current = try gpa.dupe(u8, text_in);
+        errdefer gpa.free(current);
+        var idx: u32 = 0;
+        while (idx < q.steered_count) {
+            const w = q.steered_wire(idx);
+            if (!Images.has_entry(current, w)) {
+                idx += 1;
+                continue;
+            }
+            const entry = q.steered[idx];
+            const restored_entry = try images.restore_markers(gpa, w, &entry.attachments);
+            defer gpa.free(restored_entry);
+            const next = try Images.replace_entry(gpa, current, w, restored_entry);
+            gpa.free(current);
+            current = @constCast(next);
+            q.drop_steered(idx);
+        }
+        return current;
+    }
+
+    fn steered_wire(q: *const Queue, i: u32) []const u8 {
+        const s = q.steered[i].wire_text;
+        return q.steered_bytes.items[s.at..][0..s.len];
+    }
+
+    fn drop_steered(q: *Queue, i: u32) void {
+        const removed = q.steered[i];
+        const start = removed.wire_text.at;
+        const len = removed.wire_text.len + removed.raw_text.len;
+        const tail = q.steered_bytes.items[start + len ..];
+        @memmove(q.steered_bytes.items[start..][0..tail.len], tail);
+        q.steered_bytes.items.len -= len;
+        for (i + 1..q.steered_count) |j| {
+            q.steered[j - 1] = q.steered[j];
+            q.steered[j - 1].wire_text.at -= len;
+            q.steered[j - 1].raw_text.at -= len;
+        }
+        q.steered_count -= 1;
     }
 
     pub fn reset(q: *Queue) void {

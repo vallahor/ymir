@@ -1067,6 +1067,7 @@ const Runner = struct {
             try runner.out.print("export: {s}\n", .{shown orelse "no open session"});
         }
         const image_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
+        if (runner.app.composer.pick_files) runner.app.composer.pick_files = false;
         if (runner.app.files.take_reveal()) |relative| {
             const path = @import("file_reveal.zig").reveal_path(
                 runner.io,

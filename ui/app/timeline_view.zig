@@ -350,6 +350,8 @@ pub const View = struct {
     goto_pending: ?Goto = null,
     /// Pulsed byte range of a quoted message (`app_ask_refs.odin:78`, `app_select.odin:30`).
     pulse: ?Pulse = null,
+    /// Pending scroll target row (e.g. from image caption / panel "Go to its message").
+    goto_target: ?u32 = null,
 
     pub const PULSE_MS: u64 = 2000;
 
@@ -396,6 +398,14 @@ pub const View = struct {
             }
         }
         ctx.refresh(@src());
+    }
+
+    /// Jump the timeline to `row` on the next draw.
+    /// reference: src/gui/app_images.odin:183 (`img_goto`)
+    pub fn goto_row(view: *View, row: u32) void {
+        view.goto_target = row;
+        view.cursor = row;
+        view.away = true;
     }
 
     fn marks_of(view: *const View, ctx: *Context, row: RowView) Marks {
@@ -595,6 +605,7 @@ pub const View = struct {
         view.shift = 0;
         view.goto_pending = null;
         view.pulse = null;
+        view.goto_target = null;
         view.forget();
     }
 
@@ -2358,11 +2369,21 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (view.pulse) |p| {
         if (ctx.now_ms -| p.started_ms >= View.PULSE_MS) view.pulse = null;
     }
+    const goto_row_target = view.goto_target;
+    view.goto_target = null;
+    if (goto_row_target) |row| {
+        if (row < view.rows.items.len) {
+            view.cursor = row;
+            view.away = true;
+        }
+    }
     const finding = view.find.shown;
     const goto_force = view.goto_pending != null;
     const force = (finding and view.find.go) or goto_force;
     const reveal = if (goto_force)
         view.reveal_goto(ctx, timeline)
+    else if (goto_row_target != null)
+        view.reveal(count)
     else if (finding and view.find.go)
         view.find.reveal(view, ctx, timeline)
     else if (finding)
