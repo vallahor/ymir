@@ -205,7 +205,7 @@ const PARTS = std.StaticStringMap(Part).initComptime(.{
     .{ "Notes", .notes },
 });
 
-const LUA_KEYWORDS = std.StaticStringMap(void).initComptime(.{
+pub const LUA_KEYWORDS = std.StaticStringMap(void).initComptime(.{
     .{"and"},   .{"break"}, .{"do"},       .{"else"},  .{"elseif"}, .{"end"},
     .{"false"}, .{"for"},   .{"function"}, .{"goto"},  .{"if"},     .{"in"},
     .{"local"}, .{"nil"},   .{"not"},      .{"or"},    .{"repeat"}, .{"return"},

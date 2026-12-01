@@ -358,7 +358,12 @@ const Nested = struct {
 
     fn init(nested: *Nested, policy: Policy, op: []const u8) void {
         nested.* = .{
-            .policy = .{ .gate = policy.gate, .call_id = op, .stop = policy.stop, .approval = null },
+            .policy = .{
+                .gate = policy.gate,
+                .call_id = op,
+                .stop = policy.stop,
+                .approval = null,
+            },
             .asker = policy.asker,
         };
         if (policy.asker != null) nested.policy.approval = .{ .context = nested, .wait = wait };
