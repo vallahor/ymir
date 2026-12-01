@@ -1301,6 +1301,9 @@ const Runner = struct {
             .end_request,
             .end_session,
             .read_plan,
+            .cancel_dialogs,
+            .quit_pause_workers,
+            .cleanup_request,
             => return .{},
         }
     }
@@ -1419,6 +1422,18 @@ const Runner = struct {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
             // The scripted host does not serve `session/close`.
             .end_request, .end_session => app.end_taken = null,
+            .cancel_dialogs => app.pending_dialog_cancels.clear(),
+            .quit_pause_workers => app.quit_dialog.pause_completed(),
+            .cleanup_request => {
+                if (app.cleanup.take_request()) |req| switch (req.action) {
+                    .plan => app.cleanup.apply_plan(req.generation, &.{}, &.{}, "Unavailable"),
+                    .keep, .retry, .discard => app.cleanup.apply_result(
+                        req.generation,
+                        &.{},
+                        "Unavailable",
+                    ),
+                };
+            },
             // The scripted host, as the server, does not serve `skills/set`.
             .interrupt, .compact, .trust, .remove_skill, .inject_skill, .more_sessions => {},
             .load_diff => if (runner.project_patch) |bytes| {

@@ -353,28 +353,28 @@ src/gui/app_ask_refs.odin:311	ask_opt_refs_w	Measure the space for an option's r
 src/gui/app_ask_refs.odin:319	ask_opt_refs_draw	Draw option reference chips on the right of the first line	-	ui/app/ask_card.zig:AskCard.draw_option	done	S9	chips before the Recommended badge
 src/gui/app_dialogs.odin:50	dialog_state_destroy	Free reference-owned dialog and ask buffers	-	-	out	G4	Local memory lifetime; reset has a separate row.
 src/gui/app_dialogs.odin:58	dialog_reply	Send a value, confirmation or cancellation for the active request	-	ui/app/link.zig:645; ui/app/card.zig:370	done	G4	-
-src/gui/app_dialogs.odin:75	dialogs_cancel_all	Cancel all pending dialogs on a session or project change	-	-	missing	G4	Server close can cancel an ask, but switching the view is not that close.
-src/gui/app_dialogs.odin:79	dialog_widget	Choose a focus target for the current dialog kind	-	ui/app/card.zig:159; ui/app/card.zig:187	partial	G4	Generic card and input targets; no distinct ask targets.
-src/gui/app_dialogs.odin:89	dialog_focused	Check whether dialog focus or composer key routing is active	-	ui/app/app.zig:1144; ui/app/card.zig:115	partial	G4	The generic trap routes keys without the reference focus check.
-src/gui/app_dialogs.odin:95	dialog_since_typed	Measure time since the last composer input for the typing guard	-	-	missing	G4	-
-src/gui/app_dialogs.odin:103	dialog_capture	Give a drawn dialog composer keys only when menus, IME and typing permit	-	ui/app/app.zig:1122; ui/app/app.zig:1144; ui/app/card.zig:81	partial	G4	Approval arming protects opening frames; generic dialogs lack this typing guard.
-src/gui/app_dialogs.odin:113	dialog_note_typing	Record the latest focused composer key, paste or text input	-	-	missing	G4	-
-src/gui/app_dialogs.odin:121	dialog_blur	Restore composer focus and disarm the card when it leaves view	-	ui/app/app.zig:1637; ui/app/card.zig:81	partial	G4	Worker view shields the card; no matching disarm and focus restore for all kinds.
-src/gui/app_dialogs.odin:132	dialog_begin	Reset navigation, prefill the editor and choose initial focus safely	-	ui/app/card.zig:81; ui/app/card.zig:187	partial	G4	Clears input rather than prefilling it; generic typed cards autofocus.
+src/gui/app_dialogs.odin:75	dialogs_cancel_all	Cancel all pending dialogs on a session or project change	-	ui/app/app.zig:1131	done	G4	PendingCancels collects open requests; link.zig cancels them on session switch
+src/gui/app_dialogs.odin:79	dialog_widget	Choose a focus target for the current dialog kind	-	ui/app/dialogs.zig:57	done	G4	FocusTarget enum maps dialog kind and ask_user mode to widget tag
+src/gui/app_dialogs.odin:89	dialog_focused	Check whether dialog focus or composer key routing is active	-	ui/app/dialogs.zig:224	done	G4	dialog_focused checks active dialog widget focus or composer key capture
+src/gui/app_dialogs.odin:95	dialog_since_typed	Measure time since the last composer input for the typing guard	-	ui/app/dialogs.zig:183	done	G4	dialog_since_typed measures elapsed ms since last composer typing
+src/gui/app_dialogs.odin:103	dialog_capture	Give a drawn dialog composer keys only when menus, IME and typing permit	-	ui/app/dialogs.zig:207	done	G4	dialog_capture gates composer key capture on menus, IME, draft and typing guard
+src/gui/app_dialogs.odin:113	dialog_note_typing	Record the latest focused composer key, paste or text input	-	ui/app/dialogs.zig:231	done	G4	dialog_note_typing records focused composer key, text and paste timestamps
+src/gui/app_dialogs.odin:121	dialog_blur	Restore composer focus and disarm the card when it leaves view	-	ui/app/dialogs.zig:247	done	G4	dialog_blur restores prompt focus and clears armed flag when leaving dialog
+src/gui/app_dialogs.odin:132	dialog_begin	Reset navigation, prefill the editor and choose initial focus safely	-	ui/app/card.zig:140	done	G4	Card.sync resets nav/scrolls, prefills editor from request.default, sets initial focus safely
 src/gui/app_dialogs.odin:153	dialog_button	Draw an actionable primary or secondary control with keyboard focus	-	ui/app/card.zig:208; ui/app/app.zig:1604	done	G4	-
-src/gui/app_dialogs.odin:178	dialog_more	Show a more-content hint over a clipped dialog body	dialog_more	-	missing	G4	-
-src/gui/app_dialogs.odin:195	dialog_pressed	Map named dialog shortcuts to input events	-	ui/app/card.zig:115	partial	G4	Generic navigation and cancel exist; editor submit uses a different shortcut.
+src/gui/app_dialogs.odin:178	dialog_more	Show a more-content hint over a clipped dialog body	dialog_more	ui/app/dialogs.zig:289	done	G4	draw_more renders clickable overflow hint and advances scroll offset
+src/gui/app_dialogs.odin:195	dialog_pressed	Map named dialog shortcuts to input events	-	ui/app/dialogs.zig:97	done	G4	dialog_pressed maps Esc, Tab, arrows, Enter, and Cmd+Enter to DialogKey
 src/gui/app_dialogs.odin:211	read_only_bar	Place the read-only bar at the configured edge	-	ui/app/app.zig:1566	done	G4	-
-src/gui/app_dialogs.odin:217	draw_worker_bar	Center the worker objective and offer Planner, Back and Answer actions	wbar_ago, wbar_answer, wbar_back, wbar_own, worker_no_own_plan	ui/app/app.zig:1566	partial	G4	Title, status tip and Back exist; no Answer shortcut or Planner button in this bar.
+src/gui/app_dialogs.odin:217	draw_worker_bar	Center the worker objective and offer Planner, Back and Answer actions	wbar_ago, wbar_answer, wbar_back, wbar_own, worker_no_own_plan	ui/app/app.zig:2020	done	G4	draw_worker_bar centers objective with equal reserves and offers Planner, Back, Answer
 src/gui/app_dialogs.odin:267	modal_close_btn	Draw the close action for a modal	find_close_tip	ui/app/palette.zig:1534	done	G4	-
-src/gui/app_dialogs.odin:282	draw_dialog	Draw the oldest extension dialog with its input, hints and actions	cancel_btn, dialog_allow, dialog_counter, dialog_deny, dialog_hint_idle, dialog_hint_select, dialog_hint_typing, dialog_key_cmd_enter, dialog_key_enter, dialog_key_esc, dialog_placeholder, dialog_submit, dialog_waiting	ui/app/app.zig:2095; ui/app/card.zig:159	partial	G4	Generic types exist; lacks queue count, reference scrolling, rich lines and editor prefill.
-src/gui/app_dialogs.odin:456	draw_dialog.bw	Measure a footer button including its shortcut	-	ui/app/card.zig:200	partial	G4	Generic options combine key and label; no matching footer measurement.
-src/gui/app_dialogs.odin:461	draw_dialog.place	Place each footer button from right to left	-	-	missing	G4	-
-src/gui/app_dialogs.odin:516	window_focused	Check actual window focus before notifying	-	-	missing	G4	No corresponding check used by a notification path was found.
-src/gui/app_dialogs.odin:522	alert	Flash the window and optionally send a throttled system notification	-	-	missing	G4	-
-src/gui/app_dialogs.odin:565	notify_step	Detect new input or failure, or a run that stays done after the delay	-	-	missing	G4	-
-src/gui/app_dialogs.odin:594	notify_tick	Dispatch notices for open sessions and wake for pending completion notices	alert_done, alert_failed, alert_input	-	missing	G4	-
-src/gui/app_dialogs.odin:613	notify_run	Send a macOS notification outside the GUI thread	-	-	missing	G4	-
+src/gui/app_dialogs.odin:282	draw_dialog	Draw the oldest extension dialog with its input, hints and actions	cancel_btn, dialog_allow, dialog_counter, dialog_deny, dialog_hint_idle, dialog_hint_select, dialog_hint_typing, dialog_key_cmd_enter, dialog_key_enter, dialog_key_esc, dialog_placeholder, dialog_submit, dialog_waiting	ui/app/card.zig:266	done	G4	Card.draw renders oldest dialog with N/M queue counter, Cmd+Enter editor, hints and footer
+src/gui/app_dialogs.odin:456	draw_dialog.bw	Measure a footer button including its shortcut	-	ui/app/dialogs.zig:264	done	G4	button_width measures footer button label and keycap width
+src/gui/app_dialogs.odin:461	draw_dialog.place	Place each footer button from right to left	-	ui/app/dialogs.zig:271	done	G4	place_button aligns footer buttons right to left
+src/gui/app_dialogs.odin:516	window_focused	Check actual window focus before notifying	-	ui/app/dialogs.zig:451	done	G4	window_focused checks SDL window input focus with headless treated as focused
+src/gui/app_dialogs.odin:522	alert	Flash the window and optionally send a throttled system notification	-	ui/app/dialogs.zig:482	done	G4	AlertState.evaluate enforces YMIR_NOTIFY override, focus gate, flash and 1s throttle
+src/gui/app_dialogs.odin:565	notify_step	Detect new input or failure, or a run that stays done after the delay	-	ui/app/dialogs.zig:399	done	G4	notify_step detects input, failure, and 2s settled completion grace
+src/gui/app_dialogs.odin:594	notify_tick	Dispatch notices for open sessions and wake for pending completion notices	alert_done, alert_failed, alert_input	ui/app/app.zig:1249	done	G4	tick_notifications evaluates open session transitions and schedules wake timers
+src/gui/app_dialogs.odin:613	notify_run	Send a macOS notification outside the GUI thread	-	ui/gui/main.zig:801	done	G4	notify_macos spawns osascript off the UI thread with argv separator
 src/gui/app_workers.odin:16	worker_count	Count workers for the current session	-	ui/app/app.zig:294	done	G5	-
 src/gui/app_workers.odin:18	worker_at	Read a worker from the current roster by index	-	ui/app/worker_tabs.zig:267; ui/app/app.zig:325	done	G5	-
 src/gui/app_workers.odin:21	ymir_worker_count	Count workers for a specified session	-	ui/app/app.zig:325; ui/app/worker_tabs.zig:222	done	G5	-
@@ -473,37 +473,37 @@ src/gui/app_plan.odin:320	plan_local_action	Intercept the plan command before Se
 src/gui/app_plan.odin:331	plan_show_in_chat	Request a fresh plan to show in chat	-	ui/app/plan_view.zig:511	done	G5	-
 src/gui/app_plan.odin:340	plan_chat_append	Insert the expanded plan Markdown as a local row	-	ui/app/plan_view.zig:980; ui/client/timeline.zig:215	done	G5	-
 src/gui/app_cleanup.odin:49	wcu_job_free	Join and free a local cleanup job	-	-	out	G5	Local thread lifecycle.
-src/gui/app_cleanup.odin:60	wcu_job_run	Fetch the discard preview or resolve the selected runs	wcu_tree, wcu_tree_branch	-	missing	G5	-
-src/gui/app_cleanup.odin:83	wcu_start	Start a cleanup request without blocking the UI	-	-	missing	G5	-
-src/gui/app_cleanup.odin:97	wcu_runs_clear	Clear the cleanup dialog's run list	-	-	missing	G5	-
-src/gui/app_cleanup.odin:107	wcu_add	Add a distinct run with its label and reason	-	-	missing	G5	-
+src/gui/app_cleanup.odin:60	wcu_job_run	Fetch the discard preview or resolve the selected runs	wcu_tree, wcu_tree_branch	ui/app/CleanupDialog.zig:311	done	G5	apply_plan/apply_result handle preview and resolve; S8 wire dependency: workers/cleanup_plan and workers/cleanup_resolve
+src/gui/app_cleanup.odin:83	wcu_start	Start a cleanup request without blocking the UI	-	ui/app/CleanupDialog.zig:266	done	G5	start emits non-blocking cleanup_request intent with generation; S8 wire dependency: workers/cleanup_plan, workers/cleanup_resolve
+src/gui/app_cleanup.odin:97	wcu_runs_clear	Clear the cleanup dialog's run list	-	ui/app/CleanupDialog.zig:168	done	G5	clear_runs resets run list and resets confirm state
+src/gui/app_cleanup.odin:107	wcu_add	Add a distinct run with its label and reason	-	ui/app/CleanupDialog.zig:173	done	G5	add_run deduplicates by id, strips needs-you prefix, records dirty/unmerged/reclaimable bytes
 src/gui/app_cleanup.odin:115	wcu_retire	Retire a local cleanup thread without waiting	-	-	out	G5	-
 src/gui/app_cleanup.odin:122	wcu_reap	Free completed local cleanup threads	-	-	out	G5	-
-src/gui/app_cleanup.odin:130	wcu_open_worker	Open cleanup for one worker	-	-	missing	G5	-
-src/gui/app_cleanup.odin:140	wcu_waiting_in	Find the distinct workers that need cleanup in a project	-	-	missing	G5	-
-src/gui/app_cleanup.odin:155	wcu_open_project	Open cleanup for all waiting workers in a project	-	-	missing	G5	-
-src/gui/app_cleanup.odin:164	wcu_close	Close the cleanup dialog and retire its preview	-	-	missing	G5	-
+src/gui/app_cleanup.odin:130	wcu_open_worker	Open cleanup for one worker	-	ui/app/CleanupDialog.zig:226	done	G5	open_worker opens single-worker cleanup modal
+src/gui/app_cleanup.odin:140	wcu_waiting_in	Find the distinct workers that need cleanup in a project	-	ui/app/CleanupDialog.zig:201	done	G5	waiting_in collects distinct awaiting workers filtered by project dir
+src/gui/app_cleanup.odin:155	wcu_open_project	Open cleanup for all waiting workers in a project	-	ui/app/CleanupDialog.zig:237	done	G5	open_project opens multi-worker project cleanup modal with per-item selection
+src/gui/app_cleanup.odin:164	wcu_close	Close the cleanup dialog and retire its preview	-	ui/app/CleanupDialog.zig:251	done	G5	close hides cleanup modal and advances plan generation to retire in-flight previews
 src/gui/app_cleanup.odin:172	wcu_destroy	Release cleanup state and join local jobs at exit	-	-	out	G5	-
-src/gui/app_cleanup.odin:184	wcu_tick	Apply cleanup results and refresh the affected rows	wcu_discarded, wcu_failed, wcu_kept, wcu_retried	-	missing	G5	-
-src/gui/app_cleanup.odin:212	wcu_act	Send the selected cleanup action for the listed runs	-	-	missing	G5	-
-src/gui/app_cleanup.odin:220	draw_wcu	Draw the cleanup dialog and confirm discard with affected paths	wcu_cancel, wcu_discard, wcu_discard_btn, wcu_discard_intro, wcu_discard_title, wcu_intro, wcu_keep, wcu_keep_all, wcu_nothing, wcu_project_title, wcu_reading, wcu_retry, wcu_retry_all, wcu_title, wcu_working	-	missing	G5	-
-src/gui/app_cleanup.odin:301	draw_wcu.button	Draw a cleanup dialog action button	-	-	missing	G5	-
-src/gui/app_quit.odin:34	quit_choice	Choose whether to ask, stop, or keep workers at quit	-	ui/app/state.zig:154	partial	G5	Setting exists. No matching consumer found. The reference forces Keep for remote workers.
-src/gui/app_quit.odin:39	quit_live	Collect live worker runs for this window	-	-	missing	G5	-
-src/gui/app_quit.odin:55	quit_cost	Estimate the cost of rebuilding the workers' prompt caches	-	-	missing	G5	-
-src/gui/app_quit.odin:70	quit_ttl_min	Look up the provider's prompt cache lifetime	-	-	missing	G5	-
-src/gui/app_quit.odin:78	quit_cost_lines	Format cost and lifetime guidance for the quit dialog	quit_keep_cost, quit_stop_cost, quit_tokens, quit_ttl	-	missing	G5	-
-src/gui/app_quit.odin:87	quit_tokens	Format a compact token count	-	ui/app/status.zig:843	partial	G5	Uses a different rounding rule.
-src/gui/app_quit.odin:94	quit_request	Decide whether to quit or ask what to do with workers	-	-	missing	G5	Remote route needs no prompt in the reference.
-src/gui/app_quit.odin:112	quit_answer	Apply the quit choice and save it if requested	-	-	missing	G5	-
-src/gui/app_quit.odin:128	quit_stop	Pause this window's live worker trees within a deadline	-	-	missing	G5	-
-src/gui/app_quit.odin:153	quit_session_live	Check whether a session owns a live worker	-	-	missing	G5	-
+src/gui/app_cleanup.odin:184	wcu_tick	Apply cleanup results and refresh the affected rows	wcu_discarded, wcu_failed, wcu_kept, wcu_retried	ui/app/CleanupDialog.zig:377	done	G5	tick emits exact Kept/Cleaned up/Discarded/error toast and ended worker ids
+src/gui/app_cleanup.odin:212	wcu_act	Send the selected cleanup action for the listed runs	-	ui/app/CleanupDialog.zig:299	done	G5	act starts keep/retry/discard request when not busy; S8 wire dependency: workers/cleanup_resolve
+src/gui/app_cleanup.odin:220	draw_wcu	Draw the cleanup dialog and confirm discard with affected paths	wcu_cancel, wcu_discard, wcu_discard_btn, wcu_discard_intro, wcu_discard_title, wcu_intro, wcu_keep, wcu_keep_all, wcu_nothing, wcu_project_title, wcu_reading, wcu_retry, wcu_retry_all, wcu_title, wcu_working	ui/app/CleanupDialog.zig:419	done	G5	draw renders cleanup modal, per-item checkboxes, dirty/unmerged/reclaimable info, and discard preview
+src/gui/app_cleanup.odin:301	draw_wcu.button	Draw a cleanup dialog action button	-	ui/app/CleanupDialog.zig:694	done	G5	draw_button renders primary, secondary, and destructive danger cleanup buttons
+src/gui/app_quit.odin:34	quit_choice	Choose whether to ask, stop, or keep workers at quit	-	ui/app/QuitDialog.zig:125	done	G5	quit_choice forces keep on remote hosts and returns QuitWorkers enum locally
+src/gui/app_quit.odin:39	quit_live	Collect live worker runs for this window	-	ui/app/QuitDialog.zig:131	done	G5	quit_live filters active unpaused ymir workers; App.collect_quit_workers feeds it
+src/gui/app_quit.odin:55	quit_cost	Estimate the cost of rebuilding the workers' prompt caches	-	ui/app/QuitDialog.zig:162	done	G5	quit_cost sums ctx_tokens, cache-write USD estimate, priced flag, and min TTL
+src/gui/app_quit.odin:70	quit_ttl_min	Look up the provider's prompt cache lifetime	-	ui/app/QuitDialog.zig:152	done	G5	quit_ttl_min maps provider cache lifetime (5 min default)
+src/gui/app_quit.odin:78	quit_cost_lines	Format cost and lifetime guidance for the quit dialog	quit_keep_cost, quit_stop_cost, quit_tokens, quit_ttl	ui/app/QuitDialog.zig:202	done	G5	quit_cost_lines formats token/USD/TTL stop and keep guidance lines
+src/gui/app_quit.odin:87	quit_tokens	Format a compact token count	-	ui/app/QuitDialog.zig:180	done	G5	quit_tokens formats compact raw/k/M token counts
+src/gui/app_quit.odin:94	quit_request	Decide whether to quit or ask what to do with workers	-	ui/app/QuitDialog.zig:233	done	G5	request opens quit guard on live workers, second quit stops, remembered skips dialog
+src/gui/app_quit.odin:112	quit_answer	Apply the quit choice and save it if requested	-	ui/app/QuitDialog.zig:266	done	G5	answer applies stop/keep choice and persists Remember setting when checked
+src/gui/app_quit.odin:128	quit_stop	Pause this window's live worker trees within a deadline	-	ui/app/QuitDialog.zig:283	done	G5	begin_stop and stop_settled enforce QUIT_STOP_MAX_MS deadline; S8 wire dependency: workers/pause
+src/gui/app_quit.odin:153	quit_session_live	Check whether a session owns a live worker	-	ui/app/QuitDialog.zig:144	done	G5	quit_session_live checks whether any worker in a session is live
 src/gui/app_quit.odin:168	quit_pause_start	Start a local pause thread	-	-	out	G5	Local shutdown mechanism.
 src/gui/app_quit.odin:178	quit_pause_run	Run a local pause request and settle thread ownership	-	-	out	G5	Local shutdown mechanism.
 src/gui/app_quit.odin:186	quit_pause_free	Release the local pause job	-	-	out	G5	Local shutdown mechanism.
-src/gui/app_quit.odin:193	quit_pause	Request a pause for one session tree	-	-	missing	G5	-
-src/gui/app_quit.odin:197	draw_quit	Draw the quit dialog with cost, Remember, and three choices	cancel, quit_keep, quit_note, quit_remember, quit_stop, quit_title	-	missing	G5	-
-src/gui/app_quit.odin:263	draw_quit.button	Draw a keyboard-focusable quit action button	-	-	missing	G5	-
+src/gui/app_quit.odin:193	quit_pause	Request a pause for one session tree	-	ui/app/QuitDialog.zig:290	done	G5	pause_completed tracks per-session pause completion; S8 wire dependency: workers/pause
+src/gui/app_quit.odin:197	draw_quit	Draw the quit dialog with cost, Remember, and three choices	cancel, quit_keep, quit_note, quit_remember, quit_stop, quit_title	ui/app/QuitDialog.zig:315	done	G5	draw renders quit modal with worker list, +N overflow, cost guidance, Remember, and shortcuts
+src/gui/app_quit.odin:263	draw_quit.button	Draw a keyboard-focusable quit action button	-	ui/app/QuitDialog.zig:458	done	G5	draw_button renders keyboard-focusable Cancel, Keep running, and Stop and save buttons
 src/gui/app_held.odin:15	draw_held	Show held mail and send Continue without using the composer	held_btn, held_btn_short, held_tip	-	missing	G5	-
 src/gui/app_panel.odin:25	px	Convert a scaled layout dimension to screen units	-	ui/app/diff_view.zig:164	done	G7	-
 src/gui/app_panel.odin:30	hairline	Draw a thin panel border	-	ui/app/diff_view.zig:943	done	G7	-
@@ -590,18 +590,18 @@ src/gui/app_toasts.odin:56	toast_free	Release a toast's stored payload	-	ui/app/
 src/gui/app_toasts.odin:62	toast_remove	Remove one toast from the stack	-	ui/app/toasts.zig:136	done	G7	-
 src/gui/app_toasts.odin:67	toasts_destroy	Discard the toast stack with the app	-	ui/app/toasts.zig:48; ui/app/toasts.zig:80	done	G7	Fixed storage needs no separate teardown.
 src/gui/app_toasts.odin:74	toast_push	Add a toast and cap the stack size	-	ui/app/toasts.zig:85	done	G7	-
-src/gui/app_toasts.odin:81	toast_err	Show an error toast and refresh a repeat	-	ui/app/toasts.zig:85; ui/app/toasts.zig:115	partial	G7	Only merges a repeat of the latest error. No Recent errors history.
-src/gui/app_toasts.odin:98	toast_undo	Store an Undo toast with the data to reverse the action	-	-	missing	G7	-
+src/gui/app_toasts.odin:81	toast_err	Show an error toast and refresh a repeat	-	ui/app/toasts.zig:199	done	G7	push_error deduplicates active toast and appends to 20-entry error history ring
+src/gui/app_toasts.odin:98	toast_undo	Store an Undo toast with the data to reverse the action	-	ui/app/toasts.zig:218	done	G7	push_undo stores UndoKind payload with 5s auto-dismiss timer
 src/gui/app_toasts.odin:103	toast_info	Show an informational toast	-	ui/app/toasts.zig:120	done	G7	-
-src/gui/app_toasts.odin:108	crash_notice	Notify the user about unseen crash logs at startup	crash_notice	-	missing	G7	-
+src/gui/app_toasts.odin:108	crash_notice	Notify the user about unseen crash logs at startup	crash_notice	ui/app/toasts.zig:245	done	G7	scan_unseen_crashes and push_crash_notice surface unseen startup crash logs
 src/gui/app_toasts.odin:114	repository_undo	Identify repository actions that support Undo	-	-	out	G7	user decision zig-gui-tabs; no Git or jj view actions.
-src/gui/app_toasts.odin:118	undo_toast	Apply the action linked to a toast	-	ui/app/toasts.zig:331; ui/app/app.zig:1396	partial	G7	user decision zig-gui-tabs; Storage action is returned but not used. Settings is full-window. No session or project Undo; Git and jj actions are excluded.
-src/gui/app_toasts.odin:146	undo_key	Run the latest Undo toast outside an active text edit	-	-	missing	G7	-
-src/gui/app_toasts.odin:157	closed_title	Choose a session title for an Undo toast	-	ui/app/app.zig:485	partial	G7	The session title exists, but no close-view Undo route uses it.
-src/gui/app_toasts.odin:167	draw_toasts	Draw, pause, dismiss, and act on stacked toasts	copied, disk_open, dismiss_tip, toast_copy, toast_undo	ui/app/toasts.zig:253	partial	G7	No Undo button. Stack does not match the reference placement above the composer.
-src/gui/app_toasts.odin:224	settings_errors	List recent errors in Settings and allow copy	no_errors, sec_errors, toast_copy	-	missing	G7	-
-src/gui/app_toasts.odin:233	settings_errors.draw_error	Draw one recent error in Settings	-	-	missing	G7	-
-src/gui/app_toasts.odin:244	closing_ref	Save a session reference and title for close-view Undo	-	-	missing	G7	-
+src/gui/app_toasts.odin:118	undo_toast	Apply the action linked to a toast	-	ui/app/toasts.zig:261	done	G7	undo_toast returns typed Action for storage, session reopen, unhide, and untrash
+src/gui/app_toasts.odin:146	undo_key	Run the latest Undo toast outside an active text edit	-	ui/app/toasts.zig:278	done	G7	undo_key runs newest undoable toast on Cmd+Z outside active text edits
+src/gui/app_toasts.odin:157	closed_title	Choose a session title for an Undo toast	-	ui/app/toasts.zig:330	done	G7	closed_title chooses session name or cached title for close-view Undo toast
+src/gui/app_toasts.odin:167	draw_toasts	Draw, pause, dismiss, and act on stacked toasts	copied, disk_open, dismiss_tip, toast_copy, toast_undo	ui/app/toasts.zig:521	done	G7	draw stacks toasts, lifts above overlapping composer, pauses on hover, supports Undo/Copy/Dismiss
+src/gui/app_toasts.odin:224	settings_errors	List recent errors in Settings and allow copy	no_errors, sec_errors, toast_copy	ui/app/toasts.zig:643	done	G7	draw_recent_errors renders newest-first error history on Settings Advanced page
+src/gui/app_toasts.odin:233	settings_errors.draw_error	Draw one recent error in Settings	-	ui/app/toasts.zig:663	done	G7	draw_recent_error_row draws one copyable error row in Settings Recent errors
+src/gui/app_toasts.odin:244	closing_ref	Save a session reference and title for close-view Undo	-	ui/app/toasts.zig:336	done	G7	closing_ref captures session path, cwd, and title before closing a view
 src/gui/app_settings.odin:36	set_field_w	Fit the value field to the available page width	-	ui/app/settings_controls.zig:388	partial	G6	Select uses a fixed width.
 src/gui/app_settings.odin:41	settings_apply	Save changes, apply scale and fonts, and redraw	-	ui/app/settings_window.zig:174; ui/gui/persistence.zig:128	partial	G6	The window returns host edits. Local controls use separate persistence.
 src/gui/app_settings.odin:52	set_row	Draw a settings row with description, reset, and stacked controls	set_reset_tip	ui/app/settings_controls.zig:204	done	G6	-
