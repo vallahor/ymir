@@ -1286,6 +1286,7 @@ const Runner = struct {
             .grammars_never,
             .end_request,
             .end_session,
+            .read_plan,
             => return .{},
         }
     }
@@ -1459,6 +1460,7 @@ const Runner = struct {
             .read_path => if (runner.files_host) |host| {
                 try link.read_path(app, host.client, arena, host.session);
             } else app.files.missing(),
+            .read_plan => _ = app.plan.take_read(),
             .find_files => {
                 app.mention.asked = true;
                 try app.mention.set_paths(runner.gpa, app.mention.query(), &.{});

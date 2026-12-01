@@ -105,8 +105,8 @@ pub const Action = union(enum) {
 };
 
 pub const Launcher = enum { closed, center, right, worker, session };
-pub const Surface = enum(u8) { diff, files, pulls };
-pub const LauncherChoice = enum(u8) { diff, files, pulls, terminal };
+pub const Surface = enum(u8) { diff, files, plan, pulls };
+pub const LauncherChoice = enum(u8) { diff, files, plan, pulls, terminal };
 const TerminalTabs = @import("TerminalTabs.zig");
 
 /// The sizes of the pane in the unit of its metrics.
@@ -789,6 +789,7 @@ pub fn panel_strip(
     const icon: Icon = switch (view.surface) {
         .diff => .file_diff,
         .files => .folder,
+        .plan => .list_todo,
         .pulls => .git_pull_request,
     };
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
@@ -801,6 +802,7 @@ pub fn panel_strip(
     const title = switch (view.surface) {
         .diff => "Diff",
         .files => "Files",
+        .plan => "Plan",
         .pulls => "Pull requests",
     };
     const opened = if (files) |state| state.open_path() else null;
@@ -958,6 +960,16 @@ fn view_launcher(
         view.launcher = .closed;
         ctx.refresh(@src());
     }
+    const plan_picked = try ymui.component.menu_item(ctx, @src(), "Plan", "P", .{
+        .tag = "view_plan",
+        .icon = .list_todo,
+        .selected = view.launcher_choice == .plan,
+    });
+    if (plan_picked) {
+        view.surface = .plan;
+        view.launcher = .closed;
+        ctx.refresh(@src());
+    }
     const pulls_picked = ctx.metrics.unit == .pixel and try ymui.component.menu_item(
         ctx,
         @src(),
@@ -987,10 +999,10 @@ fn view_launcher(
                 ctx.refresh(@src());
             }
         }
-        if (picked or files_picked or pulls_picked) tabs.selected = null;
+        if (picked or files_picked or plan_picked or pulls_picked) tabs.selected = null;
     }
-    const names = .{ "Plan", "Image", "/btw" };
-    const icons = .{ .file, .file, .message_square };
+    const names = .{ "Image", "/btw" };
+    const icons = .{ .file, .message_square };
     inline for (names, icons) |name, icon| {
         _ = try ymui.list_item(ctx, @src(), name, .{
             .key = .{ .text = name },
