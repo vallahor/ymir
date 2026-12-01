@@ -114,6 +114,8 @@ pub fn draw(
     const level = status.thinking_label(&thinking);
     const name = status.model_chip_name();
     const model_known = project_draft or status.model_known;
+    var mode_buffer: [64]u8 = undefined;
+    const mode_chip = status.mode_chip(&mode_buffer, project_draft);
     const key = view_key.hash(.{ .composer = .{
         .width = width,
         .model = name,
@@ -122,6 +124,8 @@ pub fn draw(
         .thinking = @as([]const u8, level orelse ""),
         .running = submission == .queue or submission == .stop,
         .has_text = submission != .empty and submission != .stop,
+        .access_text = mode_chip.text,
+        .access_color = @backingInt(mode_chip.color),
     } });
     const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
     const controls_key = (@as(u64, @intFromBool(model_known)) << 10) |
@@ -130,18 +134,23 @@ pub fn draw(
     if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ controls_key)) {
         defer ymui.view.end(ctx);
         if (attach_open) |open| {
-            if (try control(ctx, .attach, .paperclip, "", d, true, "Add attachments") != null) {
+            if (try control(ctx, .attach, .paperclip, "", d, true, "Add attachments", null) != null) {
                 open.* = !open.*;
             }
         } else {
-            _ = try control(ctx, .attach, .paperclip, "", d, false, "Attachments are unavailable");
+            _ = try control(
+                ctx,
+                .attach,
+                .paperclip,
+                "",
+                d,
+                false,
+                "Attachments are unavailable",
+                null,
+            );
         }
-        const mode = if (project_draft and status.current[status_file.MODE_SETTING] == null)
-            "Auto · sandbox"
-        else
-            status.access_label();
-        var access_buffer: [64]u8 = undefined;
-        const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
+        var access_buffer: [72]u8 = undefined;
+        const access = std.mem.print(&access_buffer, "{s} ▾", .{mode_chip.text}) catch unreachable;
         var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
         const model = if (name.len == 0)
             (if (model_known) "Select model ▾" else "")
@@ -155,7 +164,7 @@ pub fn draw(
         });
         if (model.len != 0) {
             if (pixels) try gap(ctx, .attach_model, scale);
-            const chosen = try control(ctx, .model, .none, model, widths.model, true, "");
+            const chosen = try control(ctx, .model, .none, model, widths.model, true, "", null);
             if (chosen != null) action = .model;
         }
         if (pixels and (recalled or submission == .queue)) {
@@ -171,20 +180,35 @@ pub fn draw(
             ymui.row_end(ctx);
         } else try ymui.spacer(ctx, @src(), .none);
         if (pixels) try gap(ctx, .hint_access, scale);
-        const chosen = try control(ctx, .access, .none, access, widths.access, true, "");
+        const access_color: ?ymui.command.ColorToken = if (mode_chip.color == .muted)
+            null
+        else
+            mode_chip.color;
+        const chosen = try control(
+            ctx,
+            .access,
+            .none,
+            access,
+            widths.access,
+            true,
+            "",
+            access_color,
+        );
         if (chosen != null) action = .access;
         if (pixels) try gap(ctx, .access_mic, scale);
-        _ = try control(ctx, .mic, .mic, "", d, false, "Voice input is unavailable");
+        _ = try control(ctx, .mic, .mic, "", d, false, "Voice input is unavailable", null);
         if (pixels) try gap(ctx, .mic_send, scale);
         if (submission == .stop) {
             const tip = if (stopping)
                 "Stopping — waiting for the agent to end the run"
             else
                 submission.tip();
-            if (try control(ctx, .stop, .square, "", d, !stopping, tip) != null) action = .stop;
+            if (try control(ctx, .stop, .square, "", d, !stopping, tip, null) != null) {
+                action = .stop;
+            }
         } else {
             const enabled = submission != .empty and submission != .missing_command;
-            if (try control(ctx, .send, .arrow_up, "", d, enabled, submission.tip())) |mods| {
+            if (try control(ctx, .send, .arrow_up, "", d, enabled, submission.tip(), null)) |mods| {
                 action = if (submission == .queue and mods.is_command()) .steer else .send;
             }
         }
@@ -212,6 +236,7 @@ fn control(
     width: f32,
     enabled: bool,
     tip: []const u8,
+    color_override: ?ymui.command.ColorToken,
 ) Error!?ymui.event.Modifiers {
     const id = try control_id(ctx, which);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .disabled = !enabled });
@@ -248,7 +273,12 @@ fn control(
         .role = if (icon == .none) .small else .ui,
         .color = if (which == .stop)
             .danger
-        else if (round) .surface else if (hovered) .strong else .muted,
+        else if (round)
+            .surface
+        else if (hovered)
+            .strong
+        else
+            color_override orelse .muted,
         .wrap = .none,
     });
     ymui.box_end(ctx);

@@ -17,7 +17,17 @@ viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 plugins_open: bool = false,
 requested: bool = false,
 
-pub const Action = enum { none, opened, closed, skills, subscription, trust, compact };
+pub const Action = enum {
+    none,
+    opened,
+    closed,
+    skills,
+    subscription,
+    trust,
+    compact,
+    compress,
+    held_continue,
+};
 pub const Choice = union(enum) { skill: skills_menu.Choice, subscription };
 pub const Skills = enum { loading, empty, ready };
 
@@ -117,22 +127,36 @@ fn hill_color(theme: *const ymui.command.Theme, lit: bool) ymui.command.Rgba {
 
 /// Widths before rounding, in the same coordinate system as the centered prompt. `trust`:
 /// the root of the untrusted working tree; its Trust button sits in the gap left of "…".
+pub const Held = struct {
+    count: u32,
+    items: []const u8,
+};
+
 pub fn draw(
     menu: *StatusMore,
     ctx: *Context,
     row_width: f32,
     leading: f32,
     trust: ?[]const u8,
+    held: ?Held,
 ) Error!Action {
     const free = @max(0, flank(row_width, ctx.metrics.line / 20) - leading);
-    return menu.draw_at(ctx, row_width, leading, .{ .free = free, .trust = trust });
+    return menu.draw_at(ctx, row_width, leading, .{
+        .free = free,
+        .trust = trust,
+        .held = held,
+    });
 }
 
 pub fn slot_width(scale: f32) f32 {
     return (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale;
 }
 
-pub const Placement = struct { free: f32, trust: ?[]const u8 };
+pub const Placement = struct {
+    free: f32,
+    trust: ?[]const u8,
+    held: ?Held = null,
+};
 
 /// Draw the handle at its measured position. `free` is the gap just before the handle.
 pub fn draw_at(
@@ -154,6 +178,15 @@ pub fn draw_at(
         .align_x = .end,
     });
     defer ymui.row_end(ctx);
+    var held_fired = false;
+    var left_free = free;
+    if (placement.trust != null) {
+        const trust_w = trust_width(ctx, scale);
+        if (trust_w <= left_free) left_free -= trust_w;
+    }
+    if (placement.held) |held| {
+        held_fired = try draw_held(ctx, held, left_free, scale);
+    }
     const trusted = if (placement.trust) |root| try draw_trust(ctx, root, free, scale) else false;
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "more_slot",
@@ -214,6 +247,7 @@ pub fn draw_at(
     ymui.row_end(ctx);
     ymui.box_end(ctx);
     if (trusted) return .trust;
+    if (held_fired) return .held_continue;
     if (!open) {
         if (hit.hovered) try ymui.tooltip(ctx, id, "Skills, plugins", .above);
         return if (hit.fired()) .closed else .none;
@@ -226,6 +260,61 @@ const TRUST_TIP = "{s} is not trusted yet: its AGENTS.md, skills, .ymir/checks.j
     ".ymir/roots.json and shared settings do not reach the agent.\nTrust it only if you know " ++
     "where it comes from (also /ymir-trust or ymir-server --trust DIR)";
 const TRUST_TIP_BYTES_MAX = 1024;
+const HELD_LABEL_BYTES_MAX = 64;
+const HELD_TIP_BYTES_MAX = 2048;
+const HELD_TIP = "Mail that arrived while this session was closed:\n{s}\n" ++
+    "Continue starts a turn with it; a prompt takes it too";
+
+fn trust_width(ctx: *Context, scale: f32) f32 {
+    return ctx.text_size(.small, TRUST_LABEL).width + 20 * scale;
+}
+
+/// The Continue button for held mail: sits in the gap before the handle when it fits.
+fn draw_held(ctx: *Context, held: Held, free: f32, scale: f32) Error!bool {
+    if (held.count == 0) return false;
+    const gap = 8 * scale;
+    const room = free - 2 * gap;
+    var label_buf: [HELD_LABEL_BYTES_MAX]u8 = undefined;
+    var label = std.mem.print(&label_buf, "Continue · {d} waiting", .{held.count}) catch
+        return false;
+    var width = ctx.text_size(.small, label).width + 12 * scale;
+    if (width > room) {
+        label = std.mem.print(&label_buf, "Continue · {d}", .{held.count}) catch return false;
+        width = ctx.text_size(.small, label).width + 12 * scale;
+    }
+    if (width > room) return false;
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "status_held_continue",
+        .semantic = .button,
+        .accessible_label = label,
+        .states = hit.states(false, false),
+        .width = .{ .fixed = width },
+        .height = .{ .fixed = ctx.metrics.line },
+        .align_x = .center,
+        .align_y = .center,
+        .fill = if (hit.hovered) .hover else .input,
+        .border = .thin,
+        .border_color = if (hit.hovered) .border_focus else .border,
+        .overlay_border = true,
+        .radius = .inner,
+    });
+    _ = try ymui.label(ctx, @src(), label, .{
+        .role = .small,
+        .color = if (hit.hovered) .strong else .text,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+    if (hit.hovered) {
+        var tip_buf: [HELD_TIP_BYTES_MAX]u8 = undefined;
+        const tip = std.mem.print(&tip_buf, HELD_TIP, .{held.items}) catch held.items;
+        try ymui.tooltip(ctx, id, tip, .above);
+    }
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = gap } });
+    ymui.box_end(ctx);
+    return hit.fired();
+}
 
 /// The Trust button: one click asks the agent to trust its working tree. It shows only when
 /// it fits in `free`, the gap before the handle.

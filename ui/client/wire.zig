@@ -1249,6 +1249,18 @@ pub const SettingsUpdatedData = struct {
 };
 
 /// `worker.updated`: a worker session of this session and its run state.
+pub const MailEntry = struct {
+    id: []const u8 = "",
+    from: []const u8 = "",
+    text: []const u8 = "",
+    at: []const u8 = "",
+};
+
+pub const InboxUpdatedData = struct {
+    count: i64 = 0,
+    items: []const MailEntry = &.{},
+};
+
 pub const WorkerUpdatedData = WorkerInfo;
 
 /// One worker of `workers/list`: its own session (the run id) and its run state.

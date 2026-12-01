@@ -43,6 +43,31 @@ pub fn restore_with_images(
         .keep => .keep,
     };
     app.prewalk = state.settings.prewalk;
+    app.status.full_access_quiet = state.settings.full_access_quiet;
+    app.status.full_access_highlight_s = state.settings.full_access_highlight_s;
+    for (state.session_names.entries) |entry| {
+        if (valid_id(entry.key.bytes) and entry.value.len > 0) {
+            app.set_session_name(entry.key.bytes, entry.value);
+        }
+    }
+    {
+        var skill_names: [screens.app.AUTO_SKILLS_MAX][]const u8 = undefined;
+        var skill_count: usize = 0;
+        for (state.auto_skills) |sk| {
+            if (skill_count >= skill_names.len) break;
+            skill_names[skill_count] = sk.bytes;
+            skill_count += 1;
+        }
+        for (state.auto_skills_project.entries) |entry| {
+            if (!std.mem.eql(u8, entry.key.bytes, project_root)) continue;
+            for (entry.value) |sk| {
+                if (skill_count >= skill_names.len) break;
+                skill_names[skill_count] = sk.bytes;
+                skill_count += 1;
+            }
+        }
+        app.set_auto_skills(skill_names[0..skill_count]);
+    }
     const Selection = @TypeOf(app.window_themes.selected.get(.interface));
     if (Selection.parse(state.settings.theme_ui.bytes)) |choice| {
         app.window_themes.select(.interface, choice);
@@ -160,10 +185,29 @@ pub fn capture(
         }
         try orders.append(arena, entry);
     }
+    const ViewOrder = struct {
+        index: usize,
+        viewed_ms: u64,
+
+        fn more_recent(_: void, a: @This(), b: @This()) bool {
+            if (a.viewed_ms != b.viewed_ms) return a.viewed_ms > b.viewed_ms;
+            return a.index < b.index;
+        }
+    };
+    var visited_order: std.ArrayList(ViewOrder) = .empty;
     for (app.views.items, 0..) |*view, i| {
         if (!view.visited) continue;
+        try visited_order.append(arena, .{ .index = i, .viewed_ms = view.viewed_ms });
+    }
+    std.mem.sort(ViewOrder, visited_order.items, {}, ViewOrder.more_recent);
+    const reopen_cap = @import("ymir_app").app.session_views.REOPEN_MAX;
+    for (visited_order.items) |entry| {
+        const i = entry.index;
+        const view = &app.views.items[i];
         const session = try arena.dupe(u8, view.session.text());
-        try sessions.append(arena, .{ .bytes = session });
+        if (sessions.items.len < reopen_cap) {
+            try sessions.append(arena, .{ .bytes = session });
+        }
         const live = i == 0 and app.current() != null and !app.order_pending;
         const count = if (live) app.worker_tab_count() else view.order.items.len;
         if (count == 0) continue;
@@ -453,4 +497,47 @@ test "GUI state: MRU, pinned worker order and drafts survive switches and reopen
     app.restore_worker_order();
     try std.testing.expectEqual(1, app.worker_tab_count());
     try std.testing.expectEqualStrings("w_b", app.worker_tab_id(0));
+}
+
+// reference: src/gui/app_sessions.odin:508
+test "GUI state: open sessions sort by viewed_ms capped at 8 and restore names/skills/access" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var state: State = .{};
+    {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        var id_buf: [16]u8 = undefined;
+        var i: u32 = 0;
+        while (i < 10) : (i += 1) {
+            const id = std.mem.print(&id_buf, "s_{d}", .{i}) catch unreachable;
+            app.toasts.live_ms = @as(u64, i + 1) * 100;
+            try app.set_current(id);
+        }
+        try capture(arena, &state, &app, "/project", 2000);
+    }
+    try std.testing.expectEqual(@as(usize, 8), state.open_sessions.len);
+    try std.testing.expectEqualStrings("s_9", state.open_sessions[0].bytes);
+    try std.testing.expectEqualStrings("s_2", state.open_sessions[7].bytes);
+
+    state.settings.full_access_quiet = false;
+    state.settings.full_access_highlight_s = 25;
+    state.auto_skills = &.{.{ .bytes = "zig-lang" }};
+    state.auto_skills_project = .{ .entries = &.{.{
+        .key = .{ .bytes = "/project" },
+        .value = &.{.{ .bytes = "ymir-ui" }},
+    }} };
+    state.session_names = .{ .entries = &.{.{
+        .key = .{ .bytes = "s_9" },
+        .value = "Pinned Name",
+    }} };
+    var restored: App = .init(gpa);
+    defer restored.deinit();
+    try restore(&restored, &state, "/project");
+    try std.testing.expect(!restored.status.full_access_quiet);
+    try std.testing.expectEqual(@as(i32, 25), restored.status.full_access_highlight_s);
+    try std.testing.expectEqualStrings("Pinned Name", restored.session_name("s_9").?);
+    try std.testing.expectEqual(@as(u8, 2), restored.auto_skills_len);
 }

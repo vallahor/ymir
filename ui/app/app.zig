@@ -37,8 +37,9 @@ const plan_view_file = @import("plan_view.zig");
 const plan_popup_file = @import("plan_popup.zig");
 const toasts_file = @import("toasts.zig");
 const EndSession = @import("EndSession.zig");
+const Continuation = @import("Continuation.zig");
 const worker_tabs = @import("worker_tabs.zig");
-const session_views = @import("session_views.zig");
+pub const session_views = @import("session_views.zig");
 const start_view = @import("start_view.zig");
 
 const wire = ymir_client.wire;
@@ -103,9 +104,17 @@ pub const Intent = union(enum) {
     submit: wire.TurnMode,
     /// Request a context summary without submitting a prompt.
     compact,
+    /// Send `/compact` silently to fold the context on the next request.
+    compress,
+    /// Send `/ymir-continue` silently to start a turn with held mail.
+    held_continue,
+    /// Send `/continue_at <op>` silently without modifying the composer draft.
+    continue_command: Continuation.Operation,
     queue_action: queue_file.Action,
     /// Interrupt the running shell line, else the running turn.
     interrupt,
+    /// Interrupt a turn running in a specific session (current or background).
+    stop_turn: u32,
     /// Answer the request of the card: `request/respond`.
     respond: card_file.Answer,
     /// The loaded skill at this palette entry leaves the session: `skills/set` off.
@@ -167,6 +176,8 @@ pub const Span = struct {
 pub const SessionEntry = struct {
     id: Span,
     title: Span,
+    /// Fork parent session id when listed; empty when not a fork.
+    parent: Span = .{},
     status: wire.SessionStatus,
     /// The last activity in seconds since 1970; 0: not known.
     active_s: i64 = 0,
@@ -180,6 +191,33 @@ pub const SessionEntry = struct {
 pub const WorkerLoad = struct {
     id: ?worker_tabs.RunId = null,
     state: worker_tabs.Load = .loading,
+};
+
+pub const RowStatus = enum(u8) { idle, running, waiting, failed };
+pub const CloseOutcome = enum(u8) { closed, switched, kept_empty, blocked, not_open };
+
+pub const AUTO_SKILLS_MAX: u32 = 32;
+pub const SKILL_NAME_BYTES_MAX: u32 = 64;
+pub const KICKOFF_BYTES_MAX: u32 = 4096;
+pub const SESSION_NAMES_MAX: u32 = 64;
+
+pub const SessionName = struct {
+    id: session_views.Id,
+    name_bytes: [TITLE_BYTES_MAX]u8 = undefined,
+    name_len: u16 = 0,
+
+    pub fn name(entry: *const SessionName) []const u8 {
+        return entry.name_bytes[0..entry.name_len];
+    }
+};
+
+pub const AutoSkill = struct {
+    bytes: [SKILL_NAME_BYTES_MAX]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn text(skill: *const AutoSkill) []const u8 {
+        return skill.bytes[0..skill.len];
+    }
 };
 
 pub const App = struct {
@@ -270,6 +308,35 @@ pub const App = struct {
     skills_card: ymui.Id = .none,
     grammars: grammar_card_file.GrammarCard = .{},
     status: status_file.Status = .{},
+    continuation: Continuation = .{},
+    /// True while a session switch is in flight.
+    switching: bool = false,
+    /// True once the current session has received its initial snapshot or first event.
+    session_up: bool = false,
+    /// True while waiting for a prompt/steer or queue-clear reply on the current session.
+    prompt_wait: bool = false,
+    clear_wait: bool = false,
+    /// True when the active session's runner exited without a running turn.
+    agent_exited: bool = false,
+    /// Monotonic view clock (ms) for strict MRU timestamps in `views`.
+    view_clock_ms: u64 = 0,
+    /// Most recently closed session id (for Undo/reopen).
+    last_closed: ?session_views.Id = null,
+    /// Configured automatic skills for this project, injected once the session catalog loads.
+    auto_skills: [AUTO_SKILLS_MAX]AutoSkill = undefined,
+    auto_skills_len: u8 = 0,
+    auto_skills_checked: bool = false,
+    /// Deferred initial prompt for a newly started session.
+    kickoff_bytes: [KICKOFF_BYTES_MAX]u8 = undefined,
+    kickoff_len: u16 = 0,
+    /// Deferred send given while starting, switching, or awaiting a reply.
+    held_send: ?wire.TurnMode = null,
+    held_send_session: ?session_views.Id = null,
+    /// Local session renames (take priority over sidebar title in `header_title`).
+    session_names: [SESSION_NAMES_MAX]SessionName = undefined,
+    session_names_len: u8 = 0,
+    /// Header ⋯ button id when its session action menu is open.
+    header_session_menu_id: ymui.Id = .none,
     /// The item of the last shell line this app sent, for Escape.
     shell_item_bytes: [ITEM_ID_BYTES_MAX]u8 = undefined,
     shell_item_len: u8 = 0,
@@ -614,24 +681,138 @@ pub const App = struct {
         return app.project_bytes[0..app.project_len];
     }
 
-    /// The breadcrumb: the project, and the open session's title, else "New session".
-    fn crumbs(app: *const App) title_strip.Crumbs {
-        const new_session = "New session";
-        var session: []const u8 = new_session;
-        if (app.current()) |id| {
-            if (app.crumb_title_len > 0) session = app.crumb_title_bytes[0..app.crumb_title_len];
-            if (app.find_session(id)) |index| {
-                const title = app.session_title(index);
-                if (title.len > 0) session = title;
+    pub fn set_session_name(app: *App, id: []const u8, rename: []const u8) void {
+        if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return;
+        const clipped = markdown.clip_utf8(rename, TITLE_BYTES_MAX);
+        for (app.session_names[0..app.session_names_len]) |*entry| {
+            if (!std.mem.eql(u8, entry.id.text(), id)) continue;
+            @memcpy(entry.name_bytes[0..clipped.len], clipped);
+            entry.name_len = @intCast(clipped.len);
+            return;
+        }
+        if (app.session_names_len >= SESSION_NAMES_MAX) return;
+        var slot = &app.session_names[app.session_names_len];
+        slot.* = .{ .id = .of(id), .name_len = @intCast(clipped.len) };
+        @memcpy(slot.name_bytes[0..clipped.len], clipped);
+        app.session_names_len += 1;
+    }
+
+    pub fn session_name(app: *const App, id: []const u8) ?[]const u8 {
+        for (app.session_names[0..app.session_names_len]) |*entry| {
+            if (std.mem.eql(u8, entry.id.text(), id)) {
+                return if (entry.name_len > 0) entry.name() else null;
             }
         }
+        return null;
+    }
+
+    pub fn session_parent(app: *const App, index: u32) []const u8 {
+        return app.text(app.sessions.items[index].parent);
+    }
+
+    /// Resolves the open session's fork parent against the listed sessions (`app_header.odin:619`).
+    pub fn lineage_parent(app: *const App) ?crumb_menu_file.ParentInfo {
+        const cur = app.current() orelse return null;
+        const cur_idx = app.find_session(cur) orelse return null;
+        const parent_id = app.session_parent(cur_idx);
+        if (parent_id.len == 0) return null;
+        const p_idx = app.find_session(parent_id) orelse return null;
+        const p_title = app.session_name(parent_id) orelse blk: {
+            const listed = app.session_title(p_idx);
+            break :blk if (listed.len > 0) listed else parent_id;
+        };
+        return .{ .session_index = p_idx, .title = p_title };
+    }
+
+    /// Local rename, else sidebar title, else first-message crumb fallback, else "New session".
+    pub fn header_title(app: *const App) []const u8 {
+        const new_session = "New session";
+        const id = app.current() orelse return new_session;
+        if (app.session_name(id)) |renamed| return renamed;
+        if (app.find_session(id)) |index| {
+            const title = app.session_title(index);
+            if (title.len > 0 and !std.mem.eql(u8, title, "(empty)")) return title;
+        }
+        if (app.crumb_title_len > 0) return app.crumb_title_bytes[0..app.crumb_title_len];
+        return new_session;
+    }
+
+    /// Builds project dropdown entries: open sessions first, then up to `PROJECT_MENU_ROWS` recent.
+    pub fn project_menu_entries(
+        app: *const App,
+        out: *[crumb_menu_file.PROJECT_ENTRIES_MAX]crumb_menu_file.ProjectEntry,
+    ) []const crumb_menu_file.ProjectEntry {
+        var count: usize = 0;
+        const cur_id = app.current();
+        for (app.sessions.items, 0..) |_, i| {
+            if (count >= out.len) break;
+            const idx: u32 = @intCast(i);
+            const id = app.session_id(idx);
+            const is_cur = if (cur_id) |c| std.mem.eql(u8, c, id) else false;
+            if (!is_cur and app.find_open(id) == null) continue;
+            const st = app.session_status(idx);
+            out[count] = .{
+                .session_index = idx,
+                .title = app.session_name(id) orelse app.session_title(idx),
+                .note = @tagName(st),
+                .open = true,
+                .current = is_cur,
+                .status = st,
+            };
+            count += 1;
+        }
+        var recent: u32 = 0;
+        for (app.sessions.items, 0..) |_, i| {
+            if (count >= out.len or recent >= crumb_menu_file.PROJECT_MENU_ROWS) break;
+            const idx: u32 = @intCast(i);
+            const id = app.session_id(idx);
+            const is_cur = if (cur_id) |c| std.mem.eql(u8, c, id) else false;
+            if (is_cur or app.find_open(id) != null) continue;
+            const st = app.session_status(idx);
+            out[count] = .{
+                .session_index = idx,
+                .title = app.session_name(id) orelse app.session_title(idx),
+                .note = "",
+                .open = false,
+                .current = false,
+                .status = st,
+            };
+            count += 1;
+            recent += 1;
+        }
+        return out[0..count];
+    }
+
+    /// Closes the active header dropdown and restores composer focus when leaving model filter.
+    pub fn header_close(app: *App, ctx: *Context) void {
+        if (app.palette.shown and app.palette.from_footer and app.palette.level == .models) {
+            app.palette.close();
+            app.focus = .composer;
+            ctx.focus = .none;
+        }
+        app.crumb_menu.close();
+        ctx.refresh(@src());
+    }
+
+    /// The breadcrumb: the project, and the open session's title, else "New session".
+    fn crumbs(
+        app: *const App,
+        project_entries: []const crumb_menu_file.ProjectEntry,
+    ) title_strip.Crumbs {
+        const session_open = if (app.current()) |id| app.find_session(id) != null else false;
+        const menu_open = app.diff.launcher == .session and app.header_session_menu_id != .none and
+            app.launcher_button == app.header_session_menu_id;
         return .{
             .project = app.project_name(),
-            .session = session,
+            .session = app.header_title(),
             // A session that is not listed yet (it has not started) has no menu.
-            .session_open = if (app.current()) |id| app.find_session(id) != null else false,
+            .session_open = session_open,
+            .session_menu_open = menu_open,
             .can_pick = app.current() != null and !app.modal_shown,
+            .can_pick_project = app.project_len > 0 and !app.modal_shown,
             .main_note = @tagName(app.timeline.session_status),
+            .parent = app.lineage_parent(),
+            .project_entries = project_entries,
         };
     }
 
@@ -689,7 +870,8 @@ pub const App = struct {
             // A row may have moved between pages while the list was open.
             if (mode == .append and app.find_session(summary.id) != null) continue;
             count += 1;
-            bytes += summary.id.len + TITLE_BYTES_MAX;
+            const parent_len = if (summary.parent) |p| p.session.len else 0;
+            bytes += summary.id.len + TITLE_BYTES_MAX + parent_len;
         }
         const existing = if (mode == .append) app.session_count() else 0;
         const stored = if (mode == .append) app.store.items.len else 0;
@@ -705,9 +887,11 @@ pub const App = struct {
             if (mode == .append and app.find_session(summary.id) != null) continue;
             const id = app.put(summary.id);
             const title = app.put_title(summary.title);
+            const parent = if (summary.parent) |p| app.put(p.session) else Span{};
             app.sessions.appendAssumeCapacity(.{
                 .id = id,
                 .title = title,
+                .parent = parent,
                 .status = summary.status,
                 .active_s = sidebar.epoch_seconds(summary.last_active) orelse 0,
             });
@@ -776,6 +960,366 @@ pub const App = struct {
         return null;
     }
 
+    /// Finds an open (visited) session in `views`; unvisited restored tab orders do not match.
+    pub fn find_open(app: *const App, id: []const u8) ?usize {
+        if (id.len == 0) return null;
+        const i = app.view_index(id) orelse return null;
+        return if (app.views.items[i].visited) i else null;
+    }
+
+    fn next_view_ms(app: *App, now_ms: u64) u64 {
+        app.view_clock_ms = @max(now_ms, app.view_clock_ms +| 1);
+        return app.view_clock_ms;
+    }
+
+    /// True when the session on screen can be dropped instead of kept in the background.
+    pub fn replaceable(app: *const App) bool {
+        if (app.agent_exited) return true;
+        const queued = if (app.current()) |cur|
+            (if (app.queues.slot_for_const(cur)) |slot| slot.queue.count else 0)
+        else
+            0;
+        return app.timeline.row_count() == 0 and app.composer.text().len == 0 and
+            !app.turn_running() and app.card.request_len == 0 and queued == 0 and
+            app.pending.count == 0 and !app.awaiting();
+    }
+
+    /// True when an inactive session may be dropped instead of kept resident.
+    pub fn replaceable_session(app: *const App, id: []const u8) bool {
+        if (app.current()) |cur| if (std.mem.eql(u8, cur, id)) return app.replaceable();
+        if (app.queues.slot_for_const(id)) |slot| {
+            if (slot.queue.count > 0 or slot.pending.count > 0 or slot.watching or
+                slot.shell_len > 0 or slot.queue.awaiting_steer)
+            {
+                return false;
+            }
+        }
+        if (app.find_session(id)) |idx| {
+            if (app.session_status(idx) == .running) return false;
+        }
+        return true;
+    }
+
+    /// True while the current session has started but not received its first snapshot/event.
+    pub fn ymir_starting(app: *const App) bool {
+        return app.current() != null and !app.session_up and !app.agent_exited;
+    }
+
+    /// True when a reply belonging to the on-screen composer/queue is in flight.
+    pub fn awaiting(app: *const App) bool {
+        const steer_wait = if (app.current()) |cur|
+            (if (app.queues.slot_for_const(cur)) |slot| slot.queue.awaiting_steer else false)
+        else
+            false;
+        return app.prompt_wait or app.clear_wait or app.command_running() or steer_wait;
+    }
+
+    /// Reason a session switch must wait; null when switching is allowed.
+    pub fn switch_blocked(app: *const App) ?[]const u8 {
+        if (app.switching) return "Opening the session…";
+        if (app.prompt_wait or app.clear_wait) return "Waiting for the agent to take the prompt";
+        if (app.command_running()) return "Waiting for the command to finish";
+        return null;
+    }
+
+    /// Reason Send must wait; null when Send is allowed.
+    pub fn send_blocked(app: *const App) ?[]const u8 {
+        if (app.ymir_starting()) return "Starting the agent…";
+        return app.switch_blocked();
+    }
+
+    /// Live status for a sidebar row; null lets the session summary list decide.
+    pub fn ymir_status(app: *const App, index: u32) ?RowStatus {
+        if (index >= app.session_count()) return null;
+        if (app.is_current(index)) {
+            if (app.card.request_len > 0) return .waiting;
+            if (app.turn_running() or app.prompt_wait) return .running;
+            if (app.timeline.turn_status == .failed or app.agent_exited) return .failed;
+            return null;
+        }
+        return switch (app.session_status(index)) {
+            .running => .running,
+            .interrupted => .failed,
+            .idle => null,
+        };
+    }
+
+    /// True when an inactive view at `index` is quiescent and eligible for history release.
+    pub fn releasable(app: *const App, view_idx: usize) bool {
+        if (view_idx >= app.views.items.len) return false;
+        const view = &app.views.items[view_idx];
+        if (!view.visited or view.released) return false;
+        const id = view.session.text();
+        if (app.current()) |cur| if (std.mem.eql(u8, cur, id)) return false;
+        if (app.queues.slot_for_const(id)) |slot| {
+            if (slot.watching or slot.queue.count > 0 or slot.pending.count > 0 or
+                slot.shell_len > 0 or slot.queue.awaiting_steer)
+            {
+                return false;
+            }
+        }
+        if (app.find_session(id)) |idx| {
+            if (app.session_status(idx) == .running) return false;
+        }
+        return true;
+    }
+
+    /// Marks quiescent inactive views beyond `RELEASE_KEEP` or idle >= `RELEASE_IDLE_MS`.
+    pub fn release_tick(app: *App, now_ms: u64) u32 {
+        var released: u32 = 0;
+        for (app.views.items, 0..) |*view, i| {
+            if (!app.releasable(i)) continue;
+            var newer: u32 = 0;
+            for (app.views.items, 0..) |*other, j| {
+                if (j == i or !other.visited) continue;
+                const other_cur = if (app.current()) |cur|
+                    std.mem.eql(u8, cur, other.session.text())
+                else
+                    false;
+                if (other_cur or other.viewed_ms > view.viewed_ms) newer += 1;
+            }
+            const idle = now_ms >= view.viewed_ms and
+                now_ms - view.viewed_ms >= session_views.RELEASE_IDLE_MS;
+            if (newer < session_views.RELEASE_KEEP and !idle) continue;
+            view.released = true;
+            released += 1;
+        }
+        return released;
+    }
+
+    /// Removes an inactive open session from `views`.
+    pub fn close_open(app: *App, id: []const u8) bool {
+        if (app.current()) |cur| if (std.mem.eql(u8, cur, id)) return false;
+        const i = app.find_open(id) orelse return false;
+        var removed = app.views.orderedRemove(i);
+        removed.deinit(app.gpa);
+        return true;
+    }
+
+    /// Closes an open session view, switching away when it is current, with optional Undo toast.
+    pub fn close_session(
+        app: *App,
+        id: []const u8,
+        toast: bool,
+        now_ms: u64,
+    ) CloseOutcome {
+        const is_cur = if (app.current()) |cur| std.mem.eql(u8, cur, id) else false;
+        if (!is_cur) {
+            if (!app.close_open(id)) return .not_open;
+            if (toast) app.push_closed_toast(id, now_ms);
+            return .closed;
+        }
+        if (app.awaiting() or app.switching) return .blocked;
+        var next_id_buf: [SESSION_ID_BYTES_MAX]u8 = undefined;
+        var next_id_len: usize = 0;
+        var best_ms: u64 = 0;
+        for (app.views.items) |*view| {
+            if (!view.visited or std.mem.eql(u8, view.session.text(), id)) continue;
+            if (next_id_len == 0 or view.viewed_ms > best_ms) {
+                best_ms = view.viewed_ms;
+                next_id_len = view.session.len;
+                @memcpy(next_id_buf[0..next_id_len], view.session.text());
+            }
+        }
+        if (next_id_len > 0) {
+            const next_id = next_id_buf[0..next_id_len];
+            if (app.find_session(next_id)) |next_idx| {
+                app.ask(.{ .open = next_idx });
+            }
+            app.leave_session() catch return .blocked;
+            _ = app.close_open(id);
+            if (toast) app.push_closed_toast(id, now_ms);
+            return .switched;
+        }
+        if (app.replaceable()) return .kept_empty;
+        app.leave_session() catch return .blocked;
+        _ = app.close_open(id);
+        if (toast) app.push_closed_toast(id, now_ms);
+        return .closed;
+    }
+
+    fn push_closed_toast(app: *App, id: []const u8, now_ms: u64) void {
+        if (id.len > 0 and id.len <= SESSION_ID_BYTES_MAX) app.last_closed = .of(id);
+        const label = if (app.find_session(id)) |idx| blk: {
+            const title = app.session_title(idx);
+            break :blk if (title.len > 0) title else id;
+        } else id;
+        var buf: [TITLE_BYTES_MAX + 32]u8 = undefined;
+        const msg = std.mem.print(&buf, "Closed session {s}", .{label}) catch "Closed session";
+        app.toasts.push(.info, msg, now_ms +| toasts_file.ERROR_MS);
+    }
+
+    /// Cmd+W: closes Settings first, else the active worker tab; never closes Main.
+    pub fn close_key(app: *App, ctx: *Context) bool {
+        if (app.settings_window.shown) {
+            app.settings_window.reset();
+            app.palette.close();
+            ctx.focus = .none;
+            ctx.refresh(@src());
+            return true;
+        }
+        if (app.active_worker_tab()) |tab| {
+            app.close_worker_tab(tab);
+            ctx.refresh(@src());
+            return true;
+        }
+        return false;
+    }
+
+    /// Lists remembered open sessions present in the sidebar, excluding `current_id`.
+    pub fn reopen_candidates(
+        app: *const App,
+        current_id: ?[]const u8,
+        out: [][]const u8,
+    ) usize {
+        var count: usize = 0;
+        const cap = @min(out.len, session_views.REOPEN_MAX);
+        for (app.views.items) |*view| {
+            if (count >= cap) break;
+            if (!view.visited) continue;
+            const id = view.session.text();
+            if (current_id) |cur| if (std.mem.eql(u8, cur, id)) continue;
+            if (app.find_session(id) == null) continue;
+            out[count] = id;
+            count += 1;
+        }
+        return count;
+    }
+
+    pub fn set_auto_skills(app: *App, names: []const []const u8) void {
+        app.auto_skills_len = 0;
+        for (names) |name| {
+            if (app.auto_skills_len >= AUTO_SKILLS_MAX) break;
+            if (name.len == 0 or name.len > SKILL_NAME_BYTES_MAX) continue;
+            var dup = false;
+            for (app.auto_skills[0..app.auto_skills_len]) |*existing| {
+                if (std.mem.eql(u8, existing.text(), name)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            var slot = &app.auto_skills[app.auto_skills_len];
+            @memcpy(slot.bytes[0..name.len], name);
+            slot.len = @intCast(name.len);
+            app.auto_skills_len += 1;
+        }
+    }
+
+    /// Finds the next configured automatic skill not yet enabled in the loaded session catalog.
+    pub fn auto_skills_tick(app: *App) ?u32 {
+        if (app.current() == null or app.auto_skills_checked or app.switching or
+            app.awaiting() or app.agent_exited or !app.palette.loaded)
+        {
+            return null;
+        }
+        if (app.auto_skills_len == 0) {
+            app.auto_skills_checked = true;
+            return null;
+        }
+        const prefix = palette_file.SKILL_PREFIX;
+        for (app.palette.entries.items, 0..) |entry, i| {
+            if (entry.kind != .skill or entry.on) continue;
+            const full = app.palette.store.items[entry.name.start..][0..entry.name.len];
+            const short = if (std.mem.startsWith(u8, full, prefix))
+                full[prefix.len..]
+            else
+                full;
+            for (app.auto_skills[0..app.auto_skills_len]) |*want| {
+                if (std.mem.eql(u8, short, want.text())) return @intCast(i);
+            }
+        }
+        app.auto_skills_checked = true;
+        return null;
+    }
+
+    pub fn set_kickoff(app: *App, prompt: []const u8) void {
+        const clipped = markdown.clip_utf8(prompt, KICKOFF_BYTES_MAX);
+        @memcpy(app.kickoff_bytes[0..clipped.len], clipped);
+        app.kickoff_len = @intCast(clipped.len);
+    }
+
+    /// Sends a pending kickoff prompt once ready, or restores it to the composer on agent exit.
+    pub fn kickoff_tick(app: *App) bool {
+        if (app.current() == null or app.kickoff_len == 0) return false;
+        if (app.switching or app.awaiting()) return false;
+        if (!app.agent_exited and app.send_blocked() != null) return false;
+        var buf: [KICKOFF_BYTES_MAX]u8 = undefined;
+        const len = app.kickoff_len;
+        @memcpy(buf[0..len], app.kickoff_bytes[0..len]);
+        app.kickoff_len = 0;
+        const prompt = buf[0..len];
+        if (app.agent_exited) {
+            app.composer.set_text(prompt);
+            return false;
+        }
+        app.composer.set_text(prompt);
+        app.ask(.{ .submit = if (app.turn_running()) .steer else .queue });
+        return true;
+    }
+
+    /// True when a send should be deferred rather than dropped (starting, switching, awaiting).
+    pub fn send_holds(app: *const App) bool {
+        return app.ymir_starting() or app.switch_blocked() != null;
+    }
+
+    pub fn hold_send(app: *App, mode: wire.TurnMode) void {
+        const id = app.current() orelse return;
+        app.held_send = mode;
+        app.held_send_session = .of(id);
+    }
+
+    /// Replays a deferred send only for its owning session once ready; discards on session switch.
+    pub fn held_tick(app: *App) ?wire.TurnMode {
+        const cur = app.current() orelse return null;
+        if (app.held_send == null) return null;
+        const owner = app.held_send_session orelse {
+            app.held_send = null;
+            return null;
+        };
+        if (!std.mem.eql(u8, cur, owner.text())) {
+            app.held_send = null;
+            app.held_send_session = null;
+            return null;
+        }
+        if (app.switching or app.awaiting() or app.send_blocked() != null) return null;
+        const mode = app.held_send.?;
+        app.held_send = null;
+        app.held_send_session = null;
+        if (std.mem.trim(u8, app.composer.text(), " \t\r\n").len == 0) return null;
+        return mode;
+    }
+
+    /// Formats the agent exit notice from wire exit info and optional error detail.
+    pub fn ymir_exit_text(
+        buffer: []u8,
+        code: ?i64,
+        signal: ?i64,
+        detail: []const u8,
+    ) []const u8 {
+        var base_buf: [128]u8 = undefined;
+        const base = if (signal) |sig| blk: {
+            if (sig != 0) {
+                var sig_buf: [32]u8 = undefined;
+                const name = signal_label(&sig_buf, sig);
+                break :blk std.mem.print(&base_buf, "The agent was stopped by {s}", .{name}) catch
+                    "The agent exited";
+            }
+            break :blk "The agent exited";
+        } else if (code) |c| blk: {
+            if (c != 0) {
+                break :blk std.mem.print(&base_buf, "The agent exited with code {d}", .{c}) catch
+                    "The agent exited";
+            }
+            break :blk "The agent exited";
+        } else "The agent exited";
+        const trimmed = std.mem.trim(u8, detail, " \t\r\n");
+        if (trimmed.len == 0) {
+            return std.mem.print(buffer, "{s}", .{base}) catch buffer[0..0];
+        }
+        return std.mem.print(buffer, "{s}: {s}", .{ base, trimmed }) catch buffer[0..0];
+    }
+
     fn trim_views(app: *App) void {
         if (app.views.items.len < SESSIONS_MAX) return;
         var oldest = app.views.pop().?;
@@ -839,6 +1383,10 @@ pub const App = struct {
             if (at == null) try app.views.ensureUnusedCapacity(app.gpa, 1);
             if (app.current() != null) {
                 if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
+                app.views.items[0].panel_seen = true;
+                app.views.items[0].panel_hidden = app.panels.hidden.get(.right);
+                app.views.items[0].viewed_ms = app.next_view_ms(app.toasts.live_ms orelse 0);
+                app.views.items[0].mode_highlight = app.status.mode_highlight_state;
             } else if (app.new_draft_key.len != 0 and kind == .existing) {
                 try app.composer.leave(app.gpa, app.new_draft_key);
             }
@@ -847,6 +1395,9 @@ pub const App = struct {
             else
                 .{ .session = .of(id) };
             view.visited = true;
+            view.released = false;
+            view.viewed_ms = app.next_view_ms(app.toasts.live_ms orelse 0);
+            if (view.panel_seen) app.panels.hidden.set(.right, view.panel_hidden);
             app.trim_views();
             app.views.insertAssumeCapacity(0, view);
             app.order_pending = view.order.items.len != 0;
@@ -864,6 +1415,9 @@ pub const App = struct {
         app.current_len = @intCast(id.len);
         if (app.find_session(id)) |index| app.selected = index;
         app.reset_panels();
+        if (app.views.items.len > 0) {
+            app.status.mode_highlight_state = app.views.items[0].mode_highlight;
+        }
     }
 
     /// Leaves the open session for the project's start view (lesson 134): the session keeps
@@ -916,6 +1470,12 @@ pub const App = struct {
         app.crumb_title_len = 0;
         app.workers = .{};
         app.crumb_menu = .{};
+        app.continuation.clear();
+        app.agent_exited = false;
+        app.session_up = false;
+        app.prompt_wait = false;
+        app.clear_wait = false;
+        app.auto_skills_checked = false;
     }
 
     /// The panels of a session start again at every session change.
@@ -941,6 +1501,7 @@ pub const App = struct {
         if (!std.mem.eql(u8, id, snapshot.session.id)) return error.WrongSession;
         // An edited queue row is kept for the old session before the new timeline loads.
         try app.switch_session(id, session_kind);
+        app.session_up = true;
         try app.timeline.load(scratch, snapshot.*);
         app.crumb_title_len = 0;
         app.keep_crumb_title(snapshot.session.title);
@@ -1237,6 +1798,25 @@ pub const App = struct {
         return app.timeline.busy();
     }
 
+    /// True when the listed session at `index` is actively running a turn.
+    pub fn turn_runs(app: *const App, index: u32) bool {
+        if (index >= app.session_count()) return false;
+        if (app.is_current(index)) return !app.agent_exited and app.turn_running();
+        return app.session_status(index) == .running;
+    }
+
+    /// Interrupts a turn in the current or another open session.
+    pub fn stop_turn(app: *App, index: u32, now_ms: u64) void {
+        if (index >= app.session_count()) return;
+        if (app.is_current(index)) {
+            if (app.agent_exited) return;
+            app.stopping_ms = @max(now_ms, 1);
+            app.ask(.interrupt);
+            return;
+        }
+        app.ask(.{ .stop_turn = index });
+    }
+
     /// The sidebar shows in a frame of `frame_metrics`.
     pub fn sidebar_visible(app: *const App, frame_metrics: *const Metrics) bool {
         var panels = app.panels;
@@ -1338,6 +1918,17 @@ pub const App = struct {
                 app.palette.close();
                 ctx.focus = .none;
             } else {
+                for (ctx.frame_events()) |*event| {
+                    if (event.handled or event.data != .key) continue;
+                    const key = event.data.key;
+                    if (key.action == .press and key.code == .codepoint and
+                        key.codepoint == 'w' and key.mods.is_command())
+                    {
+                        ctx.handle(event, @src());
+                        _ = app.close_key(ctx);
+                        return;
+                    }
+                }
                 app.show_theme(ctx);
                 // In the window Settings replaces the center column: the sidebar stays, and a
                 // click on a session row leaves Settings for that session.
@@ -1421,6 +2012,10 @@ pub const App = struct {
         // prompt keeps them.
         const grammars_shown = card_row == null and app.grammars.visible() and
             !app.grammars.notice();
+        var project_entries_buf: [crumb_menu_file.PROJECT_ENTRIES_MAX]crumb_menu_file.ProjectEntry =
+            undefined;
+        const project_entries = app.project_menu_entries(&project_entries_buf);
+        const parent_info = app.lineage_parent();
         var owner_choice: ?crumb_menu_file.Choice = null;
         if (app.crumb_menu.anchor != .none) {
             const modal_waits = !worker_view and app.popup_style == .modal and
@@ -1437,7 +2032,12 @@ pub const App = struct {
                     }
                 }
             } else {
-                owner_choice = app.crumb_menu.input(ctx, app.worker_count());
+                owner_choice = app.crumb_menu.input(
+                    ctx,
+                    app.worker_count(),
+                    parent_info,
+                    project_entries,
+                );
             }
         }
         const field_available = !worker_view and !app.panel_maxed and card_row == null and
@@ -1601,7 +2201,7 @@ pub const App = struct {
         switch (try title_strip.draw(
             ctx,
             sizes,
-            app.crumbs(),
+            app.crumbs(project_entries),
             &app.panels,
             &app.workers,
             &app.crumb_menu,
@@ -1612,6 +2212,29 @@ pub const App = struct {
                 ctx.refresh(@src());
             },
             .select => |choice| owner_choice = choice,
+            .session_menu => |btn_id| {
+                if (app.diff.launcher == .session and app.launcher_button == btn_id) {
+                    app.diff.launcher = .closed;
+                    app.header_session_menu_id = .none;
+                } else {
+                    app.diff.launcher = .session;
+                    app.launcher_button = btn_id;
+                    app.header_session_menu_id = btn_id;
+                }
+                ctx.refresh(@src());
+            },
+        }
+        if (app.diff.launcher == .session and app.header_session_menu_id != .none and
+            app.launcher_button == app.header_session_menu_id)
+        {
+            if (app.current()) |cur_id| {
+                if (app.find_session(cur_id)) |cur_idx| {
+                    const origin: ?ymui.metrics.Point = if (ctx.box_of(
+                        app.header_session_menu_id,
+                    )) |b| .{ .x = b.x, .y = b.y + b.height + 2 } else null;
+                    try sidebar.draw_session_menu_card(app, ctx, cur_idx, origin);
+                }
+            }
         }
         try frame_layout.cards_begin(ctx, @src());
         if (cards.sidebar > 0) {
@@ -1826,7 +2449,7 @@ pub const App = struct {
             .closed => app.skills.close(),
             .subscription => app.open_subscription_settings(ctx),
             .none => {},
-            .opened, .trust, .compact => unreachable,
+            .opened, .trust, .compact, .compress, .held_continue => unreachable,
         }
     }
 
@@ -2282,8 +2905,17 @@ pub const App = struct {
         const caret_menu = above and popup == .menu and app.popup_style == .modal and
             ctx.metrics.unit == .pixel;
         if (pixels) try app.host_status.draw(ctx);
+        if (pixels and app.current() != null and app.continuation.active()) {
+            const can_run = app.continuation.ready(app.agent_exited, app.switching);
+            if (try app.continuation.draw(ctx, width, can_run)) |op| {
+                app.ask(.{ .continue_command = op });
+            }
+        }
         if (above and !caret_menu and !model_popup) try app.draw_popup(ctx, popup, card_row);
         // No chat before a session (lesson 128): the start view takes the composer's place.
+        if (app.status.update_mode_highlight(ctx.now_ms)) |wake_ms| {
+            ctx.wake_at(wake_ms, @src());
+        }
         if (pixels and app.current() == null) {
             const picked = try start_view.draw(ctx, app, width);
             if (model_popup) try app.draw_popup(ctx, popup, card_row);
@@ -2395,6 +3027,9 @@ pub const App = struct {
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         }
         defer if (pixels) ymui.row_end(ctx);
+        app.status.compact_blocked = app.command_running() or
+            app.timeline.running_compactions > 0 or app.switching;
+        app.status.held_suppressed = app.agent_exited or app.switching;
         const action = try app.status.draw_format(
             ctx,
             app.turn_running(),
@@ -2412,7 +3047,20 @@ pub const App = struct {
             .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
             .subscription => unreachable,
-            .compact => app.compact_now(),
+            .compact => _ = app.compact_now(ctx.now_ms),
+            .compress => {
+                app.toasts.push(
+                    .info,
+                    "The context is compressed on the next request",
+                    ctx.now_ms +| toasts_file.ERROR_MS,
+                );
+                app.ask(.compress);
+            },
+            .held_continue => {
+                app.status.held_count = 0;
+                app.ask(.held_continue);
+                ctx.refresh(@src());
+            },
             .trust => {
                 // Hidden until the agent reports the trust again: one click, one command.
                 app.status.untrusted = false;
@@ -2807,17 +3455,23 @@ pub const App = struct {
             .copy_session_path => if (app.session_path_len > 0) {
                 try ctx.copy(app.session_path[0..app.session_path_len]);
             },
-            .compact => app.compact_now(),
+            .compact => _ = app.compact_now(ctx.now_ms),
             // The navigation opens its own levels; the top rows are the menu's.
             .settings, .themes, .open, .builtin, .insert, .grammars, .models => {},
         }
     }
 
     /// The palette's Compact and the context popover's: one compaction, after the turn.
-    fn compact_now(app: *App) void {
-        if (app.turn_running() or app.command_running()) {
-            app.composer.set_notice(.info, "Wait for the current turn to finish", .{});
-        } else if (app.current() != null) app.ask(.compact);
+    pub fn compact_now(app: *App, now_ms: u64) bool {
+        if (app.turn_running() or app.command_running() or
+            app.timeline.running_compactions > 0 or app.switching)
+        {
+            app.toasts.push_error("Wait until the run has finished", now_ms);
+            return false;
+        }
+        if (app.current() == null) return false;
+        app.ask(.compact);
+        return true;
     }
 
     /// A turn card's Open diff or file row: the Diff panel shows the recorded edits of that
@@ -3226,6 +3880,16 @@ pub const App = struct {
         switch (choice) {
             .main => app.activate_worker_tab(null),
             .worker => |index| app.open_worker(index),
+            .session => |index| {
+                if (index < app.session_count() and !app.is_current(index)) {
+                    app.ask(.{ .open = index });
+                    app.focus = .composer;
+                }
+            },
+            .new_session => {
+                app.ask(.create);
+                app.focus = .composer;
+            },
         }
     }
 
@@ -3251,6 +3915,14 @@ pub const App = struct {
                 ctx.handle(event, @src());
                 app.open_settings_window(ctx);
                 return;
+            }
+            if (key.action == .press and key.code == .codepoint and
+                key.codepoint == 'w' and key.mods.is_command())
+            {
+                if (app.close_key(ctx)) {
+                    ctx.handle(event, @src());
+                    return;
+                }
             }
             if (key.action == .press and key.code == .codepoint) {
                 var mods = key.mods;
@@ -3362,6 +4034,18 @@ pub const App = struct {
         }
     }
 };
+
+fn signal_label(buffer: []u8, sig: i64) []const u8 {
+    return switch (sig) {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        15 => "SIGTERM",
+        else => std.mem.print(buffer, "signal {d}", .{sig}) catch "signal",
+    };
+}
 
 /// Tab goes from the sidebar to the timeline, to the composer, and back to the sidebar when it
 /// shows.
