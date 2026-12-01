@@ -32,6 +32,8 @@ const frame_layout = @import("frame_layout.zig");
 const crumb_menu_file = @import("crumb_menu.zig");
 const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
+const plan_view_file = @import("plan_view.zig");
+const plan_popup_file = @import("plan_popup.zig");
 const toasts_file = @import("toasts.zig");
 const EndSession = @import("EndSession.zig");
 const worker_tabs = @import("worker_tabs.zig");
@@ -133,6 +135,8 @@ pub const Intent = union(enum) {
     end_request: u32,
     /// The End session dialog's choice (`end_taken`): `session/close` with force.
     end_session,
+    /// Fetch project plans from the host: `plan/read`.
+    read_plan,
 };
 
 /// What a key does in the app.
@@ -285,6 +289,8 @@ pub const App = struct {
     /// Whether paths name files of the session's project (`x-ymir/fs/exists`).
     paths: @import("PathCache.zig") = .{},
     pulls: @import("PullRequests.zig") = .{},
+    plan: plan_view_file.PlanView = .{},
+    plan_popup: plan_popup_file.PopupState = .{},
     toasts: toasts_file.Toasts = .{},
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
@@ -321,6 +327,8 @@ pub const App = struct {
         app.paths.deinit(app.gpa);
         app.files.deinit(app.gpa);
         app.pulls.deinit();
+        app.plan.deinit(app.gpa);
+        app.plan_popup.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
         app.worker_profiles.deinit();
         app.terminals.deinit(app.gpa);
@@ -1064,10 +1072,119 @@ pub const App = struct {
             return .load_diff;
         }
         if (app.active_worker_tab() != null) switch (intent) {
-            .none, .open, .create, .worker_read, .list_paths, .read_path => {},
+            .none, .open, .create, .worker_read, .list_paths, .read_path, .read_plan => {},
             else => return .none,
         };
         return intent;
+    }
+
+    /// Apply a plan poll outcome: append `/plan` chat rows, clear composer if unchanged,
+    /// or show a missing/no-open plan notice.
+    pub fn apply_plan_outcome(
+        app: *App,
+        outcome: plan_view_file.PollOutcome,
+    ) plan_view_file.ChatError!void {
+        const now = app.toasts.live_ms orelse 0;
+        if (outcome.chat_plan) |id| {
+            if (app.plan.cached(id)) |plan| {
+                const row = try plan_view_file.chat_append(
+                    &app.plan,
+                    app.gpa,
+                    &app.timeline,
+                    plan,
+                );
+                app.view.set_open(row, true);
+                app.view.follow_requested = true;
+                if (std.hash.Wyhash.hash(0, app.composer.text()) == outcome.chat_composer_hash) {
+                    app.composer.sent(false);
+                }
+            }
+        } else if (outcome.chat_missing) |missing| {
+            var buf: [64]u8 = undefined;
+            const msg = std.mem.print(&buf, "No plan P{d}", .{missing}) catch unreachable;
+            app.toasts.push(.info, msg, now +| toasts_file.ERROR_MS);
+        } else if (outcome.chat_no_open) {
+            app.toasts.push(.info, plan_view_file.TEXT_NO_OPEN, now +| toasts_file.ERROR_MS);
+        }
+    }
+
+    /// Perform a pending plan Markdown export and emit the result toast.
+    pub fn perform_plan_export(
+        app: *App,
+        io: std.Io,
+        home_dir: ?[]const u8,
+        fallback_dir: []const u8,
+        headless: bool,
+    ) bool {
+        const plan_id = app.plan.take_export() orelse return false;
+        const plan = app.plan.cached(plan_id) orelse return false;
+        const now = app.toasts.live_ms orelse 0;
+        const saved = plan_view_file.export_markdown(
+            app.gpa,
+            io,
+            plan,
+            home_dir,
+            fallback_dir,
+            headless,
+        ) catch null;
+        if (saved) |path| {
+            defer app.gpa.free(path);
+            var buf: [toasts_file.PATH_BYTES_MAX]u8 = undefined;
+            const msg = std.mem.print(&buf, "{s}{s}", .{
+                plan_view_file.TEXT_EXPORTED_PREFIX, path,
+            }) catch path;
+            app.toasts.push(.success, msg, now +| toasts_file.ERROR_MS);
+        } else {
+            app.toasts.push(.failure, plan_view_file.TEXT_EXPORT_FAILED, now +|
+                toasts_file.ERROR_MS);
+        }
+        return true;
+    }
+
+    /// Snapshot facts of the active worker tab for the worker plan popup.
+    pub fn active_worker_facts(
+        app: *const App,
+        assigned_buf: *[plan_popup_file.PLAN_IDS_MAX]i64,
+    ) ?plan_popup_file.WorkerFacts {
+        const tab = app.active_worker_tab() orelse return null;
+        const idx = app.workers.index_at(tab);
+        const id = app.workers.session_id(idx);
+        const ident = &app.workers.identities[idx];
+        const assigned = app.plan.assigned_plans_for(id, assigned_buf);
+        return .{
+            .id = id,
+            .name = if (ident.name_len) |l| ident.name[0..l] else "",
+            .display_title = ident.display[0..ident.display_len],
+            .display_description = ident.description[0..ident.description_len],
+            .status = app.workers.status(idx),
+            .own_plan = app.workers.own_plans[idx],
+            .plan = app.workers.plans[idx],
+            .plan_step = app.workers.plan_steps[idx],
+            .plan_pick = app.workers.plan_picks[idx],
+            .plan_popup = app.workers.plan_popups[idx],
+            .plans_ready = app.plan.plans_ready,
+            .assigned_plans = assigned,
+        };
+    }
+
+    fn plan_scale(frame_metrics: *const Metrics) f32 {
+        return if (frame_metrics.unit == .pixel) @max(0.5, frame_metrics.line / 20.0) else 1.0;
+    }
+
+    fn ask_submit(app: *App, ctx: *Context, mode: wire.TurnMode) Error!void {
+        if (try plan_view_file.local_action(
+            &app.plan,
+            app.gpa,
+            app.project_root(),
+            app.current(),
+            app.composer.editing != .none,
+            app.composer.text(),
+        )) {
+            app.ask(.read_plan);
+            ctx.refresh(@src());
+            return;
+        }
+        app.ask(.{ .submit = mode });
     }
 
     /// The open session runs a turn or compacts its context.
@@ -1150,6 +1267,32 @@ pub const App = struct {
         app.files.dismiss_menu(ctx);
         if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
         const worker_view = app.active_worker_tab() != null;
+        {
+            var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
+            const maybe_facts = app.active_worker_facts(&assigned_buf);
+            const facts_ptr: ?*const plan_popup_file.WorkerFacts = if (maybe_facts) |*f|
+                f
+            else
+                null;
+            const font_gen: u64 = @intCast(@max(0, app.ui_font));
+            try plan_popup_file.plan_popup_prepare(
+                app.gpa,
+                &app.plan_popup,
+                &app.plan,
+                ctx,
+                facts_ptr,
+                app.settings_window.shown,
+                app.panel_maxed,
+                plan_scale(frame_metrics),
+                font_gen,
+                plan_popup_file.LineHeights.from_context(ctx),
+            );
+            if (!worker_view and app.plan_popup.layout.valid) {
+                plan_popup_file.plan_popup_layout_destroy(app.gpa, &app.plan_popup.layout);
+                app.plan_popup.scrolled = .{};
+                app.plan_popup.scroll_offset = 0;
+            }
+        }
         const edit = &app.composer.undo;
         const typing = edit.kind != .none and ctx.now_ms -| edit.kind_ms <=
             ymui.text_input.Undo.GROUP_MS;
@@ -1528,6 +1671,7 @@ pub const App = struct {
                     }
                     break :files strip;
                 },
+                .plan => try app.draw_plan(ctx, cards.right),
                 .pulls => try app.draw_pulls(ctx, cards.right),
             };
             if (pane_action != .none) ctx.refresh(@src());
@@ -1777,6 +1921,54 @@ pub const App = struct {
             );
         }
         if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
+        try app.draw_worker_plan_popup(ctx, tab);
+    }
+
+    fn draw_worker_plan_popup(app: *App, ctx: *Context, tab: u32) Error!void {
+        const idx = app.workers.index_at(tab);
+        var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
+        const facts = app.active_worker_facts(&assigned_buf) orelse return;
+        const keep: ymui.metrics.Rect = if (ctx.find_tag("worker_planner")) |id|
+            ctx.box_of(id) orelse .{}
+        else
+            .{};
+        const tl: ymui.metrics.Rect = if (ctx.find_tag("center_card")) |id|
+            ctx.box_of(id) orelse .{
+                .width = ctx.metrics.size.width,
+                .height = ctx.metrics.size.height,
+            }
+        else
+            .{ .width = ctx.metrics.size.width, .height = ctx.metrics.size.height };
+        const font_gen: u64 = @intCast(@max(0, app.ui_font));
+        if (plan_popup_file.plan_anchor_publish(
+            &app.plan_popup,
+            &facts,
+            keep,
+            tl,
+            plan_scale(&ctx.metrics),
+            font_gen,
+        )) ctx.redo_frame(@src());
+        const outcome = try plan_popup_file.worker_plan_popup(
+            app.gpa,
+            &app.plan_popup,
+            ctx,
+            keep,
+            &facts,
+            true,
+        );
+        if (outcome.closed) {
+            app.workers.plan_popups[idx] = false;
+            ctx.refresh(@src());
+        }
+        if (outcome.new_pick) |pick| {
+            app.workers.plan_picks[idx] = pick;
+            ctx.refresh(@src());
+        }
+        if (outcome.invalidate_plans) {
+            try app.plan.request_read(app.gpa, app.project_root(), true);
+            app.ask(.read_plan);
+        }
+        if (outcome.redo_frame) ctx.redo_frame(@src());
     }
 
     fn draw_worker_bar(app: *App, ctx: *Context, tab: u32, width: f32) Error!void {
@@ -1799,8 +1991,24 @@ pub const App = struct {
         const title = app.worker_tab_label(tab);
         const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
         const reserve = @min(ctx.text_size(.ui, back).width + 2 * inset, width * 0.24);
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = reserve } });
-        ymui.box_end(ctx);
+        const idx = app.workers.index_at(tab);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .{ .fixed = reserve },
+            .align_x = .start,
+            .align_y = .center,
+        });
+        if (try ymui.button(ctx, @src(), plan_view_file.TEXT_TITLE, .{
+            .tag = "worker_planner",
+            .on = app.workers.plan_popups[idx],
+        })) {
+            app.workers.plan_popups[idx] = !app.workers.plan_popups[idx];
+            if (app.workers.plan_popups[idx]) {
+                try app.plan.request_read(app.gpa, app.project_root(), true);
+                app.ask(.read_plan);
+            }
+            ctx.refresh(@src());
+        }
+        ymui.row_end(ctx);
         const owner = try ymui.row_begin(ctx, @src(), .{
             .key = .{ .number = app.workers.view_keys[app.workers.index_at(tab)] },
             .tag = "worker_bar_title",
@@ -2077,8 +2285,8 @@ pub const App = struct {
                 }
             },
             .pick_files => app.composer.pick_files = true,
-            .send => app.ask(.{ .submit = .queue }),
-            .steer => app.ask(.{ .submit = .steer }),
+            .send => try app.ask_submit(ctx, .queue),
+            .steer => try app.ask_submit(ctx, .steer),
             .stop => if (!stopping) {
                 // One abort per Stop: Stop is off until the run ends or the wait passes.
                 app.stopping_ms = @max(ctx.now_ms, 1);
@@ -2087,7 +2295,7 @@ pub const App = struct {
             },
         }
         if (typed.focused) app.focus = .composer;
-        if (typed.submitted) |mode| app.ask(.{ .submit = mode });
+        if (typed.submitted) |mode| try app.ask_submit(ctx, mode);
         if (app.composer.editing == .none) {
             try app.follow_menu(ctx);
             try app.follow_mention(ctx);
@@ -2253,7 +2461,7 @@ pub const App = struct {
     fn menu_choice(app: *App, ctx: *Context, choice: slash_menu_file.Choice) Error!void {
         ctx.refresh(@src());
         const action = switch (choice) {
-            .submit => return app.ask(.{ .submit = .queue }),
+            .submit => return try app.ask_submit(ctx, .queue),
             .row => |action| action,
         };
         switch (action) {
@@ -2459,7 +2667,7 @@ pub const App = struct {
     fn mention_choice(app: *App, ctx: *Context, choice: mention_file.Choice) Error!void {
         ctx.refresh(@src());
         switch (choice) {
-            .submit => app.ask(.{ .submit = .queue }),
+            .submit => try app.ask_submit(ctx, .queue),
             .edit => |edit| try app.composer.apply(app.gpa, edit, ctx.now_ms),
         }
     }
@@ -2617,6 +2825,11 @@ pub const App = struct {
                             .terminal => app.show_terminal(ctx, .new),
                             .diff => app.diff.surface = .diff,
                             .files => app.show_files(),
+                            .plan => {
+                                app.diff.surface = .plan;
+                                app.composer.image_preview.shown = false;
+                                app.ask(.read_plan);
+                            },
                             .pulls => {
                                 app.diff.surface = .pulls;
                                 app.diff.pull_tab = null;
@@ -2650,7 +2863,7 @@ pub const App = struct {
         const terminal = ctx.metrics.unit == .pixel and app.terminals.available;
         const last: diff_view.LauncherChoice = if (terminal)
             .terminal
-        else if (ctx.metrics.unit == .pixel) .pulls else .files;
+        else if (ctx.metrics.unit == .pixel) .pulls else .plan;
         const count = @as(u8, @backingInt(last)) + 1;
         const choice = app.diff.launcher_choice;
         switch (key.code) {
@@ -2658,6 +2871,7 @@ pub const App = struct {
             .codepoint => return switch (key.codepoint) {
                 'd', 'D' => .diff,
                 'f', 'F' => .files,
+                'p', 'P' => .plan,
                 'l', 'L' => if (ctx.metrics.unit == .pixel) .pulls else null,
                 't', 'T' => if (terminal) .terminal else null,
                 else => null,
@@ -2745,6 +2959,49 @@ pub const App = struct {
         try frame_layout.body_begin(ctx, @src());
         defer ymui.column_end(ctx);
         try app.terminals.draw(ctx, app.focus == .diff_view and !app.modal_shown);
+        return strip;
+    }
+
+    fn draw_plan(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "diff_view",
+            .width = .grow,
+            .height = .grow,
+        });
+        defer ymui.column_end(ctx);
+        const strip = try diff_view.panel_strip(
+            &app.diff,
+            ctx,
+            .of(&ctx.metrics),
+            app.panel_maxed,
+            null,
+            &app.terminals,
+        );
+        if (app.diff.surface != .plan) return strip;
+        const act = try plan_view_file.draw(
+            &app.plan,
+            app.gpa,
+            ctx,
+            app.project_root(),
+            width,
+        );
+        switch (act) {
+            .none => {},
+            .copied => {
+                app.toasts.push(
+                    .info,
+                    plan_view_file.TEXT_COPIED,
+                    ctx.now_ms +| toasts_file.ERROR_MS,
+                );
+                ctx.refresh(@src());
+            },
+            .export_requested => ctx.refresh(@src()),
+            .selected_other => {
+                app.ask(.read_plan);
+                ctx.refresh(@src());
+            },
+        }
+        if (app.plan.read_pending) app.ask(.read_plan);
         return strip;
     }
 

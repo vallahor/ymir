@@ -391,3 +391,37 @@ fn expect_answered(timeline: *const timeline_module.Timeline) !void {
     try testing.expectEqual(1, users);
     try testing.expectEqual(1, agents);
 }
+
+// no reference test: git grep plan/read a0301b53d -- src (host RPC added in Zig server)
+test "plan/read wire params and result encode and decode enum states" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw =
+        \\{"plans":[{"id":5,"title":"Rollout","state":"open","steps":[
+        \\{"step":1,"title":"Build","state":"done","worker":"yw_1"},
+        \\{"step":2,"title":"Verify","state":"blocked"}]}]}
+    ;
+    const parsed = try std.json.parseFromSlice(wire.PlanReadResult, arena, raw, .{
+        .ignore_unknown_fields = true,
+    });
+    try testing.expectEqual(@as(usize, 1), parsed.value.plans.len);
+    const p = parsed.value.plans[0];
+    try testing.expectEqual(@as(i64, 5), p.id);
+    try testing.expectEqualStrings("Rollout", p.title);
+    try testing.expectEqual(wire.PlanState.open, p.state);
+    try testing.expectEqual(@as(usize, 2), p.steps.len);
+    try testing.expectEqual(wire.PlanStepState.done, p.steps[0].state);
+    try testing.expectEqualStrings("yw_1", p.steps[0].worker.?);
+    try testing.expectEqual(wire.PlanStepState.blocked, p.steps[1].state);
+    try testing.expectEqual(@as(?[]const u8, null), p.steps[1].worker);
+
+    const params: wire.Params(.@"plan/read") = .{ .root = "/project", .plan = 5 };
+    const encoded = try std.json.Stringify.valueAlloc(arena, params, .{
+        .emit_null_optional_fields = false,
+    });
+    try testing.expectEqualStrings("{\"root\":\"/project\",\"plan\":5}", encoded);
+    try testing.expectEqualStrings("plan/read", @tagName(wire.Method.@"plan/read"));
+    try testing.expect(wire.Result(.@"plan/read") == wire.PlanReadResult);
+}

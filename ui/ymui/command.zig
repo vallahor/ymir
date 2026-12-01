@@ -245,6 +245,7 @@ pub const Icon = enum(u8) {
     hammer,
     git_branch,
     container,
+    download,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -335,6 +336,7 @@ pub const Icon = enum(u8) {
             .hammer => "⚒",
             .git_branch => "⑂",
             .container => "▣",
+            .download => "↓",
             .none => "",
             .close => "×",
             .menu => "≡",

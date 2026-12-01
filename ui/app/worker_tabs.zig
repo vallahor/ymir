@@ -301,6 +301,11 @@ pub const Tabs = struct {
     identities: [WORKERS_MAX]Identity = undefined,
     plan_labels: [WORKERS_MAX][PLAN_LABEL_BYTES_MAX]u8 = undefined,
     plan_lengths: [WORKERS_MAX]u8 = undefined,
+    plans: [WORKERS_MAX]i64 = @splat(0),
+    plan_steps: [WORKERS_MAX]i64 = @splat(0),
+    own_plans: [WORKERS_MAX]i64 = @splat(0),
+    plan_picks: [WORKERS_MAX]i64 = @splat(0),
+    plan_popups: [WORKERS_MAX]bool = @splat(false),
     count: u16 = 0,
     opened: [WORKERS_MAX]Worker = undefined,
     kinds: [WORKERS_MAX]Kind = undefined,
@@ -377,6 +382,11 @@ pub const Tabs = struct {
             self.view_keys[i] = std.hash.Wyhash.hash(0, data.session);
             self.identities[i] = .{};
             self.cleanup_at[i] = null;
+            self.plans[i] = 0;
+            self.plan_steps[i] = 0;
+            self.own_plans[i] = 0;
+            self.plan_picks[i] = 0;
+            self.plan_popups[i] = false;
             self.states[i] = next;
             self.count += 1;
             break :add @as(Worker, @fromBackingInt(i));
@@ -386,6 +396,8 @@ pub const Tabs = struct {
         self.states[i] = next;
         const plan = data.plan orelse 0;
         const step = data.step orelse 0;
+        self.plans[i] = plan;
+        self.plan_steps[i] = step;
         const label = if (plan > 0 and step > 0)
             std.mem.print(&self.plan_labels[i], "P{d} step {d}", .{ plan, step }) catch unreachable
         else
@@ -408,6 +420,9 @@ pub const Tabs = struct {
                 const i = @backingInt(next.find(entry.session).?);
                 const previous = @backingInt(old);
                 next.identities[i] = self.identities[previous];
+                next.own_plans[i] = self.own_plans[previous];
+                next.plan_picks[i] = self.plan_picks[previous];
+                next.plan_popups[i] = self.plan_popups[previous];
                 if (next.states[i] == self.states[previous]) {
                     next.cleanup_at[i] = self.cleanup_at[previous];
                 }

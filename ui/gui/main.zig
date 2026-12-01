@@ -885,10 +885,11 @@ fn app_loop(
             if (app.storage_page.take_show()) |item| {
                 if (loop.state_root) |root| reveal_storage(renderer.io, arena, root, item);
             }
+            const plan_exported = app.perform_plan_export(renderer.io, home, folder, false);
             const storage_changed = Persistence.refresh_storage(renderer.io, app, loop.state_dir);
             const skill_added = @import("skill_install.zig").perform(app, renderer.io, home);
             pending = if (app.intent != .none or export_request != null or
-                image_opened or storage_changed or skill_added)
+                plan_exported or image_opened or storage_changed or skill_added)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;
