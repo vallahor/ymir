@@ -231,10 +231,11 @@ pub const Field = enum {
 
     pub fn description(field: Field) []const u8 {
         return switch (field) {
+            // src/i18n/i18n.odin:2062 and :2079
             .model => "What a new session starts on. Last used: the model you picked last, " ++
-                "in any session.",
+                "in any session",
             .fallback => "What a session runs when its model is not available here (its " ++
-                "provider is not signed in, or the model is gone).",
+                "provider is not signed in, or the model is gone)",
             .thinking => "The thinking level of requests.",
             .effort_escalate => "After a structured failure, send the next request one " ++
                 "effort level up: on where the prompt cache keeps, force always, off never.",
@@ -252,8 +253,10 @@ pub const Field = enum {
                 "runs every bash command without the approval card, Read-only only commands " ++
                 "that only read, Ask shows the card as before. The hard locks still block; " ++
                 "without a sandbox every command asks",
-            .tools_mode => "The tools the provider gets: all sends every tool and codemode, " ++
-                "codemode sends codemode alone.",
+            // src/i18n/i18n.odin:2082
+            .tools_mode => "What the model gets: every tool and codemode, or codemode alone " ++
+                "(every tool stays callable in its scripts). A change applies from the next " ++
+                "request; the model's prompt cache is written again once",
             // src/i18n/i18n.odin:1962 (set_driver_note)
             .driver => "ymir: ymir's own agent with the keys of Settings → Providers. Claude " ++
                 "Code: claude -p with your own Claude login (a subscription stays inside " ++

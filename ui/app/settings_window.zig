@@ -54,11 +54,15 @@ const REVEAL_FRAMES = 3;
 pub const SET_FLASH_MS: u64 = 1600;
 const FLASH_BYTES_MAX = 128;
 const EMPTY_PAGE = "No settings on this page yet: the server has no keys for it.";
+// src/i18n/i18n.odin:2051 and :2073-2077
+const MODELS_NO_LIST = "The lists are the models of the session on screen: " ++
+    "open a session to fill them.";
+/// The title of the project's model row when no project folder is known.
 const PROJECT_MODEL_TITLE = "Model for this project";
-const PROJECT_MODEL_NOTE = "This project's new sessions start on it, over the default model.";
+const PROJECT_MODEL_NOTE = "This project's new sessions start on it, over the default model";
 const REOPEN_TITLE = "Reopen a session on its own model";
 const REOPEN_NOTE = "On: a session goes on with the model picked in it. Off: every session " ++
-    "opens on the default model. Not available yet: the server has no key for it.";
+    "opens on the default model";
 /// The keys of the Models rows that have no schema entry of their own, after the row keys.
 const PROJECT_MODEL_KEY = 0x100;
 const REOPEN_KEY = 0x101;
@@ -141,8 +145,6 @@ pub const Window = struct {
     general_thinking_buf: [thinking_levels.LEVEL_BYTES_MAX]u8 = undefined,
     general_thinking_len: u8 = 0,
     thinking_project: thinking_levels.ProjectThinkingView = .{},
-    /// Local reopen-on-default setting until the server exposes a reopen key.
-    reopen_default: bool = false,
     /// Optional YMIR_TOOLS override value ("all" or "codemode") shown on the Tools row.
     tools_env: ?model_tools.Mode = null,
 
@@ -224,12 +226,10 @@ pub const Window = struct {
     pub fn reset(window: *Window) void {
         window.search_undo.clear();
         const saved_prices = window.prices;
-        const saved_reopen = window.reopen_default;
         const saved_tools_env = window.tools_env;
         window.* = .{
             .search_undo = window.search_undo,
             .prices = saved_prices,
-            .reopen_default = saved_reopen,
             .tools_env = saved_tools_env,
         };
     }
@@ -1179,8 +1179,7 @@ pub const Window = struct {
         if (!main_session) {
             const note = switch (page) {
                 // src/i18n/i18n.odin:2050
-                .models => "The lists are the models of the session on screen: " ++
-                    "open a session to fill them.",
+                .models => MODELS_NO_LIST,
                 .chat, .keyboard, .voice => EMPTY_PAGE,
                 else => "Open a main session to change its settings",
             };
@@ -1226,17 +1225,18 @@ pub const Window = struct {
                 break :blk schema_action orelse sandbox_action;
             },
             .models => blk: {
-                const action = try window.schema_rows_with_dir(
-                    ctx,
-                    palette,
-                    status,
-                    page,
-                    worker_opts.project_root,
-                );
-                if (ctx.metrics.unit == .pixel) {
-                    _ = try window.prices.draw_settings(ctx);
+                // src/gui/app_settings_models.odin:27: no listed model, a warning note first.
+                if (!has_models(palette)) {
+                    try controls.note(ctx, @src(), MODELS_NO_LIST, .{
+                        .tag = "models_no_list",
+                        .color = .warning,
+                    });
                 }
-                break :blk action;
+                break :blk try window.schema_rows_with_dir(ctx, palette, status, page, .{
+                    .project_dir = worker_opts.project_root,
+                    .client = client_settings,
+                    .prices = ctx.metrics.unit == .pixel,
+                });
             },
             else => try window.schema_rows(ctx, palette, status, page),
         };
@@ -1359,7 +1359,7 @@ pub const Window = struct {
         status: *const Status,
         page: Page,
     ) Error!?Action {
-        return window.schema_rows_with_dir(ctx, palette, status, page, "");
+        return window.schema_rows_with_dir(ctx, palette, status, page, .{});
     }
 
     fn schema_rows_with_dir(
@@ -1368,11 +1368,12 @@ pub const Window = struct {
         palette: *Palette,
         status: *const Status,
         page: Page,
-        project_dir: []const u8,
+        models: ModelsPage,
     ) Error!?Action {
         const catalog = &palette.catalog;
         var chosen: ?Action = null;
         var shown = false;
+        var prices_drawn = false;
         for (catalog.items[0..catalog.count], 0..) |item, ordinal| {
             if (item == .page or catalog.page_of(item) != page) continue;
             shown = true;
@@ -1398,11 +1399,16 @@ pub const Window = struct {
                         status,
                         row,
                         anchored,
-                        project_dir,
+                        models,
                     );
                     if (chosen == null) chosen = action;
                     switch (catalog.field_of(row)) {
                         .search => try window.fff.draw(ctx),
+                        // src/gui/app_settings_models.odin:80: the prices after the fallback.
+                        .fallback => if (models.prices) {
+                            _ = try window.prices.draw_settings(ctx);
+                            prices_drawn = true;
+                        },
                         .mode => if (mode_description(&palette.schema.entries[row])) |text| {
                             // src/gui/app_settings.odin:537: the mode's description under it.
                             try controls.note(ctx, @src(), text, .{ .gap_bottom = 16 });
@@ -1416,6 +1422,7 @@ pub const Window = struct {
                 },
             }
         }
+        if (models.prices and !prices_drawn) _ = try window.prices.draw_settings(ctx);
         if (!shown and !(page == .workers and ctx.metrics.unit == .pixel)) {
             // The reference's section of the page, with no rows under it until the server has keys.
             const heading: ?[]const u8 = switch (page) {
@@ -1439,11 +1446,11 @@ pub const Window = struct {
         status: *const Status,
         row: u8,
         anchored: bool,
-        project_dir: []const u8,
+        models: ModelsPage,
     ) Error!?Action {
         const entry = &palette.schema.entries[row];
         const field = palette.catalog.field_of(row);
-        if (field == .model) return window.model_rows(ctx, palette, row, anchored, project_dir);
+        if (field == .model) return window.model_rows(ctx, palette, row, anchored, models);
         const lit = window.anchor_lit(ctx, anchored);
         var desc_buf: [256]u8 = undefined;
         const description = if (field == .tools_mode and window.tools_env != null)
@@ -1590,7 +1597,7 @@ pub const Window = struct {
         if (count == 0) return null;
         _ = try controls.settings_row_begin(ctx, @src(), .{
             .title = "Tools for another model",
-            .description = "Add a row for the model with the other mode.",
+            .description = "Adds a row for the model with the other mode",
         });
         defer controls.settings_row_end(ctx);
         const items = labels[0 .. count + 1];
@@ -1703,6 +1710,16 @@ pub const Window = struct {
         return .{ .chosen = .{ .setting = .{ .setting = known, .value = @intCast(at) } } };
     }
 
+    /// What the Models page adds to its schema rows.
+    const ModelsPage = struct {
+        /// The project folder that names the project's model row.
+        project_dir: []const u8 = "",
+        /// The client's settings that hold the reopen toggle; null: no toggle.
+        client: ?*SettingsPages.ClientSettings = null,
+        /// Draw the prices row after the fallback row.
+        prices: bool = false,
+    };
+
     /// The rows of the `model` key, as the reference's Models page: the default model, the
     /// project's model, and the reopen row.
     /// reference: src/gui/app_settings_models.odin:19 (page_models).
@@ -1712,7 +1729,7 @@ pub const Window = struct {
         palette: *const Palette,
         row: u8,
         anchored: bool,
-        project_dir: []const u8,
+        models: ModelsPage,
     ) Error!?Action {
         const entry = &palette.schema.entries[row];
         const project = entry.layer == .project or entry.layer == .project_shared;
@@ -1735,11 +1752,17 @@ pub const Window = struct {
         if (line.reset) {
             chosen = .{ .chosen = .{ .reset = .{ .entry = row, .scope = .global } } };
         } else chosen = default_pick;
-        _ = project_dir;
+        var title_bytes: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
+        const label = project_label(models.project_dir);
+        // src/gui/app_settings_models.odin:60: "Model for %s" with the project's folder name.
+        const project_title = if (label.len == 0)
+            PROJECT_MODEL_TITLE
+        else
+            std.mem.print(&title_bytes, "Model for {s}", .{label}) catch PROJECT_MODEL_TITLE;
         const own = try controls.settings_row_begin(ctx, @src(), .{
             .key = .{ .number = PROJECT_MODEL_KEY },
             .tag = "settings_row",
-            .title = PROJECT_MODEL_TITLE,
+            .title = project_title,
             .description = PROJECT_MODEL_NOTE,
             .dirty = project,
         });
@@ -1753,42 +1776,32 @@ pub const Window = struct {
         if (own.reset) {
             chosen = .{ .chosen = .{ .reset = .{ .entry = row, .scope = .project } } };
         } else if (project_pick != null) chosen = project_pick;
-        // The server has no key for it: the title and an honest note, no control.
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = REOPEN_KEY },
-            .tag = "settings_row",
-            .title = REOPEN_TITLE,
-            .description = REOPEN_NOTE,
-        });
-        controls.settings_row_end(ctx);
+        if (models.client) |client| try reopen_row(ctx, client);
         return chosen;
     }
 
-    /// Draws the interactive reopen-on-own-model toggle row (reference page_models).
-    pub fn draw_reopen_toggle(window: *Window, ctx: *Context) Error!bool {
+    /// The reopen toggle: on, a session goes on with its own model; a client setting.
+    /// reference: src/gui/app_settings_models.odin:69
+    fn reopen_row(ctx: *Context, client: *SettingsPages.ClientSettings) Error!void {
         const reopen = try controls.settings_row_begin(ctx, @src(), .{
             .key = .{ .number = REOPEN_KEY },
             .tag = "settings_row",
             .title = REOPEN_TITLE,
             .description = REOPEN_NOTE,
-            .dirty = window.reopen_default,
+            .dirty = client.reopen_default,
         });
-        var reopen_own = !window.reopen_default;
+        var reopen_own = !client.reopen_default;
         const flipped = try ymui.toggle(ctx, @src(), "", &reopen_own, .{
             .tag = "model_reopen",
         });
         controls.settings_row_end(ctx);
         if (reopen.reset) {
-            window.reopen_default = false;
+            client.reopen_default = false;
             ctx.refresh(@src());
-            return true;
-        }
-        if (flipped) {
-            window.reopen_default = !reopen_own;
+        } else if (flipped) {
+            client.reopen_default = !reopen_own;
             ctx.refresh(@src());
-            return true;
         }
-        return false;
     }
 
     const ModelOptions = struct {
@@ -1881,6 +1894,13 @@ pub const Window = struct {
         return false;
     }
 };
+
+fn has_models(palette: *const Palette) bool {
+    for (palette.entries.items) |entry| {
+        if (entry.kind == .model) return true;
+    }
+    return false;
+}
 
 fn page_has_schema_rows(palette: *const Palette, page: Page) bool {
     for (palette.catalog.items[0..palette.catalog.count]) |item| {
