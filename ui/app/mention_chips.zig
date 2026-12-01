@@ -660,3 +660,225 @@ test "mention chips: draw_chip renders tooltip and activates on click" {
     const got_lbl = chip_label(tok_str, sp, &lbl_buf);
     try testing.expectEqualStrings("app_tokens.odin · Deferred", got_lbl);
 }
+
+pub const NAV_ENTRIES_MAX: usize = 64;
+pub const HEADING_LOOKING_UP = "Looking up definitions…";
+pub const HEADING_CHOOSE = "Choose definition";
+pub const HEADING_BOUNDED = "Choose definition · bounded or incomplete search";
+pub const ERR_NAV_UNAVAILABLE = "Definition location is unavailable; no file was opened.";
+pub const ERR_NAV_NOT_FOUND =
+    "Definition lookup found no available exact destination. " ++
+    "The source may be missing, changed, unsupported or outside the search bounds.";
+
+pub const NavState = enum(u8) {
+    ready,
+    bounded,
+    incomplete,
+};
+
+pub const NavEntry = struct {
+    name: []const u8,
+    path: []const u8,
+    line: u32,
+};
+
+pub const NavOutcome = union(enum) {
+    none,
+    open_file: NavEntry,
+    show_chooser,
+    not_found,
+    unavailable,
+};
+
+/// Mention definition navigation popup state and keyboard selection.
+/// reference: src/gui/app_mention_nav.odin:9 (Mention_Nav).
+pub const NavChooser = struct {
+    open: bool = false,
+    pending: bool = false,
+    state: NavState = .ready,
+    cursor: u32 = 0,
+    count: u32 = 0,
+    entries: [NAV_ENTRIES_MAX]NavEntry = undefined,
+
+    pub fn begin(nav: *NavChooser) void {
+        nav.open = true;
+        nav.pending = true;
+        nav.state = .ready;
+        nav.cursor = 0;
+        nav.count = 0;
+    }
+
+    pub fn close(nav: *NavChooser) void {
+        nav.open = false;
+        nav.pending = false;
+        nav.cursor = 0;
+        nav.count = 0;
+    }
+
+    pub fn heading(nav: *const NavChooser) []const u8 {
+        if (nav.pending) return HEADING_LOOKING_UP;
+        if (nav.state != .ready) return HEADING_BOUNDED;
+        return HEADING_CHOOSE;
+    }
+
+    pub fn items(nav: *const NavChooser) []const NavEntry {
+        return nav.entries[0..nav.count];
+    }
+
+    /// Resolve a completed lookup into a single jump, a chooser popup, or a visible refusal.
+    /// reference: src/gui/app_mention_nav.odin:41 (mention_nav_pump).
+    pub fn apply_result(
+        nav: *NavChooser,
+        state: NavState,
+        found: []const NavEntry,
+    ) NavOutcome {
+        nav.pending = false;
+        nav.state = state;
+        nav.cursor = 0;
+        if (found.len == 0) {
+            nav.open = false;
+            nav.count = 0;
+            return .not_found;
+        }
+        if (found.len == 1 and state == .ready) {
+            return nav.jump(found[0]);
+        }
+        const kept = @min(found.len, NAV_ENTRIES_MAX);
+        @memcpy(nav.entries[0..kept], found[0..kept]);
+        nav.count = @intCast(kept);
+        nav.open = true;
+        return .show_chooser;
+    }
+
+    /// Validate a chosen destination: never open a line-zero target.
+    /// reference: src/gui/app_mention_nav.odin:33 (mention_nav_jump).
+    pub fn jump(nav: *NavChooser, entry: NavEntry) NavOutcome {
+        if (entry.line == 0 or entry.path.len == 0) return .unavailable;
+        nav.open = false;
+        return .{ .open_file = entry };
+    }
+
+    pub fn move_down(nav: *NavChooser) void {
+        if (nav.count == 0) return;
+        nav.cursor = (nav.cursor + 1) % nav.count;
+    }
+
+    pub fn move_up(nav: *NavChooser) void {
+        if (nav.count == 0) return;
+        nav.cursor = if (nav.cursor == 0) nav.count - 1 else nav.cursor - 1;
+    }
+
+    pub fn move_home(nav: *NavChooser) void {
+        nav.cursor = 0;
+    }
+
+    pub fn move_end(nav: *NavChooser) void {
+        if (nav.count == 0) return;
+        nav.cursor = nav.count - 1;
+    }
+
+    pub fn confirm(nav: *NavChooser) NavOutcome {
+        if (!nav.open or nav.pending or nav.count == 0) return .none;
+        return nav.jump(nav.entries[nav.cursor]);
+    }
+};
+
+/// Draw the mention definition chooser popup (`Choose definition`).
+/// reference: src/gui/app_mention_nav.odin:63 (mention_nav_draw).
+pub fn draw_nav_chooser(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    nav: *NavChooser,
+) Error!NavOutcome {
+    if (!nav.open) return .none;
+    _ = try ymui.column_begin(ctx, src, .{
+        .tag = "mention_nav_pop",
+        .width = .{ .fixed = 440 },
+        .padding = .sm,
+        .gap = .xs,
+        .fill = .surface,
+        .border = .thin,
+        .border_color = .border_focus,
+        .radius = .card,
+    });
+    defer ymui.column_end(ctx);
+    _ = try ymui.label(ctx, @src(), nav.heading(), .{
+        .role = .small,
+        .color = .muted,
+        .wrap = .none,
+    });
+    var chosen: NavOutcome = .none;
+    for (nav.items(), 0..) |entry, i| {
+        const selected = i == nav.cursor;
+        var loc_buf: [256]u8 = undefined;
+        const loc = std.mem.print(&loc_buf, "{s}:{d}", .{ entry.path, entry.line }) catch
+            entry.path;
+        const row_id = try ctx.make_id(@src(), .{ .number = i });
+        const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+        try ymui.element.box_open(ctx, row_id, .{
+            .tag = "mention_nav_row",
+            .direction = .column,
+            .width = .grow,
+            .padding_x = .sm,
+            .padding_y = .xs,
+            .fill = if (selected) .selection else if (hit.hovered) .hover else .none,
+            .radius = .round,
+            .semantic = .button,
+            .accessible_label = entry.name,
+        });
+        _ = try ymui.label(ctx, @src(), entry.name, .{
+            .role = .ui,
+            .color = .strong,
+            .wrap = .none,
+        });
+        _ = try ymui.label(ctx, @src(), loc, .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+        ymui.box_end(ctx);
+        if (hit.clicked) chosen = nav.jump(entry);
+    }
+    return chosen;
+}
+
+// reference: src/gui/app_mention_nav.odin:41
+test "mention nav: single ready jumps, multiple chooses with End/Down, missing refuses line zero" {
+    var nav: NavChooser = .{};
+    nav.begin();
+    try testing.expectEqualStrings(HEADING_LOOKING_UP, nav.heading());
+
+    // Single exact hit jumps immediately without opening the chooser.
+    const single = [_]NavEntry{.{ .name = "first_target", .path = "nav.lua", .line = 2 }};
+    const r1 = nav.apply_result(.ready, &single);
+    try testing.expect(!nav.open);
+    try testing.expect(r1 == .open_file);
+    try testing.expectEqual(@as(u32, 2), r1.open_file.line);
+
+    // Multiple hits open chooser; End + Enter picks the last row.
+    const multi = [_]NavEntry{
+        .{ .name = "first_target", .path = "nav.lua", .line = 2 },
+        .{ .name = "second_target", .path = "nav.lua", .line = 4 },
+    };
+    const r2 = nav.apply_result(.ready, &multi);
+    try testing.expectEqual(NavOutcome.show_chooser, r2);
+    try testing.expectEqualStrings(HEADING_CHOOSE, nav.heading());
+    nav.move_end();
+    const picked = nav.confirm();
+    try testing.expect(picked == .open_file);
+    try testing.expectEqualStrings("second_target", picked.open_file.name);
+    try testing.expectEqual(@as(u32, 4), picked.open_file.line);
+    try testing.expect(!nav.open);
+
+    // Bounded search keeps chooser open even for 1 hit and shows bounded heading.
+    _ = nav.apply_result(.bounded, &single);
+    try testing.expect(nav.open);
+    try testing.expectEqualStrings(HEADING_BOUNDED, nav.heading());
+    nav.close();
+    try testing.expect(!nav.open);
+
+    // Empty and line-zero targets fail visibly and never open a line-zero destination.
+    try testing.expectEqual(NavOutcome.not_found, nav.apply_result(.ready, &.{}));
+    const zero_line = [_]NavEntry{.{ .name = "gone", .path = "deleted.lua", .line = 0 }};
+    try testing.expectEqual(NavOutcome.unavailable, nav.apply_result(.ready, &zero_line));
+}
