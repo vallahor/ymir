@@ -523,6 +523,37 @@ test "app slash menu: Tab and Enter complete the command without sending it" {
     try testing.expectEqual(Intent.none, app.take_intent());
 }
 
+// reference: src/gui/app_mention.odin:360 (skill_rows) and src/trigger/trigger.odin:31 (`$`
+// opens the skills); the edit: src/trigger/trigger_test.odin:169.
+test "app mention: $ opens the skills; Enter puts /skill:NAME first and drops $query" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.palette.skill_rows = false;
+    try app.palette.fill(gpa, .{
+        .commands = &.{.{ .name = "review" }},
+        .skills = &.{ .{ .name = "brainstorm", .description = "Ideas" }, .{ .name = "pdf" } },
+    }, .{}, &.{});
+    try screen.t.write_text("fix the bug $brai");
+    try screen.settle();
+    var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+    const rows = app.menu.rows(&app.palette, &app.status, &buffer);
+    try testing.expectEqual(1, rows.len);
+    try testing.expectEqualStrings("brainstorm", rows[0].label);
+    try testing.expect(screen.ctx.find_tag("menu_body") != null);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("/skill:brainstorm fix the bug ", app.composer.text());
+    try testing.expectEqual(app.composer.len, app.composer.caret);
+    try testing.expectEqual(Intent.none, app.take_intent());
+    // A price is no skill (src/trigger/trigger_test.odin:78).
+    app.composer.set_text("");
+    try screen.t.write_text("it costs $20");
+    try screen.settle();
+    try testing.expect(!app.menu.active);
+}
+
 test "app slash menu: Escape closes it and keeps the text; the prompt takes the next keys" {
     var screen: Screen = .{};
     try screen.init(cells);
