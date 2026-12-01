@@ -303,7 +303,7 @@ test "plan view: /plan intercepts composer submit locally and appends expanded r
     try testing.expectEqualStrings("No plan P99", s.app.toasts.items()[0].text());
 
     // No open plan shows exact EN message.
-    s.app.composer.sent(false);
+    s.app.composer.sent();
     try s.renderer.write_text("/plan ");
     try s.draw();
     _ = s.app.take_intent();

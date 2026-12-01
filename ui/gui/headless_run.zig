@@ -1710,7 +1710,7 @@ const Runner = struct {
                     if (runner.scripted_current()) |open| try runner.start_session(open);
                 }
                 if (asked.command == .bash) app.set_shell_item("headless-command");
-                app.composer.sent(false);
+                app.composer.sent();
             },
             .respond => {
                 const open = runner.scripted_current() orelse return;

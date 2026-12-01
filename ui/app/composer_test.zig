@@ -1370,7 +1370,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "send");
     try screen.settle();
     try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
-    app.composer.sent(false);
+    app.composer.sent();
     app.timeline.turn_status = .running;
     try screen.settle();
     try screen.t.click_tag(screen.ctx, "stop");
