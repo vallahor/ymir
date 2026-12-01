@@ -766,24 +766,7 @@ pub fn draw_advanced_local(
             ctx.refresh(@src());
         }
     }
-    // Recent errors section when any failure toast is present.
-    var has_err = false;
-    for (toasts.items()) |*toast| {
-        if (toast.kind == .failure) {
-            has_err = true;
-            break;
-        }
-    }
-    if (has_err) {
-        try controls.section_header(ctx, @src(), "Recent errors", .{ .tag = "sec_errors" });
-        for (toasts.items(), 0..) |*toast, idx| {
-            if (toast.kind != .failure) continue;
-            try controls.note(ctx, @src(), toast.text(), .{
-                .key = .{ .number = @intCast(idx) },
-                .color = .danger,
-            });
-        }
-    }
+    try toasts_file.draw_recent_errors(toasts, ctx);
 }
 
 /// Skills auto-load section (global or project-scoped skill list)

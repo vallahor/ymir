@@ -41,7 +41,6 @@ const dialogs_file = @import("dialogs.zig");
 const EndSession = @import("EndSession.zig");
 const QuitDialog = @import("QuitDialog.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
-const state_file = @import("state.zig");
 const Continuation = @import("Continuation.zig");
 const worker_tabs = @import("worker_tabs.zig");
 const worker_activity = @import("worker_activity.zig");
@@ -438,7 +437,6 @@ pub const App = struct {
     end_taken: ?EndSession.Taken = null,
     /// Quit guard modal when workers are running (src/gui/app_quit.odin).
     quit_dialog: QuitDialog = .{},
-    quit_workers: state_file.QuitWorkers = .ask,
     quit_workers_changed: bool = false,
     /// True when attached to a remote server: quit forces Keep (src/gui/app_quit.odin:34).
     remote_host: bool = false,
@@ -2038,6 +2036,7 @@ pub const App = struct {
     }
 
     fn ask_submit(app: *App, ctx: *Context, mode: wire.TurnMode) Error!void {
+        app.card.typed_ms = 0;
         if (try plan_view_file.local_action(
             &app.plan,
             app.gpa,
