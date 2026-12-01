@@ -1,0 +1,290 @@
+//! Builds wire `WorkerInfo` views from persisted or live `Run` rows and optional `planner.db`
+//! state. Shared by `workers/list`, `worker.updated`, session snapshots, and `x-ymir/host/summary`.
+
+const std = @import("std");
+const protocol = @import("../wire/protocol.zig");
+const store = @import("../store/store.zig");
+const db_module = @import("db.zig");
+const run_module = @import("run.zig");
+const status_module = @import("status.zig");
+const git_facts = @import("git_facts.zig");
+const planner = @import("planner.zig");
+
+const Run = run_module.Run;
+
+pub const ReadError = store.OpenError || db_module.Error || error{OutOfMemory};
+
+pub fn usage_of(usage: run_module.Usage) protocol.Usage {
+    return .{
+        .input = usage.input,
+        .output = usage.output,
+        .cache_read = usage.cache_read,
+        .cache_write = usage.cache_write,
+        .cost = usage.cost,
+    };
+}
+
+/// Converts one `Run` into the wire `WorkerInfo` shape.
+pub fn from_run(
+    arena: std.mem.Allocator,
+    run: *const Run,
+    depth: i64,
+    plan_summary: ?protocol.WorkerPlanSummary,
+) protocol.WorkerInfo {
+    const computed = status_module.status_of(run, .{});
+    const phase = run.phase orelse computed.phase;
+    const reason = if (run.phase != null) run.reason else computed.reason;
+    const needs_you = run.needs_you();
+    const paused = run.state == .sleeping and run.wait_kind == .paused;
+
+    var held_by: []const u8 = "";
+    var held_reason: []const u8 = "";
+    if (run.held != .none) {
+        held_by = @tagName(run.held);
+        held_reason = if (run.wait_arg.len > 0) run.wait_arg else "workers-at-once limit";
+    } else if (run.wait_kind == .limit) {
+        held_by = "limit";
+        held_reason = if (run.@"error".len > 0) run.@"error" else run.wait_arg;
+    } else if (needs_you) {
+        held_by = "user";
+        held_reason = std.mem.trimStart(u8, run.cleanup_why, run_module.CleanupWhy.NEEDS_YOU);
+    } else if (run.lock_wait) {
+        held_by = "lock";
+        held_reason = "waiting for claim";
+    }
+
+    var diff_add: i64 = 0;
+    var diff_del: i64 = 0;
+    var diff_files: i64 = 0;
+    var diff_ready = false;
+    if (run.report_git.len > 0) {
+        if (std.json.parseFromSliceLeaky(
+            git_facts.GitFacts,
+            arena,
+            run.report_git,
+            .{ .ignore_unknown_fields = true },
+        )) |facts| {
+            if (facts.diff_files) |files| {
+                diff_ready = true;
+                diff_files = files;
+                diff_add = facts.diff_add orelse 0;
+                diff_del = facts.diff_del orelse 0;
+            }
+        } else |_| {}
+    }
+
+    return .{
+        .session = run.id,
+        .state = @tagName(run.state),
+        .plan = if (run.plan > 0) run.plan else null,
+        .step = if (run.step > 0) @as(i64, run.step) else null,
+        .model = run.model,
+        .usage = usage_of(run.usage()),
+        .name = run.name,
+        .task = run.task,
+        .agent = @tagName(run.agent),
+        .role = if (run.role != .unknown) @tagName(run.role) else "",
+        .phase = @tagName(phase),
+        .reason = @tagName(reason),
+        .activity = if (run.activity != .unknown) @tagName(run.activity) else "",
+        .needs_you = needs_you,
+        .paused = paused,
+        .held_by = held_by,
+        .held_reason = held_reason,
+        .diff_add = diff_add,
+        .diff_del = diff_del,
+        .diff_files = diff_files,
+        .diff_ready = diff_ready,
+        .parent_id = run.parent,
+        .of = run.of,
+        .depth = depth,
+        .started_ms = run.started_ms,
+        .ended_ms = run.ended_ms,
+        .worktree = run.wt_path,
+        .base = run.wt_base,
+        .result = run.result,
+        .@"error" = run.@"error",
+        .plan_summary = plan_summary,
+    };
+}
+
+/// Loads one worker's plan summary from `planner_db` (best effort; null when unavailable).
+pub fn load_plan_summary(
+    arena: std.mem.Allocator,
+    planner_db: ?store.Db,
+    plan_id: i64,
+    step_n: u32,
+) ?protocol.WorkerPlanSummary {
+    if (plan_id <= 0) return null;
+    const db = planner_db orelse return null;
+    const record = (planner.load(db, arena, plan_id) catch return null) orelse return null;
+    var steps_done: i64 = 0;
+    var step_title: []const u8 = "";
+    var step_state: []const u8 = "";
+    for (record.steps) |step| {
+        if (step.state == .done) steps_done += 1;
+        if (step_n > 0 and step.n == step_n) {
+            step_title = step.title;
+            step_state = @tagName(step.state);
+        }
+    }
+    return .{
+        .id = record.id,
+        .title = record.title,
+        .state = @tagName(record.state),
+        .step_title = step_title,
+        .step_state = step_state,
+        .steps_total = @intCast(record.steps.len),
+        .steps_done = steps_done,
+    };
+}
+
+/// Computes the nesting depth of `run` within `runs` (0 = direct child of a supervisor session).
+pub fn depth_in_slice(runs: []const Run, run: *const Run) i64 {
+    var depth: i64 = 0;
+    var parent = run.parent;
+    while (depth < 32 and parent.len > 0 and !std.mem.startsWith(u8, parent, "sup:")) {
+        const found = for (runs) |candidate| {
+            if (std.mem.eql(u8, candidate.id, parent)) break candidate.parent;
+        } else break;
+        depth += 1;
+        parent = found;
+    }
+    return depth;
+}
+
+/// Reads all workers belonging to `session_id` (or all runs in the project when `session_id` is
+/// null) from `project_db_path`, enriching each entry with tree depth and optional plan summary.
+pub fn read_workers_db(
+    arena: std.mem.Allocator,
+    project_db_path: [:0]const u8,
+    planner_db_path: ?[:0]const u8,
+    session_id: ?[]const u8,
+) ReadError![]const protocol.WorkerInfo {
+    var refusal: store.Refusal = .{};
+    var db = store.open(.project, project_db_path, .read_only, &refusal) catch |err| switch (err) {
+        error.CantOpen => return &.{},
+        else => |other| return other,
+    };
+    defer db.close();
+
+    var planner_db: ?store.Db = null;
+    if (planner_db_path) |p_path| {
+        var p_refusal: store.Refusal = .{};
+        planner_db = store.open(.planner, p_path, .read_only, &p_refusal) catch null;
+    }
+    defer if (planner_db) |*p| p.close();
+
+    var statement = if (session_id != null)
+        try db.prepare(
+            \\SELECT id, state, data FROM run
+            \\ WHERE supervisor IN (?1, 'sup:' || ?1) AND json_valid(data)
+            \\ ORDER BY created, id LIMIT ?2
+        )
+    else
+        try db.prepare(
+            \\SELECT id, state, data FROM run
+            \\ WHERE json_valid(data)
+            \\ ORDER BY created, id LIMIT ?1
+        );
+    defer statement.finalize();
+    if (session_id) |sid| {
+        try statement.bind_text(1, sid);
+        try statement.bind_int(2, db_module.ROWS_MAX);
+    } else {
+        try statement.bind_int(1, db_module.ROWS_MAX);
+    }
+
+    var decoded: std.ArrayList(Run) = .empty;
+    while (try statement.step()) {
+        const state = std.meta.stringToEnum(run_module.State, statement.column_text(1)) orelse
+            continue;
+        const raw = statement.column_text(2);
+        var run = Run.decode(arena, raw) catch continue;
+        if (run.id.len == 0) run.id = try arena.dupe(u8, statement.column_text(0));
+        run.state = state;
+        try decoded.append(arena, run);
+    }
+
+    const out = try arena.alloc(protocol.WorkerInfo, decoded.items.len);
+    for (decoded.items, out) |*run, *slot| {
+        const depth = depth_in_slice(decoded.items, run);
+        const summary = load_plan_summary(arena, planner_db, run.plan, run.step);
+        slot.* = from_run(arena, run, depth, summary);
+    }
+    return out;
+}
+
+const testing = std.testing;
+
+// no reference test: git grep -n 'WorkerPlanSummary\|diff_ready' a0301b53d -- src (rich WorkerInfo wire builder is new in Zig server)
+test "workers info: from_run maps role, phase, reason, needs_you, paused, held, diff counts, depth and plan summary" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parent_run: Run = .{
+        .id = "yw_parent",
+        .parent = "sup:s_1",
+        .state = .running,
+    };
+    const child_run: Run = .{
+        .id = "yw_child",
+        .parent = "yw_parent",
+        .name = "lexer",
+        .task = "fix lexer",
+        .agent = .reviewer,
+        .role = .worker,
+        .model = "anthropic/claude-sonnet-4-6",
+        .state = .sleeping,
+        .phase = .idle,
+        .reason = .paused,
+        .activity = .writing,
+        .wait_kind = .paused,
+        .cleanup = .waiting,
+        .cleanup_why = run_module.CleanupWhy.NEEDS_YOU ++ "the worktree holds files",
+        .started_ms = 1000,
+        .ended_ms = 2500,
+        .wt_path = "/repo/.ymir/local/worktrees/yw_child",
+        .wt_base = "main",
+        .of = "yw_parent",
+        .plan = 3,
+        .step = 2,
+        .input = 100,
+        .output = 50,
+        .report_git = "{\"head\":\"abc\",\"branch\":\"ymir/yw_child\",\"base\":\"main\",\"diff_add\":12,\"diff_del\":4,\"diff_files\":3}",
+    };
+    const runs = [_]Run{ parent_run, child_run };
+    const depth = depth_in_slice(&runs, &child_run);
+    try testing.expectEqual(@as(i64, 1), depth);
+
+    const summary: protocol.WorkerPlanSummary = .{
+        .id = 3,
+        .title = "S8",
+        .state = "active",
+        .step_title = "Wire gaps",
+        .step_state = "running",
+        .steps_total = 4,
+        .steps_done = 1,
+    };
+    const info = from_run(arena, &child_run, depth, summary);
+    try testing.expectEqualStrings("yw_child", info.session);
+    try testing.expectEqualStrings("worker", info.role);
+    try testing.expectEqualStrings("reviewer", info.agent);
+    try testing.expectEqualStrings("idle", info.phase);
+    try testing.expectEqualStrings("paused", info.reason);
+    try testing.expectEqualStrings("writing", info.activity);
+    try testing.expect(info.needs_you);
+    try testing.expect(info.paused);
+    try testing.expectEqualStrings("user", info.held_by);
+    try testing.expectEqualStrings("the worktree holds files", info.held_reason);
+    try testing.expect(info.diff_ready);
+    try testing.expectEqual(@as(i64, 12), info.diff_add);
+    try testing.expectEqual(@as(i64, 4), info.diff_del);
+    try testing.expectEqual(@as(i64, 3), info.diff_files);
+    try testing.expectEqualStrings("yw_parent", info.parent_id);
+    try testing.expectEqual(@as(i64, 1), info.depth);
+    try testing.expectEqual(@as(i64, 1000), info.started_ms);
+    try testing.expectEqual(@as(i64, 2500), info.ended_ms);
+    try testing.expectEqualStrings("S8", info.plan_summary.?.title);
+}

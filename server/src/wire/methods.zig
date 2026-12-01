@@ -159,6 +159,14 @@ pub const table = [_]Method{
     entry("x-ymir/net/get", .view, .client, experimental, .runner),
     entry("x-ymir/net/edit", .drive, .client, mutating_experimental, .runner),
     entry("x-ymir/net/control", .drive, .client, mutating_experimental, .runner),
+    // GUI host operations: session trash/untrash, persisted open sessions, quit/cleanup summary,
+    // worker cleanup resolution and worktree creation.
+    entry("x-ymir/session/trash", .admin, .client, experimental, .host),
+    entry("x-ymir/session/untrash", .admin, .client, experimental, .host),
+    entry("x-ymir/sessions/open", .drive, .client, experimental, .host),
+    entry("x-ymir/host/summary", .view, .client, experimental, .host),
+    entry("x-ymir/workers/cleanup", .admin, .client, experimental, .host),
+    entry("x-ymir/worktree/create", .admin, .client, experimental, .host),
 };
 
 /// A method of `table`: the tag is the method name and the value is its position in `table`.
@@ -227,8 +235,9 @@ comptime {
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    // 93: 89 plus the four durable net methods (x-ymir/net/list, get, edit, control).
-    try testing.expectEqual(@as(usize, 93), table.len);
+    // 99: 93 plus the six GUI host methods (trash, untrash, sessions/open, host/summary,
+    // workers/cleanup, worktree/create).
+    try testing.expectEqual(@as(usize, 99), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -242,7 +251,22 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 66), advertised.len);
+    try testing.expectEqual(@as(usize, 72), advertised.len);
+    for ([_][]const u8{
+        "x-ymir/session/trash",
+        "x-ymir/session/untrash",
+        "x-ymir/workers/cleanup",
+        "x-ymir/worktree/create",
+    }) |name| {
+        const admin_gui = get(find(name).?);
+        try testing.expectEqual(Level.admin, admin_gui.level);
+        try testing.expect(admin_gui.flags.experimental);
+        try testing.expectEqual(Served.host, admin_gui.served);
+    }
+    try testing.expectEqual(Level.drive, get(find("x-ymir/sessions/open").?).level);
+    try testing.expectEqual(Served.host, get(find("x-ymir/sessions/open").?).served);
+    try testing.expectEqual(Level.view, get(find("x-ymir/host/summary").?).level);
+    try testing.expectEqual(Served.host, get(find("x-ymir/host/summary").?).served);
     for ([_][]const u8{ "x-ymir/net/list", "x-ymir/net/get" }) |name| {
         const view_net = get(find(name).?);
         try testing.expectEqual(Level.view, view_net.level);

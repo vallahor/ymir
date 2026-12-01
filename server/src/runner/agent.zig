@@ -89,6 +89,7 @@ pub const Compaction = struct {
     summary: []const u8,
     tokens_before: i64,
     tokens_after: i64,
+    reduction_kind: protocol.ReductionKind = .history_summary,
 };
 
 pub const Compact = union(enum) {

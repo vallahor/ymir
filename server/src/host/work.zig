@@ -50,6 +50,8 @@ pub const SnapshotJob = struct {
     observed: i64 = 0,
     db_path: [:0]u8 = undefined,
     db_path_set: bool = false,
+    project_db_path: ?[:0]u8 = null,
+    planner_db_path: ?[:0]u8 = null,
     session: []u8 = &.{},
     project_id: []u8 = &.{},
     id: []u8 = &.{},
@@ -151,6 +153,8 @@ fn job_free(h: *Host, job: *SnapshotJob) void {
     std.debug.assert(job.state != .running);
     live_clear(h, job);
     if (job.db_path_set) h.gpa.free(job.db_path);
+    if (job.project_db_path) |p| h.gpa.free(p);
+    if (job.planner_db_path) |p| h.gpa.free(p);
     h.gpa.free(job.session);
     h.gpa.free(job.project_id);
     h.gpa.free(job.id);
@@ -255,12 +259,25 @@ pub fn subscribe(
         h.gpa.free(project_copy);
         return;
     };
+    const project_db_path: ?[:0]u8 = blk: {
+        const file = paths.project_file(h.gpa, .native, root, .project_db) catch break :blk null;
+        defer h.gpa.free(file);
+        break :blk h.gpa.dupeSentinel(u8, file, 0) catch null;
+    };
+    const planner_db_path: ?[:0]u8 = blk: {
+        if (h.config.state_root.len == 0) break :blk null;
+        const file = paths.join(h.gpa, .native, &.{ h.config.state_root, "planner.db" }) catch break :blk null;
+        defer h.gpa.free(file);
+        break :blk h.gpa.dupeSentinel(u8, file, 0) catch null;
+    };
     job.* = .{
         .pending = true,
         .gpa = h.gpa,
         .client = ref,
         .db_path = db_path,
         .db_path_set = true,
+        .project_db_path = project_db_path,
+        .planner_db_path = planner_db_path,
         .session = session_copy,
         .project_id = project_copy,
         .id = id_copy,
@@ -324,6 +341,8 @@ fn snapshot_run(context: *anyopaque) void {
         .full = job.full,
         .runner_ready = job.ready,
         .reply_id_bytes = @intCast(job.id.len),
+        .project_db_path = job.project_db_path,
+        .planner_db_path = job.planner_db_path,
         .cancelled = &job.cancelled,
     }) catch .{};
     job.has_result = true;

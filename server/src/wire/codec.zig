@@ -92,6 +92,7 @@ fn encode_slice(
 }
 
 fn encode_struct(w: *std.Io.Writer, comptime T: type, value: T, depth: u32) EncodeError!void {
+    @setEvalBranchQuota(@typeInfo(T).@"struct".field_names.len * 128 + 1000);
     comptime check_omit_empty(T);
     const info = @typeInfo(T).@"struct";
     try w.writeByte('{');
@@ -674,6 +675,7 @@ const Decoder = struct {
                 return decoder.fail(error.SyntaxError, "expected , or }");
             }
         }
+        @setEvalBranchQuota(names.len * 128 + 1000);
         inline for (names, types, @typeInfo(
             T,
         ).@"struct".field_attrs, 0..) |name, Field, attrs, field_index| {

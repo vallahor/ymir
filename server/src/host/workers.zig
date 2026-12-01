@@ -32,6 +32,7 @@ const limit_module = @import("../workers/limit.zig");
 const plugin_host = @import("../plugin/host.zig");
 const plugin_consent = @import("../plugin/consent.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
+const worker_info = @import("../workers/info.zig");
 const Run = run_module.Run;
 
 /// Bell ports one ring reaches at most.
@@ -683,13 +684,12 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
     const project: *Project = @ptrCast(@alignCast(context));
     const h = project.h;
     if (session.len == 0) return;
-    const data: protocol.WorkerUpdatedData = .{
-        .session = run.id,
-        .state = @tagName(run.state),
-        .plan = if (run.plan > 0) run.plan else null,
-        .step = if (run.step > 0) run.step else null,
-        .usage = usage_of(run.usage()),
-    };
+    var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const depth = depth_in_actor(&project.scheduler.actor, run);
+    const plan_summary = load_project_plan_summary(h, arena, run.plan, run.step);
+    const data: protocol.WorkerUpdatedData = worker_info.from_run(arena, run, depth, plan_summary);
     if (host.runners.runner_of(h, session)) |slot| if (h.runners[slot].ready) {
         if (host.runners.send_worker_update(h, slot, &data)) return;
         const why = "its runner did not take it";
@@ -717,14 +717,30 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
     host.fan_out(h, session, line, null);
 }
 
-fn usage_of(usage: run_module.Usage) protocol.Usage {
-    return .{
-        .input = usage.input,
-        .output = usage.output,
-        .cache_read = usage.cache_read,
-        .cache_write = usage.cache_write,
-        .cost = usage.cost,
-    };
+fn depth_in_actor(actor: *Actor, run: *const Run) i64 {
+    var depth: i64 = 0;
+    var parent = run.parent;
+    while (depth < 32 and parent.len > 0 and !std.mem.startsWith(u8, parent, "sup:")) {
+        const idx = actor.find(parent) orelse break;
+        depth += 1;
+        parent = actor.get(idx).parent;
+    }
+    return depth;
+}
+
+fn load_project_plan_summary(
+    h: *const Host,
+    arena: std.mem.Allocator,
+    plan_id: i64,
+    step_n: u32,
+) ?protocol.WorkerPlanSummary {
+    if (plan_id <= 0 or h.config.state_root.len == 0) return null;
+    const file = paths.join(arena, .native, &.{ h.config.state_root, "planner.db" }) catch return null;
+    const path = arena.dupeSentinel(u8, file, 0) catch return null;
+    var refusal: store.Refusal = .{};
+    var db = store.open(.planner, path, .read_only, &refusal) catch return null;
+    defer db.close();
+    return worker_info.load_plan_summary(arena, db, plan_id, step_n);
 }
 
 /// What a person does to one worker over the wire.
@@ -782,47 +798,105 @@ fn read_workers(
     const root = h.projects.items[index].root;
     const file = try paths.project_file(arena, .native, root, .project_db);
     const path = try arena.dupeSentinel(u8, file, 0);
-    var refusal: store.Refusal = .{};
-    var db = store.open(.project, path, .read_only, &refusal) catch |err| switch (err) {
-        error.CantOpen => return &.{},
-        else => |other| return other,
-    };
-    defer db.close();
-    var statement = try db.prepare(
-        \\SELECT id, state, json_extract(data, '$.plan'), json_extract(data, '$.step'),
-        \\ json_extract(data, '$.model'), json_extract(data, '$.input'),
-        \\ json_extract(data, '$.output'), json_extract(data, '$.cache_read'),
-        \\ json_extract(data, '$.cache_write'), json_extract(data, '$.cost'),
-        \\ json_extract(data, '$.calls') FROM run
-        \\ WHERE supervisor IN (?1, 'sup:' || ?1) AND json_valid(data)
-        \\ ORDER BY created, id LIMIT ?2
-    );
-    defer statement.finalize();
-    try statement.bind_text(1, session);
-    try statement.bind_int(2, db_module.ROWS_MAX);
-    var rows: std.ArrayList(protocol.WorkerInfo) = .empty;
-    while (try statement.step()) {
-        const state = std.meta.stringToEnum(run_module.State, statement.column_text(1)) orelse
-            continue;
-        const plan = statement.column_int(2);
-        const step = statement.column_int(3);
-        try rows.append(arena, .{
-            .session = try arena.dupe(u8, statement.column_text(0)),
-            .state = @tagName(state),
-            .plan = if (plan > 0) plan else null,
-            .step = if (step > 0) step else null,
-            .model = try arena.dupe(u8, statement.column_text(4)),
-            .usage = usage_of(.{
-                .input = statement.column_int(5),
-                .output = statement.column_int(6),
-                .cache_read = statement.column_int(7),
-                .cache_write = statement.column_int(8),
-                .cost = statement.column_float(9),
-                .calls = std.math.cast(u32, statement.column_int(10)) orelse 0,
-            }),
-        });
+    const planner_path: ?[:0]const u8 = if (h.config.state_root.len > 0) blk: {
+        const pf = try paths.join(arena, .native, &.{ h.config.state_root, "planner.db" });
+        break :blk try arena.dupeSentinel(u8, pf, 0);
+    } else null;
+    return worker_info.read_workers_db(arena, path, planner_path, session);
+}
+
+/// Finds a run across projects, opening any project that has a `project.db` so cleanup works
+/// even when the run's scratch folder was removed before restart.
+fn find_run_for_cleanup(h: *Host, id: []const u8) ?Found {
+    if (find_run(h, id)) |found| return found;
+    const count = @min(h.projects.items.len, h.workers.len);
+    for (h.projects.items[0..count], 0..) |entry, i| {
+        const index: u32 = @intCast(i);
+        if (!h.workers[index].open) {
+            const db_file = paths.project_file(h.gpa, .native, entry.root, .project_db) catch continue;
+            defer h.gpa.free(db_file);
+            std.Io.Dir.cwd().access(h.io, db_file, .{}) catch continue;
+            if (!open(h, index, .existing)) continue;
+        }
+        const run = h.workers[index].scheduler.find_or_adopt(id) catch continue;
+        if (run) |run_index| return .{ .project = index, .index = run_index };
     }
-    return rows.items;
+    return null;
+}
+
+/// `x-ymir/workers/cleanup`: preview (`plan`) or apply (`keep`, `retry`, `discard`) person-level
+/// cleanup decisions for one or more worker runs.
+pub fn serve_cleanup(
+    h: *Host,
+    ref: host.Ref,
+    id: []const u8,
+    raw_params: []const u8,
+) void {
+    const arena = h.arena.allocator();
+    const params = codec.decode(protocol.XWorkerCleanupParams, arena, raw_params, null) catch {
+        return host.reply_error(h, ref, id, .invalid_params, "expected action and runs");
+    };
+    if (params.runs.len == 0) {
+        return host.reply_error(h, ref, id, .invalid_params, "runs: expected at least one run id");
+    }
+    var ended: std.ArrayList([]const u8) = .empty;
+    var plan_items: std.ArrayList(protocol.XWorkerCleanupPlanItem) = .empty;
+    var failed: []const u8 = "";
+
+    for (params.runs) |run_id| {
+        const found = find_run_for_cleanup(h, run_id) orelse {
+            if (failed.len == 0) {
+                failed = std.fmt.allocPrint(arena, "{s}: no such worker", .{run_id}) catch "no such worker";
+            }
+            continue;
+        };
+        const project = &h.workers[found.project];
+        const run = project.scheduler.actor.get(found.index);
+        switch (params.action) {
+            .plan => {
+                if (run.wt_path.len > 0) {
+                    plan_items.append(arena, .{
+                        .run_id = run_id,
+                        .path = arena.dupe(u8, run.wt_path) catch "",
+                        .branch = arena.dupe(u8, run.wt_branch) catch "",
+                    }) catch {};
+                }
+            },
+            .keep, .retry, .discard => {
+                const how: run_module.CleanupHow = switch (params.action) {
+                    .keep => .keep,
+                    .retry => .retry,
+                    .discard => .discard,
+                    .plan => unreachable,
+                };
+                if (cleanup_module.may_decide(run, cleanup_module.PERSON, how)) {
+                    project.scheduler.send(.{ .cleanup_decide = .{ .run = found.index, .how = how } }) catch |err| {
+                        if (failed.len == 0) {
+                            failed = std.fmt.allocPrint(arena, "{s}: {t}", .{ run_id, err }) catch "cleanup failed";
+                        }
+                        continue;
+                    };
+                    ended.append(arena, run_id) catch {};
+                } else |refusal| {
+                    if (failed.len == 0) {
+                        failed = std.fmt.allocPrint(
+                            arena,
+                            "{s}: {s}",
+                            .{ run_id, cleanup_module.refusal_text(refusal) },
+                        ) catch cleanup_module.refusal_text(refusal);
+                    }
+                }
+            },
+        }
+    }
+    start_pending(h);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    codec.encode(&out.writer, protocol.XWorkerCleanupResult{
+        .ended = ended.items,
+        .failed = failed,
+        .plan = plan_items.items,
+    }) catch return host.reply_error(h, ref, id, .internal, "out of memory");
+    host.reply_raw(h, ref, id, .result, out.written());
 }
 
 /// workers/cancel, pause, resume or discard {session}: `session` is the worker's own session

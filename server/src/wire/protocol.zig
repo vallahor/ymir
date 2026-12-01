@@ -135,6 +135,9 @@ pub const RunInfo = struct {
     state: []const u8,
 };
 
+/// Writer-lock state of a session database.
+pub const SessionLockState = enum { free, held, held_outside };
+
 pub const Session = struct {
     id: []const u8,
     project: []const u8,
@@ -145,6 +148,10 @@ pub const Session = struct {
     settings_rev: i64,
     last_seq: i64,
     run: ?RunInfo = null,
+    held: bool = false,
+    held_outside: bool = false,
+    lock: ?SessionLockState = null,
+    pub const omit_empty = .{ "held", "held_outside" };
 };
 
 pub const Usage = struct {
@@ -284,9 +291,18 @@ pub const ToolCallData = struct {
     /// The calls a script ran.
     @"x-ymir/nested": Raw = .{},
     @"x-ymir/highlight": []const Highlight = &.{},
+    /// Wall-clock milliseconds when the call started (0: unknown).
+    started_ms: i64 = 0,
+    /// Wall-clock milliseconds when the call ended (0: running or unknown).
+    ended_ms: i64 = 0,
+    /// Elapsed milliseconds (`ended_ms - started_ms`); null while running or unknown.
+    duration_ms: ?i64 = null,
+    /// Action verb for Ymir's own tools ("Asked", "Waited for", ...); empty: derive from `tool`.
+    tool_verb: []const u8 = "",
     pub const omit_empty = .{
         "output",       "result",         "x-ymir/pending", "x-ymir/call_id",
         "x-ymir/no_id", "x-ymir/message", "x-ymir/nested",  "x-ymir/highlight",
+        "started_ms",   "ended_ms",       "tool_verb",
     };
 };
 
@@ -336,6 +352,21 @@ pub const MailData = struct {
     text: []const u8,
     refs: []const []const u8 = &.{},
     pub const omit_empty = .{ "chain", "refs" };
+};
+
+/// How a compaction reduced context (`CompactionData.x-ymir/reduction_kind`).
+pub const ReductionKind = enum {
+    unknown,
+    history_summary,
+    tool_results,
+
+    pub fn wire(kind: ReductionKind) []const u8 {
+        return switch (kind) {
+            .unknown => "",
+            .history_summary => "history_summary",
+            .tool_results => "tool_results",
+        };
+    }
 };
 
 pub const CompactionData = struct {
@@ -459,6 +490,20 @@ pub const MailEntry = struct {
     pub const omit_empty = .{ "hops", "refs" };
 };
 
+pub const WorkerPlanSummary = struct {
+    id: i64,
+    title: []const u8 = "",
+    state: []const u8 = "",
+    step_title: []const u8 = "",
+    step_state: []const u8 = "",
+    steps_total: i64 = 0,
+    steps_done: i64 = 0,
+    pub const omit_empty = .{
+        "title",       "state",      "step_title", "step_state",
+        "steps_total", "steps_done",
+    };
+};
+
 pub const WorkerInfo = struct {
     session: []const u8,
     state: []const u8,
@@ -466,7 +511,38 @@ pub const WorkerInfo = struct {
     step: ?i64 = null,
     model: []const u8 = "",
     usage: ?Usage = null,
-    pub const omit_empty = .{"model"};
+    name: []const u8 = "",
+    task: []const u8 = "",
+    agent: []const u8 = "",
+    role: []const u8 = "",
+    phase: []const u8 = "",
+    reason: []const u8 = "",
+    activity: []const u8 = "",
+    needs_you: bool = false,
+    paused: bool = false,
+    held_by: []const u8 = "",
+    held_reason: []const u8 = "",
+    diff_add: i64 = 0,
+    diff_del: i64 = 0,
+    diff_files: i64 = 0,
+    diff_ready: bool = false,
+    parent_id: []const u8 = "",
+    of: []const u8 = "",
+    depth: i64 = 0,
+    started_ms: i64 = 0,
+    ended_ms: i64 = 0,
+    worktree: []const u8 = "",
+    base: []const u8 = "",
+    result: []const u8 = "",
+    @"error": []const u8 = "",
+    plan_summary: ?WorkerPlanSummary = null,
+    pub const omit_empty = .{
+        "model",      "name",        "task",     "agent",     "role",
+        "phase",      "reason",      "activity", "needs_you", "paused",
+        "held_by",    "held_reason", "diff_add", "diff_del",  "diff_files",
+        "diff_ready", "parent_id",   "of",       "depth",     "started_ms",
+        "ended_ms",   "worktree",    "base",     "result",    "error",
+    };
 };
 
 pub const Presence = struct {
@@ -566,13 +642,7 @@ pub const InboxUpdatedData = struct {
     pub const omit_empty = .{"items"};
 };
 
-pub const WorkerUpdatedData = struct {
-    session: []const u8,
-    state: []const u8,
-    plan: ?i64 = null,
-    step: ?i64 = null,
-    usage: ?Usage = null,
-};
+pub const WorkerUpdatedData = WorkerInfo;
 
 pub const RetryStatus = struct {
     attempt: i64,
@@ -899,7 +969,12 @@ pub const SessionCloseResult = struct {
     closed: bool,
     /// A runner was ended.
     ended: bool = false,
-    pub const omit_empty = .{"ended"};
+    /// A writer lock is still held on disk.
+    held: bool = false,
+    /// A process outside this host holds the writer lock.
+    held_outside: bool = false,
+    lock: ?SessionLockState = null,
+    pub const omit_empty = .{ "ended", "held", "held_outside" };
 };
 
 pub const CostAccounting = struct {
@@ -1593,6 +1668,10 @@ pub const SessionSummary = struct {
     parent: ?ParentRef = null,
     last_active: []const u8,
     status: SessionStatus,
+    held: bool = false,
+    held_outside: bool = false,
+    lock: ?SessionLockState = null,
+    pub const omit_empty = .{ "held", "held_outside" };
 };
 
 pub const ProjectSessionsResult = struct {
@@ -1941,10 +2020,20 @@ pub const ByteRange = struct {
     length: i64,
 };
 
+/// 1-based inclusive line range for bounded text excerpts (`fs/read`).
+pub const LineRange = struct {
+    start: i64,
+    end: i64,
+    /// Optional byte cap per line (0: no per-line cap).
+    max_line_bytes: i64 = 0,
+    pub const omit_empty = .{"max_line_bytes"};
+};
+
 pub const FsReadParams = struct {
     session: []const u8,
     path: []const u8,
     range: ?ByteRange = null,
+    line_range: ?LineRange = null,
 };
 
 /// `text` for UTF-8 files, `base64` otherwise.
@@ -1952,6 +2041,11 @@ pub const FsReadResult = struct {
     text: ?[]const u8 = null,
     base64: ?[]const u8 = null,
     size: i64,
+    first_line: ?i64 = null,
+    last_line: ?i64 = null,
+    total_lines: ?i64 = null,
+    truncated: bool = false,
+    pub const omit_empty = .{"truncated"};
 };
 
 pub const FsWriteParams = struct {
@@ -1973,14 +2067,153 @@ pub const VcsStatusResult = struct {
     pub const omit_empty = .{"changes"};
 };
 
+pub const VcsFileStatus = enum { added, modified, deleted, renamed };
+
+pub const VcsDiffFile = struct {
+    path: []const u8,
+    old_path: ?[]const u8 = null,
+    status: VcsFileStatus,
+    is_test: bool = false,
+    added: i64 = 0,
+    deleted: i64 = 0,
+    pub const omit_empty = .{ "is_test", "added", "deleted" };
+};
+
 pub const VcsDiffParams = struct {
     session: []const u8,
     path: ?[]const u8 = null,
     against: ?[]const u8 = null,
+    /// Optional worker run id: diff that worker's worktree against its base (or `against`).
+    worker: ?[]const u8 = null,
 };
 
 pub const VcsDiffResult = struct {
     diff: []const u8,
+    files: []const VcsDiffFile = &.{},
+    worktree: ?[]const u8 = null,
+    base: ?[]const u8 = null,
+    shared: bool = false,
+    removed: bool = false,
+    pub const omit_empty = .{ "files", "shared", "removed" };
+};
+
+pub const XSessionTrashParams = struct {
+    session: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    force: bool = false,
+    pub const omit_empty = .{"force"};
+};
+
+pub const XSessionTrashResult = struct {
+    trashed: bool,
+    trash_path: []const u8 = "",
+    ended: bool = false,
+    held: bool = false,
+    held_outside: bool = false,
+    lock: ?SessionLockState = null,
+    pub const omit_empty = .{ "trash_path", "ended", "held", "held_outside" };
+};
+
+pub const XSessionUntrashParams = struct {
+    session: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XSessionUntrashResult = struct {
+    restored: bool,
+};
+
+pub const XOpenSessionsOp = enum { get, set };
+
+pub const XOpenSessionEntry = struct {
+    session: []const u8,
+    project: []const u8 = "",
+    root: []const u8 = "",
+    active: bool = false,
+    pub const omit_empty = .{ "project", "root", "active" };
+};
+
+pub const XOpenSessionsParams = struct {
+    op: XOpenSessionsOp = .get,
+    sessions: []const XOpenSessionEntry = &.{},
+    pub const omit_empty = .{ "op", "sessions" };
+};
+
+pub const XOpenSessionsResult = struct {
+    sessions: []const XOpenSessionEntry = &.{},
+    pub const omit_empty = .{"sessions"};
+};
+
+pub const XHostSummaryParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XCacheKind = enum { trash, worktree, cache };
+
+pub const XCacheSummary = struct {
+    path: []const u8,
+    kind: XCacheKind,
+    bytes: i64,
+};
+
+pub const XDirtyWorktree = struct {
+    run_id: []const u8,
+    path: []const u8,
+    branch: []const u8 = "",
+    why: []const u8 = "",
+    needs_you: bool = false,
+    pub const omit_empty = .{ "branch", "why", "needs_you" };
+};
+
+pub const XHostSummaryResult = struct {
+    active_workers: []const WorkerInfo = &.{},
+    cleanup_workers: []const WorkerInfo = &.{},
+    dirty_worktrees: []const XDirtyWorktree = &.{},
+    caches: []const XCacheSummary = &.{},
+    reclaimable_bytes: i64 = 0,
+    pub const omit_empty = .{
+        "active_workers", "cleanup_workers", "dirty_worktrees", "caches", "reclaimable_bytes",
+    };
+};
+
+pub const XWorkerCleanupAction = enum { plan, keep, retry, discard };
+
+pub const XWorkerCleanupParams = struct {
+    action: XWorkerCleanupAction,
+    runs: []const []const u8 = &.{},
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    pub const omit_empty = .{"runs"};
+};
+
+pub const XWorkerCleanupPlanItem = struct {
+    run_id: []const u8,
+    path: []const u8,
+    branch: []const u8 = "",
+    pub const omit_empty = .{"branch"};
+};
+
+pub const XWorkerCleanupResult = struct {
+    ended: []const []const u8 = &.{},
+    failed: []const u8 = "",
+    plan: []const XWorkerCleanupPlanItem = &.{},
+    pub const omit_empty = .{ "ended", "failed", "plan" };
+};
+
+pub const XWorktreeCreateParams = struct {
+    branch: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeCreateResult = struct {
+    path: []const u8,
+    branch: []const u8,
+    created_branch: bool = false,
+    pub const omit_empty = .{"created_branch"};
 };
 
 pub const PtyOpenParams = struct {
@@ -2114,6 +2347,12 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/net/get", XNetGetParams, XNetGetResult),
     types("x-ymir/net/edit", XNetEditParams, XNetEditResult),
     types("x-ymir/net/control", XNetControlParams, XNetControlResult),
+    types("x-ymir/session/trash", XSessionTrashParams, XSessionTrashResult),
+    types("x-ymir/session/untrash", XSessionUntrashParams, XSessionUntrashResult),
+    types("x-ymir/sessions/open", XOpenSessionsParams, XOpenSessionsResult),
+    types("x-ymir/host/summary", XHostSummaryParams, XHostSummaryResult),
+    types("x-ymir/workers/cleanup", XWorkerCleanupParams, XWorkerCleanupResult),
+    types("x-ymir/worktree/create", XWorktreeCreateParams, XWorktreeCreateResult),
 };
 
 comptime {

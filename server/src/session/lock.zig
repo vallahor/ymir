@@ -93,6 +93,27 @@ pub fn busy(gpa: std.mem.Allocator, io: std.Io, db_path: []const u8) error{OutOf
     return false;
 }
 
+/// Non-creating lock probe: true only when the lock file exists and another holder owns it
+/// (or the existing lock file is unsafe). Missing folders or missing lock files report false
+/// without creating a lock file.
+pub fn probe_busy(gpa: std.mem.Allocator, io: std.Io, db_path: []const u8) error{OutOfMemory}!bool {
+    const name = lock_name(gpa, io, db_path) catch |err| switch (err) {
+        error.Busy => return false,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer gpa.free(name);
+    std.Io.Dir.cwd().access(io, name, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => {},
+    };
+    var lock = WriterLock.acquire_name(gpa, name) catch |err| switch (err) {
+        error.Busy => return true,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    lock.release();
+    return false;
+}
+
 /// The pid that the holder of `db_path`'s lock wrote; 0 when not known.
 pub fn holder(gpa: std.mem.Allocator, io: std.Io, db_path: []const u8) u32 {
     const name = lock_name(gpa, io, db_path) catch return 0;

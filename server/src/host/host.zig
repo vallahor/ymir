@@ -46,6 +46,7 @@ const project_settings = @import("project_settings.zig");
 pub const model_catalog = @import("model_catalog.zig");
 pub const provider_settings = @import("provider_settings.zig");
 pub const plugin_settings = @import("plugin_settings.zig");
+pub const gui_ops = @import("gui_ops.zig");
 const Bell = @import("../workers/bell.zig");
 const Prep = @import("../workers/prep.zig");
 
@@ -1228,6 +1229,27 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
     if (index == .@"session/create") return create_session(h, ref, id, params, known);
     if (index == .@"project/sessions") return session_index.serve(h, ref, id, params, known);
     if (index == .@"plan/read") return plans.serve(h, ref, id, params, known);
+    if (index) |host_index| switch (host_index) {
+        .@"x-ymir/session/trash",
+        .@"x-ymir/session/untrash",
+        .@"x-ymir/sessions/open",
+        .@"x-ymir/host/summary",
+        .@"x-ymir/workers/cleanup",
+        .@"x-ymir/worktree/create",
+        => {
+            const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+            return switch (host_index) {
+                .@"x-ymir/session/trash" => gui_ops.serve_session_trash(h, ref, id, raw, known),
+                .@"x-ymir/session/untrash" => gui_ops.serve_session_untrash(h, ref, id, raw, known),
+                .@"x-ymir/sessions/open" => gui_ops.serve_open_sessions(h, ref, id, raw),
+                .@"x-ymir/host/summary" => gui_ops.serve_host_summary(h, ref, id, raw, known),
+                .@"x-ymir/workers/cleanup" => workers.serve_cleanup(h, ref, id, raw),
+                .@"x-ymir/worktree/create" => gui_ops.serve_worktree_create(h, ref, id, raw, known),
+                else => unreachable,
+            };
+        },
+        else => {},
+    };
     const session = string_member(h, params, "session") orelse {
         reply_error(h, ref, id, .method_not_found, method);
         return;
@@ -1946,6 +1968,24 @@ fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force:
     }
     const slot = runners.runner_of(h, session) orelse {
         work.snapshot_invalidate(h, session, null);
+        const arena = h.arena.allocator();
+        if (session_project(h, session, &.{}, null)) |proj_idx| {
+            const root = h.projects.items[proj_idx].root;
+            if (session_module.db_path(arena, root, session)) |db_file| {
+                const is_busy = session_module.lock.probe_busy(arena, h.io, db_file) catch false;
+                if (is_busy) {
+                    reply_raw(
+                        h,
+                        ref,
+                        id,
+                        .result,
+                        "{\"closed\":true,\"held\":true,\"held_outside\":true," ++
+                            "\"lock\":\"held_outside\"}",
+                    );
+                    return;
+                }
+            } else |_| {}
+        }
         reply_raw(h, ref, id, .result, "{\"closed\":true}");
         return;
     };
@@ -2084,7 +2124,7 @@ test "workspace trust: the create guard: forbidden for a client that may not gra
 
 /// Ends the runner of a session in order: the socket closes first, and `runners.gone` kills
 /// the process after the reap grace. Every client loses the session's subscription.
-fn end_session(h: *Host, slot: u32, why: []const u8) void {
+pub fn end_session(h: *Host, slot: u32, why: []const u8) void {
     const runner = &h.runners[slot];
     const session = runner.session;
     work.snapshot_invalidate(h, session, null);

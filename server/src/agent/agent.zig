@@ -449,6 +449,7 @@ const Item = struct {
     audit: i64 = 0,
     approval_nonce: seam.ApprovalNonce = .none,
     tokens_after: i64 = 0,
+    reduction_kind: protocol.ReductionKind = .history_summary,
     retry: union { start: types.Retry, end: types.RetryEnd } = undefined,
     user_input: ?OwnedInput = null,
     user_mode: protocol.TurnMode = .steer,
@@ -537,6 +538,7 @@ const Item = struct {
                 .summary = item.a,
                 .tokens_before = item.audit,
                 .tokens_after = item.tokens_after,
+                .reduction_kind = item.reduction_kind,
             } },
         };
     }
@@ -2613,6 +2615,7 @@ fn fold_if_due(native: *Native) TurnError!void {
     errdefer item.free(native.gpa);
     item.audit = changed.tokens_before;
     item.tokens_after = changed.tokens_after;
+    item.reduction_kind = changed.reduction_kind;
     try native.push(item);
 }
 
@@ -2836,6 +2839,7 @@ fn fold_run(
         .summary = note,
         .tokens_before = tokens_before,
         .tokens_after = tokens_after,
+        .reduction_kind = .history_summary,
     };
 }
 
