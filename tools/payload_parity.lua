@@ -23,8 +23,8 @@
 --                   steer while a turn runs) | {sleep=MS} | {method=NAME, params?} ("$S" in params is the session)
 -- Both servers run as a host on a Unix socket with a private HOME and state, on the same fixture project. The
 -- requests are compared after the normalisation below and nothing else: the arm folder (project, state, home), the
--- session id, run ids, tool call ids, dates, clock times, port numbers, the request id headers and the arm's own
--- notice nonces (see notice_nonces).
+-- session id, run ids, tool call ids, dates, clock times, elapsed and active durations, port numbers, the request id
+-- headers and the arm's own notice nonces (see notice_nonces).
 -- OUT (default $TMPDIR/payload-parity) keeps each arm's requests, events and driver log, and report.md with every
 -- differing part. Prints one line per case and its first difference. Exit 0 when every request is the same or
 -- differs only by an approved difference, 1 otherwise, 2 on a usage error.
@@ -53,12 +53,16 @@ local function fail(code, text)
   os.exit(code)
 end
 
-if not arg[3] then fail(2, 'usage: payload_parity.lua REF_BIN ZIG_BIN FAKE_PROVIDER [OUT] [CASE...]') end
-local ARMS = {{name = 'ref', bin = arg[1]}, {name = 'zig', bin = arg[2]}}
-local FAKE = arg[3]
-local OUT = arg[4] or ((env.get('TMPDIR') or '/tmp') .. '/payload-parity')
-local only, one = {}, nil
-if arg[5] == '--case' then one = arg[6] else for i = 5, #arg do only[arg[i]] = true end end
+local SELF_TEST = arg[1] == '--self-test'
+local ARMS, FAKE, OUT, only, one
+if not SELF_TEST then
+  if not arg[3] then fail(2, 'usage: payload_parity.lua REF_BIN ZIG_BIN FAKE_PROVIDER [OUT] [CASE...]') end
+  ARMS = {{name = 'ref', bin = arg[1]}, {name = 'zig', bin = arg[2]}}
+  FAKE = arg[3]
+  OUT = arg[4] or ((env.get('TMPDIR') or '/tmp') .. '/payload-parity')
+  only, one = {}, nil
+  if arg[5] == '--case' then one = arg[6] else for i = 5, #arg do only[arg[i]] = true end end
+end
 
 local function run(argv, opts)
   local r = proc.run(argv, opts)
@@ -210,6 +214,8 @@ local function normalise(text, arm)
   s = re.gsub(s, [=[(127\.0\.0\.1|localhost):\d+]=], '127.0.0.1:<PORT>')
   -- elapsed times of a run (a clock reading, not server bytes): "[exit 0 · 21 ms]"
   s = re.gsub(s, [=[\b\d+(\.\d+)? ?(ms|s)\]]=], '<ELAPSED>]')
+  -- active durations in worker status, completion and focus notices: "0 s active", "5 min active", "1 h 5 min active"
+  s = re.gsub(s, [=[\b(?:\d+ h )?\d+(?:\.\d+)? ?(?:ms|s|min|d) active\b]=], '<ACTIVE> active')
   s = re.gsub(s, [=[(?i)((x-)?(client-)?request-id: )[^\r\n]*]=], 'request-id: <RID>')
   return s
 end
@@ -235,20 +241,27 @@ local function snip(s, at)
   return (s:sub(from, from + SNIP - 1):gsub('\r', '\\r'):gsub('\n', '\\n'))
 end
 
--- The byte change from approved wording must also explain the HTTP length change.
-local function approved_length(ref, zig, x, y, approved)
+-- The byte change from normalisation and approved wording must match the HTTP Content-Length
+-- difference, and each arm's Content-Length must match its own raw body length.
+local function explained_length(ref, zig, x, y, approved)
   local old = x:match('^Content%-Length: (%d+)$')
   local new = y:match('^Content%-Length: (%d+)$')
-  if not old or not new then return false end
-  local delta = 0
+  if not old or not new then return false, false end
+  local ref_len, zig_len = tonumber(old), tonumber(new)
+  if tostring(ref_len) ~= old or tostring(zig_len) ~= new then return false, false end
+  if ref.raw_len and ref_len ~= ref.raw_len then return false, false end
+  if zig.raw_len and zig_len ~= zig.raw_len then return false, false end
+  local norm_delta = ((zig.raw_len or #zig.body) - #zig.body) - ((ref.raw_len or #ref.body) - #ref.body)
+  local approved_delta = 0
   for _, a in ipairs(approved) do
     if a.pattern and a.content_length then
       local ref_bytes = #ref.body - #re.gsub(ref.body, a.pattern, '')
       local zig_bytes = #zig.body - #re.gsub(zig.body, a.pattern, '')
-      delta = delta + (zig_bytes - ref_bytes)
+      approved_delta = approved_delta + (zig_bytes - ref_bytes)
     end
   end
-  return delta ~= 0 and tonumber(new) - tonumber(old) == delta
+  local delta = norm_delta + approved_delta
+  return zig_len - ref_len == delta, approved_delta ~= 0
 end
 
 -- The differing parts of two requests: {name, ref, zig} with SNIP bytes from 20 before the first differing byte.
@@ -263,11 +276,24 @@ local function compare(ref, zig, approved)
   local raw, out = false, {}
   for _, name in ipairs(names) do
     local x, y = seen[name] or '(none)', by_name[name] or '(none)'
-    if x ~= y then
+    if name == 'header content-length' then
+      local ok, used_approved = explained_length(ref, zig, x, y, approved)
+      if not ok then
+        local rx, ry = x, y
+        if rx == ry or (ref.raw_len and rx ~= 'Content-Length: ' .. ref.raw_len)
+          or (zig.raw_len and ry ~= 'Content-Length: ' .. zig.raw_len) then
+          if ref.raw_len then rx = rx .. ' (raw ' .. ref.raw_len .. ')' end
+          if zig.raw_len then ry = ry .. ' (raw ' .. zig.raw_len .. ')' end
+        end
+        local at = first_diff(rx, ry)
+        out[#out + 1] = {name = name, ref = snip(rx, at), zig = snip(ry, at)}
+      elseif x ~= y and used_approved then
+        raw = true
+      end
+    elseif x ~= y then
       raw = true
       local ax, ay = approve(x, approved), approve(y, approved)
-      local length_ok = name == 'header content-length' and approved_length(ref, zig, x, y, approved)
-      if ax ~= ay and not length_ok then
+      if ax ~= ay then
         local at = first_diff(ax, ay)
         out[#out + 1] = {name = name, ref = snip(ax, at), zig = snip(ay, at)}
       end
@@ -275,6 +301,95 @@ local function compare(ref, zig, approved)
   end
   if #out > 0 then return 'DIFFERS', out end
   return raw and 'approved' or 'same', out
+end
+
+local function self_test()
+  local empty_arm = {literals = {}}
+  local function norm_req(raw_body, cl_override)
+    return {
+      head = {'POST /v1/messages HTTP/1.1', 'Content-Length: ' .. tostring(cl_override or #raw_body)},
+      raw_len = #raw_body,
+      body = normalise(raw_body, empty_arm),
+    }
+  end
+  -- Volatile timing normalisation.
+  assert(normalise('[exit 0 · 4 ms]', empty_arm) == '[exit 0 · <ELAPSED>]')
+  assert(normalise('[exit 0 · 103 ms]', empty_arm) == '[exit 0 · <ELAPSED>]')
+  assert(normalise('1 turns, 105 tokens, 0 s active; answer cost', empty_arm)
+    == '1 turns, 105 tokens, <ACTIVE> active; answer cost')
+  assert(normalise('1 turns, 105 tokens, 12 s active; answer cost', empty_arm)
+    == '1 turns, 105 tokens, <ACTIVE> active; answer cost')
+  assert(normalise('500 ms active, 5 min active, 1 h 5 min active, 2 d active', empty_arm)
+    == '<ACTIVE> active, <ACTIVE> active, <ACTIVE> active, <ACTIVE> active')
+  assert(normalise('short sentences, active verbs, 1 active item', empty_arm)
+    == 'short sentences, active verbs, 1 active item')
+  -- Pure normalisation Content-Length delta (elapsed ms digit count).
+  do
+    local s, parts = compare(
+      norm_req('{"text":"hi\\n[exit 0 · 4 ms]"}'),
+      norm_req('{"text":"hi\\n[exit 0 · 10 ms]"}'),
+      {}
+    )
+    assert(s == 'same' and #parts == 0, 'elapsed delta: ' .. s)
+  end
+  -- Pure normalisation Content-Length delta (active seconds digit count).
+  do
+    local s, parts = compare(
+      norm_req('{"text":"0 s active; done"}'),
+      norm_req('{"text":"12 s active; done"}'),
+      {}
+    )
+    assert(s == 'same' and #parts == 0, 'active delta: ' .. s)
+  end
+  -- Combined approved pattern + normalised elapsed delta (a4 request 6 shape).
+  do
+    local appr = {{id = 'hint', pattern = 'a(?: extra)? b', content_length = true}}
+    local s, parts = compare(
+      norm_req('{"text":"a b [exit 0 · 4 ms]"}'),
+      norm_req('{"text":"a extra b [exit 0 · 10 ms]"}'),
+      appr
+    )
+    assert(s == 'approved' and #parts == 0, 'combined delta: ' .. s)
+  end
+  -- Negative: unexplained Content-Length header mismatch still fails.
+  do
+    local ref = norm_req('{"text":"hi\\n[exit 0 · 4 ms]"}')
+    local zig = norm_req('{"text":"hi\\n[exit 0 · 10 ms]"}', 999)
+    local s, parts = compare(ref, zig, {})
+    assert(s == 'DIFFERS' and #parts == 1 and parts[1].name == 'header content-length', 'header mismatch: ' .. s)
+  end
+  -- Negative: unexplained body byte difference still fails both body and Content-Length.
+  do
+    local s, parts = compare(
+      norm_req('{"text":"hi\\n[exit 0 · 4 ms]"}'),
+      norm_req('{"text":"hi!\\n[exit 0 · 10 ms]"}'),
+      {}
+    )
+    assert(s == 'DIFFERS' and #parts >= 2 and parts[1].name == 'header content-length', 'body mismatch: ' .. s)
+  end
+  -- Negative: lying Content-Length matching ref's number despite differing raw_len still fails.
+  do
+    local ref = norm_req('{"text":"hi\\n[exit 0 · 4 ms]"}')
+    local zig = norm_req('{"text":"hi\\n[exit 0 · 10 ms]"}', ref.raw_len)
+    local s, parts = compare(ref, zig, {})
+    assert(s == 'DIFFERS' and #parts == 1 and parts[1].name == 'header content-length', 'lying cl: ' .. s)
+  end
+  -- Negative: approved + timing delta plus one unexplained extra byte still fails.
+  do
+    local appr = {{id = 'hint', pattern = 'a(?: extra)? b', content_length = true}}
+    local s, parts = compare(
+      norm_req('{"text":"a b [exit 0 · 4 ms]"}'),
+      norm_req('{"text":"a extra b! [exit 0 · 10 ms]"}'),
+      appr
+    )
+    assert(s == 'DIFFERS' and #parts >= 2 and parts[1].name == 'header content-length', 'approved+extra: ' .. s)
+  end
+  print('payload_parity self-test: OK')
+end
+
+if SELF_TEST then
+  self_test()
+  os.exit(0)
 end
 
 local function rules_text(case)
@@ -507,6 +622,7 @@ local function run_arm(case, arm, port)
   if arm.session then table.insert(arm.literals, 1, {arm.session, '<SESSION>'}) end
   for n, nonce in ipairs(notice_nonces(requests)) do arm.literals[#arm.literals + 1] = {'#' .. nonce, '#<NONCE' .. n .. '>'} end
   for _, q in ipairs(requests) do
+    q.raw_len = #q.body
     q.body = normalise(q.body, arm)
     if q.head then
       for n, h in ipairs(q.head) do q.head[n] = normalise(h, arm) end
