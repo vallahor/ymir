@@ -702,6 +702,10 @@ fn app_screen(
     try app.window_themes.start(gpa, io, init.environ_map.get("HOME"));
     try persistence.restore(&app, project_folder);
     try persistence.restore_workers(io, &app);
+    app.alert_state.env_override = ymir_app.dialogs.AlertState.parse_env(
+        init.environ_map.get("YMIR_NOTIFY"),
+    );
+    scan_startup_crashes(gpa, io, persistence.directory(), persistence.root, &app.toasts);
     var renderer: Renderer = undefined;
     try renderer.init(gpa, io, window_options("ymir", options));
     defer renderer.deinit();
@@ -772,6 +776,63 @@ fn finder_reveal(io: std.Io, arena: std.mem.Allocator, path: []const u8) void {
     if (!result.term.success()) std.log.warn("Finder did not reveal {s}", .{path});
 }
 
+/// Scans `<state_dir>/crashes` for unseen `.txt` crash files on startup and posts a toast
+/// (src/gui/app_toasts.odin:108, 210).
+fn scan_startup_crashes(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    state_dir: ?std.Io.Dir,
+    state_root: ?[]const u8,
+    toast_list: *toasts.Toasts,
+) void {
+    const dir = state_dir orelse return;
+    const root = state_root orelse return;
+    var crash_dir = dir.openDir(io, "crashes", .{ .iterate = true }) catch return;
+    defer crash_dir.close(io);
+    var dir_path_buf: [PATH_BYTES_MAX]u8 = undefined;
+    const crash_path = std.mem.print(&dir_path_buf, "{s}/crashes", .{root}) catch return;
+    var newest_buf: [toasts.PATH_BYTES_MAX]u8 = undefined;
+    const found = toasts.scan_unseen_crashes(gpa, io, crash_dir, crash_path, &newest_buf);
+    if (found.count > 0) toast_list.push_crash_notice(found.count, found.path, 0);
+}
+
+/// Delivers a macOS user notification via osascript off the UI thread without shell
+/// interpolation (src/gui/app_dialogs.odin:613).
+fn notify_macos(io: std.Io, title: []const u8, body: []const u8) void {
+    if (builtin.os.tag != .macos) return;
+    const Payload = struct {
+        io: std.Io,
+        title_buf: [128]u8 = undefined,
+        title_len: u8 = 0,
+        body_buf: [ymir_app.dialogs.ALERT_BODY_BYTES_MAX]u8 = undefined,
+        body_len: u16 = 0,
+
+        fn run(payload: @This()) void {
+            const script = "on run {t, m}\ndisplay notification m with title t\nend run";
+            const t = payload.title_buf[0..payload.title_len];
+            const b = payload.body_buf[0..payload.body_len];
+            var child = std.process.spawn(payload.io, .{
+                .argv = &.{ "/usr/bin/osascript", "-e", script, "--", t, b },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            }) catch return;
+            _ = child.wait(payload.io) catch |err| {
+                std.log.warn("Notification process wait failed: {t}", .{err});
+            };
+        }
+    };
+    var payload: Payload = .{ .io = io };
+    const t_len = @min(title.len, payload.title_buf.len);
+    const b_len = @min(body.len, payload.body_buf.len);
+    @memcpy(payload.title_buf[0..t_len], title[0..t_len]);
+    payload.title_len = @intCast(t_len);
+    @memcpy(payload.body_buf[0..b_len], body[0..b_len]);
+    payload.body_len = @intCast(b_len);
+    const thread = std.Thread.spawn(.{}, Payload.run, .{payload}) catch return;
+    thread.detach();
+}
+
 /// The frame loop of the app screen. It draws when an event came, a timer is due or the host
 /// changed the app; after each frame it does what the frame asked (`link.perform`); before each
 /// wait it reads what the host sent, with no wait. The host watch wakes the wait when the host
@@ -805,8 +866,16 @@ fn app_loop(
     var frames: u32 = 0;
     // The open folder chooser is for Settings > Plugins, not for a project.
     var picking_plugin = false;
-    // The program's loop: it ends when the window closes, after `frames_max` or on an error.
-    while (!renderer.quit_requested) {
+    // The program's loop: it ends when the quit guard approves or after `frames_max`.
+    while (!app.quit_dialog.go) {
+        if (renderer.quit_requested) {
+            if (app.request_quit(renderer.now_ms())) break;
+            renderer.quit_requested = false;
+            pending = .input;
+        }
+        if (app.quit_dialog.phase == .pausing and
+            app.quit_dialog.stop_settled(renderer.now_ms(), ymir_app.QuitDialog.QUIT_STOP_MAX_MS))
+            break;
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
         if (renderer.take_picked_folder()) |path| {
@@ -884,6 +953,16 @@ fn app_loop(
             }
             if (app.storage_page.take_show()) |item| {
                 if (loop.state_root) |root| reveal_storage(renderer.io, arena, root, item);
+            }
+            if (app.take_alert()) |notice| {
+                const action = app.alert_state.evaluate(
+                    app.notify_mode,
+                    ymir_app.dialogs.window_focused(false, renderer.is_focused()),
+                    notice.background,
+                    renderer.now_ms(),
+                );
+                if (action.flash) renderer.flash_window();
+                if (action.system_notify) notify_macos(renderer.io, notice.title(), notice.body());
             }
             const storage_changed = Persistence.refresh_storage(renderer.io, app, loop.state_dir);
             const skill_added = @import("skill_install.zig").perform(app, renderer.io, home);

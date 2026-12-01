@@ -17,6 +17,12 @@ pub const Error = ymui.context.Error;
 pub const TOAST_MAX: u32 = 4;
 /// An error toast goes this long after it came.
 pub const ERROR_MS: u64 = 8000;
+/// An Undo toast stays this long (src/gui/app_toasts.odin:23).
+pub const UNDO_MS: u64 = 5000;
+/// Recent errors kept for Settings → Recent errors (src/gui/app_toasts.odin:24).
+pub const HISTORY_MAX: u32 = 20;
+/// Maximum crash log files inspected during startup scan.
+pub const CRASH_FILES_MAX: u32 = 4096;
 /// The pointer over the stack keeps each toast at least this long.
 pub const HOLD_MS: u64 = 1500;
 /// A toast that stays until ✕.
@@ -25,6 +31,8 @@ pub const FOREVER_MS: u64 = 1 << 62;
 pub const TEXT_BYTES_MAX: u32 = 512;
 /// Keep the full path for Copy path, even if the card clips its label.
 pub const PATH_BYTES_MAX: u32 = 4096;
+/// Stored argument/cwd size for Undo actions.
+pub const ARG_BYTES_MAX: u32 = 512;
 
 /// The free space under which the disk toast comes, and over which it can come again.
 pub const DISK_LOW: u64 = 20 << 30;
@@ -43,6 +51,60 @@ pub const Kind = enum(u8) {
     success,
     /// The disk is almost full: "See what takes it" and ✕.
     disk,
+    /// Reversible action: "Undo (⌘Z)" and ✕ (src/gui/app_toasts.odin:98).
+    undo,
+};
+
+/// Reversible action kind linked to a toast (src/gui/app_toasts.odin:28).
+/// Repository (Git/jj) undo kinds are excluded per user decision zig-gui-tabs.
+pub const UndoKind = enum(u8) {
+    none,
+    unhide_project,
+    unhide_session,
+    untrash_session,
+    reopen_session,
+    info,
+    open_storage,
+
+    pub fn is_undoable(kind: UndoKind) bool {
+        return switch (kind) {
+            .unhide_project, .unhide_session, .untrash_session, .reopen_session => true,
+            .none, .info, .open_storage => false,
+        };
+    }
+};
+
+pub const ShortBuf = struct {
+    bytes: [ARG_BYTES_MAX]u8 = undefined,
+    len: u16 = 0,
+
+    pub fn from(value: []const u8) ShortBuf {
+        const clipped = clip_utf8(value, ARG_BYTES_MAX);
+        var out: ShortBuf = .{ .len = @intCast(clipped.len) };
+        @memcpy(out.bytes[0..clipped.len], clipped);
+        return out;
+    }
+
+    pub fn slice(buf: *const ShortBuf) []const u8 {
+        return buf.bytes[0..buf.len];
+    }
+};
+
+pub const HistoryEntry = struct {
+    bytes: [TEXT_BYTES_MAX]u8 = undefined,
+    len: u16 = 0,
+
+    pub fn text(entry: *const HistoryEntry) []const u8 {
+        return entry.bytes[0..entry.len];
+    }
+};
+
+/// Session reference saved before closing a session for close-view Undo
+/// (src/gui/app_toasts.odin:244).
+pub const ClosedRef = struct {
+    path: ShortBuf = .{},
+    cwd: ShortBuf = .{},
+    title: ShortBuf = .{},
 };
 
 pub const Toast = struct {
@@ -51,6 +113,10 @@ pub const Toast = struct {
     /// Distinguish failures that differ only beyond the displayed text.
     tail_hash: ?u64 = null,
     kind: Kind,
+    undo_kind: UndoKind = .none,
+    arg: ShortBuf = .{},
+    cwd: ShortBuf = .{},
+    index: u32 = 0,
     /// The frame clock's time at which it goes.
     until_ms: u64,
     /// Copy was clicked: the button says "Copied".
@@ -61,17 +127,24 @@ pub const Toast = struct {
     }
 };
 
-/// What a click on a toast asks of the frame.
-pub const Action = enum(u8) {
+/// What a click or ⌘Z on a toast asks of the frame (src/gui/app_toasts.odin:118).
+pub const Action = union(enum) {
     none,
     /// The disk toast's "See what takes it".
     open_storage,
+    unhide_project: struct { cwd: ShortBuf, index: u32 },
+    unhide_session: ShortBuf,
+    untrash_session: struct { dest: ShortBuf, orig: ShortBuf },
+    reopen_session: struct { path: ShortBuf, cwd: ShortBuf },
 };
 
 pub const Toasts = struct {
     /// The oldest first.
     list: [TOAST_MAX]Toast = undefined,
     count: u32 = 0,
+    /// Recent errors for Settings → Recent errors, oldest first (src/gui/app_toasts.odin:53).
+    history: [HISTORY_MAX]HistoryEntry = undefined,
+    history_count: u32 = 0,
     /// The disk toast came, and the free space did not rise over `DISK_OK` since.
     disk_warned: bool = false,
     /// The live GUI sets this to its frame clock before it reads a batch of host events.
@@ -79,6 +152,10 @@ pub const Toasts = struct {
 
     pub fn items(toasts: *const Toasts) []const Toast {
         return toasts.list[0..toasts.count];
+    }
+
+    pub fn recent_errors(toasts: *const Toasts) []const HistoryEntry {
+        return toasts.history[0..toasts.history_count];
     }
 
     /// Adds a toast at the bottom; with `TOAST_MAX` shown, the oldest goes.
@@ -102,6 +179,12 @@ pub const Toasts = struct {
         assert(toasts.count < TOAST_MAX);
         var toast: Toast = .{
             .kind = kind,
+            .undo_kind = switch (kind) {
+                .failure => .none,
+                .info, .success => .info,
+                .disk => .open_storage,
+                .undo => .none,
+            },
             .until_ms = until_ms,
             .text_len = @intCast(shown.len),
             .tail_hash = tail_hash,
@@ -111,9 +194,97 @@ pub const Toasts = struct {
         toasts.count += 1;
     }
 
-    /// An error toast that goes after `ERROR_MS`.
+    /// An error toast that goes after `ERROR_MS` and appends to Recent errors history
+    /// (src/gui/app_toasts.odin:81).
     pub fn push_error(toasts: *Toasts, text: []const u8, now_ms: u64) void {
+        if (text.len == 0) return;
+        const shown = clip_utf8(text, TEXT_BYTES_MAX);
+        const same_last_hist = toasts.history_count > 0 and
+            std.mem.eql(u8, toasts.history[toasts.history_count - 1].text(), shown);
+        if (!same_last_hist) {
+            if (toasts.history_count == HISTORY_MAX) {
+                @memmove(toasts.history[0 .. HISTORY_MAX - 1], toasts.history[1..HISTORY_MAX]);
+                toasts.history_count -= 1;
+            }
+            var entry: HistoryEntry = .{ .len = @intCast(shown.len) };
+            @memcpy(entry.bytes[0..shown.len], shown);
+            toasts.history[toasts.history_count] = entry;
+            toasts.history_count += 1;
+        }
         toasts.push(.failure, text, now_ms +| ERROR_MS);
+    }
+
+    /// Stores an Undo toast with its reversal data (src/gui/app_toasts.odin:98).
+    pub fn push_undo(
+        toasts: *Toasts,
+        text: []const u8,
+        undo_kind: UndoKind,
+        arg: []const u8,
+        cwd: []const u8,
+        index: u32,
+        now_ms: u64,
+    ) void {
+        if (toasts.count == TOAST_MAX) toasts.remove(0);
+        const shown = clip_utf8(text, TEXT_BYTES_MAX);
+        var toast: Toast = .{
+            .kind = .undo,
+            .undo_kind = undo_kind,
+            .arg = ShortBuf.from(arg),
+            .cwd = ShortBuf.from(cwd),
+            .index = index,
+            .until_ms = now_ms +| UNDO_MS,
+            .text_len = @intCast(shown.len),
+        };
+        @memcpy(toast.text_bytes[0..shown.len], shown);
+        toasts.list[toasts.count] = toast;
+        toasts.count += 1;
+    }
+
+    /// Shows a startup crash log notice when unseen crash files exist
+    /// (src/gui/app_toasts.odin:108).
+    pub fn push_crash_notice(
+        toasts: *Toasts,
+        count: u32,
+        newest_path: []const u8,
+        now_ms: u64,
+    ) void {
+        if (count == 0 or newest_path.len == 0) return;
+        var buf: [TEXT_BYTES_MAX]u8 = undefined;
+        const msg = std.mem.print(&buf, "Ymir crashed ({d} new crash log): {s}", .{
+            count,
+            clip_utf8(newest_path, TEXT_BYTES_MAX - 48),
+        }) catch return;
+        toasts.push(.info, msg, now_ms +| ERROR_MS);
+    }
+
+    /// Executes and removes the action linked to toast `index` (src/gui/app_toasts.odin:118).
+    pub fn undo_toast(toasts: *Toasts, index: u32) Action {
+        assert(index < toasts.count);
+        const toast = toasts.list[index];
+        const action: Action = switch (toast.undo_kind) {
+            .none, .info => .none,
+            .unhide_project => .{ .unhide_project = .{ .cwd = toast.arg, .index = toast.index } },
+            .unhide_session => .{ .unhide_session = toast.arg },
+            .untrash_session => .{ .untrash_session = .{ .dest = toast.arg, .orig = toast.cwd } },
+            .reopen_session => .{ .reopen_session = .{ .path = toast.arg, .cwd = toast.cwd } },
+            .open_storage => .open_storage,
+        };
+        toasts.remove(index);
+        return action;
+    }
+
+    /// Runs the newest Undo toast on ⌘Z when outside an active text edit
+    /// (src/gui/app_toasts.odin:146).
+    pub fn undo_key(toasts: *Toasts, allow_undo: bool) Action {
+        if (!allow_undo) return .none;
+        var index = toasts.count;
+        while (index > 0) {
+            index -= 1;
+            if (toasts.list[index].undo_kind.is_undoable()) {
+                return toasts.undo_toast(index);
+            }
+        }
+        return .none;
     }
 
     /// Only newly completed items of the open session reach this path, never snapshot rows.
@@ -154,6 +325,89 @@ pub const Toasts = struct {
         toasts.push(.disk, text, FOREVER_MS);
     }
 };
+
+/// Chooses the session title for a close-view Undo toast (src/gui/app_toasts.odin:157).
+pub fn closed_title(session_name: []const u8, cached_title: []const u8) []const u8 {
+    if (session_name.len > 0) return session_name;
+    return cached_title;
+}
+
+/// Captures a session reference and title before closing a view (src/gui/app_toasts.odin:244).
+pub fn closing_ref(
+    present: bool,
+    session_file: []const u8,
+    cwd: []const u8,
+    session_name: []const u8,
+    cached_title: []const u8,
+) ?ClosedRef {
+    if (!present or session_file.len == 0) return null;
+    const raw_title = closed_title(session_name, cached_title);
+    const title = if (raw_title.len > 0) raw_title else std.fs.path.stem(session_file);
+    return .{
+        .path = ShortBuf.from(session_file),
+        .cwd = ShortBuf.from(cwd),
+        .title = ShortBuf.from(title),
+    };
+}
+
+/// Scans `dir` for unseen `.txt` crash files newer than `dir/seen` and updates `dir/seen`
+/// (src/platform/crash_log.odin:90, src/gui/app_toasts.odin:108).
+pub fn scan_unseen_crashes(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    dir_path: []const u8,
+    newest_out: *[PATH_BYTES_MAX]u8,
+) struct { count: u32, path: []const u8 } {
+    var seen_buf: [256]u8 = undefined;
+    const seen = blk: {
+        const file = dir.openFile(io, "seen", .{}) catch break :blk "";
+        defer file.close(io);
+        const n = file.readPositionalAll(io, &seen_buf, 0) catch break :blk "";
+        break :blk std.mem.trim(u8, seen_buf[0..n], "\r\n ");
+    };
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    var it = dir.iterate();
+    var scanned: u32 = 0;
+    while (scanned < CRASH_FILES_MAX) : (scanned += 1) {
+        const entry = (it.next(io) catch break) orelse break;
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".txt")) continue;
+        const copy = gpa.dupe(u8, entry.name) catch break;
+        names.append(gpa, copy) catch {
+            gpa.free(copy);
+            break;
+        };
+    }
+    if (names.items.len == 0) return .{ .count = 0, .path = "" };
+    const less_than = struct {
+        fn cmp(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.cmp;
+    std.mem.sort([]u8, names.items, {}, less_than);
+    var count: u32 = 0;
+    for (names.items) |name| {
+        if (std.mem.order(u8, name, seen) == .gt) count += 1;
+    }
+    if (count == 0) return .{ .count = 0, .path = "" };
+    const newest = names.items[names.items.len - 1];
+    if (dir.createFile(io, "seen", .{ .truncate = true })) |seen_file| {
+        defer seen_file.close(io);
+        seen_file.writeStreamingAll(io, newest) catch |err| {
+            std.log.warn("Could not update crash seen marker: {t}", .{err});
+        };
+    } else |_| {}
+    const full = std.mem.print(newest_out, "{s}/{s}", .{ dir_path, newest }) catch return .{
+        .count = 0,
+        .path = "",
+    };
+    return .{ .count = count, .path = full };
+}
 
 /// A size in bytes for a person: "1.5 GB" from a GiB on, "12.0 MB" from a MiB on, else KB
 /// rounded up.
@@ -249,11 +503,30 @@ fn error_card(
     return message;
 }
 
+/// Computes the bottom-edge Y for the toast stack so it clears the composer when the composer
+/// extends beneath the bottom-right corner (src/gui/app_toasts.odin:175).
+pub fn stack_base_y(ctx: *const Context, toast_width: f32) f32 {
+    const scale = ctx.metrics.line / 20;
+    const margin = 16 * scale;
+    const base = ctx.metrics.size.height - margin;
+    const composer_id = ctx.find_tag("prompt_card") orelse return base;
+    const c = ctx.box_of(composer_id) orelse return base;
+    if (c.x + c.width > ctx.metrics.size.width - toast_width - margin and c.y < base) {
+        return @min(base, c.y - 8 * scale);
+    }
+    return base;
+}
+
 /// The pointer over the stack holds its toasts, even on the frame when their time runs out.
 pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const now = ctx.now_ms;
     if (toasts.count == 0) return .none;
     const pixel = ctx.metrics.unit == .pixel;
+    const scale = ctx.metrics.line / 20;
+    const toast_w = @min(380 * scale, @max(0, ctx.metrics.size.width - 2 * ctx.metrics.gap(.xl)));
+    const default_base = ctx.metrics.size.height - 16 * scale;
+    const base_y = if (pixel) stack_base_y(ctx, toast_w) else default_base;
+    const lift_y = if (pixel and base_y < default_base) default_base - base_y else 0;
     // The stack's padding is its space from the frame's edges.
     const stack_id = try ymui.layer_begin(ctx, @src(), .{
         .layer = .toast,
@@ -280,6 +553,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     }
     if (toasts.count == 0) ctx.refresh(@src());
     var action: Action = .none;
+    var undo_at: ?u32 = null;
     var removed: ?u32 = null;
     for (toasts.list[0..toasts.count], 0..) |*toast, index_usize| {
         const at: u32 = @intCast(index_usize);
@@ -287,7 +561,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         const border: ymui.command.ColorToken = switch (toast.kind) {
             .failure => .danger,
             .success => .success,
-            .info, .disk => .border_focus,
+            .info, .disk, .undo => .border_focus,
         };
         const key: ymui.id.Key = .{ .number = at };
         var card: ymui.element.BoxOptions = if (pixel)
@@ -309,6 +583,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             .failure => if (toast.copied) "Copied" else "Copy",
             .success => if (toast.copied) "Copied" else "Copy path",
             .disk => "See what takes it",
+            .undo => "Undo (⌘Z)",
             .info => null,
         };
         const message = if (pixel and toast.kind == .failure)
@@ -321,6 +596,9 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         } else {
             try ymui.toast_card.message(ctx, @src(), toast.text());
         }
+        if (toast.kind == .failure or toast.kind == .info) {
+            try ymui.tooltip(ctx, card_id, toast.text(), .above);
+        }
         if (button_text) |label| {
             if (try ymui.toast_card.button(ctx, @src(), .{ .action = label }, "toast_button")) {
                 switch (toast.kind) {
@@ -328,7 +606,11 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
                         try ctx.copy(toast.text());
                         toast.copied = true;
                     },
-                    .disk => action = .open_storage,
+                    .disk => {
+                        action = .open_storage;
+                        removed = at;
+                    },
+                    .undo => undo_at = at,
                     .info => unreachable, // There is no button.
                 }
             }
@@ -342,14 +624,74 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         try ymui.tooltip(ctx, ymui.id.make(card_id, close_src, .none), "Dismiss", .above);
         ymui.box_end(ctx);
     }
+    if (lift_y > 0) {
+        _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = lift_y } });
+        ymui.box_end(ctx);
+    }
     ymui.layer_end(ctx);
-    if (removed) |at| {
+    if (undo_at) |at| {
+        action = toasts.undo_toast(at);
+        ctx.refresh(@src());
+    } else if (removed) |at| {
         toasts.remove(at);
         ctx.refresh(@src());
     }
     return action;
 }
 
+/// Settings → Recent errors section: newest first, each with Copy (src/gui/app_toasts.odin:224).
+pub fn draw_recent_errors(toasts: *const Toasts, ctx: *Context) Error!void {
+    const controls = @import("settings_controls.zig");
+    try controls.section_header(ctx, @src(), "Recent errors", .{});
+    const hist = toasts.recent_errors();
+    if (hist.len == 0) {
+        _ = try ymui.label(ctx, @src(), "No errors yet", .{
+            .tag = "recent_errors_empty",
+            .color = .muted,
+            .role = .small,
+        });
+        return;
+    }
+    var index = hist.len;
+    while (index > 0) {
+        index -= 1;
+        try draw_recent_error_row(ctx, @intCast(index), hist[index].text());
+    }
+}
+
+/// Draws one recent error row in Settings → Recent errors (src/gui/app_toasts.odin:233).
+fn draw_recent_error_row(ctx: *Context, index: u32, err_text: []const u8) Error!void {
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .number = index },
+        .tag = "recent_error_row",
+        .width = .grow,
+        .padding = .sm,
+        .gap = .md,
+        .align_y = .center,
+        .fill = .surface,
+        .border = .thin,
+        .border_color = .border,
+        .radius = .round,
+    });
+    defer ymui.row_end(ctx);
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+    _ = try ymui.label(ctx, @src(), err_text, .{
+        .role = .small,
+        .color = .danger,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+    if (try ymui.buttons.button(ctx, @src(), "Copy", .{
+        .key = .{ .number = index },
+        .tag = "copy_err",
+        .variant = .subtle,
+        .size = .compact,
+    })) {
+        try ctx.copy(err_text);
+    }
+}
+
+// reference: src/gui/app_toasts.odin:216
 test "toasts: a success action copies the full path" {
     const Screen = struct {
         toasts: Toasts = .{},

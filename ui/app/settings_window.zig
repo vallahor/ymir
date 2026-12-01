@@ -196,6 +196,7 @@ pub const Window = struct {
         storage_page: *StoragePage,
         install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
+        toasts: *const @import("toasts.zig").Toasts,
         main_session: bool,
     ) Error!?Action {
         std.debug.assert(window.shown);
@@ -356,6 +357,7 @@ pub const Window = struct {
             storage_page,
             install_skills,
             pulls,
+            toasts,
             main_session,
         );
         if (!window.shown or window.schema_page != .github) pulls.draft.clear();
@@ -781,6 +783,7 @@ pub const Window = struct {
         storage_page: *StoragePage,
         install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
+        toasts: *const @import("toasts.zig").Toasts,
         main_session: bool,
     ) Error!?Action {
         const page = window.schema_page orelse {
@@ -872,16 +875,19 @@ pub const Window = struct {
                 .tag = "settings_session_note",
                 .color = .muted,
             });
+            if (page == .advanced) try @import("toasts.zig").draw_recent_errors(toasts, ctx);
             return null;
         }
-        return switch (page) {
+        const result = switch (page) {
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
             .context => if (palette.schema.context) |settings|
-                window.context_rows(ctx, settings)
+                try window.context_rows(ctx, settings)
             else
-                window.schema_rows(ctx, palette, status, page),
-            else => window.schema_rows(ctx, palette, status, page),
+                try window.schema_rows(ctx, palette, status, page),
+            else => try window.schema_rows(ctx, palette, status, page),
         };
+        if (page == .advanced) try @import("toasts.zig").draw_recent_errors(toasts, ctx);
+        return result;
     }
 
     fn rich_blocks_row(ctx: *Context, enabled: *bool) Error!void {

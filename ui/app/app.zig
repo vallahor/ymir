@@ -33,7 +33,11 @@ const crumb_menu_file = @import("crumb_menu.zig");
 const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
 const toasts_file = @import("toasts.zig");
+const dialogs_file = @import("dialogs.zig");
 const EndSession = @import("EndSession.zig");
+const QuitDialog = @import("QuitDialog.zig");
+const CleanupDialog = @import("CleanupDialog.zig");
+const state_file = @import("state.zig");
 const worker_tabs = @import("worker_tabs.zig");
 const session_views = @import("session_views.zig");
 const start_view = @import("start_view.zig");
@@ -133,6 +137,13 @@ pub const Intent = union(enum) {
     end_request: u32,
     /// The End session dialog's choice (`end_taken`): `session/close` with force.
     end_session,
+    /// Cancel all pending open dialogs on a session or project change
+    /// (src/gui/app_dialogs.odin:75).
+    cancel_dialogs,
+    /// Pause live worker trees when quitting with Stop and save (src/gui/app_quit.odin:128).
+    quit_pause_workers,
+    /// Fetch discard plan or resolve waiting worker cleanups (src/gui/app_cleanup.odin:83).
+    cleanup_request,
 };
 
 /// What a key does in the app.
@@ -289,6 +300,29 @@ pub const App = struct {
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
     end_taken: ?EndSession.Taken = null,
+    /// Quit guard modal when workers are running (src/gui/app_quit.odin).
+    quit_dialog: QuitDialog = .{},
+    quit_workers: state_file.QuitWorkers = .ask,
+    quit_workers_changed: bool = false,
+    /// True when attached to a remote server: quit forces Keep (src/gui/app_quit.odin:34).
+    remote_host: bool = false,
+    /// Worker cleanup modal (src/gui/app_cleanup.odin).
+    cleanup: CleanupDialog = .{},
+    cleanup_pending: ?CleanupDialog.PendingRequest = null,
+    /// Pending dialog cancellations queued on session/project switch (src/gui/app_dialogs.odin:75).
+    pending_dialog_cancels: dialogs_file.PendingCancels = .{},
+    /// Session attention watcher and throttled alert state (src/gui/app_dialogs.odin:522-609).
+    notify_watch: dialogs_file.NotifyWatch = .{},
+    alert_state: dialogs_file.AlertState = .{},
+    notify_mode: state_file.NotifyMode = .flash,
+    pending_alert: ?dialogs_file.AlertNotice = null,
+    /// Count of settled turns observed on the open session for `notify_step`.
+    notify_settled: u64 = 0,
+    notify_was_busy: bool = false,
+    /// Pending undo action that needs host/state persistence outside App.
+    pending_undo: ?toasts_file.Action = null,
+    /// Worker bar planner popup toggle state (src/gui/app_dialogs.odin:253).
+    worker_plan_popup_open: bool = false,
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
     worker_bar_bottom: bool = false,
@@ -1064,7 +1098,16 @@ pub const App = struct {
             return .load_diff;
         }
         if (app.active_worker_tab() != null) switch (intent) {
-            .none, .open, .create, .worker_read, .list_paths, .read_path => {},
+            .none,
+            .open,
+            .create,
+            .worker_read,
+            .list_paths,
+            .read_path,
+            .cancel_dialogs,
+            .quit_pause_workers,
+            .cleanup_request,
+            => {},
             else => return .none,
         };
         return intent;
@@ -1081,6 +1124,155 @@ pub const App = struct {
         if (ctx.now_ms >= since +| STOP_WAIT_MS) return false;
         ctx.wake_at(since +| STOP_WAIT_MS, @src());
         return true;
+    }
+
+    /// Cancels all open pending dialogs on the active session before switching sessions or
+    /// projects (src/gui/app_dialogs.odin:75).
+    pub fn cancel_all_dialogs(app: *App) u32 {
+        const session = app.current() orelse return 0;
+        const added = app.pending_dialog_cancels.collect_open(session, &app.timeline);
+        if (added > 0) {
+            app.card.answered = true;
+            app.ask(.cancel_dialogs);
+        }
+        return added;
+    }
+
+    /// Collects live worker snapshots of the open window for the quit guard
+    /// (src/gui/app_quit.odin:39).
+    pub fn collect_quit_workers(
+        app: *const App,
+        out: *[QuitDialog.LIVE_MAX]QuitDialog.WorkerSnap,
+    ) []const QuitDialog.WorkerSnap {
+        var count: usize = 0;
+        const n = app.worker_count();
+        for (0..n) |i| {
+            const idx: u32 = @intCast(i);
+            if (app.workers.states[idx] != .running) continue;
+            if (count >= QuitDialog.LIVE_MAX) break;
+            const id = app.workers.session_id(idx);
+            const title = app.worker_label(idx);
+            out[count] = .{
+                .id = id,
+                .name = id,
+                .display_title = title,
+                .task = title,
+                .model = app.status.model(),
+                .session_file = app.current() orelse "",
+                .running = true,
+                .paused = false,
+                .is_ymir = true,
+            };
+            count += 1;
+        }
+        return out[0..count];
+    }
+
+    /// Evaluates a window close / app quit request (src/gui/app_quit.odin:94).
+    /// Returns true if the app may quit immediately; false if the quit dialog opened.
+    pub fn request_quit(app: *App, now_ms: u64) bool {
+        var live_buf: [QuitDialog.LIVE_MAX]QuitDialog.WorkerSnap = undefined;
+        const live = app.collect_quit_workers(&live_buf);
+        const outcome = app.quit_dialog.request(&app.quit_workers, app.remote_host, live.len);
+        if (outcome.remember_setting != null) app.quit_workers_changed = true;
+        if (outcome.pause_workers) {
+            app.quit_dialog.begin_stop(if (live.len > 0) 1 else 0, now_ms);
+            app.ask(.quit_pause_workers);
+        }
+        return outcome.should_quit;
+    }
+
+    /// Returns and clears the latest attention notice produced by `notify_tick`.
+    pub fn take_alert(app: *App) ?dialogs_file.AlertNotice {
+        const notice = app.pending_alert;
+        app.pending_alert = null;
+        return notice;
+    }
+
+    /// Returns and clears any pending toast undo action that the host shell persists.
+    pub fn take_undo(app: *App) ?toasts_file.Action {
+        const action = app.pending_undo;
+        app.pending_undo = null;
+        return action;
+    }
+
+    /// Applies a toast action (Open Storage, Reopen Session, or Undo reversal)
+    /// (src/gui/app_toasts.odin:118).
+    pub fn apply_toast_action(app: *App, ctx: *Context, action: toasts_file.Action) void {
+        switch (action) {
+            .none => return,
+            .open_storage => {
+                app.settings_window.open_page(.storage);
+                ctx.refresh(@src());
+            },
+            .reopen_session => |reopen| {
+                if (app.find_session(reopen.path.slice())) |idx| {
+                    app.ask(.{ .open = idx });
+                } else {
+                    app.pending_undo = action;
+                }
+                ctx.refresh(@src());
+            },
+            .unhide_project, .unhide_session, .untrash_session => {
+                app.pending_undo = action;
+                ctx.refresh(@src());
+            },
+        }
+    }
+
+    /// Handles ⌘Z outside an active text edit (or in an empty composer) to run the newest
+    /// Undo toast (src/gui/app_toasts.odin:146).
+    fn handle_undo_key(app: *App, ctx: *Context) bool {
+        if (app.toasts.count == 0) return false;
+        const prompt_id = ctx.find_tag("prompt") orelse .none;
+        const allow_undo = ctx.focus == .none or
+            (ctx.focus == prompt_id and app.composer.text().len == 0);
+        if (!allow_undo) return false;
+        for (ctx.frame_events()) |*ev| {
+            if (ev.handled or ev.data != .key) continue;
+            const key = ev.data.key;
+            if (key.action != .press) continue;
+            const cmd = key.mods.super or key.mods.ctrl;
+            if (!cmd or key.mods.shift or key.mods.alt) continue;
+            if (key.code != .codepoint or (key.codepoint != 'z' and key.codepoint != 'Z')) continue;
+            const action = app.toasts.undo_key(true);
+            if (action == .none) return false;
+            ctx.handle(ev, @src());
+            app.apply_toast_action(ctx, action);
+            return true;
+        }
+        return false;
+    }
+
+    /// Evaluates session attention transitions for the open session and schedules wake timers
+    /// (src/gui/app_dialogs.odin:594).
+    fn tick_notifications(app: *App, ctx: *Context) void {
+        if (app.current() == null) return;
+        const busy = app.turn_running() or app.command_running();
+        if (app.notify_was_busy and !busy) {
+            app.notify_settled += 1;
+        }
+        app.notify_was_busy = busy;
+        const snap: dialogs_file.NotifySnap = .{
+            .busy = busy,
+            .dialogs = card_file.open_request_count(&app.timeline),
+            .settled = app.notify_settled,
+            .aborted = false,
+            .failed = app.timeline.rows.len > 0 and
+                app.timeline.row(@intCast(app.timeline.rows.len - 1)).state == .failed,
+            .exited = false,
+        };
+        if (dialogs_file.notify_tick_session(
+            &app.notify_watch,
+            snap,
+            ctx.now_ms,
+            app.project_name(),
+            card_file.newest_open_request_title(&app.timeline),
+            false,
+            ctx,
+        )) |notice| {
+            app.pending_alert = notice;
+        }
     }
 
     /// The row menu's End session (src/gui/app_end_session.odin:85): the session open in this
@@ -1150,9 +1342,15 @@ pub const App = struct {
         app.files.dismiss_menu(ctx);
         if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
         const worker_view = app.active_worker_tab() != null;
+        if (app.focus == .composer and !worker_view and
+            !app.quit_dialog.open and !app.cleanup.open)
+        {
+            app.card.note_typing(ctx, true);
+        }
         const edit = &app.composer.undo;
-        const typing = edit.kind != .none and ctx.now_ms -| edit.kind_ms <=
-            ymui.text_input.Undo.GROUP_MS;
+        const typing = (edit.kind != .none and ctx.now_ms -| edit.kind_ms <=
+            ymui.text_input.Undo.GROUP_MS) or
+            app.card.since_typed(ctx.now_ms) < dialogs_file.DIALOG_TYPING_GUARD_MS;
         const card_row: ?u32 = if (!worker_view and app.current() != null)
             try app.card.sync(app.gpa, ctx, &app.timeline, typing or app.modal_shown)
         else
@@ -1207,6 +1405,7 @@ pub const App = struct {
                     &app.storage_page,
                     &app.install_skills,
                     &app.pulls,
+                    &app.toasts,
                     app.current() != null and !worker_view,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
@@ -1281,7 +1480,10 @@ pub const App = struct {
                 try app.terminals.input(ctx, app.gpa);
             }
         }
-        if (worker_view) {
+        const blocking_modal = app.quit_dialog.open or app.cleanup.open or app.end_session.open;
+        if (blocking_modal) {
+            // Modal dialogs own keyboard and paste events when open.
+        } else if (worker_view) {
             try app.take_keys(ctx);
         } else if (card_row) |row| {
             const view = app.timeline.row(row);
@@ -1328,7 +1530,7 @@ pub const App = struct {
                 }
                 if (!app.menu.active and !app.mention.active) app.queue_keys(ctx);
             }
-            if (!finding) try app.take_keys(ctx);
+            if (!finding and !app.handle_undo_key(ctx)) try app.take_keys(ctx);
             // The menu opened the navigation: it takes the keys of this frame that came after.
             if (app.palette.shown) try app.palette_keys(ctx);
         }
@@ -1553,13 +1755,49 @@ pub const App = struct {
         }
         frame_layout.cards_end(ctx);
         try app.files.draw_finder(ctx);
-        // The storage view comes with the settings.
-        _ = try toasts_file.draw(&app.toasts, ctx);
+        const toast_action = try toasts_file.draw(&app.toasts, ctx);
+        app.apply_toast_action(ctx, toast_action);
         try app.end_session.draw(ctx);
         if (app.end_session.take()) |taken| {
             app.end_taken = taken;
             app.ask(.end_session);
         }
+        var quit_live_buf: [QuitDialog.LIVE_MAX]QuitDialog.WorkerSnap = undefined;
+        const quit_live_list = app.collect_quit_workers(&quit_live_buf);
+        try app.quit_dialog.draw(ctx, quit_live_list, &app.quit_workers);
+        if (app.quit_dialog.take_outcome()) |outcome| {
+            if (outcome.remember_setting != null) app.quit_workers_changed = true;
+            if (outcome.pause_workers) {
+                app.quit_dialog.begin_stop(if (quit_live_list.len > 0) 1 else 0, ctx.now_ms);
+                app.ask(.quit_pause_workers);
+            }
+        }
+        try app.cleanup.draw(ctx);
+        if (app.cleanup.take_request()) |req| {
+            app.cleanup_pending = req;
+            app.ask(.cleanup_request);
+        }
+        const cleanup_done = app.cleanup.tick();
+        if (cleanup_done.finished) {
+            if (cleanup_done.failed) {
+                app.toasts.push_error(cleanup_done.toast_text(), ctx.now_ms);
+            } else {
+                const until = ctx.now_ms +| toasts_file.ERROR_MS;
+                app.toasts.push(.info, cleanup_done.toast_text(), until);
+            }
+            if (app.current() != null and cleanup_done.ended_count > 0) {
+                const list = &app.views.items[0].dismissed;
+                if (list.reserve(app.gpa, cleanup_done.ended_count)) {
+                    for (0..cleanup_done.ended_count) |i| {
+                        list.hide(cleanup_done.ended_at(@intCast(i)), .done);
+                    }
+                } else |err| {
+                    std.log.warn("Could not reserve dismissed workers: {t}", .{err});
+                }
+            }
+            ctx.refresh(@src());
+        }
+        app.tick_notifications(ctx);
         frame_layout.frame_end(ctx);
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
@@ -1795,14 +2033,39 @@ pub const App = struct {
         });
         defer ymui.row_end(ctx);
 
+        const worker_idx = app.workers.index_at(tab);
         const back = "Back to main";
+        const answer_label = "Answer in session";
+        const has_dialog = card_file.open_request(&app.timeline) != null;
+        if (has_dialog) app.card.blur(ctx);
         const title = app.worker_tab_label(tab);
         const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
-        const reserve = @min(ctx.text_size(.ui, back).width + 2 * inset, width * 0.24);
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = reserve } });
-        ymui.box_end(ctx);
+        const back_w = @min(ctx.text_size(.ui, back).width + 2 * inset, width * 0.24);
+        const ans_w = if (has_dialog)
+            @min(ctx.text_size(.ui, answer_label).width + 2 * inset, width * 0.18) + inset
+        else
+            0;
+        const planner_w = @min(ctx.text_size(.ui, "planner").width + 2 * inset, width * 0.25);
+        const reserve = @max(planner_w, back_w + ans_w);
+        {
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .{ .fixed = reserve },
+                .align_x = .start,
+            });
+            defer ymui.row_end(ctx);
+            const has_plan = app.workers.plan_lengths[worker_idx] > 0;
+            const planner_tip: []const u8 = if (has_plan) "planner" else "No current own plan";
+            const planner_src = @src();
+            if (try ymui.button(ctx, planner_src, "planner", .{ .tag = "worker_planner" })) {
+                app.worker_plan_popup_open = !app.worker_plan_popup_open;
+                ctx.refresh(@src());
+            }
+            if (ctx.find_tag("worker_planner")) |pid| {
+                try ymui.tooltip(ctx, pid, planner_tip, .above);
+            }
+        }
         const owner = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = app.workers.view_keys[app.workers.index_at(tab)] },
+            .key = .{ .number = app.workers.view_keys[worker_idx] },
             .tag = "worker_bar_title",
             .width = .grow,
             .align_x = .center,
@@ -1811,12 +2074,25 @@ pub const App = struct {
         ymui.row_end(ctx);
         var buf: [TITLE_BYTES_MAX + "\nRuns on its own · Cancelled".len]u8 = undefined;
         const tip = std.mem.print(&buf, "{s}\nRuns on its own · {s}", .{
-            title, app.workers.status(app.workers.index_at(tab)),
+            title, app.workers.status(worker_idx),
         }) catch unreachable;
         try ymui.tooltip(ctx, owner, tip, .above);
 
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = reserve }, .align_x = .end });
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .{ .fixed = reserve },
+            .align_x = .end,
+            .gap = .sm,
+        });
         defer ymui.row_end(ctx);
+        if (has_dialog) {
+            if (try ymui.buttons.button(ctx, @src(), answer_label, .{
+                .tag = "wbar_answer",
+                .variant = .primary,
+            })) {
+                app.activate_worker_tab(null);
+                ctx.refresh(@src());
+            }
+        }
         if (try ymui.button(ctx, @src(), back, .{ .tag = "worker_bar_back" })) {
             app.activate_worker_tab(null);
             ctx.refresh(@src());
