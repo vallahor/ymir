@@ -4128,7 +4128,7 @@ pub const App = struct {
     /// asks for the lists of the session once.
     fn follow_menu(app: *App, ctx: *Context) Error!void {
         const was_active = app.menu.active;
-        if (app.menu.follow(app.composer.text())) ctx.refresh(@src());
+        if (app.menu.follow(app.composer.text(), app.composer.caret)) ctx.refresh(@src());
         if (app.current() == null) return;
         if (!was_active and app.menu.active and !app.palette.loaded) app.ask(.palette_load);
         if (app.menu.take_pending(&app.palette, &app.status)) |choice| {
@@ -4156,6 +4156,12 @@ pub const App = struct {
                 const value = std.mem.print(&part.bytes, "/{s} ", .{name}) catch unreachable;
                 part.len = @intCast(value.len);
                 edit.caret = part.len;
+                // A `$` token goes and the skill opens the text (src/trigger/trigger.odin:194).
+                if (app.menu.trigger == .skill) {
+                    const prompt = app.composer.text();
+                    const caret = app.composer.caret;
+                    edit = slash_menu_file.skill_edit(prompt, app.menu.start, caret, value);
+                }
                 try app.composer.apply(app.gpa, edit, ctx.now_ms);
                 app.focus = .composer;
             },
@@ -4163,7 +4169,7 @@ pub const App = struct {
             .toggle_changes, .compact, .copy_session_path => unreachable,
             .manage_skills, .skills_menu, .session => unreachable,
         }
-        _ = app.menu.follow(app.composer.text());
+        _ = app.menu.follow(app.composer.text(), app.composer.caret);
     }
 
     /// The lines a popup takes in the frame flow.

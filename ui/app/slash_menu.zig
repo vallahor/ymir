@@ -8,6 +8,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
+const mention_file = @import("mention.zig");
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
@@ -38,8 +39,15 @@ pub const Choice = union(enum) {
     submit,
 };
 
+/// What opened the menu: `/` at the start of the text (commands), or a `$` token at the
+/// caret (skills, src/trigger/trigger.odin:31).
+pub const Trigger = enum(u8) { slash, skill };
+
 pub const SlashMenu = struct {
-    /// The word after `/` that the rows are for.
+    trigger: Trigger = .slash,
+    /// The byte of the `$` of a skill token.
+    start: u32 = 0,
+    /// The word after `/` or `$` that the rows are for.
     word_bytes: [FILTER_BYTES_MAX]u8 = undefined,
     word_len: u8 = 0,
     /// The text is `/` and a word.
@@ -55,15 +63,26 @@ pub const SlashMenu = struct {
         return menu.word_bytes[0..menu.word_len];
     }
 
-    /// Follows the composer's text. True when the menu changed: the frame draws it again.
-    pub fn follow(menu: *SlashMenu, text: []const u8) bool {
-        const typed = slash_word(text) orelse {
+    /// Follows the composer's text and caret. True when the menu changed: the frame draws it
+    /// again.
+    pub fn follow(menu: *SlashMenu, text: []const u8, caret: u32) bool {
+        var trigger: Trigger = .slash;
+        var start: u32 = 0;
+        const typed = slash_word(text) orelse if (skill_token(text, caret)) |token| typed: {
+            trigger = .skill;
+            start = token.start;
+            break :typed token.query;
+        } else {
             const was_active = menu.active;
             menu.active = false;
             menu.dismissed = false;
             return was_active;
         };
-        if (menu.active and std.mem.eql(u8, typed, menu.word())) return false;
+        const same_token = menu.active and menu.trigger == trigger and menu.start == start;
+        if (same_token and std.mem.eql(u8, typed, menu.word())) return false;
+        if (!same_token) menu.dismissed = false;
+        menu.trigger = trigger;
+        menu.start = start;
         @memcpy(menu.word_bytes[0..typed.len], typed);
         menu.word_len = @intCast(typed.len);
         menu.active = true;
@@ -78,7 +97,7 @@ pub const SlashMenu = struct {
         buffer: *[ROWS_MAX]Row,
     ) []const Row {
         _ = status;
-        const ranked = palette.slash_rows(menu.word(), buffer);
+        const ranked = trigger_rows(palette, menu.trigger, menu.word(), buffer);
         return ranked[0..@min(ROWS_SHOWN, ranked.len)];
     }
 
@@ -276,7 +295,12 @@ pub const SlashMenu = struct {
             });
             const inner = @max(0, width - 2 * pad);
             var name_buffer: [1 + palette_file.TEXT_BYTES_MAX]u8 = undefined;
-            const name = std.mem.print(&name_buffer, "/{s}", .{row.label}) catch unreachable;
+            const symbol: u8 = switch (menu.trigger) {
+                .slash => '/',
+                .skill => '$',
+            };
+            const name = std.mem.print(&name_buffer, "{c}{s}", .{ symbol, row.label }) catch
+                unreachable;
             const label_width = ctx.text_size(role, name).width +
                 (if (pixel) ctx.metrics.pixel_padding(2) else 0);
             const cap = if (row.detail.len > 0) inner * 0.6 else inner;
@@ -328,18 +352,31 @@ fn first_line(text: []const u8) []const u8 {
 const Guess = struct {
     word_bytes: [FILTER_BYTES_MAX]u8 = undefined,
     word_len: u8 = 0,
+    trigger: Trigger = .slash,
     active: bool,
     dismissed: bool,
     /// The text is empty: a typed `/` starts a word.
     empty: bool,
+    /// The text is empty or ends with a space: a typed `$` starts a skill token.
+    after_space: bool,
 
+    /// The caret is at the end of `text`: the frame's typed characters go there.
     fn init(menu: *const SlashMenu, text: []const u8) Guess {
-        var guess: Guess = .{ .active = false, .dismissed = false, .empty = text.len == 0 };
-        const typed = slash_word(text) orelse return guess;
+        var guess: Guess = .{
+            .active = false,
+            .dismissed = false,
+            .empty = text.len == 0,
+            .after_space = text.len == 0 or std.ascii.isWhitespace(text[text.len - 1]),
+        };
+        const end: u32 = @intCast(text.len);
+        const typed = slash_word(text) orelse if (skill_token(text, end)) |token| typed: {
+            guess.trigger = .skill;
+            break :typed token.query;
+        } else return guess;
         @memcpy(guess.word_bytes[0..typed.len], typed);
         guess.word_len = @intCast(typed.len);
         guess.active = true;
-        guess.dismissed = menu.dismissed and menu.active;
+        guess.dismissed = menu.dismissed and menu.active and menu.trigger == guess.trigger;
         return guess;
     }
 
@@ -349,8 +386,13 @@ const Guess = struct {
 
     fn type_text(guess: *Guess, bytes: []const u8) void {
         if (bytes.len == 0) return;
+        const space_after = std.ascii.isWhitespace(bytes[bytes.len - 1]);
+        defer guess.after_space = space_after;
         if (!guess.active) {
-            if (guess.empty and std.mem.eql(u8, bytes, "/")) {
+            const slash = guess.empty and std.mem.eql(u8, bytes, "/");
+            const skill = guess.after_space and std.mem.eql(u8, bytes, "$");
+            if (slash or skill) {
+                guess.trigger = if (slash) .slash else .skill;
                 guess.active = true;
                 guess.word_len = 0;
                 guess.dismissed = false;
@@ -363,6 +405,13 @@ const Guess = struct {
             guess.active = false;
             return;
         }
+        if (guess.trigger == .skill) {
+            const price = guess.word_len == 0 and std.ascii.isDigit(bytes[0]);
+            if (price or !name_bytes(bytes)) {
+                guess.active = false;
+                return;
+            }
+        }
         @memcpy(guess.word_bytes[guess.word_len..][0..bytes.len], bytes);
         guess.word_len += @intCast(bytes.len);
     }
@@ -371,7 +420,8 @@ const Guess = struct {
         if (!guess.active) return;
         if (guess.word_len == 0) {
             guess.active = false;
-            guess.empty = true;
+            guess.empty = guess.trigger == .slash;
+            guess.after_space = false;
             return;
         }
         guess.word_len = last_codepoint_start(guess.word());
@@ -381,9 +431,21 @@ const Guess = struct {
         if (!guess.active or guess.dismissed) return false;
         var buffer: [ROWS_MAX]Row = undefined;
         _ = status;
-        return palette.slash_rows(guess.word(), &buffer).len > 0;
+        return trigger_rows(palette, guess.trigger, guess.word(), &buffer).len > 0;
     }
 };
+
+fn trigger_rows(
+    palette: *const Palette,
+    trigger: Trigger,
+    word: []const u8,
+    buffer: *[ROWS_MAX]Row,
+) []const Row {
+    return switch (trigger) {
+        .slash => palette.slash_rows(word, buffer),
+        .skill => palette.skill_trigger_rows(word, buffer),
+    };
+}
 
 /// The word after `/` when the text is `/` and a word with no space. Null: no such word.
 pub fn slash_word(text: []const u8) ?[]const u8 {
@@ -392,6 +454,60 @@ pub fn slash_word(text: []const u8) ?[]const u8 {
     if (typed.len > FILTER_BYTES_MAX) return null;
     if (has_space(typed)) return null;
     return typed;
+}
+
+/// The bytes before the caret that a `$` token may have (src/trigger/trigger.odin:28).
+const SKILL_SCAN_MAX = 4096;
+
+/// A `$` token: `start` is the byte of the `$`, `query` the name typed after it.
+pub const SkillToken = struct { start: u32, query: []const u8 };
+
+/// The `$` token that the caret ends, as src/trigger/trigger.odin:88 detects it: a token that
+/// starts with `$`, then name bytes; a digit first is a price (`$20`), no token.
+pub fn skill_token(text: []const u8, caret: u32) ?SkillToken {
+    if (caret > text.len) return null;
+    var start = caret;
+    while (start > 0 and !std.ascii.isWhitespace(text[start - 1])) {
+        if (caret - start == SKILL_SCAN_MAX) return null;
+        start -= 1;
+    }
+    if (start == caret or text[start] != '$') return null;
+    const query = text[start + 1 .. caret];
+    if (query.len > FILTER_BYTES_MAX) return null;
+    if (query.len > 0 and std.ascii.isDigit(query[0])) return null;
+    if (!name_bytes(query)) return null;
+    return .{ .start = start, .query = query };
+}
+
+/// Letters, digits and `- _ . :`; a byte of a multibyte character counts as a letter.
+fn name_bytes(bytes: []const u8) bool {
+    for (bytes) |byte| {
+        const punctuation = byte == '-' or byte == '_' or byte == '.' or byte == ':';
+        if (!(std.ascii.isAlphanumeric(byte) or punctuation or byte >= 0x80)) return false;
+    }
+    return true;
+}
+
+/// Accepting a skill row: `insert` opens the text and the `$` token goes, with the space after
+/// it when a space or the start is before it (src/trigger/trigger.odin:194-203). The caret
+/// goes where the token was.
+pub fn skill_edit(
+    text: []const u8,
+    start: u32,
+    caret: u32,
+    insert: []const u8,
+) mention_file.Edit {
+    assert(start < caret and caret <= text.len);
+    assert(insert.len <= mention_file.INSERT_BYTES_MAX);
+    const before = text[0..start];
+    const rest = text[caret..];
+    const space_before = before.len == 0 or before[before.len - 1] == ' ';
+    const drop: u32 = if (space_before and rest.len > 0 and rest[0] == ' ') 1 else 0;
+    var edit: mention_file.Edit = .{ .count = 2, .caret = @intCast(insert.len + start) };
+    edit.parts[0] = .{ .start = 0, .end = 0, .len = @intCast(insert.len) };
+    @memcpy(edit.parts[0].bytes[0..insert.len], insert);
+    edit.parts[1] = .{ .start = start, .end = caret + drop };
+    return edit;
 }
 
 fn has_space(bytes: []const u8) bool {
@@ -499,18 +615,78 @@ test "slash menu: the word after / at the start of the text, with no space" {
     try testing.expectEqual(1, last_codepoint_start("aé"));
 }
 
+// reference: src/trigger/trigger_test.odin:73
+test "slash menu: the $ skill token at the caret, as the reference detect" {
+    const brain = skill_token("use $brain", 10).?;
+    try testing.expectEqualStrings("brain", brain.query);
+    try testing.expectEqual(4, brain.start);
+    const empty = skill_token("$", 1).?;
+    try testing.expectEqualStrings("", empty.query);
+    try testing.expectEqual(null, skill_token("it costs $20", 12));
+    try testing.expectEqual(null, skill_token("$5", 2));
+    try testing.expectEqual(null, skill_token("a$b", 3));
+}
+
+// reference: src/trigger/trigger_test.odin:168
+test "slash menu: accepting a $ skill puts it first and drops the token" {
+    const Case = struct {
+        text: []const u8,
+        caret: u32,
+        insert: []const u8,
+        out: []const u8,
+        at: u32,
+    };
+    const cases = [_]Case{
+        .{
+            .text = "fix the bug $brai",
+            .caret = 17,
+            .insert = "/skill:brainstorm ",
+            .out = "/skill:brainstorm fix the bug ",
+            .at = 30,
+        },
+        .{
+            .text = "$br please",
+            .caret = 3,
+            .insert = "/skill:brainstorm ",
+            .out = "/skill:brainstorm please",
+            .at = 18,
+        },
+        .{ .text = "a $s b", .caret = 4, .insert = "/skill:x ", .out = "/skill:x a b", .at = 11 },
+    };
+    for (cases) |case| {
+        const token = skill_token(case.text, case.caret).?;
+        const edit = skill_edit(case.text, token.start, case.caret, case.insert);
+        var bytes: [64]u8 = undefined;
+        var len: usize = case.text.len;
+        @memcpy(bytes[0..len], case.text);
+        var index = edit.count;
+        while (index > 0) {
+            index -= 1;
+            const part = &edit.parts[index];
+            const tail = bytes[part.end..len];
+            var moved: [64]u8 = undefined;
+            @memcpy(moved[0..tail.len], tail);
+            @memcpy(bytes[part.start..][0..part.len], part.text());
+            @memcpy(bytes[part.start + part.len ..][0..tail.len], moved[0..tail.len]);
+            len = part.start + part.len + tail.len;
+        }
+        try testing.expectEqualStrings(case.out, bytes[0..len]);
+        try testing.expectEqual(case.at, edit.caret);
+    }
+}
+
 test "slash menu: a query change resets selection but keeps dismissal until the token ends" {
     var menu: SlashMenu = .{};
-    try testing.expect(menu.follow("/co"));
-    try testing.expect(!menu.follow("/co"));
+    try testing.expect(menu.follow("/co", 3));
+    try testing.expect(!menu.follow("/co", 3));
     menu.cursor = 2;
     menu.dismissed = true;
-    try testing.expect(!menu.follow("/co"));
+    try testing.expect(!menu.follow("/co", 3));
     try testing.expect(menu.dismissed);
-    try testing.expect(menu.follow("/com"));
+    try testing.expect(menu.follow("/com", 4));
     try testing.expectEqual(0, menu.cursor);
     try testing.expect(menu.dismissed);
-    try testing.expect(menu.follow("/com x"));
+    try testing.expect(menu.follow("/com x", 6));
     try testing.expect(!menu.dismissed);
     try testing.expect(!menu.active);
 }
