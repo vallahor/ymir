@@ -75,7 +75,6 @@ jj_no_git: a git/jj view: stays skipped
 jj_panel_tabs: a git/jj view: stays skipped
 jj_rewrite: a git/jj view: stays skipped
 lua_display: timeline: the tool-group row (N tools): does not draw "1 tools" (line 12)
-mail_from: does not draw "yw_1a1a3015b98_3703_1 · Message → me" (line 9)
 memory_release: sidebar: no "Show N more" row (line 6)
 mention_chips: composer: the composer sent no prompt (line 4: slash command, mention or queue)
 mention_kinds: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 2)
@@ -130,7 +129,6 @@ queue_keep: needs host state: queue
 queue_scroll: does not draw "Long one" (line 18)
 rail: timeline: the message rail: the run times out after 180 s
 rail_long: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 8)
-run: drawn 1 times, want none (line 18)
 sandbox_switch: the mode picker: does not draw "=Auto · sandbox ▾" (line 5)
 script_error: does not draw "=text" (line 12)
 select_bubble: the clipboard is "" (line 23)
@@ -169,11 +167,9 @@ tool_output: drawn 1 times, want none (line 16)
 tooltip: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
 usage_gpt: needs host state: usage
 usage_gpt_error: needs host state: usage
-user_more: does not draw "Show more" (line 8)
 view_keep: right pane: no Git panel: does not draw "<Plus>" (line 13)
 vis2_agent_signal: does not draw "The agent was stopped by SIGKILL" (line 4)
 vis2_worker_result: needs host state: workers
-vis3_new: timeline: no "New since" divider (line 27)
 vis3_sidebar: sidebar: no waiting state in the row: does not draw "Awaiting: Allow rm" (line 9)
 vis3_turn: the Show Work toggle: does not draw "Show Work" (line 53)
 vis_delegate_wait: the tool-group row (N tools): does not draw "2 tools" (line 19)
@@ -223,7 +219,6 @@ workers_cleanup_pending: needs host state: workers
 workers_cleanup_resolve: needs host state: workers
 workers_near: needs host state: workers
 wrap_lines: the tool-group row (N tools): does not draw "1 tools" (line 40)
-ymir_tool_rows: the tool-group row (N tools): does not draw "1 tools" (line 9)
 ymir_worker_model: needs host state: workers
 ymir_workers: needs host state: workers
 ymui_buttons: right pane: the Changes view (git): does not draw "a_big.txt" (line 6)

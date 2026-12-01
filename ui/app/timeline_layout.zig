@@ -818,6 +818,50 @@ pub fn parse_automatic_notice(
         return .{ .header = "oracle · Message → me", .body = body };
     }
 
+    // `[ymir_worker completed|FAILED|cancelled] **<name>** (runId `<id>`, ...)\n<body>`
+    // reference: src/agent/auto_notice.odin:39-55
+    if (std.mem.startsWith(u8, text, "[ymir_worker ")) {
+        const first_nl = std.mem.findScalar(u8, text, '\n') orelse text.len;
+        const head = std.mem.trimEnd(u8, text[0..first_nl], " \t\r");
+        if (std.mem.findScalar(u8, head, ']')) |close| {
+            const name_part = std.mem.trimStart(u8, head[close + 1 ..], " \t");
+            if (std.mem.startsWith(u8, name_part, "**")) {
+                if (std.mem.find(u8, name_part[2..], "**")) |end_rel| {
+                    const raw_name = name_part[2 .. 2 + end_rel];
+                    var worker_id: []const u8 = "";
+                    if (std.mem.find(u8, head, "runId `")) |rid_pos| {
+                        const rest = head[rid_pos + "runId `".len ..];
+                        if (std.mem.findScalar(u8, rest, '`')) |tick| {
+                            worker_id = rest[0..tick];
+                        }
+                    }
+                    const ref = if (worker_id.len > 0) worker_id else raw_name;
+                    const resolved = notice_sender_label(ref, workers);
+                    const sender = if (worker_id.len > 0 and std.mem.eql(u8, resolved, worker_id))
+                        raw_name
+                    else
+                        resolved;
+                    const tag = head[0..close];
+                    const kind = if (std.mem.find(u8, tag, "FAILED") != null or
+                        std.mem.find(u8, tag, "cancelled") != null)
+                        "Worker failed"
+                    else
+                        "Worker ended";
+                    const body = if (first_nl < text.len)
+                        std.mem.trim(u8, text[first_nl + 1 ..], " \t\r\n")
+                    else
+                        "";
+                    const header = std.fmt.bufPrint(
+                        header_buf,
+                        "{s} · {s}",
+                        .{ sender, kind },
+                    ) catch sender;
+                    return .{ .header = header, .body = body };
+                }
+            }
+        }
+    }
+
     // `Your turn: <body>`
     if (std.mem.startsWith(u8, text, "Your turn:")) {
         const body = std.mem.trimStart(u8, text["Your turn:".len..], " \t\r\n");
