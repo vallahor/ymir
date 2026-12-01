@@ -1923,15 +1923,14 @@ test "settings code checks: checkers, formatters, servers, missing note, toggles
     try testing.expect(s.shows("Format odin files"));
     try testing.expect(s.shows("ols (lsp)"));
 
-    // Mark a checker missing and record a write error; both appear in the page
+    // Mark a checker missing: the page names the missing program. A failed save is an error
+    // toast (src/gui/app_settings_checks.odin:22), tested in ui/gui/checks_io.zig.
     for (s.app.code_checks.checks) |*ch| {
         if (std.mem.eql(u8, ch.id, "odin")) ch.found = false;
     }
-    s.app.code_checks.set_write_error("/tmp/checks.json", "permission denied");
     try s.settle();
     try testing.expect(s.shows("not installed: odin"));
-    try testing.expect(s.has("checks_error"));
-    try testing.expect(s.shows("Could not save /tmp/checks.json: permission denied"));
+    try testing.expect(!s.has("checks_error"));
 
     // Toggling formatter queues a format_on edit
     try s.click("ck_fmt_odin");
