@@ -1092,6 +1092,7 @@ test "settings window: a click on a segment writes the setting" {
     }
 }
 
+// reference: testdata/headless/wave1_text_btns.txt:1
 test "Settings text controls: duplicate the selected profile and stack narrow choices" {
     var s: Screen = undefined;
     try s.init();
@@ -1151,6 +1152,7 @@ fn expect_button_insets(
     return error.ButtonFillNotDrawn;
 }
 
+// reference: testdata/headless/wave1_text_btns.txt:1
 test "Settings text controls: button widths and painted side insets at both densities" {
     var screen: Screen = undefined;
     try screen.init();

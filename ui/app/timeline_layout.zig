@@ -1281,7 +1281,7 @@ test "timeline layout: system_details toggle, card fold fade, image chips and to
     try std.testing.expect(ctx.find_tag("err_details_raw") != null);
 }
 
-// reference: ui/gui/testdata/headless/mail_from.txt, error_line.txt, user_more.txt, vis3_new.txt
+// reference: src/agent/auto_notice_test.odin:7
 test "timeline layout: automatic notices, error condensation, fold steps and unseen label" {
     const workers = [_]WorkerRef{.{ .id = "yw_abc", .label = "lexer" }};
     var hbuf: [256]u8 = undefined;

@@ -3020,6 +3020,7 @@ test "palette: model groups match words across the provider and model and retain
     try labels_equal(&.{"zai-api/glm-first"}, palette.rows(&status, &buffer));
 }
 
+// no reference test: grep for thinking in a0301b53d src/gui/*test* returned no palette thinking test; Zig palette effort actions
 test "palette: thinking actions use available efforts and write the session's choice" {
     var palette: Palette = .{};
     var status: Status = .{};

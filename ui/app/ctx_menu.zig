@@ -780,7 +780,7 @@ test "ctx menu: keyboard Up/Down/Enter picks enabled action and Escape dismisses
     try testing.expect(!menu.open);
 }
 
-// reference: ui/gui/testdata/headless/sidebar_menus.txt
+// reference: testdata/headless/sidebar_menus.txt:1
 test "ctx menu: session and project rows carry expected labels and tags" {
     var menu: CtxMenu = .{};
     menu.open_row("s_1", "/work/projB", .{ .x = 20, .y = 30 }, false);
