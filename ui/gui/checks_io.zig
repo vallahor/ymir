@@ -67,10 +67,11 @@ pub fn perform(
             io_key,
             toggle.value,
         );
+        // src/gui/app_settings_checks.odin:22: a failed save is set_err, an error toast.
         if (write_err) |err_msg| {
-            app.code_checks.set_write_error(ufile, err_msg);
-        } else {
-            app.code_checks.clear_write_error();
+            var buffer: [@import("ymir_app").CodeChecks.ERROR_BYTES_MAX]u8 = undefined;
+            const text = @import("ymir_app").CodeChecks.failed_text(&buffer, ufile, err_msg);
+            app.toasts.push_error(text, app.toasts.live_ms orelse 0);
         }
         app.code_checks.load_requested = true;
         changed = true;
@@ -301,4 +302,38 @@ test "settings checks_io: set_flag preserves unrelated keys and reports invalid 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "checks.json", .data = "{bad json" });
     const err_msg = set_flag(testing.io, arena, checks_path, .checks, "odin", .enabled, false);
     try testing.expect(err_msg != null);
+}
+
+// reference: src/gui/app_settings_checks.odin:22 (page_checks.flag: set_err with ck_failed);
+// src/gui/main.odin:1090 (set_err: an error toast); text: src/i18n/i18n.odin:2099
+test "settings checks_io: a failed save is an error toast, not a page label" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const checks_path = try std.fs.path.join(arena, &.{ root, "checks.json" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "checks.json", .data = "{bad json" });
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    try environ.put("YMIR_CHECKS_FILE", checks_path);
+    try environ.put("PATH", "");
+    var app: @import("ymir_app").App = .init(gpa);
+    defer app.deinit();
+    var pending: @import("ymir_app").CodeChecks.PendingToggle = .{
+        .kind = .checks,
+        .key = .enabled,
+        .value = false,
+    };
+    @memcpy(pending.id_bytes[0..4], "odin");
+    pending.id_len = 4;
+    app.code_checks.pending_toggle = pending;
+    try testing.expect(perform(&app, testing.io, arena, &environ));
+    try testing.expectEqual(1, app.toasts.history_count);
+    const want = try std.mem.concat(arena, u8, &.{
+        "Could not save ", checks_path, ": not valid JSON (",
+    });
+    try testing.expect(std.mem.startsWith(u8, app.toasts.history[0].text(), want));
 }
