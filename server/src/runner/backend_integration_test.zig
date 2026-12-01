@@ -569,15 +569,19 @@ test "backend_integration: worker pushed mail delivers as steer on claude-code a
         const lines_before = fake_child.written.items.len;
         feed.pending = "[ymir steer from parent]\ncheck edge case";
         _ = driver.agent().next();
-        try testing.expectEqual(lines_before, fake_child.written.items.len);
+        // No tool in flight -> ACP cancel-and-reprompt sends session/cancel immediately.
+        try testing.expectEqual(lines_before + 1, fake_child.written.items.len);
+        try testing.expect(
+            std.mem.find(u8, fake_child.written.items[lines_before], "session/cancel") != null,
+        );
         try testing.expect(driver.agent().steer_pending());
 
-        // End current ACP prompt -> queued steer flushes immediately as the next prompt.
+        // Cancelled turn_end flushes queued steer immediately as the next session/prompt.
         try driver.feed_line(
-            \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+            \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}
         );
         try testing.expect(!driver.agent().steer_pending());
-        try testing.expect(fake_child.written.items.len > lines_before);
+        try testing.expectEqual(lines_before + 2, fake_child.written.items.len);
         const flushed = fake_child.written.items[fake_child.written.items.len - 1];
         try testing.expect(std.mem.find(u8, flushed, "check edge case") != null);
     }
@@ -760,8 +764,15 @@ test "backend_integration: acp mid-turn piggyback drains steer_queue and caps ov
     );
     try driver.agent().prompt(.{ .text = "start work" });
 
-    // (b) Queue a steer + unread mail + child status during active turn.
+    // (b) Case A: tool call is active -> steer stays queued (no cancel) and piggybacks.
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-piggy\",\"update\":{\"sessionUpdate\":\"tool_call\"," ++
+            "\"toolCallId\":\"tc-1\",\"title\":\"mcp_ymir_codemode\",\"rawInput\":{}}}}",
+    );
+    const lines_before_steer = fake_child.written.items.len;
     _ = try driver.agent().steer(.{ .text = "urgent: rebase first" });
+    try testing.expectEqual(lines_before_steer, fake_child.written.items.len);
     try testing.expect(driver.agent().steer_pending());
     feed.mail = "#8613 reply from oracle";
     feed.status = "yw_child1 (tests): done (exit 0)";
@@ -789,16 +800,20 @@ test "backend_integration: acp mid-turn piggyback drains steer_queue and caps ov
     );
     try testing.expectEqual(lines_before_mcp, fake_child.written.items.len);
 
-    // (c) Steer arriving after the last tools/call still flushes once on turn_end.
+    // (c) Case B: Steer arriving with no tool in flight sends session/cancel and reprompts.
     try driver.agent().prompt(.{ .text = "turn 2" });
-    const lines_before_t2_end = fake_child.written.items.len;
+    const lines_before_t2_steer = fake_child.written.items.len;
     _ = try driver.agent().steer(.{ .text = "after last tool call" });
     try testing.expect(driver.agent().steer_pending());
+    try testing.expectEqual(lines_before_t2_steer + 1, fake_child.written.items.len);
+    try testing.expect(
+        std.mem.find(u8, fake_child.written.items[lines_before_t2_steer], "session/cancel") != null,
+    );
     try driver.feed_line(
-        \\{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}
+        \\{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}
     );
     try testing.expect(!driver.agent().steer_pending());
-    try testing.expectEqual(lines_before_t2_end + 1, fake_child.written.items.len);
+    try testing.expectEqual(lines_before_t2_steer + 2, fake_child.written.items.len);
     const flushed = fake_child.written.items[fake_child.written.items.len - 1];
     try testing.expect(std.mem.find(u8, flushed, "after last tool call") != null);
 
@@ -1382,4 +1397,180 @@ test "backend_integration: cross-backend handoff stays bounded at HANDOFF_CONTEX
         agy_driver.session.pending_handoff.len <= BackendDriver.HANDOFF_CONTEXT_BYTES_MAX,
     );
     try testing.expect(std.unicode.utf8ValidateSlice(agy_driver.session.pending_handoff));
+}
+
+// no reference test: real-time ACP cancel-and-reprompt steer and runner queue isolation are new
+test "backend_integration: acp mid-stream steer cancels and reprompts while queue stays queued" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var agy_child = FakeChild.init(gpa);
+    defer agy_child.deinit();
+
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .test_child_ops = agy_child.ops(),
+    });
+    defer agy_driver.deinit();
+    try agy_driver.open();
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+    );
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-rt"}}
+    );
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_agy_rt",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend = .antigravity,
+    });
+    defer runner.close();
+
+    // 1. Start turn 1 and stream a partial chunk so runner.message_id is open.
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_agy_rt\",\"input\":{\"text\":\"write an essay\"}}}",
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-rt\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"Long intro...\"}}}}",
+    );
+    try runner.step(); // message_start
+    try runner.step(); // delta
+    try testing.expect(runner.message_id.items.len > 0);
+    try testing.expect(runner.busy());
+
+    // 2. Enqueue a .queue message: must stay strictly in runner.queue (never sent to ACP).
+    const written_before_queue = agy_child.written.items.len;
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_agy_rt\"," ++
+            "\"input\":{\"text\":\"follow up queued\"},\"mode\":\"queue\"}}",
+    );
+    try testing.expectEqual(@as(usize, 1), runner.queue.len());
+    try runner.step(); // pending: .queue is NOT dispatched mid-turn
+    try testing.expectEqual(@as(usize, 1), runner.queue.len());
+    try testing.expectEqual(written_before_queue, agy_child.written.items.len);
+    try testing.expect(!agy_driver.agent().steer_pending());
+
+    // 3. Send a .steer while runner.message_id is STILL OPEN -> dispatches immediately!
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_agy_rt\"," ++
+            "\"input\":{\"text\":\"write a haiku instead\"},\"mode\":\"steer\"}}",
+    );
+    try testing.expectEqual(@as(usize, 2), runner.queue.len());
+    try runner.step();
+    // Steer left runner.queue (queue entry stays!), and ACP received session/cancel.
+    try testing.expectEqual(@as(usize, 1), runner.queue.len());
+    try testing.expectEqual(written_before_queue + 1, agy_child.written.items.len);
+    try testing.expect(
+        std.mem.find(u8, agy_child.written.items[written_before_queue], "session/cancel") != null,
+    );
+
+    // 4. ACP replies cancelled to prompt 1 -> partial message closes cleanly, no turn failure,
+    // and steer immediately flushes as the next session/prompt!
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}
+    );
+    try testing.expectEqual(written_before_queue + 2, agy_child.written.items.len);
+    const reprompt = agy_child.written.items[written_before_queue + 1];
+    try testing.expect(std.mem.find(u8, reprompt, "session/prompt") != null);
+    try testing.expect(std.mem.find(u8, reprompt, "write a haiku instead") != null);
+
+    // Pump partial message_end; turn stays busy (NOT failed/interrupted).
+    try runner.step();
+    try testing.expect(runner.busy());
+    try testing.expectEqual(@as(usize, 0), runner.message_id.items.len);
+    try testing.expect(std.mem.find(u8, out.written(), "\"status\":\"failed\"") == null);
+    try testing.expect(std.mem.find(u8, out.written(), "\"status\":\"interrupted\"") == null);
+
+    // 5. Model replies to steer and finishes turn 1 -> runner drains .queue as prompt 2!
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-rt\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"Haiku line\"}}}}",
+    );
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}
+    );
+    var steps: usize = 0;
+    while (steps < 16 and runner.queue.len() > 0) : (steps += 1) {
+        try runner.step();
+    }
+    try testing.expectEqual(@as(usize, 0), runner.queue.len());
+    try testing.expect(runner.busy());
+    try testing.expectEqual(@as(i64, 2), runner.turns);
+    const queued_prompt = agy_child.written.items[agy_child.written.items.len - 1];
+    try testing.expect(std.mem.find(u8, queued_prompt, "follow up queued") != null);
+
+    // 6. Finish turn 2 cleanly.
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}
+    );
+    steps = 0;
+    while (steps < 16 and runner.busy()) : (steps += 1) {
+        try runner.step();
+    }
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(protocol.TurnStatus.completed, runner.last_status);
+}
+
+// no reference test: antigravity handshake lock serialization is new in Ymir Zig server
+test "backend_integration: antigravity handshake lock serializes concurrent workers" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_len = try tmp.dir.realPath(io, &home_buf);
+    const home = home_buf[0..home_len];
+
+    var arena1: std.heap.ArenaAllocator = .init(gpa);
+    defer arena1.deinit();
+    var lock1 = try BackendDriver.acquire_agy_handshake_lock(
+        io,
+        arena1.allocator(),
+        home,
+        2_000,
+    );
+    var released = false;
+    defer if (!released) lock1.release(io);
+
+    // While worker 1 holds the handshake lock, a concurrent acquirer times out cleanly.
+    var arena2: std.heap.ArenaAllocator = .init(gpa);
+    defer arena2.deinit();
+    try testing.expectError(
+        error.Timeout,
+        BackendDriver.acquire_agy_handshake_lock(io, arena2.allocator(), home, 30),
+    );
+
+    // Once worker 1 finishes initialize and releases, worker 2 acquires immediately.
+    lock1.release(io);
+    released = true;
+    var lock2 = try BackendDriver.acquire_agy_handshake_lock(
+        io,
+        arena2.allocator(),
+        home,
+        2_000,
+    );
+    lock2.release(io);
 }

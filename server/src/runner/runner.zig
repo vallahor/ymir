@@ -2280,27 +2280,25 @@ pub fn step(runner: *Runner) !void {
     try runner.report_calls();
     if (!runner.busy()) return;
     if (runner.approval_request.items.len > 0) return;
-    if (runner.message_id.items.len == 0) {
-        if (runner.queue.first(.steer)) |index| {
-            const entry = &runner.queue.entries.items[index];
-            const user: agent_module.UserItem = .{
-                .id = entry.id,
-                .input = entry.prompt.input,
-                .mode = entry.mode,
-                .author = entry.author,
-            };
-            // A turn can finish before its final output reaches the runner.
-            const tracked = try runner.agent.submit(user, .steer, "");
-            if (tracked orelse try runner.agent.steer(user.input)) {
-                var accepted = runner.queue.entries.orderedRemove(index);
-                defer accepted.deinit(runner.gpa);
-                if (tracked == null) try runner.publish_user_item(user);
-                try Queue.discard(runner.writer.db, accepted.id);
-                var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-                defer arena_state.deinit();
-                _ = try runner.publish_queue(arena_state.allocator());
-                return;
-            }
+    if (runner.queue.first(.steer)) |index| {
+        const entry = &runner.queue.entries.items[index];
+        const user: agent_module.UserItem = .{
+            .id = entry.id,
+            .input = entry.prompt.input,
+            .mode = entry.mode,
+            .author = entry.author,
+        };
+        // A turn can finish before its final output reaches the runner.
+        const tracked = try runner.agent.submit(user, .steer, "");
+        if (tracked orelse try runner.agent.steer(user.input)) {
+            var accepted = runner.queue.entries.orderedRemove(index);
+            defer accepted.deinit(runner.gpa);
+            if (tracked == null) try runner.publish_user_item(user);
+            try Queue.discard(runner.writer.db, accepted.id);
+            var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+            defer arena_state.deinit();
+            _ = try runner.publish_queue(arena_state.allocator());
+            return;
         }
     }
     const output = runner.agent.next() orelse return runner.end_turn(.completed, true);

@@ -250,6 +250,7 @@ fn seed_worker_run(
     try workers_db.run_put(db, gpa, &r, owner, null);
 }
 
+// no reference test: durable Petri net host driver is new in Ymir Zig server
 test "net_driver: timer transition fires automatically when deadline elapses" {
     const gpa = testing.allocator;
     var test_db = try TestDb.init();
@@ -327,6 +328,7 @@ test "net_driver: timer transition fires automatically when deadline elapses" {
     try testing.expectEqualStrings("sess_owner", recorder.rings.items[0]);
 }
 
+// no reference test: durable Petri net host driver is new in Ymir Zig server
 test "net_driver: worker-wait transition fires automatically on done and failed" {
     const gpa = testing.allocator;
     var test_db = try TestDb.init();
@@ -408,6 +410,7 @@ test "net_driver: worker-wait transition fires automatically on done and failed"
     );
 }
 
+// no reference test: durable Petri net host driver is new in Ymir Zig server
 test "net_driver: worker op and msg op settle automatically and wake owner" {
     const gpa = testing.allocator;
     var test_db = try TestDb.init();
@@ -483,6 +486,7 @@ test "net_driver: worker op and msg op settle automatically and wake owner" {
     try testing.expect(recorder.rings.items.len >= 2);
 }
 
+// no reference test: durable Petri net host driver is new in Ymir Zig server
 test "net_driver: idempotent under repeated wakes, single-flight guard, and clean shutdown" {
     const gpa = testing.allocator;
     var test_db = try TestDb.init();

@@ -17,6 +17,8 @@ const store_module = @import("../store/store.zig");
 const Db = store_module.Db;
 const workers_db = @import("../workers/db.zig");
 const run_module = @import("../workers/run.zig");
+const credential_pool = @import("../providers/credential_pool.zig");
+const thinking_module = @import("../agent/thinking.zig");
 const nets = @import("../nets/root.zig");
 const engine = nets.engine;
 const handlers = nets.handlers;
@@ -545,6 +547,40 @@ pub fn on_poke(h: *Host) void {
 
 pub fn on_timer(h: *Host) void {
     drive_host(h, true);
+}
+
+/// High-level Net routing spec inputs (no raw API keys or credential slot IDs).
+pub const NetRoutingSpec = struct {
+    profile: []const u8 = "",
+    batch: []const u8 = "",
+    target_specs: []const []const u8 = &.{},
+    max_effort: ?thinking_module.Level = null,
+    clamp_effort: bool = false,
+};
+
+pub const RoutingIntentError = Allocator.Error || error{ InvalidPolicy, TooManyTargets };
+
+/// Parses a Net's high-level routing spec into a `NetRoutingIntent` for `resolve_routing`.
+pub fn routing_intent_from_spec(
+    arena: Allocator,
+    spec: NetRoutingSpec,
+) RoutingIntentError!credential_pool.NetRoutingIntent {
+    if (spec.target_specs.len > credential_pool.FAILOVER_TARGETS_MAX) {
+        return error.TooManyTargets;
+    }
+    const prefs = try arena.alloc(credential_pool.NetTargetPreference, spec.target_specs.len);
+    for (spec.target_specs, 0..) |raw, i| {
+        var pref = try credential_pool.parse_net_target_spec(raw);
+        if (pref.batch.len == 0) pref.batch = spec.batch;
+        prefs[i] = pref;
+    }
+    return .{
+        .profile = spec.profile,
+        .batch = spec.batch,
+        .preferred_targets = prefs,
+        .max_effort = spec.max_effort,
+        .clamp_effort = spec.clamp_effort,
+    };
 }
 
 fn drive_host(h: *Host, from_timer: bool) void {

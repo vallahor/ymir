@@ -29,6 +29,8 @@ const red_green = @import("red_green.zig");
 const Status = @import("status.zig");
 const typed_wait = @import("typed_wait.zig");
 const planner = @import("planner.zig");
+const credential_pool = @import("../providers/credential_pool.zig");
+const thinking_module = @import("../agent/thinking.zig");
 
 const Actor = actor_module;
 const Msg = actor_module.Msg;
@@ -136,6 +138,40 @@ pub const Probe = struct {
     }
 };
 
+/// Maximum automatic failover rotations for a single worker run.
+pub const FAILOVER_ROTATIONS_MAX: u8 = 8;
+
+/// Optional resolver returning a Net's high-level routing intent for a worker run.
+/// Never touches raw API keys or slot IDs.
+pub const NetIntentResolver = struct {
+    context: *anyopaque,
+    resolve_fn: *const fn (
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        run: *const Run,
+    ) error{OutOfMemory}!?credential_pool.NetRoutingIntent,
+
+    pub fn resolve(
+        resolver: NetIntentResolver,
+        arena: std.mem.Allocator,
+        run: *const Run,
+    ) error{OutOfMemory}!?credential_pool.NetRoutingIntent {
+        return resolver.resolve_fn(resolver.context, arena, run);
+    }
+};
+
+/// Optional automatic overnight failover configuration for `.login` and `.quota` failures.
+pub const Failover = struct {
+    pool: *credential_pool.CredentialPool,
+    policy: *const credential_pool.SettingsRoutingPolicy,
+    /// Optional default batch for workers without a Net routing intent.
+    default_batch: []const u8 = "",
+    /// Optional per-run Net routing intent resolver (clamped by `policy.safety_cap`).
+    net_intent: ?NetIntentResolver = null,
+    /// Maximum automatic model/effort rotations for one worker run.
+    max_rotations: u8 = FAILOVER_ROTATIONS_MAX,
+};
+
 pub const Options = struct {
     config: actor_module.Config = .{},
     runners: Runners,
@@ -155,6 +191,9 @@ pub const Options = struct {
     /// The process probe of the long running checks. Null: no check runs and no long running
     /// notice goes.
     probe: ?Probe = null,
+    /// Optional automatic failover on `.login` / `.quota` via `CredentialPool`.
+    /// Null: no automatic failover; failed turns go directly to the actor.
+    failover: ?Failover = null,
 };
 
 /// A running run's row is written at most this often (ms) while its state stays running:
@@ -546,7 +585,30 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     );
     var effects: Effects = .{};
     const now_ms = scheduler.clock.wall_ms();
-    try scheduler.actor.receive(msg, now_ms, &effects);
+    var effective_msg = msg;
+    var exhausted_msg: ?[]u8 = null;
+    defer if (exhausted_msg) |buf| scheduler.gpa.free(buf);
+    if (msg == .turn_ended and msg.turn_ended.end == .failed) {
+        const f = msg.turn_ended.end.failed;
+        switch (try scheduler.try_failover(
+            msg.turn_ended.run,
+            f.cause,
+            f.@"error",
+            now_ms,
+        )) {
+            .none => {},
+            .rotated => return,
+            .all_exhausted => |text| {
+                exhausted_msg = text;
+                scheduler.actor.get(msg.turn_ended.run).restart = .temporary;
+                effective_msg = .{ .turn_ended = .{
+                    .run = msg.turn_ended.run,
+                    .end = .{ .failed = .{ .cause = f.cause, .@"error" = text } },
+                } };
+            },
+        }
+    }
+    try scheduler.actor.receive(effective_msg, now_ms, &effects);
     // A tick counted the active time itself.
     if (msg != .tick) scheduler.actor.count_active(now_ms);
     // A report is written at once; it does not wait for the save interval.
@@ -629,7 +691,34 @@ pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
     const nudged = nudged_turn(scheduler.actor.get(index));
     var effects: Effects = .{};
     const now_ms = scheduler.clock.wall_ms();
-    scheduler.actor.receive(msg, now_ms, &effects) catch |err| {
+    var effective_msg = msg;
+    var exhausted_msg: ?[]u8 = null;
+    defer if (exhausted_msg) |buf| scheduler.gpa.free(buf);
+    if (msg == .turn_ended and msg.turn_ended.end == .failed) {
+        const f = msg.turn_ended.end.failed;
+        const outcome: FailoverOutcome = scheduler.try_failover(
+            index,
+            f.cause,
+            f.@"error",
+            now_ms,
+        ) catch |err| blk: {
+            std.log.warn("workers: failover check for run {d} failed: {t}", .{ index, err });
+            break :blk .none;
+        };
+        switch (outcome) {
+            .none => {},
+            .rotated => return,
+            .all_exhausted => |text| {
+                exhausted_msg = text;
+                scheduler.actor.get(index).restart = .temporary;
+                effective_msg = .{ .turn_ended = .{
+                    .run = index,
+                    .end = .{ .failed = .{ .cause = f.cause, .@"error" = text } },
+                } };
+            },
+        }
+    }
+    scheduler.actor.receive(effective_msg, now_ms, &effects) catch |err| {
         std.log.warn("workers: the end of run {d} was not fully taken: {t}", .{ index, err });
     };
     scheduler.actor.count_active(now_ms);
@@ -1471,6 +1560,348 @@ fn changed_run(
         next.thinking_from = .worker_start;
     }
     return next;
+}
+
+const FailoverOutcome = union(enum) {
+    none,
+    rotated,
+    all_exhausted: []u8,
+};
+
+fn split_model_spec(spec: []const u8) struct { provider: []const u8, model: []const u8 } {
+    if (std.mem.findScalar(u8, spec, '/')) |slash| {
+        return .{ .provider = spec[0..slash], .model = spec[slash + 1 ..] };
+    }
+    return .{ .provider = spec, .model = "" };
+}
+
+fn report_provider_failure(
+    pool: *credential_pool.CredentialPool,
+    arena: std.mem.Allocator,
+    provider: []const u8,
+    batch: []const u8,
+    cause: run_module.EndCause,
+    err_text: []const u8,
+    now_ms: i64,
+) void {
+    if (provider.len == 0) return;
+    const slots = pool.list_slots(arena, provider) catch |err| {
+        std.log.warn("workers: list_slots for {s} failed: {t}", .{ provider, err });
+        return;
+    };
+    const limit_kind: credential_pool.LimitKind = switch (cause) {
+        .login => .auth_required,
+        .quota => .window_5h,
+        else => return,
+    };
+    const until_ms: ?i64 = if (limit_kind == .window_5h)
+        now_ms + credential_pool.WINDOW_5H_MS
+    else
+        null;
+    var reported: u32 = 0;
+    for (slots) |slot| {
+        if (!slot.enabled) continue;
+        if (batch.len > 0 and slot.batch.len > 0 and !std.mem.eql(u8, slot.batch, batch)) {
+            continue;
+        }
+        pool.report_limit(slot.id, limit_kind, until_ms, now_ms, err_text) catch |err| {
+            std.log.warn("workers: report_limit for {s} failed: {t}", .{ slot.id, err });
+            continue;
+        };
+        reported += 1;
+    }
+    if (reported == 0 and batch.len > 0) {
+        for (slots) |slot| {
+            if (!slot.enabled) continue;
+            pool.report_limit(slot.id, limit_kind, until_ms, now_ms, err_text) catch |err| {
+                std.log.warn("workers: report_limit for {s} failed: {t}", .{ slot.id, err });
+                continue;
+            };
+        }
+    }
+}
+
+fn format_exhausted_targets(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    pool: *credential_pool.CredentialPool,
+    policy: *const credential_pool.SettingsRoutingPolicy,
+    net_intent: ?*const credential_pool.NetRoutingIntent,
+    ex: credential_pool.Exhausted,
+    dropped_by_cap: u32,
+    now_ms: i64,
+) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+    w.writeAll("all configured failover targets exhausted") catch return error.OutOfMemory;
+
+    var targets: [credential_pool.FAILOVER_TARGETS_MAX]credential_pool.FailoverTarget = undefined;
+    var targets_len: usize = 0;
+    if (net_intent) |intent| {
+        if (intent.preferred_targets.len > 0) {
+            for (intent.preferred_targets) |pref| {
+                if (targets_len >= targets.len) break;
+                targets[targets_len] = .{
+                    .provider = pref.provider,
+                    .model = pref.model,
+                    .effort = pref.effort,
+                    .batch = if (pref.batch.len > 0) pref.batch else intent.batch,
+                };
+                targets_len += 1;
+            }
+        } else if (intent.profile.len > 0) {
+            for (policy.profiles) |profile| {
+                if (!std.mem.eql(u8, profile.name, intent.profile)) continue;
+                for (profile.targets) |t| {
+                    if (targets_len >= targets.len) break;
+                    targets[targets_len] = t;
+                    targets_len += 1;
+                }
+                break;
+            }
+        }
+    }
+    if (targets_len == 0) {
+        for (policy.default_targets) |t| {
+            if (targets_len >= targets.len) break;
+            targets[targets_len] = t;
+            targets_len += 1;
+        }
+    }
+
+    if (targets_len > 0) {
+        w.writeAll(" (") catch return error.OutOfMemory;
+        for (targets[0..targets_len], 0..) |t, i| {
+            if (i > 0) w.writeAll("; ") catch return error.OutOfMemory;
+            if (t.model.len > 0) {
+                w.print("{s}/{s}@{s}", .{ t.provider, t.model, @tagName(t.effort) }) catch
+                    return error.OutOfMemory;
+            } else {
+                w.print("{s}@{s}", .{ t.provider, @tagName(t.effort) }) catch
+                    return error.OutOfMemory;
+            }
+            const status_label = target_exhausted_reason(pool, arena, t, now_ms);
+            w.print(": {s}", .{status_label}) catch return error.OutOfMemory;
+        }
+        w.writeAll(")") catch return error.OutOfMemory;
+    } else if (dropped_by_cap > 0) {
+        w.print(" ({d} target(s) blocked by safety cap)", .{dropped_by_cap}) catch
+            return error.OutOfMemory;
+    }
+
+    if (ex.next_available_ms > 0) {
+        w.print("; earliest next_available_ms={d}", .{ex.next_available_ms}) catch
+            return error.OutOfMemory;
+    } else {
+        w.writeAll("; earliest next_available_ms=none") catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice();
+}
+
+fn target_exhausted_reason(
+    pool: *credential_pool.CredentialPool,
+    arena: std.mem.Allocator,
+    target: credential_pool.FailoverTarget,
+    now_ms: i64,
+) []const u8 {
+    const slots = pool.list_slots(arena, target.provider) catch return "unavailable";
+    var matched: u32 = 0;
+    var saw_auth = false;
+    var saw_window = false;
+    var saw_cooldown = false;
+    for (slots) |slot| {
+        if (!slot.enabled) continue;
+        if (target.batch.len > 0 and slot.batch.len > 0 and
+            !std.mem.eql(u8, slot.batch, target.batch))
+        {
+            continue;
+        }
+        matched += 1;
+        if (slot.auth_failed) saw_auth = true;
+        if (slot.window_exhausted_until_ms > now_ms) saw_window = true;
+        if (slot.cooldown_until_ms > now_ms) saw_cooldown = true;
+    }
+    if (matched == 0) return "no_slot";
+    if (saw_window) return "window_5h";
+    if (saw_cooldown) return "cooldown";
+    if (saw_auth) return "auth_required";
+    return "blocked_by_cap";
+}
+
+fn try_failover(
+    scheduler: *Scheduler,
+    index: u32,
+    cause: run_module.EndCause,
+    err_text: []const u8,
+    now_ms: i64,
+) Error!FailoverOutcome {
+    const cfg = scheduler.options.failover orelse return .none;
+    if (cause != .login and cause != .quota) return .none;
+    if (index >= scheduler.actor.entries.items.len) return .none;
+    const run = scheduler.actor.get(index);
+    if (run.state != .running) return .none;
+
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var resolved_intent: ?credential_pool.NetRoutingIntent = if (cfg.net_intent) |resolver|
+        try resolver.resolve(arena, run)
+    else
+        null;
+    if (resolved_intent == null and cfg.default_batch.len > 0) {
+        resolved_intent = .{ .batch = cfg.default_batch };
+    }
+    const active_batch = if (resolved_intent) |intent|
+        if (intent.batch.len > 0) intent.batch else cfg.default_batch
+    else
+        cfg.default_batch;
+
+    const current_spec = split_model_spec(run.model);
+    report_provider_failure(
+        cfg.pool,
+        arena,
+        current_spec.provider,
+        active_batch,
+        cause,
+        err_text,
+        now_ms,
+    );
+
+    if (run.restarts >= cfg.max_rotations) {
+        const msg = try scheduler.gpa.print(
+            "failover rotation limit ({d}) reached after {t}: {s}",
+            .{ cfg.max_rotations, cause, err_text },
+        );
+        return .{ .all_exhausted = msg };
+    }
+
+    var effective_policy = cfg.policy.*;
+    var db_views: [credential_pool.FAILOVER_TARGETS_MAX]credential_pool.FailoverTarget = undefined;
+    var db_targets: []credential_pool.OwnedFailoverTarget = &.{};
+    defer credential_pool.free_owned_targets(arena, db_targets);
+    if (effective_policy.default_targets.len == 0 and
+        resolved_intent == null and
+        current_spec.provider.len > 0 and
+        current_spec.model.len > 0)
+    {
+        var key_buf: [credential_pool.ID_BYTES_MAX]u8 = undefined;
+        const cur_effort = run.thinking.level_of() orelse .medium;
+        if (credential_pool.model_effort_key(
+            &key_buf,
+            current_spec.model,
+            cur_effort,
+        )) |key| {
+            db_targets = cfg.pool.get_failover_targets(arena, .model_effort, key) catch &.{};
+            const count = @min(db_targets.len, db_views.len);
+            for (0..count) |i| db_views[i] = db_targets[i].view();
+            effective_policy.default_targets = db_views[0..count];
+        } else |_| {}
+    }
+
+    const intent_ptr: ?*const credential_pool.NetRoutingIntent = if (resolved_intent) |*ni|
+        ni
+    else
+        null;
+    var routing = credential_pool.resolve_routing(
+        &effective_policy,
+        intent_ptr,
+        cfg.pool,
+        scheduler.gpa,
+        now_ms,
+    ) catch |err| {
+        std.log.warn("workers: credential_pool.resolve_routing failed: {t}", .{err});
+        return .none;
+    };
+    defer routing.deinit(scheduler.gpa);
+
+    switch (routing.selection) {
+        .selected => |*route| {
+            cfg.pool.release(route.slot.id) catch |err| {
+                std.log.warn("workers: pool release after route pick failed: {t}", .{err});
+            };
+            const new_model = if (route.model.len > 0)
+                try std.fmt.allocPrint(arena, "{s}/{s}", .{ route.provider, route.model })
+            else
+                route.provider;
+            const old_effort = run.thinking.level_of();
+            const old_label = if (old_effort) |e|
+                try std.fmt.allocPrint(arena, "{s}@{s}", .{ run.model, @tagName(e) })
+            else
+                run.model;
+            const new_label = try std.fmt.allocPrint(
+                arena,
+                "{s}@{s}",
+                .{ new_model, @tagName(route.effort) },
+            );
+            const reason_label = if (cause == .login) "login" else "quota";
+            const notice = try std.fmt.allocPrint(
+                arena,
+                "rotated {s} -> {s} ({s})",
+                .{ old_label, new_label, reason_label },
+            );
+
+            const next = try changed_run(run, scheduler.gpa, .{
+                .model = new_model,
+                .thinking = route.effort,
+            });
+            const old_model_owned = run.model;
+            run.* = next;
+            scheduler.gpa.free(old_model_owned);
+
+            const resume_prompt = try std.fmt.allocPrint(
+                arena,
+                "Continue after automatic failover: {s}",
+                .{notice},
+            );
+            try run.set(scheduler.gpa, "note", notice);
+            try run.set(scheduler.gpa, "resume_text", resume_prompt);
+            try run.set(scheduler.gpa, "error", "");
+            run.cause = cause;
+            run.restarts += 1;
+            run.ended_ms = 0;
+            run.nudged = false;
+            run.resume_task = false;
+            run.state = .queued;
+            run.retry_at = 0;
+            run.wait_kind = .none;
+            run.wait_until = 0;
+            scheduler.actor.entries.items[index].spoke = false;
+            scheduler.actor.entries.items[index].tick_ms = 0;
+
+            try scheduler.persist(index);
+            if (scheduler.options.updated) |sink| {
+                sink.publish(run, scheduler.actor.session_of(index));
+            }
+            _ = try db_module.mail_send(scheduler.db, .{
+                .event_kind = .notice,
+                .notice_run = run.id,
+                .sender = db_module.SENDER_YMIR,
+                .recipient = run.parent,
+                .text = notice,
+            }, now_ms);
+            if (scheduler.options.ring) |r| r.ring(run.parent);
+
+            var spawn_effects: Effects = .{};
+            try scheduler.actor.receive(.tick, now_ms, &spawn_effects);
+            try scheduler.run_effects(&spawn_effects, index);
+            return .rotated;
+        },
+        .all_exhausted => |ex| {
+            const msg = try format_exhausted_targets(
+                scheduler.gpa,
+                arena,
+                cfg.pool,
+                &effective_policy,
+                intent_ptr,
+                ex,
+                routing.dropped_by_cap,
+                now_ms,
+            );
+            return .{ .all_exhausted = msg };
+        },
+    }
 }
 
 /// The entry of run `id`. A live row that no entry holds is adopted first, so a cancel or
@@ -3045,4 +3476,199 @@ test "workers scheduler: a long call with no progress gets one urgent mail with 
     try testing.expectEqualStrings("[ymir] worker yw_h shows no progress in one long tool call " ++
         "(bash: make, 15 min): CPU 0 for 10 min, no output for 10 min, no wait reason: check on " ++
         "it (worker status), steer or cancel it.", mails[0].text);
+}
+
+// no reference test: automatic overnight worker failover via CredentialPool is new in Ymir
+test "workers scheduler: failover rotates on login within SafetyCap without escalating" {
+    const net_driver = @import("../host/net_driver.zig");
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    var pool = try credential_pool.CredentialPool.open_memory();
+    defer pool.deinit();
+    try pool.upsert_slot(.{
+        .id = "agy:main",
+        .provider = "antigravity",
+        .kind = .cli_profile,
+        .batch = "impl-med",
+        .secret_ref = "profile-1",
+    });
+    try pool.upsert_slot(.{
+        .id = "openai:sub1",
+        .provider = "openai-chatgpt",
+        .kind = .oauth_sub,
+        .batch = "impl-med",
+        .secret_ref = "tok-1",
+    });
+
+    const policy: credential_pool.SettingsRoutingPolicy = .{
+        .safety_cap = .{
+            .max_effort = .medium,
+            .allowed_targets = &.{
+                .{ .provider = "antigravity", .max_effort = .medium, .batch = "impl-med" },
+                .{ .provider = "openai-chatgpt", .max_effort = .medium, .batch = "impl-med" },
+            },
+            .require_allowlist = true,
+        },
+    };
+
+    const IntentCtx = struct {
+        fn resolve(
+            _: *anyopaque,
+            arena: std.mem.Allocator,
+            _: *const Run,
+        ) error{OutOfMemory}!?credential_pool.NetRoutingIntent {
+            return net_driver.routing_intent_from_spec(arena, .{
+                .batch = "impl-med",
+                // Net asks for xhigh first (must be dropped by Settings SafetyCap!), then medium.
+                .target_specs = &.{
+                    "antigravity:claude-sonnet-4-6@medium",
+                    "openai-chatgpt:gpt-5.4@xhigh",
+                    "openai-chatgpt:gpt-5.4@medium",
+                },
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+        }
+    };
+    var dummy_ctx: u8 = 0;
+
+    var s = Scheduler.init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .failover = .{
+            .pool = &pool,
+            .policy = &policy,
+            .net_intent = .{ .context = &dummy_ctx, .resolve_fn = IntentCtx.resolve },
+        },
+    });
+    defer s.deinit();
+
+    var initial = try new_run("yw_fo1", "sup:s1", false);
+    initial.model = try testing.allocator.dupe(u8, "antigravity/claude-sonnet-4-6");
+    initial.thinking = .medium;
+    const w = try s.start(initial);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    // Antigravity fails with Authentication required (.login).
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = .login,
+        .@"error" = "antigravity: Authentication required",
+    } } } });
+
+    // Worker automatically rotated within SafetyCap (never xhigh!) and re-spawned.
+    const run = s.actor.get(w);
+    try testing.expectEqual(run_module.State.running, run.state);
+    try testing.expectEqualStrings("openai-chatgpt/gpt-5.4", run.model);
+    try testing.expectEqual(thinking_module.Level.medium, run.thinking.level_of().?);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+    try testing.expectEqualStrings(
+        "rotated antigravity/claude-sonnet-4-6@medium -> openai-chatgpt/gpt-5.4@medium (login)",
+        run.note,
+    );
+
+    // Dead Antigravity slot is marked auth_failed in CredentialPool.
+    var agy_slot = (try pool.get_slot(testing.allocator, "agy:main")).?;
+    defer agy_slot.deinit(testing.allocator);
+    try testing.expect(agy_slot.auth_failed);
+
+    // Parent received the concise rotation notice.
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings(
+        "rotated antigravity/claude-sonnet-4-6@medium -> openai-chatgpt/gpt-5.4@medium (login)",
+        mails[0].text,
+    );
+}
+
+// no reference test: automatic overnight worker failover on 5h quota and all_exhausted is new
+test "workers scheduler: failover rotates on 5h quota and fails clearly when all_exhausted" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    rig.fake_clock.wall = 1_700_000_000_000;
+
+    var pool = try credential_pool.CredentialPool.open_memory();
+    defer pool.deinit();
+    try pool.upsert_slot(.{
+        .id = "anth:1",
+        .provider = "anthropic",
+        .kind = .api_key,
+        .secret_ref = "sk-1",
+    });
+    try pool.upsert_slot(.{
+        .id = "oai:1",
+        .provider = "openai",
+        .kind = .api_key,
+        .secret_ref = "sk-2",
+    });
+
+    const policy: credential_pool.SettingsRoutingPolicy = .{
+        .safety_cap = .{ .max_effort = .medium },
+        .default_targets = &.{
+            .{ .provider = "anthropic", .model = "claude-sonnet-4-6", .effort = .medium },
+            .{ .provider = "openai", .model = "gpt-5.4", .effort = .medium },
+        },
+    };
+
+    var s = Scheduler.init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .failover = .{
+            .pool = &pool,
+            .policy = &policy,
+        },
+    });
+    defer s.deinit();
+
+    var initial = try new_run("yw_fo2", "sup:s1", false);
+    initial.model = try testing.allocator.dupe(u8, "anthropic/claude-sonnet-4-6");
+    initial.thinking = .medium;
+    const w = try s.start(initial);
+
+    // First failure: anthropic hits 5h quota -> rotates to openai/gpt-5.4@medium.
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = .quota,
+        .@"error" = "5h window exhausted",
+    } } } });
+    const after_first = s.actor.get(w);
+    try testing.expectEqual(run_module.State.running, after_first.state);
+    try testing.expectEqualStrings("openai/gpt-5.4", after_first.model);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+
+    var anth_slot = (try pool.get_slot(testing.allocator, "anth:1")).?;
+    defer anth_slot.deinit(testing.allocator);
+    try testing.expectEqual(
+        rig.fake_clock.wall + credential_pool.WINDOW_5H_MS,
+        anth_slot.window_exhausted_until_ms,
+    );
+
+    // Second failure: openai ALSO hits 5h quota -> all configured targets exhausted!
+    rig.fake_clock.wall += 10_000;
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = .quota,
+        .@"error" = "5h window exhausted on openai",
+    } } } });
+    const after_second = s.actor.get(w);
+    try testing.expectEqual(run_module.State.failed, after_second.state);
+    try testing.expectEqual(run_module.EndCause.quota, after_second.cause);
+    try testing.expect(
+        std.mem.find(u8, after_second.@"error", "all configured failover targets exhausted") !=
+            null,
+    );
+    try testing.expect(
+        std.mem.find(u8, after_second.@"error", "anthropic/claude-sonnet-4-6@medium: window_5h") !=
+            null,
+    );
+    try testing.expect(
+        std.mem.find(u8, after_second.@"error", "openai/gpt-5.4@medium: window_5h") != null,
+    );
+    var expected_next_buf: [64]u8 = undefined;
+    const expected_next = try std.fmt.bufPrint(
+        &expected_next_buf,
+        "earliest next_available_ms={d}",
+        .{1_700_000_000_000 + credential_pool.WINDOW_5H_MS},
+    );
+    try testing.expect(std.mem.find(u8, after_second.@"error", expected_next) != null);
 }

@@ -22,6 +22,7 @@ const prompt = @import("../agent/prompt.zig");
 const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
+const credential_pool = @import("../providers/credential_pool.zig");
 const provider_keys = @import("provider_keys.zig");
 const provider_check = @import("provider_check.zig");
 const AccountUsage = @import("AccountUsage.zig");
@@ -1101,6 +1102,15 @@ pub fn run(
     // The models read the provider keys of the shell and of ymir's env file.
     var keys: provider_keys.Keys = try .init(gpa, io, init.environ_map, secrets.env_file);
     defer keys.deinit();
+    // Multi-key / subscription credential rotation backed by ymir.db when available.
+    var pool_rotator: ?PoolRotator = if (global_db) |db|
+        PoolRotator.init(gpa, io, system_clock.clock(), db, &keys) catch |err| no_pool: {
+            std.log.warn("runner: credential pool did not open: {t}", .{err});
+            break :no_pool null;
+        }
+    else
+        null;
+    defer if (pool_rotator) |*pr| pr.deinit();
     // The ChatGPT login renews its token in that file.
     var chatgpt: ChatgptLogin = .init(gpa, io, secrets.env_file);
     // The Providers page's sign-in writes the login to that file; its wait ends with the process.
@@ -1220,6 +1230,7 @@ pub fn run(
     models.registry = &plugin_host.registry;
     models.fold_plugins = plugins;
     models.keys = &keys;
+    models.pool_rotator = if (pool_rotator) |*pr| pr else null;
     models.chatgpt = &chatgpt;
     models.claude_login = &claude_login;
     models.worker_model = worker_model;
@@ -3108,6 +3119,208 @@ const PolicyFeed = struct {
 
 /// The session's agent: the native agent with the model in force, or the fake agent when no
 /// model is usable. The `model` setting names the model; when it is not set, `YMIR_MODEL`
+/// Thread-safe `Native.CredentialRotator` backed by `CredentialPool` on `ymir.db`.
+const PoolRotator = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    clock: Clock,
+    pool: credential_pool.CredentialPool,
+    mu: std.Io.Mutex = .init,
+
+    const IMPORT_SPECS = [_]provider_keys.PoolImportOptions{
+        .{
+            .provider = "anthropic",
+            .single_env = "ANTHROPIC_API_KEY",
+            .multi_env = "ANTHROPIC_API_KEYS",
+            .numbered_prefix = "ANTHROPIC_API_KEY_",
+        },
+        .{
+            .provider = "openai",
+            .single_env = "OPENAI_API_KEY",
+            .multi_env = "OPENAI_API_KEYS",
+            .numbered_prefix = "OPENAI_API_KEY_",
+        },
+        .{
+            .provider = "gemini",
+            .single_env = "GEMINI_API_KEY",
+            .multi_env = "GEMINI_API_KEYS",
+            .numbered_prefix = "GEMINI_API_KEY_",
+        },
+        .{
+            .provider = "openrouter",
+            .single_env = "OPENROUTER_API_KEY",
+            .multi_env = "OPENROUTER_API_KEYS",
+            .numbered_prefix = "OPENROUTER_API_KEY_",
+        },
+        .{
+            .provider = "xai",
+            .single_env = "XAI_API_KEY",
+            .multi_env = "XAI_API_KEYS",
+            .numbered_prefix = "XAI_API_KEY_",
+        },
+    };
+
+    fn init(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        clock: Clock,
+        db: sqlite.Db,
+        keys: *const provider_keys.Keys,
+    ) credential_pool.Error!PoolRotator {
+        var pool = try credential_pool.CredentialPool.attach(db);
+        for (IMPORT_SPECS) |spec| {
+            _ = provider_keys.import_to_pool(keys, &pool, spec) catch |err| {
+                std.log.warn("runner: credential pool import for {s} skipped: {t}", .{
+                    spec.provider,
+                    err,
+                });
+            };
+        }
+        return .{ .gpa = gpa, .io = io, .clock = clock, .pool = pool };
+    }
+
+    fn deinit(self: *PoolRotator) void {
+        self.pool.deinit();
+    }
+
+    fn slot_count_for(self: *PoolRotator, provider: []const u8) u32 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const slots = self.pool.list_slots(self.gpa, provider) catch return 0;
+        defer credential_pool.free_slots(self.gpa, slots);
+        var count: u32 = 0;
+        for (slots) |slot| {
+            if (slot.enabled) count += 1;
+        }
+        return count;
+    }
+
+    fn rotator(self: *PoolRotator) Native.CredentialRotator {
+        return .{
+            .context = self,
+            .acquire_fn = acquire_cb,
+            .rotate_fn = rotate_cb,
+            .release_fn = release_cb,
+        };
+    }
+
+    fn lease_from_slot(
+        self: *PoolRotator,
+        slot: *const credential_pool.Slot,
+        slot_buf: []u8,
+        secret_buf: []u8,
+    ) ?Native.CredentialRotator.Lease {
+        if (slot.id.len > slot_buf.len or slot.secret_ref.len > secret_buf.len) {
+            self.pool.release(slot.id) catch |err| {
+                std.log.warn("runner: credential pool release failed: {t}", .{err});
+            };
+            return null;
+        }
+        @memcpy(slot_buf[0..slot.id.len], slot.id);
+        @memcpy(secret_buf[0..slot.secret_ref.len], slot.secret_ref);
+        return .{
+            .slot_id = slot_buf[0..slot.id.len],
+            .credential = .{ .secret = secret_buf[0..slot.secret_ref.len] },
+        };
+    }
+
+    fn acquire_cb(
+        context: *anyopaque,
+        provider: []const u8,
+        slot_buf: []u8,
+        secret_buf: []u8,
+    ) ?Native.CredentialRotator.Lease {
+        const self: *PoolRotator = @ptrCast(@alignCast(context));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var acquired = self.pool.acquire(
+            self.gpa,
+            provider,
+            null,
+            self.clock.wall_ms(),
+        ) catch return null;
+        defer acquired.deinit(self.gpa);
+        return switch (acquired) {
+            .acquired => |*s| self.lease_from_slot(s, slot_buf, secret_buf),
+            .all_exhausted => null,
+        };
+    }
+
+    fn rotate_cb(
+        context: *anyopaque,
+        failure: Native.CredentialRotator.Failure,
+        slot_buf: []u8,
+        secret_buf: []u8,
+    ) ?Native.CredentialRotator.Lease {
+        const self: *PoolRotator = @ptrCast(@alignCast(context));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const now_ms = self.clock.wall_ms();
+        var kind = credential_pool.classify_rate_limit(
+            failure.status,
+            failure.body,
+            failure.retry_after_ms,
+            failure.reset_ms,
+            now_ms,
+        );
+        if (kind == .none) {
+            kind = switch (failure.class) {
+                .auth => .auth_required,
+                .quota => .window_5h,
+                else => if (failure.status == 429) .short_rpm else .none,
+            };
+        }
+        const until_ms: ?i64 = switch (kind) {
+            .window_5h => failure.reset_ms orelse
+                if (failure.retry_after_ms) |wait| now_ms + wait else now_ms +
+                    credential_pool.WINDOW_5H_MS,
+            .short_rpm => failure.reset_ms orelse
+                if (failure.retry_after_ms) |wait| now_ms + wait else null,
+            .quota_exhausted => failure.reset_ms,
+            .auth_required, .none => null,
+        };
+        if (failure.current_slot.len > 0 and kind != .none) {
+            self.pool.report_limit(
+                failure.current_slot,
+                kind,
+                until_ms,
+                now_ms,
+                failure.body,
+            ) catch |err| {
+                std.log.warn("runner: credential pool report_limit failed: {t}", .{err});
+            };
+        }
+        var acquired = self.pool.acquire(
+            self.gpa,
+            failure.provider,
+            null,
+            now_ms,
+        ) catch return null;
+        defer acquired.deinit(self.gpa);
+        return switch (acquired) {
+            .acquired => |*s| blk: {
+                if (std.mem.eql(u8, s.id, failure.current_slot)) {
+                    self.pool.release(s.id) catch |err| {
+                        std.log.warn("runner: credential pool release failed: {t}", .{err});
+                    };
+                    break :blk null;
+                }
+                break :blk self.lease_from_slot(s, slot_buf, secret_buf);
+            },
+            .all_exhausted => null,
+        };
+    }
+
+    fn release_cb(context: *anyopaque, slot_id: []const u8) void {
+        const self: *PoolRotator = @ptrCast(@alignCast(context));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.pool.release(slot_id) catch |err| {
+            std.log.warn("runner: credential pool release failed: {t}", .{err});
+        };
+    }
+};
+
 /// does. The runner gives the model before each turn. The native agent starts at the first
 /// usable model and keeps its history when the model changes.
 const Models = struct {
@@ -3164,6 +3377,8 @@ const Models = struct {
     /// The provider keys that `env` reads; a changed key selects again.
     keys: ?*const provider_keys.Keys = null,
     keys_generation: u32 = 0,
+    /// Optional `CredentialPool`-backed rotator for multi-key / 5h window rotation.
+    pool_rotator: ?*PoolRotator = null,
     /// The ChatGPT login: the `openai-chatgpt` calls renew their token with it.
     chatgpt: ?*ChatgptLogin = null,
     /// The Claude Code login: the Claude subscription calls without a token of the user's own.
@@ -3554,6 +3769,13 @@ const Models = struct {
         }
         models.native.config.window = config.window;
         models.native.config.login = login_of(models.chatgpt, models.claude_login, config);
+        models.native.config.credential_rotator = if (models.pool_rotator) |pr| blk: {
+            const count = pr.slot_count_for(config.descriptor.id);
+            if (count >= 2 or (count >= 1 and config.secret.len == 0)) {
+                break :blk pr.rotator();
+            }
+            break :blk .none;
+        } else .none;
         models.native.config.transport.provider = hook_of(models.fold_plugins, config);
         models.native.config.fallback = fallback;
         models.native.config.prewalk = prewalk;
@@ -15225,4 +15447,60 @@ test "runner process: worker starts with antigravity + effort and live-switches 
     );
     try testing.expectEqualStrings("xhigh", agy_driver.config.thinking_level);
     try testing.expectEqualStrings("xhigh", claude_driver.config.thinking_level);
+}
+
+// no reference test: CredentialPool PoolRotator wiring in process.zig is new in Ymir Zig server
+test "runner: PoolRotator imports multi-keys and rotates on HTTP 429 and 5h window" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fake_clock: @import("../clock.zig").FakeClock = .{ .wall = 1_700_000_000_000 };
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("ANTHROPIC_API_KEYS", "sk-ant-key-alpha,sk-ant-key-beta");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const env_path = try std.fs.path.join(gpa, &.{ path_buf[0..dir_len], "empty.env" });
+    defer gpa.free(env_path);
+
+    var keys = try provider_keys.Keys.init(gpa, io, &env, env_path);
+    defer keys.deinit();
+
+    var db = try sqlite.Db.open(":memory:", .read_write);
+    defer db.close();
+
+    var pr = try PoolRotator.init(gpa, io, fake_clock.clock(), db, &keys);
+    defer pr.deinit();
+
+    try testing.expectEqual(@as(u32, 2), pr.slot_count_for("anthropic"));
+    try testing.expectEqual(@as(u32, 0), pr.slot_count_for("openai"));
+
+    const rot = pr.rotator();
+    var slot_buf1: [Native.CredentialRotator.SLOT_BYTES_MAX]u8 = undefined;
+    var sec_buf1: [4096]u8 = undefined;
+    // Empty provider returns null (zero side effects when no pool slots exist).
+    try testing.expect(rot.acquire("openai", &slot_buf1, &sec_buf1) == null);
+
+    const lease1 = rot.acquire("anthropic", &slot_buf1, &sec_buf1) orelse
+        return error.TestExpectedEqual;
+    try testing.expectEqualStrings("sk-ant-key-alpha", lease1.credential.secret);
+
+    var slot_buf2: [Native.CredentialRotator.SLOT_BYTES_MAX]u8 = undefined;
+    var sec_buf2: [4096]u8 = undefined;
+    const lease2 = rot.rotate(.{
+        .provider = "anthropic",
+        .current_slot = lease1.slot_id,
+        .status = 429,
+        .body = "5-hour usage limit reached",
+        .class = .quota,
+    }, &slot_buf2, &sec_buf2) orelse return error.TestExpectedEqual;
+    rot.release(lease1.slot_id);
+    defer rot.release(lease2.slot_id);
+
+    try testing.expectEqualStrings("sk-ant-key-beta", lease2.credential.secret);
+    try testing.expect(!std.mem.eql(u8, lease1.slot_id, lease2.slot_id));
 }

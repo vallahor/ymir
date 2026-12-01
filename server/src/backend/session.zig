@@ -431,8 +431,12 @@ fresh_next_start: bool = false,
 pending_handoff: []u8 = &.{},
 held_prompt: ?OwnedPrompt = null,
 /// On `stream_json`: steers already written to stdin waiting for `result`.
-/// On `acp`: steers queued in Ymir to be sent as one prompt after `turn_end`.
+/// On `acp`: steers queued in Ymir to be piggybacked or flushed after `turn_end`.
 steer_queue: std.ArrayList(OwnedPrompt) = .empty,
+/// True on `acp` when `session/cancel` was sent to immediately reprompt `steer_queue`.
+cancel_for_steer: bool = false,
+/// True while the driver has an MCP tool call actively executing on its worker thread.
+mcp_tool_in_flight: bool = false,
 /// Tool names already warned about in rule 3 (at most one warning per tool name per session).
 warned_tools: std.StringHashMapUnmanaged(void) = .empty,
 /// Tool names reported by the most recent `tools_seen` event (checked at `ready`).
@@ -629,6 +633,18 @@ pub fn steer_queue_len(self: *const Session) usize {
     return self.steer_queue.items.len;
 }
 
+/// Updates whether the driver is currently executing an MCP tool call for this session.
+pub fn set_mcp_tool_in_flight(self: *Session, in_flight: bool) void {
+    self.mcp_tool_in_flight = in_flight;
+}
+
+/// Returns true when a tool call is currently executing (MCP or tracked product tool).
+pub fn has_tool_in_flight(self: *const Session) bool {
+    return self.mcp_tool_in_flight or
+        self.open_tools.count() > 0 or
+        self.active_codemode_id.len > 0;
+}
+
 /// Emits a session event to the outbound queue. Exposed for L5 (`fold.zig`).
 pub fn push_event(self: *Session, ev: SessionEvent) Allocator.Error!void {
     var owned: OwnedEvent = .{
@@ -749,8 +765,23 @@ pub fn steer_with_mail_id(
             try self.steer_queue.append(self.gpa, owned);
         },
         .acp => {
-            // Rule 2: keep in Ymir's queue; sent as one combined prompt after `turn_end`.
+            // Rule 2 (ACP):
+            // Case A (tool call executing): hold for mid-turn MCP piggyback (zero wasted work).
+            // Case B (thinking/streaming with no tool in flight): cancel active prompt and
+            // immediately reprompt with `steer_queue` on the cancelled `turn_end`.
             try self.steer_queue.append(self.gpa, owned);
+            if (self.state == .in_turn and !self.has_tool_in_flight()) {
+                self.cancel_for_steer = true;
+                self.state = .cancelling;
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                defer arena_state.deinit();
+                const out = try self.adapter.encode(arena_state.allocator(), .cancel);
+                try self.send_lines(out.lines);
+                try self.handle_adapter_events(out.events);
+                self.child.arm_cancel_timer(CANCEL_TIMEOUT_MS);
+            } else if (self.state == .cancelling) {
+                self.cancel_for_steer = true;
+            }
         },
     }
 }
@@ -788,6 +819,7 @@ pub fn set_level(self: *Session, level: []const u8) Allocator.Error!void {
 
 /// Cancels the active turn (spec 3.5 rule 5): sends `cancel` and arms the 2 s timer.
 pub fn cancel(self: *Session) Allocator.Error!void {
+    self.cancel_for_steer = false;
     switch (self.state) {
         .starting => {
             if (self.held_prompt) |*hp| {
@@ -821,8 +853,16 @@ pub fn cancel(self: *Session) Allocator.Error!void {
 pub fn on_cancel_timeout(self: *Session) Allocator.Error!void {
     if (self.state != .cancelling) return;
     self.child.disarm_cancel_timer();
+    const steering_reprompt = self.cancel_for_steer and
+        self.desc.wire == .acp and
+        self.steer_queue.items.len > 0;
+    self.cancel_for_steer = false;
     self.stop_child_now();
     try self.close_open_assistant_message(.cancelled, "");
+    if (steering_reprompt) {
+        try self.restart_for_acp_steers();
+        return;
+    }
     try self.push_event(.agent_end);
     try self.push_event(.{ .agent_settled = .{ .aborted = true } });
     self.state = .idle;
@@ -885,7 +925,16 @@ pub fn on_exit(
 
     if (self.state == .in_turn or self.state == .cancelling) {
         const was_cancelling = self.state == .cancelling;
+        const steering_reprompt = was_cancelling and
+            self.cancel_for_steer and
+            self.desc.wire == .acp and
+            self.steer_queue.items.len > 0;
+        self.cancel_for_steer = false;
         try self.close_open_assistant_message(.cancelled, "");
+        if (steering_reprompt) {
+            try self.restart_for_acp_steers();
+            return;
+        }
 
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
@@ -1388,17 +1437,29 @@ fn on_turn_end(self: *Session, te: wire.TurnEndEvent) Allocator.Error!void {
     self.child.disarm_cancel_timer();
     self.clear_open_tools();
 
-    try self.close_open_assistant_message(te.stop, te.message);
+    const steering_reprompt = self.cancel_for_steer and
+        self.desc.wire == .acp and
+        self.state != .dead and
+        self.steer_queue.items.len > 0;
+    self.cancel_for_steer = false;
+
+    const flush_after_normal = !steering_reprompt and
+        self.desc.wire == .acp and
+        self.state != .dead and
+        (te.stop == .end_turn or te.stop == .length) and
+        self.steer_queue.items.len > 0;
+
+    if (steering_reprompt) {
+        // Close any partial assistant stream cleanly without emitting a turn failure.
+        try self.close_open_assistant_message(.cancelled, "");
+    } else {
+        try self.close_open_assistant_message(te.stop, te.message);
+    }
 
     // On stream-json, queued steers were already sent to the child and delivered by this `result`.
     if (self.desc.wire == .stream_json) {
         self.clear_steer_queue();
     }
-
-    try self.push_event(.agent_end);
-    try self.push_event(.{
-        .agent_settled = .{ .aborted = (te.stop == .cancelled) },
-    });
 
     if (self.state != .dead) {
         self.state = .ready;
@@ -1407,20 +1468,35 @@ fn on_turn_end(self: *Session, te: wire.TurnEndEvent) Allocator.Error!void {
     // Rule 7: if a level change required a restart, perform it now at the turn boundary.
     if (self.restart_pending and self.state == .ready) {
         self.restart_pending = false;
+        if (steering_reprompt or flush_after_normal) {
+            try self.move_acp_steers_to_held_prompt();
+            self.stop_child_now();
+            self.start_attempts = 0;
+            try self.start_child(false);
+            return;
+        }
+        try self.push_event(.agent_end);
+        try self.push_event(.{
+            .agent_settled = .{ .aborted = (te.stop == .cancelled) },
+        });
         self.stop_child_now();
         self.start_attempts = 0;
         try self.start_child(false);
         return;
     }
 
-    // Rule 2 (ACP): send all queued steers as ONE prompt in order after a normal turn_end.
-    if (self.desc.wire == .acp and
-        self.state == .ready and
-        (te.stop == .end_turn or te.stop == .length) and
-        self.steer_queue.items.len > 0)
-    {
+    // Rule 2 (ACP): flush queued steers as ONE prompt without ending the active turn.
+    if (steering_reprompt or flush_after_normal) {
         try self.flush_acp_steers_as_one_prompt();
-    } else if (te.stop == .cancelled or te.stop == .@"error") {
+        return;
+    }
+
+    try self.push_event(.agent_end);
+    try self.push_event(.{
+        .agent_settled = .{ .aborted = (te.stop == .cancelled) },
+    });
+
+    if (te.stop == .cancelled or te.stop == .@"error") {
         // Never silently drop queued ACP steers on cancel/error: emit warnings before clearing.
         if (self.desc.wire == .acp and self.steer_queue.items.len > 0) {
             try self.drain_unanswered_steers_with_warnings();
@@ -1449,6 +1525,7 @@ pub fn take_queued_steers_for_piggyback(
         }
     }
     self.clear_steer_queue();
+    self.cancel_for_steer = false;
     return out;
 }
 
@@ -1483,7 +1560,7 @@ fn dispatch_prompt(self: *Session, owned: *const OwnedPrompt) Allocator.Error!vo
     try self.handle_adapter_events(out.events);
 }
 
-fn flush_acp_steers_as_one_prompt(self: *Session) Allocator.Error!void {
+fn combine_acp_steers(self: *Session) Allocator.Error!OwnedPrompt {
     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1501,10 +1578,34 @@ fn flush_acp_steers_as_one_prompt(self: *Session) Allocator.Error!void {
             }
         }
     }
-    var merged = try OwnedPrompt.clone(self.gpa, first_id, combined.items);
-    defer merged.deinit(self.gpa);
+    const merged = try OwnedPrompt.clone(self.gpa, first_id, combined.items);
     self.clear_steer_queue();
+    return merged;
+}
+
+fn flush_acp_steers_as_one_prompt(self: *Session) Allocator.Error!void {
+    var merged = try self.combine_acp_steers();
+    defer merged.deinit(self.gpa);
     try self.dispatch_prompt(&merged);
+}
+
+fn move_acp_steers_to_held_prompt(self: *Session) Allocator.Error!void {
+    const merged = try self.combine_acp_steers();
+    if (self.held_prompt) |*old| old.deinit(self.gpa);
+    self.held_prompt = merged;
+}
+
+fn restart_for_acp_steers(self: *Session) Allocator.Error!void {
+    try self.move_acp_steers_to_held_prompt();
+    if (self.pending_handoff.len == 0 and self.record.items.len > 0) {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const handoff = try self.build_restart_handoff(arena_state.allocator());
+        if (handoff.len > 0) try set_owned(self.gpa, &self.pending_handoff, handoff);
+    }
+    self.state = .idle;
+    self.start_attempts = 0;
+    try self.start_child(false);
 }
 
 fn decorate_prompt_blocks(
@@ -2090,7 +2191,7 @@ test "backend_session rule 2: steer sends on stream_json and queues on acp" {
         try testing.expectEqual(State.ready, sess.state);
     }
 
-    // 2. acp queues steers in Ymir and sends them as one prompt after turn_end in order.
+    // 2a. acp with tool call in flight holds steers (no cancel) and flushes after turn_end.
     {
         const desc = test_descriptor(.acp);
         var child = FakeChild.init(testing.allocator);
@@ -2109,18 +2210,81 @@ test "backend_session rule 2: steer sends on stream_json and queues on acp" {
         try sess.open();
         try sess.on_line("READY:s-agy");
         try sess.prompt("p1", &.{.{ .text = "hello" }});
+        try sess.on_line("TOOL_START:c1|codemode|{}");
         try sess.steer("s1", &.{.{ .text = "one" }});
         try sess.steer("s2", &.{.{ .text = "two" }});
 
-        // Nothing sent yet for steers during the turn.
+        // Tool call is executing: no cancel sent, steers wait for MCP piggyback or turn_end.
         try testing.expectEqual(@as(usize, 2), child.written.items.len);
+        try testing.expectEqual(State.in_turn, sess.state);
         try testing.expectEqual(@as(usize, 2), sess.steer_queue_len());
 
-        // On turn_end, queued steers go as ONE prompt in order.
+        // On turn_end, queued steers go as ONE prompt in order without settling early.
         try sess.on_line("TURN_END");
         try testing.expectEqual(State.in_turn, sess.state);
         try testing.expectEqual(@as(usize, 0), sess.steer_queue_len());
         try testing.expectEqualStrings("PROMPT:one|two", child.written.items[2]);
+    }
+
+    // 2b. acp with no tool in flight cancels active prompt and reprompts on cancelled turn_end.
+    {
+        const desc = test_descriptor(.acp);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("READY:s-agy");
+        try sess.prompt("p1", &.{.{ .text = "hello" }});
+        try sess.on_line("TEXT:partial reply");
+        try sess.steer("s1", &.{.{ .text = "one" }});
+        try sess.steer("s2", &.{.{ .text = "two" }});
+
+        // First steer triggers one CANCEL; second steer queues without duplicate CANCEL.
+        try testing.expectEqual(@as(usize, 3), child.written.items.len);
+        try testing.expectEqualStrings("CANCEL", child.written.items[2]);
+        try testing.expectEqual(State.cancelling, sess.state);
+        try testing.expect(sess.cancel_for_steer);
+        try testing.expectEqual(@as(usize, 2), sess.steer_queue_len());
+
+        // Drain earlier events before cancelled turn_end.
+        const before = try sess.take_events();
+        free_events(testing.allocator, before);
+
+        // Cancelled turn_end does NOT settle or fail; it reprompts queued steers immediately.
+        try sess.on_line("TURN_CANCELLED");
+        try testing.expectEqual(State.in_turn, sess.state);
+        try testing.expect(!sess.cancel_for_steer);
+        try testing.expectEqual(@as(usize, 0), sess.steer_queue_len());
+        try testing.expectEqualStrings("PROMPT:one|two", child.written.items[3]);
+
+        const mid = try sess.take_events();
+        defer free_events(testing.allocator, mid);
+        for (mid) |ev| {
+            try testing.expect(ev.event != .agent_settled);
+        }
+
+        // Final turn_end settles cleanly.
+        try sess.on_line("TURN_END");
+        try testing.expectEqual(State.ready, sess.state);
+        const end_evs = try sess.take_events();
+        defer free_events(testing.allocator, end_evs);
+        var settled_ok = false;
+        for (end_evs) |ev| {
+            if (ev.event == .agent_settled and !ev.event.agent_settled.aborted) {
+                settled_ok = true;
+            }
+        }
+        try testing.expect(settled_ok);
     }
 }
 

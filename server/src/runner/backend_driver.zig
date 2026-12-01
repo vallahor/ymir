@@ -50,9 +50,12 @@ const codemode_tool_module = @import("../codemode/agent_tool.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const Loop = @import("../loop/loop.zig");
 const Clock = @import("../clock.zig").Clock;
+const FileLock = @import("../platform/file_lock.zig");
 
 pub const ANTIGRAVITY_PROVIDER = products.ANTIGRAVITY_ID;
 pub const ANTIGRAVITY_WINDOW: i64 = products.ANTIGRAVITY.window_default;
+/// Bounded timeout (ms) for serializing Antigravity spawn + ACP initialize across workers.
+pub const AGY_HANDSHAKE_LOCK_TIMEOUT_MS: u32 = 15_000;
 
 /// Maximum bytes included in a cross-backend conversation handoff summary.
 pub const HANDOFF_CONTEXT_BYTES_MAX: usize = 16 * 1024;
@@ -364,6 +367,8 @@ child_shutdown: bool = false,
 /// Tracked turn and approval state under `mu`.
 turn_active: bool = false,
 turn_terminal_emitted: bool = false,
+/// Number of MCP `codemode` tool calls actively executing on the MCP server thread.
+mcp_calls_in_flight: u32 = 0,
 prompt_seq: u64 = 0,
 next_approval_nonce: u64 = 1,
 pending_approval: ?PendingApproval = null,
@@ -619,6 +624,27 @@ pub fn feed_exit(self: *BackendDriver, info: BackendChild.ExitInfo) Allocator.Er
 }
 
 /// Test/driver entry point: fires the 2-second cancel timeout into L4.
+/// Returns true while the backend child is still completing its startup handshake.
+pub fn handshake_in_progress(self: *BackendDriver) bool {
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    return self.initialized and self.session.state == .starting;
+}
+
+/// Acquires the bounded cross-process lock protecting Antigravity spawn + ACP `initialize`.
+pub fn acquire_agy_handshake_lock(
+    io: std.Io,
+    arena: Allocator,
+    ymir_home: []const u8,
+    timeout_ms: u32,
+) (Allocator.Error || FileLock.Error)!FileLock {
+    const base = if (ymir_home.len > 0) ymir_home else "/tmp/ymir-backends";
+    const lock_dir = try std.fs.path.join(arena, &.{ base, "backends", ANTIGRAVITY_PROVIDER });
+    std.Io.Dir.cwd().createDirPath(io, lock_dir) catch return error.Unavailable;
+    const lock_path = try std.fs.path.join(arena, &.{ lock_dir, "handshake.lock" });
+    return FileLock.acquire(io, lock_path, timeout_ms);
+}
+
 pub fn fire_cancel_timeout(self: *BackendDriver) Allocator.Error!void {
     var should_wake = false;
     {
@@ -1267,6 +1293,20 @@ fn run_codemode_cb(
     abort: *const std.atomic.Value(bool),
 ) Allocator.Error!McpServer.CallResult {
     const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.mcp_calls_in_flight += 1;
+        if (self.initialized) self.session.set_mcp_tool_in_flight(true);
+    }
+    defer {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.mcp_calls_in_flight > 0) self.mcp_calls_in_flight -= 1;
+        if (self.initialized) {
+            self.session.set_mcp_tool_in_flight(self.mcp_calls_in_flight > 0);
+        }
+    }
     if (self.config.test_codemode_run) |hook| {
         return hook(
             self.config.test_codemode_ctx,
@@ -1549,6 +1589,8 @@ const ChildThreadState = struct {
     child: BackendChild = undefined,
     child_live: bool = false,
     cancel_timer: ?Loop.TimerId = null,
+    handshake_lock: ?FileLock = null,
+    handshake_lock_deadline_ns: u64 = 0,
 
     fn callbacks(self: *ChildThreadState) BackendChild.Callbacks {
         return .{
@@ -1559,11 +1601,29 @@ const ChildThreadState = struct {
         };
     }
 
+    fn release_handshake_lock(self: *ChildThreadState) void {
+        if (self.handshake_lock) |*lock| {
+            lock.release(self.driver.io);
+            self.handshake_lock = null;
+            self.handshake_lock_deadline_ns = 0;
+        }
+    }
+
+    fn release_handshake_lock_if_done(self: *ChildThreadState) void {
+        if (self.handshake_lock == null) return;
+        const expired = self.handshake_lock_deadline_ns != 0 and
+            self.driver.clock.monotonic_ns() >= self.handshake_lock_deadline_ns;
+        if (expired or !self.driver.handshake_in_progress()) {
+            self.release_handshake_lock();
+        }
+    }
+
     fn on_line_cb(ctx: ?*anyopaque, line: []const u8) void {
         const st: *ChildThreadState = @ptrCast(@alignCast(ctx.?));
         st.driver.feed_line(line) catch |err| {
             std.log.warn("backend_driver: feed_line failed: {t}", .{err});
         };
+        st.release_handshake_lock_if_done();
     }
 
     fn on_err_line_cb(ctx: ?*anyopaque, line: []const u8) void {
@@ -1571,6 +1631,7 @@ const ChildThreadState = struct {
         st.driver.feed_stderr_line(line) catch |err| {
             std.log.warn("backend_driver: feed_stderr_line failed: {t}", .{err});
         };
+        st.release_handshake_lock_if_done();
     }
 
     fn on_exit_cb(ctx: ?*anyopaque, info: BackendChild.ExitInfo) void {
@@ -1578,6 +1639,7 @@ const ChildThreadState = struct {
         st.driver.feed_exit(info) catch |err| {
             std.log.warn("backend_driver: feed_exit failed: {t}", .{err});
         };
+        st.release_handshake_lock();
     }
 
     fn launch_child(
@@ -1586,6 +1648,7 @@ const ChildThreadState = struct {
         model: []const u8,
         effort: []const u8,
     ) void {
+        self.release_handshake_lock();
         if (self.child_live) {
             self.child.close();
             self.child.deinit();
@@ -1660,6 +1723,21 @@ const ChildThreadState = struct {
         else
             &[_]descriptor.EnvSet{};
 
+        if (self.driver.config.product == .antigravity) {
+            if (acquire_agy_handshake_lock(
+                self.driver.io,
+                arena,
+                ymir_home,
+                AGY_HANDSHAKE_LOCK_TIMEOUT_MS,
+            )) |lock| {
+                self.handshake_lock = lock;
+                const timeout_ns = @as(u64, AGY_HANDSHAKE_LOCK_TIMEOUT_MS) * std.time.ns_per_ms;
+                self.handshake_lock_deadline_ns = self.driver.clock.monotonic_ns() +| timeout_ns;
+            } else |err| {
+                std.log.warn("backend_driver: antigravity handshake lock skipped: {t}", .{err});
+            }
+        }
+
         const fallback_guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
         var err_buf: [256]u8 = undefined;
         var err_msg: []const u8 = "";
@@ -1687,6 +1765,7 @@ const ChildThreadState = struct {
             &err_buf,
             &err_msg,
         ) catch {
+            self.release_handshake_lock();
             const reason = if (err_msg.len > 0) err_msg else "backend child failed to start";
             self.driver.feed_exit(.{
                 .failed_start = .{ .reason = .not_found, .code = 0 },
@@ -1717,6 +1796,7 @@ fn child_thread_main(driver: *BackendDriver) void {
 
     var st: ChildThreadState = .{ .driver = driver, .loop = &loop };
     defer {
+        st.release_handshake_lock();
         if (st.cancel_timer) |tid| _ = loop.timer_cancel(tid) catch false;
         if (st.child_live) {
             st.child.close();
@@ -1748,7 +1828,10 @@ fn child_thread_main(driver: *BackendDriver) void {
                         std.log.warn("backend_driver: write_line failed: {t}", .{err});
                     };
                 },
-                .stop => if (st.child_live) st.child.stop(),
+                .stop => {
+                    st.release_handshake_lock();
+                    if (st.child_live) st.child.stop();
+                },
                 .arm_cancel_timer => |ms| {
                     if (st.cancel_timer) |tid| _ = loop.timer_cancel(tid) catch false;
                     const delay_ns = ms * std.time.ns_per_ms;
@@ -1760,10 +1843,14 @@ fn child_thread_main(driver: *BackendDriver) void {
                         st.cancel_timer = null;
                     }
                 },
-                .shutdown => should_exit = true,
+                .shutdown => {
+                    st.release_handshake_lock();
+                    should_exit = true;
+                },
             }
         }
         if (should_exit) break;
+        st.release_handshake_lock_if_done();
 
         const ready = loop.wait(&events, 100 * std.time.ns_per_ms) catch continue;
         for (ready) |ev| {
