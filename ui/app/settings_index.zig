@@ -208,9 +208,10 @@ pub const Field = enum {
             .thinking => "Thinking level",
             .effort_escalate => "Increase effort after a failure",
             .mode => "Approval mode",
-            .sandbox => "Enable sandbox",
-            .sandbox_net => "Sandbox network access",
-            .sandbox_bash => "Shell approval rules",
+            // src/i18n/i18n.odin:1862, :1864 and :1876
+            .sandbox => "OS sandbox for bash",
+            .sandbox_net => "Sandbox network",
+            .sandbox_bash => "Bash without asking in the sandbox",
             .tools_mode => "Tools",
             .driver => "Agent",
             .codemode_preferred => "Prefer codemode",
@@ -239,11 +240,18 @@ pub const Field = enum {
                 "effort level up: on where the prompt cache keeps, force always, off never.",
             .mode => "What asks: read-only denies writes, ask asks for every action that is " ++
                 "not a read inside the workspace, auto and full allow all.",
-            .sandbox => "The OS sandbox around the agent's shells, in every mode.",
-            .sandbox_net => "The network of sandboxed shells: off, localhost only, the hosts " ++
-                "of the allowlist, or open.",
-            .sandbox_bash => "In ask mode, which sandboxed bash calls run without a card: " ++
-                "none, read-only commands, or all.",
+            // src/i18n/i18n.odin:1863, :1865 and :1877
+            .sandbox => "The agent's shells and what they start write only to the project, " ++
+                "its worktrees, the temp folder and tool caches, and cannot read ~/.ssh or " ++
+                "ymir's credentials (macOS: sandbox-exec; Linux: bwrap when installed; " ++
+                "Windows: none yet). In Ask mode, bash then runs without asking as the next " ++
+                "setting says",
+            .sandbox_net => "What the sandboxed shells may reach (Linux: Localhost is the " ++
+                "sandbox's own loopback)",
+            .sandbox_bash => "Ask mode, when a command really runs inside the OS sandbox: All " ++
+                "runs every bash command without the approval card, Read-only only commands " ++
+                "that only read, Ask shows the card as before. The hard locks still block; " ++
+                "without a sandbox every command asks",
             .tools_mode => "The tools the provider gets: all sends every tool and codemode, " ++
                 "codemode sends codemode alone.",
             .driver => "The agent for new sessions. Claude Code uses your own Claude login.",
@@ -450,8 +458,8 @@ pub const STATIC_ENTRIES = [_]StaticEntry{
     .{ .page = .models, .title = "Tools", .key = "row:Tools" },
     .{ .page = .models, .title = "Model prices", .key = "row:Model prices" },
     .{ .page = .security, .title = "Approval mode", .key = "row:Approval mode" },
-    .{ .page = .security, .title = "Enable sandbox", .key = "row:Enable sandbox" },
-    .{ .page = .security, .title = "Sandbox network access", .key = "row:Sandbox network access" },
+    .{ .page = .security, .title = "OS sandbox for bash", .key = "row:OS sandbox for bash" },
+    .{ .page = .security, .title = "Sandbox network", .key = "row:Sandbox network" },
     .{ .page = .code_checks, .title = "Checks", .key = "row:Checks" },
     .{ .page = .status_bar, .title = "Default status row", .key = "row:Default status row" },
     .{ .page = .github, .title = "GitHub token", .key = "row:GitHub token" },

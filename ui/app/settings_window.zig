@@ -1391,6 +1391,7 @@ pub const Window = struct {
                     },
                 ),
                 .row => |row| {
+                    if (sandbox_row_hidden(palette, row)) continue;
                     const action = try window.schema_row_with_dir(
                         ctx,
                         palette,
@@ -1402,6 +1403,10 @@ pub const Window = struct {
                     if (chosen == null) chosen = action;
                     switch (catalog.field_of(row)) {
                         .search => try window.fff.draw(ctx),
+                        .mode => if (mode_description(&palette.schema.entries[row])) |text| {
+                            // src/gui/app_settings.odin:537: the mode's description under it.
+                            try controls.note(ctx, @src(), text, .{ .gap_bottom = 16 });
+                        },
                         .tools_mode => if (palette.model_tools.ready) {
                             const tools = try window.model_tools_rows(ctx, palette, status);
                             if (chosen == null) chosen = tools;
@@ -2044,6 +2049,37 @@ fn page_dirty(palette: *const Palette, page: Page) bool {
         if (entry.dirty()) return true;
     }
     return false;
+}
+
+/// The network and bash rows show only with the sandbox on (src/gui/app_settings.odin:544, :549).
+fn sandbox_row_hidden(palette: *const Palette, row: u8) bool {
+    switch (palette.catalog.field_of(row)) {
+        .sandbox_net, .sandbox_bash => {},
+        else => return false,
+    }
+    const at = palette.schema.find("sandbox") orelse return false;
+    const entry = &palette.schema.entries[at];
+    const values = status_file.SETTINGS[entry.known].values;
+    const current = value_index(values, entry.value()) orelse
+        value_index(values, entry.default()) orelse return false;
+    return current == value_index(values, "off");
+}
+
+/// The description of the mode in force (src/gui/app_header.odin:73; texts:
+/// src/i18n/i18n.odin:1823-1826), in the order of the mode's values.
+fn mode_description(entry: *const Entry) ?[]const u8 {
+    const values = status_file.SETTINGS[entry.known].values;
+    const current = value_index(values, entry.value()) orelse
+        value_index(values, entry.default()) orelse return null;
+    const texts = [_][]const u8{
+        "No edits; only read-only commands run",
+        "Confirm every edit and every command that is not read-only",
+        "Edit the project freely; ask for risky commands and paths outside it",
+        "No questions, except the hard locks",
+    };
+    comptime std.debug.assert(texts.len == 4);
+    if (values.len != texts.len) return null;
+    return texts[current];
 }
 
 fn value_index(values: []const []const u8, value: ?[]const u8) ?u32 {
