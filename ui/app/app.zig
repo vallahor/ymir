@@ -2741,7 +2741,7 @@ pub const App = struct {
             }
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
                 try timeline_view.Find.keys(&app.view, ctx, &app.focus);
-            try app.view.selection.input(
+            if (!app.view.ctx_menu.open) try app.view.selection.input(
                 ctx,
                 &app.timeline,
                 app.view.last_list,
@@ -3608,6 +3608,12 @@ pub const App = struct {
             }
             if (app.view.take_open_worker()) |worker_index| app.open_worker(worker_index);
             if (app.view.take_run()) |command| try app.run_in_terminal(ctx, command);
+            if (app.view.take_cite()) |body| {
+                if (try app.composer.append_cite(app.gpa, body, ctx.now_ms)) {
+                    app.focus = .composer;
+                    ctx.refresh(@src());
+                }
+            }
             if (pixels and app.current() != null and app.timeline.rows.len == 0 and
                 app.active_worker_tab() == null and !app.ymir_starting() and
                 app.palette.providers.providers_none())

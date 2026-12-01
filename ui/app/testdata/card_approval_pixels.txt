@@ -18,18 +18,19 @@ text 155,55 14x14 role=ui color=muted "◉" icon=eye
 text 189,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 223,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 240x370
-rectangle 10,84 240x66 color=hover radius=card
+rectangle 10,84 240x82 color=hover radius=card
 text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
 scissor_start 50,92 162x16
 text 50,92 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
 text 223,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
-rectangle 14,116 232x30 color=selection radius=round tag=session_0
-text 33,124 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 58,123 142x16
-text 58,123 112x16 role=medium color=strong "Fix the parser"
+rectangle 14,116 232x46 color=selection radius=round tag=session_0
+text 33,132 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,124 142x30
+text 58,124 112x16 role=medium color=strong "Fix the parser"
+text 58,140 140x14 role=small color=muted "Awaiting: bash: rm …"
 scissor_end 0,0 0x0
-text 210,124 28x14 role=small color=faint "idle"
+text 210,132 28x14 role=small color=warning "idle"
 scissor_end 0,0 0x0
 text 19,469 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0

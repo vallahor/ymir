@@ -43,6 +43,8 @@ const app_file = @import("app.zig");
 const Images = @import("Images.zig");
 const diff_view = @import("diff_view.zig");
 const DiffView = diff_view.DiffView;
+const mention_file = @import("mention.zig");
+const plan_view = @import("plan_view.zig");
 const Spacing = @import("spacing.zig");
 const find_file = @import("timeline_find.zig");
 const Marks = find_file.Marks;
@@ -406,6 +408,9 @@ pub const View = struct {
     /// Pending blockquote citation text from clicking "Cite" on a timeline selection.
     cite_bytes: [8192]u8 = undefined,
     cite_len: u16 = 0,
+    /// Recently cited timeline rows keyed by Wyhash of the trimmed blockquote body.
+    cite_sources: [16]CiteSource = @splat(.{}),
+    cite_source_next: u8 = 0,
     /// 1-based unseen divider row index (`timeline_layout.should_draw_unseen`).
     unseen_at: ?usize = null,
     unseen_since_s: i64 = 0,
@@ -958,7 +963,7 @@ pub const View = struct {
                         return;
                     }
                 }
-                if (row < count and openable(timeline.row(row).kind)) {
+                if (row < count and openable_row(timeline.row(row))) {
                     view.set_open(row, !view.open.isSet(row));
                 }
             },
@@ -1200,7 +1205,7 @@ pub const View = struct {
             row.kind == .user_message and !row.automatic;
         const fresh_key: RowLines = .{
             .revision = timeline.row_revision(index),
-            .open = openable(row.kind) and view.open.isSet(index),
+            .open = openable_row(row) and view.open.isSet(index),
             .covered = parent_shows_patch(timeline, row),
             .patch = row.patch.len > 0,
             .laid = true,
@@ -1266,7 +1271,8 @@ pub const View = struct {
             null;
         const has_card = tail_kind == .card_head or tail_kind == .card_node;
         const is_visible_comm = row.detail == .tool and
-            (row.detail.tool.verb == .ask_user or tool_row.is_visible_comm_tool(row.title));
+            (row.detail.tool.verb == .ask_user or tool_row.is_visible_comm_tool(row.title) or
+                plan_view.is_plan_tool(row.title));
         // A folded group or an empty message shows no lines; card/ask/msg keep rows apart.
         // reference: src/gui/app_compact_live.odin:53 (ask_user is not foldable)
         entry.foldable = row.kind == .tool_call and row.state != .failed and
@@ -2221,11 +2227,66 @@ pub const View = struct {
     }
 };
 
+const CiteSource = struct {
+    hash: u64 = 0,
+    row: u32 = 0,
+    valid: bool = false,
+};
+
+fn cite_body_hash(body: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, std.mem.trimEnd(u8, body, "\n"));
+}
+
+/// First Markdown blockquote (`>` lines + trailing blank line) in `text`, or null.
+/// reference: src/gui/app_select.odin:524-540 (quote_find)
+fn quote_find(text: []const u8) ?struct { lo: usize, hi: usize } {
+    var lo: ?usize = null;
+    var hi: usize = 0;
+    var at: usize = 0;
+    while (at < text.len) {
+        const nl = std.mem.findScalarPos(u8, text, at, '\n');
+        const end = nl orelse text.len;
+        if (std.mem.startsWith(u8, text[at..end], ">")) {
+            if (lo == null) lo = at;
+            hi = @min(end + 1, text.len);
+        } else if (lo != null) {
+            if (at == end) hi = @min(end + 1, text.len);
+            return .{ .lo = lo.?, .hi = hi };
+        }
+        if (nl == null) break;
+        at = end + 1;
+    }
+    if (lo) |start| return .{ .lo = start, .hi = hi };
+    return null;
+}
+
 fn openable(kind: wire.ItemKind) bool {
     return switch (kind) {
         .tool_call, .command, .file_change, .compaction, .@"x-ymir/custom" => true,
         else => false,
     };
+}
+
+fn openable_row(row: RowView) bool {
+    if (row.kind == .tool_call and plan_view.is_plan_tool(row.title)) return false;
+    return openable(row.kind);
+}
+
+fn record_cite_source(view: *View, body: []const u8, row: u32) void {
+    const slot = &view.cite_sources[view.cite_source_next % view.cite_sources.len];
+    slot.* = .{ .hash = cite_body_hash(body), .row = row, .valid = true };
+    view.cite_source_next +%= 1;
+}
+
+fn find_cite_source(view: *const View, quote: []const u8) ?u32 {
+    const want = cite_body_hash(quote);
+    var i: usize = view.cite_sources.len;
+    while (i > 0) {
+        i -= 1;
+        const src = view.cite_sources[i];
+        if (src.valid and src.hash == want) return src.row;
+    }
+    return null;
 }
 
 /// The block a row shows under its line. A failed edit wrote nothing, so it shows none.
@@ -3270,6 +3331,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     ymui.scroll.scroll_list_end(ctx);
     view.last_first = window.first;
     view.last_list = window.id;
+    if (!cells and !view.ctx_menu.open and view.selection.is_citable(timeline)) {
+        try draw_cite_button(view, timeline, ctx);
+    }
     if (ctx.target_of(window.id)) |target| {
         list_press(view, ctx, timeline, target, window.first, .rows);
         if (!cells and view.selection.anchor != null and view.selection.end != null) {
@@ -3305,9 +3369,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             },
             else => {},
         };
-    }
-    if (!cells and !view.ctx_menu.open and view.selection.is_citable(timeline)) {
-        try draw_cite_button(view, timeline, ctx);
     }
 }
 
@@ -3397,6 +3458,7 @@ fn draw_cite_button(view: *View, timeline: *const Timeline, ctx: *Context) Error
     });
     defer ymui.layer.layer_end(ctx);
     const btn_id = try ctx.make_id(@src(), .none);
+    view.selection.add_skip(btn_id);
     const hit = try ymui.element.interact(ctx, @src(), btn_id, .{});
     try ymui.element.box_open(ctx, btn_id, .{
         .semantic = .button,
@@ -3424,7 +3486,12 @@ fn draw_cite_button(view: *View, timeline: *const Timeline, ctx: *Context) Error
     if (hit.fired()) {
         var w: std.Io.Writer = .fixed(&view.cite_bytes);
         if (view.selection.write_cite_body(timeline, &w) catch false) {
-            view.cite_len = @intCast(w.buffered().len);
+            const cited = w.buffered();
+            view.cite_len = @intCast(cited.len);
+            if (view.selection.anchor) |a| {
+                const b = view.selection.end orelse a;
+                record_cite_source(view, cited, @min(@backingInt(a.row), @backingInt(b.row)));
+            }
         }
         view.selection.clear(ctx);
         ctx.refresh(@src());
@@ -3533,7 +3600,7 @@ fn list_press(
             std.mem.trim(u8, target_row.body, " \t\r\n\x0b\x0c").len > 0;
         const header = line.kind == .tool or line.kind == .more or extra_toggle;
         const clicks: u8 = if (header) 1 else 2;
-        if (mouse.clicks == clicks and openable(target_row.kind)) {
+        if (mouse.clicks == clicks and openable_row(target_row)) {
             if (line.kind != .note or extra_toggle) {
                 view.set_open(line.row, !view.open.isSet(line.row));
             }
@@ -4274,7 +4341,63 @@ fn bubble(
     });
     try vertical_gap(ctx, @src(), row.index, top - border);
     const body = ctx.metrics.chat.body_line;
+    const sent_quote = if (ctx.metrics.unit == .pixel) quote_find(row.body) else null;
+    if (sent_quote) |q| {
+        const quote_slice = row.body[q.lo..q.hi];
+        var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+        const chip_label = mention_file.Tokens.cite_label(quote_slice, false, &label_buf);
+        const src_row = find_cite_source(view, quote_slice);
+        const chip_id = try ctx.make_id(@src(), .{ .number = row.index });
+        view.selection.add_skip(chip_id);
+        const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
+        try ymui.element.box_open(ctx, chip_id, .{
+            .tag = "cite_chip",
+            .semantic = .button,
+            .fill = if (hit.hovered) .hover else .surface,
+            .border = .thin,
+            .radius = .round,
+            .padding_x = .sm,
+            .align_y = .center,
+            .height = .{ .fixed = body },
+        });
+        _ = try ymui.label(ctx, @src(), chip_label, .{
+            .role = .small,
+            .color = .accent,
+            .wrap = .none,
+        });
+        ymui.element.box_end(ctx);
+        var tip_buf: [512]u8 = undefined;
+        var tw: std.Io.Writer = .fixed(&tip_buf);
+        var qlines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, quote_slice, "\n"), '\n');
+        var shown: usize = 0;
+        while (qlines.next()) |ql| {
+            if (shown >= 6) {
+                tw.writeAll("\n…") catch break;
+                break;
+            }
+            if (shown > 0) tw.writeByte('\n') catch break;
+            var stripped = ql;
+            if (std.mem.startsWith(u8, stripped, ">")) stripped = stripped[1..];
+            if (std.mem.startsWith(u8, stripped, " ")) stripped = stripped[1..];
+            tw.writeAll(stripped) catch break;
+            shown += 1;
+        }
+        if (src_row != null) {
+            tw.writeAll("\n\nClick to go to source") catch {};
+        }
+        try ymui.tooltip(ctx, chip_id, tw.buffered(), .above);
+        if (hit.fired()) {
+            if (src_row) |target_row| {
+                view.point(target_row);
+                ctx.refresh(@src());
+            }
+        }
+    }
     for (lines, 0..) |line, at| {
+        if (sent_quote) |q| {
+            const line_start: usize = line.start;
+            if (line_start >= q.lo and line_start < q.hi) continue;
+        }
         const line_text = piece_of(part_of(line, row), line);
         const box = try ymui.row_begin(ctx, @src(), .{
             .key = .{ .number = at },
@@ -4935,9 +5058,19 @@ fn draw_line(
                 .failed => .danger,
                 .pending, .completed => .muted,
             };
+            const is_plan = row.detail == .tool and plan_view.is_plan_tool(row.title);
             const action = try work_icon(ctx, @src(), icon, icon_color);
-            chevron_press(view, ctx, action, row.index);
-            if (row.detail == .tool) {
+            if (!is_plan) chevron_press(view, ctx, action, row.index);
+            if (is_plan) {
+                var plan_buf: [256]u8 = undefined;
+                const summary = plan_view.tool_summary(&plan_buf, row.extra, row.body, row.title);
+                const active = row.state == .running or row.state == .pending;
+                const step = if (active and ctx.metrics.unit == .pixel)
+                    ymui.anim_step(ctx, @src())
+                else
+                    null;
+                try shimmer_label(ctx, summary, step);
+            } else if (row.detail == .tool) {
                 const verb = row.detail.tool.verb;
                 const active = row.state == .running or row.state == .pending;
                 // reference: src/gui/app_tools.odin:359-409 (tool_verb)
@@ -6044,6 +6177,7 @@ fn file_chip_action(
     text: []const u8,
 ) Error!void {
     const source = markdown.SourceTarget.parse(text) orelse return;
+    view.selection.add_skip(chip);
     try ymui.tooltip(ctx, chip, source.path, .above);
     const target = ctx.target_of(chip) orelse return;
     if (!ymui.element.clicked(ctx, @src(), target)) return;

@@ -57,6 +57,8 @@ pub const Run = struct {
 // Existing drawn line boxes, not a second layout or a copy of the model text.
 runs: [RUNS_MAX]Run = undefined,
 count: u32 = 0,
+skips: [64]ymui.Id = undefined,
+skip_count: u8 = 0,
 layout: ?u64 = null,
 capture: ymui.Id = .none,
 anchor: ?Position = null,
@@ -69,7 +71,16 @@ pub fn reset(s: *Selection) void {
 
 pub fn begin(s: *Selection, ctx: *const Context) void {
     s.count = 0;
+    s.skip_count = 0;
     s.layout = ctx.frame_index + 1;
+}
+
+/// Register an interactive target (Cite button, inline file chip, quote chip) whose clicks must
+/// not be intercepted or clear selection before the target handles them.
+pub fn add_skip(s: *Selection, id: ymui.Id) void {
+    if (id == .none or s.skip_count >= s.skips.len) return;
+    s.skips[s.skip_count] = id;
+    s.skip_count += 1;
 }
 
 pub fn run(s: *Selection, box: ymui.Id, row: u32, revision: u32, start: u32, end: u32) void {
@@ -365,6 +376,15 @@ pub fn write_cite_body(
     return wrote_any;
 }
 
+fn hits_skip(s: *const Selection, ctx: *const Context, p: Point) bool {
+    for (s.skips[0..s.skip_count]) |skip_id| {
+        if (ctx.target_of(skip_id)) |target| {
+            if (target.box.contains(p)) return true;
+        }
+    }
+    return false;
+}
+
 /// Find and the active pane get first refusal. Pointer and key events then run in input order.
 pub fn input(
     s: *Selection,
@@ -399,6 +419,7 @@ pub fn input(
             .mouse => |mouse| {
                 if (mouse.button != .left) continue;
                 if (mouse.action == .press) {
+                    if (s.hits_skip(ctx, mouse.position)) continue;
                     s.clear(ctx);
                     if (ctx.match(event, lane, @src()) != .yes) continue;
                     const at = s.hit(ctx, timeline, lane.box, mouse.position, false) orelse

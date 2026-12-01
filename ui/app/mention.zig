@@ -1234,6 +1234,58 @@ pub const Tokens = struct {
         return tokens.add(gpa, label, body, lines, path);
     }
 
+    /// Format a citation chip label ("Quote · first words…") from blockquote `body`.
+    /// reference: src/gui/app_select.odin:501-521 (cite_label)
+    pub fn cite_label(body: []const u8, use_nbsp: bool, buffer: *[LABEL_BYTES_MAX]u8) []const u8 {
+        const preview_max: usize = 28;
+        const sep = if (use_nbsp) NBSP else " ";
+        var w: std.Io.Writer = .fixed(buffer);
+        w.writeAll("Quote") catch unreachable;
+        w.writeAll(sep) catch unreachable;
+        w.writeAll("·") catch unreachable;
+        w.writeAll(sep) catch unreachable;
+        var preview_len: usize = 0;
+        var word_count: usize = 0;
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        outer: while (lines.next()) |raw_line| {
+            var line = std.mem.trim(u8, raw_line, " \t\r");
+            if (std.mem.startsWith(u8, line, ">")) line = std.mem.trimStart(u8, line[1..], " \t");
+            var words = std.mem.tokenizeAny(u8, line, " \t\r");
+            while (words.next()) |word| {
+                const extra: usize = if (word_count > 0) 1 else 0;
+                if (preview_len + extra + word.len > preview_max) {
+                    if (word_count == 0) {
+                        var cut: usize = 0;
+                        var it = std.unicode.Utf8Iterator{ .bytes = word, .i = 0 };
+                        while (it.nextCodepointSlice()) |cp| {
+                            if (cut + cp.len > preview_max) break;
+                            cut += cp.len;
+                        }
+                        w.writeAll(word[0..cut]) catch break :outer;
+                    }
+                    w.writeAll("…") catch {};
+                    break :outer;
+                }
+                if (word_count > 0) w.writeAll(sep) catch break :outer;
+                w.writeAll(word) catch break :outer;
+                preview_len += extra + word.len;
+                word_count += 1;
+            }
+        }
+        return w.buffered();
+    }
+
+    /// The chip of a cited blockquote: the known one for the same text, or a new one.
+    pub fn add_cite(
+        tokens: *Tokens,
+        gpa: Allocator,
+        body: []const u8,
+    ) Allocator.Error!?[]const u8 {
+        var label_buffer: [LABEL_BYTES_MAX]u8 = undefined;
+        const label = cite_label(body, true, &label_buffer);
+        return tokens.add(gpa, label, body, null, "");
+    }
+
     /// The chip of `body`: the known one, or a new one; a label that another chip has takes a
     /// number (" 2", " 3").
     fn add(
