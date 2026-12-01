@@ -378,39 +378,6 @@ pub const SessionUpdateResult = struct {
     seq: i64 = 0,
 };
 
-pub const XWorkerCleanupAction = enum { plan, keep, retry, discard };
-
-pub const XWorkerCleanupParams = struct {
-    action: XWorkerCleanupAction,
-    runs: []const []const u8 = &.{},
-    project: ?[]const u8 = null,
-    root: ?[]const u8 = null,
-};
-
-pub const XWorkerCleanupPlanItem = struct {
-    run_id: []const u8,
-    path: []const u8,
-    branch: []const u8 = "",
-};
-
-pub const XWorkerCleanupResult = struct {
-    ended: []const []const u8 = &.{},
-    failed: []const u8 = "",
-    plan: []const XWorkerCleanupPlanItem = &.{},
-};
-
-pub const XWorktreeCreateParams = struct {
-    branch: []const u8,
-    project: ?[]const u8 = null,
-    root: ?[]const u8 = null,
-};
-
-pub const XWorktreeCreateResult = struct {
-    path: []const u8,
-    branch: []const u8,
-    created_branch: bool = false,
-};
-
 pub const SessionResult = struct {
     session: SessionRef,
 };

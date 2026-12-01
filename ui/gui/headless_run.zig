@@ -1288,6 +1288,11 @@ const Runner = struct {
             .more_sessions,
             .create,
             .start_chat,
+            .start_worktree,
+            .compress,
+            .held_continue,
+            .continue_command,
+            .stop_turn,
             .remove_skill,
             .inject_skill,
             .load_diff,
@@ -1437,7 +1442,20 @@ const Runner = struct {
                 };
             },
             // The scripted host, as the server, does not serve `skills/set`.
-            .interrupt, .compact, .trust, .remove_skill, .inject_skill, .more_sessions => {},
+            .interrupt,
+            .compact,
+            .compress,
+            .held_continue,
+            .continue_command,
+            .stop_turn,
+            .start_worktree,
+            .rename_session,
+            .refresh_projects,
+            .trust,
+            .remove_skill,
+            .inject_skill,
+            .more_sessions,
+            => {},
             .load_diff => if (runner.project_patch) |bytes| {
                 const limit = ymir_app.diff_view.FILES_MAX;
                 const files = try ymir_client.diff.files(arena, bytes, limit);

@@ -757,6 +757,7 @@ pub const Timeline = struct {
             timeline.drop(detail_old.tool.patch);
             timeline.drop(detail_old.tool.verb_text);
             timeline.drop(detail_old.tool.run);
+            timeline.drop(detail_old.tool.executed);
         }
         const is_compacting = data.kind == .compaction and data.state == .running;
         if (was_compacting) timeline.running_compactions -= 1;
@@ -996,6 +997,7 @@ pub const Timeline = struct {
                 move(old, &fresh, &tool.patch);
                 move(old, &fresh, &tool.verb_text);
                 move(old, &fresh, &tool.run);
+                move(old, &fresh, &tool.executed);
             },
             .request => |*request_row| {
                 move(old, &fresh, &request_row.answer_text);

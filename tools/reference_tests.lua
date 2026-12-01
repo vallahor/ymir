@@ -43,7 +43,7 @@ end
 
 local function lines_of(text)
   local out = {}
-  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+  for line in string.lines(text) do
     if #out >= LINES_MAX then break end
     out[#out + 1] = line
   end
