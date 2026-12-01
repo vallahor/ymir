@@ -15,6 +15,8 @@ const body_file = @import("diff_body.zig");
 const DiffFind = @import("diff_find.zig");
 const App = @import("app.zig").App;
 const frame_layout = @import("frame_layout.zig");
+pub const git_panel = @import("git_panel.zig");
+pub const jj_panel = @import("jj_panel.zig");
 
 const Context = ymui.Context;
 const Metrics = ymui.Metrics;
@@ -189,9 +191,155 @@ pub const Action = union(enum) {
 };
 
 pub const Launcher = enum { closed, center, right, worker, session };
-pub const Surface = enum(u8) { diff, files, plan, nets, pulls };
-pub const LauncherChoice = enum(u8) { diff, files, plan, nets, pulls, terminal };
+pub const Surface = enum(u8) { diff, git, files, plan, nets, pulls };
+pub const LauncherChoice = enum(u8) { diff, git, files, plan, nets, pulls, terminal };
 const TerminalTabs = @import("TerminalTabs.zig");
+
+/// Optional inline staging action requested from a file row in `DiffView`.
+pub const StageAction = union(enum) {
+    stage_file: u32,
+    unstage_file: u32,
+    discard_file: u32,
+};
+
+/// Per-session preserved state for the Changes/Diff panel (`src/gui/app_panel_keep.odin:19-29`).
+pub const PanelKeep = struct {
+    seen: bool = false,
+    pick: Pick = .changes,
+    turn: u32 = 0,
+    picked_file: ?u32 = null,
+    open_mask: [FILES_MAX]bool = @splat(false),
+    open_count: u32 = 0,
+    scroll: f32 = 0,
+    scroll_h: f32 = 0,
+    scroll_x: f32 = 0,
+};
+
+/// Which git streams have answered for a parked project (`src/gui/app_panel_keep.odin:87-91`).
+pub const GitHold = enum(u8) {
+    unc,
+    br,
+    cm,
+};
+
+/// Bitset of held/stale git streams.
+pub const GitHoldSet = struct {
+    bits: u8 = 0,
+
+    pub const empty: GitHoldSet = .{};
+
+    fn mask(kind: GitHold) u8 {
+        return @as(u8, 1) << @as(u3, @intCast(@backingInt(kind)));
+    }
+
+    pub fn contains(self: GitHoldSet, kind: GitHold) bool {
+        return (self.bits & mask(kind)) != 0;
+    }
+
+    pub fn insert(self: *GitHoldSet, kind: GitHold) void {
+        self.bits |= mask(kind);
+    }
+
+    pub fn remove(self: *GitHoldSet, kind: GitHold) void {
+        self.bits &= ~mask(kind);
+    }
+
+    pub fn count(self: GitHoldSet) u32 {
+        return @popCount(self.bits);
+    }
+};
+
+/// Parked per-project git summary while another project is on screen (`src/gui/app_panel_keep.odin:94-103`).
+pub const GitParkEntry = struct {
+    dir_bytes: [256]u8 = undefined,
+    dir_len: u16 = 0,
+    first_path_bytes: [256]u8 = undefined,
+    first_path_len: u16 = 0,
+    file_count: u32 = 0,
+    have: GitHoldSet = .empty,
+    stamp: u64 = 0,
+
+    pub fn dir(entry: *const GitParkEntry) []const u8 {
+        return entry.dir_bytes[0..entry.dir_len];
+    }
+
+    pub fn first_path(entry: *const GitParkEntry) []const u8 {
+        return entry.first_path_bytes[0..entry.first_path_len];
+    }
+};
+
+/// Bounded LRU store of parked project git views (max `git_panel.PARK_MAX`).
+/// reference: src/gui/app_panel_keep.odin:103, 180-247
+pub const GitParkStore = struct {
+    entries: [git_panel.PARK_MAX]GitParkEntry = undefined,
+    len: usize = 0,
+    clock: u64 = 0,
+    hold: GitHoldSet = .empty,
+    stale: GitHoldSet = .empty,
+
+    pub fn park(
+        store: *GitParkStore,
+        dir: []const u8,
+        first_path: []const u8,
+        file_count: u32,
+        have: GitHoldSet,
+    ) void {
+        store.clock += 1;
+        var slot: usize = store.len;
+        for (store.entries[0..store.len], 0..) |*e, i| {
+            if (std.mem.eql(u8, e.dir(), dir)) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == store.len) {
+            if (store.len < git_panel.PARK_MAX) {
+                store.len += 1;
+            } else {
+                // Evict least recently parked entry.
+                slot = 0;
+                for (store.entries[1..store.len], 1..) |e, i| {
+                    if (e.stamp < store.entries[slot].stamp) slot = i;
+                }
+            }
+        }
+        var entry: GitParkEntry = .{
+            .file_count = file_count,
+            .have = have,
+            .stamp = store.clock,
+        };
+        const dlen = @min(dir.len, entry.dir_bytes.len);
+        @memcpy(entry.dir_bytes[0..dlen], dir[0..dlen]);
+        entry.dir_len = @intCast(dlen);
+        const plen = @min(first_path.len, entry.first_path_bytes.len);
+        @memcpy(entry.first_path_bytes[0..plen], first_path[0..plen]);
+        entry.first_path_len = @intCast(plen);
+        store.entries[slot] = entry;
+    }
+
+    pub fn unpark(store: *GitParkStore, dir: []const u8) ?GitParkEntry {
+        store.hold = .empty;
+        store.stale = .empty;
+        for (store.entries[0..store.len], 0..) |e, i| {
+            if (std.mem.eql(u8, e.dir(), dir)) {
+                store.hold = e.have;
+                store.entries[i] = store.entries[store.len - 1];
+                store.len -= 1;
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /// Checks whether the next answer for `kind` is held; returns true if held (caller keeps
+    /// old view), marking `stale` when `same` is false (`src/gui/app_panel_keep_test.odin:68-72`).
+    pub fn check_held(store: *GitParkStore, kind: GitHold, same: bool) bool {
+        if (!store.hold.contains(kind)) return false;
+        store.hold.remove(kind);
+        if (!same) store.stale.insert(kind);
+        return true;
+    }
+};
 
 /// The sizes of the pane in the unit of its metrics.
 pub const Sizes = struct {
@@ -293,6 +441,7 @@ pub const DiffView = struct {
     loading: bool = false,
     wants_refresh: bool = false,
     surface: Surface = .diff,
+    git_is_jj: bool = false,
     launcher_choice: ?LauncherChoice = null,
     terminal_requested: bool = false,
     pull_tab: ?@import("github.zig").Number = null,
@@ -341,6 +490,9 @@ pub const DiffView = struct {
     /// The file whose path was copied last, and when.
     copied: ?u32 = null,
     copied_at_ms: u64 = 0,
+    /// When enabled, file rows render inline stage (`+`) buttons.
+    stage_buttons: bool = false,
+    pending_stage_action: ?StageAction = null,
 
     /// A snapshot has no Git stat stream. Use the default tracked-path order.
     pub fn load(
@@ -583,6 +735,38 @@ pub const DiffView = struct {
             if (file.open) return true;
         }
         return false;
+    }
+
+    pub fn take_stage_action(view: *DiffView) ?StageAction {
+        const a = view.pending_stage_action;
+        view.pending_stage_action = null;
+        return a;
+    }
+
+    /// Saves the current DiffView browsing state into `keep` (`src/gui/app_panel_keep.odin:123-139`).
+    pub fn save_keep(view: *const DiffView, keep: *PanelKeep, scroll: f32, scroll_h: f32) void {
+        keep.seen = true;
+        keep.pick = view.pick;
+        keep.turn = view.turn;
+        keep.picked_file = view.picked_file;
+        keep.open_count = view.count;
+        for (view.files[0..view.count], 0..) |file, i| {
+            keep.open_mask[i] = file.open;
+        }
+        keep.scroll = scroll;
+        keep.scroll_h = scroll_h;
+    }
+
+    /// Restores DiffView browsing state from `keep` (`src/gui/app_panel_keep.odin:141-165`).
+    pub fn load_keep(view: *DiffView, keep: *const PanelKeep) void {
+        if (!keep.seen) return;
+        view.pick = keep.pick;
+        view.turn = keep.turn;
+        view.picked_file = keep.picked_file;
+        const n = @min(view.count, keep.open_count);
+        for (0..n) |i| {
+            view.files[i].open = keep.open_mask[i];
+        }
     }
 };
 
@@ -998,6 +1182,7 @@ pub fn panel_strip(
     const base = try tab_begin(ctx, sizes, .panel_tab, .{ .top = .xs, .bottom = .tab_gap });
     const icon: Icon = switch (view.surface) {
         .diff => .file_diff,
+        .git => .git_branch,
         .files => .folder,
         .plan => .list_todo,
         .pulls => .git_pull_request,
@@ -1012,6 +1197,7 @@ pub fn panel_strip(
     try space(ctx, @src(), sizes.tab_gap);
     const title = switch (view.surface) {
         .diff => "Diff",
+        .git => if (view.git_is_jj) "jj" else "Git",
         .files => "Files",
         .plan => "Plan",
         .pulls => "Pull requests",
@@ -1162,6 +1348,16 @@ fn view_launcher(
         .icon = .file_diff,
         .selected = view.launcher_choice == .diff,
     });
+    const git_picked = try ymui.component.menu_item(ctx, @src(), "Git", "G", .{
+        .tag = "view_git",
+        .icon = .git_branch,
+        .selected = view.launcher_choice == .git,
+    });
+    if (git_picked) {
+        view.surface = .git;
+        view.launcher = .closed;
+        ctx.refresh(@src());
+    }
     const files_picked = try ymui.list_item(ctx, @src(), "Files", .{
         .tag = "view_files",
         .icon = .folder,
@@ -1221,7 +1417,9 @@ fn view_launcher(
                 ctx.refresh(@src());
             }
         }
-        if (picked or files_picked or plan_picked or nets_picked or pulls_picked) tabs.selected = null;
+        if (picked or git_picked or files_picked or plan_picked or nets_picked or pulls_picked) {
+            tabs.selected = null;
+        }
     }
     const names = .{ "Image", "/btw" };
     const icons = .{ .file, .message_square };
@@ -1899,6 +2097,24 @@ fn file_row(
         false,
         open_name,
     );
+    var stage_clicked = false;
+    if (view.stage_buttons) {
+        var stage_tag: [TAG_BYTES_MAX]u8 = undefined;
+        const stage_name = std.mem.print(&stage_tag, "stage_{d}", .{index}) catch unreachable;
+        if (ctx.metrics.unit == .pixel) try space(ctx, @src(), ctx.metrics.gap(.sm));
+        if (try square_keyed(
+            ctx,
+            @src(),
+            index,
+            .plus,
+            sizes.row_button,
+            false,
+            stage_name,
+        )) {
+            view.pending_stage_action = .{ .stage_file = index };
+            stage_clicked = true;
+        }
+    }
     try ymui.spacer(ctx, @src(), .none);
     const overhang = ctx.metrics.gap(.label_overhang);
     const gap = if (pixels) ctx.metrics.gap(.toolbar_pad) + overhang else 0;
@@ -1907,12 +2123,12 @@ fn file_row(
     ymui.box_end(ctx);
     // The row takes the press after its buttons: a press on a button is the button's.
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    if (hit.clicked and !copy_clicked and !open_clicked) {
+    if (hit.clicked and !copy_clicked and !open_clicked and !stage_clicked) {
         file.open = !file.open;
         if (!file.open) view.body.clear_selection();
     }
     if (open_clicked) return .open;
-    return if (hit.clicked or copy_clicked) .changed else .none;
+    return if (hit.clicked or copy_clicked or stage_clicked) .changed else .none;
 }
 
 fn header_hover(ctx: *Context, height: f32) Error!void {
@@ -2797,4 +3013,11 @@ test "diff view: file_status badges, test-file filter, worker toolbar width, and
     });
     defer ymui.context.cancel(ctx);
     try std.testing.expect(worker_toolbar_width(&view, ctx, Sizes.of(&ctx.metrics)) > 0);
+}
+
+test {
+    _ = git_panel;
+    _ = jj_panel;
+    _ = @import("git_panel_test.zig");
+    _ = @import("jj_panel_test.zig");
 }
