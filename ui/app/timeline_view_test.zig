@@ -823,6 +823,57 @@ test "timeline: a batch of automatic messages draws one header and body per mess
     try testing.expect(second < two);
 }
 
+fn notice_frame(comptime text_json: []const u8) !MarkdownFrame {
+    var f = try MarkdownFrame.init("x");
+    errdefer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"m\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"x-ymir/notice\":true,\"text\":\"" ++ text_json ++ "\"}}]}");
+    return f;
+}
+
+// reference: src/gui/app_notices.odin:55-86 (header and body in Small, faint_ui and faint_text;
+// the body cut to 3 lines; "Show more" / "Show less" in accent toggles the rest)
+test "timeline notice: a long body shows 3 lines and Show more opens the rest" {
+    var f = try notice_frame("#1 from yw_one:\\nl1\\nl2\\nl3\\nl4\\nl5");
+    defer f.deinit();
+    const folded = try f.record();
+    try testing.expect(std.mem.find(u8, folded, "role=small color=faint " ++
+        "\"yw_one · Message → me\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "role=small color=faint_text \"l3\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "\"l4\"") == null);
+    try testing.expect(std.mem.find(u8, folded, "role=small color=accent \"Show more\"") != null);
+    try click(&f, try label_center(&try f.frame(), "Show more"));
+    const open = try f.record();
+    try testing.expect(std.mem.find(u8, open, "role=small color=faint_text \"l5\"") != null);
+    try testing.expect(std.mem.find(u8, open, "role=small color=accent \"Show less\"") != null);
+    try click(&f, try label_center(&try f.frame(), "Show less"));
+    const again = try f.record();
+    try testing.expect(std.mem.find(u8, again, "\"l4\"") == null);
+}
+
+// reference: src/gui/app_notices.odin:33-43 (the icon per kind: Message_Square, Lock,
+// Alarm_Clock, Circle_Check, Circle_X)
+test "timeline notice: each message kind has its icon" {
+    const cases = [_]struct { text: []const u8, icon: []const u8 }{
+        .{ .text = "#1 from yw_one:\\nhi", .icon = "icon=message_square" },
+        .{ .text = "Your turn: a is yours now. Release it (claim release).", .icon = "icon=lock" },
+        .{ .text = "[ymir wake] the time came", .icon = "icon=alarm_clock" },
+        .{
+            .text = "[ymir_worker completed] **w** (runId `yw_1`)\\nok",
+            .icon = "icon=circle_check",
+        },
+        .{ .text = "[ymir_worker FAILED] **w** (runId `yw_2`)\\nx", .icon = "icon=circle_x" },
+    };
+    inline for (cases) |case| {
+        var f = try notice_frame(case.text);
+        defer f.deinit();
+        const recorded = try f.record();
+        try testing.expect(std.mem.find(u8, recorded, case.icon) != null);
+    }
+}
+
 // no reference test: git grep -n 'tool_last_line' a0301b53d -- 'src/gui/*test*' (none);
 // reference: src/gui/app_layout.odin:699-704 (a folded running tool: its last output line)
 test "tool card: a folded running tool shows its last output line" {
