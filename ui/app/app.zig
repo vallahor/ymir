@@ -38,6 +38,8 @@ const plan_popup_file = @import("plan_popup.zig");
 const toasts_file = @import("toasts.zig");
 const EndSession = @import("EndSession.zig");
 const worker_tabs = @import("worker_tabs.zig");
+const worker_activity = @import("worker_activity.zig");
+const state_file = @import("state.zig");
 const session_views = @import("session_views.zig");
 const start_view = @import("start_view.zig");
 
@@ -138,6 +140,10 @@ pub const Intent = union(enum) {
     end_session,
     /// Fetch project plans from the host: `plan/read`.
     read_plan,
+    /// Save an edited session title to the host: `session/update`.
+    rename_session,
+    /// Reload project session lists and worker rosters.
+    refresh_projects,
 };
 
 /// What a key does in the app.
@@ -175,6 +181,35 @@ pub const SessionEntry = struct {
     pinned: bool = false,
     /// Written since the user last opened it.
     unread: bool = false,
+    failed: bool = false,
+    fail_bytes: [160]u8 = undefined,
+    fail_len: u8 = 0,
+    waiting_bytes: [160]u8 = undefined,
+    waiting_len: u8 = 0,
+    waiting_is_ask: bool = false,
+    has_btw: bool = false,
+    has_oracle: bool = false,
+
+    pub fn fail_msg(entry: *const SessionEntry) []const u8 {
+        return entry.fail_bytes[0..entry.fail_len];
+    }
+
+    pub fn set_fail_msg(entry: *SessionEntry, msg: []const u8) void {
+        const kept = markdown.clip_utf8(msg, entry.fail_bytes.len);
+        @memcpy(entry.fail_bytes[0..kept.len], kept);
+        entry.fail_len = @intCast(kept.len);
+    }
+
+    pub fn waiting_prompt(entry: *const SessionEntry) []const u8 {
+        return entry.waiting_bytes[0..entry.waiting_len];
+    }
+
+    pub fn set_waiting_prompt(entry: *SessionEntry, msg: []const u8, is_ask: bool) void {
+        const kept = markdown.clip_utf8(msg, entry.waiting_bytes.len);
+        @memcpy(entry.waiting_bytes[0..kept.len], kept);
+        entry.waiting_len = @intCast(kept.len);
+        entry.waiting_is_ask = is_ask;
+    }
 };
 
 pub const WorkerLoad = struct {
@@ -217,6 +252,15 @@ pub const App = struct {
     /// The timeline of the worker on screen, read only.
     worker_timeline: Timeline,
     worker_view: timeline_view.View = .{},
+    worker_cache: worker_tabs.WorkerViewCache = .{},
+    panel_keep: worker_tabs.PanelKeep = .{},
+    main_expanded: worker_tabs.ExpandedSet = .empty,
+    worker_expanded: worker_tabs.ExpandedSet = .empty,
+    subs_poll: worker_tabs.PollCadence = .{},
+    ui_state: state_file.State = state_file.defaults(.{}),
+    pending_rename_id: ?worker_tabs.RunId = null,
+    pending_rename_title: [TITLE_BYTES_MAX]u8 = undefined,
+    pending_rename_len: u16 = 0,
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
     panels: frame_layout.Panels = .{},
     /// The project folder's name for the breadcrumb.
@@ -332,6 +376,11 @@ pub const App = struct {
         app.timeline.deinit();
         app.worker_timeline.deinit();
         app.worker_view.deinit(app.gpa);
+        app.worker_cache.deinit(app.gpa);
+        app.panel_keep.deinit(app.gpa);
+        app.main_expanded.deinit(app.gpa);
+        app.worker_expanded.deinit(app.gpa);
+        app.ui_state.deinit(app.gpa);
         app.card.deinit();
         app.view.deinit(app.gpa);
         app.queues.deinit(app.gpa);
@@ -380,14 +429,141 @@ pub const App = struct {
         return "Unnamed worker";
     }
 
+    /// Expanded tool/thinking blocks for the active view (expanded, src/gui/app_workers.odin:449).
+    pub fn expanded(app: *App) *worker_tabs.ExpandedSet {
+        return worker_tabs.active_expanded(
+            app.active_worker_tab() != null,
+            &app.main_expanded,
+            &app.worker_expanded,
+        );
+    }
+
+    /// True when the active worker tab is currently running
+    /// (worker_running, src/gui/app_workers.odin:454).
+    pub fn worker_running(app: *const App) bool {
+        return app.workers.active_running();
+    }
+
+    fn save_active_worker_cache(app: *App) void {
+        const tab = app.active_worker_tab() orelse return;
+        const idx = app.workers.index_at(tab);
+        const id = app.workers.session_id(idx);
+        app.panel_keep.save(app.gpa, id, .{ .right_open = app.panels.shown(.right) });
+        if (app.worker_shown(tab) and app.worker_load.state == .ready) {
+            const weight = app.worker_timeline.row_count() * 128 + app.worker_expanded.count() * 64;
+            app.worker_cache.put(
+                app.gpa,
+                app.workers.meta[idx].kind,
+                id,
+                .{
+                    .row_count = app.worker_timeline.row_count(),
+                    .settled = app.workers.states[idx] != .running,
+                },
+                weight,
+                &app.worker_timeline,
+                &app.worker_expanded,
+            );
+            app.worker_load = .{};
+        }
+    }
+
     pub fn open_worker(app: *App, index: u32) void {
         if (index >= app.worker_count()) return;
+        if (app.active_worker_tab()) |cur_tab| {
+            if (app.workers.index_at(cur_tab) != index) app.save_active_worker_cache();
+        } else if (app.current()) |cur_id| {
+            app.panel_keep.save(app.gpa, cur_id, .{ .right_open = app.panels.shown(.right) });
+        }
+        const target_id = app.workers.session_id(index);
         if (app.current() != null) {
-            app.views.items[0].dismissed.show(app.workers.session_id(index));
+            app.views.items[0].dismissed.show(target_id);
         }
         app.workers.cleanup_at[index] = null;
+        app.workers.cleanup_plan[index] = false;
         app.workers.open(index);
+        if (app.panel_keep.load(target_id)) |choice| {
+            if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
+        }
+        if (app.worker_cache.take(
+            app.gpa,
+            app.workers.meta[index].kind,
+            target_id,
+            null,
+            &app.worker_timeline,
+            &app.worker_expanded,
+        ) != null) {
+            app.set_worker_load(target_id, .ready);
+        }
         app.intent = .worker_read;
+    }
+
+    /// Dismiss a single resolved worker run across all open sessions
+    /// (dismiss_worker_id, src/gui/app_workers.odin:748).
+    pub fn dismiss_worker_id(app: *App, id: []const u8) void {
+        if (app.workers.find(id)) |worker| {
+            const idx = @backingInt(worker);
+            if (app.workers.find_tab(worker)) |tab| {
+                if (app.workers.active == tab) app.activate_worker_tab(null);
+                app.workers.close(tab);
+            }
+            if (app.current() != null) {
+                const list = &app.views.items[0].dismissed;
+                list.reserve(app.gpa, 1) catch return;
+                list.hide_at(id, app.workers.states[idx], app.workers.meta[idx].ended_ms);
+            }
+            app.side.forest_cache.invalidate();
+        }
+        for (app.views.items) |*view| {
+            if (app.current()) |cur| if (std.mem.eql(u8, view.session.text(), cur)) continue;
+            const range = app.side.background.range(view.session.text());
+            for (range.start..range.start + range.count) |i| {
+                if (!std.mem.eql(u8, app.side.background.ids[i].get(), id)) continue;
+                view.dismissed.reserve(app.gpa, 1) catch break;
+                view.dismissed.hide_at(
+                    id,
+                    app.side.background.states[i],
+                    app.side.background.meta[i].ended_ms,
+                );
+                break;
+            }
+        }
+    }
+
+    /// Request a host session rename (`session/update`) while updating the local display title.
+    pub fn request_rename(app: *App, id: []const u8, title: []const u8) void {
+        const rid = worker_tabs.RunId.from(id) catch return;
+        const clipped = markdown.clip_utf8(title, app.pending_rename_title.len);
+        @memcpy(app.pending_rename_title[0..clipped.len], clipped);
+        app.pending_rename_len = @intCast(clipped.len);
+        app.pending_rename_id = rid;
+        app.intent = .rename_session;
+    }
+
+    /// First user prompt line from the open session's timeline (for `sidebar.new_title`).
+    pub fn first_user_prompt(app: *const App) []const u8 {
+        for (0..app.timeline.row_count()) |i| {
+            const row = app.timeline.row(@intCast(i));
+            if (row.kind == .user_message) return row.body;
+        }
+        return "";
+    }
+
+    /// Reload project sessions and invalidate worker poll state
+    /// (refresh_projects, src/gui/app_workers.odin:908).
+    pub fn refresh_projects(app: *App) void {
+        app.subs_poll.invalidate();
+        app.reload_projects();
+        if (app.active_worker_tab()) |tab| {
+            if (tab >= app.worker_tab_count()) app.activate_worker_tab(null);
+        }
+        app.intent = .refresh_projects;
+    }
+
+    /// Reset derived sidebar caches before installing a fresh project session list
+    /// (reload_projects, src/gui/app_workers.odin:927).
+    pub fn reload_projects(app: *App) void {
+        app.side.forest_cache.invalidate();
+        app.side.item_count = 0;
     }
 
     pub fn worker_rows(app: *const App, owner: u32) worker_tabs.Range {
@@ -449,6 +625,7 @@ pub const App = struct {
 
     pub fn load_workers(app: *App, rows: []const wire.WorkerInfo) bool {
         const partial = app.workers.load(rows);
+        app.side.forest_cache.invalidate();
         app.restore_worker_order();
         const dismissed = &app.views.items[0].dismissed;
         dismissed.load(&app.workers, !partial);
@@ -458,6 +635,7 @@ pub const App = struct {
 
     pub fn update_worker(app: *App, row: wire.WorkerUpdatedData) worker_tabs.Error!void {
         try app.workers.update(row);
+        app.side.forest_cache.invalidate();
         const worker = app.workers.find(row.session).?;
         const dismissed = &app.views.items[0].dismissed;
         dismissed.update(&app.workers, worker);
@@ -467,19 +645,36 @@ pub const App = struct {
     fn sweep_workers(app: *App, ctx: *Context) Allocator.Error!void {
         if (app.current() == null) return;
         const list = &app.views.items[0].dismissed;
-        var tab: u32 = app.worker_tab_count();
-        while (tab > 0) {
-            tab -= 1;
-            const worker = app.workers.index_at(tab);
-            const deadline = &app.workers.cleanup_at[worker];
+        if (app.workers_cleanup_s < 0) {
+            for (0..app.worker_count()) |w| {
+                app.workers.cleanup_at[w] = null;
+                app.workers.cleanup_plan[w] = false;
+            }
+            return;
+        }
+        const delay = @as(u64, @intCast(app.workers_cleanup_s)) * 1000;
+        const active_worker: ?u32 = if (app.workers.active) |t| app.workers.index_at(t) else null;
+        for (0..app.worker_count()) |w_usize| {
+            const worker: u32 = @intCast(w_usize);
             const state = app.workers.states[worker];
-            if (app.workers_cleanup_s < 0 or !state.known_end() or app.workers.active == tab) {
-                deadline.* = null;
+            const cleaning = app.workers.meta[worker].cleanup != .none;
+            const failed_ended = state == .failed and app.workers.meta[worker].ended_ms != 0;
+            const ended = state.known_end() or failed_ended;
+            const id = app.workers.session_id(worker);
+            const on_screen = active_worker == worker;
+            if (!ended or cleaning or list.hidden(id)) {
+                app.workers.cleanup_at[worker] = null;
+                app.workers.cleanup_plan[worker] = false;
                 continue;
             }
-            const delay = @as(u64, @intCast(app.workers_cleanup_s)) * 1000;
-            const at = deadline.* orelse ctx.now_ms +| delay;
-            deadline.* = at;
+            if (on_screen) {
+                app.workers.cleanup_at[worker] = null;
+                continue;
+            }
+            const tab = app.workers.find_tab(@fromBackingInt(@as(u16, @intCast(worker))));
+            if (tab == null and app.workers.meta[worker].ended_ms == 0) continue;
+            app.workers.schedule_cleanup(worker, ctx.now_ms +| delay, false);
+            const at = app.workers.cleanup_at[worker].?;
             if (ctx.now_ms < at) {
                 ctx.wake_at(at, @src());
                 continue;
@@ -488,9 +683,11 @@ pub const App = struct {
                 error.TooManyWorkers => continue,
                 error.OutOfMemory => return error.OutOfMemory,
             };
-            list.hide(app.workers.session_id(worker), state);
-            app.workers.close(tab);
-            deadline.* = null;
+            list.hide_at(id, state, app.workers.meta[worker].ended_ms);
+            if (tab) |t| app.workers.close(t);
+            app.workers.cleanup_at[worker] = null;
+            app.workers.cleanup_plan[worker] = false;
+            app.side.forest_cache.invalidate();
         }
     }
 
@@ -550,7 +747,31 @@ pub const App = struct {
 
     pub fn activate_worker_tab(app: *App, index: ?u32) void {
         if (index) |tab| if (tab >= app.worker_tab_count()) return;
+        if (app.workers.active != index) {
+            app.save_active_worker_cache();
+        }
         app.workers.active = index;
+        if (index) |tab| {
+            const widx = app.workers.index_at(tab);
+            const id = app.workers.session_id(widx);
+            if (app.panel_keep.load(id)) |choice| {
+                if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
+            }
+            if (app.worker_cache.take(
+                app.gpa,
+                app.workers.meta[widx].kind,
+                id,
+                null,
+                &app.worker_timeline,
+                &app.worker_expanded,
+            ) != null) {
+                app.set_worker_load(id, .ready);
+            }
+        } else if (app.current()) |cur_id| {
+            if (app.panel_keep.load(cur_id)) |choice| {
+                if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
+            }
+        }
         app.intent = if (index != null) .worker_read else .none;
     }
 
@@ -1090,7 +1311,16 @@ pub const App = struct {
             return .load_diff;
         }
         if (app.active_worker_tab() != null) switch (intent) {
-            .none, .open, .create, .worker_read, .list_paths, .read_path, .read_plan => {},
+            .none,
+            .open,
+            .create,
+            .worker_read,
+            .list_paths,
+            .read_path,
+            .read_plan,
+            .rename_session,
+            .refresh_projects,
+            => {},
             else => return .none,
         };
         return intent;
@@ -1756,6 +1986,7 @@ pub const App = struct {
             app.end_taken = taken;
             app.ask(.end_session);
         }
+        try sidebar.sidebar_post(app, ctx);
         frame_layout.frame_end(ctx);
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
@@ -2062,16 +2293,33 @@ pub const App = struct {
         }
         ymui.row_end(ctx);
         const owner = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = app.workers.view_keys[app.workers.index_at(tab)] },
+            .key = .{ .number = app.workers.view_keys[idx] },
             .tag = "worker_bar_title",
             .width = .grow,
+            .gap = .sm,
             .align_x = .center,
+            .align_y = .center,
         });
         _ = try ymui.label(ctx, @src(), title, .{});
+        var act_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
+        const snap = app.workers.snapshot(idx);
+        const live_act = worker_activity.worker_footer_activity(snap, &act_buf);
+        if (live_act.len > 0) {
+            const act_width = ctx.text_size(.small, live_act).width;
+            const slots = worker_activity.worker_footer_slots(
+                .{ .width = @max(0, width - 2 * reserve) },
+                act_width,
+                1,
+            );
+            try worker_activity.worker_center_label(ctx, slots.activity, live_act, .small, .muted);
+        }
         ymui.row_end(ctx);
-        var buf: [TITLE_BYTES_MAX + "\nRuns on its own · Cancelled".len]u8 = undefined;
+        var status_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
+        const status_str = worker_activity.worker_status_text(snap, &status_buf);
+        const tip_cap = TITLE_BYTES_MAX + worker_activity.STATUS_BYTES_MAX + 32;
+        var buf: [tip_cap]u8 = undefined;
         const tip = std.mem.print(&buf, "{s}\nRuns on its own · {s}", .{
-            title, app.workers.status(app.workers.index_at(tab)),
+            title, status_str,
         }) catch unreachable;
         try ymui.tooltip(ctx, owner, tip, .above);
 

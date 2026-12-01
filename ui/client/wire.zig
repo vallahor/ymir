@@ -15,6 +15,7 @@ pub const OUTPUT_BYTES_MAX: u32 = 8 * 1024 * 1024;
 // Vocabularies: each tag is its wire name.
 
 pub const SessionStatus = enum { idle, running, interrupted };
+pub const SessionLockState = enum { free, held, held_outside };
 pub const TurnStatus = enum { running, completed, interrupted, failed };
 pub const ItemStatus = enum { running, completed, failed };
 pub const TurnMode = enum { steer, queue };
@@ -104,6 +105,7 @@ pub const Method = enum {
     @"session/create",
     @"session/close",
     @"session/fork",
+    @"session/update",
     @"session/subscribe",
     @"session/policy_log",
     @"session/unsubscribe",
@@ -147,6 +149,8 @@ pub const Method = enum {
     @"x-ymir/net/get",
     @"x-ymir/net/edit",
     @"x-ymir/net/control",
+    @"x-ymir/workers/cleanup",
+    @"x-ymir/worktree/create",
 };
 
 /// The methods the server sends to this client.
@@ -174,6 +178,9 @@ pub const Session = struct {
     status: SessionStatus,
     settings_rev: i64 = 0,
     last_seq: i64,
+    held: bool = false,
+    held_outside: bool = false,
+    lock: ?SessionLockState = null,
 };
 
 pub const Usage = struct {
@@ -326,6 +333,9 @@ pub const SessionSummary = struct {
     parent: ?ParentRef = null,
     last_active: []const u8 = "",
     status: SessionStatus,
+    held: bool = false,
+    held_outside: bool = false,
+    lock: ?SessionLockState = null,
 };
 
 pub const ProjectSessionsResult = struct {
@@ -351,6 +361,53 @@ pub const SessionCloseParams = struct {
 pub const SessionCloseResult = struct {
     closed: bool,
     ended: ?bool = null,
+    held: bool = false,
+    held_outside: bool = false,
+    lock: ?SessionLockState = null,
+};
+
+pub const SessionUpdateParams = struct {
+    session: []const u8,
+    title: ?[]const u8 = null,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const SessionUpdateResult = struct {
+    session: Session,
+    seq: i64 = 0,
+};
+
+pub const XWorkerCleanupAction = enum { plan, keep, retry, discard };
+
+pub const XWorkerCleanupParams = struct {
+    action: XWorkerCleanupAction,
+    runs: []const []const u8 = &.{},
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorkerCleanupPlanItem = struct {
+    run_id: []const u8,
+    path: []const u8,
+    branch: []const u8 = "",
+};
+
+pub const XWorkerCleanupResult = struct {
+    ended: []const []const u8 = &.{},
+    failed: []const u8 = "",
+    plan: []const XWorkerCleanupPlanItem = &.{},
+};
+
+pub const XWorktreeCreateParams = struct {
+    branch: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeCreateResult = struct {
+    path: []const u8,
+    branch: []const u8,
+    created_branch: bool = false,
 };
 
 pub const SessionResult = struct {
@@ -1085,6 +1142,7 @@ pub fn Params(comptime method: Method) type {
         .@"session/create" => SessionCreateParams,
         .@"session/close" => SessionCloseParams,
         .@"session/fork" => ForkParams,
+        .@"session/update" => SessionUpdateParams,
         .@"session/subscribe" => SubscribeParams,
         .@"session/policy_log" => PolicyLogParams,
         .@"session/unsubscribe",
@@ -1128,6 +1186,8 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/net/get" => NetGetParams,
         .@"x-ymir/net/edit" => NetEditParams,
         .@"x-ymir/net/control" => NetControlParams,
+        .@"x-ymir/workers/cleanup" => XWorkerCleanupParams,
+        .@"x-ymir/worktree/create" => XWorktreeCreateParams,
     };
 }
 
@@ -1138,6 +1198,7 @@ pub fn Result(comptime method: Method) type {
         .@"project/sessions" => ProjectSessionsResult,
         .@"session/create", .@"session/fork" => SessionResult,
         .@"session/close" => SessionCloseResult,
+        .@"session/update" => SessionUpdateResult,
         .@"session/subscribe" => SubscribeResult,
         .@"session/policy_log" => PolicyLogResult,
         .@"session/unsubscribe", .@"workers/cancel" => Empty,
@@ -1177,6 +1238,8 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/net/get" => NetGetResult,
         .@"x-ymir/net/edit" => NetEditResult,
         .@"x-ymir/net/control" => NetControlResult,
+        .@"x-ymir/workers/cleanup" => XWorkerCleanupResult,
+        .@"x-ymir/worktree/create" => XWorktreeCreateResult,
     };
 }
 
@@ -1251,14 +1314,52 @@ pub const SettingsUpdatedData = struct {
 /// `worker.updated`: a worker session of this session and its run state.
 pub const WorkerUpdatedData = WorkerInfo;
 
-/// One worker of `workers/list`: its own session (the run id) and its run state.
+/// Compact plan progress carried on `WorkerInfo.plan_summary`.
+pub const WorkerPlanSummary = struct {
+    id: i64,
+    title: []const u8 = "",
+    state: []const u8 = "",
+    step_title: []const u8 = "",
+    step_state: []const u8 = "",
+    steps_total: i64 = 0,
+    steps_done: i64 = 0,
+};
+
+/// One worker of `workers/list`, `worker.updated`, or a snapshot: its own session (the run id)
+/// and its run state plus optional S8 worker metadata, hierarchy, diff counts, timing and plan.
 pub const WorkerInfo = struct {
     session: []const u8,
     state: []const u8,
     plan: ?i64 = null,
     step: ?i64 = null,
+    model: []const u8 = "",
     /// The run's own usage; null: the host sent none.
     usage: ?Usage = null,
+    name: []const u8 = "",
+    task: []const u8 = "",
+    agent: []const u8 = "",
+    role: []const u8 = "",
+    phase: []const u8 = "",
+    reason: []const u8 = "",
+    activity: []const u8 = "",
+    needs_you: bool = false,
+    paused: bool = false,
+    held_by: []const u8 = "",
+    held_reason: []const u8 = "",
+    diff_add: i64 = 0,
+    diff_del: i64 = 0,
+    diff_files: i64 = 0,
+    diff_ready: bool = false,
+    parent_id: []const u8 = "",
+    of: []const u8 = "",
+    depth: i64 = 0,
+    started_ms: i64 = 0,
+    ended_ms: i64 = 0,
+    worktree: []const u8 = "",
+    base: []const u8 = "",
+    result: []const u8 = "",
+    @"error": []const u8 = "",
+    plan_summary: ?WorkerPlanSummary = null,
 };
 
 /// `workers/list`: the workers whose tree has the session at its root. An empty list is left out.
@@ -1469,4 +1570,67 @@ test "wire: a session ref is a string or an object with an id" {
     try std.testing.expectEqualStrings("s_2", as_object.session.id);
     const as_number = std.json.parseFromValueLeaky(SessionResult, arena, values[2], options);
     try std.testing.expectError(error.UnexpectedToken, as_number);
+}
+
+// no reference test: Zig wire S8 WorkerInfo contract (commit 28b6d01a:docs/wire.md:272)
+test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+
+    const minimal = try std.json.parseFromSliceLeaky(
+        WorkerInfo,
+        arena,
+        "{\"session\":\"yw_old\",\"state\":\"running\"}",
+        options,
+    );
+    try testing.expectEqualStrings("yw_old", minimal.session);
+    try testing.expectEqualStrings("running", minimal.state);
+    try testing.expectEqualStrings("", minimal.role);
+    try testing.expectEqual(false, minimal.needs_you);
+    try testing.expectEqual(false, minimal.diff_ready);
+    try testing.expectEqual(null, minimal.plan_summary);
+
+    const full_json =
+        \\{"session":"yw_full","state":"running","plan":4,"step":2,"model":"anthropic/claude-opus-5-5",
+        \\"usage":{"input":12000,"output":1100,"cost":0.42},"name":"lane-a","task":"Fix sidebar",
+        \\"agent":"reviewer","role":"supervisor","phase":"active","reason":"waiting_lock",
+        \\"activity":"thinking","needs_you":true,"paused":false,"held_by":"session",
+        \\"held_reason":"session_limit","diff_add":120,"diff_del":14,"diff_files":3,"diff_ready":true,
+        \\"parent_id":"yw_parent","of":"yw_target","depth":2,"started_ms":1700000000000,
+        \\"ended_ms":1700000060000,"worktree":"/tmp/wt","base":"main","result":"Done","error":"",
+        \\"plan_summary":{"id":4,"title":"GUI Parity","state":"open","step_title":"Sidebar",
+        \\"step_state":"active","steps_total":5,"steps_done":2}}
+    ;
+    const full = try std.json.parseFromSliceLeaky(WorkerInfo, arena, full_json, options);
+    try testing.expectEqualStrings("yw_full", full.session);
+    try testing.expectEqualStrings("anthropic/claude-opus-5-5", full.model);
+    try testing.expectEqualStrings("lane-a", full.name);
+    try testing.expectEqualStrings("reviewer", full.agent);
+    try testing.expectEqualStrings("supervisor", full.role);
+    try testing.expectEqualStrings("waiting_lock", full.reason);
+    try testing.expectEqualStrings("thinking", full.activity);
+    try testing.expect(full.needs_you);
+    try testing.expect(!full.paused);
+    try testing.expectEqualStrings("session", full.held_by);
+    try testing.expectEqualStrings("session_limit", full.held_reason);
+    try testing.expectEqual(@as(i64, 120), full.diff_add);
+    try testing.expectEqual(@as(i64, 14), full.diff_del);
+    try testing.expectEqual(@as(i64, 3), full.diff_files);
+    try testing.expect(full.diff_ready);
+    try testing.expectEqualStrings("yw_parent", full.parent_id);
+    try testing.expectEqualStrings("yw_target", full.of);
+    try testing.expectEqual(@as(i64, 2), full.depth);
+    try testing.expectEqual(@as(i64, 1700000000000), full.started_ms);
+    try testing.expectEqual(@as(i64, 1700000060000), full.ended_ms);
+    try testing.expectEqualStrings("/tmp/wt", full.worktree);
+    try testing.expectEqualStrings("main", full.base);
+    try testing.expectEqualStrings("Done", full.result);
+    const summary = full.plan_summary orelse return error.MissingSummary;
+    try testing.expectEqual(@as(i64, 4), summary.id);
+    try testing.expectEqualStrings("GUI Parity", summary.title);
+    try testing.expectEqual(@as(i64, 5), summary.steps_total);
+    try testing.expectEqual(@as(i64, 2), summary.steps_done);
 }

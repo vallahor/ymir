@@ -550,6 +550,20 @@ fn perform_intent(
             try end_session(app, client, arena, taken.session(), taken.trash);
         },
         .read_plan => try read_plan(app, client, arena, project),
+        .rename_session => {
+            if (app.pending_rename_id) |rid| {
+                const title = app.pending_rename_title[0..app.pending_rename_len];
+                app.pending_rename_id = null;
+                app.pending_rename_len = 0;
+                if (client.serves(.@"session/update")) {
+                    _ = client.call(arena, .@"session/update", .{
+                        .session = rid.get(),
+                        .title = title,
+                    }) catch |err| return report(app, client, "session/update", err);
+                }
+            }
+        },
+        .refresh_projects => try load_sessions(app, client, arena, project),
     }
     if (app.plan.take_read()) try read_plan(app, client, arena, project);
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
