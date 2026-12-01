@@ -73,28 +73,43 @@ pub const Action = union(enum) {
     open: u32,
 };
 
-/// The start view in the composer's place, `width` wide: the project's newest sessions, the
-/// chips, then the starts.
+/// The start view filling the center tab body: first-run setup (when needed), recent sessions,
+/// model and access chips, Start chat / Start worktree, and inline worktree branch prompt.
 pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     std.debug.assert(ctx.metrics.unit == .pixel);
     const status: *const Status = &app.status;
     var action: Action = .none;
     _ = try ymui.column_begin(ctx, @src(), .{
         .tag = "start_view",
-        .width = .{ .fixed = width },
-        .padding = .md,
-        .gap = .sm,
-        .fill = .raised,
-        .radius = .card,
+        .width = .grow,
+        .height = .grow,
+        .align_x = .center,
+        .align_y = .center,
+        .padding = .xl,
+        .gap = .md,
     });
     defer ymui.column_end(ctx);
 
-    if (try draw_recent(ctx, app)) |index| action = .{ .open = index };
+    const inner_width = @min(@max(width - 48, 280), 460);
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .tag = "start_view_inner",
+        .width = .{ .fixed = inner_width },
+        .gap = .md,
+        .align_x = .center,
+    });
+    defer ymui.column_end(ctx);
+
     if (app.session_count() == 0 and app.palette.providers.providers_none()) {
         if (try timeline_layout.draw_first_run(ctx)) action = .setup_provider;
     }
+    if (try draw_recent(ctx, app)) |index| action = .{ .open = index };
 
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .gap = .sm,
+        .align_x = .center,
+        .align_y = .center,
+    });
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
     const level = status.thinking_label(&thinking);
     const name = status.model_chip_name();
@@ -121,7 +136,12 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     ymui.row_end(ctx);
 
     const prompt = &app.start_worktree;
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .gap = .sm,
+        .align_x = .center,
+        .align_y = .center,
+    });
     if (try ymui.buttons.button(ctx, @src(), "Start chat", .{
         .tag = "start_chat",
         .variant = .primary,
@@ -220,6 +240,8 @@ fn draw_recent(ctx: *Context, app: *const App) Error!?u32 {
         opened = last;
     }
     ymui.row_end(ctx);
+    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .gap = .xs });
+    defer ymui.column_end(ctx);
     _ = try ymui.label(ctx, @src(), "Recent sessions", .{ .role = .small, .color = .faint });
     for (0..@min(count, EMPTY_RECENT)) |i| {
         const index: u32 = @intCast(i);

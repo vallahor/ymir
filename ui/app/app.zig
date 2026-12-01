@@ -3484,6 +3484,38 @@ pub const App = struct {
             frame_layout.card_end(ctx);
             return;
         }
+        // No timeline or composer before a session (lesson 128): the start view fills the tab.
+        if (pixels and app.current() == null) {
+            if (app.status.update_mode_highlight(ctx.now_ms)) |wake_ms| {
+                ctx.wake_at(wake_ms, @src());
+            }
+            try app.host_status.draw(ctx);
+            if (ctx.find_tag("host_restart")) |restart_id| {
+                try ymui.tooltip(ctx, restart_id, "ymir --host-stop", .above);
+            }
+            if (center.notice) try app.draw_notice(ctx, center);
+            const picked = try start_view.draw(ctx, app, center.width);
+            if (popup != .none) try app.draw_popup(ctx, popup, card_row);
+            switch (picked) {
+                .none => {},
+                .model, .access => {
+                    app.palette.open_footer(if (picked == .model) .model else .access);
+                    if (picked == .model) app.ask(.palette_load);
+                    ctx.refresh(@src());
+                },
+                .start_chat => app.ask(.start_chat),
+                .start_worktree => app.ask(.start_worktree),
+                .setup_provider => {
+                    app.show_settings_window(ctx, .providers);
+                    ctx.refresh(@src());
+                },
+                .open => |index| app.ask(.{ .open = index }),
+            }
+            ymui.column_end(ctx);
+            ymui.column_end(ctx);
+            frame_layout.card_end(ctx);
+            return;
+        }
         const local = app.local_queue();
         const rows = if (local) |q| try q.prepare(app.gpa, ctx, center.width) else 0;
         const steers = try app.pending.prepare(app.gpa, ctx, center.width);
@@ -3750,33 +3782,8 @@ pub const App = struct {
             }
         }
         if (above and !caret_menu and !model_popup) try app.draw_popup(ctx, popup, card_row);
-        // No chat before a session (lesson 128): the start view takes the composer's place.
         if (app.status.update_mode_highlight(ctx.now_ms)) |wake_ms| {
             ctx.wake_at(wake_ms, @src());
-        }
-        if (pixels and app.current() == null) {
-            const picked = try start_view.draw(ctx, app, width);
-            if (model_popup) try app.draw_popup(ctx, popup, card_row);
-            ymui.column_end(ctx);
-            ymui.row_end(ctx);
-            switch (picked) {
-                .none => {},
-                .model, .access => {
-                    app.palette.open_footer(if (picked == .model) .model else .access);
-                    if (picked == .model) app.ask(.palette_load);
-                    ctx.refresh(@src());
-                },
-                .start_chat => app.ask(.start_chat),
-                .start_worktree => app.ask(.start_worktree),
-                .setup_provider => {
-                    app.show_settings_window(ctx, .providers);
-                    ctx.refresh(@src());
-                },
-                .open => |index| app.ask(.{ .open = index }),
-            }
-            ymui.column_end(ctx);
-            frame_layout.card_end(ctx);
-            return;
         }
         var pointer_drop_at_end: ?usize = null;
         const before_drop_len = app.composer.len;
@@ -4103,7 +4110,10 @@ pub const App = struct {
                 .{ .layer = .modal, .placement = .center },
             .card => .{ .layer = .modal, .placement = .center },
             .palette => if (app.palette.from_footer)
-                .{ .layer = .menu, .placement = .above, .trap = true }
+                if (ctx.metrics.unit == .pixel and app.current() == null)
+                    .{ .layer = .menu, .placement = .center, .trap = true }
+                else
+                    .{ .layer = .menu, .placement = .above, .trap = true }
             else
                 .{ .layer = .modal, .placement = .top },
             .menu, .mention, .skills => .{ .layer = .menu, .placement = .above },
