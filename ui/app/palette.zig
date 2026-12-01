@@ -168,15 +168,20 @@ pub const Action = union(enum) {
     session: u32,
 };
 
+/// Command-palette actions wired through `Palette.take_command` without altering `Action`.
+pub const CommandHook = enum(u8) { none, new_session, new_session_in, toggle_left };
+
 pub const Row = struct {
     label: []const u8,
     detail: []const u8 = "",
+    shortcut: []const u8 = "",
     /// The value in force.
     marked: bool = false,
     /// More than 0: the label shows as two texts, split at this byte, with no match marks
     /// ("Settings:" and " Models").
     split: u8 = 0,
     action: Action,
+    command_hook: CommandHook = .none,
     /// How well the filter matches the label (`match_score`): the higher first.
     score: i32 = 0,
 };
@@ -207,6 +212,7 @@ pub const Palette = struct {
     workspace_actions_only: bool = false,
     can_copy_session_path: bool = false,
     can_install_skills: bool = false,
+    pending_command: CommandHook = .none,
     /// The index in `schema` of the setting whose level shows.
     setting: u8 = 0,
     /// The levels above the one that shows, the top first.
@@ -284,6 +290,12 @@ pub const Palette = struct {
         palette.level = .command;
         palette.command_focus = true;
         palette.command_reveal = true;
+    }
+
+    pub fn take_command(palette: *Palette) CommandHook {
+        const hook = palette.pending_command;
+        palette.pending_command = .none;
+        return hook;
     }
 
     /// What the models level says while it has no rows.
@@ -748,13 +760,12 @@ pub const Palette = struct {
                 count += 1;
             },
             .access => {
-                const claude = status.is_claude_code();
                 for (status_file.MODE_NAMES, 0..) |label, index| {
                     const value: u8 = @intCast(index);
                     const mode: status_file.Mode = @fromBackingInt(value);
                     buffer[count] = .{
                         .label = label,
-                        .detail = status_file.mode_description(mode, claude),
+                        .detail = status_file.mode_description_for(mode, status),
                         .marked = status.current[status_file.MODE_SETTING] == value,
                         .action = mode_action(mode),
                     };
@@ -779,6 +790,32 @@ pub const Palette = struct {
             // The filter line is the typed value.
             .edit => return buffer[0..0],
             .command => {
+                buffer[count] = .{
+                    .label = "New session",
+                    .shortcut = "⌘⇧N",
+                    .action = .settings,
+                    .command_hook = .new_session,
+                };
+                count += 1;
+                buffer[count] = .{
+                    .label = "New session in…",
+                    .action = .settings,
+                    .command_hook = .new_session_in,
+                };
+                count += 1;
+                buffer[count] = .{
+                    .label = "Settings",
+                    .shortcut = "⌘,",
+                    .action = .{ .page = .general },
+                };
+                count += 1;
+                buffer[count] = .{
+                    .label = "Toggle left panel",
+                    .shortcut = "⌘B",
+                    .action = .settings,
+                    .command_hook = .toggle_left,
+                };
+                count += 1;
                 if (!palette.skill_rows) for (palette.entries.items) |entry| {
                     if (entry.kind != .skill) continue;
                     buffer[count] = .{ .label = "Skills…", .action = .skills_menu };
@@ -789,7 +826,11 @@ pub const Palette = struct {
                     buffer[count] = .{ .label = "Manage skills…", .action = .manage_skills };
                     count += 1;
                 }
-                buffer[count] = .{ .label = "Toggle Diff panel", .action = .toggle_changes };
+                buffer[count] = .{
+                    .label = "Toggle Diff panel",
+                    .shortcut = "⌘D",
+                    .action = .toggle_changes,
+                };
                 count += 1;
                 if (palette.can_copy_session_path) {
                     buffer[count] = .{
@@ -1566,13 +1607,18 @@ pub const Palette = struct {
         var actions: [ROWS_MAX]Row = undefined;
         const listing = palette.command_rows(app, &sessions, &actions);
         const picked = try palette.draw_command_rows(ctx, listing, header, row_height, scale);
-        const chosen = picked orelse if (input.submitted and listing.count() > 0)
-            listing.at(palette.cursor).action
+        const row = picked orelse if (input.submitted and listing.count() > 0)
+            listing.at(palette.cursor)
         else
             return null;
         ctx.focus = .none;
         ctx.refresh(@src());
-        return palette.take(chosen, &app.status);
+        if (row.command_hook != .none) {
+            palette.pending_command = row.command_hook;
+            palette.close();
+            return null;
+        }
+        return palette.take(row.action, &app.status);
     }
 
     fn draw_command_rows(
@@ -1582,7 +1628,7 @@ pub const Palette = struct {
         header: f32,
         row_height: f32,
         scale: f32,
-    ) Error!?Action {
+    ) Error!?Row {
         _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding = .sm });
         defer ymui.column_end(ctx);
         if (listing.count() == 0) {
@@ -1607,7 +1653,7 @@ pub const Palette = struct {
         defer ymui.scroll.scroll_list_end(ctx);
         palette.command_reveal = false;
         const section = if (listing.sessions.len == 0) 0 else listing.sessions.len + 1;
-        var picked: ?Action = null;
+        var picked: ?Row = null;
         for (window.first..window.end) |line_index| {
             if (line_index == 0 and listing.sessions.len > 0) {
                 const heading = if (palette.filter_len == 0) "Recent" else "Sessions";
@@ -1618,7 +1664,7 @@ pub const Palette = struct {
                 const index = line_index - 1 - @intFromBool(line_index > section and section > 0);
                 const row = listing.at(index);
                 if (try palette.draw_command_row(ctx, row, index, row_height, scale)) {
-                    picked = row.action;
+                    picked = row;
                 }
             }
         }
@@ -1661,7 +1707,12 @@ pub const Palette = struct {
         } else {
             try draw_match(ctx, label, palette.filter(), color, .ui, .center);
         }
-        const keys = if (row.action == .toggle_changes) "⌘D" else "";
+        const keys = if (row.shortcut.len > 0)
+            row.shortcut
+        else if (row.action == .toggle_changes)
+            "⌘D"
+        else
+            "";
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .grow,
             .height = .grow,
@@ -2070,6 +2121,7 @@ pub const NO_KEY_MARK = "no key: connect it in Settings → Providers";
 /// Names to use until the provider list arrives.
 const PROVIDER_NAMES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "anthropic", "Anthropic" },
+    .{ "antigravity", "Antigravity" },
     .{ "claude-code", "Claude Code" },
     .{ "claude-subscription", "Claude Subscription (native)" },
     .{ "openai", "OpenAI" },
@@ -2997,6 +3049,46 @@ test "palette: thinking actions use available efforts and write the session's ch
     status.set_setting(.{ .key = "model", .value = .{ .string = "claude-code/opus" } });
     try testing.expect(status.thinking_read_only());
     try testing.expectEqual(0, palette.rows(&status, &buffer).len);
+    status.set_setting(.{ .key = "model", .value = .{ .string = "antigravity/default" } });
+    try testing.expect(status.thinking_read_only());
+    try testing.expectEqual(0, palette.rows(&status, &buffer).len);
+}
+
+// no reference test: Zig GUI palette Actions shortcuts and Antigravity provider label
+test "palette: Actions include shortcuts and antigravity provider label" {
+    var palette: Palette = .{};
+    var status: Status = .{};
+    try testing.expectEqualStrings("Antigravity", provider_label("antigravity"));
+    palette.open_command();
+    var buffer: [ROWS_MAX]Row = undefined;
+    const listed = palette.rows(&status, &buffer);
+    var saw_new = false;
+    var saw_new_in = false;
+    var saw_settings = false;
+    var saw_left = false;
+    var saw_diff = false;
+    for (listed) |row| {
+        if (std.mem.eql(u8, row.label, "New session")) {
+            try testing.expectEqualStrings("⌘⇧N", row.shortcut);
+            try testing.expectEqual(CommandHook.new_session, row.command_hook);
+            saw_new = true;
+        } else if (std.mem.eql(u8, row.label, "New session in…")) {
+            try testing.expectEqual(CommandHook.new_session_in, row.command_hook);
+            saw_new_in = true;
+        } else if (std.mem.eql(u8, row.label, "Settings")) {
+            try testing.expectEqualStrings("⌘,", row.shortcut);
+            try testing.expectEqual(Action{ .page = .general }, row.action);
+            saw_settings = true;
+        } else if (std.mem.eql(u8, row.label, "Toggle left panel")) {
+            try testing.expectEqualStrings("⌘B", row.shortcut);
+            try testing.expectEqual(CommandHook.toggle_left, row.command_hook);
+            saw_left = true;
+        } else if (std.mem.eql(u8, row.label, "Toggle Diff panel")) {
+            try testing.expectEqualStrings("⌘D", row.shortcut);
+            saw_diff = true;
+        }
+    }
+    try testing.expect(saw_new and saw_new_in and saw_settings and saw_left and saw_diff);
 }
 
 test "palette: the mode chip marks the current mode and writes the selected mode" {

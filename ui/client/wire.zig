@@ -111,6 +111,9 @@ pub const Method = enum {
     @"session/unsubscribe",
     @"session/stats",
     @"session/read",
+    @"session/export",
+    @"files/history",
+    @"files/undo",
     @"turn/start",
     @"turn/interrupt",
     @"queue/list",
@@ -143,12 +146,21 @@ pub const Method = enum {
     @"x-ymir/providers/custom",
     @"x-ymir/providers/models",
     @"workers/list",
+    @"workers/start",
+    @"workers/pause",
+    @"workers/resume",
     @"workers/cancel",
+    @"workers/discard",
     @"plan/read",
+    @"x-ymir/continuation",
+    @"x-ymir/payload",
     @"x-ymir/net/list",
     @"x-ymir/net/get",
     @"x-ymir/net/edit",
     @"x-ymir/net/control",
+    @"x-ymir/session/trash",
+    @"x-ymir/session/untrash",
+    @"x-ymir/sessions/open",
     @"x-ymir/host/summary",
     @"x-ymir/workers/cleanup",
     @"x-ymir/worktree/create",
@@ -226,6 +238,7 @@ pub const Request = struct {
     options: []const []const u8 = &.{},
     default: Value = .null,
     available_decisions: []const ApprovalDecision = &.{},
+    @"x-ymir/timeout_ms": ?i64 = null,
 };
 
 pub const QueueEntry = struct {
@@ -351,6 +364,7 @@ pub const SessionCreateParams = struct {
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
     title: ?[]const u8 = null,
+    backend: ?[]const u8 = null,
     client_request_id: ?[]const u8 = null,
 };
 
@@ -385,9 +399,12 @@ pub const SessionResult = struct {
 /// One of `before_item` and `through_turn`.
 pub const ForkParams = struct {
     session: []const u8,
+    root: ?[]const u8 = null,
     before_item: ?[]const u8 = null,
     through_turn: ?[]const u8 = null,
     title: ?[]const u8 = null,
+    side: ?[]const u8 = null,
+    seed: ?Value = null,
 };
 
 pub const SubscribeParams = struct {
@@ -416,6 +433,65 @@ pub const SubscribeResult = struct {
 
 pub const SessionParams = struct {
     session: []const u8,
+    root: ?[]const u8 = null,
+};
+
+pub const ExportTarget = enum(u8) { stream, file };
+
+pub const SessionExportParams = struct {
+    session: []const u8,
+    target: ExportTarget,
+    path: ?[]const u8 = null,
+};
+
+/// A stream reply has text and more; a file reply has only the written path.
+pub const SessionExportResult = struct {
+    text: ?[]const u8 = null,
+    more: ?bool = null,
+    path: ?[]const u8 = null,
+};
+
+pub const FilesHistoryParams = struct {
+    session: []const u8,
+    limit: ?i64 = null,
+};
+
+/// How a turn or an undo changed a file: added, modified, deleted.
+pub const FileChange = enum(u8) { A, M, D };
+
+pub const HistoryFile = struct {
+    path: []const u8,
+    change: FileChange,
+    uncertain: bool = false,
+};
+
+pub const HistoryEntryKind = enum(u8) { turn, undo };
+
+pub const HistoryEntry = struct {
+    id: []const u8,
+    kind: HistoryEntryKind,
+    at: i64 = 0,
+    files: []const HistoryFile = &.{},
+};
+
+pub const FilesHistoryResult = struct {
+    on: bool = false,
+    entries: []const HistoryEntry = &.{},
+};
+
+pub const FilesUndoParams = struct {
+    session: []const u8,
+    redo: bool = false,
+    files: []const []const u8 = &.{},
+    force: bool = false,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const FilesUndoResult = struct {
+    restored: []const []const u8 = &.{},
+    left: []const []const u8 = &.{},
+    text: []const u8 = "",
+    seq: i64 = 0,
 };
 
 pub const ModelListParams = struct {
@@ -441,11 +517,23 @@ pub const PolicyLogResult = struct {
     };
 };
 
+pub const CostAccounting = struct {
+    reported: f64 = 0,
+    estimated: f64 = 0,
+    known: i64 = 0,
+    estimates: i64 = 0,
+    unknown: i64 = 0,
+    input_usd: f64 = 0,
+    output_usd: f64 = 0,
+    cache_read_usd: f64 = 0,
+    cache_write_usd: f64 = 0,
+};
+
 pub const SessionStats = struct {
     tokens: i64 = 0,
     cost: ?f64 = null,
     /// The runner omits accounting when the agent cannot give it.
-    cost_accounting: ?struct { unknown: i64 } = null,
+    cost_accounting: ?CostAccounting = null,
     /// Null: not measured, which differs from 0.
     context_tokens: ?i64 = null,
     context_window: i64 = 0,
@@ -942,6 +1030,69 @@ pub const FsReadResult = struct {
     truncated: bool = false,
 };
 
+pub const XSessionTrashParams = struct {
+    session: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    force: bool = false,
+};
+
+pub const XSessionTrashResult = struct {
+    trashed: bool,
+    trash_path: []const u8 = "",
+    ended: bool = false,
+    held: bool = false,
+    held_outside: bool = false,
+    lock: ?SessionLockState = null,
+};
+
+pub const XSessionUntrashParams = struct {
+    session: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XSessionUntrashResult = struct {
+    restored: bool,
+};
+
+pub const XOpenSessionsOp = enum(u8) { get, set };
+
+pub const XOpenSessionEntry = struct {
+    session: []const u8,
+    project: []const u8 = "",
+    root: []const u8 = "",
+    active: bool = false,
+};
+
+pub const XOpenSessionsParams = struct {
+    op: XOpenSessionsOp = .get,
+    sessions: []const XOpenSessionEntry = &.{},
+};
+
+pub const XOpenSessionsResult = struct {
+    sessions: []const XOpenSessionEntry = &.{},
+};
+
+pub const WorkersStartParams = struct {
+    session: []const u8,
+    task: []const u8,
+    plan: ?i64 = null,
+    step: ?i64 = null,
+    model: ?[]const u8 = null,
+};
+
+/// Open params of experimental methods (`x-ymir/continuation`, `x-ymir/payload`).
+pub const XParams = struct {
+    session: []const u8,
+    value: ?Value = null,
+};
+
+/// Open result of experimental methods (`x-ymir/continuation`, `x-ymir/payload`).
+pub const XResult = struct {
+    value: Value = .null,
+};
+
 pub const XHostSummaryParams = struct {
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
@@ -1214,9 +1365,17 @@ pub fn Params(comptime method: Method) type {
         .@"session/read",
         .@"commands/list",
         .@"workers/list",
+        .@"workers/pause",
+        .@"workers/resume",
         .@"workers/cancel",
+        .@"workers/discard",
         .@"settings/schema",
         => SessionParams,
+        .@"session/export" => SessionExportParams,
+        .@"files/history" => FilesHistoryParams,
+        .@"files/undo" => FilesUndoParams,
+        .@"workers/start" => WorkersStartParams,
+        .@"x-ymir/continuation", .@"x-ymir/payload" => XParams,
         .@"model/list" => ModelListParams,
         .@"turn/start" => TurnStartParams,
         .@"turn/interrupt" => TurnInterruptParams,
@@ -1250,6 +1409,9 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/net/get" => NetGetParams,
         .@"x-ymir/net/edit" => NetEditParams,
         .@"x-ymir/net/control" => NetControlParams,
+        .@"x-ymir/session/trash" => XSessionTrashParams,
+        .@"x-ymir/session/untrash" => XSessionUntrashParams,
+        .@"x-ymir/sessions/open" => XOpenSessionsParams,
         .@"x-ymir/host/summary" => XHostSummaryParams,
         .@"x-ymir/workers/cleanup" => XWorkerCleanupParams,
         .@"x-ymir/worktree/create" => XWorktreeCreateParams,
@@ -1261,16 +1423,24 @@ pub fn Result(comptime method: Method) type {
     return switch (method) {
         .initialize => InitializeResult,
         .@"project/sessions" => ProjectSessionsResult,
-        .@"session/create", .@"session/fork" => SessionResult,
+        .@"session/create", .@"session/fork", .@"workers/start" => SessionResult,
         .@"session/close" => SessionCloseResult,
         .@"session/update" => SessionUpdateResult,
         .@"session/subscribe" => SubscribeResult,
         .@"session/policy_log" => PolicyLogResult,
-        .@"session/unsubscribe", .@"workers/cancel" => Empty,
+        .@"session/unsubscribe",
+        .@"workers/pause",
+        .@"workers/resume",
+        .@"workers/cancel",
+        .@"workers/discard",
+        => Empty,
         .@"workers/list" => WorkersListResult,
         .@"plan/read" => PlanReadResult,
         .@"session/stats" => SessionStats,
         .@"session/read" => SessionReadResult,
+        .@"session/export" => SessionExportResult,
+        .@"files/history" => FilesHistoryResult,
+        .@"files/undo" => FilesUndoResult,
         .@"turn/start" => TurnStartResult,
         .@"turn/interrupt", .@"command/interrupt", .@"request/respond" => SeqResult,
         .@"skills/set" => SeqResult,
@@ -1303,6 +1473,10 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/net/get" => NetGetResult,
         .@"x-ymir/net/edit" => NetEditResult,
         .@"x-ymir/net/control" => NetControlResult,
+        .@"x-ymir/continuation", .@"x-ymir/payload" => XResult,
+        .@"x-ymir/session/trash" => XSessionTrashResult,
+        .@"x-ymir/session/untrash" => XSessionUntrashResult,
+        .@"x-ymir/sessions/open" => XOpenSessionsResult,
         .@"x-ymir/host/summary" => XHostSummaryResult,
         .@"x-ymir/workers/cleanup" => XWorkerCleanupResult,
         .@"x-ymir/worktree/create" => XWorktreeCreateResult,
@@ -1341,6 +1515,8 @@ pub const ItemUpdatedData = struct {
     item: []const u8,
     status_text: ?[]const u8 = null,
     progress: ?f64 = null,
+    /// A display while the call runs; never part of the tool call's data.
+    @"x-ymir/lua_display": ?Value = null,
     /// New code spans of the item's fields (`x-ymir/highlight` of an item).
     @"x-ymir/highlight": Value = .null,
 };
@@ -1355,9 +1531,22 @@ pub const ResyncData = struct {
     last_seq: i64,
 };
 
+pub const RetryStatus = struct {
+    attempt: u32 = 0,
+    max: u32 = 0,
+    delay_ms: u64 = 0,
+    @"x-ymir/error": ?[]const u8 = null,
+    @"x-ymir/cause": ?[]const u8 = null,
+};
+
 pub const StatusUpdatedData = struct {
     busy: bool,
+    retry: ?RetryStatus = null,
     @"x-ymir/exit": ?struct { code: ?i64 = null, signal: ?i64 = null } = null,
+    @"x-ymir/running": ?bool = null,
+    @"x-ymir/status_key": ?[]const u8 = null,
+    @"x-ymir/editor_text": ?[]const u8 = null,
+    widgets: ?Value = null,
     title: ?[]const u8 = null,
     status_line: ?[]const u8 = null,
     @"x-ymir/level": ?NoticeLevel = null,
@@ -1494,6 +1683,9 @@ pub const TextData = struct {
 /// `user_message`.
 pub const UserMessageData = struct {
     text: []const u8 = "",
+    images: ?[]const Image = null,
+    /// The end of the user's own bytes before a suffix the backend adds.
+    @"x-ymir/mention-original-bytes": ?u64 = null,
     /// The agent's own message in the user role (a notice, held mail): not a prompt.
     @"x-ymir/notice": bool = false,
 };
@@ -1517,6 +1709,11 @@ pub const ToolCallData = struct {
     @"x-ymir/pending": bool = false,
     /// The agent's id of the call; a script's call is `<parent call id>/<n>`.
     @"x-ymir/call_id": []const u8 = "",
+    /// The agent gave the call no id.
+    @"x-ymir/no_id": bool = false,
+    @"x-ymir/message": bool = false,
+    /// The calls a script ran.
+    @"x-ymir/nested": ?Value = null,
     /// Tool details: a write or edit has its unified `patch`; a script has `nestedCalls`.
     result: Value = .null,
     /// The code spans of `args.code`, `output`, `result.patch` and each retained record.
@@ -1569,6 +1766,10 @@ pub const NoticeData = struct {
     text: []const u8 = "",
     /// What said it.
     code: ?[]const u8 = null,
+    /// The code's parts; a client words the notice from them.
+    @"x-ymir/args": ?Value = null,
+    from: ?[]const u8 = null,
+    @"x-ymir/error": ?[]const u8 = null,
 };
 
 pub const FileChangeData = struct {
@@ -1620,6 +1821,7 @@ pub const CustomData = struct {
     custom_type: []const u8 = "",
     display: bool = false,
     text: []const u8 = "",
+    details: ?Value = null,
 };
 
 /// A dialog's answer: the `decision` of `request/respond` and of `request.resolved`.
@@ -1741,4 +1943,246 @@ test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
     try testing.expectEqualStrings("GUI Parity", summary.title);
     try testing.expectEqual(@as(i64, 5), summary.steps_total);
     try testing.expectEqual(@as(i64, 2), summary.steps_done);
+}
+
+// no reference test: Zig wire client coverage of server/src/wire/protocol.zig methods and fields
+test "wire: new S8/S9 method tags encode params and decode results" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const encode: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    const decode: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+
+    const trash_p: Params(.@"x-ymir/session/trash") = .{
+        .session = "s_1",
+        .root = "/repo",
+        .force = true,
+    };
+    const trash_txt = try std.json.Stringify.valueAlloc(arena, trash_p, encode);
+    try testing.expect(std.mem.find(u8, trash_txt, "\"session\":\"s_1\"") != null);
+    try testing.expect(std.mem.find(u8, trash_txt, "\"root\":\"/repo\"") != null);
+    const trash_r = try std.json.parseFromSliceLeaky(
+        Result(.@"x-ymir/session/trash"),
+        arena,
+        "{\"trashed\":true,\"trash_path\":\"/t/s_1\",\"ended\":true,\"lock\":\"free\"}",
+        decode,
+    );
+    try testing.expect(trash_r.trashed);
+    try testing.expectEqualStrings("/t/s_1", trash_r.trash_path);
+    try testing.expectEqual(SessionLockState.free, trash_r.lock.?);
+
+    const untrash_r = try std.json.parseFromSliceLeaky(
+        Result(.@"x-ymir/session/untrash"),
+        arena,
+        "{\"restored\":true}",
+        decode,
+    );
+    try testing.expect(untrash_r.restored);
+
+    const open_p: Params(.@"x-ymir/sessions/open") = .{
+        .op = .set,
+        .sessions = &.{.{ .session = "s_1", .root = "/repo", .active = true }},
+    };
+    const open_txt = try std.json.Stringify.valueAlloc(arena, open_p, encode);
+    try testing.expect(std.mem.find(u8, open_txt, "\"op\":\"set\"") != null);
+    const open_r = try std.json.parseFromSliceLeaky(
+        Result(.@"x-ymir/sessions/open"),
+        arena,
+        "{\"sessions\":[{\"session\":\"s_1\",\"root\":\"/repo\",\"active\":true}]}",
+        decode,
+    );
+    try testing.expectEqual(@as(usize, 1), open_r.sessions.len);
+    try testing.expect(open_r.sessions[0].active);
+
+    const wstart_p: Params(.@"workers/start") = .{
+        .session = "s_1",
+        .task = "audit",
+        .plan = 2,
+        .step = 1,
+        .model = "antigravity/default",
+    };
+    const wstart_txt = try std.json.Stringify.valueAlloc(arena, wstart_p, encode);
+    try testing.expect(std.mem.find(u8, wstart_txt, "\"task\":\"audit\"") != null);
+    const wstart_val = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"session\":\"yw_1\"}",
+        .{},
+    );
+    const wstart_r = try std.json.parseFromValueLeaky(
+        Result(.@"workers/start"),
+        arena,
+        wstart_val,
+        decode,
+    );
+    try testing.expectEqualStrings("yw_1", wstart_r.session.id);
+
+    const pause_p: Params(.@"workers/pause") = .{ .session = "yw_1" };
+    const resume_p: Params(.@"workers/resume") = .{ .session = "yw_1" };
+    const discard_p: Params(.@"workers/discard") = .{ .session = "yw_1", .root = "/repo" };
+    try testing.expectEqualStrings("yw_1", pause_p.session);
+    try testing.expectEqualStrings("yw_1", resume_p.session);
+    try testing.expectEqualStrings("/repo", discard_p.root.?);
+    _ = try std.json.parseFromSliceLeaky(Result(.@"workers/pause"), arena, "{}", decode);
+    _ = try std.json.parseFromSliceLeaky(Result(.@"workers/resume"), arena, "{}", decode);
+    _ = try std.json.parseFromSliceLeaky(Result(.@"workers/discard"), arena, "{}", decode);
+
+    const cont_r = try std.json.parseFromSliceLeaky(
+        Result(.@"x-ymir/continuation"),
+        arena,
+        "{\"value\":{\"text\":\"hello\"}}",
+        decode,
+    );
+    try testing.expectEqualStrings("hello", cont_r.value.object.get("text").?.string);
+
+    const payload_r = try std.json.parseFromSliceLeaky(
+        Result(.@"x-ymir/payload"),
+        arena,
+        "{\"value\":{\"known\":true,\"ratio\":0.5}}",
+        decode,
+    );
+    try testing.expect(payload_r.value.object.get("known").?.bool);
+
+    const exp_p: Params(.@"session/export") = .{ .session = "s_1", .target = .stream };
+    const exp_txt = try std.json.Stringify.valueAlloc(arena, exp_p, encode);
+    try testing.expect(std.mem.find(u8, exp_txt, "\"target\":\"stream\"") != null);
+    const exp_r = try std.json.parseFromSliceLeaky(
+        Result(.@"session/export"),
+        arena,
+        "{\"text\":\"# Transcript\",\"more\":false}",
+        decode,
+    );
+    try testing.expectEqualStrings("# Transcript", exp_r.text.?);
+    try testing.expectEqual(false, exp_r.more.?);
+
+    const fh_r = try std.json.parseFromSliceLeaky(
+        Result(.@"files/history"),
+        arena,
+        "{\"on\":true,\"entries\":[{\"id\":\"1\",\"kind\":\"turn\",\"at\":42," ++
+            "\"files\":[{\"path\":\"a.zig\",\"change\":\"M\",\"uncertain\":false}]}]}",
+        decode,
+    );
+    try testing.expect(fh_r.on);
+    try testing.expectEqual(FileChange.M, fh_r.entries[0].files[0].change);
+
+    const fu_r = try std.json.parseFromSliceLeaky(
+        Result(.@"files/undo"),
+        arena,
+        "{\"restored\":[\"a.zig\"],\"left\":[],\"text\":\"undone\",\"seq\":7}",
+        decode,
+    );
+    try testing.expectEqual(@as(usize, 1), fu_r.restored.len);
+    try testing.expectEqual(@as(i64, 7), fu_r.seq);
+}
+
+// no reference test: Zig wire client optional fields on existing structs
+test "wire: optional fields on create, fork, stats, request and event payloads decode cleanly" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const encode: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    const decode: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+
+    const create_p: SessionCreateParams = .{ .root = "/repo", .backend = "antigravity" };
+    const create_txt = try std.json.Stringify.valueAlloc(arena, create_p, encode);
+    try testing.expect(std.mem.find(u8, create_txt, "\"backend\":\"antigravity\"") != null);
+
+    const fork_p: ForkParams = .{
+        .session = "s_1",
+        .root = "/repo",
+        .side = "oracle",
+        .seed = .{ .string = "/tmp/seed.json" },
+    };
+    const fork_txt = try std.json.Stringify.valueAlloc(arena, fork_p, encode);
+    try testing.expect(std.mem.find(u8, fork_txt, "\"side\":\"oracle\"") != null);
+    try testing.expect(std.mem.find(u8, fork_txt, "\"root\":\"/repo\"") != null);
+
+    const req = try std.json.parseFromSliceLeaky(
+        Request,
+        arena,
+        "{\"request\":\"r_1\",\"session\":\"s_1\",\"kind\":\"confirm\"," ++
+            "\"x-ymir/timeout_ms\":30000}",
+        decode,
+    );
+    try testing.expectEqual(@as(?i64, 30_000), req.@"x-ymir/timeout_ms");
+
+    const upd = try std.json.parseFromSliceLeaky(
+        ItemUpdatedData,
+        arena,
+        "{\"item\":\"i_1\",\"x-ymir/lua_display\":{\"lines\":[\"ok\"]}}",
+        decode,
+    );
+    try testing.expect(upd.@"x-ymir/lua_display" != null);
+
+    const st = try std.json.parseFromSliceLeaky(
+        StatusUpdatedData,
+        arena,
+        "{\"busy\":true,\"retry\":{\"attempt\":2,\"max\":5,\"delay_ms\":1500," ++
+            "\"x-ymir/error\":\"429\"},\"x-ymir/running\":true," ++
+            "\"x-ymir/status_key\":\"retry\",\"x-ymir/editor_text\":\"hi\"," ++
+            "\"widgets\":{\"a\":1}}",
+        decode,
+    );
+    try testing.expectEqual(@as(u32, 2), st.retry.?.attempt);
+    try testing.expectEqual(@as(u64, 1500), st.retry.?.delay_ms);
+    try testing.expectEqualStrings("429", st.retry.?.@"x-ymir/error".?);
+    try testing.expectEqual(@as(?bool, true), st.@"x-ymir/running");
+    try testing.expectEqualStrings("retry", st.@"x-ymir/status_key".?);
+    try testing.expectEqualStrings("hi", st.@"x-ymir/editor_text".?);
+    try testing.expect(st.widgets != null);
+
+    const um = try std.json.parseFromSliceLeaky(
+        UserMessageData,
+        arena,
+        "{\"text\":\"hi\",\"images\":[{\"mime_type\":\"image/png\",\"base64\":\"AA==\"}]," ++
+            "\"x-ymir/mention-original-bytes\":12}",
+        decode,
+    );
+    try testing.expectEqual(@as(usize, 1), um.images.?.len);
+    try testing.expectEqual(@as(?u64, 12), um.@"x-ymir/mention-original-bytes");
+
+    const tc = try std.json.parseFromSliceLeaky(
+        ToolCallData,
+        arena,
+        "{\"tool\":\"codemode\",\"x-ymir/message\":true,\"x-ymir/nested\":[{\"op\":\"read\"}]}",
+        decode,
+    );
+    try testing.expect(tc.@"x-ymir/message");
+    try testing.expect(tc.@"x-ymir/nested" != null);
+
+    const notice = try std.json.parseFromSliceLeaky(
+        NoticeData,
+        arena,
+        "{\"level\":\"warning\",\"text\":\"warn\",\"x-ymir/args\":[\"a\"]," ++
+            "\"from\":\"host\",\"x-ymir/error\":\"boom\"}",
+        decode,
+    );
+    try testing.expect(notice.@"x-ymir/args" != null);
+    try testing.expectEqualStrings("host", notice.from.?);
+    try testing.expectEqualStrings("boom", notice.@"x-ymir/error".?);
+
+    const custom = try std.json.parseFromSliceLeaky(
+        CustomData,
+        arena,
+        "{\"custom_type\":\"note\",\"display\":true,\"text\":\"x\",\"details\":{\"k\":1}}",
+        decode,
+    );
+    try testing.expect(custom.details != null);
+
+    const stats = try std.json.parseFromSliceLeaky(
+        SessionStats,
+        arena,
+        "{\"tokens\":100,\"cost\":0.12,\"cost_accounting\":{\"reported\":0.1," ++
+            "\"estimated\":0.02,\"known\":2,\"estimates\":1,\"unknown\":0," ++
+            "\"input_usd\":0.05,\"output_usd\":0.04,\"cache_read_usd\":0.02," ++
+            "\"cache_write_usd\":0.01}}",
+        decode,
+    );
+    const ca = stats.cost_accounting.?;
+    try testing.expectEqual(@as(i64, 2), ca.known);
+    try testing.expectEqual(@as(i64, 1), ca.estimates);
+    try testing.expectApproxEqAbs(@as(f64, 0.1), ca.reported, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.01), ca.cache_write_usd, 1e-9);
 }

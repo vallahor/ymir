@@ -298,10 +298,10 @@ pub fn title(usage: *const ProviderUsage, buf: *[TEXT_BYTES_MAX]u8) []const u8 {
     const snapshot = &(usage.snapshot orelse return "Provider usage");
     const provider = snapshot.provider.slice();
     const names = std.StaticStringMap([]const u8).initComptime(.{
-        .{ "anthropic", "Claude" },           .{ "claude-code", "Claude" },
-        .{ "claude-subscription", "Claude" }, .{ "openai-chatgpt", "ChatGPT" },
-        .{ "openrouter", "OpenRouter" },      .{ "deepseek", "DeepSeek" },
-        .{ "moonshot", "Moonshot" },
+        .{ "anthropic", "Claude" },       .{ "antigravity", "Antigravity" },
+        .{ "claude-code", "Claude" },     .{ "claude-subscription", "Claude" },
+        .{ "openai-chatgpt", "ChatGPT" }, .{ "openrouter", "OpenRouter" },
+        .{ "deepseek", "DeepSeek" },      .{ "moonshot", "Moonshot" },
     });
     if (provider.len == 0) return "Provider usage";
     const name = names.get(provider) orelse provider;
@@ -392,4 +392,20 @@ fn duration_text(buf: *[TEXT_BYTES_MAX]u8, ms: i64) []const u8 {
         unreachable;
     if (minutes > 0) return std.mem.print(buf, "{d}m", .{minutes}) catch unreachable;
     return std.mem.print(buf, "{d} s", .{seconds}) catch unreachable;
+}
+
+// no reference test: Zig GUI ProviderUsage title formats Antigravity alongside Claude Code
+test "ProviderUsage: title formats antigravity and claude-code providers" {
+    var usage: ProviderUsage = .{};
+    var snap: wire.Snapshot = .{ .state = .fresh };
+    @memcpy(snap.provider.bytes[0.."antigravity".len], "antigravity");
+    snap.provider.len = "antigravity".len;
+    usage.snapshot = snap;
+    var buf: [TEXT_BYTES_MAX]u8 = undefined;
+    try std.testing.expectEqualStrings("Antigravity usage", usage.title(&buf));
+
+    @memcpy(snap.provider.bytes[0.."claude-code".len], "claude-code");
+    snap.provider.len = "claude-code".len;
+    usage.snapshot = snap;
+    try std.testing.expectEqualStrings("Claude usage", usage.title(&buf));
 }

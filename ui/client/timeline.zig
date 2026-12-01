@@ -159,6 +159,10 @@ pub const Tool = struct {
     run: Span = .{},
     /// Executed Lua form of a native codemode call; empty when absent.
     executed: Span = .{},
+    /// Live Lua display JSON from `item.updated` (`x-ymir/lua_display`); empty when absent.
+    lua_display: Span = .{},
+    /// Whether this tool call carries a message row (`x-ymir/message`).
+    is_message: bool = false,
 };
 
 pub const Compaction = struct {
@@ -186,6 +190,8 @@ pub const RequestRow = struct {
     answer_text: Span = .{},
     /// Input placeholder or editor prefill from `Request.default` when it is a string.
     default_text: Span = .{},
+    /// Auto-answer timeout in milliseconds (`x-ymir/timeout_ms`; 0: never).
+    timeout_ms: i64 = 0,
 };
 
 pub const Detail = union(enum) {
@@ -218,6 +224,10 @@ pub const Row = struct {
     steer: bool = false,
     /// A user-role message the host added, not a prompt submitted by the user.
     automatic: bool = false,
+    /// User message original byte count before mention expansion; null when absent.
+    mention_original_bytes: ?u64 = null,
+    /// Number of images attached to a user message.
+    image_count: u32 = 0,
     /// The code spans of the body, the block and the patch.
     code: Code = .initFill(.{}),
     /// The timeline's revision at the last change of the row: a view keys its cache by it.
@@ -279,9 +289,13 @@ pub const RowView = struct {
     tool_run: []const u8 = "",
     /// Executed Lua form of a native codemode call (`Tool.executed`); empty for other rows.
     executed: []const u8 = "",
+    /// Live Lua display JSON (`Tool.lua_display`); empty for other rows.
+    lua_display: []const u8 = "",
     detail: Detail,
     steer: bool = false,
     automatic: bool = false,
+    mention_original_bytes: ?u64 = null,
+    image_count: u32 = 0,
     /// The code spans of `body`, `block` and `patch`.
     body_code: []const CodeSpan,
     block_code: []const CodeSpan,
@@ -442,9 +456,15 @@ pub const Timeline = struct {
                 "",
             .tool_run = if (data.detail == .tool) timeline.text(data.detail.tool.run) else "",
             .executed = if (data.detail == .tool) timeline.text(data.detail.tool.executed) else "",
+            .lua_display = if (data.detail == .tool)
+                timeline.text(data.detail.tool.lua_display)
+            else
+                "",
             .detail = data.detail,
             .steer = data.steer,
             .automatic = data.automatic,
+            .mention_original_bytes = data.mention_original_bytes,
+            .image_count = data.image_count,
             .body_code = timeline.code_of(data.code.get(.body)),
             .block_code = timeline.code_of(data.code.get(.block)),
             .patch_code = timeline.code_of(data.code.get(.patch)),
@@ -583,6 +603,8 @@ pub const Timeline = struct {
         try timeline.set(&data.turn, item.turn orelse "");
         data.kind = item.kind;
         data.automatic = false;
+        data.mention_original_bytes = null;
+        data.image_count = 0;
         data.at_s = @import("time.zig").epoch_seconds(item.at);
         data.state = state_of(item.status);
         const detail_old = data.detail;
@@ -594,6 +616,11 @@ pub const Timeline = struct {
                 try timeline.set(&data.body, fields.text);
                 data.detail = .text;
                 data.automatic = fields.@"x-ymir/notice";
+                data.mention_original_bytes = fields.@"x-ymir/mention-original-bytes";
+                data.image_count = if (fields.images) |imgs|
+                    @intCast(@min(imgs.len, std.math.maxInt(u32)))
+                else
+                    0;
                 data.steer = !data.automatic and timeline.in_turn(index, data.turn);
             },
             .reasoning => {
@@ -648,6 +675,7 @@ pub const Timeline = struct {
                 try timeline.set(&tool.call_id, fields.@"x-ymir/call_id");
                 try timeline.set(&tool.verb_text, fields.tool_verb);
                 try timeline.set(&tool.executed, fields.executed orelse "");
+                tool.is_message = fields.@"x-ymir/message";
                 const run_id: []const u8 = if (fields.args == .object)
                     string_field(fields.args.object, "run") orelse
                         string_field(fields.args.object, "to") orelse
@@ -758,6 +786,7 @@ pub const Timeline = struct {
             timeline.drop(detail_old.tool.verb_text);
             timeline.drop(detail_old.tool.run);
             timeline.drop(detail_old.tool.executed);
+            timeline.drop(detail_old.tool.lua_display);
         }
         const is_compacting = data.kind == .compaction and data.state == .running;
         if (was_compacting) timeline.running_compactions -= 1;
@@ -787,6 +816,7 @@ pub const Timeline = struct {
             else => "",
         };
         try timeline.set(&request_row.default_text, default_str);
+        request_row.timeout_ms = request.@"x-ymir/timeout_ms" orelse 0;
         // A snapshot and its replay can give an answered request again: it stays answered.
         data.state = if (request_row.answer == .open) .running else .completed;
         data.detail = .{ .request = request_row };
@@ -852,31 +882,48 @@ pub const Timeline = struct {
         return .applied;
     }
 
-    /// `item.updated`: new code spans replace the spans of the texts they name; a text the
-    /// update does not name keeps its spans. Other changes do not show.
+    /// `item.updated`: updates live `x-ymir/lua_display` on tool rows and replaces code spans
+    /// for the fields named in `x-ymir/highlight`.
     fn update_item(
         timeline: *Timeline,
         scratch: Allocator,
         update: wire.ItemUpdatedData,
     ) Error!Change {
-        if (update.@"x-ymir/highlight" == .null) return .ignored;
+        const has_lua_display = if (update.@"x-ymir/lua_display") |v| v != .null else false;
+        if (update.@"x-ymir/highlight" == .null and !has_lua_display) return .ignored;
         const index = timeline.find(update.item) orelse return .ignored;
-        const view = timeline.row(index);
-        var lens: Lens = .initFill(0);
-        lens.set(.body, @intCast(view.body.len));
-        if (view.detail == .tool and view.detail.tool.block_kind == .script) {
-            lens.set(.block, @intCast(view.block.len));
-        }
-        lens.set(.patch, @intCast(view.patch.len));
-        // A script's records name the patch the item made: an update has none.
-        const found = try code_of_highlights(scratch, update.@"x-ymir/highlight", lens, null);
-        var code = timeline.rows.items(.code)[index];
         var changed = false;
-        for (std.enums.values(CodeTarget)) |target| {
-            const spans = found.get(target) orelse continue;
-            if (try timeline.set_code(code.getPtr(target), spans)) changed = true;
+        if (has_lua_display) {
+            const detail = &timeline.rows.items(.detail)[index];
+            if (detail.* == .tool) {
+                const json = try std.json.Stringify.valueAlloc(
+                    scratch,
+                    update.@"x-ymir/lua_display".?,
+                    .{},
+                );
+                if (!std.mem.eql(u8, timeline.text(detail.tool.lua_display), json)) {
+                    try timeline.set(&detail.tool.lua_display, json);
+                    changed = true;
+                }
+            }
         }
-        timeline.rows.items(.code)[index] = code;
+        if (update.@"x-ymir/highlight" != .null) {
+            const view = timeline.row(index);
+            var lens: Lens = .initFill(0);
+            lens.set(.body, @intCast(view.body.len));
+            if (view.detail == .tool and view.detail.tool.block_kind == .script) {
+                lens.set(.block, @intCast(view.block.len));
+            }
+            lens.set(.patch, @intCast(view.patch.len));
+            // A script's records name the patch the item made: an update has none.
+            const found = try code_of_highlights(scratch, update.@"x-ymir/highlight", lens, null);
+            var code = timeline.rows.items(.code)[index];
+            for (std.enums.values(CodeTarget)) |target| {
+                const spans = found.get(target) orelse continue;
+                if (try timeline.set_code(code.getPtr(target), spans)) changed = true;
+            }
+            timeline.rows.items(.code)[index] = code;
+        }
         if (!changed) return .ignored;
         timeline.touch(index);
         return .applied;
@@ -998,6 +1045,7 @@ pub const Timeline = struct {
                 move(old, &fresh, &tool.verb_text);
                 move(old, &fresh, &tool.run);
                 move(old, &fresh, &tool.executed);
+                move(old, &fresh, &tool.lua_display);
             },
             .request => |*request_row| {
                 move(old, &fresh, &request_row.answer_text);
@@ -1940,4 +1988,45 @@ test "timeline: item.updated replaces the spans of the texts it names; a delta d
     try testing.expectEqual(0, timeline.row(0).body_code.len);
     // The span the delta dropped and the span the empty list dropped.
     try testing.expectEqual(2, timeline.dead_spans);
+}
+
+// no reference test: Zig timeline storage of request timeout, mention bytes and lua_display
+test "timeline: stores request timeout, user mention bytes, image count and lua_display cleanly" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+
+    _ = try apply_text(&timeline, arena,
+        \\{"session":"s","seq":1,"type":"item.completed","data":{"id":"u_1",
+        \\"kind":"user_message","status":"completed","data":{"text":"@a.zig hi",
+        \\"images":[{"mime_type":"image/png","base64":"AA=="}],
+        \\"x-ymir/mention-original-bytes":9}}}
+    );
+    const u_row = timeline.row(0);
+    try testing.expectEqual(@as(?u64, 9), u_row.mention_original_bytes);
+    try testing.expectEqual(@as(u32, 1), u_row.image_count);
+
+    _ = try apply_text(&timeline, arena,
+        \\{"session":"s","seq":2,"type":"request.opened","data":{"request":"req_1",
+        \\"session":"s","kind":"confirm","title":"Allow?","x-ymir/timeout_ms":15000}}
+    );
+    try testing.expectEqual(@as(i64, 15_000), timeline.row(1).detail.request.timeout_ms);
+
+    _ = try apply_text(&timeline, arena,
+        \\{"session":"s","seq":3,"type":"item.started","data":{"id":"t_1",
+        \\"kind":"tool_call","status":"running","data":{"tool":"codemode",
+        \\"x-ymir/message":true}}}
+    );
+    try testing.expect(timeline.row(2).detail.tool.is_message);
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.updated","data":{"item":"t_1",
+        \\"x-ymir/lua_display":{"lines":["step 1"]}}}
+    ));
+    try testing.expectEqualStrings("{\"lines\":[\"step 1\"]}", timeline.row(2).lua_display);
+    try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.updated","data":{"item":"t_1",
+        \\"x-ymir/lua_display":{"lines":["step 1"]}}}
+    ));
 }
