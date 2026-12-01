@@ -496,6 +496,32 @@ fn frame_app(app: *App) !void {
     app.set_project("ymir");
 }
 
+// reference: src/gui/app_center.odin:173-203 (draw_ymir_exited: the strip above the composer,
+// a danger dot, "The agent exited" and Restart, i18n.odin:1708, 1734, 1740)
+test "center: an exited agent shows a strip with Restart above the composer" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "The agent exited") == null);
+    app.agent_exited = true;
+    _ = try t.settle(ctx, &app);
+    const strip = try box_of(ctx, "ymir_exited");
+    const composer = try box_of(ctx, "composer");
+    try testing.expect(strip.y + strip.height <= composer.y);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=danger \"The agent exited\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Restart\"") != null);
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    try t.click_tag(ctx, "ymir_restart");
+    _ = try t.settle(ctx, &app);
+    // The click does what a click on the open session in the sidebar does.
+    try testing.expectEqual(app_file.Intent{ .open = 1 }, app.take_intent());
+}
+
 test "app frame: three cards, breadcrumb and toggles" {
     var app: App = undefined;
     try frame_app(&app);
