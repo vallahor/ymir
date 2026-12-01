@@ -52,6 +52,14 @@ pub const Geometry = struct {
     }
 };
 
+/// Logical diameter of the hovered row's round `+` selection marker
+/// (reference: src/gui/app_diff.odin:32, DIFF_PLUS_D).
+const PLUS_DIAMETER: f32 = 14;
+/// Logical arm length and thickness of the `+` cross inside the marker
+/// (reference: src/gui/app_diff_sel.odin:168).
+const PLUS_ARM_LENGTH: f32 = 8;
+const PLUS_ARM_THICKNESS: f32 = 1.5;
+
 const Hit = struct {
     row: u32,
     file: u32,
@@ -64,6 +72,9 @@ pub const Body = struct {
     hits: [VISIBLE_MAX]Hit = undefined,
     count: u16 = 0,
     selection: ?sel.Selection = null,
+    selection_card: ?ymui.metrics.Rect = null,
+    hovered_row: ?u32 = null,
+    hovered_plus: bool = false,
     comment_bytes: [COMMENT_BYTES_MAX]u8 = undefined,
     comment_len: u32 = 0,
     comment_open: bool = false,
@@ -162,6 +173,7 @@ pub const Body = struct {
 
     /// The action stays by the last selected row and does not change the scroll position.
     pub fn draw_selection(body: *Body, ctx: *Context, list: ymui.Id, g: Geometry) Error!bool {
+        body.selection_card = null;
         const selection = body.selection orelse return false;
         if (!selection.lines or ctx.metrics.unit != .pixel) return false;
         var confirm = false;
@@ -208,6 +220,8 @@ pub const Body = struct {
         const below = row_y + pitch + inset;
         const above = @max(0, row_y - card_height - inset);
         const y = if (below + card_height <= height) below else above;
+        const x = width - card_width - inset;
+        body.selection_card = .{ .x = x, .y = y, .width = card_width, .height = card_height };
         const id = try ctx.make_id(@src(), .none);
         var declaration = ymui.element.box_declaration(ctx, .{
             .direction = .column,
@@ -221,10 +235,10 @@ pub const Body = struct {
             .align_x = .end,
         });
         declaration.floating = .{
-            .offset = .{ .x = width - card_width - inset, .y = y },
+            .offset = .{ .x = x, .y = y },
             .attach_to = .parent,
             .clip_to = .attached_parent,
-            .z_index = ctx.layer.z() + 1,
+            .z_index = ctx.layer.z() + 3,
         };
         try ctx.open(id, declaration, .{});
         defer ctx.close();
@@ -260,6 +274,117 @@ pub const Body = struct {
             return false;
         }
         return ymui.button(ctx, @src(), ADD_LABEL, .{ .tag = "diff_comment_add" });
+    }
+
+    /// Draws the round `+` line-selection marker centred on the gutter separator of the hovered
+    /// diff row, and refreshes when hover moves across rows or over the badge
+    /// (reference: src/gui/app_diff_sel.odin:118-174).
+    pub fn draw_hover_plus(body: *Body, ctx: *Context, list: ymui.Id, g: Geometry) Error!void {
+        if (ctx.metrics.unit != .pixel) return;
+        const dragging = if (body.selection) |s| s.dragging else false;
+        var next_row: ?u32 = null;
+        var next_plus = false;
+        var plus_x: f32 = 0;
+        var plus_y: f32 = 0;
+        const scale = ctx.metrics.line / 20;
+        const sz = @round(PLUS_DIAMETER * scale);
+        if (!body.comment_open and !dragging) {
+            if (ctx.target_of(list)) |target| {
+                if (ctx.hovered(target)) {
+                    const lx = ctx.pointer.x - target.box.x;
+                    const ly = ctx.pointer.y - target.box.y;
+                    const over_card = if (body.selection_card) |card|
+                        card.contains(.{ .x = lx, .y = ly })
+                    else
+                        false;
+                    if (!over_card) {
+                        for (body.hits[0..body.count]) |hit| {
+                            if (ly < hit.y or ly >= hit.y + g.pitch) continue;
+                            const gutter = hit.text_x - g.separator - g.text_pad;
+                            const px = @round(gutter + (g.separator - sz) / 2);
+                            const py = @round(hit.y + (g.pitch - sz) / 2);
+                            if (py >= 0) {
+                                next_row = hit.row;
+                                plus_x = px;
+                                plus_y = py;
+                                next_plus = lx >= px and lx < px + sz and ly >= py and ly < py + sz;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (next_row != body.hovered_row or next_plus != body.hovered_plus) {
+            body.hovered_row = next_row;
+            body.hovered_plus = next_plus;
+            ctx.refresh(@src());
+        }
+        if (next_row == null) return;
+        const z = ctx.layer.z() + 1;
+        const circle_id = try ctx.make_id(@src(), .none);
+        var circle = ymui.element.box_declaration(ctx, .{
+            .width = .{ .fixed = sz },
+            .height = .{ .fixed = sz },
+            .border = .thin,
+            .border_color = .border_focus,
+            .radius = .pill,
+            .fill = .border,
+            .tag = "diff_line_plus",
+        });
+        circle.floating = .{
+            .offset = .{ .x = plus_x, .y = plus_y },
+            .attach_to = .parent,
+            .clip_to = .attached_parent,
+            .pointer_capture_mode = .passthrough,
+            .z_index = z,
+        };
+        const tag = try ctx.add_tag(circle_id, "diff_line_plus");
+        try ctx.open(circle_id, circle, .{
+            .color = .border,
+            .border_color = .border_focus,
+            .border = .thin,
+            .radius = .pill,
+            .tag = tag,
+        });
+        ctx.close();
+        const t = @max(@round(PLUS_ARM_THICKNESS * scale), 1);
+        const l = @round(PLUS_ARM_LENGTH * scale);
+        const cross_color: Color = if (next_plus) .strong else .text;
+        const x0 = plus_x + @round((sz - l) / 2);
+        const y0 = plus_y + @round((sz - l) / 2);
+        const m0 = plus_x + @round((sz - t) / 2);
+        const n0 = plus_y + @round((sz - t) / 2);
+        try draw_plus_bar(ctx, @src(), 0, x0, n0, l, t, cross_color, z + 1);
+        try draw_plus_bar(ctx, @src(), 1, m0, y0, t, l, cross_color, z + 1);
+    }
+
+    fn draw_plus_bar(
+        ctx: *Context,
+        src: std.lang.SourceLocation,
+        key: u32,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        fill: Color,
+        z_index: i16,
+    ) Error!void {
+        const id = try ctx.make_id(src, .{ .number = key });
+        var decl = ymui.element.box_declaration(ctx, .{
+            .width = .{ .fixed = width },
+            .height = .{ .fixed = height },
+            .fill = fill,
+        });
+        decl.floating = .{
+            .offset = .{ .x = x, .y = y },
+            .attach_to = .parent,
+            .clip_to = .attached_parent,
+            .pointer_capture_mode = .passthrough,
+            .z_index = z_index,
+        };
+        try ctx.open(id, decl, .{ .color = fill });
+        ctx.close();
     }
 
     pub fn draw_line(
@@ -321,7 +446,8 @@ pub const Body = struct {
         // the number and the code keep their x.
         const pixel_bar = @min(g.bar, 2 * ctx.metrics.line / 20);
         const solid = if (ctx.metrics.unit == .pixel) pixel_bar else g.bar;
-        try stripe(ctx, @src(), solid, g.pitch, bar, null);
+        const theme_ink = if (marked) null else diff_ink(theme, row.kind);
+        try stripe(ctx, @src(), solid, g.pitch, bar, theme_ink);
         try stripe(ctx, @src(), g.bar - solid, g.pitch, .none, null);
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .{ .fixed = gutter - g.bar - g.number_pad },
@@ -335,7 +461,10 @@ pub const Body = struct {
             _ = try ymui.label(ctx, @src(), n, .{
                 .role = .mono,
                 .color = ink,
-                .ink_override = if (context_number) ctx.options.theme.diff_line_number else null,
+                .ink_override = if (context_number)
+                    theme.diff_line_number
+                else
+                    diff_ink(theme, row.kind),
                 .wrap = .none,
             });
         }
@@ -371,6 +500,15 @@ pub const Body = struct {
         }
     }
 };
+
+/// The theme's own ink of an added or removed row: its bar and its line number.
+fn diff_ink(theme: *const ymui.command.Theme, kind: patch.RowKind) ?Rgba {
+    return switch (kind) {
+        .added => theme.diff_add_ink,
+        .removed => theme.diff_remove_ink,
+        .context, .note, .gap => null,
+    };
+}
 
 fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
     var tag_buffer: [24]u8 = undefined;

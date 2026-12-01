@@ -669,12 +669,25 @@ pub const Queue = struct {
         return action;
     }
 
+    pub fn pixel_view_height(q: *const Queue, ctx: *const ymui.Context, editing: Key) f32 {
+        if (q.count == 0) return 0;
+        const line_h = ctx.metrics.line;
+        const scale = line_h / 20;
+        const col_h = @max(0, ctx.metrics.size.height - 9 * line_h);
+        const cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
+        const shown_n = q.shown_for(editing);
+        const content_h = q.pixel_content_height(shown_n, line_h, scale);
+        return if (content_h > cap) cap else content_h;
+    }
+
     fn pixel_row_height(q: *const Queue, i: usize, line_h: f32, scale: f32) f32 {
         const n = q.ranges[i].len;
         const long = n > QUEUE_BUBBLE_LINES;
         const fold_h: f32 = if (long) line_h else 0;
-        const vis: u32 = if (long and q.folded[i]) QUEUE_BUBBLE_LINES else @max(n, 1);
-        const body_h = @as(f32, @floatFromInt(vis)) * line_h;
+        const folded = long and q.folded[i];
+        const vis: u32 = if (folded) QUEUE_BUBBLE_LINES else @max(n, 1);
+        const bubble_pad: f32 = if (folded) 0 else 20 * scale;
+        const body_h = @as(f32, @floatFromInt(vis)) * line_h + bubble_pad;
         const actions_h = 24 * scale + 12 * scale;
         return fold_h + body_h + actions_h;
     }
@@ -781,6 +794,7 @@ pub const Queue = struct {
                     .width = .grow,
                     .fill = .surface,
                 });
+                try ymui.spacer(ctx, @src(), .none);
                 if (fold_seen) {
                     const label = if (folded) "Show more" else "Show less";
                     if (try control(ctx, @src(), label, "queue_expand")) {
@@ -858,16 +872,35 @@ pub const Queue = struct {
                 y_pos += inner_view;
             } else {
                 const count = @max(range.len, 1);
+                const bubble_h = @as(f32, @floatFromInt(count)) * line_h + 16 * scale;
+                // Right-aligned bubble matching Odin `queue_bubble_text` (app_queue.odin:466-492).
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = @backingInt(key) + 3 * ROWS_MAX },
+                    .width = .grow,
+                    .height = .{ .fixed = bubble_h },
+                    .align_x = .end,
+                });
+                _ = try ymui.column_begin(ctx, @src(), .{
+                    .key = .{ .number = @backingInt(key) + 4 * ROWS_MAX },
+                    .width = .fit,
+                    .height = .{ .fixed = bubble_h },
+                    .fill = .surface,
+                    .border = .thin,
+                    .border_color = if (key != .none and key == editing) .accent else .border,
+                    .radius = .card,
+                    .padding_x = .md,
+                    .padding_y = .sm,
+                    .clip_x = true,
+                });
                 for (0..range.len) |j| {
-                    const line_y = y_pos + @as(f32, @floatFromInt(j)) * line_h;
+                    const line_y = y_pos + 8 * scale + @as(f32, @floatFromInt(j)) * line_h;
                     const line_vis = !scrolls or
                         (line_y + line_h > q.box_scroll + 0.5 and
                             line_y < q.box_scroll + view_h - 0.5);
                     _ = try ymui.row_begin(ctx, @src(), .{
                         .key = .{ .number = range.at + j },
                         .height = .{ .fixed = line_h },
-                        .width = .grow,
-                        .fill = .surface,
+                        .width = .fit,
                     });
                     if (line_vis) {
                         const piece = q.pieces.items[range.at + j];
@@ -883,12 +916,19 @@ pub const Queue = struct {
                     _ = try ymui.row_begin(ctx, @src(), .{
                         .key = .{ .number = @backingInt(key) },
                         .height = .{ .fixed = line_h },
-                        .width = .grow,
-                        .fill = .surface,
+                        .width = .fit,
                     });
                     ymui.row_end(ctx);
                 }
-                y_pos += @as(f32, @floatFromInt(count)) * line_h;
+                ymui.column_end(ctx);
+                ymui.row_end(ctx);
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = @backingInt(key) + 5 * ROWS_MAX },
+                    .height = .{ .fixed = 4 * scale },
+                    .width = .grow,
+                });
+                ymui.row_end(ctx);
+                y_pos += bubble_h + 4 * scale;
             }
             const act_h = 24 * scale + 12 * scale;
             const act_vis = !scrolls or
@@ -923,6 +963,7 @@ pub const Queue = struct {
                 .width = .grow,
                 .fill = .surface,
             });
+            try ymui.spacer(ctx, @src(), .none);
             if (grp_vis) {
                 if (try control(ctx, @src(), title, "queue_group")) {
                     q.all = shown_n < q.count;
@@ -960,14 +1001,12 @@ pub const Queue = struct {
             .height = .{ .fixed = 24 * scale },
             .width = .grow,
             .gap = .sm,
+            .align_y = .center,
             .fill = .surface,
             .clip_x = true,
         });
+        try ymui.spacer(ctx, @src(), .none);
         const steer = q.modes[i] == .steer;
-        _ = try ymui.label(ctx, @src(), if (steer) "Steer" else "Queued", .{
-            .role = .small,
-            .color = .accent,
-        });
         const image_count = q.image_counts[i];
         if (image_count != 0) {
             var label_buffer: [16]u8 = undefined;
@@ -977,31 +1016,34 @@ pub const Queue = struct {
             _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .accent });
         }
         const edited = key != .none and key == editing;
-        if (edited) _ = try ymui.label(ctx, @src(), "Editing in the composer", .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-        if (!edited and try control(ctx, @src(), "Remove", "queue_remove"))
-            action = .{ .source = .local, .key = key, .kind = .remove };
         if (edited) {
+            _ = try ymui.label(ctx, @src(), "Editing in the composer", .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
             if (try control(ctx, @src(), "Cancel", "queue_cancel_edit"))
                 action = .{ .source = .local, .key = key, .kind = .cancel_edit };
         } else if (steer) {
-            const tip = "Edit: takes it back from the agent; saving steers it again";
-            if (try icon_control(ctx, @src(), .pencil, tip, "steer_edit"))
-                action = .{ .source = .local, .key = key, .kind = .edit };
             const back_tip = "Takes it back from the agent: " ++
                 "it waits in the queue for the run to end";
             if (try draw_control(ctx, @src(), .none, "Back to queue", .{
                 .tag = "steer_back",
                 .tip = back_tip,
             })) action = .{ .source = .local, .key = key, .kind = .back };
+            const tip = "Edit: takes it back from the agent; saving steers it again";
+            if (try icon_control(ctx, @src(), .pencil, tip, "steer_edit"))
+                action = .{ .source = .local, .key = key, .kind = .edit };
+            _ = try ymui.label(ctx, @src(), "Steer", .{ .role = .small, .color = .accent });
         } else {
+            if (try draw_control(ctx, @src(), .none, "Send now", .{
+                .tag = "queue_send",
+                .tip = "Send now",
+            })) action = .{ .source = .local, .key = key, .kind = .send };
             if (try icon_control(ctx, @src(), .pencil, "Edit", "queue_edit"))
                 action = .{ .source = .local, .key = key, .kind = .edit };
-            if (try control(ctx, @src(), "Send now", "queue_send"))
-                action = .{ .source = .local, .key = key, .kind = .send };
+            if (try icon_control(ctx, @src(), .close, "Remove", "queue_remove"))
+                action = .{ .source = .local, .key = key, .kind = .remove };
         }
         ymui.row_end(ctx);
         _ = try ymui.row_begin(ctx, @src(), .{

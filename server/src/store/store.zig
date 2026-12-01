@@ -153,16 +153,16 @@ test "store: a newer and an older file are refused with their text and stay unch
     const cases = [_]struct { name: []const u8, version: u32, err: OpenError, text: []const u8 }{
         .{
             .name = "newer.db",
-            .version = 5,
+            .version = 4,
             .err = error.VersionNewer,
-            .text = "schema version 5 is newer than this ymir knows (4); a newer ymir wrote it. " ++
+            .text = "schema version 4 is newer than this ymir knows (3); a newer ymir wrote it. " ++
                 "Update ymir; the file was not changed.",
         },
         .{
             .name = "older.db",
-            .version = 3,
+            .version = 2,
             .err = error.VersionOlder,
-            .text = "schema version 3 is older than this ymir knows (4); the file was not changed.",
+            .text = "schema version 2 is older than this ymir knows (3); the file was not changed.",
         },
     };
     for (cases) |case| {
@@ -175,7 +175,7 @@ test "store: a newer and an older file are refused with their text and stay unch
         }
         const before = try file_digest(file_path);
         var refusal: Refusal = .{};
-        try testing.expectError(case.err, open(.session, file_path, .read_write, &refusal));
+        try testing.expectError(case.err, open(.planner, file_path, .read_write, &refusal));
         var buffer: [512]u8 = undefined;
         const text = refusal.message(&buffer, case.err, file_path);
         try testing.expect(std.mem.startsWith(u8, text, file_path));
@@ -184,31 +184,67 @@ test "store: a newer and an older file are refused with their text and stay unch
     }
 }
 
-// no reference test: git grep -n 'schema version' a0301b53d -- src/worker_host
-// Pre-v6 files still need a migration outside the shared-project path.
-test "project sharing: project version 5 is refused without changes" {
+// reference: src/project_db/migrate_fixture_test.odin:35
+test "store: pre-v6 project.db and pre-v4 session.db migrate forward and preserve rows" {
     var dir: TestDir = .init();
     defer dir.deinit();
-    const path = dir.path("project.db");
     {
-        var db = try Db.open(path, .read_write_create);
+        const path = dir.path("project-v3.db");
+        {
+            var db = try Db.open(path, .read_write_create);
+            defer db.close();
+            try db.exec(
+                \\CREATE TABLE session (id TEXT PRIMARY KEY, kind TEXT NOT NULL, created INTEGER NOT NULL);
+                \\INSERT INTO session VALUES ('s_old', 'user', 1);
+                \\CREATE TABLE mail (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+                \\ sender TEXT NOT NULL, recipient TEXT NOT NULL, text TEXT NOT NULL);
+                \\INSERT INTO mail (at, sender, recipient, text) VALUES (1, 'a', 'b', 'hello');
+                \\PRAGMA user_version = 3;
+            );
+        }
+        var refusal: Refusal = .{};
+        var db = try open(.project, path, .read_write, &refusal);
         defer db.close();
-        try db.exec("CREATE TABLE mail (id INTEGER PRIMARY KEY); PRAGMA user_version = 5");
+        try testing.expectEqual(6, try db.user_version());
+        var row = try db.prepare("SELECT text, delivered, failed, kind IS NULL FROM mail WHERE id = 1");
+        defer row.finalize();
+        try testing.expect(try row.step());
+        try testing.expectEqualStrings("hello", row.column_text(0));
+        try testing.expectEqual(0, row.column_int(1));
+        try testing.expectEqualStrings("", row.column_text(2));
+        try testing.expectEqual(1, row.column_int(3));
+        var tc = try db.prepare("SELECT count(*) FROM task_context_task");
+        defer tc.finalize();
+        try testing.expect(try tc.step());
     }
-    const before = try file_digest(path);
-    var refusal: Refusal = .{};
-    if (open(.project, path, .read_write, &refusal)) |result| {
-        var opened = result;
-        opened.close();
-        return error.TestUnexpectedResult;
-    } else |err| {
-        try testing.expectEqual(error.VersionOlder, err);
+    {
+        const path = dir.path("session-v1.db");
+        {
+            var db = try Db.open(path, .read_write_create);
+            defer db.close();
+            try db.exec(
+                \\CREATE TABLE meta (k INTEGER PRIMARY KEY, id TEXT NOT NULL);
+                \\INSERT INTO meta VALUES (0, 's_old');
+                \\CREATE TABLE vault (id INTEGER PRIMARY KEY);
+                \\PRAGMA user_version = 1;
+            );
+        }
+        var refusal: Refusal = .{};
+        var db = try open(.session, path, .read_write, &refusal);
+        defer db.close();
+        try testing.expectEqual(4, try db.user_version());
+        var meta = try db.prepare("SELECT id FROM meta WHERE k = 0");
+        defer meta.finalize();
+        try testing.expect(try meta.step());
+        try testing.expectEqualStrings("s_old", meta.column_text(0));
+        var pe = try db.prepare("SELECT count(*) FROM policy_event");
+        defer pe.finalize();
+        try testing.expect(try pe.step());
+        var vault = try db.prepare("SELECT count(*) FROM sqlite_schema WHERE name = 'vault'");
+        defer vault.finalize();
+        try testing.expect(try vault.step());
+        try testing.expectEqual(0, vault.column_int(0));
     }
-    var buffer: [512]u8 = undefined;
-    const text = refusal.message(&buffer, error.VersionOlder, path);
-    try testing.expectEqualStrings(": schema version 5 is older than this ymir knows (6); " ++
-        "the file was not changed.", text[path.len..]);
-    try testing.expectEqualSlices(u8, &before, &(try file_digest(path)));
 }
 
 // no reference test: git grep -n PROJECT_MIGRATIONS a0301b53d -- src/project_db/schema.odin

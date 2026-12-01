@@ -78,8 +78,8 @@ test "themes: Targino has the values of its source table" {
         .{ .danger, "#d98592" }, // danger
         .{ .success, "#82af5f" }, // add
         .{ .warning, "#af7c55" }, // warn
-        .{ .diff_add, "#141a15" }, // add_bg
-        .{ .diff_remove, "#1c1519" }, // del_bg
+        .{ .diff_add, "#14221d" }, // editor.diff_hunk.added.background over the editor
+        .{ .diff_remove, "#2e151b" }, // editor.diff_hunk.deleted.background over the editor
     };
     for (ui_rows) |row| {
         errdefer std.debug.print("{t}\n", .{row[0]});
@@ -116,6 +116,21 @@ test "themes: Targino has the values of its source table" {
     try testing.expectEqual(comment, targino.code.get(.comment));
     const keyword_control: Rgba = .{ .r = 0x79, .g = 0x49, .b = 0x66, .a = 0xff };
     try testing.expectEqual(keyword_control, targino.code.get(.keyword_control));
+}
+
+// no reference test: user 12-01, the diff colors of the owner's Zed theme (targino.json:
+// editor.diff_hunk.added.background #1a563f40, deleted.background #9d264033 over
+// editor.background #121112; version_control.added #1a563f, version_control.deleted #9d2640)
+test "themes: Targino diff lines take the hunk colors of its Zed theme" {
+    const targino = themes.theme(.targino);
+    try testing.expectEqual(try parse_hex("#14221d"), targino.colors.get(.diff_add));
+    try testing.expectEqual(try parse_hex("#2e151b"), targino.colors.get(.diff_remove));
+    try testing.expectEqual(try parse_hex("#1a563f"), targino.diff_add_ink.?);
+    try testing.expectEqual(try parse_hex("#9d2640"), targino.diff_remove_ink.?);
+    // The other presets keep the mixed fill and the success and danger inks.
+    const mocha = themes.theme(.catppuccin_mocha);
+    try testing.expectEqual(null, mocha.diff_add_ink);
+    try testing.expectEqual(null, mocha.diff_remove_ink);
 }
 
 test "themes: only Targino overrides the success notice border" {

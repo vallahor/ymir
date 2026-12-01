@@ -106,6 +106,15 @@ pub fn open_folder(
     return true;
 }
 
+/// A session of another sidebar group moved the app to that group's folder: the next
+/// session and the next reconnect use it.
+fn follow_folder(connection: *HostConnection, app: *const App) void {
+    const root = app.project_root();
+    if (root.len == 0 or std.mem.eql(u8, root, connection.folder)) return;
+    connection.folder = root;
+    connection.project = .{ .root = root };
+}
+
 /// Only the frame thread changes App. Discard offline intents, never replay them as commands.
 pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u64) void {
     const action = app.host_status.action;
@@ -127,6 +136,7 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
         .none => if (online(app)) {
             link.perform(app, &connection.client, arena, connection.project) catch
                 connection.lost(app, now);
+            connection.follow_folder(app);
         } else {
             _ = app.take_intent();
             app.side.pending = null;

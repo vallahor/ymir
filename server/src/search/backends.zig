@@ -44,6 +44,8 @@ rescans: u32 = 0,
 covers: [COVERS_MAX]Cover = @splat(.{}),
 /// The entry the next new folder takes when none is free.
 cover_next: u8 = 0,
+/// The kept verdict of fff's coverage of the `@` file finder on `root`.
+finder_cover: FinderCover = .{},
 
 // The reference uses this word for the builtin setting and the reported backend.
 pub const ENV_WALK = "odin";
@@ -68,8 +70,11 @@ pub const Order = enum(u8) {
 pub const Query = union(enum) {
     /// The files that may hold a line that matches.
     grep: Grep,
-    /// Every file.
+    /// Every visible file (grep and find tools).
     list,
+    /// Every file for the `@` file finder, including hidden files and dot-folders
+    /// (except `.git`, `.ymir/local`, and `.env` floor).
+    finder,
 
     pub const Grep = struct { pattern: []const u8, literal: bool, ignore_case: bool };
 };
@@ -138,6 +143,13 @@ const Cover = struct {
     /// `rescans` when the check started.
     rescans: u32 = 0,
     /// On the awake clock: the verdict is stale after it.
+    expires: Io.Clock.Timestamp = undefined,
+    covered: bool = false,
+};
+
+const FinderCover = struct {
+    valid: bool = false,
+    rescans: u32 = 0,
     expires: Io.Clock.Timestamp = undefined,
     covered: bool = false,
 };
@@ -345,6 +357,35 @@ pub fn cover_put(searcher: *Searcher, start: []const u8, rescans: u32, covered: 
     cover.covered = covered;
 }
 
+/// The kept verdict of fff's coverage of the `@` file finder on `root`, while no rescan came
+/// and COVER_MS_MAX did not pass; else the rescan count for the new check.
+pub fn finder_cover_get(searcher: *Searcher) Error!CoverLookup {
+    try searcher.mutex.lock(searcher.io);
+    defer searcher.mutex.unlock(searcher.io);
+    const cover = searcher.finder_cover;
+    if (cover.valid and cover.rescans == searcher.rescans and
+        cover.expires.durationFromNow(searcher.io).raw.nanoseconds > 0)
+    {
+        return .{ .kept = cover.covered };
+    }
+    return .{ .check = searcher.rescans };
+}
+
+/// Keeps the verdict of a finder coverage check that started at rescan count `rescans`.
+pub fn finder_cover_put(searcher: *Searcher, rescans: u32, covered: bool) Error!void {
+    try searcher.mutex.lock(searcher.io);
+    defer searcher.mutex.unlock(searcher.io);
+    searcher.finder_cover = .{
+        .valid = true,
+        .rescans = rescans,
+        .expires = .fromNow(searcher.io, .{
+            .raw = .fromMilliseconds(COVER_MS_MAX),
+            .clock = .awake,
+        }),
+        .covered = covered,
+    };
+}
+
 /// fff's indexed files under `start`, relative to it with `/` separators; null: fff is
 /// absent or fails, `start` is outside the root, or it holds more than `files_max`.
 pub fn fff_indexed(
@@ -394,7 +435,7 @@ pub fn by_fff(
     if (!fff_scope(scope)) return null;
     switch (query) {
         .grep => |grep| if (grep.ignore_case or !fff_word(grep.pattern, grep.literal)) return null,
-        .list => {},
+        .list, .finder => {},
     }
     const open = try searcher.fff_open(arena, stop) orelse return null;
     const api = &open.library.api;
@@ -435,7 +476,7 @@ pub fn by_fff(
                 paths.appendAssumeCapacity(hit.path[prefix.len..]);
             }
         },
-        .list => {
+        .list, .finder => {
             const pattern = try std.mem.concat(arena, u8, &.{ prefix, "**" });
             const result = blk: {
                 try searcher.mutex.lock(searcher.io);
@@ -860,16 +901,29 @@ fn by_rg(
     for (ignore_files[0..ignore_count]) |file| argv.appendSliceAssumeCapacity(
         &.{ "--ignore-file", file },
     );
-    // The walk's files: hidden files, but no hidden folder.
-    argv.appendSliceAssumeCapacity(&.{ "--hidden", "--glob=!.*/" });
     switch (query) {
         .grep => |grep| {
+            // The walk's files: hidden files, but no hidden folder.
+            argv.appendSliceAssumeCapacity(&.{ "--hidden", "--glob=!.*/" });
             argv.appendAssumeCapacity("--files-with-matches");
             if (grep.literal) argv.appendAssumeCapacity("--fixed-strings");
             if (grep.ignore_case) argv.appendAssumeCapacity("--ignore-case");
             argv.appendSliceAssumeCapacity(&.{ "--regexp", grep.pattern });
         },
-        .list => argv.appendAssumeCapacity("--files"),
+        .list => {
+            argv.appendSliceAssumeCapacity(&.{ "--hidden", "--glob=!.*/" });
+            argv.appendAssumeCapacity("--files");
+        },
+        .finder => {
+            // The file finder includes hidden files and dot-folders (e.g. `.config`, `.zshrc`),
+            // excluding `.git` and `.ymir/local`.
+            argv.appendSliceAssumeCapacity(&.{
+                "--hidden",
+                "--glob=!.git/",
+                "--glob=!**/.ymir/local/",
+                "--files",
+            });
+        },
     }
     argv.appendSliceAssumeCapacity(&ENV_FLOOR);
     argv.appendSliceAssumeCapacity(&.{ "--", path });

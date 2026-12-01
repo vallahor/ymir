@@ -172,9 +172,9 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
         .path = "line.txt",
         .against = "HEAD",
     };
-    try testing.expectError(error.Remote, client.call(arena, .@"vcs/diff", params));
-    try testing.expectEqual(wire.ErrorKind.forbidden, client.last_error.kind.?);
-    // The same live session: /ymir-trust records the tree, and the session reads its diff.
+    // Read-only Git diff works even before trust (safe config overrides prevent repo helpers).
+    const clean_untrusted = try client.call(arena, .@"vcs/diff", params);
+    try testing.expectEqualStrings("", clean_untrusted.diff);
     _ = try client.call(arena, .@"turn/start", .{
         .session = session,
         .input = .{ .text = "/ymir-trust" },

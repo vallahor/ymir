@@ -764,6 +764,34 @@ test "runner: a stale turn ends as interrupted when the runner opens" {
     try testing.expect(!(try session.last_turn_running(path)));
 }
 
+// no reference test: git grep -n 'request.resolved' a0301b53d finds no runner reopen test
+// (a0301b53d had an in-process GUI without separate runner restarts).
+test "runner: a stale open request resolves as cancelled when the runner opens" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    {
+        var runner = try fixture.open();
+        defer runner.close();
+        try runner.writer.db.exec(
+            "INSERT INTO event (seq, type, turn, item, author, at, data) VALUES " ++
+                "(1, 'request.opened', '', 'i_req_1', '', 1767323100000, " ++
+                "'{\"seq\":1,\"type\":\"request.opened\",\"session\":\"s_1\"," ++
+                "\"item\":\"i_req_1\",\"data\":{\"request\":\"rq_orphan\"," ++
+                "\"session\":\"s_1\",\"item\":\"i_req_1\",\"kind\":\"select\"," ++
+                "\"title\":\"Allow access to a hidden path?\"," ++
+                "\"options\":[\"Allow for this session\",\"Deny\"]}}')",
+        );
+    }
+    fixture.out.clearRetainingCapacity();
+    var runner = try fixture.open();
+    defer runner.close();
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"request.resolved\""));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"request\":\"rq_orphan\""));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"cancelled\":true"));
+}
+
 test "runner: the queue lists image attachments in the event and reply" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -8694,6 +8722,41 @@ test "runner: fs/read enforces read policy and serves bounded line_range excerpt
     );
     defer testing.allocator.free(bad2);
     try testing.expectEqual(@as(usize, 1), count(bad2, "\"kind\":\"invalid_params\""));
+}
+
+// no reference test: git grep -n 'fs/read' a0301b53d -- 'src/*test*.odin' (the reference
+// viewer colours a file in the GUI, src/gui/app_files.odin:635; over the wire the code spans
+// come with fs/read, gap G03 of docs/gui-parity.md:393)
+test "runner: fs/read gives the tree-sitter code spans of a text file with a grammar" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.lua", .data = "local n = 9\n" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "local n\n" });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.highlighter = &highlighter;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const Reply = struct { result: protocol.FsReadResult };
+
+    const lua = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fs/read\"," ++
+        "\"params\":{\"session\":\"s_1\",\"path\":\"a.lua\"}}");
+    defer testing.allocator.free(lua);
+    const colored = try codec.decode(Reply, arena, lua, null);
+    try testing.expectEqualStrings("local n = 9\n", colored.result.text.?);
+    try testing.expect(colored.result.spans.len > 0);
+    const keyword: u32 = @backingInt(protocol.HighlightRole.keyword);
+    try testing.expectEqual(protocol.HighlightSpan{ 0, 5, keyword }, colored.result.spans[0]);
+
+    // No grammar: no spans, and the field stays out of the reply.
+    const text = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"fs/read\"," ++
+        "\"params\":{\"session\":\"s_1\",\"path\":\"notes.txt\"}}");
+    defer testing.allocator.free(text);
+    try testing.expectEqual(@as(usize, 0), count(text, "\"spans\""));
 }
 
 // no reference test: git grep -n 'vcs/diff' a0301b53d -- 'src/*test*.odin' 'src/**/*test*.odin' (vcs/diff metadata and worker selector are Zig wire extensions)

@@ -176,10 +176,27 @@ pub const Name = struct {
     }
 };
 
+/// A project's folder, kept whole so it matches the app's root.
+pub const Root = struct {
+    bytes: [std.fs.max_path_bytes]u8 = undefined,
+    len: u16 = 0,
+
+    /// Keeps the start of `text` that fits, at a codepoint's end.
+    pub fn set(root: *Root, text: []const u8) void {
+        const clipped = markdown.clip_utf8(text, root.bytes.len);
+        @memcpy(root.bytes[0..clipped.len], clipped);
+        root.len = @intCast(clipped.len);
+    }
+
+    pub fn get(root: *const Root) []const u8 {
+        return root.bytes[0..root.len];
+    }
+};
+
 pub const Project = struct {
     name: Name = .{},
     branch: Name = .{},
-    cwd: Name = .{},
+    cwd: Root = .{},
     pinned: bool = false,
     /// True when the folder has no `.git` and belongs in the No Project section.
     loose: bool = false,
@@ -380,6 +397,8 @@ pub const Side = struct {
     wheel_remainder: f32 = 0,
     next_bytes: [CURSOR_BYTES_MAX]u8 = undefined,
     next_len: u16 = 0,
+    /// The project group whose next page `next_bytes` asks for.
+    next_group: u8 = 0,
     background: workers.Background = .{},
     folded_workers: [app_file.SESSIONS_MAX]bool = @splat(false),
     /// Stable session-ID worker collapse table (toggle_collapsed, src/gui/app_sidebar.odin:252).
@@ -494,6 +513,47 @@ fn project_name(app: *const App, project: u8) []const u8 {
     const name = app.side.projects[project].name.get();
     if (project == 0 and name.len == 0) return app.project_name();
     return name;
+}
+
+/// The group of the app's open folder: the project with the app's root as its folder; 0 when
+/// none has it.
+pub fn current_project(app: *const App) u8 {
+    const root = app.project_root();
+    for (0..app.side.project_count) |pi| {
+        const p: u8 = @intCast(pi);
+        if (std.mem.eql(u8, app.side.projects[p].cwd.get(), root)) return p;
+    }
+    return 0;
+}
+
+/// The group of folder `root`, added after the others when none has it. Group 0 is the app's
+/// first folder: it takes that folder's root and name before another group joins, and it is
+/// the new folder's group while it has neither a root nor a session
+/// (src/state/state.odin:950-954: an opened folder joins the sidebar; a listed one stays).
+pub fn add_project_group(app: *App, root: []const u8) error{TooManyProjects}!u8 {
+    const side = &app.side;
+    const first = &side.projects[0];
+    if (first.cwd.len == 0) {
+        if (app.project_root().len > 0) {
+            first.cwd.set(app.project_root());
+            if (first.name.len == 0) first.name.set(app.project_name());
+        } else if (project_session_count(app, 0) == 0) {
+            first.cwd.set(root);
+            first.name.set(std.fs.path.basename(root));
+            return 0;
+        }
+    }
+    for (0..side.project_count) |pi| {
+        const p: u8 = @intCast(pi);
+        if (std.mem.eql(u8, side.projects[p].cwd.get(), root)) return p;
+    }
+    if (side.project_count == PROJECTS_MAX) return error.TooManyProjects;
+    const added = side.project_count;
+    side.projects[added] = .{};
+    side.projects[added].cwd.set(root);
+    side.projects[added].name.set(std.fs.path.basename(root));
+    side.project_count += 1;
+    return added;
 }
 
 /// Stable project key for persistent fold/order state.
@@ -1220,8 +1280,11 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
     while (fold_it.next()) |kv| {
         try merged.folded.put(arena, kv.key_ptr.*, kv.value_ptr.*);
     }
+    // The saved order first (an opened folder goes on top), then the groups it does not list.
+    for (app.ui_state.projects.items) |key| try merged.projects.append(arena, key);
     for (0..side.project_count) |pi| {
         const p: u8 = @intCast(pi);
+        if (state_file.is_pinned(merged.projects.items, proj_keys[p])) continue;
         try merged.projects.append(arena, proj_keys[p]);
     }
 
@@ -1279,7 +1342,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
             const s_idx = idxs[slot];
             add_session(app, s_idx, false, card, &jump_n);
         }
-        const next = project == 0 and !prow.folded and !side.active_only and
+        const next = project == side.next_group and !prow.folded and !side.active_only and
             side.next_cursor() != null and app.session_count() < app_file.SESSIONS_MAX;
         if (prow.more > 0 or next or (!prow.folded and st.shown > 0)) {
             side.add(.{
@@ -2227,8 +2290,19 @@ fn draw_session(
     });
     const left = sizes.row_left + if (card) sizes.card_indent else 0;
     try space(ctx, @src(), left);
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .row_gap, .align_y = .center });
     const status = row_status(app, index);
+    var reason_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const reason = row_reason(app, index, status, &reason_buf);
+    const pixel_reason = ctx.metrics.unit == .pixel and !renaming and reason.len > 0;
+    if (pixel_reason) {
+        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow });
+    }
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = if (pixel_reason) .{ .fixed = sizes.row } else .fit,
+        .gap = .row_gap,
+        .align_y = .center,
+    });
     const mark = status_icon(status);
     var icon_color = mark.color;
     if (status == .idle and hit.hovered) icon_color = .muted;
@@ -2270,14 +2344,12 @@ fn draw_session(
     }
     var resolved_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const title_or_id = row_title(app, index, &resolved_buf);
-    var reason_buf: [TEXT_BYTES_MAX]u8 = undefined;
-    const reason = row_reason(app, index, status, &reason_buf);
     var title_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     const shown = fit_text(ctx, .medium, title_or_id, room, &title_buffer);
 
     if (renaming) {
         try side_rename_field(app, ctx, session_id);
-    } else if (reason.len > 0) {
+    } else if (reason.len > 0 and !pixel_reason) {
         _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         const strong = cursor or selected or status == .unread or hit.hovered;
         _ = try ymui.label(ctx, @src(), shown, .{
@@ -2352,6 +2424,27 @@ fn draw_session(
     }
     ymui.box_end(ctx);
     ymui.row_end(ctx);
+    if (pixel_reason) {
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .{ .fixed = sizes.reason },
+            .gap = .none,
+            .align_y = .start,
+            .clip_x = true,
+        });
+        try space(ctx, @src(), sizes.icon_tile + gap);
+        var reason_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
+        const first_nl = std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len;
+        const reason_room = @max(0, frame.width - inset - left - sizes.icon_tile - gap - sizes.row_right);
+        const shown_reason = fit_text(ctx, .small, reason[0..first_nl], reason_room, &reason_fit_buf);
+        _ = try ymui.label(ctx, @src(), shown_reason, .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+        ymui.row_end(ctx);
+        ymui.column_end(ctx);
+    }
     try space(ctx, @src(), sizes.row_right);
     if (hit.hovered and !renaming) {
         const cut = !std.mem.eql(u8, shown, title_or_id);

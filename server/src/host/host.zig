@@ -28,6 +28,7 @@ pub const methods = @import("../wire/methods.zig");
 const errors = @import("../wire/errors.zig");
 const protocol = @import("../wire/protocol.zig");
 pub const session_module = @import("../session/session.zig");
+pub const highlight_module = @import("../syntax/highlight.zig");
 const project = @import("../platform/project.zig");
 const WriterLock = @import("../session/lock.zig").WriterLock;
 const file_holder = @import("../session/lock.zig").file_holder;
@@ -350,6 +351,8 @@ pub const Host = struct {
     out: std.Io.Writer.Allocating,
     /// Unescaped strings of the message being handled; reset per message.
     arena: std.heap.ArenaAllocator,
+    /// Shared built-in highlighter for snapshot items missing `x-ymir/highlight`.
+    highlighter: ?*highlight_module.Highlighter = null,
     stopping: bool = false,
     failed: bool = false,
 
@@ -428,6 +431,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     var listener_open = !transport.is_windows;
     defer if (!transport.is_windows and listener_open) fd_module.close(listener);
 
+    var highlighter: highlight_module.Highlighter = .init(gpa, io, null);
+    defer highlighter.deinit();
     var loop = Loop.init(gpa, io, config.clock, .{}) catch return fail(
         config.error_out,
         "no event loop",
@@ -455,6 +460,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         .listener = if (transport.is_windows) null else listener,
         .out = .init(gpa),
         .arena = .init(gpa),
+        .highlighter = &highlighter,
         .wire = wire_id(),
         .started_ms = config.clock.wall_ms(),
     };

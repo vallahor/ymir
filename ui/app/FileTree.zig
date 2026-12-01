@@ -2,7 +2,8 @@
 const Tree = @This();
 const std = @import("std");
 
-pub const FILES_MAX: u32 = 12;
+/// The paths of one full `x-ymir/files/find` reply (FIND_LIMIT_MAX of the server's runner).
+pub const FILES_MAX: u32 = 500;
 pub const DEPTH_MAX = 16;
 pub const NODES_MAX = FILES_MAX * (DEPTH_MAX + 1);
 pub const File = enum(u32) { _ };

@@ -8,6 +8,7 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const link = @import("link.zig");
+const sidebar = @import("sidebar.zig");
 const status_file = @import("status.zig");
 
 const wire = ymir_client.wire;
@@ -423,7 +424,77 @@ test "app: a real host: two clients for two folders; the second folder is regist
     try testing.expectEqualStrings("", first_app.composer.notice());
     try testing.expectEqualStrings(root, first_app.project_root());
     try testing.expect(first_app.current() == null);
-    try testing.expectEqual(0, first_app.session_count());
+    // The first folder's group keeps its session; the new folder's group lists none
+    // (src/gui/app_project_list.odin:17-31: the sidebar lists every opened project).
+    try testing.expectEqual(1, first_app.session_count());
+    try testing.expectEqualStrings(session, first_app.session_id(0));
+    try testing.expect(first_app.sessions.items[0].project != sidebar.current_project(&first_app));
+}
+
+// reference: src/gui/app_project_list.odin:17-31 (the sidebar lists the launch dir and every
+// project of state.projects) and src/state/state.odin:950-954 (Cmd+O lists the folder on top)
+test "app: a real host: an opened folder joins the sidebar and the launch project stays" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var path_buffer: [256]u8 = undefined;
+    const other_folder = try std.mem.print(&path_buffer, "{s}/q", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), other_folder);
+    var folder_buffer: [256]u8 = undefined;
+    const other = try ymir_client.discover.real_folder(io, other_folder, &folder_buffer);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client: Client = try .init(gpa, io, .{ .name = "app-test-g", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const launch: link.Project = .{ .id = hello.host.?.projects[0].id };
+    const root = hello.host.?.projects[0].root;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project_root(root);
+    app.set_project(std.fs.path.basename(root));
+    try link.start_sessions(&app, &client, arena, launch);
+    app.intent = .create;
+    try link.perform(&app, &client, arena, launch);
+    try testing.expectEqual(1, app.session_count());
+    const first = try arena.dupe(u8, app.current().?);
+
+    // The launch project keeps its session when the other folder opens.
+    try testing.expect(link.open_folder(&app, &client, arena, other));
+    try testing.expectEqualStrings(other, app.project_root());
+    try testing.expectEqual(1, app.session_count());
+    app.intent = .create;
+    try link.perform(&app, &client, arena, .{ .root = other });
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqual(2, app.session_count());
+    const second = try arena.dupe(u8, app.current().?);
+
+    // Two groups: the opened folder on top, each with its own session.
+    sidebar.plan(&app);
+    var trace: std.ArrayList(u8) = .empty;
+    for (app.side.items[0..app.side.item_count]) |item| switch (item.line) {
+        .project => |head| try trace.print(arena, "[{s}]", .{
+            app.side.projects[head.project].name.get(),
+        }),
+        .session => |row| try trace.print(arena, " {s};", .{app.session_id(row.index)}),
+        else => {},
+    };
+    const expected = try std.mem.concat(arena, u8, &.{
+        "[q] ", second, ";[", std.fs.path.basename(root), "] ", first, ";",
+    });
+    try testing.expectEqualStrings(expected, trace.items);
+
+    // The launch folder opens again in its own group; no group is added.
+    try testing.expect(link.open_folder(&app, &client, arena, root));
+    try testing.expectEqualStrings(root, app.project_root());
+    try testing.expectEqual(2, app.side.project_count);
+    try testing.expectEqual(2, app.session_count());
 }
 
 // no reference test: the reference makes a new session for a folder with none
@@ -473,6 +544,66 @@ test "app: a real host: a folder with no session opens the start view and spawns
     try link.perform(&app, &client, arena, .{ .root = other });
     try testing.expect(app.current() != null);
     try testing.expectEqual(1, app.session_count());
+}
+
+// no reference test: `git grep -n "trust the project first" a0301b53d` finds nothing;
+// Zig host refuses project-scope settings/write on untrusted folders, so Start screen draft
+// model selection must stay in app.status and pin onto the new session when Start chat runs.
+test "app: a real host: untrusted start view keeps draft model and pins it to the new session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var path_buffer: [256]u8 = undefined;
+    const other_folder = try std.mem.print(&path_buffer, "{s}/u", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), other_folder);
+    var folder_buffer: [256]u8 = undefined;
+    const untrusted = try ymir_client.discover.real_folder(io, other_folder, &folder_buffer);
+
+    var client: Client = try .init(gpa, io, .{ .name = "app-test-u", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try link.start_sessions(&app, &client, arena, project);
+
+    // Open an untrusted folder so settings/write scope=project returns conflict.
+    try testing.expect(link.open_folder(&app, &client, arena, untrusted));
+    try testing.expect(app.current() == null);
+    try app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "antigravity", .id = "gemini-4-neon", .name = "Gemini 4 Neon (Antigravity)" },
+    } }, &.{});
+
+    const idx = for (app.palette.entries.items, 0..) |entry, i| {
+        if (entry.kind == .model) break @as(u32, @intCast(i));
+    } else return error.MissingModelEntry;
+    app.intent = .{ .write_setting = .{ .model = idx } };
+    try link.perform(&app, &client, arena, .{ .root = untrusted });
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqualStrings("antigravity/gemini-4-neon", app.status.model());
+
+    // Selecting Full access on an untrusted Start view keeps the draft mode and pins it on start.
+    app.intent = .{ .write_setting = .{ .setting = .{
+        .setting = status_file.MODE_SETTING,
+        .value = @backingInt(status_file.Mode.full),
+    } } };
+    try link.perform(&app, &client, arena, .{ .root = untrusted });
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqualStrings("full", app.status.value_name(status_file.MODE_SETTING).?);
+
+    app.intent = .start_chat;
+    try link.perform(&app, &client, arena, .{ .root = untrusted });
+    try testing.expect(app.current() != null);
+    try testing.expectEqualStrings("antigravity/gemini-4-neon", app.status.model());
+    try testing.expectEqualStrings("full", app.status.value_name(status_file.MODE_SETTING).?);
 }
 
 const ShellCase = struct {

@@ -818,11 +818,8 @@ pub const Composer = struct {
         } else {
             composer.set_text("");
         }
-        if (queued) {
-            composer.set_notice(.info, "Message queued", .{});
-        } else {
-            composer.clear_notice();
-        }
+        _ = queued;
+        composer.clear_notice();
     }
 
     /// The server refused the text: it stays in the box, with the reason.

@@ -1593,6 +1593,10 @@ pub fn run(
         claude_driver.set_wake(loop_wake);
         antigravity_driver.set_wake(loop_wake);
         defer models.halt();
+        defer {
+            claude_driver.close();
+            antigravity_driver.close();
+        }
         const note = if (run_row.resume_text.len > 0 and run_row.note.len > 0)
             try resume_note.text(arena, io, &run_row, log)
         else
@@ -1662,6 +1666,10 @@ pub fn run(
     try runner.grammars_census_start();
     // Before the loop goes: the agent's thread may still post to it.
     defer models.halt();
+    defer {
+        claude_driver.close();
+        antigravity_driver.close();
+    }
     const waits = if (coordinated) &coordination else null;
     if (waits) |service| service.serve_script_waits(false);
     defer if (waits) |service| service.close_script_waits();

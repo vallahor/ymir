@@ -711,6 +711,35 @@ test "model picker: its chip again closes it" {
     try testing.expect(screen.ctx.find_tag("palette") == null);
 }
 
+// reference: src/gui/app_header.odin:172-190 (draw_header_menu .Mode)
+test "access popup: anchored above the access chip with 4 two-line rows and no filter chrome" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.status.set_setting(.{ .key = "mode", .value = .{ .string = "full" } });
+    try screen.settle();
+    const chip = try picker_box(&screen, "access");
+    try screen.t.click_tag(screen.ctx, "access");
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    try testing.expectEqual(.access, app.palette.level);
+    const card = try picker_box(&screen, "palette");
+    try testing.expectEqual(460, card.width);
+    try testing.expectEqual(208, card.height);
+    try testing.expectEqual(chip.x + chip.width, card.x + card.width);
+    try testing.expectEqual(chip.y - 4, card.y + card.height);
+    const recorded = screen.t.recorded();
+    try testing.expect(std.mem.find(u8, recorded, "\"Read-only\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"Full access\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"No questions. Hard locks still apply.\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"Enter choose\"") == null);
+    // Clicking the access chip again closes the popover.
+    try screen.t.click_tag(screen.ctx, "access");
+    try screen.settle();
+    try testing.expect(!app.palette.shown);
+}
+
 // reference: src/gui/app_header.odin:231-238 (draw_model_menu sizes the card from the models
 // of each frame, at most MODEL_ROWS rows of MODEL_ROW_H)
 test "model picker: models that come after it opens fill its list" {

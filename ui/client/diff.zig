@@ -115,6 +115,9 @@ pub fn files_from_result(
         entry.old_path = meta.old_path orelse "";
         if (meta.added > 0) entry.add = @intCast(@min(meta.added, std.math.maxInt(u32)));
         if (meta.deleted > 0) entry.del = @intCast(@min(meta.deleted, std.math.maxInt(u32)));
+        if (meta.spans.len > 0 and entry.patch.len > 0) {
+            entry.spans = try decode_diff_spans(arena, meta.spans, entry.patch.len);
+        }
         out.appendAssumeCapacity(entry);
     }
     for (parsed) |item| {
@@ -136,6 +139,35 @@ const FILES_MAX = 256;
 const PATCH_BYTES_MAX = 256 << 10;
 const PARTS_MAX = 2048;
 const SPANS_MAX = 4096;
+const ROLE_COUNT = @typeInfo(wire.HighlightRole).@"enum".field_names.len;
+
+/// The valid spans of `raw` over a text of `patch_len` bytes: sorted, apart, inside the text,
+/// with a known role; at most SPANS_MAX.
+pub fn decode_diff_spans(
+    arena: std.mem.Allocator,
+    raw: []const wire.HighlightSpan,
+    patch_len: usize,
+) std.mem.Allocator.Error![]const timeline.CodeSpan {
+    var list: std.ArrayList(timeline.CodeSpan) = .empty;
+    try list.ensureTotalCapacity(arena, @min(raw.len, SPANS_MAX));
+    var end: u32 = 0;
+    for (raw) |triple| {
+        if (list.items.len >= SPANS_MAX) break;
+        const start = triple[0];
+        const len = triple[1];
+        const role = triple[2];
+        if (len == 0 or role >= ROLE_COUNT or start < end) continue;
+        const past = @as(u64, start) + len;
+        if (past > patch_len) continue;
+        list.appendAssumeCapacity(.{
+            .start = start,
+            .len = len,
+            .role = @fromBackingInt(@as(u8, @intCast(role))),
+        });
+        end = start + len;
+    }
+    return list.items;
+}
 
 /// Collect patches from successful edits, writes, nested records, and completed file changes.
 /// Paths under `root` become relative, ordered by first appearance. Independent parts keep
@@ -603,4 +635,36 @@ test "recorded changes: changed turns newest first with their prompts; one turn'
     try testing.expectEqualStrings("z", one[0].path);
     const all = try recorded_turn_files(arena, &source, "/work", 8, "");
     try testing.expectEqual(2, all.len);
+}
+
+// no reference test: Zig wire VcsDiffFile.spans decoded into FileInput.spans
+test "diff: files_from_result preserves validated wire highlight spans" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const patch =
+        "diff --git a/a.odin b/a.odin\n" ++
+        "--- a/a.odin\n" ++
+        "+++ b/a.odin\n" ++
+        "@@ -1 +1 @@\n" ++
+        "+package main\n";
+    const pkg_pos: u32 = @intCast(std.mem.find(u8, patch, "package").?);
+    const spans = [_]wire.HighlightSpan{
+        .{ pkg_pos, "package".len, @backingInt(wire.HighlightRole.keyword) },
+        .{ pkg_pos + 2, 2, 1 }, // overlapping: dropped
+        .{ 9999, 2, 1 }, // out of bounds: dropped
+    };
+    const meta = [_]wire.VcsDiffFile{.{
+        .path = "a.odin",
+        .status = .modified,
+        .added = 1,
+        .spans = &spans,
+    }};
+    const out = try files_from_result(arena, .{ .diff = patch, .files = &meta }, 8);
+    try testing.expectEqual(1, out.files.len);
+    try testing.expectEqual(1, out.files[0].spans.len);
+    try testing.expectEqual(pkg_pos, out.files[0].spans[0].start);
+    try testing.expectEqual(@as(u32, "package".len), out.files[0].spans[0].len);
+    try testing.expectEqual(wire.HighlightRole.keyword, out.files[0].spans[0].role);
 }

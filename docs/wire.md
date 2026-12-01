@@ -186,7 +186,7 @@ later `initialize` replies.
 | `share/revoke` | admin | unsupported | `session`, `id` | `{}` |
 | `settings/schema` | view | runner | `session` | `{settings}` |
 | `fs/list` | view | unsupported | `session`, `path`, `glob`, `limit` | `{entries}` |
-| `fs/read` | view | runner | `session`, `path`, `range?`, `line_range?` | `{text or base64, size, first_line?, last_line?, total_lines?, truncated?}` |
+| `fs/read` | view | runner | `session`, `path`, `range?`, `line_range?` | `{text or base64, size, first_line?, last_line?, total_lines?, truncated?, spans?}` |
 | `fs/write` | drive | unsupported | `session`, `path`, `base64` | `{}` |
 | `vcs/status` | view | unsupported | `session` | `{kind, branch, changes}` |
 | `vcs/diff` | view | runner | `session`, `path?`, `against?`, `worker?` | `{diff, files?, worktree?, base?, shared?, removed?}` |
@@ -219,7 +219,8 @@ spans independently of this request.
 `fs/read` reads a file inside the session's working folder after checking the session's read
 policy (`forbidden` when denied, before opening the file). `range` selects a byte slice;
 `line_range` (`{start, end, max_line_bytes?}`, 1-based inclusive) returns a bounded UTF-8
-excerpt with `first_line`, `last_line`, `total_lines` and `truncated`.
+excerpt with `first_line`, `last_line`, `total_lines` and `truncated`. `spans` are the code spans of
+`text` (see "Code spans") from the grammar of the path's extension; absent when no grammar names it.
 
 The server sends three methods to clients:
 

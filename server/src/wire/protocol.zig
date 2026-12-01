@@ -2131,7 +2131,9 @@ pub const FsReadResult = struct {
     last_line: ?i64 = null,
     total_lines: ?i64 = null,
     truncated: bool = false,
-    pub const omit_empty = .{"truncated"};
+    /// The tree-sitter code spans of `text` (`x-ymir/highlight` triples); empty: no grammar.
+    spans: []const HighlightSpan = &.{},
+    pub const omit_empty = .{ "truncated", "spans" };
 };
 
 pub const FsWriteParams = struct {
@@ -2162,7 +2164,8 @@ pub const VcsDiffFile = struct {
     is_test: bool = false,
     added: i64 = 0,
     deleted: i64 = 0,
-    pub const omit_empty = .{ "is_test", "added", "deleted" };
+    spans: []const HighlightSpan = &.{},
+    pub const omit_empty = .{ "is_test", "added", "deleted", "spans" };
 };
 
 pub const VcsDiffParams = struct {

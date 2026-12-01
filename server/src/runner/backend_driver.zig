@@ -367,6 +367,7 @@ child_shutdown: bool = false,
 /// Tracked turn and approval state under `mu`.
 turn_active: bool = false,
 turn_terminal_emitted: bool = false,
+runner_message_open: bool = false,
 /// Number of MCP `codemode` tool calls actively executing on the MCP server thread.
 mcp_calls_in_flight: u32 = 0,
 prompt_seq: u64 = 0,
@@ -421,10 +422,10 @@ pub fn prepare(self: *BackendDriver) Allocator.Error!void {
 
     const child_ops = self.config.test_child_ops orelse self.real_child_ops();
     const initial_model = strip_provider(self.desc.id, self.config.default_model);
-    const initial_level = if (self.thinking_level_buf.items.len > 0)
+    const initial_level = normalize_backend_effort(if (self.thinking_level_buf.items.len > 0)
         self.thinking_level_buf.items
     else
-        self.config.thinking_level;
+        self.config.thinking_level);
     self.session = try Session.init(
         self.gpa,
         self.desc,
@@ -510,11 +511,16 @@ pub fn set_log(self: *BackendDriver, log: transcript.Log) void {
 
 /// Updates the thinking/effort level in owned storage and forwards it immediately to the
 /// initialized session (both before the first turn and mid-session).
+fn normalize_backend_effort(raw: []const u8) []const u8 {
+    if (raw.len == 0 or std.mem.eql(u8, raw, "adaptive")) return "";
+    return raw;
+}
+
 pub fn set_thinking(
     self: *BackendDriver,
     level: thinking_module.Level,
 ) Allocator.Error!void {
-    const level_name = @tagName(level);
+    const level_name = normalize_backend_effort(@tagName(level));
     self.mu.lockUncancelable(self.io);
     defer self.mu.unlock(self.io);
     self.thinking_level_buf.clearRetainingCapacity();
@@ -938,15 +944,18 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
             .agent_start => {
                 self.turn_active = true;
                 self.turn_terminal_emitted = false;
+                self.runner_message_open = false;
             },
-            .message_start => |m| {
-                if (m.role == .assistant) {
-                    try self.push_simple_output_locked(.message_start);
-                    emitted = true;
-                }
+            .message_start => {
+                // Defer emitting `.message_start` to Runner until visible text arrives so
+                // thinking-only pre-tool turns do not create empty `agent_message` items.
             },
             .message_delta => |d| {
                 if (d.kind == .text and d.delta.len > 0) {
+                    if (!self.runner_message_open) {
+                        try self.push_simple_output_locked(.message_start);
+                        self.runner_message_open = true;
+                    }
                     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                     errdefer arena_state.deinit();
                     const copy = try arena_state.allocator().dupe(u8, d.delta);
@@ -964,12 +973,15 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                         m.error_message
                     else
                         "backend turn failed";
+                    self.runner_message_open = false;
                     try self.push_failure_locked(msg);
                     emitted = true;
-                } else {
-                    if (m.text.len > 0) {
-                        try self.record_assistant_log_locked(m.text);
+                } else if (m.text.len > 0) {
+                    try self.record_assistant_log_locked(m.text);
+                    if (!self.runner_message_open) {
+                        try self.push_simple_output_locked(.message_start);
                     }
+                    self.runner_message_open = false;
                     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                     errdefer arena_state.deinit();
                     const copy = try arena_state.allocator().dupe(u8, m.text);
@@ -977,6 +989,10 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                         .arena = arena_state,
                         .output = .{ .message_end = copy },
                     });
+                    emitted = true;
+                } else if (self.runner_message_open) {
+                    self.runner_message_open = false;
+                    try self.push_simple_output_locked(.{ .message_end = "" });
                     emitted = true;
                 }
             },
@@ -1090,6 +1106,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     try std.fmt.allocPrint(a, "{s}: {s}", .{ self.desc.product, auth.hint });
                 self.turn_active = false;
                 self.turn_terminal_emitted = true;
+                self.runner_message_open = false;
                 try self.outputs.append(self.gpa, .{
                     .arena = arena_state,
                     .output = .{ .failure = .{ .text = msg } },
@@ -1128,6 +1145,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
             .agent_end => {},
             .agent_settled => |s| {
                 self.turn_active = false;
+                self.runner_message_open = false;
                 self.stats_snapshot.streaming = false;
                 if (!self.turn_terminal_emitted) {
                     self.turn_terminal_emitted = true;
@@ -1161,6 +1179,7 @@ fn push_simple_output_locked(self: *BackendDriver, out: Output) Allocator.Error!
 fn push_failure_locked(self: *BackendDriver, text: []const u8) Allocator.Error!void {
     if (self.turn_terminal_emitted) return;
     self.turn_active = false;
+    self.runner_message_open = false;
     self.turn_terminal_emitted = true;
     self.stats_snapshot.streaming = false;
     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);

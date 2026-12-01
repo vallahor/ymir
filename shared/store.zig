@@ -1,6 +1,7 @@
 //! Opens the server's SQLite files at their one known schema version.
 //!
 //! - An empty file gets the schema of its kind and its `user_version` in one transaction.
+//! - Pre-v6 project files migrate forward to v6; pre-v4 session files migrate forward to v4.
 //! - Project v6 gains nullable typed-mail columns if needed. Recognized v7 files also open.
 //! - Other versions are refused for writing before any write, with a message naming both versions.
 //! - A read-only open reads a file at any version and writes nothing; `Refusal.newer` says
@@ -108,6 +109,15 @@ pub fn open(kind: Kind, path: [:0]const u8, mode: Mode, refusal: *Refusal) OpenE
         }
         if (kind == .project and found == TYPED_PROJECT_VERSION) {
             if ((try mail_columns(db)).count() != MAIL_COLUMNS.len) return error.VersionNewer;
+        } else if (kind == .project and found >= 1 and found < s.version) {
+            try use_wal(db);
+            try migrate_project(db, s, refusal);
+            try extend_project_mail(db, refusal);
+            return db;
+        } else if (kind == .session and found >= 1 and found < s.version) {
+            try use_wal(db);
+            try migrate_session(db, s, refusal);
+            return db;
         } else {
             try check_version(s, found);
         }
@@ -172,6 +182,109 @@ fn extend_project_mail(db: Db, refusal: *Refusal) OpenError!void {
             try db.exec("ALTER TABLE mail ADD COLUMN " ++ @tagName(column) ++ " " ++ sql_type);
         }
     }
+    try db.commit();
+}
+
+const TASK_CONTEXT_V4_SQL: [:0]const u8 =
+    \\CREATE TABLE IF NOT EXISTS task_context_task (
+    \\ id TEXT PRIMARY KEY, project_id TEXT NOT NULL, owner TEXT NOT NULL, publisher TEXT NOT NULL,
+    \\ generation INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 0,
+    \\ planner_store TEXT NOT NULL, planner_id TEXT NOT NULL,
+    \\ created INTEGER NOT NULL, expires INTEGER NOT NULL, hard_expires INTEGER NOT NULL,
+    \\ closed INTEGER NOT NULL DEFAULT 0);
+    \\CREATE TABLE IF NOT EXISTS task_context_bundle (
+    \\ task TEXT NOT NULL, generation INTEGER NOT NULL, version INTEGER NOT NULL,
+    \\ schema INTEGER NOT NULL DEFAULT 1, hash TEXT NOT NULL, idem TEXT NOT NULL,
+    \\ bytes INTEGER NOT NULL, created INTEGER NOT NULL,
+    \\ PRIMARY KEY(task,version), UNIQUE(task,generation,idem));
+    \\CREATE TABLE IF NOT EXISTS task_context_record (
+    \\ task TEXT NOT NULL, version INTEGER NOT NULL, position INTEGER NOT NULL,
+    \\ key TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, hash TEXT NOT NULL,
+    \\ data BLOB NOT NULL, bytes INTEGER NOT NULL,
+    \\ PRIMARY KEY(task,version,key), UNIQUE(task,version,position));
+    \\CREATE INDEX IF NOT EXISTS task_context_expiry ON task_context_task(expires);
+;
+
+const POLICY_EVENT_V4_SQL: [:0]const u8 =
+    \\CREATE TABLE IF NOT EXISTS policy_event (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+    \\ run TEXT NOT NULL DEFAULT '', call_id TEXT NOT NULL, tool TEXT NOT NULL, action TEXT NOT NULL,
+    \\ decision TEXT NOT NULL CHECK(decision IN ('deny','ask','sandbox_deny')), rule TEXT NOT NULL DEFAULT '',
+    \\ layer TEXT NOT NULL DEFAULT '',
+    \\ answer TEXT NOT NULL DEFAULT '' CHECK(answer IN ('','allow_once','allow_session','allow_project','deny','timeout','unattended')),
+    \\ answered_by TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '')
+;
+
+fn table_exists(db: Db, name: []const u8) OpenError!bool {
+    var statement = try db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, name);
+    return statement.step();
+}
+
+const MailStateColumn = enum { delivered, failed };
+const MailStateColumns = std.EnumSet(MailStateColumn);
+
+fn mail_state_columns(db: Db) OpenError!MailStateColumns {
+    var statement = try db.prepare("SELECT name FROM pragma_table_info('mail') WHERE name IN ('delivered','failed')");
+    defer statement.finalize();
+    var found: MailStateColumns = .empty;
+    for (std.enums.values(MailStateColumn)) |_| {
+        if (!try statement.step()) break;
+        const column = std.meta.stringToEnum(MailStateColumn, statement.column_text(0)) orelse
+            return error.Mismatch;
+        found.insert(column);
+    }
+    return found;
+}
+
+/// Migrates a v1..v5 project.db forward to v6 inside one transaction.
+fn migrate_project(db: Db, s: schema.Schema, refusal: *Refusal) OpenError!void {
+    try db.begin_immediate();
+    errdefer db.rollback();
+    const version = try db.user_version();
+    refusal.found = version;
+    if (version == s.version or version == TYPED_PROJECT_VERSION) {
+        try db.commit();
+        return;
+    }
+    if (version > s.version) return error.VersionNewer;
+    if (version == 0) return error.VersionOlder;
+    if (version < 4) {
+        try db.exec(TASK_CONTEXT_V4_SQL);
+    }
+    if (version < 5 and try table_exists(db, "mail")) {
+        const found = try mail_state_columns(db);
+        if (!found.contains(.delivered)) {
+            try db.exec("ALTER TABLE mail ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!found.contains(.failed)) {
+            try db.exec("ALTER TABLE mail ADD COLUMN failed TEXT NOT NULL DEFAULT ''");
+        }
+        try db.exec("CREATE INDEX IF NOT EXISTS mail_sender ON mail (sender, id)");
+    }
+    try db.set_user_version(s.version);
+    try db.commit();
+}
+
+/// Migrates a v1..v3 session.db forward to v4 inside one transaction.
+fn migrate_session(db: Db, s: schema.Schema, refusal: *Refusal) OpenError!void {
+    try db.begin_immediate();
+    errdefer db.rollback();
+    const version = try db.user_version();
+    refusal.found = version;
+    if (version == s.version) {
+        try db.commit();
+        return;
+    }
+    if (version > s.version) return error.VersionNewer;
+    if (version == 0) return error.VersionOlder;
+    if (version < 2) {
+        try db.exec("DROP TABLE IF EXISTS vault");
+    }
+    if (version < 4) {
+        try db.exec(POLICY_EVENT_V4_SQL);
+    }
+    try db.set_user_version(s.version);
     try db.commit();
 }
 

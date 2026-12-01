@@ -953,6 +953,291 @@ fn patch_pieces(arena: Allocator, patch: []const u8) Allocator.Error![]const Pie
     return out.items;
 }
 
+/// The source lines inside `@@` hunks of one `diff --git` file patch, skipping file headers.
+fn git_patch_pieces(arena: Allocator, patch: []const u8) Allocator.Error![]const Piece {
+    var out: std.ArrayList(Piece) = .empty;
+    var position: usize = 0;
+    var in_hunk = false;
+    while (position < patch.len) {
+        const end = std.mem.findScalarPos(u8, patch, position, '\n') orelse patch.len;
+        defer position = end + 1;
+        const line = std.mem.trimEnd(u8, patch[position..end], "\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "@@ ")) {
+            in_hunk = true;
+            continue;
+        }
+        if (!in_hunk) continue;
+        switch (line[0]) {
+            ' ', '-', '+' => try out.append(arena, .{
+                .start = @intCast(position + 1),
+                .len = @intCast(line.len - 1),
+            }),
+            else => {},
+        }
+    }
+    return out.items;
+}
+
+/// Attaches per-file tree-sitter highlight spans to parsed `vcs/diff` file entries.
+pub fn attach_diff_highlights(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    diff_text: []const u8,
+    parsed: []const protocol.VcsDiffFile,
+) Allocator.Error![]const protocol.VcsDiffFile {
+    if (parsed.len == 0 or diff_text.len == 0) return parsed;
+    const out = try arena.dupe(protocol.VcsDiffFile, parsed);
+    var file_index: usize = 0;
+    var offset: usize = 0;
+    var start: usize = 0;
+    var have_chunk = false;
+    while (offset < diff_text.len) {
+        const end = std.mem.findScalarPos(u8, diff_text, offset, '\n') orelse diff_text.len;
+        const line = diff_text[offset..end];
+        if (std.mem.startsWith(u8, line, "diff --git ")) {
+            if (have_chunk and file_index < out.len) {
+                out[file_index].spans = try diff_file_spans(
+                    highlighter,
+                    arena,
+                    out[file_index].path,
+                    diff_text[start..offset],
+                );
+                file_index += 1;
+            }
+            start = offset;
+            have_chunk = true;
+        }
+        offset = end + 1;
+    }
+    if (have_chunk and file_index < out.len) {
+        out[file_index].spans = try diff_file_spans(
+            highlighter,
+            arena,
+            out[file_index].path,
+            diff_text[start..],
+        );
+    }
+    return out;
+}
+
+fn diff_file_spans(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    path: []const u8,
+    file_patch: []const u8,
+) Allocator.Error![]const protocol.HighlightSpan {
+    const grammar = highlighter.grammar_of_path(path) orelse return &.{};
+    const pieces = try git_patch_pieces(arena, file_patch);
+    if (pieces.len == 0) return &.{};
+    var budget: Budget = .{};
+    const found = try highlighter.piece_spans(arena, grammar, file_patch, pieces, &budget);
+    return wire_spans(arena, found);
+}
+
+/// Computes `x-ymir/highlight` for a stored snapshot item that lacks highlights and splices it
+/// into its `"data"` object. Returns `item_json` unchanged when highlights exist or none apply.
+pub fn enrich_item_json(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    item_json: []const u8,
+) Allocator.Error![]const u8 {
+    if (std.mem.find(u8, item_json, "\"x-ymir/highlight\"") != null) return item_json;
+    const root = object_of(arena, item_json) orelse return item_json;
+    const kind = string_of(root, "kind") orelse return item_json;
+    const data = inner_object(root, "data") orelse return item_json;
+    if (data.get("x-ymir/highlight") != null) return item_json;
+
+    const highlights: []const protocol.Highlight = if (std.mem.eql(u8, kind, "agent_message")) blk: {
+        const text = string_of(data, "text") orelse return item_json;
+        break :blk try message_highlights(highlighter, arena, text);
+    } else if (std.mem.eql(u8, kind, "tool_call")) blk: {
+        break :blk try tool_highlights_object(highlighter, arena, data);
+    } else return item_json;
+
+    if (highlights.len == 0) return item_json;
+    const data_close = find_data_close(item_json) orelse return item_json;
+    var encoded: std.Io.Writer.Allocating = .init(arena);
+    const w = &encoded.writer;
+    w.writeAll(item_json[0..data_close]) catch return error.OutOfMemory;
+    const needs_comma = !is_empty_object_before(item_json, data_close);
+    if (needs_comma) w.writeByte(',') catch return error.OutOfMemory;
+    w.writeAll("\"x-ymir/highlight\":[") catch return error.OutOfMemory;
+    for (highlights, 0..) |entry, hi| {
+        if (hi > 0) w.writeByte(',') catch return error.OutOfMemory;
+        w.print("{{\"field\":\"{s}\"", .{@tagName(entry.field)}) catch return error.OutOfMemory;
+        if (entry.index != 0) {
+            w.print(",\"index\":{d}", .{entry.index}) catch return error.OutOfMemory;
+        }
+        w.writeAll(",\"spans\":[") catch return error.OutOfMemory;
+        for (entry.spans, 0..) |sp, si| {
+            if (si > 0) w.writeByte(',') catch return error.OutOfMemory;
+            w.print("[{d},{d},{d}]", .{ sp[0], sp[1], sp[2] }) catch return error.OutOfMemory;
+        }
+        w.writeAll("]}") catch return error.OutOfMemory;
+    }
+    w.writeByte(']') catch return error.OutOfMemory;
+    w.writeAll(item_json[data_close..]) catch return error.OutOfMemory;
+    return encoded.written();
+}
+
+fn tool_highlights_object(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    data: std.json.ObjectMap,
+) Allocator.Error![]const protocol.Highlight {
+    const tool_name = string_of(data, "tool") orelse return &.{};
+    const kind = std.meta.stringToEnum(HighlightTool, tool_name) orelse return &.{};
+    const args = inner_object(data, "args");
+    const output = string_of(data, "output") orelse "";
+    const result = inner_object(data, "result");
+    var budget: Budget = .{};
+    var out: std.ArrayList(protocol.Highlight) = .empty;
+    switch (kind) {
+        .codemode => if (string_of(args, "code")) |code| {
+            if (highlighter.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
+                const found = try highlighter.cached_spans(arena, grammar, code, &budget);
+                try add_highlight(arena, &out, .@"args.code", 0, found);
+            }
+        },
+        .read => if (string_of(args, "path")) |path| {
+            if (highlighter.grammar_of_path(path)) |grammar| {
+                const pieces = try read_pieces(arena, output);
+                const found = try highlighter.piece_spans(arena, grammar, output, pieces, &budget);
+                try add_highlight(arena, &out, .output, 0, found);
+            }
+        },
+        .write, .edit => if (string_of(args, "path")) |path| {
+            if (highlighter.grammar_of_path(path)) |grammar| {
+                if (string_of(result, "patch")) |patch| {
+                    const pieces = try patch_pieces(arena, patch);
+                    const found = try highlighter.piece_spans(
+                        arena,
+                        grammar,
+                        patch,
+                        pieces,
+                        &budget,
+                    );
+                    try add_highlight(arena, &out, .@"result.patch", 0, found);
+                }
+            }
+        },
+    }
+    const nested_calls: ?[]const std.json.Value = if (result) |res| blk: {
+        const nested = inner_object(res, "nestedCalls") orelse break :blk null;
+        break :blk switch (nested.get("calls") orelse break :blk null) {
+            .array => |array| array.items,
+            else => null,
+        };
+    } else null;
+    if (nested_calls) |calls| {
+        for (calls[0..@min(calls.len, NESTED_RECORDS_MAX)], 0..) |call, index| {
+            if (call != .object) continue;
+            const status = string_of(call.object, "status") orelse continue;
+            switch (std.meta.stringToEnum(NestedStatus, status) orelse continue) {
+                .ok => {},
+                .@"error" => continue,
+            }
+            const patch = string_of(inner_object(call.object, "details"), "patch") orelse continue;
+            const path = string_of(inner_object(call.object, "arguments"), "path") orelse continue;
+            const grammar = highlighter.grammar_of_path(path) orelse continue;
+            const pieces = try patch_pieces(arena, patch);
+            const found = try highlighter.piece_spans(arena, grammar, patch, pieces, &budget);
+            try add_highlight(arena, &out, .@"x-ymir/nested", @intCast(index), found);
+        }
+    }
+    return out.items;
+}
+
+/// Finds the byte index of the closing `}` of the top-level `"data"` object in a JSON object.
+fn find_data_close(json: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+    if (i >= json.len or json[i] != '{') return null;
+    i += 1;
+    while (i < json.len) {
+        while (i < json.len and (std.ascii.isWhitespace(json[i]) or json[i] == ',')) : (i += 1) {}
+        if (i >= json.len or json[i] == '}') return null;
+        if (json[i] != '"') return null;
+        const key_start = i + 1;
+        const key_end = skip_json_string(json, i) orelse return null;
+        const key = json[key_start .. key_end - 1];
+        i = key_end;
+        while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+        if (i >= json.len or json[i] != ':') return null;
+        i += 1;
+        while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+        if (std.mem.eql(u8, key, "data")) {
+            if (i >= json.len or json[i] != '{') return null;
+            const val_end = skip_json_value(json, i) orelse return null;
+            return if (val_end > 0 and json[val_end - 1] == '}') val_end - 1 else null;
+        }
+        i = skip_json_value(json, i) orelse return null;
+    }
+    return null;
+}
+
+fn is_empty_object_before(json: []const u8, close_pos: usize) bool {
+    var i = close_pos;
+    while (i > 0) {
+        i -= 1;
+        if (!std.ascii.isWhitespace(json[i])) return json[i] == '{';
+    }
+    return true;
+}
+
+fn skip_json_string(json: []const u8, start: usize) ?usize {
+    if (start >= json.len or json[start] != '"') return null;
+    var i = start + 1;
+    while (i < json.len) {
+        if (json[i] == '\\') {
+            i += 2;
+            continue;
+        }
+        if (json[i] == '"') return i + 1;
+        i += 1;
+    }
+    return null;
+}
+
+fn skip_json_value(json: []const u8, start: usize) ?usize {
+    if (start >= json.len) return null;
+    switch (json[start]) {
+        '"' => return skip_json_string(json, start),
+        '{', '[' => {
+            var depth: usize = 0;
+            var i = start;
+            while (i < json.len) {
+                switch (json[i]) {
+                    '"' => i = skip_json_string(json, i) orelse return null,
+                    '{', '[' => {
+                        depth += 1;
+                        i += 1;
+                    },
+                    '}', ']' => {
+                        if (depth == 0) return null;
+                        depth -= 1;
+                        i += 1;
+                        if (depth == 0) return i;
+                    },
+                    else => i += 1,
+                }
+            }
+            return null;
+        },
+        else => {
+            var i = start;
+            while (i < json.len) : (i += 1) {
+                switch (json[i]) {
+                    ',', '}', ']', ' ', '\t', '\r', '\n' => return i,
+                    else => {},
+                }
+            }
+            return i;
+        },
+    }
+}
+
 /// The object a JSON text holds; null: not JSON or not an object.
 fn object_of(arena: Allocator, json: []const u8) ?std.json.ObjectMap {
     if (json.len == 0) return null;

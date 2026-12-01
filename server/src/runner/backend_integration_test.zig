@@ -1574,3 +1574,147 @@ test "backend_integration: antigravity handshake lock serializes concurrent work
     );
     lock2.release(io);
 }
+
+// no reference test: ACP thinking-before-tool message boundary is specific to Ymir Zig ACP backend
+test "backend_integration: acp thinking before tool call places final reply after tool call" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+
+    var agy_child = FakeChild.init(gpa);
+    defer agy_child.deinit();
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .test_child_ops = agy_child.ops(),
+    });
+    defer agy_driver.deinit();
+    try agy_driver.open();
+
+    // Complete ACP initialize + session/new handshake.
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+    );
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-order","models":{"currentModelId":"gemini-4-neon"}}}
+    );
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_agy_order",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend = .antigravity,
+    });
+    defer runner.close();
+
+    // 1. Start turn.
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_agy_order\",\"input\":{\"text\":\"summarize plano\"}}}",
+    );
+
+    // 2. Thinking before tool call, then tool call start/end, then thinking, then final reply.
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-order\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"Let me inspect plano.md first.\"}}}}",
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-order\",\"update\":{\"sessionUpdate\":\"tool_call\"," ++
+            "\"toolCallId\":\"call_1\",\"name\":\"mcp_ymir_codemode\"," ++
+            "\"args\":{\"code\":\"return 1\"},\"status\":\"in_progress\"}}}",
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-order\",\"update\":{\"sessionUpdate\":\"tool_call_update\"," ++
+            "\"toolCallId\":\"call_1\",\"status\":\"completed\",\"rawOutput\":\"ok\"}}}",
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-order\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"Now write the answer.\"}}}}",
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-order\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"Final answer after tools.\"}}}}",
+    );
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+    );
+
+    var steps: usize = 0;
+    while (steps < 32 and runner.busy()) : (steps += 1) {
+        try runner.step();
+    }
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(protocol.TurnStatus.completed, runner.last_status);
+
+    const wire_log = out.written();
+    const tool_started_pos = std.mem.find(u8, wire_log, "\"kind\":\"tool_call\"") orelse
+        return error.TestExpectedEqual;
+    const msg_started_pos = std.mem.find(u8, wire_log, "\"kind\":\"agent_message\"") orelse
+        return error.TestExpectedEqual;
+    // No empty agent_message before the tool call; the reply opens AFTER the tool call.
+    try testing.expect(tool_started_pos < msg_started_pos);
+    try testing.expect(std.mem.find(u8, wire_log, "Final answer after tools.") != null);
+
+    // 3. Turn 2: preamble text before tool + final text after tool produces two distinct messages.
+    const mark = wire_log.len;
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_agy_order\",\"input\":{\"text\":\"check again\"}}}",
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-order\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"Checking now.\"}}}}",
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-order\",\"update\":{\"sessionUpdate\":\"tool_call\"," ++
+            "\"toolCallId\":\"call_2\",\"name\":\"mcp_ymir_codemode\"," ++
+            "\"args\":{\"code\":\"return 2\"},\"status\":\"in_progress\"}}}",
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-order\",\"update\":{\"sessionUpdate\":\"tool_call_update\"," ++
+            "\"toolCallId\":\"call_2\",\"status\":\"completed\",\"rawOutput\":\"ok2\"}}}",
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-order\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"All done.\"}}}}",
+    );
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}
+    );
+    steps = 0;
+    while (steps < 32 and runner.busy()) : (steps += 1) {
+        try runner.step();
+    }
+    try testing.expect(!runner.busy());
+    const turn2 = out.written()[mark..];
+    const preamble_pos = std.mem.find(u8, turn2, "Checking now.") orelse
+        return error.TestExpectedEqual;
+    const tool2_pos = std.mem.find(u8, turn2, "\"kind\":\"tool_call\"") orelse
+        return error.TestExpectedEqual;
+    const reply2_pos = std.mem.find(u8, turn2, "All done.") orelse
+        return error.TestExpectedEqual;
+    try testing.expect(preamble_pos < tool2_pos);
+    try testing.expect(tool2_pos < reply2_pos);
+}

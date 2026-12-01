@@ -51,11 +51,9 @@ scissor_start 188,80 586x590
 rectangle 660,80 114x37.5 color=code radius=bubble tag=user_bubble
 text 672,88 88x16 role=ui color=strong "Rename them"
 border 660,80 114x37.5 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
-rectangle 188,152 586x21.5 color=selection radius=none
 text 192,154.75 16x16 role=ui color=muted "‹" icon=chevron_left
 text 216,154.75 448x16 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
 text 759,154.75 16x16 role=ui color=muted "▾" icon=chevron_down
-rectangle 188,175.5 586x21.5 color=selection radius=none
 text 192,178.25 16x16 role=ui color=muted "✎" icon=square_pen
 text 216,178.25 48x16 role=ui color=muted "Edited"
 text 272,178.25 16x16 role=ui color=muted "▯" icon=file
@@ -63,62 +61,63 @@ text 294,178.25 40x16 role=ui color=text "a.zig"
 rectangle 188,199 586x21.5 color=diff_remove radius=none
 rectangle 188,199 2x21.5 color=danger radius=none
 text 208,199 8x16 role=mono color=danger "-"
-text 216,199 96x16 role=mono color=text "const a = 1;"
+text 224,199 96x16 role=mono color=text "const a = 1;"
 rectangle 188,220.5 586x21.5 color=diff_remove radius=none
 rectangle 188,220.5 2x21.5 color=danger radius=none
 text 208,220.5 8x16 role=mono color=danger "-"
-text 216,220.5 96x16 role=mono color=text "const b = 2;"
+text 224,220.5 96x16 role=mono color=text "const b = 2;"
 rectangle 188,242 586x21.5 color=diff_add radius=none
 rectangle 188,242 2x21.5 color=success radius=none
 text 208,242 8x16 role=mono color=success "+"
-text 216,242 128x16 role=mono color=text "const alpha = 1;"
+text 224,242 128x16 role=mono color=text "const alpha = 1;"
 rectangle 188,263.5 586x21.5 color=diff_add radius=none
 rectangle 188,263.5 2x21.5 color=success radius=none
 text 208,263.5 8x16 role=mono color=success "+"
-text 216,263.5 120x16 role=mono color=text "const beta = 2;"
+text 224,263.5 120x16 role=mono color=text "const beta = 2;"
 rectangle 188,285 586x21.5 color=diff_remove radius=none
 rectangle 188,285 2x21.5 color=danger radius=none
 text 208,285 8x16 role=mono color=danger "-"
-text 216,285 112x16 role=mono color=text "fn f() void {}"
+text 224,285 112x16 role=mono color=text "fn f() void {}"
 rectangle 188,306.5 586x21.5 color=diff_remove radius=none
 rectangle 188,306.5 2x21.5 color=danger radius=none
 text 208,306.5 8x16 role=mono color=danger "-"
-text 216,306.5 112x16 role=mono color=text "fn g() void {}"
+text 224,306.5 112x16 role=mono color=text "fn g() void {}"
 rectangle 188,328 586x21.5 color=diff_add radius=none
 rectangle 188,328 2x21.5 color=success radius=none
 text 208,328 8x16 role=mono color=success "+"
-text 216,328 144x16 role=mono color=text "fn first() void {}"
+text 224,328 144x16 role=mono color=text "fn first() void {}"
 rectangle 188,349.5 586x21.5 color=diff_add radius=none
 rectangle 188,349.5 2x21.5 color=success radius=none
 text 208,349.5 8x16 role=mono color=success "+"
-text 216,349.5 152x16 role=mono color=text "fn second() void {}"
+text 224,349.5 152x16 role=mono color=text "fn second() void {}"
 rectangle 188,371 586x21.5 color=diff_add radius=none
 rectangle 188,371 2x21.5 color=success radius=none
 text 208,371 8x16 role=mono color=success "+"
-text 216,371 144x16 role=mono color=text "fn third() void {}"
-rectangle 188,392.5 586x21.5 color=selection radius=none
-text 208,392.5 192x16 role=mono color=muted "Edited a.zig (2 changes)"
-rectangle 188,414 586x21.5 color=selection radius=none
-text 714,417.75 28x14 role=small color=faint_text "Wrap"
-text 746,417.75 28x14 role=small color=faint_text "Copy"
-text 192,438.25 16x16 role=ui color=danger "✎" icon=square_pen
-text 216,438.25 112x16 role=ui color=muted "Failed to edit"
-text 336,438.25 16x16 role=ui color=muted "▯" icon=file
-text 358,438.25 40x16 role=ui color=text "b.zig"
-text 758,438.25 16x16 role=ui color=danger "×" icon=close
-text 192,461.75 16x16 role=ui color=muted "±" icon=file_diff
-text 216,461.75 40x16 role=bold color=text "c.zig"
-text 208,482.5 88x16 role=mono color=text "--- a/c.zig"
-text 208,504 88x16 role=mono color=text "+++ b/c.zig"
-text 208,525.5 88x16 role=mono color=text "@@ -1 +1 @@"
-rectangle 188,547 586x21.5 color=diff_remove radius=none
-rectangle 188,547 2x21.5 color=danger radius=none
-text 208,547 8x16 role=mono color=danger "-"
-text 216,547 24x16 role=mono color=text "old"
-rectangle 188,568.5 586x21.5 color=diff_add radius=none
-rectangle 188,568.5 2x21.5 color=success radius=none
-text 208,568.5 8x16 role=mono color=success "+"
-text 216,568.5 24x16 role=mono color=text "new"
+text 224,371 144x16 role=mono color=text "fn third() void {}"
+scissor_start 188,396.5 586x43.5
+rectangle 188,396.5 586x43.5 color=code radius=card tag=tool_output
+text 202,408.5 192x16 role=mono color=muted "Edited a.zig (2 changes)"
+scissor_end 0,0 0x0
+text 702,446.25 28x14 role=small color=faint_text "Wrap"
+text 742,446.25 28x14 role=small color=faint_text "Copy"
+text 192,475.25 16x16 role=ui color=danger "✎" icon=square_pen
+text 216,475.25 112x16 role=ui color=muted "Failed to edit"
+text 336,475.25 16x16 role=ui color=muted "▯" icon=file
+text 358,475.25 40x16 role=ui color=text "b.zig"
+text 758,475.25 16x16 role=ui color=danger "×" icon=close
+text 192,498.75 16x16 role=ui color=muted "±" icon=file_diff
+text 216,498.75 40x16 role=bold color=text "c.zig"
+text 208,519.5 88x16 role=mono color=text "--- a/c.zig"
+text 208,541 88x16 role=mono color=text "+++ b/c.zig"
+text 208,562.5 88x16 role=mono color=text "@@ -1 +1 @@"
+rectangle 188,584 586x21.5 color=diff_remove radius=none
+rectangle 188,584 2x21.5 color=danger radius=none
+text 208,584 8x16 role=mono color=danger "-"
+text 224,584 24x16 role=mono color=text "old"
+rectangle 188,605.5 586x21.5 color=diff_add radius=none
+rectangle 188,605.5 2x21.5 color=success radius=none
+text 208,605.5 8x16 role=mono color=success "+"
+text 224,605.5 24x16 role=mono color=text "new"
 scissor_end 0,0 0x0
 composer_hill 465,672 32x18
 text 474,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots

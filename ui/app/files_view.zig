@@ -7,6 +7,9 @@ const SourceTarget = @import("markdown.zig").SourceTarget;
 const MarkdownPreview = @import("MarkdownPreview.zig");
 const Tree = @import("FileTree.zig");
 const palette = @import("palette.zig");
+const ymir_client = @import("ymir_client");
+const CodeSpan = ymir_client.timeline.CodeSpan;
+const HighlightSpan = ymir_client.wire.HighlightSpan;
 const TREE_ROW_HEIGHT: f32 = 26;
 
 result: Result = .loading,
@@ -29,6 +32,8 @@ preview: Preview = .loading,
 markdown: MarkdownPreview = .{},
 source: std.ArrayList(u8) = .empty,
 lines: std.ArrayList(u32) = .empty,
+/// The code spans of `source`, sorted and apart.
+spans: std.ArrayList(CodeSpan) = .empty,
 bytes: [PATH_BYTES_MAX]u8 = undefined,
 ends: [PATHS_MAX + 1]u32 = undefined,
 
@@ -36,7 +41,7 @@ pub const PATHS_MAX = Tree.FILES_MAX;
 comptime {
     std.debug.assert(PATH_BYTES_MAX <= std.math.maxInt(u16));
 }
-const PATH_BYTES_MAX = 16 * 1024;
+const PATH_BYTES_MAX = 60 * 1024;
 pub const SOURCE_BYTES_MAX = 64 << 10;
 const LINE_BYTES_MAX = 4096;
 const VISIBLE_ROWS_MAX = 128;
@@ -81,6 +86,7 @@ const Preview = union(enum) {
 pub fn deinit(files: *Files, gpa: std.mem.Allocator) void {
     files.lines.deinit(gpa);
     files.source.deinit(gpa);
+    files.spans.deinit(gpa);
     files.* = undefined;
 }
 
@@ -161,6 +167,7 @@ pub fn receive_source(
     gpa: std.mem.Allocator,
     bytes: []const u8,
     file_size: u64,
+    spans: []const HighlightSpan,
 ) std.mem.Allocator.Error!void {
     std.debug.assert(files.wanted_path() != null);
     if (bytes.len > SOURCE_BYTES_MAX) return files.missing();
@@ -183,7 +190,13 @@ pub fn receive_source(
     );
     try files.source.ensureTotalCapacity(gpa, text.len);
     try files.lines.ensureTotalCapacity(gpa, line_count + 1);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const decoded = try ymir_client.diff.decode_diff_spans(scratch.allocator(), spans, text.len);
+    try files.spans.ensureTotalCapacity(gpa, decoded.len);
     errdefer comptime unreachable;
+    files.spans.clearRetainingCapacity();
+    files.spans.appendSliceAssumeCapacity(decoded);
     files.source.clearRetainingCapacity();
     files.source.appendSliceAssumeCapacity(text);
     files.lines.clearRetainingCapacity();
@@ -798,10 +811,11 @@ fn draw_line(
     const label = std.mem.print(&number, "{d}", .{line + 1}) catch unreachable;
     _ = try ymui.label(ctx, @src(), label, .{ .role = .mono, .color = .muted, .wrap = .none });
     ymui.row_end(ctx);
-    _ = try ymui.label(ctx, @src(), @import("markdown.zig").clip_utf8(text, LINE_BYTES_MAX), .{
-        .role = .mono,
-        .wrap = .none,
-    });
+    // reference: src/gui/app_files.odin:716: the row in its tree-sitter colors (hl_line).
+    const shown = @import("markdown.zig").clip_utf8(text, LINE_BYTES_MAX);
+    if (shown.len == 0) return;
+    const timeline_view = @import("timeline_view.zig");
+    try timeline_view.draw_code(.{}, ctx, shown, 0, start, files.spans.items, .text);
 }
 
 // reference: src/gui/app_files.odin:233

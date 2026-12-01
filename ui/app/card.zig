@@ -279,7 +279,7 @@ pub const Card = struct {
         const body = try ymui.column_begin(ctx, @src(), .{
             .key = .{ .text = card.request() },
             .tag = "card_body",
-            .width = .{ .fixed = width },
+            .width = if (ctx.metrics.unit == .pixel) .grow else .{ .fixed = width },
             .clip_x = true,
         });
         if (total > 1) {

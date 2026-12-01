@@ -19,6 +19,7 @@ const frame = @import("../wire/frame.zig");
 const paths = @import("../platform/paths.zig");
 pub const lock = @import("lock.zig");
 const worker_info = @import("../workers/info.zig");
+const highlight = @import("../syntax/highlight.zig");
 
 pub const Db = sqlite.Db;
 
@@ -351,6 +352,8 @@ pub const SubscribeRead = struct {
     project_db_path: ?[:0]const u8 = null,
     /// Optional planner.db path for enriching snapshot `workers` with `plan_summary`.
     planner_db_path: ?[:0]const u8 = null,
+    /// Optional highlighter for stored snapshot items without `x-ymir/highlight`.
+    highlighter: ?*highlight.Highlighter = null,
     /// Set by another thread to stop the read early (the result is then `read`).
     cancelled: ?*const std.atomic.Value(bool) = null,
 
@@ -581,7 +584,16 @@ fn snapshot(
                 break;
             }
             if (data_bytes > limit_bytes) return .limit;
-            const data = try arena.dupe(u8, statement.column_text(0));
+            const raw_data = try arena.dupe(u8, statement.column_text(0));
+            const data = if (request.highlighter) |highlighter|
+                try highlight.enrich_item_json(highlighter, arena, raw_data)
+            else
+                raw_data;
+            if (items.items.len > 0 and size + @as(i64, @intCast(data.len)) > limit_bytes) {
+                cursor = oldest;
+                break;
+            }
+            if (data.len > @as(usize, @intCast(limit_bytes))) return .limit;
             size += @intCast(data.len);
             oldest = statement.column_int(1);
             try items.append(arena, data);

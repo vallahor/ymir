@@ -52,6 +52,7 @@ pub const SnapshotJob = struct {
     db_path_set: bool = false,
     project_db_path: ?[:0]u8 = null,
     planner_db_path: ?[:0]u8 = null,
+    highlighter: ?*host.highlight_module.Highlighter = null,
     session: []u8 = &.{},
     project_id: []u8 = &.{},
     id: []u8 = &.{},
@@ -278,6 +279,7 @@ pub fn subscribe(
         .db_path_set = true,
         .project_db_path = project_db_path,
         .planner_db_path = planner_db_path,
+        .highlighter = h.highlighter,
         .session = session_copy,
         .project_id = project_copy,
         .id = id_copy,
@@ -343,6 +345,7 @@ fn snapshot_run(context: *anyopaque) void {
         .reply_id_bytes = @intCast(job.id.len),
         .project_db_path = job.project_db_path,
         .planner_db_path = job.planner_db_path,
+        .highlighter = job.highlighter,
         .cancelled = &job.cancelled,
     }) catch .{};
     job.has_result = true;

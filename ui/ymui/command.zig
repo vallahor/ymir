@@ -112,6 +112,10 @@ pub const Theme = struct {
     diff_add_gutter: ?Rgba = null,
     diff_remove_gutter: ?Rgba = null,
     diff_line_number: ?Rgba = null,
+    /// The solid bar, the sign and the line number of an added line. Unset: the success color.
+    diff_add_ink: ?Rgba = null,
+    /// The solid bar, the sign and the line number of a removed line. Unset: the danger color.
+    diff_remove_ink: ?Rgba = null,
     /// When unset, a current session uses the focus color.
     session_current_ink: ?Rgba = null,
     /// When unset, a selected Diff gutter takes the row selection color.

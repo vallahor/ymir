@@ -25,12 +25,14 @@ text 50,92 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
 text 223,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 14,116 232x46 color=selection radius=round tag=session_0
-text 33,132 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,124 142x30
-text 58,124 112x16 role=medium color=strong "Fix the parser"
-text 58,140 140x14 role=small color=muted "Awaiting: bash: rm …"
+text 33,124 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,123 142x16
+text 58,123 112x16 role=medium color=strong "Fix the parser"
 scissor_end 0,0 0x0
-text 210,132 28x14 role=small color=warning "idle"
+text 210,124 28x14 role=small color=warning "idle"
+scissor_start 32,146 206x16
+text 58,146 175x14 role=small color=muted "Awaiting: bash: rm -rf b…"
+scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 text 19,469 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
@@ -68,15 +70,15 @@ scissor_end 0,0 0x0
 border 268,390 622x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-popup_shadow 158,174 584x152 z=20
-rectangle 158,174 584x152 z=20 color=surface radius=card tag=card
-scissor_start 162,178 576x144 z=20
-text 162,178 168x16 z=20 role=bold color=warning "Allow this tool call?"
-text 162,194 144x16 z=20 role=ui color=text "bash: rm -rf build" tag=card_reason
-rectangle 162,210 576x32 z=20 color=selection radius=round
-text 170,218 104x16 z=20 role=ui color=strong "y  Allow once"
-text 170,250 200x16 z=20 role=ui color=text "s  Allow for this session"
-text 170,282 56x16 z=20 role=ui color=text "n  Deny"
-text 162,306 224x16 z=20 role=ui color=faint "↑↓ Enter choose · Esc cancel"
+popup_shadow 268,238 622x152 z=20
+rectangle 268,238 622x152 z=20 color=surface radius=card tag=card
+scissor_start 272,242 614x144 z=20
+text 272,242 168x16 z=20 role=bold color=warning "Allow this tool call?"
+text 272,258 144x16 z=20 role=ui color=text "bash: rm -rf build" tag=card_reason
+rectangle 272,274 614x32 z=20 color=selection radius=round
+text 280,282 104x16 z=20 role=ui color=strong "y  Allow once"
+text 280,314 200x16 z=20 role=ui color=text "s  Allow for this session"
+text 280,346 56x16 z=20 role=ui color=text "n  Deny"
+text 272,370 224x16 z=20 role=ui color=faint "↑↓ Enter choose · Esc cancel"
 scissor_end 0,0 0x0
-border 158,174 584x152 color=border_focus kind=thin radius=card width=1,1,1,1 tag=card
+border 268,238 622x152 color=border_focus kind=thin radius=card width=1,1,1,1 tag=card

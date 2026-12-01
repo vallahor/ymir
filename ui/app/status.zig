@@ -487,13 +487,13 @@ pub const Status = struct {
             .responses => .initMany(&.{ .adaptive, .low, .medium, .high, .xhigh }),
             .chat => .initMany(&.{ .adaptive, .low, .medium, .high }),
             .glm => .initMany(&.{ .adaptive, .off }),
-            .child => .initOne(.adaptive),
+            .child => .initMany(&.{ .adaptive, .low, .medium, .high, .xhigh }),
         };
     }
 
     pub fn thinking_read_only(status: *const Status) bool {
-        const provider, _ = std.mem.cutScalar(u8, status.model(), '/') orelse return false;
-        return THINKING_PROVIDERS.get(provider) == .child;
+        _ = status;
+        return false;
     }
 
     pub fn thinking_label(status: *const Status, buf: *[THINKING_LABEL_BYTES_MAX]u8) ?[]const u8 {
@@ -1431,7 +1431,11 @@ test "status: driver setting, thinking provider and backend checks support antig
     try testing.expect(status.is_antigravity());
     try testing.expect(!status.is_claude_code());
     try testing.expect(status.is_child_backend());
-    try testing.expectEqual(ThinkingSet.initOne(.adaptive), status.thinking_options());
+    try testing.expect(!status.thinking_read_only());
+    try testing.expectEqual(
+        ThinkingSet.initMany(&.{ .adaptive, .low, .medium, .high, .xhigh }),
+        status.thinking_options(),
+    );
     const desc = mode_description_for(.auto, &status);
     try testing.expect(std.mem.find(u8, desc, "Antigravity") != null);
 }

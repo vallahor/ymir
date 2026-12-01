@@ -136,7 +136,7 @@ pub fn heading_of(line: []const u8) ?Heading {
     while (index < line.len and line[index] == '#' and index - marks_start < 7) index += 1;
     const level = index - marks_start;
     if (level == 0 or level > 6) return null;
-    if (index == line.len) return .{ .level = @intCast(level), .content = "" };
+    if (index == line.len) return .{ .level = @intCast(level), .content = line[index..] };
     if (line[index] != ' ') return null;
     return .{ .level = @intCast(level), .content = std.mem.trim(u8, line[index + 1 ..], " #") };
 }
@@ -1068,6 +1068,24 @@ test "markdown: headings and list items; a mark with no space is text" {
     // A number of more than 9 digits is not a list marker.
     try testing.expectEqual(@as(?ListItem, null), list_item_of("1234567890. x"));
     try testing.expect(list_item_of("123456789. x") != null);
+    // Empty headings and list items must keep `content` pointing inside the input slice so
+    // pointer-offset math (`content.ptr - line.ptr`) never leaves the buffer.
+    for ([_][]const u8{ "#", "###", "#   ", "# ###" }) |raw| {
+        const dup = try testing.allocator.dupe(u8, raw);
+        defer testing.allocator.free(dup);
+        const h = heading_of(dup).?;
+        try testing.expectEqual(@as(usize, 0), h.content.len);
+        try testing.expect(@intFromPtr(h.content.ptr) >= @intFromPtr(dup.ptr));
+        try testing.expect(@intFromPtr(h.content.ptr) <= @intFromPtr(dup.ptr) + dup.len);
+    }
+    for ([_][]const u8{ "- ", "- [ ] " }) |raw| {
+        const dup = try testing.allocator.dupe(u8, raw);
+        defer testing.allocator.free(dup);
+        const empty_item = list_item_of(dup).?;
+        try testing.expectEqual(@as(usize, 0), empty_item.content.len);
+        try testing.expect(@intFromPtr(empty_item.content.ptr) >= @intFromPtr(dup.ptr));
+        try testing.expect(@intFromPtr(empty_item.content.ptr) <= @intFromPtr(dup.ptr) + dup.len);
+    }
 }
 
 test "markdown web link: validate the authority, escaped bytes and length before use" {

@@ -1370,6 +1370,12 @@ fn on_tool_start(self: *Session, ts: wire.ToolStartEvent) Allocator.Error!void {
         }
     }
 
+    // Close any open assistant message (pre-tool thinking or preamble text) before opening
+    // the tool row so the post-tool reply starts a new message below the tools.
+    if (self.message_open) {
+        try self.close_open_assistant_message(.end_turn, "");
+    }
+
     // Rule 10: record tool call arguments in Ymir's record.
     try self.append_record_parts(&.{ "Tool call ", ts.name, ": ", ts.args });
 

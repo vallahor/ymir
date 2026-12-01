@@ -1537,6 +1537,29 @@ pub fn skipped_folder(name: []const u8) bool {
     return false;
 }
 
+/// A folder the `@` file finder never enters: VCS internals and heavy generated trees.
+/// Unlike `skipped_folder` (used by `grep` and `find`), hidden folders such as `.config` or
+/// `.github` are entered so dotfiles repositories and config trees appear in `@` mentions.
+fn finder_skipped_folder(name: []const u8) bool {
+    if (std.mem.eql(u8, name, ".git")) return true;
+    for (SKIPPED_FOLDERS) |skipped| {
+        if (std.mem.eql(u8, name, skipped)) return true;
+    }
+    return false;
+}
+
+fn finder_skipped_subfolder(relative: []const u8, name: []const u8) bool {
+    if (finder_skipped_folder(name)) return true;
+    if (std.mem.eql(u8, name, "local") and
+        (std.mem.eql(u8, relative, ".ymir") or std.mem.endsWith(u8, relative, "/.ymir")))
+    {
+        return true;
+    }
+    return false;
+}
+
+const WalkVisibility = enum(u8) { visible, include_hidden };
+
 fn less_than(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
@@ -1868,6 +1891,19 @@ fn walk_until(
     access: ?*const Context,
     override: ?Override,
 ) Searcher.Error!Walk {
+    return walk_until_with(arena, io, top, start, stop, access, override, .visible);
+}
+
+fn walk_until_with(
+    arena: std.mem.Allocator,
+    io: Io,
+    top: []const u8,
+    start: []const u8,
+    stop: Stop,
+    access: ?*const Context,
+    override: ?Override,
+    visibility: WalkVisibility,
+) Searcher.Error!Walk {
     const library = if (access != null and access.?.library_root != null) access else null;
     const under = Searcher.scope_of(top, start);
     const ignore_top = if (under != null) top else start;
@@ -1945,7 +1981,11 @@ fn walk_until(
             if (library != null and entry.kind != .directory and entry.kind != .file) continue;
             const name = try arena.dupe(u8, entry.name);
             if (entry.kind == .directory) {
-                if (override != null or !skipped_folder(name)) try folders.append(arena, name);
+                const skip = switch (visibility) {
+                    .visible => skipped_folder(name),
+                    .include_hidden => finder_skipped_subfolder(relative, name),
+                };
+                if (override != null or !skip) try folders.append(arena, name);
             } else {
                 if (Ignore.kind_of_name(name)) |kind| ignore_files.insert(kind);
                 try names.append(arena, name);
@@ -1973,7 +2013,7 @@ fn walk_until(
                 if (kept.excluded(path)) continue;
                 forced = glob_matches(kept.glob, path);
             }
-            if (!forced and is_hidden(name)) continue;
+            if (!forced and visibility == .visible and is_hidden(name)) continue;
             if (!forced and ruled and ignore.ignored_by(
                 here.levels,
                 try join_relative(arena, from_top, name),
@@ -2138,6 +2178,85 @@ pub const Ranked = struct { paths: []const []const u8, backend: Searcher.Backend
 /// that lists them (or the walk) gives them and `rank` orders them. So an ignore rule fff does
 /// not follow (`.git/info/exclude`, a `.gitignore`) hides a file here too. A path with a link at
 /// any part is left out (search/confine.zig): the finder never names a file outside the project.
+fn fff_covers_finder(
+    arena: std.mem.Allocator,
+    io: Io,
+    searcher: *Searcher,
+    root: []const u8,
+    stop: Stop,
+) Searcher.Error!bool {
+    const rescans = switch (try searcher.finder_cover_get()) {
+        .kept => |covered| return covered,
+        .check => |rescans| rescans,
+    };
+    const covered = covered: {
+        const walked = try walk_until_with(
+            arena,
+            io,
+            root,
+            root,
+            stop,
+            null,
+            null,
+            .include_hidden,
+        );
+        if (walked.truncated) break :covered false;
+        const indexed = try searcher.fff_indexed(
+            arena,
+            root,
+            WALK_FILES_MAX,
+            stop,
+        ) orelse break :covered false;
+        break :covered try fff_covered_finder(arena, walked.files.items, indexed);
+    };
+    try searcher.finder_cover_put(rescans, covered);
+    return covered;
+}
+
+fn fff_covered_finder(
+    arena: std.mem.Allocator,
+    files: []const []const u8,
+    indexed: []const fff.IndexedFile,
+) error{OutOfMemory}!bool {
+    assert(indexed.len <= fff.RESULTS_MAX);
+    var walked: std.StringHashMapUnmanaged(void) = .empty;
+    try walked.ensureTotalCapacity(arena, @intCast(files.len));
+    for (files) |file| walked.putAssumeCapacity(file, {});
+    var kept: usize = 0;
+    for (indexed) |file| {
+        if (finder_leaves_out(file.path)) continue;
+        if (!walked.contains(file.path)) return false;
+        kept += 1;
+    }
+    return kept == files.len;
+}
+
+fn search_files_finder(
+    arena: std.mem.Allocator,
+    io: Io,
+    search: Search,
+    root: []const u8,
+) Searcher.Error!Walk {
+    const searcher = search.searcher orelse
+        return walk_until_with(arena, io, root, root, search.stop, null, null, .include_hidden);
+    const found = try searcher.files_after_fff(
+        arena,
+        root,
+        .finder,
+        WALK_FILES_MAX,
+        search.stop,
+    ) orelse
+        return walk_until_with(arena, io, root, root, search.stop, null, null, .include_hidden);
+    var result: Walk = .{ .truncated = found.truncated, .backend = found.backend };
+    try result.files.ensureTotalCapacity(arena, found.paths.len);
+    for (found.paths) |path| {
+        if (finder_leaves_out(path)) continue;
+        result.files.appendAssumeCapacity(path);
+    }
+    std.mem.sort([]const u8, result.files.items, {}, walk_order);
+    return result;
+}
+
 pub fn ranked_files(
     arena: std.mem.Allocator,
     io: Io,
@@ -2150,10 +2269,10 @@ pub fn ranked_files(
     assert(query.len <= rank.QUERY_BYTES_MAX);
     if (search.searcher) |searcher| {
         if (try searcher.ranked(arena, query, limit, search.stop)) |paths| covered: {
-            if (!try fff_covers(arena, io, searcher, root, root, search.stop)) break :covered;
+            if (!try fff_covers_finder(arena, io, searcher, root, search.stop)) break :covered;
             var kept: std.ArrayList([]const u8) = try .initCapacity(arena, paths.len);
             for (paths) |path| {
-                if (!walk_leaves_out(path)) kept.appendAssumeCapacity(path);
+                if (!finder_leaves_out(path)) kept.appendAssumeCapacity(path);
             }
             return .{
                 .paths = try plain_files(arena, io, root, kept.items, search.stop),
@@ -2161,7 +2280,7 @@ pub fn ranked_files(
             };
         }
     }
-    const listed = try search_files(arena, io, search, root, root, .list);
+    const listed = try search_files_finder(arena, io, search, root);
     const best = try rank.best(arena, query, listed.files.items, limit);
     return .{
         .paths = try plain_files(arena, io, root, best, search.stop),
@@ -2203,6 +2322,21 @@ fn walk_leaves_out(relative: []const u8) bool {
         // The last part is the file.
         if (parts.index == null) return is_hidden(part);
         if (skipped_folder(part)) return true;
+    }
+    return false;
+}
+
+/// A path the `@` file finder never lists: under `.git`, under `.ymir/local`, under a skipped
+/// folder, or an `.env` file blocked by the hard-lock floor.
+fn finder_leaves_out(relative: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, relative, '/');
+    var prev: []const u8 = "";
+    while (parts.next()) |part| {
+        // The last part is the file.
+        if (parts.index == null) return rules.env_file(part);
+        if (finder_skipped_folder(part)) return true;
+        if (std.mem.eql(u8, prev, ".ymir") and std.mem.eql(u8, part, "local")) return true;
+        prev = part;
     }
     return false;
 }
@@ -7867,6 +8001,109 @@ test "harness files: the file finder leaves out a link outside and a file under 
     );
     try testing.expectEqual(1, ranked.paths.len);
     try testing.expectEqualStrings("main.txt", ranked.paths[0]);
+}
+
+// no reference test: git grep -n 'config\|zshrc\|hidden' a0301b53d -- src/fff/ finds no dotfile
+// finder test (in a0301b53d, fff and git ls-files include dotfiles and dot-folders by default).
+test "harness files: the file finder lists dotfiles and dot-folder files while excluding .git, .ymir/local, .env and ignored files" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.context.root;
+    try fixture.put(".git/config", "[core]\n");
+    try fixture.put(".gitignore", "nushell/*.txt\n");
+    try fixture.put("README.md", "# configs\n");
+    try fixture.put("ghostty/.config/ghostty/config", "font-size = 14\n");
+    try fixture.put("hypr/.config/hypr/hyprland.conf", "monitor = ,\n");
+    try fixture.put("zsh/.zshrc", "export PATH=$PATH\n");
+    try fixture.put("nushell/ignored.txt", "skip\n");
+    try fixture.put(".ymir/local/project.db", "db\n");
+    try fixture.put(".ymir/settings.json", "{}\n");
+    try fixture.put(".env", "SECRET=1\n");
+    try fixture.put(".env.example", "SECRET=\n");
+    try fixture.put("node_modules/pkg/index.js", "module.exports = 1;\n");
+
+    const expect_paths = struct {
+        fn check(paths: []const []const u8) !void {
+            var has_readme = false;
+            var has_ghostty = false;
+            var has_hypr = false;
+            var has_zshrc = false;
+            var has_gitignore = false;
+            var has_ymir_settings = false;
+            var has_env_example = false;
+            for (paths) |p| {
+                if (std.mem.eql(u8, p, "README.md")) has_readme = true;
+                if (std.mem.eql(u8, p, "ghostty/.config/ghostty/config")) has_ghostty = true;
+                if (std.mem.eql(u8, p, "hypr/.config/hypr/hyprland.conf")) has_hypr = true;
+                if (std.mem.eql(u8, p, "zsh/.zshrc")) has_zshrc = true;
+                if (std.mem.eql(u8, p, ".gitignore")) has_gitignore = true;
+                if (std.mem.eql(u8, p, ".ymir/settings.json")) has_ymir_settings = true;
+                if (std.mem.eql(u8, p, ".env.example")) has_env_example = true;
+                try testing.expect(!std.mem.startsWith(u8, p, ".git/"));
+                try testing.expect(!std.mem.startsWith(u8, p, ".ymir/local/"));
+                try testing.expect(!std.mem.eql(u8, p, ".env"));
+                try testing.expect(!std.mem.eql(u8, p, "nushell/ignored.txt"));
+                try testing.expect(!std.mem.startsWith(u8, p, "node_modules/"));
+            }
+            try testing.expect(has_readme);
+            try testing.expect(has_ghostty);
+            try testing.expect(has_hypr);
+            try testing.expect(has_zshrc);
+            try testing.expect(has_gitignore);
+            try testing.expect(has_ymir_settings);
+            try testing.expect(has_env_example);
+        }
+    }.check;
+
+    // Builtin walk arm
+    const walked = try ranked_files(
+        arena,
+        testing.io,
+        .{ .stop = Stop.after_ms(testing.io, null, 20_000) },
+        root,
+        "",
+        32,
+    );
+    try testing.expectEqual(Searcher.Backend.builtin, walked.backend);
+    try expect_paths(walked.paths);
+
+    // rg arm (when rg is on PATH)
+    if (testing.environ.getAlloc(arena, "PATH")) |path_env| {
+        var rg_searcher: Searcher = .init(testing.allocator, testing.io, root);
+        defer rg_searcher.deinit();
+        try rg_searcher.configure(.{ .order = .rg, .path_env = path_env });
+        const rg_ranked = try ranked_files(
+            arena,
+            testing.io,
+            .{ .searcher = &rg_searcher, .stop = Stop.after_ms(testing.io, null, 20_000) },
+            root,
+            "",
+            32,
+        );
+        try expect_paths(rg_ranked.paths);
+    } else |_| {}
+
+    // fff arm (when YMIR_FFF_LIB is set)
+    if (testing.environ.getAlloc(arena, "YMIR_FFF_LIB")) |library| {
+        var fff_searcher: Searcher = .init(testing.allocator, testing.io, root);
+        defer fff_searcher.deinit();
+        try fff_searcher.configure(.{
+            .order = .fff,
+            .path_env = testing.environ.getAlloc(arena, "PATH") catch "",
+            .fff = .{ .override = library },
+        });
+        const fff_ranked = try ranked_files(
+            arena,
+            testing.io,
+            .{ .searcher = &fff_searcher, .stop = Stop.after_ms(testing.io, null, 20_000) },
+            root,
+            "",
+            32,
+        );
+        try expect_paths(fff_ranked.paths);
+    } else |_| {}
 }
 
 test "harness files: fff covers a search only when it indexes the walked files and no other, and grep skips its binary ones" {

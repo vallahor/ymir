@@ -104,11 +104,19 @@ pub const Preset = struct {
     diff_remove_gutter: ?Rgba = null,
     diff_line_number: ?Rgba = null,
     diff_selection_gutter: ?Rgba = null,
+    diff_add_ink: ?Rgba = null,
+    diff_remove_ink: ?Rgba = null,
+    diff_fills: DiffFills = .mixed,
     notice_success_border: ?Rgba = null,
     session_current_ink: ?Rgba = null,
     colors: Colors,
     code: Code,
 };
+
+/// Where the diff line fills of a preset come from. `mixed`: the theme's green and red at
+/// `DIFF_LINE_PERCENT` over the panel fill. `preset`: the preset's own `diff_add` and
+/// `diff_remove`, from a source key.
+pub const DiffFills = enum(u8) { mixed, preset };
 
 /// The 16 ANSI colors as most terminals set them (xterm defaults). The `terminal` preset names
 /// a terminal color by its value here; a terminal shows it as its index.
@@ -189,7 +197,7 @@ pub const DIFF_LINE_PERCENT: u8 = 10;
 pub fn theme(id: ThemeId) Theme {
     const chosen = preset(id);
     var colors = chosen.colors;
-    if (chosen.source == .rgb) {
+    if (chosen.source == .rgb and chosen.diff_fills == .mixed) {
         const panel = colors.get(chosen.panel_fill);
         colors.set(.diff_add, mix(panel, colors.get(.success), DIFF_LINE_PERCENT));
         colors.set(.diff_remove, mix(panel, colors.get(.danger), DIFF_LINE_PERCENT));
@@ -205,6 +213,8 @@ pub fn theme(id: ThemeId) Theme {
         .diff_remove_gutter = chosen.diff_remove_gutter,
         .diff_line_number = chosen.diff_line_number,
         .diff_selection_gutter = chosen.diff_selection_gutter,
+        .diff_add_ink = chosen.diff_add_ink,
+        .diff_remove_ink = chosen.diff_remove_ink,
         .notice_success_border = chosen.notice_success_border,
         .session_current_ink = chosen.session_current_ink,
     };
@@ -387,8 +397,10 @@ const TERMINAL: Preset = .{
 /// tree-sitter groups of targino.nvim (https://github.com/vallahor/targino.nvim,
 /// lua/targino/init.lua at de5677577bc006752afd2ad83eaa8237bd09a18a); the UI colors are the
 /// keys of the owner's Zed theme "Targino Dark Theme". The comment of each value names its
-/// source key. The danger, success, warning and diff colors have no source key: they are the
-/// theme's own adaptation. The scrim has no value in the sources: it is the canvas, dimmed.
+/// source key. The danger, success and warning colors have no source key: they are the
+/// theme's own adaptation. The diff fills and inks are the Zed keys (user 12-01): a hunk
+/// background is composited over editor.background, as Zed draws it. The scrim has no value in
+/// the sources: it is the canvas, dimmed.
 /// The comment and control keyword colors are dark on purpose and stay as the source has them.
 const TARGINO: Preset = .{
     .name = "Targino",
@@ -398,6 +410,9 @@ const TARGINO: Preset = .{
     .diff_remove_gutter = hex("#502533"),
     .diff_selection_gutter = hex("#3c2e3c"),
     .diff_line_number = hex("#493441"), // zed editor.line_number
+    .diff_add_ink = hex("#1a563f"), // zed version_control.added
+    .diff_remove_ink = hex("#9d2640"), // zed version_control.deleted
+    .diff_fills = .preset,
     .notice_success_border = hex("#887589"),
     .colors = semantic_colors(.{
         .none = Rgba{},
@@ -418,8 +433,8 @@ const TARGINO: Preset = .{
         .warning = hex("#af7c55"),
         .selection = hex("#291c28"), // zed element.selected
         .text_selection = hex("#2d1524"), // zed element.selection_background
-        .diff_add = hex("#141a15"),
-        .diff_remove = hex("#1c1519"),
+        .diff_add = hex("#14221d"), // zed editor.diff_hunk.added.background #1a563f40
+        .diff_remove = hex("#2e151b"), // zed editor.diff_hunk.deleted.background #9d264033
         .hover = hex("#20151f"), // zed element.hover
         .strong = hex("#c2adb0"), // zed terminal.bright_foreground
         .faint = hex("#5d595d"), // zed icon.disabled, text.disabled

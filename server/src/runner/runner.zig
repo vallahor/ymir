@@ -868,6 +868,10 @@ pub fn open(
         };
     }
     runner.turns = runner.count_turns() catch return error.Session;
+    runner.end_stale_requests() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Session,
+    };
     runner.end_stale_turn() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Session,
@@ -1109,6 +1113,50 @@ fn count_turns(runner: *Runner) !i64 {
     defer statement.finalize();
     _ = try statement.step();
     return statement.column_int(0);
+}
+
+fn end_stale_requests(runner: *Runner) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const StaleReq = struct { request: []const u8, turn: ?[]const u8, item: ?[]const u8 };
+    var stale: std.ArrayList(StaleReq) = .empty;
+    {
+        var statement = try runner.writer.db.prepare(
+            "SELECT json_extract(o.data, '$.data.request'), o.turn, o.item FROM event o " ++
+                "WHERE o.type = 'request.opened' AND json_valid(o.data) " ++
+                "AND NOT EXISTS (SELECT 1 FROM event r WHERE r.type = 'request.resolved' " ++
+                "AND json_valid(r.data) AND json_extract(r.data, '$.data.request') = " ++
+                "json_extract(o.data, '$.data.request')) ORDER BY o.seq ASC",
+        );
+        defer statement.finalize();
+        while (try statement.step()) {
+            const req = statement.column_text(0);
+            if (req.len == 0) continue;
+            const turn = statement.column_text(1);
+            const item = statement.column_text(2);
+            try stale.append(arena, .{
+                .request = try arena.dupe(u8, req),
+                .turn = if (turn.len > 0) try arena.dupe(u8, turn) else null,
+                .item = if (item.len > 0) try arena.dupe(u8, item) else null,
+            });
+        }
+    }
+    for (stale.items) |entry| {
+        const resolved: protocol.RequestResolvedData = .{
+            .request = entry.request,
+            .decision = .{ .json = "{\"cancelled\":true}" },
+            .author = LOCAL_AUTHOR,
+        };
+        _ = try runner.publish(
+            .@"request.resolved",
+            entry.turn,
+            entry.item,
+            LOCAL_AUTHOR,
+            resolved,
+            null,
+        );
+    }
 }
 
 fn end_stale_turn(runner: *Runner) !void {
@@ -5169,6 +5217,13 @@ fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message)
     var result: protocol.FsReadResult = .{ .size = @intCast(size) };
     if (std.unicode.utf8ValidateSlice(bytes)) {
         result.text = bytes;
+        if (runner.highlighter) |highlighter| {
+            if (highlighter.grammar_of_path(params.path)) |grammar| {
+                var budget: highlight.Budget = .{};
+                const found = try highlighter.spans(arena, grammar, bytes, &budget);
+                result.spans = try highlight.wire_spans(arena, found);
+            }
+        }
     } else {
         const encoder = std.base64.standard.Encoder;
         result.base64 = encoder.encode(try arena.alloc(u8, encoder.calcSize(bytes.len)), bytes);
@@ -5665,12 +5720,6 @@ pub fn grammar_poll(runner: *Runner) !void {
 
 fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.VcsDiffParams, arena, message) orelse return;
-    // A repository's local config can name filters. Never run Git in an untrusted tree.
-    if (runner.untrusted_root != null) return runner.reply_kind(
-        message.id,
-        .forbidden,
-        "Trust the working tree before reading its Git diff.",
-    );
     if (params.path) |path| {
         if (path.len == 0 or path.len > std.fs.max_path_bytes or std.fs.path.isAbsolute(path) or
             std.mem.findAny(u8, path, "\\:\x00") != null)
@@ -5726,6 +5775,8 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         }
     }
 
+    // Override repo-local helper settings so read-only Git diff is safe even before trust
+    // (a0301b53d:src/git/run.odin:12).
     const fixed = [_][]const u8{
         "git",
         "--no-optional-locks",
@@ -5736,6 +5787,12 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         "core.fsmonitor=false",
         "-c",
         "core.quotePath=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "diff.external=",
         if (against == null) "diff-files" else "diff-index",
         "--patch",
         "--relative",
@@ -5807,7 +5864,11 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         message.method,
         "diff is not UTF-8",
     );
-    const diff_files = try diff_meta.parse_diff_files(arena, out.stdout);
+    const parsed_files = try diff_meta.parse_diff_files(arena, out.stdout);
+    const diff_files = if (runner.highlighter) |highlighter|
+        try highlight.attach_diff_highlights(highlighter, arena, out.stdout, parsed_files)
+    else
+        parsed_files;
     try runner.reply(message.id, protocol.VcsDiffResult{
         .diff = out.stdout,
         .files = diff_files,

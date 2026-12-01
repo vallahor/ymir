@@ -1063,6 +1063,8 @@ pub const SettingsWriteResult = struct {
     seq: i64,
 };
 
+pub const HighlightSpan = [3]u32;
+
 pub const VcsFileStatus = enum(u8) { added, modified, deleted, renamed };
 
 pub const VcsDiffFile = struct {
@@ -1072,6 +1074,7 @@ pub const VcsDiffFile = struct {
     is_test: bool = false,
     added: i64 = 0,
     deleted: i64 = 0,
+    spans: []const HighlightSpan = &.{},
 };
 
 pub const VcsDiffParams = struct {
@@ -1115,6 +1118,8 @@ pub const FsReadResult = struct {
     last_line: ?i64 = null,
     total_lines: ?i64 = null,
     truncated: bool = false,
+    /// The tree-sitter code spans of `text`; empty: no grammar.
+    spans: []const HighlightSpan = &.{},
 };
 
 pub const XSessionTrashParams = struct {

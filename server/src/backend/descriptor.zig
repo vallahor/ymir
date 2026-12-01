@@ -636,11 +636,10 @@ pub fn probe_version(
         .net = .{ .mode = .off },
     };
 
+    _ = clock;
     var missing: Capabilities = .empty;
-    var output = guard_module.run(
-        gpa,
-        io,
-        clock,
+    const prepared = guard_module.prepare(
+        arena,
         guard,
         .{
             .profile = &profile,
@@ -651,7 +650,6 @@ pub fn probe_version(
             },
             .accepted = accepted,
         },
-        timeout_ns,
         &missing,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -664,10 +662,38 @@ pub fn probe_version(
             return .{ .failed = msg };
         },
     };
-    defer output.deinit(gpa);
 
-    if (output.timed_out) return .timed_out;
-    if (!output.end.success()) {
+    var child_env: std.process.Environ.Map = .init(arena);
+    for (prepared.env) |entry| {
+        const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
+        if (std.process.Environ.Map.validateKeyForPut(key)) try child_env.put(key, value);
+    }
+    const clamped_ns: i96 = @intCast(@min(timeout_ns, @as(u64, std.math.maxInt(i64))));
+    const timeout: std.Io.Timeout = .{
+        .duration = .{ .raw = .fromNanoseconds(clamped_ns), .clock = .awake },
+    };
+    const result = std.process.run(gpa, io, .{
+        .argv = prepared.argv,
+        .environ_map = &child_env,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+        .timeout = timeout.toDeadline(io),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Timeout => return .timed_out,
+        else => {
+            const msg = try std.fmt.allocPrint(
+                gpa,
+                "{s}: version probe could not run ({s})",
+                .{ desc.product, @errorName(err) },
+            );
+            return .{ .failed = msg };
+        },
+    };
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+
+    if (!result.term.success()) {
         const msg = try std.fmt.allocPrint(
             gpa,
             "{s}: version probe exited without success",
@@ -675,8 +701,8 @@ pub fn probe_version(
         );
         return .{ .failed = msg };
     }
-    if (Semver.parse(output.stdout)) |ver| return .{ .ok = ver };
-    if (Semver.parse(output.stderr)) |ver| return .{ .ok = ver };
+    if (Semver.parse(result.stdout)) |ver| return .{ .ok = ver };
+    if (Semver.parse(result.stderr)) |ver| return .{ .ok = ver };
     const msg = try std.fmt.allocPrint(
         gpa,
         "{s}: could not parse version output",
@@ -1220,4 +1246,46 @@ test "backend_descriptor: below-minimum version, missing executable and probe ti
         "Sample Agent: version probe timed out",
         r_slow.error_message().?,
     );
+}
+
+// no reference test: `git grep -n "LoopExists" a0301b53d` finds nothing;
+// Zig runner threads own a Loop, so version probing during session model/list must not create one.
+test "backend_descriptor: discovery succeeds while current thread already owns a Loop" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    const Loop = @import("../loop/loop.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const bin_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(bin_path);
+    const exe = try write_fake_exe(
+        gpa,
+        io,
+        tmp.dir,
+        "loop-agent",
+        "#!/bin/sh\necho 'loop-agent 1.5.21'\n",
+    );
+    defer gpa.free(exe);
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("PATH", bin_path);
+
+    var clock: SystemClock = .init(io);
+    var loop = try Loop.init(gpa, io, clock.clock(), .{});
+    defer loop.deinit();
+
+    const guard = guard_module.detect(gpa, io, guard_module.Kind.native());
+    var cache: DiscoveryCache = .init(gpa);
+    defer cache.deinit();
+
+    var desc = sample_descriptor();
+    desc.id = "loop-agent";
+    desc.exe_paths = &.{};
+    desc.exe_names = &.{"loop-agent"};
+    const found = try cache.discover(io, clock.clock(), &guard, .full, &desc, &env, null);
+    try testing.expect(found.is_offered());
+    try testing.expectEqual(Semver{ .major = 1, .minor = 5, .patch = 21 }, found.ready.version);
 }
