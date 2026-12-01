@@ -8,6 +8,7 @@ const model = @import("workers.zig");
 const state_file = @import("state.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
+const thinking_levels = @import("thinking_levels.zig");
 const provider_usage = @import("ymir_client").provider_usage;
 
 const Allocator = std.mem.Allocator;
@@ -69,6 +70,8 @@ pub const PageOptions = struct {
     prewalk: bool = false,
     project_root: []const u8 = "",
     session_id: []const u8 = "",
+    general_thinking: []const u8 = "",
+    project_thinking: ?*const thinking_levels.ProjectThinkingView = null,
 
     pub const DEFAULT: PageOptions = .{};
 };
@@ -255,8 +258,8 @@ pub fn draw(
     if (@backingInt(profiles.selected) > max_idx) profiles.selected = @fromBackingInt(max_idx);
     profiles.field = .none;
 
-    try profiles.draw_profiles_section(ctx, options, palette, status);
     try profiles.draw_limits_section(ctx, select_state, options);
+    try profiles.draw_profiles_section(ctx, options, palette, status);
 }
 
 fn draw_profiles_section(
@@ -1302,7 +1305,7 @@ fn draw_limits_section(
     try quota_row(ctx, select_state, &options.worker_quota_confirm, def.worker_quota_confirm);
     try cleanup_row(ctx, select_state, &options.workers_cleanup_s, def.workers_cleanup_s);
     try quit_row(ctx, select_state, &options.quit_workers, def.quit_workers);
-    try profiles.thinking_workers_row(ctx, select_state);
+    try profiles.thinking_workers_row(ctx, select_state, options);
     try prewalk_row(ctx, &options.prewalk, def.prewalk);
 }
 
@@ -1505,52 +1508,29 @@ fn thinking_workers_row(
     profiles: *WorkerProfiles,
     ctx: *Context,
     select_state: *controls.Select,
+    options: *const PageOptions,
 ) Error!void {
     const config = &profiles.config;
-    const row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Workers' thinking",
-        .description = "The workers' value, over the project's and General's. " ++
-            "A worker start's effort wins over it.",
-        .dirty = config.thinking.len > 0,
-        .control_width = controls.px(ctx, 240, 22),
-    });
-    defer controls.settings_row_end(ctx);
-    if (row.reset) {
-        config.thinking = "";
-        profiles.changed = true;
-        ctx.refresh(@src());
-    }
-    var labels: [THINKING_VALUES.len + 2][]const u8 = undefined;
-    var vals: [THINKING_VALUES.len + 2][]const u8 = undefined;
-    labels[0] = "Inherit (adaptive from Default)";
-    vals[0] = "";
-    var count: usize = 1;
-    var current: ?u32 = if (config.thinking.len == 0) 0 else null;
-    for (THINKING_VALUES) |val| {
-        if (std.mem.eql(u8, config.thinking, val)) current = @intCast(count);
-        labels[count] = val;
-        vals[count] = val;
-        count += 1;
-    }
-    if (current == null and config.thinking.len > 0) {
-        current = @intCast(count);
-        labels[count] = config.thinking;
-        vals[count] = config.thinking;
-        count += 1;
-    }
-    const shown = if (current) |at| labels[at] else labels[0];
-    if (try controls.select(ctx, @src(), select_state, labels[0..count], current, .{
-        .tag = "thinking_workers",
-        .width = 240,
-        .text = shown,
-    })) |picked| {
-        const chosen = vals[picked];
-        config.thinking = if (chosen.len > 0)
-            try config.arena.allocator().dupe(u8, chosen)
-        else
-            "";
-        profiles.changed = true;
-        ctx.refresh(@src());
+    const empty_project: thinking_levels.ProjectThinkingView = .{};
+    const project_view = options.project_thinking orelse &empty_project;
+    switch (try thinking_levels.draw_workers_row(
+        ctx,
+        select_state,
+        project_view,
+        options.general_thinking,
+        config.thinking,
+    )) {
+        .none => {},
+        .reset => {
+            config.thinking = "";
+            profiles.changed = true;
+            ctx.refresh(@src());
+        },
+        .set => |chosen| {
+            config.thinking = try config.arena.allocator().dupe(u8, chosen);
+            profiles.changed = true;
+            ctx.refresh(@src());
+        },
     }
 }
 

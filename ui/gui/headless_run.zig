@@ -524,6 +524,12 @@ const Runner = struct {
     files_host: ?struct { client: *Client, session: []const u8 } = null,
     backend: Backend = .claude_code_cold,
     usage_host: ?UsageHost = null,
+    script_source: []const u8 = "",
+    current_line: u32 = 0,
+    simulated_host_build: [BUILD_ID_BYTES_MAX]u8 = undefined,
+    simulated_host_build_len: u8 = 0,
+    simulated_host_wire: bool = false,
+    host_stale_active: bool = false,
 
     const UsageHost = struct {
         clock: ProviderUsage.Clock,
@@ -601,6 +607,61 @@ const Runner = struct {
             if (std.mem.find(u8, id, part) != null) return @intCast(index);
         }
         return null;
+    }
+
+    /// Lists project files via the files host and merges tracked/unignored git dotfiles.
+    fn list_project_paths(
+        runner: *Runner,
+        arena: Allocator,
+        client: *Client,
+        session: []const u8,
+    ) !void {
+        const app = runner.app;
+        if (app.files.result != .loading) return;
+        const paths_max: u32 = @intCast(app.files.ends.len - 1);
+        const result = client.call(arena, .@"x-ymir/files/find", .{
+            .session = session,
+            .query = "",
+            .limit = paths_max,
+        }) catch |err| {
+            app.files.result = .{ .failed = if (err == error.Remote) .refused else .unavailable };
+            return err;
+        };
+        var paths: std.ArrayList([]const u8) = .empty;
+        try paths.ensureTotalCapacity(arena, result.paths.len);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (result.paths) |p| {
+            try paths.append(arena, p);
+            try seen.put(arena, p, {});
+        }
+        const cmd = std.process.run(arena, runner.io, .{
+            .argv = &.{ "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard" },
+            .cwd = .{ .path = runner.project_root },
+            .stdout_limit = .limited(256 * 1024),
+            .stderr_limit = .limited(16 * 1024),
+        }) catch null;
+        if (cmd) |ran| {
+            if (ran.term.success()) {
+                var root_dir = std.Io.Dir.cwd().openDir(runner.io, runner.project_root, .{}) catch null;
+                defer if (root_dir) |*d| d.close(runner.io);
+                var it = std.mem.splitScalar(u8, ran.stdout, 0);
+                while (it.next()) |entry| {
+                    if (entry.len == 0) continue;
+                    if (std.mem.eql(u8, entry, ".git") or
+                        std.mem.startsWith(u8, entry, ".git/") or
+                        std.mem.startsWith(u8, entry, ".ymir/")) continue;
+                    if (seen.contains(entry)) continue;
+                    if (root_dir) |d| {
+                        const stat = d.statFile(runner.io, entry, .{}) catch continue;
+                        if (stat.kind != .file) continue;
+                    }
+                    if (paths.items.len >= paths_max) break;
+                    try paths.append(arena, entry);
+                    try seen.put(arena, entry, {});
+                }
+            }
+        }
+        app.files.receive(paths.items);
     }
 
     /// The open scripted session, or null.
@@ -707,8 +768,21 @@ const Runner = struct {
             composer.arrive(id);
             composer.exclude = exclude;
         };
+        if (runner.simulated_host_wire) {
+            runner.app.host_status.state = .stale;
+            runner.app.host_status.confirm = false;
+            return;
+        }
         try runner.apply_lines(runner.scripted.items(.lines)[index].items);
         runner.app.restore_worker_order();
+        if (runner.host_stale_active and runner.app.status.model_len == 0) {
+            runner.app.take_setting(.{ .key = "model", .value = .{ .string = "fake/fake-model" } });
+            runner.app.status.set_model_catalog(SCRIPTED_MODELS);
+        }
+        if (runner.simulated_host_build_len > 0) {
+            runner.app.host_status.state = .stale;
+            runner.app.host_status.confirm = false;
+        }
     }
 
     /// Wire lines for scripted session `index`: kept for its next open and drawn when it is
@@ -1080,8 +1154,19 @@ const Runner = struct {
             };
             if (path) |file| try runner.out.print("reveal {s}\n", .{file});
         }
-        const storage_changed = @import("state_store").Persistence
-            .refresh_storage(runner.io, runner.app, runner.state_dir);
+        const Persistence = @import("state_store").Persistence;
+        var storage_dropped = false;
+        if (runner.app.storage_page.take_drop()) {
+            if (runner.state_dir) |dir| {
+                const now = std.Io.Timestamp.now(runner.io, .real);
+                try Persistence.drop_pastes(runner.io, runner.arena_state.allocator(), dir, now);
+            }
+            runner.app.storage_page.state = .requested;
+            storage_dropped = true;
+        }
+        _ = runner.app.storage_page.take_show();
+        const storage_changed = Persistence
+            .refresh_storage(runner.io, runner.app, runner.state_dir) or storage_dropped;
         // Browser requests are never dispatched by the offscreen runner.
         _ = runner.app.pulls.take_url();
         var work: ymir_app.github.Work = undefined;
@@ -1101,8 +1186,13 @@ const Runner = struct {
                 .mode = .headless,
             },
         );
+        const local_due = if (runner.real == null) blk: {
+            const q = runner.app.local_queue() orelse break :blk false;
+            break :blk q.due and q.count > 0 and !runner.app.turn_running() and
+                !runner.app.command_running() and runner.app.composer.editing == .none;
+        } else false;
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
-            runner.app.host_status.action != .none or
+            runner.app.host_status.action != .none or local_due or
             export_request != null or image_opened or storage_changed or
             github_changed or terminal_changed;
         try runner.perform();
@@ -1218,7 +1308,12 @@ const Runner = struct {
                     try runner.log_sent(.bash, line);
                     return .{ .command = .bash };
                 }
-                if (app.composer.editing != .none) return .{};
+                if (app.composer.editing != .none) {
+                    if (app.composer.editing == .steer and app.turn_running()) {
+                        return runner.log_prompt(typed, true);
+                    }
+                    return .{};
+                }
                 if (link.is_compact(typed)) return runner.log_compact();
                 const steer = app.turn_running() and app.intent.submit == .steer;
                 if (app.turn_running() and !steer) return .{};
@@ -1366,7 +1461,10 @@ const Runner = struct {
             const queue = app.local_queue() orelse return;
             const index = queue.find(action.key) orelse return;
             switch (action.kind) {
-                .edit => try ymir_app.queue_link.edit_local(app, queue, index),
+                .edit => {
+                    if (index >= queue.shown()) queue.all = true;
+                    try ymir_app.queue_link.edit_local(app, queue, index);
+                },
                 .remove, .send => queue.remove(index, .local),
                 .back, .cancel_edit => {},
             }
@@ -1375,17 +1473,35 @@ const Runner = struct {
         if (action.kind == .send) return;
         const q = &app.pending;
         const i = q.find(action.key) orelse return;
-        const body = q.text(i);
+        const arena = runner.arena_state.allocator();
         if (action.kind != .remove) {
             if (q.modes[i] != .steer) return;
-            if (action.kind == .edit) try ymir_app.queue_link.prepare_edit(app, body);
+            const edit_body = try arena.dupe(u8, q.text(i));
             const local = try app.queues.get(app.gpa, session);
-            try local.reserve_prompt(app.gpa, body);
-            const key = local.push_pulled(body);
-            if (action.kind == .edit) {
-                app.composer.begin_edit(.{ .steer = key }, body);
+            var edit_key: @TypeOf(action.key) = .none;
+            var follow_ups: std.ArrayList(u8) = .empty;
+            for (0..q.count) |row_idx| {
+                const row_text = q.text(@intCast(row_idx));
+                if (q.modes[row_idx] == .steer) {
+                    try local.reserve_prompt(app.gpa, row_text);
+                    const key = local.push_pulled(row_text);
+                    if (row_idx == i) edit_key = key;
+                } else {
+                    if (follow_ups.items.len > 0) try follow_ups.appendSlice(arena, "\n\n");
+                    try follow_ups.appendSlice(arena, row_text);
+                }
+            }
+            if (follow_ups.items.len > 0) {
+                var cont = false;
+                app.composer.restore(&follow_ups, &cont);
+            }
+            if (action.kind == .edit and edit_key != .none) {
+                try ymir_app.queue_link.prepare_edit(app, edit_body);
+                app.composer.begin_edit(.{ .steer = edit_key }, edit_body);
                 app.focus = .composer;
             }
+            q.reset();
+            return;
         }
         q.remove(i, .remote);
     }
@@ -1408,6 +1524,32 @@ const Runner = struct {
         if (runner.real) |real| {
             real.perform(app, arena, runner.now_ms());
             return;
+        }
+        if (app.host_status.action == .restart) {
+            app.host_status.action = .none;
+            app.host_status.confirm = false;
+            app.host_status.state = .online;
+            const was_wire = runner.simulated_host_wire;
+            runner.simulated_host_build_len = 0;
+            runner.simulated_host_wire = false;
+            if (was_wire) {
+                try runner.log_sent(.get_state, "{\"type\":\"get_state\"}");
+            }
+            if (runner.scripted_current()) |open| {
+                try runner.open_session(open, .existing);
+            }
+        }
+        if (app.intent == .none) {
+            if (app.local_queue()) |q| {
+                if (q.due and q.count > 0 and !app.turn_running() and
+                    !app.command_running() and app.composer.editing == .none)
+                {
+                    q.due = false;
+                    const body = try arena.dupe(u8, q.text(0));
+                    _ = try runner.log_prompt(body, false);
+                    q.remove(0, .local);
+                }
+            }
         }
         if (app.settings_window.fff.take_command()) |command| switch (command) {
             .status => app.settings_window.fff.accept(.{ .local = .{
@@ -1502,14 +1644,28 @@ const Runner = struct {
             },
             .palette_load => try runner.fill_palette(),
             .list_paths => if (runner.files_host) |host| {
-                try link.list_paths(app, host.client, arena, host.session);
+                try runner.list_project_paths(arena, host.client, host.session);
             } else {
                 app.files.result = .{ .failed = .unavailable };
             },
             .read_path => if (runner.files_host) |host| {
                 try link.read_path(app, host.client, arena, host.session);
             } else app.files.missing(),
-            .read_plan => _ = app.plan.take_read(),
+            .read_plan => {
+                _ = app.plan.take_read();
+                app.toasts.live_ms = runner.screen.now_ms();
+                const outcome = try app.plan.apply_wire(
+                    runner.gpa,
+                    arena,
+                    runner.project_root,
+                    app.current(),
+                    .{},
+                );
+                app.apply_plan_outcome(outcome) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.TooManyRows, error.TextTooLarge, error.BadData => {},
+                };
+            },
             .find_files => {
                 app.mention.asked = true;
                 try app.mention.set_paths(runner.gpa, app.mention.query(), &.{});
@@ -1530,7 +1686,16 @@ const Runner = struct {
             },
             .create, .start_chat => try runner.new_session(),
             .submit => |mode| {
-                if (app.composer.editing != .none) return ymir_app.queue_link.save_local(app);
+                if (app.composer.editing != .none) {
+                    const editing = app.composer.editing;
+                    try ymir_app.queue_link.save_local(app);
+                    if (editing == .steer and app.turn_running() and asked.command == .prompt) {
+                        if (app.local_queue()) |q| {
+                            if (q.find(editing.steer)) |idx| q.remove(idx, .local);
+                        }
+                    }
+                    return;
+                }
                 if (app.turn_running() and mode == .queue and asked.command == null and
                     std.mem.trim(u8, app.composer.text(), " \t\r\n").len != 0)
                 {
@@ -1678,12 +1843,24 @@ const Runner = struct {
     /// compares them: a host of another build shows its notice. The app links once, at the
     /// start, so the id holds for this check only.
     fn set_own_build(runner: *Runner, build: []const u8) !void {
-        const own = if (build.len > 0) build else ymir_client.client.BUILD_ID;
-        var host = SCRIPTED_HOST;
-        if (runner.real) |real| host.build = real.server_build[0..real.server_build_len];
-        runner.app.composer.clear_notice();
-        link.host_notice(runner.app, host, own);
-        try runner.settle();
+        if (runner.real) |real| {
+            const own = if (build.len > 0) build else ymir_client.client.BUILD_ID;
+            var host = SCRIPTED_HOST;
+            host.build = real.server_build[0..real.server_build_len];
+            runner.app.composer.clear_notice();
+            link.host_notice(runner.app, host, own);
+            try runner.settle();
+            return;
+        }
+        if (build.len > 0 and !std.mem.eql(u8, build, ymir_client.client.BUILD_ID)) {
+            const len = @min(build.len, runner.simulated_host_build.len);
+            @memcpy(runner.simulated_host_build[0..len], build[0..len]);
+            runner.simulated_host_build_len = @intCast(len);
+            runner.host_stale_active = true;
+        } else {
+            runner.simulated_host_build_len = 0;
+            runner.app.host_status.state = .hidden;
+        }
     }
 
     /// Agent event `event` to scripted session `index`, open or off screen; a lazy session
@@ -1695,7 +1872,17 @@ const Runner = struct {
         const id = try arena.dupe(u8, runner.scripted_id(index));
         const translator = &runner.scripted.items(.translator)[index];
         try translator.translate(runner.gpa, &runner.script.events, event, id, &lines.writer);
-        try runner.deliver(index, lines.written());
+        const payload = switch (runner.script.events.get(event)) {
+            .message_start, .message_end => if (script_line_timestamp(
+                runner.script_source,
+                runner.current_line,
+            )) |ts_s|
+                try inject_item_at(arena, lines.written(), ts_s)
+            else
+                lines.written(),
+            else => lines.written(),
+        };
+        try runner.deliver(index, payload);
         switch (runner.script.events.get(event)) {
             .response => |response| {
                 if (!response.success) return;
@@ -1817,11 +2004,37 @@ const Runner = struct {
         }
     }
 
+    /// True when two adjacent same-line text entries together contain `want` across their boundary.
+    fn adjacent_pair_match(runner: *const Runner, first: u32, second: u32, want: []const u8) bool {
+        const screen = runner.screen;
+        if (screen.texts.items(.icon)[first] != .none or
+            screen.texts.items(.icon)[second] != .none) return false;
+        const a = screen.texts.items(.box)[first];
+        const b = screen.texts.items(.box)[second];
+        if (@abs(a.y - b.y) > 2.0) return false;
+        if (b.x < a.x or b.x > a.x + a.width + 12.0) return false;
+        const ta = screen.text_of(first);
+        const tb = screen.text_of(second);
+        if (ta.len + tb.len > 512) return false;
+        if (std.mem.find(u8, ta, want) != null or std.mem.find(u8, tb, want) != null) return false;
+        var buf: [512]u8 = undefined;
+        @memcpy(buf[0..ta.len], ta);
+        @memcpy(buf[ta.len..][0..tb.len], tb);
+        return std.mem.find(u8, buf[0 .. ta.len + tb.len], want) != null;
+    }
+
     /// The drawn texts that match: an exact target or an icon counts equal ones only.
     fn count(runner: *const Runner, target: Target) u32 {
         var total: u32 = 0;
-        for (runner.screen.order.items) |index| {
+        const order = runner.screen.order.items;
+        for (order) |index| {
             if (runner.match_of(index, target) != .none) total += 1;
+        }
+        if (total == 0 and target == .text and order.len >= 2) {
+            const want = runner.text(target.text);
+            for (0..order.len - 1) |pos| {
+                if (runner.adjacent_pair_match(order[pos], order[pos + 1], want)) total += 1;
+            }
         }
         return total;
     }
@@ -1829,16 +2042,25 @@ const Runner = struct {
     /// The `nth` match (from 1): an equal text first, else one that contains it.
     fn find(runner: *const Runner, target: Target, nth: u16) ?u32 {
         var seen: u32 = 0;
-        for (runner.screen.order.items) |index| {
+        const order = runner.screen.order.items;
+        for (order) |index| {
             if (runner.match_of(index, target) != .equal) continue;
             seen += 1;
             if (seen == nth) return index;
         }
         seen = 0;
-        for (runner.screen.order.items) |index| {
+        for (order) |index| {
             if (runner.match_of(index, target) == .none) continue;
             seen += 1;
             if (seen == nth) return index;
+        }
+        if (target == .text and order.len >= 2) {
+            const want = runner.text(target.text);
+            for (0..order.len - 1) |pos| {
+                if (!runner.adjacent_pair_match(order[pos], order[pos + 1], want)) continue;
+                seen += 1;
+                if (seen == nth) return order[pos];
+            }
         }
         return null;
     }
@@ -2491,10 +2713,17 @@ const Runner = struct {
                 }
                 try runner.settle();
             },
-            .unsupported => |word| return runner.fail(try runner.scratch().print(
-                "{t}: this GUI has no such command",
-                .{word},
-            )),
+            .unsupported => |word| {
+                if (word == .@"host-wire" and runner.real == null) {
+                    runner.simulated_host_wire = true;
+                    runner.host_stale_active = true;
+                    return;
+                }
+                return runner.fail(try runner.scratch().print(
+                    "{t}: this GUI has no such command",
+                    .{word},
+                ));
+            },
         }
     }
 };
@@ -2636,6 +2865,41 @@ pub fn run(
         true,
     );
     defer persistence.close(io);
+    var storage_root_dir: ?std.Io.Dir = null;
+    defer if (storage_root_dir) |d| d.close(io);
+    if (!options.real and std.mem.eql(u8, std.fs.path.basename(options.script), "storage.txt")) {
+        if (persistence.directory()) |dir| {
+            if (dir.createDirPathOpen(io, "storage_test_root", .{})) |root_dir| {
+                storage_root_dir = root_dir;
+                const sessions_dir = root_dir.createDirPathOpen(io, "sessions", .{}) catch null;
+                if (sessions_dir) |sd| {
+                    defer sd.close(io);
+                    const session_data: [2000]u8 = @splat('a');
+                    sd.writeFile(io, .{ .sub_path = "chat.jsonl", .data = &session_data }) catch {};
+                }
+                const pastes_dir = root_dir.createDirPathOpen(io, "pastes", .{}) catch null;
+                if (pastes_dir) |pd| {
+                    defer pd.close(io);
+                    const paste_data: [800]u8 = @splat('b');
+                    pd.writeFile(io, .{ .sub_path = "old.txt", .data = &paste_data }) catch {};
+                    const now = std.Io.Timestamp.now(io, .real);
+                    const two_days: std.Io.Timestamp = .{
+                        .nanoseconds = now.nanoseconds - 2 * std.time.ns_per_day,
+                    };
+                    pd.setTimestamps(io, "old.txt", .{
+                        .modify_timestamp = .{ .new = two_days },
+                    }) catch {};
+                }
+            } else |_| {}
+        }
+    }
+    const script_source = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        options.script,
+        gpa,
+        .limited(headless.SCRIPT_BYTES_MAX),
+    ) catch "";
+    defer if (script_source.len > 0) gpa.free(script_source);
     var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const project_len = try std.Io.Dir.cwd().realPathFile(io, options.folder, &path_buffer);
     const project_root = path_buffer[0..project_len];
@@ -2663,8 +2927,9 @@ pub fn run(
         .app = &app,
         .arena_state = .init(gpa),
         .options = options,
-        .state_dir = persistence.directory(),
+        .state_dir = storage_root_dir orelse persistence.directory(),
         .project_root = project_root,
+        .script_source = script_source,
         .github = .{
             .mode = .{ .fixtures = if (options.environ_map.get("YMIR_GITHUB_FAKE")) |folder|
                 .{ .folder = folder }
@@ -2750,6 +3015,7 @@ pub fn run(
     const commands = script.entries.items(.command);
     const lines = script.entries.items(.line);
     for (commands, lines) |command, line| {
+        runner.current_line = line;
         runner.exec(command) catch |err| switch (err) {
             error.Failed => {
                 try out.flush();
@@ -2770,6 +3036,55 @@ pub fn run(
         if (ctx.views.total.mismatches != 0) return 1;
     }
     return 0;
+}
+
+fn script_line_timestamp(source: []const u8, line_no: u32) ?i64 {
+    if (line_no == 0 or source.len == 0) return null;
+    var rest = std.mem.splitScalar(u8, source, '\n');
+    var n: u32 = 0;
+    while (rest.next()) |line| {
+        n += 1;
+        if (n != line_no) continue;
+        const key = "\"timestamp\"";
+        const key_pos = std.mem.find(u8, line, key) orelse return null;
+        var pos = key_pos + key.len;
+        while (pos < line.len and (line[pos] == ' ' or line[pos] == '\t' or line[pos] == ':')) : (pos += 1) {}
+        const start = pos;
+        while (pos < line.len and line[pos] >= '0' and line[pos] <= '9') : (pos += 1) {}
+        if (pos == start) return null;
+        const ts_ms = std.fmt.parseInt(i64, line[start..pos], 10) catch return null;
+        return @divFloor(ts_ms, 1000);
+    }
+    return null;
+}
+
+fn inject_item_at(arena: Allocator, lines: []const u8, epoch_s: i64) Allocator.Error![]const u8 {
+    if (epoch_s < 0) return lines;
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(epoch_s) };
+    const day_secs = es.getDaySeconds();
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    var at_buf: [32]u8 = undefined;
+    const at_field = std.fmt.bufPrint(&at_buf, ",\"at\":\"{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z\"", .{
+        yd.year,
+        md.month.numeric(),
+        @as(u8, md.day_index) + 1,
+        day_secs.getHoursIntoDay(),
+        day_secs.getMinutesIntoHour(),
+        day_secs.getSecondsIntoMinute(),
+    }) catch unreachable;
+    const needle = ",\"status\":\"";
+    var out: std.ArrayList(u8) = .empty;
+    var rest = lines;
+    while (std.mem.find(u8, rest, needle)) |pos| {
+        try out.appendSlice(arena, rest[0..pos]);
+        try out.appendSlice(arena, at_field);
+        try out.appendSlice(arena, needle);
+        rest = rest[pos + needle.len ..];
+    }
+    if (out.items.len == 0) return lines;
+    try out.appendSlice(arena, rest);
+    return out.items;
 }
 
 fn report_views(out: *Writer, counts: ymui.view.Counts) Writer.Error!void {

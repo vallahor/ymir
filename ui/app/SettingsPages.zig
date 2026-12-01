@@ -33,7 +33,10 @@ pub const HARD_LOCKS = [_][]const u8{
 };
 
 /// Client-side settings edited directly in Settings pages and persisted via state_bridge.zig.
+pub const StartAt = enum(u8) { cwd, git_root, home };
+
 pub const ClientSettings = struct {
+    start_at: StartAt = .cwd,
     notify: state.NotifyMode = .flash,
     notify_env: bool = false,
     ask: state.AskMode = .on,
@@ -122,7 +125,32 @@ pub fn set_trigger_symbol(table: *state.TriggerTable, index: usize, symbol: u21)
 
 /// General page client rows: Notifications and Questions
 /// (reference: src/gui/app_settings.odin:419-429).
-pub fn draw_general(ctx: *Context, cs: *ClientSettings) Error!void {
+pub fn draw_general(
+    ctx: *Context,
+    select_state: *controls.Select,
+    cs: *ClientSettings,
+) Error!void {
+    const start_labels = [_][]const u8{ "Launch folder", "Git root", "Home" };
+    const start_row = try controls.settings_row_begin(ctx, @src(), .{
+        .title = "Start at",
+        .description = "Where a new session opens when no folder is named",
+        .dirty = cs.start_at != .cwd,
+    });
+    if (start_row.reset) {
+        cs.start_at = .cwd;
+        ctx.refresh(@src());
+    }
+    const start_idx: u32 = @backingInt(cs.start_at);
+    if (try controls.select(ctx, @src(), select_state, &start_labels, start_idx, .{
+        .tag = "set_start_at",
+        .width = 160,
+        .text = start_labels[start_idx],
+    })) |picked| {
+        cs.start_at = @fromBackingInt(@as(u8, @intCast(picked)));
+        ctx.refresh(@src());
+    }
+    controls.settings_row_end(ctx);
+
     const notify_labels = [_][]const u8{ "Off", "Flash", "Flash + system" };
     const notify_note = if (cs.notify_env)
         "YMIR_NOTIFY in the environment overrides this"
@@ -171,6 +199,11 @@ pub fn draw_general(ctx: *Context, cs: *ClientSettings) Error!void {
 /// Appearance page rows for Chat width, Outline, Interface size, and Contrast
 /// (reference: src/gui/app_settings.odin:436-455).
 pub fn draw_appearance(ctx: *Context, cs: *ClientSettings, contrast: *i32) Error!void {
+    try draw_appearance_layout(ctx, cs);
+    try draw_appearance_scale(ctx, cs, contrast);
+}
+
+pub fn draw_appearance_layout(ctx: *Context, cs: *ClientSettings) Error!void {
     const width_labels = [_][]const u8{ "Comfortable", "Wide", "Full" };
     const width_row = try controls.settings_row_begin(ctx, @src(), .{
         .title = "Chat width",
@@ -207,21 +240,24 @@ pub fn draw_appearance(ctx: *Context, cs: *ClientSettings, contrast: *i32) Error
         ctx.refresh(@src());
     }
     controls.settings_row_end(ctx);
+}
 
+pub fn draw_appearance_scale(ctx: *Context, cs: *ClientSettings, contrast: *i32) Error!void {
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .gap = .lg,
+        .align_y = .center,
+        .padding_y = .xs,
+    });
+    defer ymui.row_end(ctx);
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Interface size",
-            .description = "Every text and control, together",
-            .dirty = cs.ui_scale != 100,
-        });
-        defer controls.settings_row_end(ctx);
-        if (row.reset) {
-            cs.ui_scale = 100;
-            ctx.refresh(@src());
-        }
+        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+        defer ymui.row_end(ctx);
+        _ = try ymui.label(ctx, @src(), "Interface size", .{ .wrap = .none });
+        try ymui.spacer(ctx, @src(), .none);
         var buf: [16]u8 = undefined;
         const label = std.mem.print(&buf, "{d}%", .{cs.ui_scale}) catch unreachable;
-        const delta = try controls.stepper(
+        const delta = try text_stepper(
             ctx,
             @src(),
             label,
@@ -243,21 +279,14 @@ pub fn draw_appearance(ctx: *Context, cs: *ClientSettings, contrast: *i32) Error
             ctx.refresh(@src());
         }
     }
-
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Contrast",
-            .description = "Dim text, borders and fills against the background",
-            .dirty = contrast.* != 100,
-        });
-        defer controls.settings_row_end(ctx);
-        if (row.reset) {
-            contrast.* = 100;
-            ctx.refresh(@src());
-        }
+        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+        defer ymui.row_end(ctx);
+        _ = try ymui.label(ctx, @src(), "Contrast", .{ .wrap = .none });
+        try ymui.spacer(ctx, @src(), .none);
         var buf: [16]u8 = undefined;
         const label = std.mem.print(&buf, "{d}%", .{contrast.*}) catch unreachable;
-        const delta = try controls.stepper(
+        const delta = try text_stepper(
             ctx,
             @src(),
             label,
@@ -279,6 +308,42 @@ pub fn draw_appearance(ctx: *Context, cs: *ClientSettings, contrast: *i32) Error
             ctx.refresh(@src());
         }
     }
+}
+
+fn text_stepper(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    value_text: []const u8,
+    can_down: bool,
+    can_up: bool,
+    options: controls.StepperOptions,
+) Error!i8 {
+    _ = try ymui.row_begin(ctx, src, .{
+        .key = options.key,
+        .gap = .sm,
+        .align_y = .center,
+    });
+    defer ymui.row_end(ctx);
+    const less = try ymui.button(ctx, @src(), "−", .{
+        .tag = options.less_tag,
+        .disabled = !can_down,
+    });
+    const scale = ctx.metrics.line / 20;
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = if (ctx.metrics.unit == .pixel) 64 * scale else 6 },
+        .height = .{ .fixed = if (ctx.metrics.unit == .pixel) 28 * scale else 1 },
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), value_text, .{ .wrap = .none });
+    ymui.box_end(ctx);
+    const more = try ymui.button(ctx, @src(), "+", .{
+        .tag = options.more_tag,
+        .disabled = !can_up,
+    });
+    if (less) return -1;
+    if (more) return 1;
+    return 0;
 }
 
 /// Chat page: display toggles, send key, and composer triggers
@@ -979,7 +1044,7 @@ test "settings pages: client pages render controls, hard locks, and restore hidd
 
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var screen: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1400 }, 1));
+    var screen: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
     defer screen.deinit();
 
     var hidden_projects: state.StringList = .empty;
@@ -1011,7 +1076,8 @@ test "settings pages: client pages render controls, hard locks, and restore hidd
         pub fn run(p: *@This(), c: *Context) Error!void {
             _ = try controls.page_column_begin(c, @src(), .{});
             defer controls.page_column_end(c);
-            try draw_general(c, &p.cs);
+            var sel: controls.Select = .{};
+            try draw_general(c, &sel, &p.cs);
             try draw_appearance(c, &p.cs, &p.contrast);
             try draw_chat(c, &p.cs);
             try draw_security_local(c, &p.cs);

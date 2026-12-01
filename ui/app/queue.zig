@@ -455,8 +455,15 @@ pub const Queue = struct {
         q.width = -1;
     }
 
-    fn shown(q: *const Queue) u32 {
+    pub fn shown(q: *const Queue) u32 {
         return if (q.count <= GROUP_LIMIT or q.all) q.count else GROUP_LIMIT - 1;
+    }
+
+    fn visible_lines(q: *const Queue, i: usize) u32 {
+        const n = q.ranges[i].len;
+        if (q.expanded[i]) return n;
+        if (n > 2 and q.image_counts[i] == 0) return @min(n, QUEUE_BUBBLE_LINES);
+        return @min(n, 1);
     }
 
     pub fn prepare(q: *Queue, gpa: Allocator, ctx: *ymui.Context, width: f32) Allocator.Error!u32 {
@@ -483,7 +490,7 @@ pub const Queue = struct {
             q.line = ctx.metrics.line;
         }
         var lines: u32 = @intFromBool(q.count > GROUP_LIMIT);
-        for (0..q.shown()) |i| lines += 1 + if (q.expanded[i]) q.ranges[i].len else @as(u32, 1);
+        for (0..q.shown()) |i| lines += 1 + q.visible_lines(i);
         return lines;
     }
 
@@ -521,7 +528,11 @@ pub const Queue = struct {
         var cursor: u32 = 0;
         if (q.count > GROUP_LIMIT) {
             if (window.first == 0) {
-                const title = if (q.all) "Show fewer queued messages" else "Show all messages";
+                var group_buf: [32]u8 = undefined;
+                const title = if (q.all)
+                    "Show fewer"
+                else
+                    std.mem.print(&group_buf, "Show all {d} queued", .{q.count}) catch unreachable;
                 if (try control(ctx, @src(), title, "queue_group")) {
                     q.all = !q.all;
                     ctx.refresh(@src());
@@ -533,7 +544,7 @@ pub const Queue = struct {
             if (cursor >= window.end) break;
             const key = q.keys[i];
             const range = q.ranges[i];
-            const count = if (q.expanded[i]) range.len else 1;
+            const count = q.visible_lines(i);
             if (cursor >= window.first) {
                 if (gap > 0 and i > 0 and cursor > window.first) {
                     _ = try ymui.row_begin(ctx, @src(), .{
@@ -551,7 +562,7 @@ pub const Queue = struct {
                     .clip_x = true,
                 });
                 const steer = q.modes[i] == .steer;
-                _ = try ymui.label(ctx, @src(), if (steer) "Pending steer" else "Queued", .{
+                _ = try ymui.label(ctx, @src(), if (steer) "Steer" else "Queued", .{
                     .role = .small,
                     .color = .accent,
                 });
@@ -590,7 +601,7 @@ pub const Queue = struct {
                     if (try control(ctx, @src(), "Send now", "queue_send"))
                         action = .{ .source = source, .key = key, .kind = .send };
                 }
-                if (range.len > 1) {
+                if (range.len > 1 and (q.expanded[i] or count < range.len)) {
                     const title = if (q.expanded[i]) "Show less" else "Show more";
                     if (try control(ctx, @src(), title, "queue_expand")) {
                         q.expanded[i] = !q.expanded[i];

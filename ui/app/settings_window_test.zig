@@ -1099,6 +1099,11 @@ test "Settings text controls: duplicate the selected profile and stack narrow ch
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1000 }, 1);
     s.app.settings_window.open_page(.workers);
     try s.settle();
+    try s.renderer.push(.{ .wheel = .{
+        .position = (try s.rect("settings_rows")).center(),
+        .delta = .{ .x = 0, .y = 20 },
+    } });
+    try s.settle();
     try s.click("worker_profile_1");
     try s.click("worker_profile_duplicate");
     const profiles = &s.app.worker_profiles;
@@ -1159,6 +1164,11 @@ test "Settings text controls: button widths and painted side insets at both dens
         try screen.settle();
         try expect_button_insets(&screen, "storage_refresh", "Refresh sizes", 12);
         screen.app.settings_window.open_page(.workers);
+        try screen.settle();
+        try screen.renderer.push(.{ .wheel = .{
+            .position = (try screen.rect("settings_rows")).center(),
+            .delta = .{ .x = 0, .y = 20 },
+        } });
         try screen.settle();
         try expect_button_insets(&screen, "worker_profile_duplicate", "Duplicate", 12);
         const narrow = ymui.Metrics.pixels(.{ .width = 560, .height = 1000 }, 1);

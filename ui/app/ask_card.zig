@@ -843,12 +843,13 @@ pub const AskCard = struct {
 
     /// The title (or `title · question` when collapsed), question dots, and fold chevron.
     fn draw_header(card: *AskCard, ctx: *Context, q: ask.Question) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
+        const head_id = try ymui.row_begin(ctx, @src(), .{
             .tag = "ask_head",
             .width = .grow,
             .gap = .xs,
             .align_y = .center,
         });
+        var dot_clicked = false;
         const title = if (q.header.len > 0) q.header else TEXT_QUESTION;
         _ = try ymui.label(ctx, @src(), title, .{ .role = .medium, .wrap = .none });
         if (card.collapsed) {
@@ -890,6 +891,7 @@ pub const AskCard = struct {
                 const target = ctx.target_of(dot) orelse continue;
                 if (shown and ymui.element.clicked(ctx, @src(), target)) {
                     card.go_to(@intCast(index));
+                    dot_clicked = true;
                 }
             }
         }
@@ -900,10 +902,20 @@ pub const AskCard = struct {
             .color = .muted,
             .wrap = .none,
         });
+        var fold_clicked = false;
         if (ctx.target_of(fold_id)) |target| {
             if (ymui.element.clicked(ctx, @src(), target)) {
                 card.collapsed = !card.collapsed;
                 ctx.refresh(@src());
+                fold_clicked = true;
+            }
+        }
+        if (!dot_clicked and !fold_clicked) {
+            if (ctx.target_of(head_id)) |target| {
+                if (ymui.element.clicked(ctx, @src(), target)) {
+                    card.collapsed = !card.collapsed;
+                    ctx.refresh(@src());
+                }
             }
         }
         ymui.row_end(ctx);
@@ -1127,7 +1139,6 @@ pub const AskCard = struct {
                 .role = .small,
                 .color = .muted,
                 .wrap = .none,
-                .icon = .message_square,
             });
             _ = try ymui.label(ctx, @src(), hit.snippet, .{
                 .key = key,

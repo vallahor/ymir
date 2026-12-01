@@ -174,7 +174,7 @@ test "queue controls: list fresh pending steers and local prompts without droppi
     defer s.deinit();
     try s.enqueue("next task");
     try s.pending();
-    try t.expect(s.visible("Pending steer"));
+    try t.expect(s.visible("Steer"));
     try t.expect(s.visible("steer text"));
     try t.expect(s.visible("next task"));
     for ([_][]const u8{ "timeline", "prompt", "status", "right_card", "sidebar_card" }) |tag| {
