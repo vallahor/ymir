@@ -97,6 +97,8 @@ pub const session = @import("session/session.zig");
 pub const workers = @import("workers/workers.zig");
 /// Durable nets: the handlers of a transition and their typed records.
 pub const nets = @import("nets/root.zig");
+/// Agent backends: external product clients driven with codemode as the only tool.
+pub const backend = @import("backend/root.zig");
 /// The session runner: one writer per session, its queue, its agent and its folders.
 pub const runner = struct {
     pub const runner = @import("runner/runner.zig");
@@ -309,6 +311,7 @@ test {
     _ = @import("session/session_test.zig");
     _ = @import("session/export.zig");
     _ = workers;
+    _ = backend;
     @import("std").testing.refAllDecls(runner.runner);
     _ = runner.runner;
     _ = runner.queue;
