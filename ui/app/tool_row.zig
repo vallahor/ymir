@@ -576,6 +576,69 @@ pub fn tool_silent(
     return std.mem.print(buffer, "No output for {s}", .{elapsed}) catch unreachable;
 }
 
+/// The most paths a group summary keeps apart; a path past it counts as a new one.
+pub const GROUP_PATHS_MAX = 256;
+
+/// Paths seen once each, for one summary call.
+pub const PathSet = struct {
+    paths: [GROUP_PATHS_MAX][]const u8 = undefined,
+    count: u32 = 0,
+
+    fn put(set: *PathSet, path: []const u8) void {
+        const kept = @min(set.count, GROUP_PATHS_MAX);
+        for (set.paths[0..kept]) |seen| {
+            if (std.mem.eql(u8, seen, path)) return;
+        }
+        if (kept < GROUP_PATHS_MAX) set.paths[kept] = path;
+        set.count +|= 1;
+    }
+};
+
+/// What a run of tools did: files read and edited (each once), searches, directories,
+/// commands, other tools, and failures. Add the tools in order with `add`.
+/// reference: src/gui/app_tool_groups.odin:83-108 (tool_group_summary)
+pub const GroupSummary = struct {
+    read: PathSet = .{},
+    edited: PathSet = .{},
+    searches: u32 = 0,
+    dirs: u32 = 0,
+    cmds: u32 = 0,
+    edits: u32 = 0,
+    others: u32 = 0,
+    failed: u32 = 0,
+
+    /// Counts the tool `name` on `subject` (its path or command).
+    pub fn add(s: *GroupSummary, name: []const u8, subject: []const u8, failed: bool) void {
+        if (failed) s.failed +|= 1;
+        const shown = tool_as(name, subject);
+        const Kind = enum { read, grep, ffgrep, find, fffind, ls, bash, edit, write };
+        const kind = std.meta.stringToEnum(Kind, shown) orelse {
+            s.others +|= 1;
+            return;
+        };
+        switch (kind) {
+            .read => {
+                // `cat f` reads f.
+                const bash = std.mem.eql(u8, name, "bash");
+                s.read.put(if (bash) bash_kind(subject).target else subject);
+            },
+            .grep, .ffgrep, .find, .fffind => s.searches +|= 1,
+            .ls => s.dirs +|= 1,
+            .bash => s.cmds +|= 1,
+            .edit, .write => {
+                s.edits +|= 1;
+                // A failed edit changed nothing.
+                if (!failed) s.edited.put(subject);
+            },
+        }
+    }
+
+    /// The files edited or written, each once.
+    pub fn files(s: *const GroupSummary) u32 {
+        return s.edited.count;
+    }
+};
+
 /// A bash result's exit status: the text the agent's bash tool ends a failed command with.
 pub const Exit = struct {
     /// The output without the status line.
