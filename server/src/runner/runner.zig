@@ -58,6 +58,8 @@ const skills_module = @import("skills.zig");
 const trust_module = @import("../settings/trust.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const Procs = @import("../harness/procs.zig");
+const net_wire = @import("net_wire.zig");
+const net_store = @import("../nets/store.zig");
 const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
@@ -3625,6 +3627,137 @@ fn backlog_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     try runner.reply(message.id, protocol.XBacklogClearResult{ .removed = removed });
 }
 
+fn net_failed(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    err: net_wire.Error,
+) !void {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return runner.reply_kind(id, .internal, try arena.print("net: {t}", .{err}));
+}
+
+/// `x-ymir/net/list`: lists durable net runs in project.db, newest updated first.
+fn net_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XNetListParams, arena, message) orelse return;
+    const asked = params.limit orelse net_store.LIST_LIMIT_DEFAULT;
+    if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
+    const limit: u32 = @intCast(@min(asked, net_store.LIST_LIMIT_MAX));
+    const result = net_wire.list(runner.project_db, arena, params.state, limit) catch |err|
+        return runner.net_failed(arena, message.id, err);
+    try runner.reply(message.id, result);
+}
+
+/// `x-ymir/net/get`: full durable net snapshot and recent log entries for history and replay.
+fn net_get(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XNetGetParams, arena, message) orelse return;
+    if (params.run.len == 0)
+        return runner.reply_path(message.id, "run", "run: expected a net run id");
+    const asked = params.log_limit orelse net_store.LOG_LIMIT_DEFAULT;
+    if (asked < 1) return runner.reply_path(message.id, "log_limit", "log_limit: at least 1");
+    const limit: u32 = @intCast(@min(asked, net_store.LOG_LIMIT_MAX));
+    const outcome = net_wire.get(
+        runner.gpa,
+        arena,
+        runner.project_db,
+        params.run,
+        limit,
+    ) catch |err| return runner.net_failed(arena, message.id, err);
+    switch (outcome) {
+        .not_found => return runner.reply_kind(
+            message.id,
+            .not_found,
+            try arena.print("no such net run: {s}", .{params.run}),
+        ),
+        .found => |snapshot| try runner.reply(message.id, snapshot),
+    }
+}
+
+/// `x-ymir/net/edit`: edits a live net fenced by `base` digest; emits durable `x-ymir/net.updated`.
+fn net_edit(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.XNetEditParams, arena, message) orelse return;
+    if (params.run.len == 0)
+        return runner.reply_path(message.id, "run", "run: expected a net run id");
+    const author = if (caller.author.id.len > 0) caller.author.id else runner.session_id;
+    const outcome = net_wire.edit(
+        runner.gpa,
+        arena,
+        runner.project_db,
+        params,
+        author,
+        runner.clock.wall_ms(),
+    ) catch |err| return runner.net_failed(arena, message.id, err);
+    switch (outcome) {
+        .not_found => return runner.reply_kind(
+            message.id,
+            .not_found,
+            try arena.print("no such net run: {s}", .{params.run}),
+        ),
+        .replied => |replied| {
+            var result = replied.result;
+            if (replied.event) |ev| {
+                result.seq = try runner.publish(
+                    .@"x-ymir/net.updated",
+                    null,
+                    null,
+                    caller.author,
+                    ev,
+                    null,
+                );
+            }
+            try runner.reply(message.id, result);
+        },
+    }
+}
+
+/// `x-ymir/net/control`: applies pause, resume, stop or step; emits durable `x-ymir/net.updated`.
+fn net_control(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.XNetControlParams, arena, message) orelse return;
+    if (params.run.len == 0)
+        return runner.reply_path(message.id, "run", "run: expected a net run id");
+    const author = if (caller.author.id.len > 0) caller.author.id else runner.session_id;
+    const outcome = net_wire.control(
+        runner.gpa,
+        arena,
+        runner.project_db,
+        params,
+        author,
+        runner.clock.wall_ms(),
+    ) catch |err| return runner.net_failed(arena, message.id, err);
+    switch (outcome) {
+        .not_found => return runner.reply_kind(
+            message.id,
+            .not_found,
+            try arena.print("no such net run: {s}", .{params.run}),
+        ),
+        .conflict => |reason| return runner.reply_kind(message.id, .conflict, reason),
+        .replied => |replied| {
+            var result = replied.result;
+            if (replied.event) |ev| {
+                result.seq = try runner.publish(
+                    .@"x-ymir/net.updated",
+                    null,
+                    null,
+                    caller.author,
+                    ev,
+                    null,
+                );
+            }
+            try runner.reply(message.id, result);
+        },
+    }
+}
+
 /// After a change of one item: `x-ymir/backlog.changed`, one notice line for the agent, and
 /// the item as the reply.
 fn backlog_changed(
@@ -3740,6 +3873,10 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/providers/signin" => runner.provider_signin(arena, message),
         .@"x-ymir/providers/custom" => runner.provider_custom(arena, message),
         .@"x-ymir/providers/models" => runner.provider_models(arena, message),
+        .@"x-ymir/net/list" => runner.net_list(arena, message),
+        .@"x-ymir/net/get" => runner.net_get(arena, message),
+        .@"x-ymir/net/edit" => runner.net_edit(arena, message, caller),
+        .@"x-ymir/net/control" => runner.net_control(arena, message, caller),
         else => runner.reply_unsupported(
             message.id,
             message.method,

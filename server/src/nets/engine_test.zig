@@ -967,3 +967,54 @@ test "nets engine: msg, ask_user and wait ops settle with typed res values in T.
         "{ans = \"yes\", run = \"yw_1\", status = \"pass\"}",
     });
 }
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets engine: step fires one transition of a paused run at a time" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t = try TestDb.init();
+    defer t.deinit();
+
+    const step_net =
+        "# net stepper\n\n" ++
+        "## Purpose\n\nTwo sequential lua transitions for step testing.\n\n" ++
+        "## Places\n\n| place | capacity | note |\n|---|---|---|\n" ++
+        "| a | - | start |\n| b | - | middle |\n| c | - | end |\n\n" ++
+        "## Transitions\n\n| transition | in | out | handler | note |\n" ++
+        "|---|---|---|---|---|\n" ++
+        "| t1 | a | b | lua | first |\n" ++
+        "| t2 | b | c | lua | second |\n\n" ++
+        "## Code\n\n```lua t1.run\nreturn {b = {tok.a + 1}}\n```\n\n" ++
+        "```lua t2.run\nreturn {c = {tok.b * 10}}\n```\n";
+    const tokens = [_]engine.StartToken{.{ .place = "a", .token = "2" }};
+    var run = try start_run(arena, t.db, "RSTEP", step_net, &tokens);
+    defer run.deinit(gpa);
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+
+    // Running state refuses step.
+    try testing.expectEqual(.not_running, try engine.step(&run, gpa, t.db, START_MS, &began));
+
+    // Pause, then step fires only t1 and stays paused.
+    try testing.expect(try engine.control(&run, gpa, t.db, .pause, "u", START_MS + 1));
+    try testing.expectEqual(.paused, run.state);
+    try testing.expectEqual(.fired, try engine.step(&run, gpa, t.db, START_MS + 2, &began));
+    try testing.expectEqual(.paused, run.state);
+    try testing.expectEqual(@as(u32, 1), run.firings);
+    try expect_tokens(arena, &run, "a", &.{});
+    try expect_tokens(arena, &run, "b", &.{"3"});
+    try expect_tokens(arena, &run, "c", &.{});
+
+    // Second step fires t2 and stays paused.
+    try testing.expectEqual(.fired, try engine.step(&run, gpa, t.db, START_MS + 3, &began));
+    try testing.expectEqual(.paused, run.state);
+    try testing.expectEqual(@as(u32, 2), run.firings);
+    try expect_tokens(arena, &run, "b", &.{});
+    try expect_tokens(arena, &run, "c", &.{"30"});
+
+    // Third step sees nothing enabled and no open ops: ends the run.
+    try testing.expectEqual(.ended, try engine.step(&run, gpa, t.db, START_MS + 4, &began));
+    try testing.expectEqual(.ended, run.state);
+}
