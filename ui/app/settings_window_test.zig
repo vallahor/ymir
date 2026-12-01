@@ -972,6 +972,53 @@ test "settings security: reference titles, notes and labels; sandbox off hides n
     try testing.expect(try s.shows_wrapped("No questions, except the hard locks"));
 }
 
+// reference: src/gui/app_settings.odin:400-418 (page_general: Agent, Start at, Prefer codemode,
+// Streamed codemode) and src/gui/app_search.odin:129 (Search with); texts:
+// src/i18n/i18n.odin:1961-1962 (set_driver) and :2036-2037 (srch_tool)
+test "settings general: reference titles and notes of the agent, codemode and search rows" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{ .key = "driver", .type = .string, .scopes = &.{.global}, .default = .{ .string = "ymir" } },
+        .{
+            .key = "codemode_preferred",
+            .type = .boolean,
+            .scopes = &.{.global},
+            .default = .{ .bool = true },
+        },
+        .{
+            .key = "codemode_stream",
+            .type = .string,
+            .scopes = &.{.global},
+            .default = .{ .string = "on" },
+        },
+        .{ .key = "search", .type = .string, .scopes = &.{.global}, .default = .{ .string = "fff" } },
+    });
+    try s.settle();
+    for ([_][]const u8{
+        "\"Agent\"", "\"Start at\"", "\"Prefer codemode\"", "\"Streamed codemode\"", "\"Search with\"",
+    }) |text| try testing.expect(s.shows(text));
+    try testing.expect(try s.shows_wrapped("ymir: ymir's own agent with the keys of Settings → " ++
+        "Providers. Claude Code: claude -p with your own Claude login (a subscription stays " ++
+        "inside Claude Code); its tool asks come to ymir's approval card. Claude Code sessions " ++
+        "run on the session host and are listed and reopened as other sessions; ymir's " ++
+        "workers, context folds and skills do not apply to them. New sessions only"));
+    try testing.expect(try s.shows_wrapped("The working folder of a session opened on a " ++
+        "folder: the launch folder (or the DIR given), or its git root. The project root " ++
+        "(.ymir, AGENTS.md, settings) is the git root either way. Applies the next time ymir " ++
+        "starts"));
+    try testing.expect(try s.shows_wrapped("Prefer safe multi-step tool flows in codemode. " ++
+        "Direct tools remain available. Custom workflow and safety controls take precedence."));
+    try testing.expect(try s.shows_wrapped("Run a codemode script's finished statements while " ++
+        "the model still writes it (native engine). Applies from the next answer."));
+    try testing.expect(try s.shows_wrapped("What ymir's agent greps and finds with first. When " ++
+        "it cannot run here, the next one answers (fff, then ripgrep, then ymir's built-in " ++
+        "search, which always runs). Each gives the same results. Applies to sessions started " ++
+        "from now on"));
+}
+
 test "settings window: the rich block toggle changes only the client preference" {
     var screen: Screen = undefined;
     try screen.init();
