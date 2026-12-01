@@ -1126,6 +1126,34 @@ test "settings fonts: the size rows explain what they change" {
     ));
 }
 
+// reference: src/gui/app_statusrow.odin:527-556 (settings_status_row), :584 (sfmt_inherit);
+// texts: src/i18n/i18n.odin:2264-2271, :2275-2294 (sfmt_*)
+test "settings status bar: the format note, fields list and inherit note" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.settings_window.open_page(.status_bar);
+    try s.settle();
+    try testing.expect(try s.shows_wrapped("What the line above the composer shows. {field} " ++
+        "shows a piece (click one below to insert it at the caret); {fill} takes the free " ++
+        "width, so what follows goes right (several fills share it, {fill:2} takes twice as " ++
+        "much; | is short for {fill}). A field with nothing to show disappears with one · " ++
+        "next to it. \\| and \\{ write the characters themselves. Other text is shown as typed."));
+    try testing.expect(s.shows("\"Fields\""));
+    const fields = .{
+        .{ "{ctx}", "context meter" },
+        .{ "{status:key}", "one extension status item" },
+        .{ "{error}", "build notes (else a banner; errors are toasts)" },
+        .{ "{more}", "the … button: Skills, plugins" },
+    };
+    inline for (fields) |field| {
+        try testing.expect(s.shows("\"" ++ field[0] ++ "\""));
+        try testing.expect(s.shows("\"" ++ field[1] ++ "\""));
+    }
+    try testing.expect(try s.shows_wrapped("Empty = inherit: a project's format wins over a " ++
+        "model's, which wins over the default."));
+}
+
 test "GUI status format: End and typing keep the field on one line" {
     var screen: Screen = undefined;
     try screen.init();
