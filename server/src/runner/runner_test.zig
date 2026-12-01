@@ -2377,6 +2377,63 @@ test "runner: a reload reads checks.json again and names a file that is not vali
     try testing.expect(count(bad, member) == 1);
 }
 
+/// Reloads the settings files, then checks the level and source that session/read shows.
+fn expect_thinking(
+    fixture: *Fixture,
+    runner: *Runner,
+    level: []const u8,
+    source: []const u8,
+) !void {
+    const reloaded = try send(fixture, runner, RELOAD);
+    defer testing.allocator.free(reloaded);
+    try testing.expectEqual(@as(usize, 0), count(reloaded, "\"error\":"));
+    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}";
+    const state = try send(fixture, runner, read);
+    defer testing.allocator.free(state);
+    const want = try testing.allocator.print(
+        "\"thinkingLevel\":\"{s}\",\"thinkingSource\":\"{s}\"",
+        .{ level, source },
+    );
+    defer testing.allocator.free(want);
+    try testing.expectEqual(@as(usize, 1), count(state, want));
+}
+
+// reference: src/agent_core/prefix_pin_test.odin:306
+// Not ported: the unknown parent value ("bogus") has no form in the parent's enum, and the
+// settings check refuses the older name "max" of the session's pick.
+test "runner: session/read names the thinking level in force and its source" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    const global = try std.fs.path.join(testing.allocator, &.{ fixture.root, "global.json" });
+    defer testing.allocator.free(global);
+    try put(fixture, "global.json", "{}");
+    try put(fixture, "local.json", "{}");
+    try put(fixture, "session.json", "{}");
+    fixture.fake.totals.model = "fake/m";
+    var options = fixture.options(fixture.root, names[0]);
+    options.settings_files.global = global;
+    options.settings_files.session = names[1];
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    try expect_thinking(fixture, &runner, "adaptive", "default");
+    try put(fixture, "global.json", "{\"thinking\":\"low\"}");
+    try expect_thinking(fixture, &runner, "low", "general");
+    try put(fixture, "local.json", "{\"thinking\":\"medium\"}");
+    try expect_thinking(fixture, &runner, "medium", "project");
+    runner.run_thinking = .{ .level = .high, .from = .workers };
+    try expect_thinking(fixture, &runner, "high", "workers");
+    runner.run_thinking = .{ .level = .xhigh, .from = .worker_start };
+    try expect_thinking(fixture, &runner, "xhigh", "worker_start");
+    // The session's pick wins over the parent's level.
+    runner.run_thinking = .{ .level = .high, .from = .workers };
+    try put(fixture, "session.json", "{\"thinking\":\"xhigh\"}");
+    try expect_thinking(fixture, &runner, "xhigh", "session");
+}
+
 test "runner: a reload with one bad layer changes nothing; a good one changes all layers" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

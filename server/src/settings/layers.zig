@@ -715,6 +715,40 @@ pub fn thinking_level(
     return std.meta.stringToEnum(ThinkingLevel, plain_string(merged.value.?).?).?;
 }
 
+/// Where the thinking level in force came from: `thinkingSource` of the session's
+/// `x-ymir/state`.
+pub const ThinkingSource = enum { session, worker_start, workers, project, general, default };
+
+/// The level a parent gave a worker run, and how: `start{effort=}` or Settings → Workers.
+pub const ThinkingParent = struct {
+    level: ThinkingLevel,
+    from: enum { worker_start, workers },
+};
+
+pub const Thinking = struct { level: ThinkingLevel, source: ThinkingSource };
+
+/// The level in force and its source. The first set wins: the session's pick, the parent's
+/// level, the project's setting, the global one, adaptive.
+/// Reference: src/agent_core/thinking.odin:23 (`thinking_resolve`).
+pub fn thinking_in_force(stack: *const Stack, parent: ?ThinkingParent) Thinking {
+    if (layer_thinking(stack, .session)) |level| return .{ .level = level, .source = .session };
+    if (parent) |given| return .{ .level = given.level, .source = switch (given.from) {
+        .worker_start => .worker_start,
+        .workers => .workers,
+    } };
+    // The project's local file first, then the shared one.
+    const project = layer_thinking(stack, .project) orelse layer_thinking(stack, .project_shared);
+    if (project) |level| return .{ .level = level, .source = .project };
+    if (layer_thinking(stack, .global)) |level| return .{ .level = level, .source = .general };
+    return .{ .level = .adaptive, .source = .default };
+}
+
+/// The `thinking` value of one layer; null: none or not a level.
+fn layer_thinking(stack: *const Stack, layer: Layer) ?ThinkingLevel {
+    const json = stack.get(layer).get("thinking") orelse return null;
+    return ThinkingLevel.parse(plain_string(json) orelse return null);
+}
+
 /// An explicit session pick wins over the parent's effort. The parent wins over other layers.
 pub fn thinking_level_with_parent(
     gpa: std.mem.Allocator,
