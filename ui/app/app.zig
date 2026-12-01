@@ -99,6 +99,9 @@ pub const Intent = union(enum) {
     /// Start chat on the start view: make a session with the model and thinking level picked
     /// there, then open it (lesson 128).
     start_chat,
+    /// Start worktree on the start view: create a git worktree via `x-ymir/worktree/create` and
+    /// open a new chat session in it (lesson 128).
+    start_worktree,
     /// Send the composer's text: `turn/start` (with no open session, make one first).
     submit: wire.TurnMode,
     /// Request a context summary without submitting a prompt.
@@ -204,6 +207,11 @@ pub const App = struct {
     worker_profiles: @import("WorkerProfiles.zig"),
     terminals: @import("TerminalTabs.zig") = .{},
     storage_page: @import("StoragePage.zig") = .{},
+    start_worktree: start_view.WorktreePrompt = .{},
+    /// Optional fixed timezone offset (seconds) for ask_who / message times;
+    /// null with local_time uses local timezone.
+    tz_offset_s: ?i64 = null,
+    local_time: bool = false,
     workers_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).workers_cleanup_s,
     /// At most this many workers run at once: the note of a queued worker names it.
     workers_max: i32 = @as(@import("state.zig").Settings, .{}).workers_max,
@@ -1064,7 +1072,11 @@ pub const App = struct {
         const index = app.find_session(id);
         const group = if (index) |i| app.sessions.items[i].project else 0;
         const branch = app.side.projects[group].branch.get();
-        app.diff.load_ordered(files, branch, "HEAD") catch |err| {
+        var base_copy: [diff_view.BRANCH_BYTES_MAX]u8 = undefined;
+        const base_slice = app.diff.base();
+        const blen = @min(base_slice.len, base_copy.len);
+        @memcpy(base_copy[0..blen], base_slice[0..blen]);
+        app.diff.load_ordered(files, branch, base_copy[0..blen]) catch |err| {
             app.composer.set_notice(.failure, "Cannot display changes: {t}", .{err});
         };
     }
@@ -1677,6 +1689,12 @@ pub const App = struct {
                 try app.draw_terminal(ctx)
             else switch (app.diff.surface) {
                 .diff => diff: {
+                    const worker_active = app.active_worker_tab() != null;
+                    if (app.diff.worker.active != worker_active) {
+                        app.diff.worker.active = worker_active;
+                        if (!worker_active) app.diff.worker.clear();
+                        app.diff_pending = app.current() != null;
+                    }
                     const changes = ymir_client.diff;
                     var turn_buffer: [changes.TURNS_MAX]changes.TurnRef = undefined;
                     const turns: []const changes.TurnRef = if (app.diff.source_menu)
@@ -2148,6 +2166,16 @@ pub const App = struct {
         if (finding and (popup == .card or popup == .palette or popup == .skills or
             (popup == .grammars and !above))) try timeline_view.Find.close(&app.view, ctx);
         if (timeline_lines > 0) {
+            var worker_refs_buf: [worker_tabs.WORKERS_MAX]timeline_view.WorkerRef = undefined;
+            const worker_n = @min(app.worker_count(), worker_tabs.WORKERS_MAX);
+            for (0..worker_n) |wi| {
+                const idx: u32 = @intCast(wi);
+                worker_refs_buf[wi] = .{
+                    .index = idx,
+                    .run_id = app.workers.session_id(idx),
+                    .task = app.worker_label(idx),
+                };
+            }
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = timeline_lines,
                 .height = if (pixels) @max(0, center.timeline_height -
@@ -2161,11 +2189,16 @@ pub const App = struct {
                 .queued = queued,
                 .stopping = stopping,
                 .root = app.project_root(),
+                .paths = &app.paths,
+                .session = app.current(),
+                .has_dialog = center.card_row != null,
+                .workers = worker_refs_buf[0..worker_n],
             });
             if (app.view.take_source()) |target| app.open_source(ctx, target);
             if (app.view.take_open_diff()) |request| {
                 app.open_turn_diff(ctx, request.turn, request.path);
             }
+            if (app.view.take_open_worker()) |worker_index| app.open_worker(worker_index);
             if (app.view.take_run()) |command| try app.run_in_terminal(ctx, command);
         }
         const session = app.current() orelse "";
@@ -2297,6 +2330,7 @@ pub const App = struct {
                     ctx.refresh(@src());
                 },
                 .start_chat => app.ask(.start_chat),
+                .start_worktree => app.ask(.start_worktree),
                 .open => |index| app.ask(.{ .open = index }),
             }
             ymui.column_end(ctx);
@@ -2616,6 +2650,8 @@ pub const App = struct {
                     .timeline = &app.timeline,
                     .io = app.composer.image_io,
                     .cwd = app.project_root(),
+                    .tz_offset_s = app.tz_offset_s,
+                    .local_time = app.local_time,
                 };
                 const answer = try app.card.draw(ctx, view, &sources);
                 if (sources.open) |target| app.open_source(ctx, target);

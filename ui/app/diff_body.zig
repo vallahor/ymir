@@ -434,8 +434,9 @@ fn code(
     ymui.row_end(ctx);
 }
 
-/// The row's code with the find hits tinted; the current hit has the stronger fill, as the
-/// conversation's find bar marks it (timeline_find.zig Marks.label).
+/// The row's code with the find hits tinted; in pixel mode uses the find highlight hue with
+/// alpha 110 + 1px border (alpha 220) for the current hit and alpha 45 for other hits.
+/// reference: src/gui/app_diff_find.odin:89-113 (find_row)
 fn marked_code(
     ctx: *Context,
     line: []const u8,
@@ -443,13 +444,47 @@ fn marked_code(
     marks: Marks,
 ) Error!void {
     var at: u32 = 0;
+    const pixels = ctx.metrics.unit == .pixel;
     for (marks.hits, 0..) |hit, n| {
         const start = @min(hit.start, line.len);
         const end = @min(hit.end, line.len);
         if (start < at or end <= start) continue;
         try code(ctx, line[at..start], at, spans, .none);
         const current = if (marks.current) |c| c == n else false;
-        try code(ctx, line[start..end], start, spans, if (current) .text_selection else .selection);
+        if (pixels) {
+            const base = ctx.options.theme.rgba(.warning);
+            const fill: Rgba = .{
+                .r = base.r,
+                .g = base.g,
+                .b = base.b,
+                .a = if (current) 110 else 45,
+            };
+            const border: ?Rgba = if (current)
+                .{ .r = base.r, .g = base.g, .b = base.b, .a = 220 }
+            else
+                null;
+            const id = try ctx.make_id(@src(), .{ .number = start });
+            try ymui.element.styled_open(ctx, id, .{
+                .states = .{},
+                .look = .{ .fill = if (current) .text_selection else .selection },
+                .fill_override = fill,
+                .radius = .inner,
+                .border = if (current) .thin else .none,
+            }, .{
+                .key = .{ .number = start },
+                .direction = .row,
+                .fill = if (current) .text_selection else .selection,
+                .border = if (current) .thin else .none,
+                .border_color = .warning,
+                .border_override = border,
+                .radius = .inner,
+            });
+            try timeline_view.draw_code(.{}, ctx, line[start..end], 0, start, spans, .text);
+            ymui.row_end(ctx);
+        } else {
+            const tint: ymui.command.ColorToken = if (current) .text_selection else .selection;
+            try code(ctx, line[start..end], start, spans, tint);
+        }
         at = end;
     }
     try code(ctx, line[at..], at, spans, .none);

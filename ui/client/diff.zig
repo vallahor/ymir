@@ -10,12 +10,20 @@ pub const Patch = struct {
 
 pub const FileInput = struct {
     path: []const u8,
+    old_path: []const u8 = "",
+    status: wire.VcsFileStatus = .modified,
+    is_test: bool = false,
     add: u32 = 0,
     del: u32 = 0,
     patch: []const u8 = "",
     spans: []const timeline.CodeSpan = &.{},
     /// Independent recorded patches. Git inputs use `patch` and `spans` instead.
     parts: []const Patch = &.{},
+};
+
+pub const DiffFiles = struct {
+    files: []const FileInput,
+    truncated: bool = false,
 };
 
 pub const Error = std.mem.Allocator.Error || error{ BadPatch, TooManyFiles };
@@ -71,6 +79,56 @@ pub fn files(arena: std.mem.Allocator, patch: []const u8, limit: usize) Error![]
     }
     if (result.items.len > 0) result.items[result.items.len - 1].patch = patch[start..];
     return result.items;
+}
+
+/// Parse `result.diff` and enrich each file with S8 `result.files` metadata (`status`,
+/// `is_test`, `old_path`, `added`, `deleted`). Files reported in `result.files` whose patches
+/// were omitted (e.g. binary or size-truncated) are still included and mark `truncated`.
+pub fn files_from_result(
+    arena: std.mem.Allocator,
+    result: wire.VcsDiffResult,
+    limit: usize,
+) Error!DiffFiles {
+    const parsed = try files(arena, result.diff, limit);
+    if (result.files.len == 0) return .{ .files = parsed, .truncated = false };
+    var out: std.ArrayList(FileInput) = .empty;
+    try out.ensureTotalCapacity(arena, @min(@max(parsed.len, result.files.len), limit));
+    var truncated = false;
+    for (result.files) |meta| {
+        if (out.items.len >= limit) {
+            truncated = true;
+            break;
+        }
+        var found: ?FileInput = null;
+        for (parsed) |item| {
+            if (std.mem.eql(u8, item.path, meta.path)) {
+                found = item;
+                break;
+            }
+        }
+        var entry = found orelse FileInput{ .path = meta.path };
+        if (found == null and result.diff.len > 0 and (meta.added > 0 or meta.deleted > 0)) {
+            truncated = true;
+        }
+        entry.status = meta.status;
+        entry.is_test = meta.is_test;
+        entry.old_path = meta.old_path orelse "";
+        if (meta.added > 0) entry.add = @intCast(@min(meta.added, std.math.maxInt(u32)));
+        if (meta.deleted > 0) entry.del = @intCast(@min(meta.deleted, std.math.maxInt(u32)));
+        out.appendAssumeCapacity(entry);
+    }
+    for (parsed) |item| {
+        if (out.items.len >= limit) break;
+        var seen = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing.path, item.path)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) out.appendAssumeCapacity(item);
+    }
+    return .{ .files = out.items, .truncated = truncated };
 }
 
 // Match the diff store's input limits. The store also bounds decoded rows and display bytes.

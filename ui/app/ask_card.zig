@@ -82,7 +82,33 @@ const CELL_POINTS = 8;
 /// Bytes of a quote in its chip's tooltip.
 const QUOTE_TIP_BYTES = 400;
 const LABEL_BYTES_MAX = 512;
-const TIP_BYTES_MAX = QUOTE_TIP_BYTES + 1024;
+/// Lines of context above and below a file ref's target line in its tooltip.
+/// reference: src/gui/app_ask_refs.odin:41 (ASK_EXCERPT_LINES)
+pub const ASK_EXCERPT_LINES: u32 = 2;
+/// Max bytes per line in a file ref excerpt.
+/// reference: src/gui/app_ask_refs.odin:184 (min(len(l), 160))
+pub const ASK_EXCERPT_LINE_BYTES: u32 = 160;
+const EXCERPTS_MAX = 64;
+const EXCERPT_BYTES_MAX = (2 * ASK_EXCERPT_LINES + 1) * (ASK_EXCERPT_LINE_BYTES + 24);
+const TIP_BYTES_MAX = QUOTE_TIP_BYTES + EXCERPT_BYTES_MAX + 512;
+
+/// One pending bounded `fs/read` request for a file ref excerpt (`ask_ref_text`).
+pub const ExcerptRequest = struct {
+    key: []const u8,
+    path: []const u8,
+    start_line: u32,
+    end_line: u32,
+    target_line: u32,
+};
+
+const ExcerptState = enum(u8) { wanted, asked, ready };
+
+const ExcerptEntry = struct {
+    state: ExcerptState = .wanted,
+    path: []const u8 = "",
+    target_line: u32 = 0,
+    text: []const u8 = "",
+};
 
 /// What a draw of the card reads besides the card: which paths exist and the session's rows.
 /// A click on a file/image chip sets `open`; a click on a quote chip or Related hit sets `goto`.
@@ -94,6 +120,9 @@ pub const Sources = struct {
     io: ?std.Io = null,
     cwd: []const u8 = "",
     paste_dir: []const u8 = "",
+    /// Timezone offset in seconds for `ask_who`; null uses `local_time` when true, else UTC.
+    tz_offset_s: ?i64 = null,
+    local_time: bool = false,
     open: ?SourceTarget = null,
     goto: ?ask_refs.Hit = null,
 };
@@ -161,6 +190,8 @@ pub const AskCard = struct {
     number_bytes: [NUMBER_BYTES_MAX]u8 = undefined,
     /// Per quote of the refs: where it is in the session, looked up once per card.
     quotes: std.StringHashMapUnmanaged(?ask_refs.Hit) = .empty,
+    /// Per file ref (`path:line`): cached excerpt lines read once per card (`ask_ref_text`).
+    excerpts: std.StringHashMapUnmanaged(ExcerptEntry) = .empty,
     /// The Related hits of question `related_for`; `related_open`: they show.
     related: []const ask_refs.Hit = &.{},
     related_for: ?u32 = null,
@@ -1090,7 +1121,7 @@ pub const AskCard = struct {
                 .clip_x = true,
             });
             var who_bytes: [LABEL_BYTES_MAX]u8 = undefined;
-            const who = who_text(sources.timeline.row(hit.row), &who_bytes);
+            const who = who_text(sources.timeline.row(hit.row), sources, &who_bytes);
             _ = try ymui.label(ctx, @src(), who, .{
                 .key = key,
                 .role = .small,
@@ -1130,6 +1161,93 @@ pub const AskCard = struct {
         return slot.value_ptr.*;
     }
 
+    /// Looks up or queues a bounded line excerpt for a file ref (`path:line`).
+    /// reference: src/gui/app_ask_refs.odin:168-191 (ask_ref_text)
+    pub fn ref_text(
+        card: *AskCard,
+        gpa: Allocator,
+        ref_file: []const u8,
+        path: []const u8,
+        target_line: u32,
+    ) Allocator.Error![]const u8 {
+        if (target_line == 0 or ref_file.len == 0 or path.len == 0) return "";
+        if (card.excerpts.get(ref_file)) |entry| {
+            return if (entry.state == .ready) entry.text else "";
+        }
+        if (card.excerpts.count() >= EXCERPTS_MAX) return "";
+        if (card.arena == null) card.arena = .init(gpa);
+        const arena = card.arena.?.allocator();
+        const key_copy = try arena.dupe(u8, ref_file);
+        const path_copy = try arena.dupe(u8, path);
+        try card.excerpts.put(arena, key_copy, .{
+            .state = .wanted,
+            .path = path_copy,
+            .target_line = target_line,
+            .text = "",
+        });
+        return "";
+    }
+
+    /// Returns the next wanted file ref excerpt request (marking it asked), or null when none.
+    pub fn take_excerpt_request(card: *AskCard) ?ExcerptRequest {
+        var it = card.excerpts.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.state != .wanted) continue;
+            entry.value_ptr.state = .asked;
+            const at = entry.value_ptr.target_line;
+            const start_line = if (at > ASK_EXCERPT_LINES) at - ASK_EXCERPT_LINES else 1;
+            const end_line = at +| ASK_EXCERPT_LINES;
+            return .{
+                .key = entry.key_ptr.*,
+                .path = entry.value_ptr.path,
+                .start_line = start_line,
+                .end_line = end_line,
+                .target_line = at,
+            };
+        }
+        return null;
+    }
+
+    /// Stores a formatted bounded excerpt from an `fs/read` reply for `key`.
+    pub fn receive_excerpt(
+        card: *AskCard,
+        gpa: Allocator,
+        key: []const u8,
+        content: []const u8,
+        first_line: u32,
+        target_line: u32,
+    ) Allocator.Error!void {
+        if (card.arena == null) card.arena = .init(gpa);
+        const arena = card.arena.?.allocator();
+        var buf: [EXCERPT_BYTES_MAX]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        format_excerpt(&writer, content, first_line, target_line) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        const trimmed = std.mem.trimEnd(u8, writer.buffered(), " \t\r\n\x0b\x0c");
+        const text_copy = try arena.dupe(u8, trimmed);
+        if (card.excerpts.getPtr(key)) |entry| {
+            entry.state = .ready;
+            entry.text = text_copy;
+        } else if (card.excerpts.count() < EXCERPTS_MAX) {
+            const key_copy = try arena.dupe(u8, key);
+            try card.excerpts.put(arena, key_copy, .{
+                .state = .ready,
+                .path = "",
+                .target_line = target_line,
+                .text = text_copy,
+            });
+        }
+    }
+
+    /// Marks an asked excerpt unavailable so it is not re-requested for this card.
+    pub fn refuse_excerpt(card: *AskCard, key: []const u8) void {
+        if (card.excerpts.getPtr(key)) |entry| {
+            entry.state = .ready;
+            entry.text = "";
+        }
+    }
+
     /// The chip of `ref`: its label and tooltip go in the buffers.
     fn chip_of(
         card: *AskCard,
@@ -1143,14 +1261,18 @@ pub const AskCard = struct {
         var chip: Chip = undefined;
         var who_bytes: [LABEL_BYTES_MAX]u8 = undefined;
         var who: []const u8 = "";
+        var excerpt: []const u8 = "";
         if (ref.quote.len > 0) {
             const hit = try card.quote_hit(sources, ref.quote);
             chip = .{ .kind = .quote, .ok = hit != null, .label = "", .tip = "", .hit = hit };
-            if (hit) |found| who = who_text(sources.timeline.row(found.row), &who_bytes);
+            if (hit) |found| who = who_text(sources.timeline.row(found.row), sources, &who_bytes);
         } else if (ref.file.len > 0) {
             const target = SourceTarget.parse(ref.file) orelse SourceTarget{ .path = ref.file };
             const ok = try sources.paths.exists(sources.gpa, sources.session, target.path);
             chip = .{ .kind = .file, .ok = ok, .label = "", .tip = "", .target = target };
+            if (ok) if (target.line) |line| {
+                excerpt = try card.ref_text(sources.gpa, ref.file, target.path, line);
+            };
         } else {
             const ok = try sources.paths.exists(sources.gpa, sources.session, ref.image);
             chip = .{ .kind = .image, .ok = ok, .label = "", .tip = "", .target = .{
@@ -1158,7 +1280,7 @@ pub const AskCard = struct {
             } };
         }
         // A text past its buffer is cut there.
-        chip_texts(&label, &tip, ref, chip, who) catch |err| switch (err) {
+        chip_texts(&label, &tip, ref, chip, who, excerpt) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         chip.label = label.buffered();
@@ -1808,13 +1930,40 @@ fn write_paste_file(
     try file.writeStreamingAll(io, data);
 }
 
-/// A chip's label and tooltip; `who` names the row a found quote is in.
+/// Formats up to `2 * ASK_EXCERPT_LINES + 1` lines around `target_line` from `content`
+/// (starting at 1-based `first_line`), marking `target_line` with `"› "` and capping each line
+/// at `ASK_EXCERPT_LINE_BYTES` bytes.
+/// reference: src/gui/app_ask_refs.odin:179-186 (ask_ref_text)
+pub fn format_excerpt(
+    writer: *std.Io.Writer,
+    content: []const u8,
+    first_line: u32,
+    target_line: u32,
+) std.Io.Writer.Error!void {
+    if (target_line == 0 or content.len == 0) return;
+    const lo = if (target_line > ASK_EXCERPT_LINES) target_line - ASK_EXCERPT_LINES else 1;
+    const hi = target_line +| ASK_EXCERPT_LINES;
+    var n: u32 = if (first_line > 0) first_line else 1;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw_line| : (n += 1) {
+        if (n < lo) continue;
+        if (n > hi) break;
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const shown = markdown.clip_utf8(line, ASK_EXCERPT_LINE_BYTES);
+        const mark: []const u8 = if (n == target_line) "› " else "  ";
+        try writer.print("{s}{d}  {s}\n", .{ mark, n, shown });
+    }
+}
+
+/// A chip's label and tooltip; `who` names the row a found quote is in; `excerpt` is the
+/// bounded lines around a file ref's line.
 fn chip_texts(
     label: *std.Io.Writer,
     tip: *std.Io.Writer,
     ref: ask.Ref,
     chip: Chip,
     who: []const u8,
+    excerpt: []const u8,
 ) std.Io.Writer.Error!void {
     const after = switch (chip.kind) {
         .quote => if (chip.ok) TEXT_REF_GO else TEXT_REF_MISSING,
@@ -1839,7 +1988,11 @@ fn chip_texts(
             if (ref.note.len > 0) try label.print("{s} · ", .{ref.note});
             try label.writeAll(std.fs.path.basenamePosix(target.path));
             if (target.line) |line| try label.print(":{d}", .{line});
-            try tip.print("{s}\n\n{s}", .{ ref.file, after });
+            if (excerpt.len > 0) {
+                try tip.print("{s}\n\n{s}\n\n{s}", .{ ref.file, excerpt, after });
+            } else {
+                try tip.print("{s}\n\n{s}", .{ ref.file, after });
+            }
         },
         .image => {
             const name = if (ref.note.len > 0) ref.note else std.fs.path.basenamePosix(ref.image);
@@ -1850,24 +2003,41 @@ fn chip_texts(
 }
 
 /// Who wrote the row and when: "You · 14:32", "Assistant · 14:30", "bash · 14:31".
-fn who_text(view: RowView, bytes: *[LABEL_BYTES_MAX]u8) []const u8 {
+/// reference: src/gui/app_ask_refs.odin:84-93 (ask_who)
+pub fn who_text(view: RowView, sources: *const Sources, bytes: *[LABEL_BYTES_MAX]u8) []const u8 {
     const who = switch (view.kind) {
         .user_message => TEXT_REF_YOU,
         .agent_message => TEXT_REF_AGENT,
         else => view.title,
     };
     var writer: std.Io.Writer = .fixed(bytes);
-    who_clock(&writer, who, view.at_s) catch |err| switch (err) {
+    who_clock(
+        &writer,
+        who,
+        view.at_s,
+        sources.tz_offset_s,
+        sources.local_time,
+    ) catch |err| switch (err) {
         error.WriteFailed => {},
     };
     return writer.buffered();
 }
 
-fn who_clock(writer: *std.Io.Writer, who: []const u8, at_s: ?i64) std.Io.Writer.Error!void {
+fn who_clock(
+    writer: *std.Io.Writer,
+    who: []const u8,
+    at_s: ?i64,
+    tz_offset_s: ?i64,
+    local_time: bool,
+) std.Io.Writer.Error!void {
     try writer.writeAll(who);
     const seconds = at_s orelse return;
-    // The clock of the chat's message times (timeline_view.message_time).
-    const minutes: u16 = @intCast(@mod(@divFloor(seconds, 60), 24 * 60));
+    const offset = tz_offset_s orelse if (local_time)
+        ymir_client.time.local_offset_s(seconds)
+    else
+        0;
+    const local_s = seconds + offset;
+    const minutes: u16 = @intCast(@mod(@divFloor(local_s, 60), 24 * 60));
     try writer.print(" · {d:0>2}:{d:0>2}", .{ minutes / 60, minutes % 60 });
 }
 
@@ -1899,10 +2069,13 @@ fn draw_chip(
     };
     const icon: ymui.command.Icon = switch (chip.kind) {
         .quote => .message_square,
-        .file => .file,
-        // The icon set has no image icon: an attachment's paperclip stands for it.
-        .image => .paperclip,
+        .file => .none,
+        .image => .image,
     };
+    const file_icon: ?ymui.command.FileIcon = if (chip.kind == .file)
+        ymui.command.FileIcon.from_path(chip.target.?.path)
+    else
+        null;
     const id = try ctx.make_id(@src(), .{ .number = key });
     const hot = chip.ok and if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
     try ymui.element.box_open(ctx, id, .{
@@ -1911,11 +2084,21 @@ fn draw_chip(
         .width_max = width_max,
         .padding_x = .sm,
         .padding_y = .xs,
+        .gap = if (file_icon != null) .file_icon_gap else .none,
         .align_y = .center,
         .fill = if (hot) .hover else .raised,
         .radius = .inner,
         .clip_x = true,
     });
+    if (file_icon) |fi| {
+        _ = try ymui.label(ctx, @src(), "", .{
+            .key = .{ .number = key + 10_000 },
+            .role = .small,
+            .color = if (hot) .strong else if (chip.ok) .muted else .faint,
+            .wrap = .none,
+            .file_icon = fi,
+        });
+    }
     _ = try ymui.label(ctx, @src(), chip.label, .{
         .key = .{ .number = key },
         .role = .small,

@@ -145,6 +145,28 @@ pub const Tool = struct {
     parent: RowIndex = .none,
     /// 0: a call of the model; 1: a call of a script that a call of the model runs.
     depth: u8 = 0,
+    /// Wall-clock milliseconds when the call started (0: unknown).
+    started_ms: i64 = 0,
+    /// Wall-clock milliseconds when the call ended (0: running or unknown).
+    ended_ms: i64 = 0,
+    /// Elapsed milliseconds (`ended_ms - started_ms`); null while running or unknown.
+    duration_ms: ?i64 = null,
+    /// Wall-clock milliseconds of the last activity/output seen on this call (0: unknown).
+    heard_ms: i64 = 0,
+    /// Server-supplied verb for Ymir's own tools; empty: derive from `tool`.
+    verb_text: Span = .{},
+    /// Worker run id referenced by this tool call (e.g. `msg`, `worker`, `wait`).
+    run: Span = .{},
+    /// Executed Lua form of a native codemode call; empty when absent.
+    executed: Span = .{},
+};
+
+pub const Compaction = struct {
+    /// -1: not measured.
+    tokens_before: i64 = -1,
+    /// -1: not measured.
+    tokens_after: i64 = -1,
+    reduction_kind: wire.ReductionKind = .unknown,
 };
 
 pub const Command = struct {
@@ -172,6 +194,7 @@ pub const Detail = union(enum) {
     file_change: wire.FileChangeKind,
     notice: wire.NoticeLevel,
     request: RequestRow,
+    compaction: Compaction,
 };
 
 pub const Row = struct {
@@ -246,6 +269,12 @@ pub const RowView = struct {
     subject: []const u8 = "",
     /// A tool row's patch (`Tool.patch`); empty for other rows.
     patch: []const u8,
+    /// Server-supplied tool verb (`Tool.verb_text`); empty for other rows.
+    tool_verb: []const u8 = "",
+    /// Worker run id referenced by a tool row (`Tool.run`); empty for other rows.
+    tool_run: []const u8 = "",
+    /// Executed Lua form of a native codemode call (`Tool.executed`); empty for other rows.
+    executed: []const u8 = "",
     detail: Detail,
     steer: bool = false,
     automatic: bool = false,
@@ -399,6 +428,12 @@ pub const Timeline = struct {
             .subject = if (data.detail == .tool) timeline.text(data.detail.tool.subject) else "",
             .block = if (data.detail == .tool) timeline.text(data.detail.tool.block) else "",
             .patch = if (data.detail == .tool) timeline.text(data.detail.tool.patch) else "",
+            .tool_verb = if (data.detail == .tool)
+                timeline.text(data.detail.tool.verb_text)
+            else
+                "",
+            .tool_run = if (data.detail == .tool) timeline.text(data.detail.tool.run) else "",
+            .executed = if (data.detail == .tool) timeline.text(data.detail.tool.executed) else "",
             .detail = data.detail,
             .steer = data.steer,
             .automatic = data.automatic,
@@ -484,7 +519,10 @@ pub const Timeline = struct {
                 try timeline.put_item(scratch, try decode(wire.Item, scratch, event.data));
                 break :change .applied;
             },
-            .@"item.delta" => try timeline.put_delta(try decode(wire.ItemDeltaData, scratch, event.data)),
+            .@"item.delta" => try timeline.put_delta(
+                try decode(wire.ItemDeltaData, scratch, event.data),
+                @import("time.zig").epoch_ms(event.at),
+            ),
             .@"request.opened" => change: {
                 try timeline.put_request(scratch, try decode(wire.Request, scratch, event.data), event.item);
                 break :change .applied;
@@ -600,6 +638,24 @@ pub const Timeline = struct {
                 }
                 try timeline.set(&tool.subject, subject);
                 try timeline.set(&tool.call_id, fields.@"x-ymir/call_id");
+                try timeline.set(&tool.verb_text, fields.tool_verb);
+                try timeline.set(&tool.executed, fields.executed orelse "");
+                const run_id: []const u8 = if (fields.args == .object)
+                    string_field(fields.args.object, "run") orelse
+                        string_field(fields.args.object, "to") orelse
+                        string_field(fields.args.object, "id") orelse ""
+                else
+                    "";
+                try timeline.set(&tool.run, run_id);
+                if (fields.started_ms > 0) tool.started_ms = fields.started_ms;
+                if (fields.ended_ms > 0) tool.ended_ms = fields.ended_ms;
+                if (fields.duration_ms != null) tool.duration_ms = fields.duration_ms;
+                const item_ms = @import("time.zig").epoch_ms(item.at) orelse 0;
+                if (tool.heard_ms == 0) {
+                    tool.heard_ms = if (tool.started_ms > 0) tool.started_ms else item_ms;
+                } else if (fields.output.len > 0 and item_ms > tool.heard_ms) {
+                    tool.heard_ms = item_ms;
+                }
                 var starts: PatchStarts = @splat(NOT_SHOWN);
                 const patch = try tool_patch(scratch, fields, &starts);
                 // The real patch shows instead of the changes the arguments name.
@@ -657,7 +713,11 @@ pub const Timeline = struct {
             .compaction => {
                 const fields = try decode(wire.CompactionData, scratch, item.data);
                 try timeline.set(&data.body, fields.summary);
-                data.detail = .text;
+                data.detail = .{ .compaction = .{
+                    .tokens_before = fields.tokens_before,
+                    .tokens_after = fields.tokens_after,
+                    .reduction_kind = wire.ReductionKind.parse(fields.@"x-ymir/reduction_kind"),
+                } };
             },
             .reference => {
                 const fields = try decode(wire.ReferenceData, scratch, item.data);
@@ -687,6 +747,8 @@ pub const Timeline = struct {
             timeline.drop(detail_old.tool.call_id);
             timeline.drop(detail_old.tool.block);
             timeline.drop(detail_old.tool.patch);
+            timeline.drop(detail_old.tool.verb_text);
+            timeline.drop(detail_old.tool.run);
         }
         const is_compacting = data.kind == .compaction and data.state == .running;
         if (was_compacting) timeline.running_compactions -= 1;
@@ -751,7 +813,7 @@ pub const Timeline = struct {
 
     /// A delta past the end of its field means deltas were lost (a link loss): the timeline
     /// skips it, and the item's `item.completed` brings the whole text.
-    fn put_delta(timeline: *Timeline, delta: wire.ItemDeltaData) Error!Change {
+    fn put_delta(timeline: *Timeline, delta: wire.ItemDeltaData, at_ms: ?i64) Error!Change {
         _ = std.meta.stringToEnum(DeltaField, delta.field) orelse return .ignored;
         const index = timeline.find(delta.item) orelse return .ignored;
         var body = timeline.rows.items(.body)[index];
@@ -759,6 +821,12 @@ pub const Timeline = struct {
         const offset: u32 = @intCast(delta.offset);
         try timeline.splice(&body, offset, delta.text);
         timeline.rows.items(.body)[index] = body;
+        if (delta.text.len > 0) {
+            if (at_ms) |ms| {
+                const detail = &timeline.rows.items(.detail)[index];
+                if (detail.* == .tool and ms > detail.tool.heard_ms) detail.tool.heard_ms = ms;
+            }
+        }
         // The spans of the text the delta replaced go; the spans before it stay.
         const range = timeline.rows.items(.code)[index].getPtr(.body);
         const spans = timeline.code_of(range.*);
@@ -913,9 +981,11 @@ pub const Timeline = struct {
                 move(old, &fresh, &tool.call_id);
                 move(old, &fresh, &tool.block);
                 move(old, &fresh, &tool.patch);
+                move(old, &fresh, &tool.verb_text);
+                move(old, &fresh, &tool.run);
             },
             .request => |*request_row| move(old, &fresh, &request_row.answer_text),
-            .text, .command, .file_change, .notice => {},
+            .text, .command, .file_change, .notice, .compaction => {},
         };
         assert(fresh.items.len == live);
         timeline.store.deinit(timeline.gpa);

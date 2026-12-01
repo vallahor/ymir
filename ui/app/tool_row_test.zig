@@ -65,4 +65,119 @@ test "tool row: a shell read reads like a tool" {
 test "tool row: the last output line" {
     try expectEqualStrings("step 3", tool_row.last_line("step 1\nstep 2\n  step 3 \r\n\n"));
     try expectEqualStrings("", tool_row.last_line(" \n"));
+    var buf: [64]u8 = undefined;
+    try expectEqualStrings("done", tool_row.strip_ansi_line("\x1b[32mdone\x1b[0m", &buf));
+    try expectEqualStrings("100%", tool_row.strip_ansi_line("50%\r100%", &buf));
+}
+
+// reference: src/gui/app_tools.odin:359-451 (tool_verb, worker_name, tool_worker_link)
+test "tool row: server tool_verb, delegate refs, worker names and links" {
+    var buf: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
+    try expectEqualStrings(
+        "Asked",
+        tool_row.tool_verb_with_server("msg", "", .completed, "Asked", &buf),
+    );
+    try expectEqualStrings(
+        "Asking",
+        tool_row.tool_verb_with_server("msg", "", .running, "Asked", &buf),
+    );
+    try expectEqualStrings(
+        "Waiting for",
+        tool_row.tool_verb_with_server("ymir_wait", "", .running, "Waited for", &buf),
+    );
+    try expectEqualStrings(
+        "Checking",
+        tool_row.tool_verb_with_server("check", "", .running, "Checked", &buf),
+    );
+    try expectEqualStrings(
+        "Failed to edit",
+        tool_row.tool_verb_with_server("edit", "", .failed, "Edited", &buf),
+    );
+    try std.testing.expect(tool_row.is_delegate_ref("acp_delegate_wait"));
+    try std.testing.expect(tool_row.is_delegate_ref("acp_delegate_cancel"));
+    try std.testing.expect(!tool_row.is_delegate_ref("acp_delegate"));
+    var name_buf: [64]u8 = undefined;
+    try expectEqualStrings(
+        "lexer: Run tests",
+        tool_row.worker_name("lexer", "Run tests", &name_buf),
+    );
+    try expectEqualStrings("Run tests", tool_row.worker_name("", "Run tests", &name_buf));
+    try expectEqualStrings(
+        "lexer",
+        tool_row.worker_link_name("msg", "run_1", "lexer · check logs"),
+    );
+    try expectEqualStrings(
+        "",
+        tool_row.worker_link_name("acp_delegate", "run_1", "lexer · check logs"),
+    );
+    try expectEqualStrings("", tool_row.worker_link_name("msg", "", "lexer · check logs"));
+}
+
+// reference: src/gui/app_tools.odin:603-633 (tool_clock, tool_silent, quiet_since_start)
+test "tool row: live and completed clock and silence warning" {
+    var cbuf: [tool_row.CLOCK_BYTES_MAX]u8 = undefined;
+    const live = tool_row.tool_clock(.running, 10_000, 0, null, 0, 22_350, &cbuf);
+    try expectEqualStrings("0:12", live.text);
+    try expectEqual(@as(?u64, 650), live.next_tick_ms);
+    const done = tool_row.tool_clock(.completed, 10_000, 75_000, 65_000, 0, 90_000, &cbuf);
+    try expectEqualStrings("1:05", done.text);
+    try expectEqual(@as(?u64, null), done.next_tick_ms);
+    const ended = tool_row.tool_clock(.completed, 10_000, 15_000, null, 0, 90_000, &cbuf);
+    try expectEqualStrings("0:05", ended.text);
+    try std.testing.expect(tool_row.quiet_since_start(10_000, 10_500));
+    try std.testing.expect(!tool_row.quiet_since_start(10_000, 15_000));
+    var sbuf: [64]u8 = undefined;
+    try expectEqualStrings(
+        "",
+        tool_row.tool_silent("bash", .running, 10_000, 120_000, false, &sbuf),
+    );
+    try expectEqualStrings(
+        "No output for 2:00",
+        tool_row.tool_silent("bash", .running, 10_000, 130_000, false, &sbuf),
+    );
+    try expectEqualStrings(
+        "No output",
+        tool_row.tool_silent("bash", .running, 10_000, 130_000, true, &sbuf),
+    );
+    try expectEqualStrings(
+        "",
+        tool_row.tool_silent("ask_user", .running, 10_000, 300_000, false, &sbuf),
+    );
+    try expectEqualStrings(
+        "",
+        tool_row.tool_silent("acp_delegate_wait", .running, 10_000, 300_000, false, &sbuf),
+    );
+}
+
+// reference: src/gui/app_tools.odin:50-136 (tool_outs_find, tool_out, tool_plain)
+test "tool row: parse_ansi_plain, ToolOuts cache, and LuaDisplayCache" {
+    const gpa = std.testing.allocator;
+    var parsed = try tool_row.parse_ansi_plain(
+        gpa,
+        "bash",
+        "\x1b[1;31merr\x1b[0m\t\x1b[2;38;2;10;20;30mrgb\x1b[0m\nCommand exited with code 2\n",
+    );
+    defer parsed.deinit(gpa);
+    try expectEqualStrings("err    rgb", parsed.plain);
+    try expectEqual(@as(?u32, 2), parsed.exit);
+    try expectEqual(@as(usize, 2), parsed.spans.len);
+    try expectEqual(@as(u32, 0), parsed.spans[0].start);
+    try expectEqual(@as(u32, 3), parsed.spans[0].end);
+    try std.testing.expect(parsed.spans[0].bold);
+    try expectEqual(@as(u32, 7), parsed.spans[1].start);
+    try expectEqual(@as(u32, 10), parsed.spans[1].end);
+    try std.testing.expect(parsed.spans[1].dim);
+    try expectEqual(@as(u8, 10), parsed.spans[1].fg.r);
+
+    var outs: tool_row.ToolOuts = .{};
+    defer outs.deinit(gpa);
+    try std.testing.expect(outs.find(0) == null);
+    const o1 = try outs.get_or_prepare(gpa, 0, "bash", "\x1b[32mok\x1b[0m\n", true);
+    try expectEqualStrings("ok", o1.output.plain);
+    try std.testing.expect(outs.find(0) != null);
+
+    var lua_cache: tool_row.LuaDisplayCache = .{};
+    defer lua_cache.deinit(gpa);
+    const cached = (try lua_cache.lookup_or_put(gpa, "local x = 1", "x=1")).?;
+    try expectEqualStrings("x=1", cached);
 }
