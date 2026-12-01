@@ -4,9 +4,15 @@
 pub const descriptor = @import("descriptor.zig");
 pub const child = @import("child.zig");
 pub const mcp_server = @import("mcp_server.zig");
+pub const wire = @import("wire.zig");
+pub const wire_stream_json = @import("wire_stream_json.zig");
+pub const wire_acp = @import("wire_acp.zig");
 
 test {
     _ = descriptor;
     _ = child;
     _ = mcp_server;
+    _ = wire;
+    _ = wire_stream_json;
+    _ = wire_acp;
 }
