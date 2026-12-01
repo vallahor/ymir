@@ -13,6 +13,8 @@ const guard = @import("../sandbox/guard.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const git_facts = @import("../workers/git_facts.zig");
 const run_module = @import("../workers/run.zig");
+const codemode = @import("../codemode/codemode.zig");
+const NestedPolicy = @import("../codemode/agent_tool.zig").NestedPolicy;
 
 const BASH = "/bin/bash";
 const PLAIN: guard.Guard = .{ .kind = .passthrough, .available = false };
@@ -28,9 +30,16 @@ const View = struct {
         return .{ .context = view, .vtable = &VTABLE };
     }
 
+    const LISTED = [_]catalog.Tool{.{
+        .name = "bash",
+        .description = "",
+        .schema_json = "{}",
+        .effect = .process,
+    }};
+
     fn list(context: *anyopaque) []const catalog.Tool {
         _ = context;
-        return &.{};
+        return &LISTED;
     }
 
     fn start(
@@ -256,10 +265,14 @@ test "nets handlers: a denied or unanswered bash runs nothing and is refused wit
         .refused = "Blocked: ask",
     };
     var ask: Recorder = .{ .answer = .{ .ask = approval } };
-    // An ask with no asker is a deny.
+    // An ask with no asker is a deny, with the text that a script gets.
     const unasked = try fixture.bash(ask.gate(), null, args);
     try testing.expectEqual(handlers.Outcome.refused, unasked.outcome);
-    try testing.expectEqualStrings("Blocked: ask", unasked.tail);
+    try testing.expectEqualStrings(
+        "Blocked: the policy asks before bash touch marker, and a script cannot ask; " ++
+            "make this call directly.",
+        unasked.tail,
+    );
     var no: Answer = .{ .outcome = .deny };
     const answered = try fixture.bash(ask.gate(), no.asker(), args);
     try testing.expectEqual(handlers.Outcome.refused, answered.outcome);
@@ -420,4 +433,59 @@ test "nets handlers: a bash result with no details is interrupted on a stop, els
     try testing.expectEqual(handlers.Outcome.interrupted, ended.outcome);
     try testing.expectEqual(handlers.EXIT_NONE, ended.exit_code);
     try testing.expectEqual(3, ended.duration_ms);
+}
+/// The same bash call as a codemode script makes it, under the evaluator's policy check of
+/// `gate`: the script's result text and the call that the gate saw.
+fn codemode_bash(fixture: *Fixture, recorder: *Recorder) ![]const u8 {
+    var nested: NestedPolicy = .{
+        .gate = recorder.gate(),
+        .call_id = OP,
+        .stop = &fixture.no_stop,
+        .approval = null,
+    };
+    const result = try codemode.run(
+        testing.allocator,
+        fixture.arena_state.allocator(),
+        fixture.view.tools(),
+        "print(tools.bash{command='touch marker', timeout=600, expect='any'})",
+        .{ .stop = &fixture.no_stop, .gate = nested.evaluator_gate() },
+    );
+    return result.text;
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+// The expected texts come from the codemode route itself: the net must match the script.
+test "nets handlers: a denied bash gives the refusal record of the same codemode call" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const args: handlers.BashArgs = .{ .cmd = "touch marker" };
+    const approval: seam.Approval = .{
+        .call_id = OP,
+        .what = "touch marker",
+        .refused = "Blocked: ask",
+    };
+    const answers = [_]seam.GateResult{
+        .{ .deny = "Blocked: the rule denies touch" },
+        .{ .ask = approval },
+    };
+    for (answers) |answer| {
+        var script_gate: Recorder = .{ .answer = answer };
+        const script_text = try codemode_bash(&fixture, &script_gate);
+        var net_gate: Recorder = .{ .answer = answer };
+        const record = try fixture.bash(net_gate.gate(), null, args);
+        try testing.expectEqual(handlers.Outcome.refused, record.outcome);
+        try testing.expectEqual(handlers.EXIT_NONE, record.exit_code);
+        try testing.expectEqualStrings(script_text, record.tail);
+        try testing.expectEqual(1, script_gate.calls);
+        try testing.expectEqual(1, net_gate.calls);
+        try testing.expectEqualStrings(
+            script_gate.args[0..script_gate.args_len],
+            net_gate.args[0..net_gate.args_len],
+        );
+    }
+    const tree = try fixture.tmp.dir.openDir(testing.io, "repo/wt", .{});
+    defer tree.close(testing.io);
+    try testing.expectError(error.FileNotFound, tree.access(testing.io, "marker", .{}));
 }
