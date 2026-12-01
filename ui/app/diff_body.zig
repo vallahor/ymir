@@ -135,6 +135,12 @@ pub const Body = struct {
                             s.anchor.byte = bounds[0];
                             s.end.byte = bounds[1];
                         }
+                        // A triple click on code selects the line's text, not a line pick
+                        // (src/gui/app_diff_text.odin:145-149).
+                        if (mouse.clicks >= 3 and x >= 0) {
+                            s.anchor.byte = 0;
+                            s.end.byte = @intCast(source.len);
+                        }
                         ctx.capture_set(id);
                     }
                     ctx.handle(event, @src());
@@ -658,7 +664,7 @@ fn new_selection(file: u32, point: sel.Position, x: f32, clicks: u8) sel.Selecti
         .file = file,
         .anchor = point,
         .end = point,
-        .lines = x < 0 or clicks >= 3,
+        .lines = x < 0,
         .dragging = clicks == 1,
     };
 }
