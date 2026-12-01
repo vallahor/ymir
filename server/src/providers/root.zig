@@ -14,6 +14,7 @@ pub const recover = @import("recover.zig");
 pub const transport = @import("transport.zig");
 pub const fake = @import("fake.zig");
 pub const cli = @import("cli.zig");
+pub const credential_pool = @import("credential_pool.zig");
 
 test {
     const std = @import("std");
@@ -30,6 +31,7 @@ test {
         recover,
         transport,
         fake,
+        credential_pool,
     }) |module| {
         std.testing.refAllDecls(module);
     }

@@ -357,6 +357,88 @@ pub const PartsSource = struct {
     fresh_fn: *const fn (*anyopaque, Allocator, *prompt.Parts) error{OutOfMemory}!void,
 };
 
+/// Optional credential pool hook for multi-key / multi-subscription failover on HTTP 429,
+/// 5-hour usage windows, quota exhaustion, or auth failure. Default `.none` keeps the
+/// exact single-credential behavior.
+pub const CredentialRotator = struct {
+    pub const SLOT_BYTES_MAX: u32 = 128;
+    pub const ROTATIONS_MAX: u32 = 8;
+
+    pub const Lease = struct {
+        slot_id: []const u8 = "",
+        credential: adapter.Credential = .{},
+    };
+
+    pub const Failure = struct {
+        provider: []const u8,
+        current_slot: []const u8,
+        status: u16,
+        body: []const u8,
+        retry_after_ms: ?i64 = null,
+        reset_ms: ?i64 = null,
+        class: types.FailClass,
+    };
+
+    pub const AcquireFn = *const fn (
+        context: *anyopaque,
+        provider: []const u8,
+        slot_buf: []u8,
+        secret_buf: []u8,
+    ) ?Lease;
+
+    pub const RotateFn = *const fn (
+        context: *anyopaque,
+        failure: Failure,
+        slot_buf: []u8,
+        secret_buf: []u8,
+    ) ?Lease;
+
+    pub const ReleaseFn = *const fn (
+        context: *anyopaque,
+        slot_id: []const u8,
+    ) void;
+
+    context: ?*anyopaque = null,
+    acquire_fn: ?AcquireFn = null,
+    rotate_fn: ?RotateFn = null,
+    release_fn: ?ReleaseFn = null,
+
+    pub const none: CredentialRotator = .{};
+
+    pub fn active(rotator: CredentialRotator) bool {
+        return rotator.context != null and rotator.rotate_fn != null;
+    }
+
+    pub fn acquire(
+        rotator: CredentialRotator,
+        provider: []const u8,
+        slot_buf: []u8,
+        secret_buf: []u8,
+    ) ?Lease {
+        const ctx = rotator.context orelse return null;
+        const func = rotator.acquire_fn orelse return null;
+        return func(ctx, provider, slot_buf, secret_buf);
+    }
+
+    pub fn rotate(
+        rotator: CredentialRotator,
+        failure: Failure,
+        slot_buf: []u8,
+        secret_buf: []u8,
+    ) ?Lease {
+        const ctx = rotator.context orelse return null;
+        const func = rotator.rotate_fn orelse return null;
+        return func(ctx, failure, slot_buf, secret_buf);
+    }
+
+    pub fn release(rotator: CredentialRotator, slot_id: []const u8) void {
+        if (slot_id.len == 0) return;
+        const ctx = rotator.context orelse return;
+        const func = rotator.release_fn orelse return;
+        func(ctx, slot_id);
+    }
+};
+
 const provider_hook = @import("../plugin/provider_hook.zig");
 
 pub const Config = struct {
@@ -390,6 +472,8 @@ pub const Config = struct {
     transport: transport.Options = .{},
     /// The host-managed login of the model; null: the credential is sent as it is.
     login: ?Login = null,
+    /// Optional credential pool rotation hook; `.none`: single credential, no rotation.
+    credential_rotator: CredentialRotator = .none,
     /// Cache keepwarm (the descriptor must offer it too).
     keepwarm: bool = true,
     /// Prices a call whose provider reports no cost (ymir.db's model_price).
@@ -2076,6 +2160,9 @@ fn call_with_login(
     mode: transport.Mode,
     abort: *transport.Abort,
 ) transport.Error!transport.Outcome {
+    if (native.config.credential_rotator.active()) {
+        return native.call_with_rotation(sent, collect, mode, abort);
+    }
     var call_options = native.options(mode);
     const login = native.login_now() orelse
         return native.call_once(sent, collect, native.config.credential, call_options, abort);
@@ -2112,6 +2199,114 @@ fn call_with_login(
     var again = try native.call_once(sent, collect, credential, call_options, abort);
     again.attempts += first.attempts;
     return again;
+}
+
+fn call_with_rotation(
+    native: *Native,
+    sent: *const types.Request,
+    collect: *Collect,
+    mode: transport.Mode,
+    abort: *transport.Abort,
+) transport.Error!transport.Outcome {
+    const rotator = native.config.credential_rotator;
+    const call_options = native.options(mode);
+    var slot_bufs: [2][CredentialRotator.SLOT_BYTES_MAX]u8 = undefined;
+    var secret_bufs: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
+    var buf_idx: u1 = 0;
+
+    var current_slot: []const u8 = "";
+    var current_cred = native.config.credential;
+    if (rotator.acquire(
+        native.config.descriptor.id,
+        &slot_bufs[0],
+        &secret_bufs[0],
+    )) |lease| {
+        current_slot = lease.slot_id;
+        current_cred = lease.credential;
+    }
+    defer rotator.release(current_slot);
+
+    var total_attempts: u32 = 0;
+    var rotations: u32 = 0;
+    while (true) : (rotations += 1) {
+        const can_rotate = rotations < CredentialRotator.ROTATIONS_MAX;
+        collect.suppress_retry = can_rotate;
+        collect.suppress_retry_events = can_rotate;
+        var outcome = try native.call_once(sent, collect, current_cred, call_options, abort);
+        total_attempts += outcome.attempts;
+        outcome.attempts = total_attempts;
+
+        if (!outcome.failed or outcome.cancelled or outcome.first_frame_ns != 0 or
+            native.stopped())
+        {
+            collect.suppress_retry = false;
+            collect.suppress_retry_events = false;
+            return outcome;
+        }
+        const end = outcome.end orelse {
+            collect.suppress_retry = false;
+            collect.suppress_retry_events = false;
+            return outcome;
+        };
+        const rotatable = can_rotate and collect.retryable_base() and
+            (end.status == 429 or end.class == .quota or end.class == .auth);
+        if (rotatable) {
+            const next_idx: u1 = buf_idx ^ 1;
+            const failure: CredentialRotator.Failure = .{
+                .provider = native.config.descriptor.id,
+                .current_slot = current_slot,
+                .status = end.status,
+                .body = collect.failure orelse "",
+                .retry_after_ms = if (end.wait_ms > 0) @as(i64, end.wait_ms) else null,
+                .reset_ms = if (end.reset_ms > 0) end.reset_ms else null,
+                .class = end.class,
+            };
+            if (rotator.rotate(
+                failure,
+                &slot_bufs[next_idx],
+                &secret_bufs[next_idx],
+            )) |fresh| {
+                rotator.release(current_slot);
+                current_slot = fresh.slot_id;
+                current_cred = fresh.credential;
+                buf_idx = next_idx;
+                collect.failure = null;
+                collect.deferred_retry_end = null;
+                collect.end_attempt() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.QueueFull => collect.queue_full = true,
+                };
+                continue;
+            }
+        }
+        collect.suppress_retry = false;
+        collect.suppress_retry_events = false;
+        // Preserve standard transient retries (e.g. HTTP 503) when not a credential limit.
+        if (can_rotate and end.class == .transient and end.status != 429 and end.tried == 0 and
+            collect.retryable_base())
+        {
+            collect.failure = null;
+            collect.deferred_retry_end = null;
+            collect.end_attempt() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.QueueFull => collect.queue_full = true,
+            };
+            var retry_out = try native.call_once(
+                sent,
+                collect,
+                current_cred,
+                call_options,
+                abort,
+            );
+            retry_out.attempts += total_attempts;
+            return retry_out;
+        }
+        collect.flush_deferred_retry_end() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.QueueFull => collect.queue_full = true,
+        };
+        return outcome;
+    }
 }
 
 fn call_once(
@@ -4418,6 +4613,11 @@ const Collect = struct {
     lines: ?*CallLines = null,
     /// The stream rule that cut this answer; null: none.
     rule: ?u8 = null,
+    /// True while credential rotation handles 429/quota/auth swaps before transport backoff.
+    suppress_retry: bool = false,
+    /// True while credential rotation buffers `retry_end` until rotation is exhausted.
+    suppress_retry_events: bool = false,
+    deferred_retry_end: ?types.RetryEnd = null,
 
     const Pending = struct {
         index: u32,
@@ -4540,10 +4740,27 @@ const Collect = struct {
     }
 
     fn retryable(collect: *Collect) bool {
+        if (collect.suppress_retry) return false;
+        return collect.retryable_base();
+    }
+
+    fn retryable_base(collect: *Collect) bool {
         // A ping is sent once.
         if (collect.cut != null) return false;
         if (collect.early) collect.cut_result = collect.cut_stream();
         return collect.cut_result == null;
+    }
+
+    fn flush_deferred_retry_end(collect: *Collect) error{ OutOfMemory, QueueFull }!void {
+        const end = collect.deferred_retry_end orelse return;
+        collect.deferred_retry_end = null;
+        if (!collect.stream) return;
+        const native = collect.native;
+        var item = try Item.copy(native.gpa, .retry_end, &.{end.message});
+        item.retry = .{ .end = end };
+        item.retry.end.message = item.a;
+        try native.push(item);
+        native.wake.call();
     }
 
     fn stream_call(collect: *const Collect, args: []const u8) tools_module.Call {
@@ -4737,6 +4954,12 @@ const Collect = struct {
                 native.wake.call();
             },
             .retry_end => |end| if (collect.stream) {
+                if (collect.suppress_retry_events) {
+                    var copy = end;
+                    copy.message = try arena.dupe(u8, end.message);
+                    collect.deferred_retry_end = copy;
+                    return;
+                }
                 const native = collect.native;
                 var item = try Item.copy(native.gpa, .retry_end, &.{end.message});
                 item.retry = .{ .end = end };

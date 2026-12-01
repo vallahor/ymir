@@ -10638,3 +10638,183 @@ test "rewind clears context_tokens in native and stats when messages drop" {
     try testing.expectEqual(@as(?i64, 72), kept.native.agent().stats().context_tokens);
     try kept.finish();
 }
+
+const credential_pool = @import("../providers/credential_pool.zig");
+
+const PoolTestRotator = struct {
+    pool: *credential_pool.CredentialPool,
+    gpa: std.mem.Allocator,
+    now_ms: i64 = 10_000_000,
+    acquires: u32 = 0,
+    rotations: u32 = 0,
+    releases: u32 = 0,
+
+    fn rotator(self: *PoolTestRotator) Native.CredentialRotator {
+        return .{
+            .context = self,
+            .acquire_fn = acquire_cb,
+            .rotate_fn = rotate_cb,
+            .release_fn = release_cb,
+        };
+    }
+
+    fn copy_lease(
+        slot: *const credential_pool.Slot,
+        slot_buf: []u8,
+        secret_buf: []u8,
+    ) ?Native.CredentialRotator.Lease {
+        if (slot.id.len > slot_buf.len or slot.secret_ref.len > secret_buf.len) return null;
+        @memcpy(slot_buf[0..slot.id.len], slot.id);
+        @memcpy(secret_buf[0..slot.secret_ref.len], slot.secret_ref);
+        return .{
+            .slot_id = slot_buf[0..slot.id.len],
+            .credential = .{ .secret = secret_buf[0..slot.secret_ref.len] },
+        };
+    }
+
+    fn acquire_cb(
+        context: *anyopaque,
+        provider: []const u8,
+        slot_buf: []u8,
+        secret_buf: []u8,
+    ) ?Native.CredentialRotator.Lease {
+        const self: *PoolTestRotator = @ptrCast(@alignCast(context));
+        self.acquires += 1;
+        var res = self.pool.acquire(self.gpa, provider, null, self.now_ms) catch return null;
+        defer res.deinit(self.gpa);
+        return switch (res) {
+            .acquired => |*slot| copy_lease(slot, slot_buf, secret_buf),
+            .all_exhausted => null,
+        };
+    }
+
+    fn rotate_cb(
+        context: *anyopaque,
+        failure: Native.CredentialRotator.Failure,
+        slot_buf: []u8,
+        secret_buf: []u8,
+    ) ?Native.CredentialRotator.Lease {
+        const self: *PoolTestRotator = @ptrCast(@alignCast(context));
+        const kind = credential_pool.classify_rate_limit(
+            failure.status,
+            failure.body,
+            failure.retry_after_ms,
+            failure.reset_ms,
+            self.now_ms,
+        );
+        if (kind == .none) return null;
+        self.pool.report_limit(
+            failure.current_slot,
+            kind,
+            failure.reset_ms,
+            self.now_ms,
+            failure.body,
+        ) catch return null;
+        var res = self.pool.acquire(self.gpa, failure.provider, null, self.now_ms) catch
+            return null;
+        defer res.deinit(self.gpa);
+        return switch (res) {
+            .acquired => |*slot| blk: {
+                self.rotations += 1;
+                break :blk copy_lease(slot, slot_buf, secret_buf);
+            },
+            .all_exhausted => null,
+        };
+    }
+
+    fn release_cb(context: *anyopaque, slot_id: []const u8) void {
+        const self: *PoolTestRotator = @ptrCast(@alignCast(context));
+        self.releases += 1;
+        self.pool.release(slot_id) catch |err|
+            std.debug.panic("pool release failed: {t}", .{err});
+    }
+};
+
+test "agent credential rotation: 429 and 5h window swap slot transparently without retry wait" {
+    // no reference test: new multi-key and 5h-window rotation feature
+    const window_reply: fake.Reply = .{
+        .status = .{
+            .code = 429,
+            .body = "{\"error\":{\"message\":\"You hit your 5-hour usage limit\"}}",
+        },
+    };
+    const rpm_reply: fake.Reply = .{
+        .status = .{
+            .code = 429,
+            .body = "{\"error\":{\"message\":\"rate limit exceeded\"}}",
+            .headers = &.{.{ .name = "retry-after", .value = "30" }},
+        },
+    };
+    const replies = [_]fake.Reply{ window_reply, rpm_reply, HANDOFF_FINAL, RECOVERY_SPARE };
+
+    var pool: credential_pool.CredentialPool = try .open_memory();
+    defer pool.deinit();
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+
+    const provider = h.native.config.descriptor.id;
+    try pool.upsert_slot(.{
+        .id = "pool:k1",
+        .provider = provider,
+        .kind = .api_key,
+        .secret_ref = "key-slot-1",
+        .priority = 1,
+    });
+    try pool.upsert_slot(.{
+        .id = "pool:k2",
+        .provider = provider,
+        .kind = .api_key,
+        .secret_ref = "key-slot-2",
+        .priority = 2,
+    });
+    try pool.upsert_slot(.{
+        .id = "pool:k3",
+        .provider = provider,
+        .kind = .api_key,
+        .secret_ref = "key-slot-3",
+        .priority = 3,
+    });
+
+    var rot: PoolTestRotator = .{ .pool = &pool, .gpa = testing.allocator };
+    h.native.config.credential_rotator = rot.rotator();
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Rotate across 5h window and 429." });
+    try pull(&h.native, &out, null);
+
+    // Succeeds cleanly without retry_start, retry_end, or failure events.
+    try testing.expectEqualStrings(
+        "start\ndelta finished the task\nend finished the task\ndone\n",
+        out.written(),
+    );
+    try testing.expectEqual(@as(u32, 1), rot.acquires);
+    try testing.expectEqual(@as(u32, 2), rot.rotations);
+    try testing.expectEqual(@as(u32, 3), rot.releases);
+    try testing.expectEqual(@as(u32, 0), h.native.run_stats.retries);
+
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(@as(usize, 3), bodies.len);
+    const routes = h.server.routes.items;
+    try testing.expectEqualStrings("Bearer key-slot-1", routes[0].authorization);
+    try testing.expectEqualStrings("Bearer key-slot-2", routes[1].authorization);
+    try testing.expectEqualStrings("Bearer key-slot-3", routes[2].authorization);
+
+    // Pool DB persisted the 5h window on k1, short RPM cooldown on k2, and 0 active leases.
+    var s1 = (try pool.get_slot(testing.allocator, "pool:k1")).?;
+    defer s1.deinit(testing.allocator);
+    try testing.expect(s1.window_exhausted_until_ms >= rot.now_ms + credential_pool.WINDOW_5H_MS);
+    try testing.expectEqual(@as(i32, 0), s1.active_leases);
+
+    var s2 = (try pool.get_slot(testing.allocator, "pool:k2")).?;
+    defer s2.deinit(testing.allocator);
+    try testing.expect(s2.cooldown_until_ms > rot.now_ms);
+    try testing.expectEqual(@as(i32, 0), s2.active_leases);
+
+    var s3 = (try pool.get_slot(testing.allocator, "pool:k3")).?;
+    defer s3.deinit(testing.allocator);
+    try testing.expectEqual(@as(i32, 0), s3.active_leases);
+}
