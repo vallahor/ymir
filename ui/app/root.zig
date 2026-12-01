@@ -15,6 +15,9 @@ pub const rich_block_view = @import("rich_block_view.zig");
 pub const link = @import("link.zig");
 pub const queue_link = @import("queue_link.zig");
 pub const composer = @import("composer.zig");
+pub const Images = @import("Images.zig");
+pub const ImagePipeline = @import("ImagePipeline.zig");
+pub const ImagePreview = @import("ImagePreview.zig");
 pub const grammar_card = @import("grammar_card.zig");
 pub const diff_view = @import("diff_view.zig");
 pub const github = @import("github.zig");
@@ -76,4 +79,6 @@ test {
     _ = @import("pull_requests_test.zig");
     _ = @import("start_view_test.zig");
     _ = @import("plan_popup_test.zig");
+    _ = @import("image_pipeline_test.zig");
+    _ = @import("attach_test.zig");
 }

@@ -341,6 +341,16 @@ pub const View = struct {
     open_diff_turn: u32 = 0,
     /// The timeline was busy at the last `build`: its end can end the last row's turn.
     built_busy: bool = false,
+    /// Pending scroll target row (e.g. from image caption / panel "Go to its message").
+    goto_target: ?u32 = null,
+
+    /// Jump the timeline to `row` on the next draw.
+    /// reference: src/gui/app_images.odin:183 (`img_goto`)
+    pub fn goto_row(view: *View, row: u32) void {
+        view.goto_target = row;
+        view.cursor = row;
+        view.away = true;
+    }
 
     /// A card's Open diff or file row, once after the frame: the turn's number and the file
     /// ("": the whole turn). The view owns the path until the next click.
@@ -465,6 +475,7 @@ pub const View = struct {
         view.web_len = 0;
         view.source_len = 0;
         view.shift = 0;
+        view.goto_target = null;
         view.forget();
     }
 
@@ -2135,9 +2146,21 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     view.rows_seen = rows_now;
     if (view.follow_requested) view.away = false;
+    const goto_row_target = view.goto_target;
+    view.goto_target = null;
+    if (goto_row_target) |row| {
+        if (row < view.rows.items.len) {
+            view.cursor = row;
+            view.away = true;
+        }
+    }
     const finding = view.find.shown;
     const force = finding and view.find.go;
-    const reveal = if (force) view.find.reveal(view, ctx, timeline) else if (finding)
+    const reveal = if (goto_row_target != null)
+        view.reveal(count)
+    else if (force)
+        view.find.reveal(view, ctx, timeline)
+    else if (finding)
         null
     else if (view.cursor == null and view.away)
         null

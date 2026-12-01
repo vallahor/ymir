@@ -16,6 +16,8 @@ pub const ImageOptions = struct {
     /// Source dimensions for aspect ratio and natural size. If absent, use the viewport size.
     source_size: ?metrics.Size = null,
     fit: Fit = .contain,
+    /// Explicit destination and UV override (for zoomed/panned viewports).
+    placement: ?Placement = null,
     alt: []const u8 = "",
     loading: bool = false,
     width: ?f32 = null,
@@ -96,7 +98,9 @@ pub fn image(
         "Image unavailable";
     const color: command.ColorToken = if (options.disabled) .faint else .muted;
     if (!options.loading) if (options.source) |source| {
-        if (placement(size, options.source_size orelse size, options.fit)) |fit| {
+        const chosen = options.placement orelse
+            placement(size, options.source_size orelse size, options.fit);
+        if (chosen) |fit| {
             try open_source(ctx, src, options, source, size, fit, caption, color);
             return fit;
         }
