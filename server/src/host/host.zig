@@ -45,6 +45,7 @@ const plans = @import("plans.zig");
 const project_settings = @import("project_settings.zig");
 pub const model_catalog = @import("model_catalog.zig");
 pub const provider_settings = @import("provider_settings.zig");
+pub const pool_settings = @import("pool_settings.zig");
 pub const plugin_settings = @import("plugin_settings.zig");
 pub const gui_ops = @import("gui_ops.zig");
 const Bell = @import("../workers/bell.zig");
@@ -123,6 +124,8 @@ pub const Kind = enum(u5) {
     runner_launch,
     /// `x-ymir/providers/list` or `x-ymir/providers/key` with no session.
     provider_settings,
+    /// `x-ymir/providers/pool`: shared credential pool, failover rules and safety cap.
+    pool_settings,
     /// `x-ymir/plugin/inspect` with no session, or `x-ymir/plugin/set`.
     plugin_settings,
 };
@@ -329,6 +332,7 @@ pub const Host = struct {
     forks: [work.FORK_JOBS]work.ForkJob = @splat(.{}),
     catalog_job: ?model_catalog.Job = null,
     provider_job: ?provider_settings.Job = null,
+    pool_job: ?pool_settings.Job = null,
     plugin_job: ?plugin_settings.Job = null,
     /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
     workers: []workers.Project = &.{},
@@ -1234,11 +1238,13 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         .@"x-ymir/session/untrash",
         .@"x-ymir/sessions/open",
         .@"x-ymir/host/summary",
+        .@"x-ymir/providers/pool",
         .@"x-ymir/workers/cleanup",
         .@"x-ymir/worktree/create",
         => {
             const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
             return switch (host_index) {
+                .@"x-ymir/providers/pool" => pool_settings.submit(h, ref, id, raw),
                 .@"x-ymir/session/trash" => gui_ops.serve_session_trash(h, ref, id, raw, known),
                 .@"x-ymir/session/untrash" => gui_ops.serve_session_untrash(h, ref, id, raw, known),
                 .@"x-ymir/sessions/open" => gui_ops.serve_open_sessions(h, ref, id, raw),

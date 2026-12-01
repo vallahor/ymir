@@ -154,6 +154,8 @@ pub const table = [_]Method{
     entry("x-ymir/providers/custom", .admin, .client, experimental, .runner),
     // "Refresh models": the list of a provider's API, read with its key.
     entry("x-ymir/providers/models", .view, .client, experimental, .runner),
+    // Multi-key / multi-subscription credential pool, failover rules and safety rails.
+    entry("x-ymir/providers/pool", .admin, .client, experimental, .host),
     // Durable nets (docs/nets.md): list, snapshot, digest-fenced edit and control.
     entry("x-ymir/net/list", .view, .client, experimental, .runner),
     entry("x-ymir/net/get", .view, .client, experimental, .runner),
@@ -235,9 +237,8 @@ comptime {
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    // 99: 93 plus the six GUI host methods (trash, untrash, sessions/open, host/summary,
-    // workers/cleanup, worktree/create).
-    try testing.expectEqual(@as(usize, 99), table.len);
+    // 100: 99 plus x-ymir/providers/pool.
+    try testing.expectEqual(@as(usize, 100), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -251,7 +252,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 72), advertised.len);
+    try testing.expectEqual(@as(usize, 73), advertised.len);
     for ([_][]const u8{
         "x-ymir/session/trash",
         "x-ymir/session/untrash",
@@ -336,6 +337,9 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Level.view, history.level);
     try testing.expect(!history.flags.mutating);
     try testing.expectEqual(Served.runner, history.served);
+    const pool_method = get(find("x-ymir/providers/pool").?);
+    try testing.expectEqual(Level.admin, pool_method.level);
+    try testing.expectEqual(Served.host, pool_method.served);
     try testing.expectEqualStrings("initialize", advertised[0]);
     for (advertised) |name| {
         try testing.expect(!std.mem.eql(u8, name, "initialized"));

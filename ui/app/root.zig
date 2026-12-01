@@ -77,6 +77,7 @@ test {
     _ = @import("card.zig");
     _ = @import("palette.zig");
     _ = @import("settings_plugins.zig");
+    _ = @import("settings_pool.zig");
     _ = @import("settings_about.zig");
     _ = @import("settings_keyboard.zig");
     _ = @import("settings_index.zig");

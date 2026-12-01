@@ -1573,6 +1573,92 @@ pub const XProviderKeyParams = struct {
     key: ?[]const u8 = null,
 };
 
+pub const XPoolAction = enum {
+    list,
+    add_slot,
+    remove_slot,
+    clear_auth,
+    add_failover,
+    remove_failover,
+    set_safety_cap,
+    import_env,
+};
+
+pub const XPoolSlotKind = enum {
+    api_key,
+    oauth_token,
+    cli_account,
+};
+
+pub const XPoolScopeKind = enum {
+    slot,
+    batch,
+    model_effort,
+};
+
+pub const XPoolEffort = enum {
+    adaptive,
+    off,
+    low,
+    medium,
+    high,
+    xhigh,
+};
+
+pub const XPoolParams = struct {
+    action: XPoolAction,
+    id: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    kind: ?XPoolSlotKind = null,
+    secret: ?[]const u8 = null,
+    batch: ?[]const u8 = null,
+    priority: ?i32 = null,
+    scope_kind: ?XPoolScopeKind = null,
+    scope_key: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    effort: ?XPoolEffort = null,
+    max_effort: ?XPoolEffort = null,
+    allow_provider_escalation: ?bool = null,
+    allow_cross_tier_model_escalation: ?bool = null,
+};
+
+pub const XPoolSlot = struct {
+    id: []const u8,
+    provider: []const u8,
+    kind: XPoolSlotKind,
+    batch: []const u8 = "",
+    priority: i32 = 0,
+    active_leases: i64 = 0,
+    cooldown_until_ms: i64 = 0,
+    auth_failed: bool = false,
+    last_error: []const u8 = "",
+    credential_hint: []const u8 = "",
+};
+
+pub const XPoolFailoverRule = struct {
+    scope_kind: XPoolScopeKind,
+    scope_key: []const u8,
+    priority: i32 = 0,
+    provider: []const u8,
+    model: []const u8,
+    effort: XPoolEffort,
+    batch: []const u8 = "",
+};
+
+pub const XPoolSafetyCap = struct {
+    max_effort: XPoolEffort = .xhigh,
+    allow_provider_escalation: bool = false,
+    allow_cross_tier_model_escalation: bool = false,
+};
+
+pub const XPoolResult = struct {
+    slots: []const XPoolSlot = &.{},
+    rules: []const XPoolFailoverRule = &.{},
+    safety_cap: XPoolSafetyCap = .{},
+    imported: u32 = 0,
+    message: []const u8 = "",
+};
+
 pub const XGrammarsInstallParams = struct {
     session: []const u8,
     /// Pinned grammar ids; at most one of each.
@@ -2343,6 +2429,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/providers/signin", XProviderSigninParams, XProviderSigninResult),
     types("x-ymir/providers/custom", XProviderCustomParams, XProvidersResult),
     types("x-ymir/providers/models", XProviderModelsParams, XProviderModelsResult),
+    types("x-ymir/providers/pool", XPoolParams, XPoolResult),
     types("x-ymir/net/list", XNetListParams, XNetListResult),
     types("x-ymir/net/get", XNetGetParams, XNetGetResult),
     types("x-ymir/net/edit", XNetEditParams, XNetEditResult),

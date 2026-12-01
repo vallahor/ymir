@@ -154,6 +154,7 @@ later `initialize` replies.
 | `x-ymir/providers/signin` | admin | runner | `session`, `provider`, `action` | `{url, list}` |
 | `x-ymir/providers/models` | view | runner | `session`, `provider` | `{models, message}` |
 | `x-ymir/providers/custom` | admin | runner | `session`, `name`, `url`, `key`, `models`, `remove` | `{providers, env_file, message, custom}` |
+| `x-ymir/providers/pool` | admin | host | `action`, ... | `{slots, rules, safety_cap, imported, message}` |
 | `x-ymir/net/list` | view | runner | `session`, `state`, `limit` | `{runs}` |
 | `x-ymir/net/get` | view | runner | `session`, `run`, `log_limit` | `{run, name, purpose, state, digest, seq, firings, markdown, places, open, error, log}` |
 | `x-ymir/net/edit` | drive | runner | `session`, `run`, `markdown`, `base`, `client_request_id` | `{ok, run, digest, state, seq, refusals}` |
@@ -397,6 +398,12 @@ Notes on the served methods:
   list; its `signin` (also in `x-ymir/providers/list`) has `phase` (`none`, `waiting`, `signed_in` or `failed`)
   and `message`. Test: `server/src/runner/chatgpt_signin.zig` "chatgpt signin: the browser's code gives tokens in
   the env file".
+- `x-ymir/providers/pool` manages the shared multi-key and multi-subscription credential pool,
+  explicit failover rules, and `SafetyCap` safety rails in `<state>/global.db`. `action` is one of
+  `list`, `add_slot`, `remove_slot`, `clear_auth`, `add_failover`, `remove_failover`,
+  `set_safety_cap`, or `import_env`. Replies return masked slot metadata (`credential_hint` with at
+  most the last 4 key characters or `oauth`/`cli`) and never expose raw credentials. Test:
+  `server/src/host/pool_settings.zig` "pool_settings: CRUD, safety cap, env import, and secret masking".
 
 - The `x-ymir/net/*` methods inspect, edit and control durable nets stored in project.db (see [nets.md](nets.md)).
   `x-ymir/net/list` returns runs (`run`, `name`, `owner`, `state`, `started`, `updated`), newest updated first,

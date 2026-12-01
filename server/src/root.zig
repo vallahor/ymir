@@ -162,6 +162,11 @@ pub const host = struct {
     pub const serve = @import("host/serve.zig");
     pub const session_index = @import("host/session_index.zig");
     pub const gui_ops = @import("host/gui_ops.zig");
+    pub const pool_settings = @import("host/pool_settings.zig");
+};
+
+pub const cli = struct {
+    pub const pool = @import("cli/pool_cli.zig");
 };
 
 test {
@@ -306,6 +311,8 @@ test {
     _ = settings.json5;
     _ = @import("settings/json5_test.zig");
     _ = providers;
+    _ = host.pool_settings;
+    _ = cli.pool;
     _ = harness;
     _ = mcp;
     _ = plugin;
