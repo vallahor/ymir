@@ -212,6 +212,7 @@ test "GUI spacing: the gap between steers takes room from the timeline" {
     try t.expect(s.visible("second steer"));
 }
 
+// reference: src/gui/app_queue.odin:342 (layout_queue sticky bottom + Show all/Show fewer)
 test "queue controls: unfold the group, scroll its rows and fold again" {
     var s: Screen = undefined;
     try s.init();
@@ -222,28 +223,40 @@ test "queue controls: unfold the group, scroll its rows and fold again" {
     }
     try t.expect(!s.visible("waiting 11"));
     try s.click("queue_group");
-    const pos = try Testing.center_of(s.ctx, "queue_list");
-    try s.view.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = 64 } } });
-    try s.frame();
     try t.expect(s.visible("waiting 11"));
-    try s.view.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = -64 } } });
+    try t.expect(!s.visible("waiting 0"));
+    const pos = try Testing.center_of(s.ctx, "queue_list");
+    try s.view.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = -200 } } });
+    try s.frame();
+    try t.expect(s.visible("waiting 0"));
+    try s.view.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = 200 } } });
     try s.frame();
     try s.click("queue_group");
     try t.expect(!s.visible("waiting 11"));
 }
 
-test "queue controls: expand and fold one multiline prompt" {
+// reference: src/gui/app_queue.odin:335 (QUEUE_BUBBLE_LINES fold and inner scroll)
+test "queue controls: long multiline prompt shows whole, folds to 6 lines and scrolls inside" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    try s.enqueue("first line\nsecond line");
-    try s.enqueue("another\nstill hidden");
-    try t.expect(!s.visible("second line"));
+    try s.enqueue(
+        "Long one\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nLONG_TAIL",
+    );
+    try t.expect(s.visible("Long one"));
+    try t.expect(s.visible("LONG_TAIL"));
+    const pos = try Testing.center_of(s.ctx, "queue_list");
+    try s.view.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = -40 } } });
+    try s.frame();
     try s.click("queue_expand");
-    try t.expect(s.visible("second line"));
-    try t.expect(!s.visible("still hidden"));
+    try t.expect(!s.visible("LONG_TAIL"));
+    try t.expect(s.visible("line 5"));
+    const inner = try Testing.center_of(s.ctx, "queue_bubble_scroll");
+    try s.view.push(.{ .wheel = .{ .position = inner, .delta = .{ .x = 0, .y = 40 } } });
+    try s.frame();
+    try t.expect(s.visible("LONG_TAIL"));
     try s.click("queue_expand");
-    try t.expect(!s.visible("second line"));
+    try t.expect(s.visible("Long one"));
 }
 
 test "queue controls: edit a prompt and cancel to the draft and caret" {
