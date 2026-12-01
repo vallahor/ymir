@@ -176,7 +176,7 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 | F79 | Worker view | `gui/app_workers:594` worker_view_enter [936], `gui/app_statusrow:86` draw_worker_status_row | A worker's timeline in its tab, "Runs on its own", its own status row. | `session/subscribe` ✓ | missing | M |
 | F80 | Worker actions | `gui/app_worker_model` [238], `gui/app_workers_dismiss_test` | Cancel, pause, resume, discard, dismiss, change model. | `workers/*` ✓, `settings/write` ✓ | missing (`workers/cancel` in `ui/app/link.zig`) | M |
 | F81 | Worker refs and activity | `gui/app_worker_refs` [278], `gui/app_worker_poll` [314], `gui/app_activity` [108] | Worker chips in the timeline; what each worker does now. | G06 | missing | S |
-| F82 | Agent cards | `gui/app_turn_card`, shot `human_agent_cards-*` | Oracle, worker and supervisor cards. | `worker` items ✓ | missing | S |
+| F82 | Agent cards | `gui/app_sidebar_card` (the hover card beside a sidebar row), shot `human_agent_cards-*` | Oracle, worker and supervisor cards. | `worker` items ✓ | done: `ui/app/sidebar_card.zig` (test "real adapters"); open: the Oracle card gets no display title, description or usage from the session list | S |
 | F83 | Cleanup panel | `gui/app_cleanup:220` [331] | Workers whose cleanup waits: Keep files, Retry cleanup, Discard changes. | `workers/discard` ✓; keep and retry: G19 | missing | M |
 | F84 | Plan tab and /plan | `gui/app_plan` [349], `gui/app_plan_progress` [89] | The project's plans, their steps and who runs them; /plan shows the plan in the chat. | G07 | missing | M |
 | F85 | Plan popup | `gui/app_plan_popup` [454] | A card with one row per step; a hover card with the rest. | G07 | missing | M |

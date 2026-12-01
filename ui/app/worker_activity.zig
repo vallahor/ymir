@@ -470,18 +470,16 @@ pub fn worker_stats_line(snapshot: Snapshot, buffer: *[STATS_BYTES_MAX]u8) []con
         append_part(buffer, &len, snapshot.thinking);
     }
 
-    const has_usage = snapshot.cost_kind != .unknown or
-        snapshot.cost > 0 or snapshot.input > 0 or snapshot.output > 0;
-    if (has_usage) {
-        var cost_buf: [TOKEN_BYTES_MAX]u8 = undefined;
-        const kind: CostKind = if (snapshot.cost_kind != .unknown)
-            snapshot.cost_kind
-        else if (snapshot.cost > 0)
-            .reported
-        else
-            .unknown;
-        append_part(buffer, &len, cost_text(kind, snapshot.cost, &cost_buf));
-    }
+    // The cost part is always there: "cost unknown" when nothing is known
+    // (src/agent/worker_stats.odin:284).
+    var cost_buf: [TOKEN_BYTES_MAX]u8 = undefined;
+    const kind: CostKind = if (snapshot.cost_kind != .unknown)
+        snapshot.cost_kind
+    else if (snapshot.cost > 0)
+        .reported
+    else
+        .unknown;
+    append_part(buffer, &len, cost_text(kind, snapshot.cost, &cost_buf));
 
     if (snapshot.ctx_window > 0 and snapshot.ctx_tokens > 0) {
         var ctx_buf: [TOKEN_BYTES_MAX]u8 = undefined;
@@ -785,4 +783,6 @@ test "worker_stats_line: formats model, cost, context percentage and tokens" {
             .output = 50,
         }, &buf),
     );
+    // reference: src/agent/worker_stats_test.odin:301-303 (another kind, no usage).
+    try testing.expectEqualStrings("cost unknown", worker_stats_line(.{ .kind = .subagent }, &buf));
 }
