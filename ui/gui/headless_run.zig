@@ -1017,6 +1017,19 @@ const Runner = struct {
         }
         // Paste reads the script's clipboard, as the window reads the system's.
         runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
+        const ui_res = runner.screen.inner.fonts.set_family(
+            false,
+            runner.app.fonts.family(.ui),
+        );
+        const code_res = runner.screen.inner.fonts.set_family(
+            true,
+            runner.app.fonts.family(.code),
+        );
+        if (runner.screen.inner.fonts.native != null) {
+            runner.app.fonts.set_found(.ui, ui_res.found);
+            runner.app.fonts.set_found(.code, code_res.found);
+        }
+        if (ui_res.changed or code_res.changed) runner.screen.inner.atlas.reset();
         runner.screen.inner.fonts.set_interface_size(runner.app.ui_font);
         runner.screen.inner.fonts.set_code_size(runner.app.code_font);
         const session_path = @import("session_path.zig");

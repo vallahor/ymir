@@ -139,6 +139,7 @@ pub const Chosen = union(enum) {
     /// Change one member of the global context object.
     context: schema_file.ContextEdit,
     model_tools: model_tools.Edit,
+    sandbox: @import("SandboxView.zig").Edit,
 };
 
 /// What a row does on Enter.
@@ -509,7 +510,7 @@ pub const Palette = struct {
         return switch (listed[@min(palette.cursor, listed.len - 1)].action) {
             .chosen => |chosen| switch (chosen) {
                 .setting => |setting| @fromBackingInt(setting.value),
-                .context, .model_tools => null,
+                .context, .model_tools, .sandbox => null,
                 .model, .typed, .toggle, .number, .text, .reset, .model_of, .thinking => null,
             },
             .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page => null,
@@ -1113,7 +1114,7 @@ pub const Palette = struct {
                 const entry = &schema.entries[reset.entry];
                 return .{ .key = entry.key(), .value = .null, .scope = reset.scope };
             },
-            .context, .model_tools => return null,
+            .context, .model_tools, .sandbox => return null,
             .model_of => |pick| {
                 if (pick.entry >= schema.len) return null;
                 if (pick.model >= palette.entries.items.len) return null;

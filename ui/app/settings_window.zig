@@ -7,6 +7,7 @@ const ymui = @import("ymui");
 const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
 const Spacing = @import("spacing.zig");
+const FontSettings = @import("FontSettings.zig");
 const settings_fff = @import("settings_fff.zig");
 const settings_plugins = @import("settings_plugins.zig");
 const palette_file = @import("palette.zig");
@@ -15,6 +16,8 @@ const schema_file = @import("schema.zig");
 const model_tools = @import("model_tools.zig");
 const WindowThemes = @import("WindowThemes.zig");
 const WorkerProfiles = @import("WorkerProfiles.zig");
+const SandboxView = @import("SandboxView.zig");
+const CodeChecks = @import("CodeChecks.zig");
 const StoragePage = @import("StoragePage.zig");
 const Status = status_file.Status;
 const Palette = palette_file.Palette;
@@ -189,10 +192,14 @@ pub const Window = struct {
         motion: *Motion,
         status_format: *StatusFormat,
         spacing: *Spacing,
+        fonts: *FontSettings,
         ui_font: *i32,
         code_font: *i32,
         themes: *WindowThemes,
         profiles: *WorkerProfiles,
+        worker_opts: *WorkerProfiles.PageOptions,
+        sandbox_view: *const SandboxView,
+        code_checks: *CodeChecks,
         storage_page: *StoragePage,
         install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
@@ -229,10 +236,25 @@ pub const Window = struct {
                 .shadows = !shadows.*,
                 .motion = motion.enabled != motion.system_default,
                 .spacing = !std.meta.eql(spacing.*, Spacing.DEFAULT),
+                .font_ui = fonts.family(.ui).len > 0,
+                .font_code = fonts.family(.code).len > 0,
                 .ui_font = ui_font.* != Spacing.UI_FONT_DEFAULT,
                 .code_font = code_font.* != Spacing.CODE_FONT_DEFAULT,
             },
             .status_bar => .{ .status_row = status_format.value().len > 0 },
+            .workers => blk: {
+                const def = WorkerProfiles.PageOptions.DEFAULT;
+                break :blk .{
+                    .workers_max = worker_opts.workers_max != def.workers_max,
+                    .workers_max_session = worker_opts.workers_max_session !=
+                        def.workers_max_session,
+                    .workers_extra = worker_opts.workers_extra != def.workers_extra,
+                    .worker_quota = worker_opts.worker_quota_confirm != def.worker_quota_confirm,
+                    .workers_cleanup = worker_opts.workers_cleanup_s != def.workers_cleanup_s,
+                    .quit_workers = worker_opts.quit_workers != def.quit_workers,
+                    .prewalk = worker_opts.prewalk != def.prewalk,
+                };
+            },
             else => .{},
         } else .{};
         const dirty = main_session and page_dirty(palette, window.schema_page orelse .general);
@@ -252,6 +274,7 @@ pub const Window = struct {
                     shadows.* = true;
                     motion.enabled = motion.system_default;
                     spacing.* = Spacing.DEFAULT;
+                    fonts.reset_all();
                     ui_font.* = Spacing.UI_FONT_DEFAULT;
                     code_font.* = Spacing.CODE_FONT_DEFAULT;
                     themes.select(.interface, .inherit);
@@ -259,6 +282,17 @@ pub const Window = struct {
                     ctx.refresh(@src());
                 },
                 .status_bar => status_format.* = .{},
+                .workers => {
+                    const def = WorkerProfiles.PageOptions.DEFAULT;
+                    worker_opts.workers_max = def.workers_max;
+                    worker_opts.workers_max_session = def.workers_max_session;
+                    worker_opts.workers_extra = def.workers_extra;
+                    worker_opts.worker_quota_confirm = def.worker_quota_confirm;
+                    worker_opts.workers_cleanup_s = def.workers_cleanup_s;
+                    worker_opts.quit_workers = def.quit_workers;
+                    worker_opts.prewalk = def.prewalk;
+                    ctx.refresh(@src());
+                },
                 else => {},
             };
         }
@@ -272,6 +306,8 @@ pub const Window = struct {
             return keyed;
         }
         const page_field: ymui.Id = switch (window.schema_page orelse .general) {
+            .appearance => fonts.field,
+            .workers => profiles.field,
             .skills => install_skills.field,
             .plugins => window.plugins.field,
             else => .none,
@@ -339,6 +375,7 @@ pub const Window = struct {
         }
         const restored = window.restore_next(palette);
         const chosen = try window.content(
+            gpa,
             ctx,
             palette,
             status,
@@ -349,10 +386,14 @@ pub const Window = struct {
             motion,
             status_format,
             spacing,
+            fonts,
             ui_font,
             code_font,
             themes,
             profiles,
+            worker_opts,
+            sandbox_view,
+            code_checks,
             storage_page,
             install_skills,
             pulls,
@@ -764,6 +805,7 @@ pub const Window = struct {
 
     fn content(
         window: *Window,
+        gpa: std.mem.Allocator,
         ctx: *Context,
         palette: *Palette,
         status: *const Status,
@@ -774,10 +816,14 @@ pub const Window = struct {
         motion: *Motion,
         status_format: *StatusFormat,
         spacing: *Spacing,
+        fonts: *FontSettings,
         ui_font: *i32,
         code_font: *i32,
         themes: *WindowThemes,
         profiles: *WorkerProfiles,
+        worker_opts: *WorkerProfiles.PageOptions,
+        sandbox_view: *const SandboxView,
+        code_checks: *CodeChecks,
         storage_page: *StoragePage,
         install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
@@ -820,7 +866,7 @@ pub const Window = struct {
             else
                 null;
             try @import("settings_themes.zig").draw(ctx, &window.select, themes);
-            try @import("spacing_settings.zig").draw(ctx, spacing, ui_font, code_font);
+            try @import("spacing_settings.zig").draw(ctx, spacing, fonts, ui_font, code_font);
             return action;
         }
         if (page == .status_bar and ctx.metrics.unit == .pixel) {
@@ -840,7 +886,7 @@ pub const Window = struct {
                 try window.schema_rows(ctx, palette, status, page)
             else
                 null;
-            try profiles.draw(ctx);
+            try profiles.draw(ctx, &window.select, worker_opts, palette, status);
             return action;
         }
         if (page == .github) {
@@ -858,6 +904,10 @@ pub const Window = struct {
         }
         if (page == .keyboard) {
             try @import("settings_keyboard.zig").draw(ctx);
+            return null;
+        }
+        if (page == .code_checks) {
+            try code_checks.draw(ctx, gpa);
             return null;
         }
         if (!main_session) {
@@ -880,6 +930,18 @@ pub const Window = struct {
                 window.context_rows(ctx, settings)
             else
                 window.schema_rows(ctx, palette, status, page),
+            .security => blk: {
+                const schema_action = try window.schema_rows(ctx, palette, status, page);
+                const sandbox_action: ?Action = if (ctx.metrics.unit == .pixel)
+                    if (try sandbox_view.draw(
+                        ctx,
+                        worker_opts.project_root.len > 0 or main_session,
+                        main_session,
+                    )) |edit| .{ .chosen = .{ .sandbox = edit } } else null
+                else
+                    null;
+                break :blk schema_action orelse sandbox_action;
+            },
             else => window.schema_rows(ctx, palette, status, page),
         };
     }
@@ -1454,15 +1516,39 @@ const LocalDiffs = struct {
     shadows: bool = false,
     motion: bool = false,
     spacing: bool = false,
+    font_ui: bool = false,
+    font_code: bool = false,
     ui_font: bool = false,
     code_font: bool = false,
     status_row: bool = false,
+    workers_max: bool = false,
+    workers_max_session: bool = false,
+    workers_extra: bool = false,
+    worker_quota: bool = false,
+    workers_cleanup: bool = false,
+    quit_workers: bool = false,
+    prewalk: bool = false,
 
     /// The row titles of src/gui/app_settings_nav.odin:368 (settings_diffs), EN strings of
     /// src/i18n/i18n.odin. Shadows has no reference row: its own title.
     const LABELS = [_][]const u8{
-        "Interface theme", "Code theme",          "Shadows",        "Reduce motion",
-        "Spacing",         "Interface font size", "Code font size", "Status row",
+        "Interface theme",
+        "Code theme",
+        "Shadows",
+        "Reduce motion",
+        "Spacing",
+        "Interface font",
+        "Code font",
+        "Interface font size",
+        "Code font size",
+        "Status row",
+        "Workers at once",
+        "Workers at once per session",
+        "Extra slots for priority work",
+        "Weekly quota confirm",
+        "Clean up finished workers",
+        "On quit",
+        "Plan on Main, edit on Worker",
     };
 
     fn any(diffs: LocalDiffs) bool {
@@ -1471,8 +1557,12 @@ const LocalDiffs = struct {
 
     fn list(diffs: LocalDiffs) [LABELS.len]bool {
         return .{
-            diffs.theme_ui, diffs.theme_code, diffs.shadows,   diffs.motion,
-            diffs.spacing,  diffs.ui_font,    diffs.code_font, diffs.status_row,
+            diffs.theme_ui,      diffs.theme_code,   diffs.shadows,
+            diffs.motion,        diffs.spacing,      diffs.font_ui,
+            diffs.font_code,     diffs.ui_font,      diffs.code_font,
+            diffs.status_row,    diffs.workers_max,  diffs.workers_max_session,
+            diffs.workers_extra, diffs.worker_quota, diffs.workers_cleanup,
+            diffs.quit_workers,  diffs.prewalk,
         };
     }
 };

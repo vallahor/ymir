@@ -18,6 +18,10 @@ _Static_assert(face_limit < (1 << 11), "slot and Unicode scalar must fit the loo
 typedef struct {
     CTFontRef face[face_limit + 1];
     unsigned count;
+    char ui_family[128];
+    char code_family[128];
+    bool ui_missing;
+    bool code_missing;
     uint32_t code[lookup_count], glyph[lookup_count];
     uint64_t pair_code[lookup_count];
     float pair_em[lookup_count];
@@ -30,12 +34,102 @@ Faces *ym_fonts_open(void) {
     return set;
 }
 
+static CTFontRef open_family_font(const char *family, double points, double weight) {
+    NSString *name = [NSString stringWithUTF8String:family];
+    if (!name || name.length == 0) return NULL;
+    NSDictionary *traits = @{ (id)kCTFontWeightTrait: @(weight) };
+    NSDictionary *attrs = @{
+        (id)kCTFontFamilyNameAttribute: name,
+        (id)kCTFontTraitsAttribute: traits,
+    };
+    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes((CFDictionaryRef)attrs);
+    if (!desc) return NULL;
+    CTFontRef font = CTFontCreateWithFontDescriptor(desc, points, NULL);
+    CFRelease(desc);
+    if (!font) return NULL;
+    CFStringRef resolved = CTFontCopyFamilyName(font);
+    bool matched = resolved &&
+        [(NSString *)resolved caseInsensitiveCompare:name] == NSOrderedSame;
+    if (resolved) CFRelease(resolved);
+    if (!matched) {
+        CFRelease(font);
+        return NULL;
+    }
+    return font;
+}
+
+static void clear_face_group(Faces *set, bool code) {
+    for (unsigned p = point_min; p <= point_max; ++p) {
+        for (unsigned k = 1; k <= kinds; ++k) {
+            bool is_code = (k == 3);
+            if (is_code != code) continue;
+            unsigned slot = (p - point_min) * kinds + k;
+            if (set->face[slot]) {
+                CFRelease(set->face[slot]);
+                set->face[slot] = NULL;
+            }
+        }
+    }
+    for (unsigned i = base_slots + 1; i <= set->count; ++i) {
+        if (set->face[i]) {
+            CFRelease(set->face[i]);
+            set->face[i] = NULL;
+        }
+    }
+    set->count = base_slots;
+    memset(set->code, 0, sizeof(set->code));
+    memset(set->glyph, 0, sizeof(set->glyph));
+    memset(set->pair_code, 0, sizeof(set->pair_code));
+    memset(set->pair_em, 0, sizeof(set->pair_em));
+}
+
+// Update the UI or code font family. Returns bit 0 = found (or system), bit 1 = changed.
+unsigned ym_fonts_set_family(Faces *set, bool code, const uint8_t *bytes, unsigned len) {
+    if (!set) return 1;
+    char next[128];
+    unsigned copy_len = len < 127 ? len : 127;
+    if (copy_len > 0 && bytes) memcpy(next, bytes, copy_len);
+    next[copy_len] = '\0';
+    char *dst = code ? set->code_family : set->ui_family;
+    bool *missing = code ? &set->code_missing : &set->ui_missing;
+    if (strcmp(dst, next) == 0) return *missing ? 0u : 1u;
+    memcpy(dst, next, copy_len + 1);
+    clear_face_group(set, code);
+    if (copy_len == 0) {
+        *missing = false;
+        return 3u;
+    }
+    @autoreleasepool {
+        CTFontRef probe = open_family_font(dst, 14.0, 0.0);
+        if (probe) {
+            CFRelease(probe);
+            *missing = false;
+            return 3u;
+        }
+        *missing = true;
+        return 2u;
+    }
+}
+
 // Keep a stable slot per style and whole-point optical size. Display density changes
 // the raster scale, not the font that supplies the outlines and advances.
 unsigned ym_fonts_face(Faces *set, unsigned kind, unsigned points) {
     if (kind < 1 || kind > kinds || points < point_min || points > point_max) return 0;
     unsigned slot = (points - point_min) * kinds + kind;
     if (!set->face[slot]) @autoreleasepool {
+        CTFontRef custom = NULL;
+        if (kind == 3) {
+            if (set->code_family[0] != '\0' && !set->code_missing) {
+                custom = open_family_font(set->code_family, points, 0.0);
+            }
+        } else if (set->ui_family[0] != '\0' && !set->ui_missing) {
+            double weight = kind == 2 ? 0.3 : (kind == 4 ? 0.23 : 0.0);
+            custom = open_family_font(set->ui_family, points, weight);
+        }
+        if (custom) {
+            set->face[slot] = custom;
+            return slot;
+        }
         NSFont *font;
         switch (kind) {
             case 1: font = [NSFont systemFontOfSize:points weight:NSFontWeightRegular]; break;
@@ -295,4 +389,102 @@ const uint8_t *ym_fonts_draw(Faces *set, uint32_t key, unsigned px, unsigned lim
     }
     CFRelease(f);
     return drawn ? scratch : NULL;
+}
+
+typedef struct {
+    char *name;
+    bool mono;
+} FontCatalogItem;
+
+typedef struct {
+    FontCatalogItem *items;
+    unsigned count;
+} FontCatalog;
+
+static int compare_catalog_item(const void *a, const void *b) {
+    const FontCatalogItem *x = (const FontCatalogItem *)a;
+    const FontCatalogItem *y = (const FontCatalogItem *)b;
+    return strcasecmp(x->name, y->name);
+}
+
+FontCatalog *ym_fonts_catalog_open(void) {
+    @autoreleasepool {
+        CTFontCollectionRef col = CTFontCollectionCreateFromAvailableFonts(NULL);
+        if (!col) return NULL;
+        CFArrayRef descs = CTFontCollectionCreateMatchingFontDescriptors(col);
+        CFRelease(col);
+        if (!descs) return NULL;
+        NSMutableDictionary<NSString *, NSNumber *> *seen = [NSMutableDictionary dictionary];
+        CFIndex total = CFArrayGetCount(descs);
+        for (CFIndex i = 0; i < total; ++i) {
+            CTFontDescriptorRef d = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, i);
+            CFStringRef fam = CTFontDescriptorCopyAttribute(d, kCTFontFamilyNameAttribute);
+            if (!fam) continue;
+            NSString *ns = (NSString *)fam;
+            if (ns.length > 0 && [ns characterAtIndex:0] != '.') {
+                bool mono = false;
+                CFDictionaryRef traits = CTFontDescriptorCopyAttribute(d, kCTFontTraitsAttribute);
+                if (traits) {
+                    CFNumberRef sym = CFDictionaryGetValue(traits, kCTFontSymbolicTrait);
+                    if (sym) {
+                        uint32_t bits = 0;
+                        CFNumberGetValue(sym, kCFNumberSInt32Type, &bits);
+                        mono = (bits & kCTFontMonoSpaceTrait) != 0;
+                    }
+                    CFRelease(traits);
+                }
+                NSNumber *prev = seen[ns];
+                if (!prev || (!prev.boolValue && mono)) {
+                    seen[ns] = @(mono);
+                }
+            }
+            CFRelease(fam);
+        }
+        CFRelease(descs);
+
+        FontCatalog *cat = calloc(1, sizeof(*cat));
+        if (!cat) return NULL;
+        unsigned cap = (unsigned)seen.count;
+        if (cap > 4096) cap = 4096;
+        if (cap > 0) {
+            cat->items = calloc(cap, sizeof(*cat->items));
+            if (!cat->items) {
+                free(cat);
+                return NULL;
+            }
+            for (NSString *key in seen) {
+                if (cat->count >= cap) break;
+                const char *utf8 = [key UTF8String];
+                if (!utf8 || utf8[0] == '\0') continue;
+                char *copy = strdup(utf8);
+                if (!copy) continue;
+                cat->items[cat->count].name = copy;
+                cat->items[cat->count].mono = seen[key].boolValue;
+                cat->count += 1;
+            }
+            qsort(cat->items, cat->count, sizeof(*cat->items), compare_catalog_item);
+        }
+        return cat;
+    }
+}
+
+unsigned ym_fonts_catalog_count(const FontCatalog *cat) {
+    return cat ? cat->count : 0;
+}
+
+const char *ym_fonts_catalog_name(const FontCatalog *cat, unsigned index) {
+    if (!cat || index >= cat->count) return NULL;
+    return cat->items[index].name;
+}
+
+bool ym_fonts_catalog_mono(const FontCatalog *cat, unsigned index) {
+    if (!cat || index >= cat->count) return false;
+    return cat->items[index].mono;
+}
+
+void ym_fonts_catalog_close(FontCatalog *cat) {
+    if (!cat) return;
+    for (unsigned i = 0; i < cat->count; ++i) free(cat->items[i].name);
+    free(cat->items);
+    free(cat);
 }

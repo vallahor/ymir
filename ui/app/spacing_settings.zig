@@ -3,6 +3,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
 const Spacing = @import("spacing.zig");
+const FontSettings = @import("FontSettings.zig");
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 
@@ -15,8 +16,15 @@ const Range = struct {
 };
 const STEPPER_WIDTH = 136;
 
-pub fn draw(ctx: *Context, spacing: *Spacing, ui_font: *i32, code_font: *i32) Error!void {
+pub fn draw(
+    ctx: *Context,
+    spacing: *Spacing,
+    fonts: *FontSettings,
+    ui_font: *i32,
+    code_font: *i32,
+) Error!void {
     try controls.section_header(ctx, @src(), "Fonts", .{});
+    try fonts.draw_field(ctx, .ui);
     try number_row(ctx, @src(), .none, "Interface font size", "pt", ui_font, .{
         .default = Spacing.UI_FONT_DEFAULT,
         .min = Spacing.UI_FONT_MIN,
@@ -25,6 +33,7 @@ pub fn draw(ctx: *Context, spacing: *Spacing, ui_font: *i32, code_font: *i32) Er
         .description = "Text size in the sidebar, the chat and the menus, in points. " ++
             "Interface size scales everything at once",
     });
+    try fonts.draw_field(ctx, .code);
     try number_row(ctx, @src(), .none, "Code font size", "pt", code_font, .{
         .default = Spacing.CODE_FONT_DEFAULT,
         .min = Spacing.CODE_FONT_MIN,
