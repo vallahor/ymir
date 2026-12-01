@@ -114,6 +114,9 @@ pub const Find = struct {
     index: search.Index = .{},
     distance: i32 = 0,
     go: bool = false,
+    /// Enter confirmed a match: Escape closes at the match instead of restoring `saved_scroll`.
+    /// reference: src/gui/app_find.odin:326-343
+    committed: bool = false,
     saved_focus: ymui.Id = .none,
     saved_pane: Pane = .composer,
     saved_scroll: ?Bookmark = null,
@@ -157,8 +160,10 @@ pub const Find = struct {
                 } else continue,
                 .enter => if (key.mods.is_none()) {
                     find.distance += 1;
+                    find.committed = true;
                 } else if (key.mods.eql(.{ .shift = true })) {
                     find.distance -= 1;
+                    find.committed = true;
                 } else continue,
                 else => continue,
             }
@@ -179,13 +184,18 @@ pub const Find = struct {
 
     pub fn close(view: *View, ctx: *Context) Error!void {
         const find = &view.find;
-        find.refold(view);
-        if (find.saved_scroll) |bookmark| try bookmark.restore(ctx, find.saved_list);
-        view.shift = find.saved_shift;
-        view.shift_remainder = find.saved_fraction;
+        if (!find.committed) {
+            find.refold(view);
+            if (find.saved_scroll) |bookmark| try bookmark.restore(ctx, find.saved_list);
+            view.shift = find.saved_shift;
+            view.shift_remainder = find.saved_fraction;
+        } else {
+            view.away = true;
+        }
         ctx.focus = find.saved_focus;
         find.shown = false;
         find.closing = false;
+        find.committed = false;
         ctx.refresh(@src());
     }
 

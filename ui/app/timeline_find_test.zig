@@ -423,3 +423,22 @@ test "timeline find: a session switch forgets hits and cannot reopen the old out
     try t.expectEqual(0, s.app.view.line_count());
     try t.expectEqualStrings("", s.app.composer.text());
 }
+
+// reference: src/gui/app_find.odin:326-343 (Enter confirms match; Escape stays at match)
+test "timeline find: Enter then Escape stays at the matched line instead of restoring scroll" {
+    var s: Screen = undefined;
+    const lines =
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"TOP_MARKER\n
+    ++ repeat("middle\\n", 45) ++ "BOTTOM_MARKER\"}}";
+    try s.init(cells, prefix ++ lines ++ "]}");
+    defer s.deinit();
+    try t.expect(s.app.view.last_first > 0);
+    try s.open("TOP_MARKER");
+    try t.expectEqual(0, s.app.view.last_first);
+    try s.renderer.press_key(.enter, .{});
+    try s.frame();
+    try s.renderer.press_key(.escape, .{});
+    try s.frame();
+    try t.expect(s.ctx.find_tag("timeline_find") == null);
+    try t.expectEqual(0, s.app.view.last_first);
+}

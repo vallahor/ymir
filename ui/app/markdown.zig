@@ -638,6 +638,359 @@ pub fn clip_utf8(text: []const u8, bytes_max: usize) []const u8 {
     return text[0..end];
 }
 
+/// Logical px of a code block's header row (24 px buttons and 2 px around them).
+/// reference: src/gui/app_markdown.odin:31
+pub const CODE_HDR: f32 = 28;
+/// Logical px of horizontal padding inside a fenced code block.
+/// reference: src/gui/app_markdown.odin:32
+pub const CODE_PAD_X: f32 = 14;
+/// Logical px of vertical padding inside a fenced code block.
+/// reference: src/gui/app_markdown.odin:33
+pub const CODE_PAD_Y: f32 = 12;
+/// Spaces a tab expands to in a code block.
+/// reference: src/gui/app_markdown.odin:585
+pub const TAB_COLUMNS: usize = 4;
+/// Logical px of the sideways scrollbar track under an unwrapped code block.
+/// reference: src/gui/app_hscroll.odin:9
+pub const HBAR_H: f32 = 12;
+/// Logical px of the sideways scrollbar thumb thickness.
+/// reference: src/gui/app_hscroll.odin:10
+pub const HBAR_THUMB: f32 = 6;
+/// Logical px inside a block's side edges where a selection drag autoscrolls sideways.
+/// reference: src/gui/app_hscroll.odin:55
+pub const SEL_EDGE_ZONE: f32 = 24;
+/// Logical px per second of sideways selection edge autoscroll at the zone boundary.
+/// reference: src/gui/app_hscroll.odin:56
+pub const SEL_EDGE_SPEED: f32 = 900;
+/// Maximum frame delta (ms) applied in one selection edge-scroll step.
+/// reference: src/gui/app_hscroll.odin:73
+pub const SEL_EDGE_STEP_MS_MAX: u64 = 50;
+/// Maximum byte length inspected for a single unwrapped code line.
+pub const CODE_LINE_BYTES_MAX: usize = 64 * 1024;
+/// Maximum byte length of a fence language token checked against `ShellLang`.
+pub const SHELL_LANG_BYTES_MAX: usize = 16;
+/// Maximum byte length of a shell fence body accepted by `shell_command`.
+pub const SHELL_COMMAND_BYTES_MAX: usize = 64 * 1024;
+
+/// A code block wraps when its per-block toggle says so; otherwise it follows `wrap_lines`
+/// (which defaults to `false`, scrolling sideways instead of wrapping).
+/// reference: src/gui/app_markdown.odin:1031-1034
+pub fn code_wraps(override: ?bool, wrap_lines: bool) bool {
+    return override orelse wrap_lines;
+}
+
+/// Bounded horizontal scroll state for an unwrapped fenced code block.
+/// reference: src/gui/app_hscroll.odin:46-76
+pub const CodeScroll = struct {
+    offset: f32 = 0,
+    view_width: f32 = 0,
+    content_width: f32 = 0,
+
+    pub fn max_offset(scroll: CodeScroll) f32 {
+        return @max(scroll.content_width - scroll.view_width, 0);
+    }
+
+    pub fn needs_scrollbar(scroll: CodeScroll) bool {
+        return scroll.view_width > 0 and scroll.content_width > scroll.view_width + 1;
+    }
+
+    pub fn clamp_offset(scroll: *CodeScroll, next: f32) void {
+        const room = scroll.max_offset();
+        scroll.offset = std.math.clamp(next, 0, room);
+    }
+
+    /// Applies horizontal wheel delta (`wheel_x`) when content overflows `view_width`.
+    /// reference: src/gui/app_hscroll.odin:47-52
+    pub fn wheel(scroll: *CodeScroll, wheel_x: f32) bool {
+        if (scroll.content_width <= scroll.view_width or wheel_x == 0) return false;
+        scroll.clamp_offset(scroll.offset + wheel_x);
+        return true;
+    }
+
+    /// Steps sideways selection autoscroll near or past `[view_x, view_x + view_width]`.
+    /// Returns `true` when animation should continue.
+    /// reference: src/gui/app_hscroll.odin:59-76
+    pub fn edge_scroll(
+        scroll: *CodeScroll,
+        view_x: f32,
+        mouse_x: f32,
+        scale: f32,
+        now_ms: u64,
+        edge_ms: *u64,
+    ) bool {
+        const room = scroll.max_offset();
+        if (room <= 0 or scale <= 0) {
+            edge_ms.* = 0;
+            return false;
+        }
+        const zone = SEL_EDGE_ZONE * scale;
+        const right = std.math.clamp((mouse_x - (view_x + scroll.view_width - zone)) / zone, 0, 3);
+        const left = std.math.clamp((view_x + zone - mouse_x) / zone, 0, 3);
+        const depth = right - left;
+        if (depth == 0 or (depth < 0 and scroll.offset <= 0) or
+            (depth > 0 and scroll.offset >= room))
+        {
+            edge_ms.* = 0;
+            return false;
+        }
+        if (edge_ms.* != 0) {
+            const dt_ms = @min(now_ms -| edge_ms.*, SEL_EDGE_STEP_MS_MAX);
+            const dt: f32 = @floatFromInt(dt_ms);
+            const step = depth * SEL_EDGE_SPEED * scale * dt / 1000.0;
+            scroll.clamp_offset(scroll.offset + step);
+        }
+        edge_ms.* = @max(now_ms, 1);
+        return true;
+    }
+};
+
+/// Visible byte range `[start, end)` of an unwrapped code line inside its horizontal clip.
+pub const CodeVisibleRange = struct {
+    start: usize,
+    end: usize,
+
+    pub fn slice(range: CodeVisibleRange, line: []const u8) []const u8 {
+        return line[range.start..range.end];
+    }
+};
+
+/// Computes the visible byte range of an unwrapped mono code line clipped to
+/// `[scroll_x, scroll_x + view_width]`. Characters starting at or past `scroll_x + view_width`
+/// are excluded so clipped text is never drawn outside the block bounds.
+/// reference: src/gui/app_markdown.odin:953-957
+pub fn code_visible_range(
+    line: []const u8,
+    scroll_x: f32,
+    view_width: f32,
+    cell_width: f32,
+) CodeVisibleRange {
+    if (line.len == 0 or view_width <= 0 or cell_width <= 0) return .{ .start = 0, .end = 0 };
+    const bounded = clip_utf8(line, CODE_LINE_BYTES_MAX);
+    const left = @max(scroll_x, 0);
+    const right = left + view_width;
+    var start: ?usize = null;
+    var end: usize = 0;
+    var col_x: f32 = 0;
+    var i: usize = 0;
+    while (i < bounded.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bounded[i]) catch 1;
+        const step = @min(seq_len, bounded.len - i);
+        const adv = if (bounded[i] == '\t')
+            cell_width * @as(f32, @floatFromInt(TAB_COLUMNS))
+        else
+            cell_width;
+        const next_x = col_x + adv;
+        if (col_x >= right) break;
+        if (next_x > left) {
+            if (start == null) start = i;
+            if (next_x <= right) {
+                end = i + step;
+            } else {
+                break;
+            }
+        }
+        col_x = next_x;
+        i += step;
+    }
+    const lo = start orelse return .{ .start = 0, .end = 0 };
+    if (end < lo) return .{ .start = lo, .end = lo };
+    return .{ .start = lo, .end = end };
+}
+
+/// Axis-aligned rectangle for clip intersection and hit clamping.
+pub const Rect = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+
+    pub fn intersect(a: Rect, b: Rect) Rect {
+        const x0 = @max(a.x, b.x);
+        const y0 = @max(a.y, b.y);
+        const x1 = @min(a.x + a.w, b.x + b.w);
+        const y1 = @min(a.y + a.h, b.y + b.h);
+        return .{
+            .x = x0,
+            .y = y0,
+            .w = @max(x1 - x0, 0),
+            .h = @max(y1 - y0, 0),
+        };
+    }
+};
+
+/// Clipped pointer hit result for a single text op inside a clipped code block.
+/// reference: src/gui/app_select.odin:230-241
+pub const ClippedHit = struct {
+    local_x: f32,
+    score: f32,
+};
+
+/// Intersects `op_rect` with `clip_rect` and clamps `mouse_x` to the visible intersection so a
+/// drag beyond the viewport edge cannot hit hidden clipped text.
+/// reference: src/gui/app_select.odin:230-241
+pub fn clipped_hit_x(op_rect: Rect, clip_rect: Rect, mouse_x: f32, mouse_y: f32) ?ClippedHit {
+    const visible = op_rect.intersect(clip_rect);
+    if (visible.w <= 0 or visible.h <= 0) return null;
+    const dy = @max(@max(visible.y - mouse_y, mouse_y - (visible.y + visible.h)), 0);
+    const dx = @max(@max(visible.x - mouse_x, mouse_x - (visible.x + visible.w)), 0);
+    const clamped_x = std.math.clamp(mouse_x, visible.x, visible.x + visible.w);
+    return .{
+        .local_x = clamped_x - op_rect.x,
+        .score = dy * 1e4 + dx,
+    };
+}
+
+/// Source byte index of `text` corresponding to expanded column/byte `shown` (tabs = 4 spaces).
+/// reference: src/gui/app_select.odin:264-272
+pub fn tab_back(text: []const u8, shown: usize) usize {
+    var w: usize = 0;
+    for (text, 0..) |byte, j| {
+        if (w >= shown) return j;
+        w += if (byte == '\t') TAB_COLUMNS else 1;
+    }
+    return text.len;
+}
+
+/// Expanded column/byte index corresponding to source byte `at` of `text` (tabs = 4 spaces).
+/// reference: src/gui/app_select.odin:274-277
+pub fn tab_fwd(text: []const u8, at: usize) usize {
+    const i = @min(at, text.len);
+    const tabs = std.mem.countScalar(u8, text[0..i], '\t');
+    return i + (TAB_COLUMNS - 1) * tabs;
+}
+
+fn byte_at_local_x(line: []const u8, local_x: f32, cell_width: f32) usize {
+    if (local_x <= 0 or cell_width <= 0) return 0;
+    var x: f32 = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        const step = @min(seq_len, line.len - i);
+        const adv = if (line[i] == '\t')
+            cell_width * @as(f32, @floatFromInt(TAB_COLUMNS))
+        else
+            cell_width;
+        if (local_x < x + adv * 0.5) return i;
+        x += adv;
+        i += step;
+    }
+    return line.len;
+}
+
+/// Selected source slice of an unwrapped code line for a horizontal drag from `anchor_x` to
+/// `drag_x` in viewport coordinates `[0, view_width]`. Both ends are clamped to the visible
+/// clip rectangle so dragging past the right edge never selects hidden text.
+/// reference: src/gui/app_select.odin:230-241
+pub fn clipped_selection_slice(
+    line: []const u8,
+    scroll_x: f32,
+    view_width: f32,
+    cell_width: f32,
+    anchor_x: f32,
+    drag_x: f32,
+) []const u8 {
+    if (line.len == 0 or view_width <= 0 or cell_width <= 0) return "";
+    const bounded = clip_utf8(line, CODE_LINE_BYTES_MAX);
+    const left = @max(scroll_x, 0);
+    const total_w = @as(f32, @floatFromInt(tab_fwd(bounded, bounded.len))) * cell_width;
+    const op_rect: Rect = .{ .x = -left, .y = 0, .w = total_w, .h = 1 };
+    const clip_rect: Rect = .{ .x = 0, .y = 0, .w = view_width, .h = 1 };
+    const hit_a = clipped_hit_x(op_rect, clip_rect, anchor_x, 0) orelse return "";
+    const hit_b = clipped_hit_x(op_rect, clip_rect, drag_x, 0) orelse return "";
+    const a = byte_at_local_x(bounded, hit_a.local_x, cell_width);
+    const b = byte_at_local_x(bounded, hit_b.local_x, cell_width);
+    const lo = @min(a, b);
+    const hi = @max(a, b);
+    return bounded[lo..hi];
+}
+
+/// Fence languages that display a `<Play>` Run button to send commands to a terminal.
+/// reference: src/gui/app_term.odin:139-145
+pub const ShellLang = enum {
+    sh,
+    bash,
+    zsh,
+    shell,
+    console,
+    shellsession,
+    terminal,
+};
+
+/// Extracts the first language word from a fenced code block's opening line.
+pub fn fence_language(fence_line: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < fence_line.len and i < 3 and fence_line[i] == ' ') i += 1;
+    while (i < fence_line.len and fence_line[i] == '`') i += 1;
+    const rest = std.mem.trimStart(u8, fence_line[i..], " \t");
+    var end: usize = 0;
+    while (end < rest.len and !is_space(rest[end])) end += 1;
+    return rest[0..end];
+}
+
+/// Whether a fenced code block language gets the `<Play>` Run button.
+/// reference: src/gui/app_term.odin:139-145
+pub fn is_shell_lang(lang: []const u8) bool {
+    if (lang.len == 0 or lang.len > SHELL_LANG_BYTES_MAX) return false;
+    var lower: [SHELL_LANG_BYTES_MAX]u8 = undefined;
+    const folded = std.ascii.lowerString(lower[0..lang.len], lang);
+    return std.meta.stringToEnum(ShellLang, folded) != null;
+}
+
+pub const ShellCommandError = error{InputTooLong} || std.Io.Writer.Error;
+
+/// Extracts the command to run from a shell code block: if any line starts with `$ ` or `% `
+/// (after leading spaces/tabs), emits only those prompted lines without the prompt; otherwise
+/// emits the trimmed block text.
+/// reference: src/gui/app_term.odin:122-136
+pub fn shell_command(text: []const u8, out: *std.Io.Writer) ShellCommandError!void {
+    if (text.len > SHELL_COMMAND_BYTES_MAX) return error.InputTooLong;
+    var prompted = false;
+    var iter = std.mem.splitScalar(u8, text, '\n');
+    while (iter.next()) |raw| {
+        const line = std.mem.trimStart(u8, std.mem.trimEnd(u8, raw, "\r"), " \t");
+        if (!std.mem.startsWith(u8, line, "$ ") and !std.mem.startsWith(u8, line, "% ")) continue;
+        if (prompted) try out.writeByte('\n');
+        try out.writeAll(line[2..]);
+        prompted = true;
+    }
+    if (!prompted) {
+        try out.writeAll(std.mem.trim(u8, text, " \t\r\n"));
+    }
+}
+
+/// Visibility of the hover action buttons on a fenced code block header.
+/// reference: src/gui/app_markdown.odin:1058-1096
+pub const CodeButtons = struct {
+    show_wrap: bool,
+    show_run: bool,
+    show_copy: bool,
+};
+
+/// Computes which hover buttons a fenced code block shows (`<Text_Wrap>`, `<Play>`, `<Copy>`).
+/// reference: src/gui/app_markdown.odin:1058-1096
+pub fn code_buttons(lang: []const u8, hovered: bool, copied: bool) CodeButtons {
+    const visible = hovered or copied;
+    return .{
+        .show_wrap = visible,
+        .show_run = visible and is_shell_lang(lang),
+        .show_copy = visible,
+    };
+}
+
+/// Resolves the terminal command for a `<Play>` click on a fenced code block.
+/// Returns `true` when `lang` is a shell fence and a non-empty command was written to `out`.
+/// reference: src/gui/app_markdown.odin:1067-1069
+pub fn run_command_for_fence(
+    lang: []const u8,
+    body: []const u8,
+    out: *std.Io.Writer,
+) ShellCommandError!bool {
+    if (!is_shell_lang(lang)) return false;
+    const before = out.buffered().len;
+    try shell_command(body, out);
+    return out.buffered().len > before;
+}
+
 const testing = std.testing;
 
 fn expect_lines(text: []const u8, markdown: bool, expected: []const struct { Kind, []const u8 }) !void {
@@ -835,4 +1188,122 @@ test "markdown: a 64 KiB line of open parts parses in steps linear in its length
         // Each closer kind reads each byte at most once.
         try testing.expect(parts.scanned <= 4 * len);
     }
+}
+
+// reference: src/gui/app_markdown.odin:1031-1057
+// reference: src/gui/app_hscroll.odin:47-76
+test "markdown code block: unwrapped default, sideways scroll and horizontal clip" {
+    try testing.expect(!code_wraps(null, false));
+    try testing.expect(code_wraps(null, true));
+    try testing.expect(code_wraps(true, false));
+    try testing.expect(!code_wraps(false, true));
+
+    const long_line =
+        "this_is_a_very_long_line_of_code_that_does_not_fit = " ++
+        "one + two + three + four + five + six + seven + eight + nine + ten + \"LASTWORD\"";
+    const cell_w: f32 = 8;
+    const view_w: f32 = 400;
+    const content_w: f32 = @as(f32, @floatFromInt(long_line.len)) * cell_w;
+
+    var scroll: CodeScroll = .{ .view_width = view_w, .content_width = content_w };
+    try testing.expect(scroll.needs_scrollbar());
+
+    // At scroll 0, clipped text beyond the viewport must not be drawn.
+    const initial = code_visible_range(long_line, scroll.offset, view_w, cell_w).slice(long_line);
+    try testing.expect(std.mem.indexOf(u8, initial, "this_is_a_very_long_line") != null);
+    try testing.expect(std.mem.indexOf(u8, initial, "LASTWORD") == null);
+
+    // Sideways wheel scrolls right to reveal LASTWORD, clamped to max_offset.
+    try testing.expect(scroll.wheel(2000));
+    try testing.expectEqual(scroll.max_offset(), scroll.offset);
+    const scrolled = code_visible_range(long_line, scroll.offset, view_w, cell_w).slice(long_line);
+    try testing.expect(std.mem.indexOf(u8, scrolled, "LASTWORD") != null);
+
+    // Scrolling back left hides LASTWORD again and clamps at 0.
+    try testing.expect(scroll.wheel(-2000));
+    try testing.expectEqual(@as(f32, 0), scroll.offset);
+    const back = code_visible_range(long_line, scroll.offset, view_w, cell_w).slice(long_line);
+    try testing.expect(std.mem.indexOf(u8, back, "LASTWORD") == null);
+
+    // Selection edge autoscroll advances within [0, max_offset] and caps step to 50 ms.
+    var edge_ms: u64 = 0;
+    try testing.expect(scroll.edge_scroll(100, 520, 1, 1000, &edge_ms));
+    try testing.expectEqual(@as(u64, 1000), edge_ms);
+    try testing.expectEqual(@as(f32, 0), scroll.offset);
+    try testing.expect(scroll.edge_scroll(100, 520, 1, 1200, &edge_ms));
+    try testing.expect(scroll.offset > 0 and scroll.offset <= scroll.max_offset());
+}
+
+// reference: src/gui/app_select.odin:230-241
+// reference: src/gui/app_select_test.odin:56-58
+test "markdown code block: clipped selection clamps to viewport and keeps tab mapping" {
+    try testing.expectEqual(@as(usize, 1), tab_back("\tx", 4));
+    try testing.expectEqual(@as(usize, 1), tab_back("\tx", 2));
+    try testing.expectEqual(@as(usize, 9), tab_fwd("\tx\ty", 3));
+
+    // Completely clipped-out op cannot be hit.
+    const hidden = clipped_hit_x(
+        .{ .x = 500, .y = 10, .w = 100, .h = 20 },
+        .{ .x = 0, .y = 0, .w = 400, .h = 100 },
+        520,
+        15,
+    );
+    try testing.expectEqual(@as(?ClippedHit, null), hidden);
+
+    // Dragging far past the viewport right edge clamps to the visible clip edge.
+    const long_line =
+        "this_is_a_very_long_line_of_code_that_does_not_fit = " ++
+        "one + two + three + four + five + six + seven + eight + nine + ten + \"LASTWORD\"";
+    const selected = clipped_selection_slice(long_line, 0, 520, 8, 0, 1700);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        selected,
+        "this_is_a_very_long_line_of_code_that_does_not_fit = one",
+    ) != null);
+    try testing.expect(std.mem.indexOf(u8, selected, "LASTWORD") == null);
+}
+
+// reference: src/gui/app_term_test.odin:6-11
+// reference: src/gui/app_markdown.odin:1058-1069
+test "markdown code block: shell_command and Play run button match reference" {
+    var buf: [256]u8 = undefined;
+
+    // Exact fixtures from src/gui/app_term_test.odin:7-10.
+    var w1: std.Io.Writer = .fixed(&buf);
+    try shell_command("git remote -v\n", &w1);
+    try testing.expectEqualStrings("git remote -v", w1.buffered());
+
+    var w2: std.Io.Writer = .fixed(&buf);
+    try shell_command("$ ls -la\ntotal 8\n% echo hi\nhi\n", &w2);
+    try testing.expectEqualStrings("ls -la\necho hi", w2.buffered());
+
+    var w3: std.Io.Writer = .fixed(&buf);
+    try shell_command("  \n", &w3);
+    try testing.expectEqualStrings("", w3.buffered());
+
+    try testing.expect(is_shell_lang("Bash"));
+    try testing.expect(is_shell_lang("console"));
+    try testing.expect(!is_shell_lang("python"));
+    try testing.expectEqualStrings("sh", fence_language("```sh"));
+    try testing.expectEqualStrings("console", fence_language("  ``` console extra"));
+
+    // Hover button visibility: Play only for shell fences when hovered.
+    const hidden_sh = code_buttons("sh", false, false);
+    try testing.expect(!hidden_sh.show_run and !hidden_sh.show_copy);
+    const hovered_sh = code_buttons("sh", true, false);
+    try testing.expect(hovered_sh.show_run and hovered_sh.show_wrap and hovered_sh.show_copy);
+    const hovered_py = code_buttons("python", true, false);
+    try testing.expect(!hovered_py.show_run and hovered_py.show_wrap and hovered_py.show_copy);
+
+    // Run action fixtures from ui/gui/testdata/headless/code_run.txt.
+    var w4: std.Io.Writer = .fixed(&buf);
+    try testing.expect(try run_command_for_fence("sh", "echo RUN_$((40+2))\n", &w4));
+    try testing.expectEqualStrings("echo RUN_$((40+2))", w4.buffered());
+
+    var w5: std.Io.Writer = .fixed(&buf);
+    try testing.expect(try run_command_for_fence("console", "$ echo C''D\nC D output\n", &w5));
+    try testing.expectEqualStrings("echo C''D", w5.buffered());
+
+    var w6: std.Io.Writer = .fixed(&buf);
+    try testing.expect(!try run_command_for_fence("python", "print(1)\n", &w6));
 }

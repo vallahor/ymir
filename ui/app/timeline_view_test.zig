@@ -1374,8 +1374,9 @@ test "markdown: a shell fence has Run, its tips name each button, other fences h
     try testing.expectEqualStrings("ls -la\npwd", f.view.take_run() orelse return error.NoRun);
     try testing.expectEqual(null, f.view.take_run());
     // A click mutes the tip of its button until another one is hovered.
+    // Code blocks default to unwrapped (`markdown.code_wraps(null, false) == false`).
     try testing.expectEqualStrings("Copy code", try tip_of(&f, "copy_fence"));
-    try testing.expectEqualStrings("Disable line wrap", try tip_of(&f, "wrap_fence"));
+    try testing.expectEqualStrings("Wrap lines", try tip_of(&f, "wrap_fence"));
     try testing.expectEqualStrings("Run in terminal", try tip_of(&f, "run_fence"));
     // The second fence: hovered, it has Copy and Wrap but no Run.
     const result = try f.frame();
@@ -1597,7 +1598,11 @@ fn expect_message_footer(frame_state: *MarkdownFrame, time: []const u8, user: bo
             try testing.expectApproxEqAbs(button.center().y, cmd.box.center().y, 0.5);
         } else if (std.mem.eql(u8, result.bytes(cmd.kind.text.text), time)) {
             time_count += 1;
-            const left, const right = if (user) .{ cmd.box, button } else .{ button, cmd.box };
+            const anchor = if (!user) blk: {
+                const md_id = ctx.find_tag("copy_turn_md") orelse break :blk button;
+                break :blk ctx.box_of(md_id) orelse button;
+            } else button;
+            const left, const right = if (user) .{ cmd.box, anchor } else .{ anchor, cmd.box };
             const gap = right.x - (left.x + left.width);
             try testing.expectApproxEqAbs(@as(f32, 8), gap, 0.5);
             try testing.expectApproxEqAbs(button.center().y, cmd.box.center().y, 0.5);
@@ -1695,4 +1700,76 @@ test "tool row: out_wraps, tool_out_full, ANSI output rendering, and executed sc
     try click(&f, try label_center(&first, "Show as executed"));
     const second = try f.frame();
     _ = try label_box(&second, "Show the script");
+}
+
+// reference: src/gui/app_turn_md.odin:14-88, app_msg_actions.odin:84 (Copy turn as Markdown)
+test "timeline view: write_turn_markdown formats prompt, replies, and tool lines byte for byte" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"fix the build"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Checking first."}},
+        \\{"id":"t1","kind":"tool_call","status":"failed","data":{"tool":"bash",
+        \\"args":{"command":"make"},"output":"error\n\nCommand exited with code 2"}},
+        \\{"id":"t2","kind":"tool_call","status":"completed","data":{"tool":"read",
+        \\"args":{"path":"src/foo.odin"},"output":"x"}},
+        \\{"id":"t3","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\"args":{"path":"src/foo.odin"},"output":"ok",
+    ++ "\"result\":{\"patch\":\"--- a/src/foo.odin\\n+++ b/src/foo.odin\\n" ++
+        "@@ -10,3 +10,4 @@\\n ctx\\n-old line\\n+new line one\\n+new line two\\n\"}}}," ++
+        \\{"id":"a2","kind":"agent_message","status":"completed","data":{"text":"Fixed the build."}}
+        \\]}
+    , .{ .ignore_unknown_fields = true });
+    try timeline.load(arena, snap);
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try timeline_view.write_turn_markdown(&timeline, 0, timeline.row_count(), &w);
+    try testing.expectEqualStrings(
+        "## User\n\nfix the build\n\n## Assistant\n\nChecking first.\n\n" ++
+            "- Ran `make` (exit 2)\n- Read `src/foo.odin`\n" ++
+            "- Edited `src/foo.odin` (+2 \xe2\x88\x921)" ++
+            "\n\nFixed the build.",
+        w.buffered(),
+    );
+}
+
+// reference: src/gui/app_markdown.odin:1143-1189 (Show Work on failed-only finished turn)
+test "timeline view: failed-only finished turn draws Show Work while keeping failures visible" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"fix parser"}},
+        \\{"id":"t1","kind":"tool_call","status":"failed","data":{"tool":"edit",
+        \\"args":{"path":"src/parser.odin"},"error":"missing"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Could not edit."}}
+        \\]}
+    , .{ .ignore_unknown_fields = true });
+    try f.timeline.load(arena, snap);
+    const out = try f.record();
+    try testing.expect(std.mem.find(u8, out, "Show Work") != null);
+    try testing.expect(std.mem.find(u8, out, "Failed to edit") != null);
+    try testing.expect(std.mem.find(u8, out, "Could not edit.") != null);
+}
+
+// reference: src/gui/app_markdown.odin:953-957,1031-1034 (unwrapped code clips & toggles wrap)
+test "timeline view: unwrapped code block clips overflow until wrap toggle is clicked" {
+    var f = try MarkdownFrame.init(
+        "```python\n" ++
+            "this_is_a_very_long_line_of_code_that_does_not_fit = one + two + three + " ++
+            "four + five + six + seven + eight + nine + ten + \"LASTWORD\"\n```",
+    );
+    defer f.deinit();
+    const initial = try f.record();
+    try testing.expect(std.mem.find(u8, initial, "LASTWORD") == null);
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "wrap_fence"));
+    const wrapped = try f.record();
+    try testing.expect(std.mem.find(u8, wrapped, "LASTWORD") != null);
 }
