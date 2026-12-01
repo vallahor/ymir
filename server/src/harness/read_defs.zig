@@ -4506,8 +4506,8 @@ test "read defs: a byte cut names the total and the next offset, a long line its
         "[1 long lines cut at 2000 bytes; codemode read_all(path) gives the exact bytes]\n") != null);
 }
 
-// reference: src/harness/bounded_read_test.odin:232 (direct calls)
-test "read defs: fractional and text offsets read as the defaults, a cancel flag is ignored" {
+// reference: src/harness/bounded_read_test.odin:232
+test "read defs: bounded_read defaults, errors, direct cancel ignored, batch cancel before start" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -4545,6 +4545,91 @@ test "read defs: fractional and text offsets read as the defaults, a cancel flag
         "cannot read absent: Not_Exist\nNearest folder that exists: .. It has: a.",
         absent.text,
     );
+
+    // Pre-cancelled batch: a single read call for "absent" never starts and returns
+    // "cancelled before it started" (reference: src/harness/bounded_read_test.odin:250-257).
+    const Native = @import("../agent/agent.zig");
+    const History = @import("../agent/history.zig");
+    const fake = @import("../providers/fake.zig");
+    const Descriptor = @import("../providers/descriptor.zig").Descriptor;
+    const FakeClock = @import("../clock.zig").FakeClock;
+    const Harness = @import("harness.zig");
+    const agent_tools = @import("agent_tools.zig");
+
+    const PreCancel = struct {
+        native: *Native,
+        triggered: std.atomic.Value(bool) = .init(false),
+        fn cancel(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.native.stop.store(true, .release);
+            self.triggered.store(true, .release);
+        }
+    };
+    const replies = [_]fake.Reply{
+        .{ .script = .{
+            .tool = "absent",
+            .tool_name = "read",
+            .tool_args = "{\"path\":\"absent\"}",
+        } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var server = try fake.Server.init(testing.io, 0, &replies);
+    defer server.deinit(testing.io, testing.allocator);
+    var serving = try testing.io.concurrent(fake.Server.serve, .{ &server, testing.io, testing.allocator });
+    defer serving.cancel(testing.io) catch |err| std.log.debug("bounded_read fake: {t}", .{err});
+    var url_buf: [64]u8 = undefined;
+    const descriptor: Descriptor = .{
+        .id = "fake",
+        .base_url = server.url(&url_buf),
+        .auth = .bearer,
+        .wire = .chat,
+    };
+    var clock: FakeClock = .{};
+    clock.set_wall_ms(1_800_000_000_000);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = fixture.context.root,
+        .home = fixture.context.root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = fixture.context.root,
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    var native: Native = undefined;
+    var pre_cancel: PreCancel = .{ .native = &native };
+    native = .init(testing.allocator, testing.io, clock.clock(), .{
+        .descriptor = &descriptor,
+        .credential = .{ .secret = "test-key" },
+        .model = "m",
+        .session = "s_bounded_read",
+        .parts = .{ .cwd = fixture.context.root, .date = "2026-12-01" },
+        .secrets_refresh = .{ .context = &pre_cancel, .refresh_fn = PreCancel.cancel },
+    });
+    defer native.deinit();
+    native.tools = agent_tools.of(&harness);
+    const batch_agent = native.agent();
+    try batch_agent.prompt(.{ .text = "read absent" });
+    var waited: u32 = 0;
+    while (waited < 5_000 and !pre_cancel.triggered.load(.acquire)) : (waited += 1) {
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expect(pre_cancel.triggered.load(.acquire));
+    try testing.expect(batch_agent.abort());
+    try testing.expect(batch_agent.next() == null);
+    const messages = native.history.items();
+    try testing.expect(messages.len >= 3);
+    const results = messages[2].blocks;
+    try testing.expectEqual(@as(usize, 1), results.len);
+    const first_line, _ = std.mem.cutScalar(u8, results[0].tool_result.parts[0].text, '\n') orelse
+        .{ results[0].tool_result.parts[0].text, "" };
+    try testing.expectEqualStrings(History.NOT_STARTED, first_line);
+    try testing.expectEqualStrings("cancelled before it started", first_line);
+    try testing.expect(results[0].tool_result.is_error);
 }
 
 test "read defs: a C struct field is a variable in the outline, a nested struct a struct" {
