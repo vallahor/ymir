@@ -20,10 +20,26 @@ pub const Id = struct {
     }
 };
 
+/// Inactive sessions not viewed for this long release history (app_sessions.odin:303).
+pub const RELEASE_IDLE_MS: u64 = 10 * 60 * 1000;
+/// Most recently viewed open sessions kept warm (including the current one).
+pub const RELEASE_KEEP: u32 = 8;
+/// Maximum open sessions saved and reopened at next launch.
+pub const REOPEN_MAX: u32 = RELEASE_KEEP;
+
 pub const Tab = struct { id: Id, pinned: bool };
 pub const View = struct {
     session: Id,
     visited: bool = false,
+    /// Monotonic view timestamp (ms) for MRU ordering and idle release.
+    viewed_ms: u64 = 0,
+    /// Per-session right-panel visibility saved on leave and restored on return.
+    panel_seen: bool = false,
+    panel_hidden: bool = false,
+    /// True once inactive history was released by `release_tick`.
+    released: bool = false,
+    /// Per-session Full-access warning highlight timer.
+    mode_highlight: @import("status.zig").ModeHighlight = .{},
     order: std.ArrayList(Tab) = .empty,
     dismissed: @import("worker_tabs.zig").Dismissals = .{},
 

@@ -32,6 +32,7 @@ pub const workers = @import("workers.zig");
 pub const plan_view = @import("plan_view.zig");
 pub const plan_popup = @import("plan_popup.zig");
 pub const CodeChecks = @import("CodeChecks.zig");
+pub const Continuation = @import("Continuation.zig");
 
 pub const App = app.App;
 pub const frame = app.frame;
@@ -82,4 +83,7 @@ test {
     _ = @import("start_view_test.zig");
     _ = @import("plan_popup_test.zig");
     _ = @import("plan_view_test.zig");
+    _ = @import("ctx_held_continue_test.zig");
+    _ = @import("session_lifecycle_test.zig");
+    _ = @import("header_menu_test.zig");
 }

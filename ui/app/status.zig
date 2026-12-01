@@ -26,6 +26,7 @@ const assert = std.debug.assert;
 pub const MODEL_BYTES_MAX = 128;
 /// A longer root of an untrusted working tree shows its start.
 pub const TRUST_ROOT_BYTES_MAX = 512;
+pub const HELD_ITEMS_BYTES_MAX = 1536;
 /// The bytes of one text of the row.
 const PART_BYTES_MAX = 64;
 /// One spinner glyph per SPIN_MS.
@@ -195,6 +196,47 @@ pub const MODE_DETAILS = [_][]const u8{
     "Edit the project. Ask for risky commands and paths outside the project.",
     "No questions. Hard locks still apply.",
 };
+pub const MODE_CLAUDE_DETAILS = [_][]const u8{
+    "Claude Code Plan mode; no implementation",
+    "Claude Code default permission rules",
+    "Claude Code accepts edits; commands may still ask",
+    "Claude Code bypasses prompts; no ymir hard-lock gate",
+};
+
+pub fn mode_description(mode: Mode, claude_code: bool) []const u8 {
+    const i = @backingInt(mode);
+    return if (claude_code) MODE_CLAUDE_DETAILS[i] else MODE_DETAILS[i];
+}
+
+pub const ModeHighlight = struct {
+    active: bool = false,
+    since_ms: u64 = 0,
+};
+
+pub const GateState = enum(u8) { ok, no_gate, unverified, pending };
+
+pub const ModeChip = struct {
+    text: []const u8,
+    color: ymui.command.ColorToken,
+};
+
+/// Per-session Full-access highlight timer (`app_header.odin:787`): leaving and re-entering
+/// Full restarts it; switching sessions preserves `h`.
+pub fn mode_highlight(
+    h: *ModeHighlight,
+    mode: Mode,
+    quiet: bool,
+    seconds: i32,
+    now_ms: u64,
+) bool {
+    if (mode != .full) {
+        h.* = .{};
+        return false;
+    }
+    if (!h.active) h.* = .{ .active = true, .since_ms = now_ms };
+    const limit_ms = @as(u64, @intCast(@max(seconds, 1))) * 1000;
+    return !quiet or now_ms -| h.since_ms < limit_ms;
+}
 
 pub const Thinking = enum(u8) { adaptive, off, low, medium, high, xhigh };
 pub const ThinkingSet = std.EnumSet(Thinking);
@@ -288,6 +330,22 @@ pub const Status = struct {
     /// The context popover above the ring shows; `context_card` is its card.
     context_open: bool = false,
     context_card: ymui.Id = .none,
+    /// True while a compaction or session switch blocks Compact even when no turn runs.
+    compact_blocked: bool = false,
+    /// Held mail waiting for Continue (cleared on click or when the host reports 0).
+    held_count: u32 = 0,
+    held_items_bytes: [HELD_ITEMS_BYTES_MAX]u8 = undefined,
+    held_items_len: u16 = 0,
+    /// True while the runner exited or a switch is in flight (hides Continue).
+    held_suppressed: bool = false,
+    /// Security gate verification state for the access chip.
+    gate_state: GateState = .ok,
+    pending_mode: Mode = .auto,
+    /// Per-session Full-access highlight timer and settings.
+    mode_highlight_state: ModeHighlight = .{},
+    mode_highlighted: bool = false,
+    full_access_quiet: bool = true,
+    full_access_highlight_s: i32 = 10,
     usage: Usage = .{},
     usage_popover: usage_view.Popover = .{},
     cost: ?f64 = null,
@@ -305,6 +363,8 @@ pub const Status = struct {
             .terminal_focused = status.terminal_focused,
             .host = status.host,
             .usage = usage,
+            .full_access_quiet = status.full_access_quiet,
+            .full_access_highlight_s = status.full_access_highlight_s,
         };
     }
 
@@ -326,6 +386,51 @@ pub const Status = struct {
                 1 => MODE_NAMES[@backingInt(each)] ++ " · no sandbox",
                 else => MODE_NAMES[@backingInt(each)],
             },
+        };
+    }
+
+    /// Updates Full-access highlight timing; returns the wake deadline when quiet and active.
+    pub fn update_mode_highlight(status: *Status, now_ms: u64) ?u64 {
+        const index = status.current[MODE_SETTING] orelse {
+            status.mode_highlight_state = .{};
+            status.mode_highlighted = false;
+            return null;
+        };
+        const mode: Mode = @fromBackingInt(index);
+        const lit = mode_highlight(
+            &status.mode_highlight_state,
+            mode,
+            status.full_access_quiet,
+            status.full_access_highlight_s,
+            now_ms,
+        );
+        status.mode_highlighted = lit;
+        if (lit and status.full_access_quiet) {
+            const secs: u64 = @intCast(@max(status.full_access_highlight_s, 1));
+            return status.mode_highlight_state.since_ms +| secs * 1000;
+        }
+        return null;
+    }
+
+    /// Access chip label and color for the current gate state and highlight timer.
+    pub fn mode_chip(status: *const Status, buffer: *[64]u8, project_draft: bool) ModeChip {
+        switch (status.gate_state) {
+            .no_gate => return .{ .text = "⚠ no security gate", .color = .danger },
+            .unverified => return .{ .text = "gate unverified", .color = .faint_text },
+            .pending => {
+                const name = MODE_NAMES[@backingInt(status.pending_mode)];
+                const text = std.mem.print(buffer, "{s} …", .{name}) catch name;
+                return .{ .text = text, .color = .faint_text };
+            },
+            .ok => {},
+        }
+        const label = if (project_draft and status.current[MODE_SETTING] == null)
+            "Auto · sandbox"
+        else
+            status.access_label();
+        return .{
+            .text = label,
+            .color = if (status.mode_highlighted) .warning else .muted,
         };
     }
 
@@ -375,6 +480,34 @@ pub const Status = struct {
 
     pub fn model(status: *const Status) []const u8 {
         return status.model_bytes[0..status.model_len];
+    }
+
+    pub fn is_claude_code(status: *const Status) bool {
+        return std.mem.startsWith(u8, status.model(), "claude-code/");
+    }
+
+    pub fn held_items(status: *const Status) []const u8 {
+        return status.held_items_bytes[0..status.held_items_len];
+    }
+
+    pub fn set_held(status: *Status, count: i64, items: []const wire.MailEntry) void {
+        if (count <= 0) {
+            status.held_count = 0;
+            status.held_items_len = 0;
+            return;
+        }
+        status.held_count = @intCast(@min(count, std.math.maxInt(u32)));
+        var w: std.Io.Writer = .fixed(&status.held_items_bytes);
+        for (items, 0..) |entry, i| {
+            if (i > 0) w.writeByte('\n') catch break;
+            w.writeAll(entry.text) catch break;
+        }
+        status.held_items_len = @intCast(w.buffered().len);
+    }
+
+    pub fn held_button(status: *const Status) ?StatusMore.Held {
+        if (status.held_count == 0 or status.held_suppressed) return null;
+        return .{ .count = status.held_count, .items = status.held_items() };
     }
 
     /// Only the active provider and id select a name. The setting still holds the id.
@@ -600,7 +733,13 @@ pub const Status = struct {
             if (i == insert_at) {
                 if (more_skills != null) {
                     const trust = if (status.untrusted) status.trust_root() else null;
-                    action = try status.more.draw(ctx, width, leading, trust);
+                    action = try status.more.draw(
+                        ctx,
+                        width,
+                        leading,
+                        trust,
+                        status.held_button(),
+                    );
                 } else {
                     status.more = .{};
                     if (ctx.metrics.unit == .cell) _ = try ymui.label(ctx, @src(), "…", small);
@@ -738,6 +877,7 @@ pub const Status = struct {
                     const more_action = try status.more.draw_at(ctx, row_width, left - gap, .{
                         .free = gap,
                         .trust = if (status.untrusted) status.trust_root() else null,
+                        .held = status.held_button(),
                     });
                     if (more_action != .none) action = more_action;
                     more_drawn = true;
@@ -929,16 +1069,59 @@ pub const Status = struct {
         }
         _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = pad } });
         ymui.box_end(ctx);
-        const compact = try ymui.buttons.button(ctx, @src(), "Compact", .{
-            .tag = "status_ctx_compact",
-            .size = .medium,
-            .disabled = running,
-            .full_width = true,
-        });
-        if (running) {
+        const busy = running or status.compact_blocked;
+        const can_compress = !status.is_claude_code();
+        var compact = false;
+        var compress = false;
+        if (can_compress) {
+            const btn_gap = 6 * scale;
+            const half = @max(1, (width - 2 * pad - btn_gap) / 2);
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .grow,
+                .align_y = .center,
+            });
+            defer ymui.row_end(ctx);
+            {
+                _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = half } });
+                defer ymui.box_end(ctx);
+                compact = try ymui.buttons.button(ctx, @src(), "Compact", .{
+                    .tag = "status_ctx_compact",
+                    .size = .medium,
+                    .disabled = busy,
+                    .full_width = true,
+                });
+            }
+            _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = btn_gap } });
+            ymui.box_end(ctx);
+            {
+                _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = half } });
+                defer ymui.box_end(ctx);
+                compress = try ymui.buttons.button(ctx, @src(), "Compress", .{
+                    .tag = "status_ctx_compress",
+                    .size = .medium,
+                    .full_width = true,
+                });
+            }
+            if (ctx.find_tag("status_ctx_compress")) |button| {
+                try ymui.tooltip(ctx, button, COMPRESS_TIP, .above);
+            }
+        } else {
+            compact = try ymui.buttons.button(ctx, @src(), "Compact", .{
+                .tag = "status_ctx_compact",
+                .size = .medium,
+                .disabled = busy,
+                .full_width = true,
+            });
+        }
+        if (busy) {
             if (ctx.find_tag("status_ctx_compact")) |button| {
                 try ymui.tooltip(ctx, button, "Wait until the run has finished", .above);
             }
+        }
+        if (compress) {
+            status.context_open = false;
+            ctx.refresh(@src());
+            return .compress;
         }
         if (!compact) return .none;
         status.context_open = false;
@@ -1033,6 +1216,8 @@ const RING_GAP_PX = 5;
 /// The context popover's width at a 20 px line, and its rows at most.
 const CONTEXT_POPUP_PX = 240;
 const CONTEXT_ROWS_MAX = 5;
+const COMPRESS_TIP = "The model writes one summary of this context; the summary and the " ++
+    "newest steps stay. Happens on the next request, also during a run";
 
 fn count_text(buffer: *[PART_BYTES_MAX]u8, count: i64) []const u8 {
     var w: std.Io.Writer = .fixed(buffer);
@@ -1041,7 +1226,7 @@ fn count_text(buffer: *[PART_BYTES_MAX]u8, count: i64) []const u8 {
 }
 
 /// Dim under 70 %, warning under 90 %, danger above.
-fn ring_color(percent: ?i128) ymui.command.ColorToken {
+pub fn ring_color(percent: ?i128) ymui.command.ColorToken {
     const value = percent orelse 0;
     if (value < 70) return .muted;
     if (value < 90) return .warning;

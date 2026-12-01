@@ -748,13 +748,15 @@ pub const Palette = struct {
                 count += 1;
             },
             .access => {
-                for (status_file.MODE_NAMES, status_file.MODE_DETAILS, 0..) |label, detail, index| {
+                const claude = status.is_claude_code();
+                for (status_file.MODE_NAMES, 0..) |label, index| {
                     const value: u8 = @intCast(index);
+                    const mode: status_file.Mode = @fromBackingInt(value);
                     buffer[count] = .{
                         .label = label,
-                        .detail = detail,
+                        .detail = status_file.mode_description(mode, claude),
                         .marked = status.current[status_file.MODE_SETTING] == value,
-                        .action = mode_action(@fromBackingInt(value)),
+                        .action = mode_action(mode),
                     };
                     count += 1;
                 }
