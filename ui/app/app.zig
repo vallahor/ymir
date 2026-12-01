@@ -2810,7 +2810,9 @@ pub const App = struct {
                     if (app.diff.worker.active != worker_active) {
                         app.diff.worker.active = worker_active;
                         if (!worker_active) app.diff.worker.clear();
-                        app.diff_pending = app.current() != null;
+                        if (app.current() != null and app.diff.source != .pending) {
+                            app.diff_pending = true;
+                        }
                     }
                     const changes = ymir_client.diff;
                     var turn_buffer: [changes.TURNS_MAX]changes.TurnRef = undefined;

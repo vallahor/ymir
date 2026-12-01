@@ -1055,7 +1055,7 @@ fn app_loop(
 
 fn load_system_font_catalog(app: *App, arena: std.mem.Allocator) bool {
     if (!app.fonts.take_catalog_request()) return false;
-    const system_font = @import("system_font.zig");
+    const system_font = gui.system_font;
     if (!system_font.available) {
         app.fonts.set_catalog(app.gpa, &.{}) catch return false;
         return true;

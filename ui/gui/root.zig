@@ -17,6 +17,7 @@ pub const settings = @import("settings.zig");
 pub const headless = @import("headless.zig");
 pub const headless_agent = @import("headless_agent.zig");
 pub const headless_fixture = @import("headless_fixture.zig");
+pub const system_font = @import("system_font.zig");
 
 test {
     // Not `window`: it calls SDL, and the tests link no SDL.
@@ -39,6 +40,5 @@ test {
     _ = @import("input_test.zig");
     _ = @import("font_test.zig");
     _ = @import("system_font_test.zig");
-    _ = @import("checks_io.zig");
     _ = @import("golden_test.zig");
 }
