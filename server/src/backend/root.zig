@@ -7,6 +7,7 @@ pub const mcp_server = @import("mcp_server.zig");
 pub const wire = @import("wire.zig");
 pub const wire_stream_json = @import("wire_stream_json.zig");
 pub const wire_acp = @import("wire_acp.zig");
+pub const session = @import("session.zig");
 
 test {
     _ = descriptor;
@@ -15,4 +16,5 @@ test {
     _ = wire;
     _ = wire_stream_json;
     _ = wire_acp;
+    _ = session;
 }
