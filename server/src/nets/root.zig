@@ -8,6 +8,7 @@ pub const store = @import("store.zig");
 
 test {
     _ = blocks;
+    _ = @import("builtin_nets_test.zig");
     _ = engine;
     _ = @import("engine_test.zig");
     _ = handlers;
