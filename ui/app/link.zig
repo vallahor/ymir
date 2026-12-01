@@ -1064,7 +1064,7 @@ fn submit(
     if (is_compact(app.composer.text())) {
         compact(client, arena, session) catch |err|
             return report(app, client, "context/compact", err);
-        app.composer.sent(false);
+        app.composer.sent();
         return;
     }
     switch (@import("SandboxView.zig").parse_command(app.composer.text())) {
@@ -1081,7 +1081,7 @@ fn submit(
                     .value = .{ .sandbox = sb_mode },
                 },
             });
-            app.composer.sent(false);
+            app.composer.sent();
             return;
         },
     }
@@ -1114,7 +1114,7 @@ fn exec(
         else => |other| return other,
     };
     app.set_shell_item(started.item);
-    app.composer.sent(false);
+    app.composer.sent();
 }
 
 /// `command/interrupt` of the running shell line, else `turn/interrupt` of the open session;
@@ -2607,7 +2607,7 @@ fn take_draft(app: *App, item: []const u8) void {
     const index = app.timeline.find(item) orelse return;
     const row = app.timeline.row(index);
     if (row.kind != .user_message or row.state != .completed or row.automatic) return;
-    if (std.mem.eql(u8, app.composer.text(), row.body)) app.composer.sent(false);
+    if (std.mem.eql(u8, app.composer.text(), row.body)) app.composer.sent();
 }
 
 /// Only sessions with pending work stay subscribed. These events must not touch the active

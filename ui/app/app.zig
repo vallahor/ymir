@@ -2152,7 +2152,7 @@ pub const App = struct {
                 app.view.set_open(row, true);
                 app.view.follow_requested = true;
                 if (std.hash.Wyhash.hash(0, app.composer.text()) == outcome.chat_composer_hash) {
-                    app.composer.sent(false);
+                    app.composer.sent();
                 }
             }
         } else if (outcome.chat_missing) |missing| {
