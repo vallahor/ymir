@@ -351,8 +351,9 @@ test "settings window: search lands on security and worker fields in their actua
     defer s.deinit();
     const destinations = .{
         .{ "Approval mode", "Security", "mode" },
-        .{ "Enable sandbox", "Security", "sandbox" },
-        .{ "Sandbox network access", "Security", "sandbox_net" },
+        // src/i18n/i18n.odin:1862 and :1864 (set_sandbox, set_sandbox_net)
+        .{ "OS sandbox for bash", "Security", "sandbox" },
+        .{ "Sandbox network", "Security", "sandbox_net" },
         .{ "Review risky changes", "Workers", "review_risky" },
     };
     inline for (destinations) |place| {
@@ -507,7 +508,8 @@ test "settings window: search matches page section and field titles without open
     try s.init();
     defer s.deinit();
     const queries = [_][]const u8{ "aPPEarance", "shell isolation", "thinking level" };
-    const titles = [_][]const u8{ "Color theme", "Enable sandbox", "Thinking level" };
+    // src/i18n/i18n.odin:1862 (set_sandbox)
+    const titles = [_][]const u8{ "Color theme", "OS sandbox for bash", "Thinking level" };
     for (queries, titles) |query, title| {
         try s.query(query);
         try testing.expect(s.has("settings_hit_selected") and s.shows(title));
@@ -903,6 +905,71 @@ test "settings context: Summarize at and Keep show the reference titles and note
         "workers read it at their next request"));
     try testing.expect(try s.shows_wrapped("Tokens of the newest steps that stay as they are " ++
         "after a summary (opencode: 15K). Agents and workers read it at their next request"));
+}
+
+// reference: src/gui/app_settings.odin:533 (page_security: the mode row and its description;
+// the sandbox rows at :539, :544 and :549, the last two only with the sandbox on); texts:
+// src/i18n/i18n.odin:1819-1826 (mode labels and descriptions), :1862-1880 (sandbox rows)
+test "settings security: reference titles, notes and labels; sandbox off hides network and bash" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{
+            .key = "mode",
+            .type = .string,
+            .scopes = &.{ .session, .project, .global },
+            .default = .{ .string = "auto" },
+        },
+        .{
+            .key = "sandbox",
+            .type = .string,
+            .scopes = &.{ .session, .project, .global },
+            .default = .{ .string = "on" },
+        },
+        .{
+            .key = "sandbox_net",
+            .type = .string,
+            .scopes = &.{ .session, .project, .global },
+            .default = .{ .string = "on" },
+        },
+        .{
+            .key = "sandbox_bash",
+            .type = .string,
+            .scopes = &.{ .session, .project, .global },
+            .default = .{ .string = "all" },
+        },
+    });
+    try s.settle();
+    try s.nav("security");
+    for ([_][]const u8{
+        "\"Read-only\"",   "\"Ask\"",                                "\"Auto\"",
+        "\"Full access\"", "\"OS sandbox for bash\"",                "\"Sandbox network\"",
+        "\"On\"",          "\"Off\"",                                "\"Localhost\"",
+        "\"All\"",         "\"Bash without asking in the sandbox\"",
+    }) |text| try testing.expect(s.shows(text));
+    try testing.expect(try s.shows_wrapped(
+        "Edit the project freely; ask for risky commands and paths outside it",
+    ));
+    try testing.expect(try s.shows_wrapped("The agent's shells and what they start write only " ++
+        "to the project, its worktrees, the temp folder and tool caches, and cannot read " ++
+        "~/.ssh or ymir's credentials (macOS: sandbox-exec; Linux: bwrap when installed; " ++
+        "Windows: none yet). In Ask mode, bash then runs without asking as the next setting " ++
+        "says"));
+    try testing.expect(try s.shows_wrapped("What the sandboxed shells may reach (Linux: " ++
+        "Localhost is the sandbox's own loopback)"));
+    try testing.expect(try s.shows_wrapped("Ask mode, when a command really runs inside the " ++
+        "OS sandbox: All runs every bash command without the approval card, Read-only only " ++
+        "commands that only read, Ask shows the card as before. The hard locks still block; " ++
+        "without a sandbox every command asks"));
+    try testing.expect(s.has("sandbox_net") and s.has("sandbox_bash"));
+    s.app.palette.schema.take_layer("sandbox", .{ .string = "off" }, .global);
+    s.app.palette.schema.take_layer("mode", .{ .string = "full" }, .global);
+    try s.settle();
+    try testing.expect(!s.has("sandbox_net") and !s.has("sandbox_bash"));
+    try testing.expect(s.has("sandbox"));
+    try testing.expect(try s.shows_wrapped("No questions, except the hard locks"));
 }
 
 test "settings window: the rich block toggle changes only the client preference" {
