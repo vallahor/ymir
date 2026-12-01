@@ -1,24 +1,24 @@
 //! The ask card: the questions of an ask_user select (`ask.TITLE` and the questions as JSON),
-//! one at a time. The question, the note on why it is asked, the options as numbered rows (the
-//! model's pick with a Recommended badge), an Other row with its own field when the question
-//! takes the user's words, then Cancel, You decide, Previous and the primary button (Next
-//! question, Select, Submit answers). One reply goes to the agent after the last question.
-//! Keys on the card: a digit picks (a radio moves on after `ADVANCE_MS`; the digit after the
-//! options goes to the field), up and down move, Space toggles, Enter goes on (never past an
-//! unanswered question), Escape dismisses, Tab goes between the card and the field.
-//! Under the question, chips name where it comes from (a quote of an earlier message, a file,
-//! an image), and Related lists the earlier messages about it; an option's chips are on its row.
-//! Reference: src/gui/app_ask.odin (ask_pre, ask_pick, ask_primary, draw_ask) and
-//! src/gui/app_ask_refs.odin at a0301b53d.
+//! one at a time. The question, the note on why it is asked, chips naming where it comes from
+//! (a quote of an earlier message, a file, an image), Related hits, an optional filter when
+//! there are many options, numbered option rows (with sections, option refs, Recommended badge
+//! and rank reorder), a multiline growing Other row (accepting dropped paths and pasted images
+//! as chips expanded on submit), a preview pane for the active option, and the footer (Remember,
+//! Cancel, You decide, Previous, Next/Select/Submit answers). Long questions and tall bodies
+//! scroll with edge fades; the header folds the card to one line.
+//! Reference: src/gui/app_ask.odin and src/gui/app_ask_refs.odin at a0301b53d.
 
 const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const ask = @import("ask.zig");
 const ask_refs = @import("ask_refs.zig");
+const Images = @import("Images.zig");
+const markdown = @import("markdown.zig");
+const mention = @import("mention.zig");
 const PathCache = @import("PathCache.zig");
-const SourceTarget = @import("markdown.zig").SourceTarget;
 
+const SourceTarget = markdown.SourceTarget;
 const Timeline = ymir_client.timeline.Timeline;
 const RowView = ymir_client.timeline.RowView;
 const Context = ymui.Context;
@@ -33,6 +33,18 @@ const ADVANCE_MS = 200;
 const WIDTH_CHARS = 72;
 const DIGITS = "123456789";
 const NUMBER_BYTES_MAX = 64;
+const FILTER_BYTES_MAX = 256;
+const IMAGES_MAX = 64;
+const OTHER_LINES_MAX: u16 = 12;
+const NOTICE_BYTES_MAX = 256;
+const PREVIEW_LINES_MAX = 64;
+const WRAP_SCRATCH_BYTES = 8192;
+
+/// Body and question scroll caps in logical pixels (`app_ask.odin:27-28`).
+const QUESTION_POINTS_MAX: f32 = 128;
+const BODY_POINTS_MAX: f32 = 384;
+const FADE_POINTS_MAX: f32 = 24;
+const FADE_BANDS: u32 = 4;
 
 /// The texts of the card (src/i18n/i18n.odin, the EN table).
 const TEXT_QUESTION = "Choose an option";
@@ -41,12 +53,15 @@ const TEXT_DECIDE = "You decide";
 const TEXT_REMEMBER = "Remember";
 const TEXT_DECIDE_TIP = "Let the agent choose this one (it says what it chose and why)";
 const TEXT_REMEMBER_TIP = "Answer this question the same way by itself next time";
+const TEXT_FILTER = "Filter options";
 const TEXT_PREVIOUS = "Previous";
 const TEXT_NEXT = "Next question";
 const TEXT_SUBMIT = "Select";
 const TEXT_SUBMIT_ALL = "Submit answers";
 const TEXT_OTHER = "Other";
+const TEXT_IMAGE = "Image {d}";
 const TEXT_CANCEL = "Cancel";
+const TEXT_ATTACH_UNREADABLE = "cannot read {s}";
 /// The dot's tip; `questions.len` is at most `ask.QUESTIONS_MAX`, so the text fits in 64 bytes.
 const TEXT_OF = "Question {d} of {d}";
 const TEXT_REF_YOU = "You";
@@ -70,13 +85,17 @@ const LABEL_BYTES_MAX = 512;
 const TIP_BYTES_MAX = QUOTE_TIP_BYTES + 1024;
 
 /// What a draw of the card reads besides the card: which paths exist and the session's rows.
-/// A click on a chip of a file or an image sets `open`.
+/// A click on a file/image chip sets `open`; a click on a quote chip or Related hit sets `goto`.
 pub const Sources = struct {
     gpa: Allocator,
     session: ?[]const u8,
     paths: *PathCache,
     timeline: *const Timeline,
+    io: ?std.Io = null,
+    cwd: []const u8 = "",
+    paste_dir: []const u8 = "",
     open: ?SourceTarget = null,
+    goto: ?ask_refs.Hit = null,
 };
 
 const ChipKind = enum { quote, file, image };
@@ -89,12 +108,20 @@ const Chip = struct {
     label: []const u8,
     tip: []const u8,
     target: ?SourceTarget = null,
+    hit: ?ask_refs.Hit = null,
+};
+
+/// A numbered image token inserted into an Other answer and expanded to `@path` on submit.
+const ImageToken = struct {
+    chip: []const u8,
+    mention: []const u8,
+    path: []const u8,
 };
 
 pub const Outcome = enum { submit, cancel };
 
 pub const AskCard = struct {
-    /// Owns the questions, the drafts and the notes of the request on screen.
+    /// Owns the questions, the drafts, notes, quotes, related hits and image tokens.
     arena: ?std.heap.ArenaAllocator = null,
     questions: []const ask.Question = &.{},
     drafts: []ask.Draft = &.{},
@@ -102,14 +129,35 @@ pub const AskCard = struct {
     notes: []const []const u8 = &.{},
     /// The question shown.
     cur: u32 = 0,
+    /// Only the header and a one-line question summary show.
+    collapsed: bool = false,
     /// The row up and down moved to: an option index, or the option count for the Other row.
     hi: ?u32 = null,
     /// The time the auto-advance is due at; 0: none.
     advance_ms: u64 = 0,
     /// The Other field held the keys after the last frame.
     field_focused: bool = false,
-    /// The next frame gives the field the keys (true) or takes them back (false).
+    /// The next frame gives the Other field the keys (true) or takes them back (false).
     focus_field: ?bool = null,
+    /// The Other field's element id and caret position from the last frame.
+    other_id: ymui.Id = .none,
+    other_caret: u32 = 0,
+    other_caret_to: ?u32 = null,
+    /// Filter text for questions with `>= ask.FILTER_AT` options.
+    filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
+    filter_len: u32 = 0,
+    filter_q: u32 = 0,
+    filter_focused: bool = false,
+    focus_filter: ?bool = null,
+    /// Visible option indexes for the current question (filtered or rank order).
+    shown: [ask.OPTIONS_MAX]u32 = undefined,
+    shown_len: u32 = 0,
+    /// Images inserted into answers in this dialog ("Image 1", "Image 2", ...).
+    images_count: u32 = 0,
+    image_tokens: std.ArrayList(ImageToken) = .empty,
+    /// Error notice for unreadable image pastes (`attach_unreadable`).
+    notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
+    notice_len: u32 = 0,
     number_bytes: [NUMBER_BYTES_MAX]u8 = undefined,
     /// Per quote of the refs: where it is in the session, looked up once per card.
     quotes: std.StringHashMapUnmanaged(?ask_refs.Hit) = .empty,
@@ -118,6 +166,11 @@ pub const AskCard = struct {
     related_for: ?u32 = null,
     related_open: bool = false,
 
+    /// Clears all draft, filter, image token and reference state (`app_ask.odin:58`).
+    pub fn reset(card: *AskCard) void {
+        card.deinit();
+    }
+
     pub fn deinit(card: *AskCard) void {
         if (card.arena) |*arena| arena.deinit();
         card.* = .{};
@@ -125,6 +178,23 @@ pub const AskCard = struct {
 
     pub fn active(card: *const AskCard) bool {
         return card.questions.len > 0;
+    }
+
+    /// True when the Other field has keyboard focus (`app_ask.odin:206`, `ask_field_focused`).
+    pub fn is_field_focused(card: *const AskCard) bool {
+        return card.active() and card.field_focused;
+    }
+
+    pub fn filter(card: *const AskCard) []const u8 {
+        return card.filter_bytes[0..card.filter_len];
+    }
+
+    pub fn notice(card: *const AskCard) []const u8 {
+        return card.notice_bytes[0..card.notice_len];
+    }
+
+    pub fn shown_slice(card: *const AskCard) []const u32 {
+        return card.shown[0..card.shown_len];
     }
 
     /// A new request: its questions, or none when the title is not an ask (a plain select).
@@ -144,12 +214,219 @@ pub const AskCard = struct {
         card.questions = questions;
         card.drafts = drafts;
         card.notes = notes;
+        card.sync_shown();
     }
 
-    /// The select's value: one answer per question.
+    /// Recomputes `shown` from the current question's rank order or filter.
+    fn sync_shown(card: *AskCard) void {
+        if (!card.active()) {
+            card.shown_len = 0;
+            return;
+        }
+        if (card.filter_q != card.cur) {
+            card.filter_len = 0;
+            card.filter_q = card.cur;
+            card.filter_focused = false;
+        }
+        const q = card.questions[card.cur];
+        const draft = &card.drafts[card.cur];
+        const use_filter = q.options.len >= ask.FILTER_AT and q.kind != .rank;
+        const list = ask.shown_options(
+            q,
+            draft,
+            if (use_filter) card.filter() else "",
+            &card.shown,
+        );
+        card.shown_len = @intCast(list.len);
+    }
+
+    /// The select's value: one answer per question, with any image tokens expanded to `@path`.
+    /// reference: src/gui/app_ask.odin:190-195 (`ask_primary`)
     pub fn reply(card: *const AskCard, arena: Allocator) Allocator.Error![]const u8 {
         assert(card.active());
-        return ask.reply(arena, card.questions, card.drafts);
+        if (card.image_tokens.items.len == 0) {
+            return ask.reply(arena, card.questions, card.drafts);
+        }
+        const expanded = try arena.alloc(ask.Draft, card.drafts.len);
+        for (card.drafts, expanded) |draft, *out| {
+            out.* = draft;
+            const text = draft.text();
+            if (text.len == 0) continue;
+            const replaced = try card.expand_tokens(arena, text);
+            const buf = try arena.alloc(u8, replaced.len);
+            @memcpy(buf, replaced);
+            out.text_bytes = buf;
+            out.text_len = @intCast(buf.len);
+        }
+        return ask.reply(arena, card.questions, expanded);
+    }
+
+    /// Replaces image chip tokens in `text` with their `@mention` path (`app_ask.odin:191`).
+    fn expand_tokens(
+        card: *const AskCard,
+        arena: Allocator,
+        text: []const u8,
+    ) Allocator.Error![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var at: u32 = 0;
+        var steps: u32 = 0;
+        while (at < text.len and steps <= IMAGES_MAX * 2) : (steps += 1) {
+            const range = mention.chip_next(text, at) orelse break;
+            try out.appendSlice(arena, text[at..range.start]);
+            const chip = text[range.start..range.end];
+            if (card.find_image_token(chip)) |tok| {
+                try out.appendSlice(arena, tok.mention);
+            } else {
+                try out.appendSlice(arena, chip);
+            }
+            at = range.end;
+        }
+        try out.appendSlice(arena, text[at..]);
+        return out.items;
+    }
+
+    fn find_image_token(card: *const AskCard, chip: []const u8) ?ImageToken {
+        for (card.image_tokens.items) |tok| {
+            if (std.mem.eql(u8, tok.chip, chip)) return tok;
+        }
+        return null;
+    }
+
+    /// Inserts `text` at the Other field's caret (with a leading space after non-space) and
+    /// clears picked options (`app_ask.odin:258`, `ask_insert`).
+    pub fn insert(card: *AskCard, text: []const u8) void {
+        if (!card.active() or text.len == 0) return;
+        const q = card.questions[card.cur];
+        const draft = &card.drafts[card.cur];
+        const caret: u32 = @min(card.other_caret, draft.text_len);
+        const lead_space = needs_space(draft.text(), caret);
+        const need = text.len + @as(usize, @intFromBool(lead_space));
+        if (draft.text_len + need > draft.text_bytes.len) return;
+        const tail_len = draft.text_len - caret;
+        const after: u32 = caret + @as(u32, @intCast(need));
+        @memmove(draft.text_bytes[after..][0..tail_len], draft.text_bytes[caret..][0..tail_len]);
+        var pos: usize = caret;
+        if (lead_space) {
+            draft.text_bytes[pos] = ' ';
+            pos += 1;
+        }
+        @memcpy(draft.text_bytes[pos..][0..text.len], text);
+        draft.text_len += @intCast(need);
+        card.other_caret = after;
+        card.other_caret_to = after;
+        card.advance_ms = 0;
+        ask.typed(q, draft);
+    }
+
+    /// Registers a numbered image token ("Image N") linked to `path` and inserts it at the
+    /// Other field's caret (`app_ask.odin:248`, `ask_insert_image`).
+    pub fn insert_image(card: *AskCard, path: []const u8, cwd: []const u8) Allocator.Error!void {
+        const chip = try card.register_image_token(path, cwd) orelse return;
+        var with_space: [mention.CHIP_BYTES_MAX + 1]u8 = undefined;
+        if (chip.len + 1 > with_space.len) return;
+        @memcpy(with_space[0..chip.len], chip);
+        with_space[chip.len] = ' ';
+        card.insert(with_space[0 .. chip.len + 1]);
+    }
+
+    /// Adds a numbered image token into `card.image_tokens` and returns its chip text.
+    fn register_image_token(
+        card: *AskCard,
+        path: []const u8,
+        cwd: []const u8,
+    ) Allocator.Error!?[]const u8 {
+        if (!card.active() or card.image_tokens.items.len >= IMAGES_MAX) return null;
+        const arena = card.arena.?.allocator();
+        card.images_count += 1;
+        var label_buf: [64]u8 = undefined;
+        const label = std.mem.print(&label_buf, TEXT_IMAGE, .{card.images_count}) catch unreachable;
+        const chip = try arena.print("{s}{s}{s}", .{ mention.TOK_PAD, label, mention.TOK_END });
+        const display = relative_to(path, cwd);
+        var mention_buf: [mention.INSERT_BYTES_MAX]u8 = undefined;
+        const raw_mention = mention.format_path(&mention_buf, display, "", 0);
+        const formatted = if (raw_mention) |m| std.mem.trimEnd(u8, m, " ") else display;
+        const owned_mention = try arena.dupe(u8, formatted);
+        const owned_path = try arena.dupe(u8, path);
+        try card.image_tokens.append(arena, .{
+            .chip = chip,
+            .mention = owned_mention,
+            .path = owned_path,
+        });
+        return chip;
+    }
+
+    /// Inserts file mentions or image tokens for newline-separated dropped `paths`
+    /// (`app_ask.odin:212`, `ask_attach_paths`).
+    pub fn attach_paths(card: *AskCard, paths: []const u8, cwd: []const u8) Allocator.Error!void {
+        if (!card.active()) return;
+        var lines = std.mem.splitScalar(u8, paths, '\n');
+        var count: u32 = 0;
+        while (lines.next()) |raw| {
+            if (count >= IMAGES_MAX) break;
+            const path = std.mem.trim(u8, raw, " \t\r");
+            if (path.len == 0) continue;
+            count += 1;
+            if (Images.path_is_image(path)) {
+                try card.insert_image(path, cwd);
+            } else {
+                const display = relative_to(path, cwd);
+                const draft = &card.drafts[card.cur];
+                const caret = @min(card.other_caret, draft.text_len);
+                var buf: [mention.INSERT_BYTES_MAX]u8 = undefined;
+                const formatted = mention.format_path(&buf, display, draft.text(), caret) orelse
+                    continue;
+                card.insert(formatted);
+            }
+        }
+    }
+
+    /// Saves a pasted clipboard image under `<paste_root>/pastes/<now_ms>/pasted-N.<ext>` and
+    /// inserts its numbered image token (`app_ask.odin:226`, `ask_paste_image`).
+    pub fn paste_image(
+        card: *AskCard,
+        io: ?std.Io,
+        paste_root: []const u8,
+        cwd: []const u8,
+        now_ms: i64,
+        data: []const u8,
+    ) Allocator.Error!bool {
+        if (!card.active()) return false;
+        const saved = try card.save_pasted_image(io, paste_root, now_ms, data) orelse return false;
+        try card.insert_image(saved, cwd);
+        return true;
+    }
+
+    /// Sniffs and optionally persists a clipboard image, returning its path (in card arena) or
+    /// null on invalid image / I/O error (setting `card.notice_bytes` to `attach_unreadable`).
+    fn save_pasted_image(
+        card: *AskCard,
+        io_opt: ?std.Io,
+        paste_root: []const u8,
+        now_ms: i64,
+        data: []const u8,
+    ) Allocator.Error!?[]const u8 {
+        const ext = sniff_image_ext(data) orelse return null;
+        const arena = card.arena.?.allocator();
+        const next_num = card.images_count + 1;
+        if (io_opt == null or paste_root.len == 0) {
+            return try arena.print("pasted-{d}.{s}", .{ next_num, ext });
+        }
+        const io = io_opt.?;
+        const dir_path = try arena.print("{s}/pastes/{d}", .{ paste_root, now_ms });
+        const file_path = try arena.print("{s}/pasted-{d}.{s}", .{ dir_path, next_num, ext });
+        write_paste_file(io, dir_path, file_path, data) catch {
+            card.set_notice(file_path);
+            return null;
+        };
+        return file_path;
+    }
+
+    fn set_notice(card: *AskCard, path: []const u8) void {
+        var writer: std.Io.Writer = .fixed(&card.notice_bytes);
+        writer.print(TEXT_ATTACH_UNREADABLE, .{path}) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        card.notice_len = @intCast(writer.buffered().len);
     }
 
     /// The next shown question from `cur` in `direction`; `cur` when there is none.
@@ -168,8 +445,7 @@ pub const AskCard = struct {
         if (!ask.answered(card.questions[card.cur], &card.drafts[card.cur])) return null;
         const next = card.next_visible(1);
         if (next != card.cur) {
-            card.cur = next;
-            card.hi = null;
+            card.go_to(next);
             return null;
         }
         return .submit;
@@ -179,6 +455,7 @@ pub const AskCard = struct {
         card.cur = index;
         card.hi = null;
         card.advance_ms = 0;
+        card.sync_shown();
     }
 
     /// Option `index` of the shown question: picked or toggled; a radio moves on after a moment.
@@ -190,10 +467,15 @@ pub const AskCard = struct {
         }
     }
 
-    /// The keys of the card before its elements see them: the field keeps its own keys but
-    /// Escape and Tab.
+    /// The keys of the card before its elements see them: the Other and Filter fields keep
+    /// their own keys except Escape and Tab.
     pub fn take_keys(card: *AskCard, ctx: *Context) ?Outcome {
         assert(card.active());
+        card.sync_shown();
+        if (!ask.visible(card.questions, card.drafts, card.cur)) {
+            const forward = card.next_visible(1);
+            card.go_to(if (forward != card.cur) forward else card.next_visible(-1));
+        }
         var outcome: ?Outcome = null;
         if (card.advance_ms != 0) {
             if (ctx.now_ms >= card.advance_ms) {
@@ -201,6 +483,10 @@ pub const AskCard = struct {
             } else ctx.wake_at(card.advance_ms, @src());
         }
         const allow_other = card.questions[card.cur].allow_other;
+        if (card.field_focused and !allow_other) {
+            card.focus_field = false;
+            card.field_focused = false;
+        }
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
             const key = switch (event.data) {
@@ -214,10 +500,16 @@ pub const AskCard = struct {
             }
             if (key.code == .tab and key.mods.is_none() and key.action == .press) {
                 ctx.handle(event, @src());
-                card.focus_field = !card.field_focused and allow_other;
+                if (card.filter_focused) {
+                    card.focus_filter = false;
+                    card.filter_focused = false;
+                } else {
+                    card.focus_field = !card.field_focused and allow_other;
+                }
                 continue;
             }
-            if (card.field_focused) continue;
+            if (card.field_focused or card.filter_focused) continue;
+            if (card.collapsed) continue;
             ctx.handle(event, @src());
             if (outcome != null) continue;
             outcome = card.panel_key(ctx, key);
@@ -228,8 +520,10 @@ pub const AskCard = struct {
     fn panel_key(card: *AskCard, ctx: *Context, key: Key) ?Outcome {
         const q = card.questions[card.cur];
         const draft = &card.drafts[card.cur];
-        const count: u32 = @intCast(q.options.len);
-        const rows = count + @intFromBool(q.allow_other);
+        const shown = card.shown_slice();
+        const shown_count: u32 = @intCast(shown.len);
+        const total_opts: u32 = @intCast(q.options.len);
+        const rows = shown_count + @intFromBool(q.allow_other);
         if (key.code == .enter) {
             return if (key.action == .press) card.primary() else null;
         }
@@ -245,15 +539,15 @@ pub const AskCard = struct {
             .codepoint => {
                 if (key.action == .repeat) return null;
                 if (digit(key.codepoint, rows)) |row| {
-                    if (row == count) {
-                        card.hi = count;
+                    if (row == shown_count) {
+                        card.hi = total_opts;
                         card.focus_field = true;
                     } else if (q.kind == .rank) {
-                        card.hi = shown_option(q, draft, row);
-                    } else card.pick(ctx, shown_option(q, draft, row));
+                        card.hi = shown[row];
+                    } else card.pick(ctx, shown[row]);
                 } else if (key.codepoint == ' ' and q.kind != .rank) {
                     if (card.hi) |hi| {
-                        if (hi < count) _ = ask.toggle(q, draft, hi);
+                        if (hi < total_opts) _ = ask.toggle(q, draft, hi);
                     }
                 }
             },
@@ -267,21 +561,35 @@ pub const AskCard = struct {
     fn arrow(card: *AskCard, key: Key, rows: u32) void {
         const q = card.questions[card.cur];
         const draft = &card.drafts[card.cur];
-        const count: u32 = @intCast(q.options.len);
+        const shown = card.shown_slice();
+        const shown_count: u32 = @intCast(shown.len);
+        const total_opts: u32 = @intCast(q.options.len);
         const up = key.code == .up;
         var position: ?u32 = null;
-        if (card.hi) |hi| position = if (hi == count) count else shown_position(q, draft, hi);
+        if (card.hi) |hi| {
+            if (hi == total_opts and q.allow_other) {
+                position = shown_count;
+            } else {
+                for (shown, 0..) |opt, j| {
+                    if (opt == hi) {
+                        position = @intCast(j);
+                        break;
+                    }
+                }
+            }
+        }
         if (q.kind == .rank and key.mods.alt) {
             const at = position orelse return;
-            if (at >= count) return;
-            const to = if (up) at -| 1 else @min(at + 1, count - 1);
+            if (at >= shown_count) return;
+            const to = if (up) at -| 1 else @min(at + 1, shown_count - 1);
             ask.move(draft, at, to);
+            card.sync_shown();
             return;
         }
         if (position == null) {
-            for (0..count) |row| {
-                if (ask.is_picked(draft, shown_option(q, draft, @intCast(row)))) {
-                    position = @intCast(row);
+            for (shown, 0..) |opt, j| {
+                if (ask.is_picked(draft, opt)) {
+                    position = @intCast(j);
                     break;
                 }
             }
@@ -289,12 +597,12 @@ pub const AskCard = struct {
         const next: u32 = if (position) |at|
             (if (up) at + rows - 1 else at + 1) % rows
         else if (up) rows - 1 else 0;
-        if (next == count) {
-            card.hi = count;
+        if (next == shown_count) {
+            card.hi = total_opts;
             card.focus_field = true;
             return;
         }
-        card.hi = shown_option(q, draft, next);
+        card.hi = shown[next];
         if (!q.multi and q.kind != .rank) _ = ask.toggle(q, draft, card.hi.?);
     }
 
@@ -306,7 +614,10 @@ pub const AskCard = struct {
         sources: *Sources,
     ) Error!?Outcome {
         assert(card.active());
+        card.sync_shown();
         const q = card.questions[card.cur];
+        const cells = ctx.metrics.unit == .cell;
+        const scale: f32 = if (cells) 1 else ctx.metrics.line / 20;
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
         _ = try ymui.column_begin(ctx, @src(), .{
@@ -317,7 +628,111 @@ pub const AskCard = struct {
             .clip_x = true,
         });
         try card.draw_header(ctx, q);
-        _ = try ymui.label(ctx, @src(), q.question, .{ .tag = "ask_question", .wrap = .newlines });
+        if (card.collapsed) {
+            ymui.column_end(ctx);
+            return null;
+        }
+        const body_cap = body_height_cap(ctx, scale, cells);
+        const q_cap = question_height_cap(ctx, body_cap, scale, cells);
+        const q_full = estimate_text_height(ctx, .ui, q.question, width);
+        const q_h = @min(q_full, q_cap);
+        const pv = ask.preview_opt(q, &card.drafts[card.cur], card.hi);
+        const arena = card.arena.?.allocator();
+        const pv_md = try ask.preview_markdown(arena, q, pv);
+        const content_h = card.estimate_body_height(ctx, q, width, q_h, pv_md, scale, cells);
+        const scrolls = content_h > body_cap;
+        var outcome: ?Outcome = null;
+        if (scrolls) {
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .key = .{ .number = card.cur },
+                .tag = "ask_body_wrap",
+                .direction = .column,
+                .width = .{ .fixed = width },
+                .height = .{ .fixed = body_cap },
+            });
+            const view = try ymui.scroll_area.scroll_area_begin(ctx, @src(), .{
+                .key = .{ .number = card.cur },
+                .tag = "ask_body",
+                .width = .{ .fixed = width },
+                .height = .{ .fixed = body_cap },
+                .content_size = .{ .width = width, .height = content_h },
+            });
+            outcome = try card.draw_body(
+                ctx,
+                q,
+                width,
+                q_full,
+                q_h,
+                pv_md,
+                scale,
+                cells,
+                sources,
+            );
+            ymui.scroll_area.scroll_area_end(ctx);
+            try draw_fades(ctx, view.offset.y, body_cap, content_h, width, scale, cells);
+            ymui.box_end(ctx);
+        } else {
+            outcome = try card.draw_body(
+                ctx,
+                q,
+                width,
+                q_full,
+                q_h,
+                pv_md,
+                scale,
+                cells,
+                sources,
+            );
+        }
+        if (try card.draw_footer(ctx, q)) |footer| outcome = footer;
+        ymui.column_end(ctx);
+        return outcome;
+    }
+
+    fn draw_body(
+        card: *AskCard,
+        ctx: *Context,
+        q: ask.Question,
+        width: f32,
+        q_full: f32,
+        q_h: f32,
+        pv_md: []const u8,
+        scale: f32,
+        cells: bool,
+        sources: *Sources,
+    ) Error!?Outcome {
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .width = .{ .fixed = width },
+            .gap = .sm,
+        });
+        if (q_full > q_h + 0.5) {
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .key = .{ .number = card.cur },
+                .tag = "ask_q_wrap",
+                .direction = .column,
+                .width = .{ .fixed = width },
+                .height = .{ .fixed = q_h },
+            });
+            const q_view = try ymui.scroll_area.scroll_area_begin(ctx, @src(), .{
+                .key = .{ .number = card.cur },
+                .tag = "ask_q",
+                .width = .{ .fixed = width },
+                .height = .{ .fixed = q_h },
+                .content_size = .{ .width = width, .height = q_full },
+            });
+            _ = try ymui.label(ctx, @src(), q.question, .{
+                .tag = "ask_question",
+                .wrap = .newlines,
+            });
+            ymui.scroll_area.scroll_area_end(ctx);
+            try draw_fades(ctx, q_view.offset.y, q_h, q_full, width, scale, cells);
+            ymui.box_end(ctx);
+        } else {
+            _ = try ymui.label(ctx, @src(), q.question, .{
+                .tag = "ask_question",
+                .wrap = .newlines,
+            });
+        }
         const note = card.notes[card.cur];
         if (note.len > 0) {
             _ = try ymui.column_begin(ctx, @src(), .{
@@ -331,19 +746,97 @@ pub const AskCard = struct {
             ymui.column_end(ctx);
         }
         try card.draw_refs(ctx, q, width, sources);
-        try card.draw_related(ctx, sources);
+        try card.draw_related(ctx, width, sources);
+        if (q.options.len >= ask.FILTER_AT and q.kind != .rank) {
+            try card.draw_filter(ctx);
+            card.sync_shown();
+        }
         if (q.kind == .number) try card.draw_number(ctx, q);
-        var outcome = try card.draw_options(ctx, q, sources);
-        if (try card.draw_footer(ctx, q)) |footer| outcome = footer;
+        const outcome = try card.draw_options(ctx, q, width, scale, cells, sources);
+        if (card.notice_len > 0) {
+            _ = try ymui.label(ctx, @src(), card.notice(), .{
+                .tag = "ask_notice",
+                .role = .small,
+                .color = .danger,
+                .wrap = .words,
+            });
+        }
+        if (pv_md.len > 0) try draw_preview(ctx, pv_md);
         ymui.column_end(ctx);
         return outcome;
     }
 
-    /// The title (the question's header), then a dot per question; a click on a dot shows it.
+    fn estimate_body_height(
+        card: *const AskCard,
+        ctx: *const Context,
+        q: ask.Question,
+        width: f32,
+        q_h: f32,
+        pv_md: []const u8,
+        scale: f32,
+        cells: bool,
+    ) f32 {
+        const line_h = ctx.metrics.line;
+        const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        var h: f32 = q_h + gap;
+        if (card.notes[card.cur].len > 0) {
+            h += estimate_text_height(ctx, .ui, card.notes[card.cur], width) + line_h + gap;
+        }
+        h += line_h + gap; // refs + Related row
+        if (card.related_open and card.related_for == card.cur) {
+            h += @as(f32, @floatFromInt(@max(card.related.len, 1))) * line_h + gap;
+        }
+        if (q.options.len >= ask.FILTER_AT and q.kind != .rank) h += line_h * 1.6 + gap;
+        if (q.kind == .number) h += line_h * 1.6 + gap;
+        const shown = card.shown_slice();
+        const text_w = layouts_text_w(width, scale, cells);
+        var prev_sec: []const u8 = "";
+        for (shown) |opt_idx| {
+            const opt = q.options[opt_idx];
+            const new_section = q.kind != .rank and opt.section.len > 0 and
+                !std.mem.eql(u8, opt.section, prev_sec);
+            if (new_section) h += line_h;
+            prev_sec = opt.section;
+            const row_layout = measure_option_row(ctx, opt, text_w, scale, cells);
+            h += row_layout.height;
+        }
+        if (q.allow_other) {
+            const other_lines = field_lines(ctx, card.drafts[card.cur].text(), text_w);
+            h += @as(f32, @floatFromInt(other_lines)) * line_h + gap;
+        }
+        if (pv_md.len > 0) {
+            h += estimate_text_height(ctx, .mono, pv_md, width) + line_h + gap;
+        }
+        return h + gap;
+    }
+
+    /// The title (or `title · question` when collapsed), question dots, and fold chevron.
     fn draw_header(card: *AskCard, ctx: *Context, q: ask.Question) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "ask_head", .width = .grow, .gap = .xs });
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "ask_head",
+            .width = .grow,
+            .gap = .xs,
+            .align_y = .center,
+        });
         const title = if (q.header.len > 0) q.header else TEXT_QUESTION;
         _ = try ymui.label(ctx, @src(), title, .{ .role = .medium, .wrap = .none });
+        if (card.collapsed) {
+            var one_buf: [256]u8 = undefined;
+            var ow: std.Io.Writer = .fixed(&one_buf);
+            ask.write_one_line(&ow, q.question) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+            var plain_buf: [256]u8 = undefined;
+            const summary = ask.plain_slice(ow.buffered(), &plain_buf);
+            if (summary.len > 0) {
+                _ = try ymui.label(ctx, @src(), " · ", .{ .color = .muted, .wrap = .none });
+                _ = try ymui.label(ctx, @src(), summary, .{
+                    .tag = "ask_collapsed_summary",
+                    .color = .muted,
+                    .wrap = .none,
+                });
+            }
+        }
         try ymui.spacer(ctx, @src(), .none);
         if (card.questions.len > 1) {
             for (0..card.questions.len) |index| {
@@ -369,10 +862,67 @@ pub const AskCard = struct {
                 }
             }
         }
+        const chev_icon: ymui.command.Icon = if (card.collapsed) .chevron_right else .chevron_down;
+        const fold_id = try ymui.label(ctx, @src(), chev_icon.glyph(), .{
+            .tag = "ask_fold",
+            .icon = chev_icon,
+            .color = .muted,
+            .wrap = .none,
+        });
+        if (ctx.target_of(fold_id)) |target| {
+            if (ymui.element.clicked(ctx, @src(), target)) {
+                card.collapsed = !card.collapsed;
+                ctx.refresh(@src());
+            }
+        }
         ymui.row_end(ctx);
     }
 
-    /// A number question: [−] value [+].
+    /// Filter input for questions with `>= ask.FILTER_AT` options (`app_ask.odin:800`).
+    fn draw_filter(card: *AskCard, ctx: *Context) Error!void {
+        const filter_row = try ymui.row_begin(ctx, @src(), .{
+            .tag = "ask_filter_row",
+            .width = .grow,
+            .padding_x = .sm,
+            .padding_y = .xs,
+            .gap = .xs,
+            .align_y = .center,
+            .border = .thin,
+            .border_color = if (card.filter_focused) .focus else .border,
+            .radius = .inner,
+        });
+        _ = try ymui.label(ctx, @src(), ymui.command.Icon.oct_search.glyph(), .{
+            .icon = .oct_search,
+            .color = .faint_text,
+            .wrap = .none,
+        });
+        var buffer: ymui.text_input.TextBuffer = .{
+            .bytes = &card.filter_bytes,
+            .len = card.filter_len,
+        };
+        const pressed = box_pressed(ctx, filter_row);
+        const want_focus: ?bool = if (card.focus_filter) |f| f else if (pressed) true else null;
+        const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
+            .tag = "ask_filter",
+            .multiline = false,
+            .enter = .submit,
+            .focus = want_focus,
+            .placeholder = TEXT_FILTER,
+            .embedded = true,
+        });
+        ymui.row_end(ctx);
+        card.focus_filter = null;
+        card.filter_len = buffer.len;
+        card.filter_focused = typed.focused;
+        if (typed.changed) ctx.refresh(@src());
+        if (typed.submitted) {
+            card.focus_filter = false;
+            card.filter_focused = false;
+            ctx.refresh(@src());
+        }
+    }
+
+    /// A number question: [−] value [+] and its bounds (`app_ask.odin:812`).
     fn draw_number(card: *AskCard, ctx: *Context, q: ask.Question) Error!void {
         const draft = &card.drafts[card.cur];
         _ = try ymui.row_begin(ctx, @src(), .{
@@ -389,6 +939,22 @@ pub const AskCard = struct {
         }
         const high = draft.number >= q.number_max;
         if (try ymui.button(ctx, @src(), "+", .{ .disabled = high })) ask.step(q, draft, 1);
+        var min_buf: [NUMBER_BYTES_MAX]u8 = undefined;
+        var min_w: std.Io.Writer = .fixed(&min_buf);
+        const min_s = if (ask.number_text(&min_w, q, q.number_min)) min_w.buffered() else |_| "";
+        var max_buf: [NUMBER_BYTES_MAX]u8 = undefined;
+        var max_w: std.Io.Writer = .fixed(&max_buf);
+        const max_s = if (ask.number_text(&max_w, q, q.number_max)) max_w.buffered() else |_| "";
+        var rng_buf: [NUMBER_BYTES_MAX * 2 + 8]u8 = undefined;
+        const range = std.mem.print(&rng_buf, "{s} – {s}", .{ min_s, max_s }) catch "";
+        if (range.len > 0) {
+            _ = try ymui.label(ctx, @src(), range, .{
+                .tag = "ask_number_range",
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+        }
         ymui.row_end(ctx);
     }
 
@@ -489,8 +1055,14 @@ pub const AskCard = struct {
         card.related_for = card.cur;
     }
 
-    /// The Related list while it is open: one row per hit, the sender and a line around it.
-    fn draw_related(card: *AskCard, ctx: *Context, sources: *Sources) Error!void {
+    /// The Related list while it is open: click jumps to the hit, cut snippets show a tooltip.
+    /// reference: src/gui/app_ask_refs.odin:273 (`ask_related_list`)
+    fn draw_related(
+        card: *AskCard,
+        ctx: *Context,
+        width: f32,
+        sources: *Sources,
+    ) Error!void {
         if (!card.related_open or card.related_for != card.cur) return;
         if (card.related.len == 0) {
             _ = try ymui.label(ctx, @src(), TEXT_RELATED_NONE, .{
@@ -501,15 +1073,20 @@ pub const AskCard = struct {
             });
             return;
         }
+        const char_w = ctx.text_size(.small, "x").width;
         for (card.related, 0..) |hit, index| {
             const key: ymui.id.Key = .{ .number = index };
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = key,
+            const hit_id = try ctx.make_id(@src(), key);
+            const hot = if (ctx.target_of(hit_id)) |target| ctx.hovered(target) else false;
+            try ymui.element.box_open(ctx, hit_id, .{
                 .tag = "ask_related_hit",
+                .direction = .row,
                 .width = .grow,
                 .padding_x = .sm,
                 .gap = .sm,
                 .align_y = .center,
+                .fill = if (hot) .hover else .none,
+                .radius = .inner,
                 .clip_x = true,
             });
             var who_bytes: [LABEL_BYTES_MAX]u8 = undefined;
@@ -524,9 +1101,18 @@ pub const AskCard = struct {
             _ = try ymui.label(ctx, @src(), hit.snippet, .{
                 .key = key,
                 .role = .small,
+                .color = if (hot) .strong else .text,
                 .wrap = .none,
             });
-            ymui.row_end(ctx);
+            ymui.box_end(ctx);
+            const who_w = ctx.text_size(.small, who).width + 5 * char_w;
+            const snippet_room = @max(0, width - who_w - 2 * char_w);
+            if (ctx.text_size(.small, hit.snippet).width > snippet_room) {
+                try ymui.tooltip(ctx, hit_id, hit.snippet, .above);
+            }
+            if (ctx.target_of(hit_id)) |target| {
+                if (ymui.element.clicked(ctx, @src(), target)) sources.goto = hit;
+            }
         }
     }
 
@@ -559,7 +1145,7 @@ pub const AskCard = struct {
         var who: []const u8 = "";
         if (ref.quote.len > 0) {
             const hit = try card.quote_hit(sources, ref.quote);
-            chip = .{ .kind = .quote, .ok = hit != null, .label = "", .tip = "" };
+            chip = .{ .kind = .quote, .ok = hit != null, .label = "", .tip = "", .hit = hit };
             if (hit) |found| who = who_text(sources.timeline.row(found.row), &who_bytes);
         } else if (ref.file.len > 0) {
             const target = SourceTarget.parse(ref.file) orelse SourceTarget{ .path = ref.file };
@@ -580,17 +1166,21 @@ pub const AskCard = struct {
         return chip;
     }
 
-    /// The box of options, then the Other row with its field.
+    /// The box of options (with section headers), then the Other row with its growing field.
     fn draw_options(
         card: *AskCard,
         ctx: *Context,
         q: ask.Question,
+        width: f32,
+        scale: f32,
+        cells: bool,
         sources: *Sources,
     ) Error!?Outcome {
-        const draft = &card.drafts[card.cur];
-        const count: u32 = @intCast(q.options.len);
-        const rows = count + @intFromBool(q.allow_other);
+        const shown = card.shown_slice();
+        const shown_count: u32 = @intCast(shown.len);
+        const rows = shown_count + @intFromBool(q.allow_other);
         if (rows == 0) return null;
+        const text_w = layouts_text_w(width, scale, cells);
         _ = try ymui.column_begin(ctx, @src(), .{
             .tag = "ask_options",
             .width = .grow,
@@ -598,12 +1188,34 @@ pub const AskCard = struct {
             .radius = .inner,
             .overlay_border = true,
         });
-        for (0..count) |position| {
-            const index = shown_option(q, draft, @intCast(position));
-            try card.draw_option(ctx, q, @intCast(position), index, sources);
+        var prev_sec: []const u8 = "";
+        for (shown, 0..) |index, position| {
+            const opt = q.options[index];
+            const new_section = q.kind != .rank and opt.section.len > 0 and
+                !std.mem.eql(u8, opt.section, prev_sec);
+            if (new_section) {
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = index },
+                    .tag = "ask_section",
+                    .width = .grow,
+                    .padding_x = .md,
+                    .padding_y = .xs,
+                });
+                _ = try ymui.label(ctx, @src(), opt.section, .{
+                    .key = .{ .number = index },
+                    .role = .small,
+                    .color = .faint_text,
+                    .wrap = .none,
+                });
+                ymui.row_end(ctx);
+            }
+            prev_sec = opt.section;
+            try card.draw_option(ctx, q, @intCast(position), index, text_w, scale, cells, sources);
         }
         var outcome: ?Outcome = null;
-        if (q.allow_other) outcome = try card.draw_other(ctx, q, count);
+        if (q.allow_other) {
+            outcome = try card.draw_other(ctx, q, shown_count, text_w, sources);
+        }
         ymui.column_end(ctx);
         return outcome;
     }
@@ -614,6 +1226,9 @@ pub const AskCard = struct {
         q: ask.Question,
         position: u32,
         index: u32,
+        text_w: f32,
+        scale: f32,
+        cells: bool,
         sources: *Sources,
     ) Error!void {
         const draft = &card.drafts[card.cur];
@@ -621,31 +1236,62 @@ pub const AskCard = struct {
         const on = ask.is_picked(draft, index);
         const keyed = card.hi == index;
         const row_key: ymui.id.Key = .{ .number = index };
-        const row = try ymui.row_begin(ctx, @src(), .{
-            .key = row_key,
+        const row_id = try ctx.make_id(@src(), row_key);
+        const hot = if (ctx.target_of(row_id)) |target| ctx.hovered(target) else false;
+        try ymui.element.box_open(ctx, row_id, .{
             .tag = "ask_option",
+            .direction = .row,
             .width = .grow,
             .padding_x = .md,
             .padding_y = .sm,
             .gap = .sm,
             .align_y = .center,
-            .fill = if (on or keyed) .selection else .none,
+            .fill = if (on or keyed) .selection else if (hot) .hover else .none,
         });
         if (position < DIGITS.len or q.kind == .rank) {
             const place = if (position < DIGITS.len) DIGITS[position..][0..1] else "·";
             try ymui.kbd(ctx, @src(), place, .{ .key = row_key });
         }
-        _ = try ymui.column_begin(ctx, @src(), .{ .key = row_key, .width = .grow });
-        const color: ymui.command.ColorToken = if (on) .strong else .text;
-        _ = try ymui.label(ctx, @src(), option.label, .{ .key = row_key, .color = color });
-        if (option.description.len > 0) {
-            _ = try ymui.label(ctx, @src(), option.description, .{
+        const opt_layout = measure_option_row(ctx, option, text_w, scale, cells);
+        const color: ymui.command.ColorToken = if (on or hot) .strong else .text;
+        if (opt_layout.inline_desc) {
+            _ = try ymui.row_begin(ctx, @src(), .{
                 .key = row_key,
-                .role = .small,
-                .color = .muted,
+                .width = .grow,
+                .gap = .sm,
+                .align_y = .center,
             });
+            _ = try ymui.label(ctx, @src(), option.label, .{
+                .key = row_key,
+                .color = color,
+                .wrap = .none,
+            });
+            if (option.description.len > 0) {
+                _ = try ymui.label(ctx, @src(), option.description, .{
+                    .key = row_key,
+                    .role = .small,
+                    .color = .muted,
+                    .wrap = .none,
+                });
+            }
+            ymui.row_end(ctx);
+        } else {
+            _ = try ymui.column_begin(ctx, @src(), .{ .key = row_key, .width = .grow });
+            _ = try ymui.label(ctx, @src(), option.label, .{
+                .key = row_key,
+                .color = color,
+                .wrap = .words,
+            });
+            if (option.description.len > 0) {
+                _ = try ymui.label(ctx, @src(), option.description, .{
+                    .key = row_key,
+                    .role = .small,
+                    .color = .muted,
+                    .wrap = .words,
+                });
+            }
+            ymui.column_end(ctx);
         }
-        ymui.column_end(ctx);
         // What the option is based on, before the badge.
         const chip_max = chip_width_max(ctx, OPTION_CHIP_POINTS_MAX);
         for (option.refs, 0..) |ref, at| {
@@ -661,57 +1307,139 @@ pub const AskCard = struct {
                 .tag = "ask_recommended",
                 .tone = .accent,
             });
+            if (q.recommend_why.len > 0) {
+                if (ctx.find_tag("ask_recommended")) |badge_id| {
+                    try ymui.tooltip(ctx, badge_id, q.recommend_why, .above);
+                }
+            }
         }
         if (q.kind == .rank) {
             if (try ymui.button(ctx, @src(), "↑", .{ .key = row_key, .size = .compact })) {
                 ask.move(draft, position, position -| 1);
                 card.hi = index;
+                card.sync_shown();
             }
             if (try ymui.button(ctx, @src(), "↓", .{ .key = row_key, .size = .compact })) {
                 ask.move(draft, position, @min(position + 1, q.options.len - 1));
                 card.hi = index;
+                card.sync_shown();
             }
         }
-        ymui.row_end(ctx);
+        ymui.box_end(ctx);
         // A click only picks: Select or Next goes on.
-        const target = ctx.target_of(row) orelse return;
+        const target = ctx.target_of(row_id) orelse return;
         if (ymui.element.clicked(ctx, @src(), target)) {
             card.hi = index;
             card.focus_field = false;
+            card.focus_filter = false;
             _ = ask.toggle(q, draft, index);
         }
     }
 
-    /// The Other row: the user's own words; typing there replaces the picked options.
-    fn draw_other(card: *AskCard, ctx: *Context, q: ask.Question, count: u32) Error!?Outcome {
+    const DropCtx = struct {
+        card: *AskCard,
+        sources: *Sources,
+        now_ms: i64,
+        scratch: [mention.INSERT_BYTES_MAX + 2]u8 = undefined,
+
+        fn format(
+            context: *anyopaque,
+            source: ymui.event.Drop.Source,
+            data: []const u8,
+            text: []const u8,
+            caret: u32,
+        ) ?[]const u8 {
+            const drop: *DropCtx = @ptrCast(@alignCast(context));
+            const card = drop.card;
+            const room = ask.TEXT_BYTES_MAX - text.len;
+            const out = drop.scratch[0..@min(drop.scratch.len, room)];
+            switch (source) {
+                .clipboard_image => {
+                    const saved = card.save_pasted_image(
+                        drop.sources.io,
+                        drop.sources.paste_dir,
+                        drop.now_ms,
+                        data,
+                    ) catch return null;
+                    const path = saved orelse return null;
+                    const chip = (card.register_image_token(path, drop.sources.cwd) catch
+                        return null) orelse return null;
+                    return format_chip_insert(out, chip, text, caret);
+                },
+                .pointer, .file_picker => {
+                    if (Images.path_is_image(data)) {
+                        const chip = (card.register_image_token(data, drop.sources.cwd) catch
+                            return null) orelse return null;
+                        return format_chip_insert(out, chip, text, caret);
+                    }
+                    const display = relative_to(data, drop.sources.cwd);
+                    return mention.format_drop(out, display, text, caret);
+                },
+            }
+        }
+    };
+
+    /// The Other row: a growing multiline field accepting typed text, dropped files and pasted
+    /// images; typing replaces the picked options (`app_ask.odin:656`, `ask_other_field`).
+    fn draw_other(
+        card: *AskCard,
+        ctx: *Context,
+        q: ask.Question,
+        count: u32,
+        text_w: f32,
+        sources: *Sources,
+    ) Error!?Outcome {
         const draft = &card.drafts[card.cur];
-        _ = try ymui.row_begin(ctx, @src(), .{
+        const row = try ymui.row_begin(ctx, @src(), .{
             .tag = "ask_other",
             .width = .grow,
             .padding_x = .md,
             .padding_y = .sm,
             .gap = .sm,
-            .align_y = .center,
+            .align_y = .start,
         });
         if (count < DIGITS.len) try ymui.kbd(ctx, @src(), DIGITS[count..][0..1], .{});
+        const lines = field_lines(ctx, draft.text(), text_w);
         var buffer: ymui.text_input.TextBuffer = .{
             .bytes = draft.text_bytes,
             .len = draft.text_len,
+            .caret_to = card.other_caret_to,
         };
+        card.other_caret_to = null;
+        var drop_ctx: DropCtx = .{
+            .card = card,
+            .sources = sources,
+            .now_ms = @intCast(ctx.now_ms),
+        };
+        const drop_target = if (card.other_id != .none) card.other_id else row;
+        const pressed = box_pressed(ctx, row);
+        const want_focus: ?bool = if (card.focus_field) |f| f else if (pressed) true else null;
         const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
             .tag = "ask_answer",
+            .multiline = true,
+            .wrap_width = text_w,
+            .lines = lines,
             .enter = .submit,
-            .focus = card.focus_field,
+            .focus = want_focus,
             .placeholder = TEXT_OTHER,
             .embedded = true,
+            .chips = mention.chip_next,
+            .drop_hook = .{
+                .target_id = drop_target,
+                .context = &drop_ctx,
+                .format = DropCtx.format,
+            },
         });
         ymui.row_end(ctx);
         card.focus_field = null;
+        card.other_id = typed.id;
+        card.other_caret = typed.caret;
         card.field_focused = typed.focused;
         draft.text_len = buffer.len;
         if (typed.changed or typed.submitted) {
             card.advance_ms = 0;
             ask.typed(q, draft);
+            ctx.refresh(@src());
         }
         return if (typed.submitted) card.primary() else null;
     }
@@ -762,6 +1490,323 @@ pub const AskCard = struct {
         return outcome;
     }
 };
+
+/// The text width of an option row in a body `inner_w` wide: subtracts row padding and the
+/// keycap + gap space (`app_ask.odin:643`, `layouts_text_w`).
+pub fn layouts_text_w(inner_w: f32, scale: f32, cells: bool) f32 {
+    if (cells) return @max(1, inner_w - 6);
+    return @max(1, inner_w - 2 * 12 * scale - 24 * scale);
+}
+
+/// Wrapped line count of the Other field at `text_w` (`app_ask.odin:649`, `ask_field_lines`).
+pub fn field_lines(ctx: *const Context, text: []const u8, text_w: f32) u16 {
+    if (text.len == 0) return 1;
+    const count = wrapped_line_count(ctx, .ui, text, @max(1, text_w));
+    return @intCast(std.math.clamp(count, 1, OTHER_LINES_MAX));
+}
+
+const RowMeasure = struct {
+    height: f32,
+    inline_desc: bool,
+};
+
+/// Measures an option row: inline `"Label  description"` when both fit within `text_w`, else
+/// wrapped label above wrapped description (`app_ask.odin:626`, `ask_row`).
+fn measure_option_row(
+    ctx: *const Context,
+    option: ask.Option,
+    text_w: f32,
+    scale: f32,
+    cells: bool,
+) RowMeasure {
+    const line_h = ctx.metrics.line;
+    const base_h = if (cells) line_h else @max(32 * scale, line_h);
+    const label_w = ctx.text_size(.ui, option.label).width + 2;
+    const desc_w = if (option.description.len > 0)
+        ctx.text_size(.small, option.description).width + (if (cells) @as(f32, 2) else 8 * scale)
+    else
+        0;
+    if (label_w + desc_w <= text_w) {
+        return .{ .height = base_h, .inline_desc = true };
+    }
+    const label_lines = wrapped_line_count(ctx, .ui, option.label, @max(1, text_w));
+    const desc_lines: u32 = if (option.description.len > 0)
+        wrapped_line_count(ctx, .small, option.description, @max(1, text_w))
+    else
+        0;
+    const extra = @as(f32, @floatFromInt(label_lines -| 1)) * line_h +
+        @as(f32, @floatFromInt(desc_lines)) * line_h;
+    return .{ .height = base_h + extra, .inline_desc = false };
+}
+
+fn wrapped_line_count(
+    ctx: *const Context,
+    role: ymui.metrics.TextRole,
+    text: []const u8,
+    width: f32,
+) u32 {
+    const measure = ctx.measure orelse {
+        return @intCast(std.mem.count(u8, text, "\n") + 1);
+    };
+    var scratch: [WRAP_SCRATCH_BYTES]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    var total: u32 = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (total >= 256) break;
+        fba.reset();
+        var pieces: std.ArrayList(ymui.text_wrap.Piece) = .empty;
+        const runs = [_]ymui.text_wrap.Run{.{
+            .start = 0,
+            .len = @intCast(line.len),
+            .role = role,
+        }};
+        ymui.text_wrap.wrap(
+            fba.allocator(),
+            measure,
+            line,
+            if (line.len == 0) &.{} else &runs,
+            width,
+            &pieces,
+        ) catch {
+            total += 1;
+            continue;
+        };
+        total += @intCast(@max(pieces.items.len, 1));
+    }
+    return @max(total, 1);
+}
+
+fn estimate_text_height(
+    ctx: *const Context,
+    role: ymui.metrics.TextRole,
+    text: []const u8,
+    width: f32,
+) f32 {
+    return @as(f32, @floatFromInt(wrapped_line_count(ctx, role, text, @max(1, width)))) *
+        ctx.metrics.line;
+}
+
+fn body_height_cap(ctx: *const Context, scale: f32, cells: bool) f32 {
+    if (cells) return @max(6, @floor(ctx.metrics.size.height * 0.4));
+    return @max(@min(BODY_POINTS_MAX * scale, ctx.metrics.size.height * 0.4), 2 * 32 * scale);
+}
+
+fn question_height_cap(ctx: *const Context, body_cap: f32, scale: f32, cells: bool) f32 {
+    if (cells) return @max(3, @floor(body_cap * 0.4));
+    return @min(QUESTION_POINTS_MAX * scale, @max(body_cap * 0.4, 2 * ctx.metrics.line));
+}
+
+/// Fades the top and/or bottom edges of a scrollable ask region when content extends past the
+/// viewport (`app_ask.odin:601`, `ask_fades`). Attaches as floating passthrough overlays to the
+/// parent wrapper box.
+pub fn draw_fades(
+    ctx: *Context,
+    offset_y: f32,
+    view_h: f32,
+    content_h: f32,
+    width: f32,
+    scale: f32,
+    cells: bool,
+) Error!void {
+    const top_out = offset_y > 0.5;
+    const bottom_out = offset_y < content_h - view_h - 0.5;
+    if (!top_out and !bottom_out) return;
+    const fade_h = if (cells) @as(f32, 1) else @min(FADE_POINTS_MAX * scale, view_h / 3);
+    if (fade_h <= 0) return;
+    if (top_out) {
+        try draw_fade_edge(ctx, @src(), "ask_fade_top", width, fade_h, true, cells);
+    }
+    if (bottom_out) {
+        try draw_fade_edge(ctx, @src(), "ask_fade_bottom", width, fade_h, false, cells);
+    }
+}
+
+fn draw_fade_edge(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    tag: []const u8,
+    width: f32,
+    fade_h: f32,
+    top: bool,
+    cells: bool,
+) Error!void {
+    const id = try ctx.make_id(src, .{ .number = @intFromBool(top) });
+    var decl = ymui.element.box_declaration(ctx, .{
+        .width = .{ .fixed = width },
+        .height = .{ .fixed = fade_h },
+        .direction = .column,
+    });
+    decl.floating = .{
+        .attach_to = .parent,
+        .attach_points = if (top)
+            .{ .element = .left_top, .parent = .left_top }
+        else
+            .{ .element = .left_bottom, .parent = .left_bottom },
+        .pointer_capture_mode = .passthrough,
+        .clip_to = .attached_parent,
+    };
+    const tag_span = try ctx.add_tag(id, tag);
+    try ctx.open(id, decl, .{ .tag = tag_span });
+    defer ctx.close();
+    if (cells) {
+        _ = try ymui.label(ctx, @src(), if (top) "▲" else "▼", .{
+            .role = .small,
+            .color = .faint_text,
+            .wrap = .none,
+        });
+        return;
+    }
+    const base = ctx.rgba_of(.surface);
+    const band_h = fade_h / @as(f32, @floatFromInt(FADE_BANDS));
+    const alphas = [_]u8{ 220, 155, 90, 35 };
+    for (0..FADE_BANDS) |i| {
+        const alpha = if (top) alphas[i] else alphas[FADE_BANDS - 1 - i];
+        const color: ymui.command.Rgba = .{
+            .r = @intFromFloat(@round(std.math.clamp(base.r, 0, 255))),
+            .g = @intFromFloat(@round(std.math.clamp(base.g, 0, 255))),
+            .b = @intFromFloat(@round(std.math.clamp(base.b, 0, 255))),
+            .a = alpha,
+        };
+        const band_id = try ctx.make_id(@src(), .{ .number = i });
+        const band_decl = ymui.element.box_declaration(ctx, .{
+            .width = .{ .fixed = width },
+            .height = .{ .fixed = band_h },
+            .fill = .surface,
+        });
+        try ctx.open(band_id, band_decl, .{ .color = .surface, .fill_override = color });
+        ctx.close();
+    }
+}
+
+/// Draws the formatted Markdown preview of the active option (`app_ask.odin:542`, `773`).
+fn draw_preview(ctx: *Context, preview_md: []const u8) Error!void {
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .tag = "ask_preview",
+        .width = .grow,
+        .padding = .sm,
+        .gap = .xs,
+        .fill = .code,
+        .border = .thin,
+        .radius = .inner,
+    });
+    var lines: markdown.Lines = .init(preview_md, true);
+    var drawn: u32 = 0;
+    var is_diff = false;
+    while (lines.next()) |line| {
+        if (drawn >= PREVIEW_LINES_MAX) break;
+        const bytes = lines.bytes(line);
+        switch (line.kind) {
+            .fence => {
+                const info = std.mem.trim(u8, bytes, "` \t\r");
+                is_diff = std.mem.eql(u8, info, "diff");
+                continue;
+            },
+            .code => {
+                const color: ymui.command.ColorToken = if (is_diff and bytes.len > 0)
+                    switch (bytes[0]) {
+                        '+' => .success,
+                        '-' => .danger,
+                        else => .text,
+                    }
+                else
+                    .text;
+                _ = try ymui.label(ctx, @src(), bytes, .{
+                    .key = .{ .number = drawn },
+                    .role = .mono,
+                    .color = color,
+                    .wrap = .words,
+                });
+            },
+            else => {
+                var plain_buf: [512]u8 = undefined;
+                const bold = std.mem.startsWith(u8, bytes, "**") and
+                    std.mem.endsWith(u8, bytes, "**") and bytes.len > 4;
+                const shown = if (bold) ask.plain_slice(bytes, &plain_buf) else bytes;
+                _ = try ymui.label(ctx, @src(), shown, .{
+                    .key = .{ .number = drawn },
+                    .role = if (bold) .medium else .small,
+                    .color = if (bold) .strong else .text,
+                    .wrap = .words,
+                });
+            },
+        }
+        drawn += 1;
+    }
+    ymui.column_end(ctx);
+}
+
+fn needs_space(text: []const u8, caret: u32) bool {
+    if (caret == 0 or caret > text.len) return false;
+    return switch (text[caret - 1]) {
+        ' ', '\t', '\n', '\r' => false,
+        else => true,
+    };
+}
+
+fn format_chip_insert(out: []u8, chip: []const u8, text: []const u8, caret: u32) ?[]const u8 {
+    const lead = needs_space(text, caret);
+    const total = chip.len + 1 + @as(usize, @intFromBool(lead));
+    if (total > out.len) return null;
+    var at: usize = 0;
+    if (lead) {
+        out[at] = ' ';
+        at += 1;
+    }
+    @memcpy(out[at..][0..chip.len], chip);
+    at += chip.len;
+    out[at] = ' ';
+    return out[0..total];
+}
+
+fn box_pressed(ctx: *Context, id: ymui.Id) bool {
+    const target = ctx.target_of(id) orelse return false;
+    for (ctx.frame_events()) |*event| {
+        const mouse = switch (event.data) {
+            .mouse => |m| m,
+            else => continue,
+        };
+        if (mouse.button != .left or mouse.action != .press) continue;
+        if (ctx.match(event, target, @src()) == .yes) return true;
+    }
+    return false;
+}
+
+fn relative_to(path: []const u8, cwd: []const u8) []const u8 {
+    if (cwd.len == 0) return path;
+    const base = std.mem.trimEnd(u8, cwd, "/");
+    if (path.len > base.len + 1 and path[base.len] == '/' and
+        std.mem.startsWith(u8, path, base))
+    {
+        return path[base.len + 1 ..];
+    }
+    return path;
+}
+
+fn sniff_image_ext(data: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n")) return "png";
+    if (std.mem.startsWith(u8, data, "\xff\xd8\xff")) return "jpg";
+    if (std.mem.startsWith(u8, data, "GIF8")) return "gif";
+    if (data.len >= 12 and std.mem.startsWith(u8, data, "RIFF") and
+        std.mem.eql(u8, data[8..12], "WEBP"))
+    {
+        return "webp";
+    }
+    return null;
+}
+
+fn write_paste_file(
+    io: std.Io,
+    dir_path: []const u8,
+    file_path: []const u8,
+    data: []const u8,
+) !void {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir_path);
+    const file = try cwd.createFile(io, file_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, data);
+}
 
 /// A chip's label and tooltip; `who` names the row a found quote is in.
 fn chip_texts(
@@ -838,7 +1883,8 @@ fn chip_width_of(ctx: *const Context, label: []const u8) f32 {
     return ctx.text_size(.small, label).width + 5 * char_width;
 }
 
-/// One chip: the icon and the label, the ref in its tooltip; a click opens a file or an image.
+/// One chip: icon, label, hover fill, tooltip; click opens file/image or jumps to quote.
+/// reference: src/gui/app_ask_refs.odin:147 (`ask_chip_draw`), :194 (`ask_ref_go`)
 fn draw_chip(
     ctx: *Context,
     chip: Chip,
@@ -857,44 +1903,40 @@ fn draw_chip(
         // The icon set has no image icon: an attachment's paperclip stands for it.
         .image => .paperclip,
     };
-    const id = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = key },
+    const id = try ctx.make_id(@src(), .{ .number = key });
+    const hot = chip.ok and if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
+    try ymui.element.box_open(ctx, id, .{
         .tag = tag,
+        .direction = .row,
         .width_max = width_max,
         .padding_x = .sm,
         .padding_y = .xs,
         .align_y = .center,
-        .fill = .raised,
+        .fill = if (hot) .hover else .raised,
         .radius = .inner,
         .clip_x = true,
     });
     _ = try ymui.label(ctx, @src(), chip.label, .{
         .key = .{ .number = key },
         .role = .small,
-        .color = if (chip.ok) .text else .faint_text,
+        .color = if (hot) .strong else if (chip.ok) .text else .faint_text,
         .wrap = .none,
         .icon = icon,
     });
-    ymui.row_end(ctx);
+    ymui.box_end(ctx);
     try ymui.tooltip(ctx, id, chip.tip, .above);
     if (!chip.ok) return;
     const target = ctx.target_of(id) orelse return;
     if (ymui.element.clicked(ctx, @src(), target)) {
-        if (chip.target) |open| sources.open = open;
+        switch (chip.kind) {
+            .quote => if (chip.hit) |hit| {
+                sources.goto = hit;
+            },
+            .file, .image => if (chip.target) |open| {
+                sources.open = open;
+            },
+        }
     }
-}
-
-/// The option shown at `position`: a rank in its order, else the options in turn.
-fn shown_option(q: ask.Question, draft: *const ask.Draft, position: u32) u32 {
-    if (q.kind == .rank and draft.order.len == q.options.len) return draft.order[position];
-    return position;
-}
-
-fn shown_position(q: ask.Question, draft: *const ask.Draft, index: u32) ?u32 {
-    for (0..q.options.len) |position| {
-        if (shown_option(q, draft, @intCast(position)) == index) return @intCast(position);
-    }
-    return null;
 }
 
 /// The row a digit key picks: '1' is the first; null past the rows or for another key.

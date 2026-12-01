@@ -153,3 +153,152 @@ test "ask: a plain select and broken JSON are no questions" {
     try testing.expectEqual(null, try ask.parse(arena, "ymir.ask_user {\"questions\":["));
     try testing.expectEqual(null, try ask.parse(arena, "ymir.ask_user {\"questions\":[]}"));
 }
+
+// no reference test: git grep -n -l 'ask_plain' a0301b53d -- 'src/gui/*test*'
+// reference: src/gui/app_ask.odin:700 (ask_plain)
+test "ask: plain strips bold, underline and inline code markers" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Use SQLite in db.zig now",
+        ask.plain_slice("Use **SQLite** in `db.zig` __now__", &buf),
+    );
+    try testing.expectEqualStrings(
+        "keep *single* and _single_",
+        ask.plain_slice("keep *single* and _single_", &buf),
+    );
+    var tiny: [4]u8 = undefined;
+    try testing.expectEqualStrings("abcd", ask.plain_slice("**abcdef**", &tiny));
+}
+
+// no reference test: git grep -n -l 'ask_row_answer\|ask_pairs' a0301b53d -- 'src/gui/*test*'
+// reference: src/agent/ask.odin:572 (ask_pairs), src/gui/app_ask.odin:707 (ask_row_answer)
+test "ask: parse_pairs and row_answer handle Q/A, continuations, legacy and dismissal" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const multi =
+        "The user answered:\n" ++
+        "Q: Which **db**?\n" ++
+        "A: SQLite\n" ++
+        "  with WAL\n" ++
+        "Q: Port?\n" ++
+        "A: 5432\n";
+    const pairs = try ask.parse_pairs(arena, multi);
+    try testing.expectEqual(2, pairs.len);
+    try testing.expectEqualStrings("Which **db**?", pairs[0].question);
+    try testing.expectEqualStrings("SQLite\nwith WAL", pairs[0].answer);
+    try testing.expectEqualStrings("Port?", pairs[1].question);
+    try testing.expectEqualStrings("5432", pairs[1].answer);
+    try testing.expect(ask.has_pairs(multi));
+
+    var sum_buf: [128]u8 = undefined;
+    var sw: std.Io.Writer = .fixed(&sum_buf);
+    try ask.row_answer(&sw, multi);
+    try testing.expectEqualStrings("SQLite with WAL · 5432", sw.buffered());
+
+    const legacy = "User chose: Postgres";
+    const legacy_pairs = try ask.parse_pairs(arena, legacy);
+    try testing.expectEqual(1, legacy_pairs.len);
+    try testing.expectEqualStrings("", legacy_pairs[0].question);
+    try testing.expectEqualStrings("Postgres", legacy_pairs[0].answer);
+    sw = .fixed(&sum_buf);
+    try ask.row_answer(&sw, legacy);
+    try testing.expectEqualStrings("Postgres", sw.buffered());
+
+    const dismissed = "User dismissed the dialog";
+    try testing.expect(!ask.has_pairs(dismissed));
+    try testing.expectEqual(0, (try ask.parse_pairs(arena, dismissed)).len);
+    sw = .fixed(&sum_buf);
+    try ask.row_answer(&sw, dismissed);
+    try testing.expectEqualStrings("", sw.buffered());
+}
+
+// no reference test: git grep -n -l 'ask_shown_opts' a0301b53d -- 'src/gui/*test*'
+// reference: src/gui/app_ask.odin:743 (ask_shown_opts)
+test "ask: shown_options filters label, description and section, and preserves rank order" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const qs = (try ask.parse(arena,
+        \\ymir.ask_user {"questions":[
+        \\  {"question":"pick","options":[
+        \\    {"label":"SQLite","description":"embedded file","section":"Local"},
+        \\    {"label":"Postgres","description":"client server","section":"Remote"},
+        \\    {"label":"DuckDB","description":"analytics","section":"Local"}
+        \\  ]},
+        \\  {"question":"rank","kind":"rank","options":[
+        \\    {"label":"first"},{"label":"second"},{"label":"third"}
+        \\  ]}
+        \\]}
+    )) orelse return error.NotAsk;
+    const ds = try drafts_of(arena, qs);
+
+    var out: [8]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, ask.shown_options(qs[0], &ds[0], "", &out));
+    try testing.expectEqualSlices(u32, &.{ 0, 2 }, ask.shown_options(qs[0], &ds[0], "LOCAL", &out));
+    try testing.expectEqualSlices(u32, &.{1}, ask.shown_options(qs[0], &ds[0], "server", &out));
+    try testing.expectEqualSlices(u32, &.{}, ask.shown_options(qs[0], &ds[0], "missing", &out));
+
+    ask.move(&ds[1], 2, 0);
+    try testing.expectEqualSlices(
+        u32,
+        &.{ 2, 0, 1 },
+        ask.shown_options(qs[1], &ds[1], "ignored", &out),
+    );
+}
+
+// no reference test: git grep -n -l 'ask_preview_opt\|ask_preview_md' a0301b53d -- 'src/gui/*test*'
+// reference: src/gui/app_ask.odin:763 (ask_preview_opt), :773 (ask_preview_md)
+test "ask: preview_opt priority and preview_markdown formats all preview kinds" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const qs = (try ask.parse(arena,
+        \\ymir.ask_user {"questions":[{"question":"how","options":[
+        \\  {"label":"Code","recommended":true,
+        \\   "preview":{"kind":"code","lang":"zig","text":"const x = 1;\n"}},
+        \\  {"label":"Diff","preview":{"kind":"diff","text":"-a\n+b"}},
+        \\  {"label":"Cmd","preview":{"kind":"command","text":"zig build"}},
+        \\  {"label":"Img","preview":{"kind":"image","path":"shot.png"}},
+        \\  {"label":"Note","preview":{"kind":"text","text":"Plain note"}},
+        \\  {"label":"Bare"}
+        \\]}]}
+    )) orelse return error.NotAsk;
+    const q = qs[0];
+    var d = try ask.draft_init(arena, q);
+
+    // Recommended option is preselected and chosen when hi is null.
+    try testing.expectEqual(@as(?u32, 0), ask.preview_opt(q, &d, null));
+    // Highlighted option wins over picked/recommended.
+    try testing.expectEqual(@as(?u32, 1), ask.preview_opt(q, &d, 1));
+    // Highlighted option without preview yields null (no stale preview).
+    try testing.expectEqual(@as(?u32, null), ask.preview_opt(q, &d, 5));
+    // Picking an option with a preview shows it when hi is null.
+    _ = ask.toggle(q, &d, 2);
+    try testing.expectEqual(@as(?u32, 2), ask.preview_opt(q, &d, null));
+    try testing.expect(ask.has_preview(q, 0) and !ask.has_preview(q, 5));
+
+    try testing.expectEqualStrings(
+        "**Code**\n```zig\nconst x = 1;\n```",
+        try ask.preview_markdown(arena, q, 0),
+    );
+    try testing.expectEqualStrings(
+        "**Diff**\n```diff\n-a\n+b\n```",
+        try ask.preview_markdown(arena, q, 1),
+    );
+    try testing.expectEqualStrings(
+        "**Cmd**\n```sh\nzig build\n```",
+        try ask.preview_markdown(arena, q, 2),
+    );
+    try testing.expectEqualStrings(
+        "![Img](shot.png)",
+        try ask.preview_markdown(arena, q, 3),
+    );
+    try testing.expectEqualStrings(
+        "Plain note",
+        try ask.preview_markdown(arena, q, 4),
+    );
+    try testing.expectEqualStrings("", try ask.preview_markdown(arena, q, 5));
+    try testing.expectEqualStrings("", try ask.preview_markdown(arena, q, null));
+}

@@ -18,6 +18,8 @@ pub const Marks = struct {
     hits: []const search.Hit = &.{},
     current: ?u32 = null,
     body: []const u8 = "",
+    /// A quoted range pulsing from an ask ref or related jump (`app_ask_refs.odin:74`).
+    pulse: ?search.Hit = null,
 
     fn before_row(row: u32, hit: search.Hit) bool {
         return hit.row.get().? < row;
@@ -60,29 +62,40 @@ pub const Marks = struct {
         bytes: []const u8,
         options: ymui.element.LabelOptions,
     ) Error!void {
-        if (marks.hits.len == 0 or bytes.len == 0) {
+        var pulse_buf: [1]search.Hit = undefined;
+        var hits = marks.hits;
+        var current = marks.current;
+        if (hits.len == 0) {
+            if (marks.pulse) |hit| {
+                pulse_buf[0] = hit;
+                hits = &pulse_buf;
+                current = 0;
+            }
+        }
+        if (hits.len == 0 or bytes.len == 0) {
             _ = try ymui.label(ctx, src, bytes, options);
             return;
         }
         const base = bytes.ptr - marks.body.ptr;
-        const first = std.sort.partitionPoint(search.Hit, marks.hits, base, before_text);
-        if (first == marks.hits.len or marks.hits[first].start >= base + bytes.len) {
+        const first = std.sort.partitionPoint(search.Hit, hits, base, before_text);
+        if (first == hits.len or hits[first].start >= base + bytes.len) {
             _ = try ymui.label(ctx, src, bytes, options);
             return;
         }
         _ = try ymui.row_begin(ctx, src, .{ .key = options.key });
         defer ymui.row_end(ctx);
         var at: usize = 0;
-        for (marks.hits[first..], first..) |hit, i| {
+        for (hits[first..], first..) |hit, i| {
             if (hit.start >= base + bytes.len) break;
             const lo = hit.start -| base;
             const hi = @min(bytes.len, hit.end - base);
             var style = options;
             style.key = .{ .number = i };
             if (at < lo) _ = try ymui.label(ctx, @src(), bytes[at..lo], style);
-            const active = if (marks.current) |current| current == i else false;
+            const active = if (current) |cur| cur == i else false;
             _ = try ymui.row_begin(ctx, @src(), .{
                 .key = .{ .number = i },
+                .tag = if (marks.hits.len == 0 and marks.pulse != null) "ask_pulse" else "",
                 .fill = if (active) .text_selection else .selection,
             });
             _ = try ymui.label(ctx, @src(), bytes[lo..hi], style);

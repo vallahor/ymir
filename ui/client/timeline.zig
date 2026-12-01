@@ -126,7 +126,7 @@ const PatchTool = enum { edit, write };
 /// The status of a record of `result.nestedCalls`.
 const NestedStatus = enum { ok, @"error" };
 
-pub const ToolVerb = enum { read, edit, write, bash, ls, shell_list, codemode, other };
+pub const ToolVerb = enum { read, edit, write, bash, ls, shell_list, codemode, ask_user, other };
 
 pub const Tool = struct {
     verb: ToolVerb = .other,
@@ -569,6 +569,7 @@ pub const Timeline = struct {
                         .read, .edit, .write, .ls => string_field(object, "path") orelse "",
                         .bash, .shell_list => string_field(object, "command") orelse "",
                         .codemode => string_field(object, "code") orelse "",
+                        .ask_user => ask_subject(object),
                         .other => "",
                     };
                     if (tool.verb == .bash) {
@@ -1157,6 +1158,18 @@ fn string_field(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
         .string => |string| string,
         else => null,
     };
+}
+
+/// The first question of an `ask_user` call's arguments, for its row subject.
+fn ask_subject(object: std.json.ObjectMap) []const u8 {
+    if (object.get("questions")) |questions| {
+        if (questions == .array and questions.array.items.len > 0) {
+            if (questions.array.items[0] == .object) {
+                if (string_field(questions.array.items[0].object, "question")) |q| return q;
+            }
+        }
+    }
+    return string_field(object, "question") orelse "";
 }
 
 /// The lines of `old` after `-` and the lines of `new` after `+`, each with its line end, up to

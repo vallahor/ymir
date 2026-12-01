@@ -234,6 +234,8 @@ pub const App = struct {
     side: sidebar.Side = .{},
     popup_style: PopupStyle = .modal,
     card: card_file.Card = .{},
+    ask_open: bool = false,
+    ask_restore_composer: bool = false,
     palette: palette_file.Palette = .{},
     settings_window: SettingsWindow = .{},
     install_skills: @import("InstallSkills.zig") = .{},
@@ -1157,6 +1159,17 @@ pub const App = struct {
             try app.card.sync(app.gpa, ctx, &app.timeline, typing or app.modal_shown)
         else
             null;
+        const now_ask = card_row != null and app.card.ask.active();
+        if (!app.ask_open and now_ask) {
+            app.ask_restore_composer = app.focus == .composer;
+        } else if (app.ask_open and !now_ask) {
+            if (app.ask_restore_composer) {
+                app.focus = .composer;
+                ctx.focus = .none;
+            }
+            app.ask_restore_composer = false;
+        }
+        app.ask_open = now_ask;
         const github_settings = app.settings_window.shown and
             app.settings_window.schema_page == .github;
         if (!github_settings) app.pulls.draft.clear();
@@ -2354,9 +2367,14 @@ pub const App = struct {
                     .session = app.current(),
                     .paths = &app.paths,
                     .timeline = &app.timeline,
+                    .io = app.composer.image_io,
+                    .cwd = app.project_root(),
                 };
                 const answer = try app.card.draw(ctx, view, &sources);
                 if (sources.open) |target| app.open_source(ctx, target);
+                if (sources.goto) |hit| {
+                    app.view.goto(ctx, &app.timeline, hit.row, hit.lo, hit.hi, hit.in_output);
+                }
                 if (answer) |respond| app.ask(.{ .respond = respond });
             },
             .grammars => {
