@@ -90,5 +90,6 @@ pub fn codepoint(icon: Icon) u21 {
         .hammer => 0xe0ec,
         .git_branch => 0xe0e2,
         .container => 0xe4d5,
+        .download => 0xe0b2,
     };
 }

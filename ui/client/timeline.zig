@@ -415,6 +415,25 @@ pub const Timeline = struct {
         return std.mem.eql(u8, timeline.text(before), timeline.text(turn));
     }
 
+    /// Appends a screen-only custom row (such as `/plan` output). It is not sent to the server
+    /// or written to the session file.
+    pub fn append_local_custom(
+        timeline: *Timeline,
+        id: []const u8,
+        title: []const u8,
+        body: []const u8,
+    ) Error!u32 {
+        const index = try timeline.append_row(id, .@"x-ymir/custom");
+        var data = timeline.rows.get(index);
+        data.state = .completed;
+        try timeline.set(&data.title, title);
+        try timeline.set(&data.body, body);
+        data.detail = .text;
+        timeline.rows.set(index, data);
+        timeline.touch(index);
+        return index;
+    }
+
     /// The row of an item id or a request id. The search runs from the newest row: events
     /// name recent rows.
     pub fn find(timeline: *const Timeline, id: []const u8) ?u32 {

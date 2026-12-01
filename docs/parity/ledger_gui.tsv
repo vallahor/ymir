@@ -436,42 +436,42 @@ src/gui/app_workers.odin:902	worker_tick	Refresh the selected worker while it ru
 src/gui/app_workers.odin:908	refresh_projects	Refresh project sessions and their worker rosters	-	ui/app/link.zig:104; ui/app/link.zig:148	partial	G5	Uses host pages, not a scan of all local projects.
 src/gui/app_workers.odin:917	projects_drop_old	Release replaced session list storage	-	ui/app/app.zig:573	done	G5	-
 src/gui/app_workers.odin:927	reload_projects	Reload project session lists	-	ui/app/link.zig:83; ui/app/link.zig:148	partial	G5	Loads host pages instead of scanning local session file times.
-src/gui/app_plan_popup.odin:45	worker_plan_default	Choose the worker's default plan or task page	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:52	plan_popup_ids	List the worker's owned and assigned plan pages	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:53	plan_popup_ids.add	Add a unique plan ID to the page list	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:78	worker_plan_selected	Validate the selected plan page or use the default	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:103	plan_popup_pitch	Calculate the plan step row height	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:107	plan_popup_facts	Key popup text by worker facts	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:123	plan_popup_own	Check whether the worker owns a plan	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:130	plan_popup_skills	Format the skills for a plan step	-	ui/app/plan_popup.zig:31	done	G5	-
-src/gui/app_plan_popup.odin:136	plan_popup_step_tip	Format the detail tooltip for a plan step	-	ui/app/plan_popup.zig:42	done	G5	Text only; no plan data on the wire yet.
-src/gui/app_plan_popup.odin:154	plan_popup_measure	Measure and cache the plan or task page	worker_no_own_plan, worker_plan_loading, worker_plan_task, worker_plan_unavailable, worker_plan_untracked	-	missing	G5	-
-src/gui/app_plan_popup.odin:230	plan_owner	Key the popup by worker identity	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:235	plan_anchor_publish	Publish the active worker's popup anchor	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:243	plan_popup_prepare	Prepare the plan popup before base input	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:271	plan_popup_body_top	Set the body offset below the plan header	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:275	plan_popup_geometry	Place the plan popup inside the available view	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:296	worker_plan_popup	Draw and navigate a worker's plan or task pages	worker_plan_newest, worker_plan_next, worker_plan_oldest, worker_plan_previous	-	missing	G5	-
-src/gui/app_plan_popup.odin:415	plan_nav_button	Draw a plan navigation button with its tooltip	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:427	plan_popup_close_rect	Place the plan popup close button	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:431	plan_popup_layout_destroy	Free the cached plan popup layout	-	-	missing	G5	-
-src/gui/app_plan_popup.odin:447	plan_popup_wrap	Wrap popup text and store its line offsets	-	-	missing	G5	-
+src/gui/app_plan_popup.odin:45	worker_plan_default	Choose the worker's default plan or task page	-	ui/app/plan_popup.zig:220	done	G5	-
+src/gui/app_plan_popup.odin:52	plan_popup_ids	List the worker's owned and assigned plan pages	-	ui/app/plan_popup.zig:229	done	G5	-
+src/gui/app_plan_popup.odin:53	plan_popup_ids.add	Add a unique plan ID to the page list	-	ui/app/plan_popup.zig:74	done	G5	-
+src/gui/app_plan_popup.odin:78	worker_plan_selected	Validate the selected plan page or use the default	-	ui/app/plan_popup.zig:259	done	G5	-
+src/gui/app_plan_popup.odin:103	plan_popup_pitch	Calculate the plan step row height	-	ui/app/plan_popup.zig:271	done	G5	-
+src/gui/app_plan_popup.odin:107	plan_popup_facts	Key popup text by worker facts	-	ui/app/plan_popup.zig:276	done	G5	-
+src/gui/app_plan_popup.odin:123	plan_popup_own	Check whether the worker owns a plan	-	ui/app/plan_popup.zig:297	done	G5	-
+src/gui/app_plan_popup.odin:130	plan_popup_skills	Format the skills for a plan step	-	ui/app/plan_popup.zig:307	done	G5	-
+src/gui/app_plan_popup.odin:136	plan_popup_step_tip	Format the detail tooltip for a plan step	-	ui/app/plan_popup.zig:319	done	G5	-
+src/gui/app_plan_popup.odin:154	plan_popup_measure	Measure and cache the plan or task page	worker_no_own_plan, worker_plan_loading, worker_plan_task, worker_plan_unavailable, worker_plan_untracked	ui/app/plan_popup.zig:440	done	G5	-
+src/gui/app_plan_popup.odin:230	plan_owner	Key the popup by worker identity	-	ui/app/plan_popup.zig:349	done	G5	-
+src/gui/app_plan_popup.odin:235	plan_anchor_publish	Publish the active worker's popup anchor	-	ui/app/plan_popup.zig:599	done	G5	-
+src/gui/app_plan_popup.odin:243	plan_popup_prepare	Prepare the plan popup before base input	-	ui/app/plan_popup.zig:682	done	G5	-
+src/gui/app_plan_popup.odin:271	plan_popup_body_top	Set the body offset below the plan header	-	ui/app/plan_popup.zig:582	done	G5	-
+src/gui/app_plan_popup.odin:275	plan_popup_geometry	Place the plan popup inside the available view	-	ui/app/plan_popup.zig:624	done	G5	-
+src/gui/app_plan_popup.odin:296	worker_plan_popup	Draw and navigate a worker's plan or task pages	worker_plan_newest, worker_plan_next, worker_plan_oldest, worker_plan_previous	ui/app/plan_popup.zig:742; ui/app/app.zig:1927	done	G5	-
+src/gui/app_plan_popup.odin:415	plan_nav_button	Draw a plan navigation button with its tooltip	-	ui/app/plan_popup.zig:722	done	G5	-
+src/gui/app_plan_popup.odin:427	plan_popup_close_rect	Place the plan popup close button	-	ui/app/plan_popup.zig:588	done	G5	-
+src/gui/app_plan_popup.odin:431	plan_popup_layout_destroy	Free the cached plan popup layout	-	ui/app/plan_popup.zig:358	done	G5	-
+src/gui/app_plan_popup.odin:447	plan_popup_wrap	Wrap popup text and store its line offsets	-	ui/app/plan_popup.zig:374	done	G5	-
 src/gui/app_plan.odin:37	plan_main	Run the planner command-line entry point	-	-	out	G5	Not a GUI route.
 src/gui/app_plan.odin:42	plan_db_path	Resolve the local planner database path	-	-	out	G5	Host owns this data.
-src/gui/app_plan.odin:48	plan_view_destroy	Clear the plan view and its cache	-	-	missing	G5	-
-src/gui/app_plan.odin:60	plan_cached	Find a plan in the shared cache	-	-	missing	G5	-
-src/gui/app_plan.odin:65	plan_cache_generation	Read the generation of a cached plan	-	-	missing	G5	-
-src/gui/app_plan.odin:70	plan_cache_stamps	Collect the generation stamps of cached plans	-	-	missing	G5	-
-src/gui/app_plan.odin:77	plan_poll_apply	Install changed plans and resolve a pending chat request	plan_no_open, plan_no_such	-	missing	G5	-
-src/gui/app_plan.odin:129	plan_read	Request a fresh plan snapshot without blocking draw	-	-	missing	G5	-
-src/gui/app_plan.odin:143	step_icon	Choose the icon and color for a plan step state	-	-	missing	G5	-
-src/gui/app_plan.odin:161	plan_steps_draw	Draw plan steps with owners, links, summaries, and briefs	-	-	missing	G5	-
-src/gui/app_plan.odin:213	plan_export	Export the plan as Markdown	-	-	missing	G5	-
-src/gui/app_plan.odin:222	plan_draw	Draw the plan view with progress, copy, export, and plan selection	copied, plan_copy, plan_export, plan_export_failed, plan_exported, plan_none, plan_none_text, plan_others	-	missing	G5	user decision zig-gui-tabs; a Plan view belongs in the add-view menu, not a permanent tab.
-src/gui/app_plan.odin:304	plan_command	Parse the local plan command and optional plan ID	-	-	missing	G5	-
-src/gui/app_plan.odin:320	plan_local_action	Intercept the plan command before Send or Queue	-	-	missing	G5	-
-src/gui/app_plan.odin:331	plan_show_in_chat	Request a fresh plan to show in chat	-	-	missing	G5	-
-src/gui/app_plan.odin:340	plan_chat_append	Insert the expanded plan Markdown as a local row	-	-	missing	G5	-
+src/gui/app_plan.odin:48	plan_view_destroy	Clear the plan view and its cache	-	ui/app/plan_view.zig:287	done	G5	-
+src/gui/app_plan.odin:60	plan_cached	Find a plan in the shared cache	-	ui/app/plan_view.zig:297	done	G5	-
+src/gui/app_plan.odin:65	plan_cache_generation	Read the generation of a cached plan	-	ui/app/plan_view.zig:303	done	G5	-
+src/gui/app_plan.odin:70	plan_cache_stamps	Collect the generation stamps of cached plans	-	ui/app/plan_view.zig:309	done	G5	-
+src/gui/app_plan.odin:77	plan_poll_apply	Install changed plans and resolve a pending chat request	plan_no_open, plan_no_such	ui/app/plan_view.zig:352; ui/app/plan_view.zig:447; ui/app/app.zig:1083	done	G5	-
+src/gui/app_plan.odin:129	plan_read	Request a fresh plan snapshot without blocking draw	-	ui/app/plan_view.zig:321; ui/app/link.zig:1187	done	G5	Uses host plan/read RPC instead of direct SQLite.
+src/gui/app_plan.odin:143	step_icon	Choose the icon and color for a plan step state	-	ui/app/plan_view.zig:616	done	G5	-
+src/gui/app_plan.odin:161	plan_steps_draw	Draw plan steps with owners, links, summaries, and briefs	-	ui/app/plan_view.zig:999	done	G5	-
+src/gui/app_plan.odin:213	plan_export	Export the plan as Markdown	-	ui/app/plan_view.zig:902; ui/app/app.zig:1112	done	G5	-
+src/gui/app_plan.odin:222	plan_draw	Draw the plan view with progress, copy, export, and plan selection	copied, plan_copy, plan_export, plan_export_failed, plan_exported, plan_none, plan_none_text, plan_others	ui/app/plan_view.zig:1123; ui/app/app.zig:2965; ui/app/diff_view.zig:262	done	G5	user decision zig-gui-tabs; Plan view is in the add-view menu, not a permanent tab.
+src/gui/app_plan.odin:304	plan_command	Parse the local plan command and optional plan ID	-	ui/app/plan_view.zig:946	done	G5	-
+src/gui/app_plan.odin:320	plan_local_action	Intercept the plan command before Send or Queue	-	ui/app/plan_view.zig:963; ui/app/app.zig:1174; ui/app/link.zig:682	done	G5	-
+src/gui/app_plan.odin:331	plan_show_in_chat	Request a fresh plan to show in chat	-	ui/app/plan_view.zig:511	done	G5	-
+src/gui/app_plan.odin:340	plan_chat_append	Insert the expanded plan Markdown as a local row	-	ui/app/plan_view.zig:980; ui/client/timeline.zig:215	done	G5	-
 src/gui/app_cleanup.odin:49	wcu_job_free	Join and free a local cleanup job	-	-	out	G5	Local thread lifecycle.
 src/gui/app_cleanup.odin:60	wcu_job_run	Fetch the discard preview or resolve the selected runs	wcu_tree, wcu_tree_branch	-	missing	G5	-
 src/gui/app_cleanup.odin:83	wcu_start	Start a cleanup request without blocking the UI	-	-	missing	G5	-

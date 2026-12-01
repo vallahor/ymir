@@ -975,13 +975,21 @@ pub const View = struct {
             .compaction,
             .reference,
             .worker,
-            .@"x-ymir/custom",
             => _ = try view.add(gpa, .{
                 .row = row.index,
                 .kind = .note,
                 .len = first_line_len(row.body),
                 .first = true,
             }),
+            .@"x-ymir/custom" => {
+                _ = try view.add(gpa, .{
+                    .row = row.index,
+                    .kind = .note,
+                    .len = first_line_len(row.body),
+                    .first = true,
+                });
+                if (entry.open and row.body.len > 0) try view.wrap_message(gpa, row, layout);
+            },
         }
     }
 
@@ -1596,7 +1604,7 @@ pub const View = struct {
 
 fn openable(kind: wire.ItemKind) bool {
     return switch (kind) {
-        .tool_call, .command, .file_change => true,
+        .tool_call, .command, .file_change, .@"x-ymir/custom" => true,
         else => false,
     };
 }

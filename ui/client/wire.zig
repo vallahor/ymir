@@ -142,6 +142,7 @@ pub const Method = enum {
     @"x-ymir/providers/models",
     @"workers/list",
     @"workers/cancel",
+    @"plan/read",
     @"x-ymir/net/list",
     @"x-ymir/net/get",
     @"x-ymir/net/edit",
@@ -1114,6 +1115,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/providers/signin" => ProviderSigninParams,
         .@"x-ymir/providers/custom" => ProviderCustomParams,
         .@"x-ymir/providers/models" => ProviderModelsParams,
+        .@"plan/read" => PlanReadParams,
         .@"x-ymir/net/list" => NetListParams,
         .@"x-ymir/net/get" => NetGetParams,
         .@"x-ymir/net/edit" => NetEditParams,
@@ -1132,6 +1134,7 @@ pub fn Result(comptime method: Method) type {
         .@"session/policy_log" => PolicyLogResult,
         .@"session/unsubscribe", .@"workers/cancel" => Empty,
         .@"workers/list" => WorkersListResult,
+        .@"plan/read" => PlanReadResult,
         .@"session/stats" => SessionStats,
         .@"session/read" => SessionReadResult,
         .@"turn/start" => TurnStartResult,
@@ -1253,6 +1256,40 @@ pub const WorkerInfo = struct {
 /// `workers/list`: the workers whose tree has the session at its root. An empty list is left out.
 pub const WorkersListResult = struct {
     workers: []const WorkerInfo = &.{},
+};
+
+/// Closed set of plan lifecycle states returned by `plan/read`.
+pub const PlanState = enum(u8) { open, done, dropped };
+
+/// Closed set of plan step states returned by `plan/read`.
+pub const PlanStepState = enum(u8) { todo, active, done, skipped, blocked };
+
+/// `plan/read`: `project` (an id) or `root` (an absolute folder) names the project.
+pub const PlanReadParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    plan: ?i64 = null,
+};
+
+/// One step of a plan returned by `plan/read`.
+pub const PlanStep = struct {
+    step: i64,
+    title: []const u8,
+    state: PlanStepState = .todo,
+    worker: ?[]const u8 = null,
+};
+
+/// One plan returned by `plan/read`.
+pub const Plan = struct {
+    id: i64,
+    title: []const u8,
+    state: PlanState = .open,
+    steps: []const PlanStep = &.{},
+};
+
+/// `plan/read`: the matching plans for the project, newest updated first.
+pub const PlanReadResult = struct {
+    plans: []const Plan = &.{},
 };
 
 pub const SessionUpdatedData = struct {
