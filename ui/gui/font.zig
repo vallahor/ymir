@@ -1273,3 +1273,32 @@ pub const Atlas = struct {
         atlas.dirty = if (atlas.dirty) |dirty| dirty.join(area) else area;
     }
 };
+
+// reference: src/paint/symbols_test.odin:55
+test "gui font: OS fallback resolves hexagon, Hangul, and Georgian without missing-glyph boxes" {
+    if (!system.available) return error.SkipZigTest;
+    var fonts = try Fonts.init_system();
+    defer fonts.deinit();
+    var atlas = try Atlas.init(std.testing.allocator);
+    defer atlas.deinit(std.testing.allocator);
+    const scalars = [_]u21{
+        0x2b21, // ⬡ WHITE HEXAGON (Apple Symbols)
+        0xd55c, // 한 Hangul
+        0xad6d, // 국 Hangul
+        0xc5b4, // 어 Hangul
+        0x10d0, // ა Georgian
+    };
+    for (scalars) |scalar| {
+        const item = fonts.glyph(.sans, scalar);
+        try std.testing.expect(item == .font);
+        try std.testing.expect(fonts.advance(item, 20) > 0);
+        const area = atlas.glyph(&fonts, item, 20).area;
+        try std.testing.expect(!area.is_empty());
+        var covered: u32 = 0;
+        for (0..area.height) |row| {
+            const start = (area.y + row) * ATLAS_SIDE + area.x;
+            for (atlas.pixels[start..][0..area.width]) |pixel| covered += pixel;
+        }
+        try std.testing.expect(covered > 0);
+    }
+}

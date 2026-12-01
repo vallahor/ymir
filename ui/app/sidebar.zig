@@ -9,6 +9,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const view_key = @import("view_key.zig");
 const app_file = @import("app.zig");
+const ask_file = @import("ask.zig");
 const markdown = @import("markdown.zig");
 const workers = @import("worker_tabs.zig");
 const worker_activity = @import("worker_activity.zig");
@@ -528,7 +529,7 @@ pub fn row_reason(
     if (status == .waiting) {
         const prompt = std.mem.trim(u8, entry.waiting_prompt(), " \t\r\n");
         if (prompt.len == 0) return "";
-        const prefix = if (entry.waiting_is_ask) "Asked: " else "Waiting for: ";
+        const prefix = if (entry.waiting_is_ask) "Asked: " else "Awaiting: ";
         return std.mem.print(buffer, "{s}{s}", .{ prefix, prompt }) catch "";
     }
     const msg = std.mem.trim(u8, entry.fail_msg(), " \t\r\n");
@@ -1459,10 +1460,96 @@ pub const Frame = struct {
     focused: bool,
 };
 
+const WAITING_PROMPT_BYTES_MAX: usize = 160;
+const ASK_PARSE_BYTES_MAX: usize = 16 * 1024;
+
+/// Extract the first question from an `ymir.ask_user {...}` dialog title into `buf`.
+fn ask_first_question(title: []const u8, buf: *[WAITING_PROMPT_BYTES_MAX]u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, title, ask_file.TITLE)) return null;
+    var arena_mem: [ASK_PARSE_BYTES_MAX]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&arena_mem);
+    const questions = ask_file.parse(fba.allocator(), title) catch return null;
+    const list = questions orelse return null;
+    if (list.len == 0) return null;
+    const q = std.mem.trim(u8, list[0].question, " \t\r\n");
+    if (q.len == 0) return null;
+    const clipped = markdown.clip_utf8(q, buf.len);
+    @memcpy(buf[0..clipped.len], clipped);
+    return buf[0..clipped.len];
+}
+
+/// Sync the active session's waiting dialog prompt and failure reason from its live timeline
+/// onto `App.sessions` so both the active row and background rows keep accurate attention lines
+/// (src/gui/app_sidebar.odin:163-177).
+pub fn sync_active_session_attention(app: *App) void {
+    const count = app.session_count();
+    var current_index: ?u32 = null;
+    for (0..count) |i| {
+        const idx: u32 = @intCast(i);
+        if (app.is_current(idx)) {
+            current_index = idx;
+            break;
+        }
+    }
+    const idx = current_index orelse return;
+    const row_total = app.timeline.row_count();
+    if (row_total == 0) return;
+
+    const entry = &app.sessions.items[idx];
+    var saw_request = false;
+    var open_req: ?u32 = null;
+    var last_agent: ?u32 = null;
+    for (0..row_total) |r| {
+        const row = app.timeline.row(@intCast(r));
+        switch (row.kind) {
+            .request => {
+                saw_request = true;
+                if (open_req == null and row.detail == .request and
+                    row.detail.request.answer == .open)
+                {
+                    open_req = @intCast(r);
+                }
+            },
+            .agent_message => last_agent = @intCast(r),
+            else => {},
+        }
+    }
+
+    if (open_req) |req_idx| {
+        const row = app.timeline.row(req_idx);
+        const raw_title = std.mem.trim(u8, row.title, " \t\r\n");
+        var q_buf: [WAITING_PROMPT_BYTES_MAX]u8 = undefined;
+        if (ask_first_question(raw_title, &q_buf)) |question| {
+            entry.set_waiting_prompt(question, true);
+        } else {
+            const text = if (raw_title.len > 0)
+                raw_title
+            else
+                std.mem.trim(u8, row.body, " \t\r\n");
+            entry.set_waiting_prompt(text, false);
+        }
+    } else if (saw_request) {
+        entry.set_waiting_prompt("", false);
+    }
+
+    if (last_agent) |agent_idx| {
+        const row = app.timeline.row(agent_idx);
+        if (row.state == .failed) {
+            const msg = if (row.extra.len > 0) row.extra else row.body;
+            entry.failed = true;
+            entry.set_fail_msg(msg);
+        } else {
+            entry.failed = false;
+            entry.set_fail_msg("");
+        }
+    }
+}
+
 pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     var sizes: Sizes = .of(&ctx.metrics);
     sizes.worker = app.spacing.worker_height(&ctx.metrics, sizes.worker);
     const cells = ctx.metrics.unit == .cell;
+    sync_active_session_attention(app);
     plan(app);
     side_drag(app, ctx);
     app.side.hover_card.active = false;
@@ -3274,4 +3361,44 @@ test "sidebar: nest_reviews nests explicit reviews, flattens cycles, and worker_
 
     try testing.expectEqual(@as(u8, 0), worker_depth(.ymir, "a/session/b"));
     try testing.expectEqual(@as(u8, 2), worker_depth(.subagent, "root/session/child/session/leaf"));
+}
+
+// reference: src/gui/app_sidebar.odin:163
+test "sidebar: row_reason formats Awaiting, Asked, and Failed prefixes" {
+    const gpa = testing.allocator;
+    var app = App.init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s1", .title = "alpha one", .status = .idle },
+        .{ .id = "s2", .title = "beta one", .status = .idle },
+        .{ .id = "s3", .title = "alpha two", .status = .idle },
+    });
+    app.sessions.items[0].set_waiting_prompt("Allow rm -rf build?\nrm -rf build/", false);
+    app.sessions.items[1].failed = true;
+    app.sessions.items[1].set_fail_msg("429 rate limit");
+    app.sessions.items[2].set_waiting_prompt("Which database?", true);
+
+    var buf: [TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqual(RowStatus.waiting, row_status(&app, 0));
+    try testing.expectEqualStrings(
+        "Awaiting: Allow rm -rf build?\nrm -rf build/",
+        row_reason(&app, 0, .waiting, &buf),
+    );
+    try testing.expectEqual(RowStatus.failed, row_status(&app, 1));
+    try testing.expectEqualStrings(
+        "Failed: 429 rate limit",
+        row_reason(&app, 1, .failed, &buf),
+    );
+    try testing.expectEqual(RowStatus.waiting, row_status(&app, 2));
+    try testing.expectEqualStrings(
+        "Asked: Which database?",
+        row_reason(&app, 2, .waiting, &buf),
+    );
+
+    var q_buf: [WAITING_PROMPT_BYTES_MAX]u8 = undefined;
+    const ask_title =
+        "ymir.ask_user {\"questions\":[{\"question\":\"Which database should the service use?\"," ++
+        "\"header\":\"Database\",\"options\":[{\"label\":\"Postgres\",\"description\":\"\"}]}]}";
+    const parsed_q = ask_first_question(ask_title, &q_buf) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Which database should the service use?", parsed_q);
 }

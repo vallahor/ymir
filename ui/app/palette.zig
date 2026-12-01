@@ -27,6 +27,7 @@ const providers_file = @import("settings_providers.zig");
 const App = @import("app.zig").App;
 const sidebar = @import("sidebar.zig");
 const HostStatus = @import("HostStatus.zig");
+const client_plugins = @import("client_plugins.zig");
 
 pub const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -171,6 +172,14 @@ pub const Action = union(enum) {
 /// Command-palette actions wired through `Palette.take_command` without altering `Action`.
 pub const CommandHook = enum(u8) { none, new_session, new_session_in, toggle_left };
 
+/// Client-plugin palette actions wired through `Palette.take_plugin_command`.
+pub const PluginCommandHook = union(enum) {
+    none,
+    reload,
+    inspect,
+    invoke: u16,
+};
+
 pub const Row = struct {
     label: []const u8,
     detail: []const u8 = "",
@@ -182,6 +191,7 @@ pub const Row = struct {
     split: u8 = 0,
     action: Action,
     command_hook: CommandHook = .none,
+    plugin_hook: PluginCommandHook = .none,
     /// How well the filter matches the label (`match_score`): the higher first.
     score: i32 = 0,
 };
@@ -213,6 +223,8 @@ pub const Palette = struct {
     can_copy_session_path: bool = false,
     can_install_skills: bool = false,
     pending_command: CommandHook = .none,
+    pending_plugin: PluginCommandHook = .none,
+    plugin_commands: client_plugins.PaletteCatalog = .{},
     /// The index in `schema` of the setting whose level shows.
     setting: u8 = 0,
     /// The levels above the one that shows, the top first.
@@ -259,6 +271,7 @@ pub const Palette = struct {
     pub fn deinit(palette: *Palette, gpa: Allocator) void {
         palette.entries.deinit(gpa);
         palette.store.deinit(gpa);
+        palette.plugin_commands.deinit(gpa);
         palette.* = undefined;
     }
 
@@ -296,6 +309,21 @@ pub const Palette = struct {
         const hook = palette.pending_command;
         palette.pending_command = .none;
         return hook;
+    }
+
+    pub fn take_plugin_command(palette: *Palette) PluginCommandHook {
+        const hook = palette.pending_plugin;
+        palette.pending_plugin = .none;
+        return hook;
+    }
+
+    pub fn set_plugin_commands(
+        palette: *Palette,
+        gpa: Allocator,
+        root_dir: []const u8,
+        commands: []const client_plugins.CommandInput,
+    ) client_plugins.CatalogError!void {
+        try palette.plugin_commands.set(gpa, root_dir, commands);
     }
 
     /// What the models level says while it has no rows.
@@ -816,6 +844,32 @@ pub const Palette = struct {
                     .command_hook = .toggle_left,
                 };
                 count += 1;
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = client_plugins.LABEL_RELOAD,
+                        .action = .settings,
+                        .plugin_hook = .reload,
+                    };
+                    count += 1;
+                }
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = client_plugins.LABEL_INSPECT,
+                        .action = .settings,
+                        .plugin_hook = .inspect,
+                    };
+                    count += 1;
+                }
+                for (0..palette.plugin_commands.count()) |pi| {
+                    if (count >= buffer.len) break;
+                    buffer[count] = .{
+                        .label = palette.plugin_commands.label_at(pi),
+                        .detail = palette.plugin_commands.description_at(pi),
+                        .action = .settings,
+                        .plugin_hook = .{ .invoke = @intCast(pi) },
+                    };
+                    count += 1;
+                }
                 if (!palette.skill_rows) for (palette.entries.items) |entry| {
                     if (entry.kind != .skill) continue;
                     buffer[count] = .{ .label = "Skills…", .action = .skills_menu };
@@ -1613,6 +1667,11 @@ pub const Palette = struct {
             return null;
         ctx.focus = .none;
         ctx.refresh(@src());
+        if (row.plugin_hook != .none) {
+            palette.pending_plugin = row.plugin_hook;
+            palette.close();
+            return null;
+        }
         if (row.command_hook != .none) {
             palette.pending_command = row.command_hook;
             palette.close();
@@ -3206,4 +3265,47 @@ test "palette: a typed provider/id that the list does not hold is a row; a liste
         }
         try testing.expectEqual(case.typed_row, found);
     }
+}
+
+test {
+    _ = client_plugins;
+}
+
+// reference: src/gui/app_palette.odin:355
+test "palette: command level lists client plugin reload, inspect, and callback rows" {
+    const gpa = testing.allocator;
+    var palette: Palette = .{};
+    defer palette.deinit(gpa);
+    const status: Status = .{};
+    try palette.set_plugin_commands(gpa, "/proj", &.{
+        .{
+            .plugin = "client-demo",
+            .id = "hello",
+            .description = "A client-only palette callback",
+        },
+    });
+    palette.open_command();
+    var buffer: [ROWS_MAX]Row = undefined;
+
+    set_filter(&palette, "Plugin client-demo: hello");
+    const cmd_rows = palette.rows(&status, &buffer);
+    try testing.expectEqual(@as(usize, 1), cmd_rows.len);
+    try testing.expectEqualStrings("Plugin client-demo: hello", cmd_rows[0].label);
+    try testing.expectEqualStrings("A client-only palette callback", cmd_rows[0].detail);
+    try testing.expectEqual(PluginCommandHook{ .invoke = 0 }, cmd_rows[0].plugin_hook);
+
+    set_filter(&palette, "Plugins: Inspect");
+    const inspect_rows = palette.rows(&status, &buffer);
+    try testing.expectEqual(@as(usize, 1), inspect_rows.len);
+    try testing.expectEqualStrings(
+        "Plugins: Inspect (copy diagnostics)",
+        inspect_rows[0].label,
+    );
+    try testing.expectEqual(PluginCommandHook.inspect, inspect_rows[0].plugin_hook);
+
+    set_filter(&palette, "Plugins: Reload");
+    const reload_rows = palette.rows(&status, &buffer);
+    try testing.expectEqual(@as(usize, 1), reload_rows.len);
+    try testing.expectEqualStrings("Plugins: Reload", reload_rows[0].label);
+    try testing.expectEqual(PluginCommandHook.reload, reload_rows[0].plugin_hook);
 }

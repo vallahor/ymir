@@ -1302,3 +1302,222 @@ fn estimate_body_height(ctx: *const Context, p: Plan, others_count: usize) f32 {
     if (others_count > 0) rows += 1.5 + @as(f32, @floatFromInt(others_count)) * 1.6;
     return rows * line + 4 * line;
 }
+
+const PLAN_SUMMARY_CLIP_MAX: usize = 120;
+const PLAN_JSON_BUF_MAX: usize = 16 * 1024;
+
+pub const PlanToolAction = enum(u8) {
+    create,
+    step,
+    list,
+    show,
+    other,
+
+    pub fn parse(raw: []const u8) PlanToolAction {
+        return std.meta.stringToEnum(PlanToolAction, raw) orelse .other;
+    }
+};
+
+pub const PlanStepVerb = enum(u8) {
+    done,
+    active,
+    blocked,
+    todo,
+    skipped,
+    other,
+
+    pub fn parse(raw: []const u8) PlanStepVerb {
+        return std.meta.stringToEnum(PlanStepVerb, raw) orelse .other;
+    }
+
+    pub fn label(verb: PlanStepVerb) []const u8 {
+        return switch (verb) {
+            .done => "Done",
+            .active => "Started",
+            .blocked => "Blocked",
+            .todo => "Todo",
+            .skipped => "Skipped",
+            .other => "Updated",
+        };
+    }
+};
+
+/// True when `name` is the planner tool (`plan` or `ymir_plan`).
+pub fn is_plan_tool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "plan") or std.mem.eql(u8, name, "ymir_plan");
+}
+
+/// Format a plan tool call's chat summary line from its JSON arguments and text output.
+/// reference: src/agent/plan_ui.odin:9 (plan_chat_summary).
+pub fn tool_summary(
+    buf: []u8,
+    tool_input: []const u8,
+    output: []const u8,
+    fallback_title: []const u8,
+) []const u8 {
+    var action: PlanToolAction = .other;
+    var step_verb: PlanStepVerb = .other;
+    var step_num: i64 = 0;
+    var create_title: []const u8 = "";
+    var create_steps_count: usize = 0;
+
+    var json_mem: [PLAN_JSON_BUF_MAX]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&json_mem);
+    if (tool_input.len > 0) {
+        if (std.json.parseFromSlice(std.json.Value, fba.allocator(), tool_input, .{})) |parsed| {
+            if (parsed.value == .object) {
+                const obj = parsed.value.object;
+                if (obj.get("action")) |v| if (v == .string) {
+                    action = PlanToolAction.parse(v.string);
+                };
+                if (obj.get("state")) |v| if (v == .string) {
+                    step_verb = PlanStepVerb.parse(v.string);
+                };
+                if (obj.get("step")) |v| {
+                    if (v == .integer) step_num = v.integer;
+                }
+                if (obj.get("title")) |v| if (v == .string) {
+                    create_title = v.string;
+                };
+                if (obj.get("steps")) |v| if (v == .array) {
+                    create_steps_count = v.array.items.len;
+                };
+            }
+        } else |_| {}
+    }
+
+    var first: []const u8 = "";
+    var header: []const u8 = "";
+    var step_title_buf: [256]u8 = undefined;
+    var step_title: []const u8 = "";
+    var plans: usize = 0;
+
+    var mark_buf: [32]u8 = undefined;
+    const step_mark = if (action == .step and step_num > 0)
+        std.mem.print(&mark_buf, " step {d} \"", .{step_num}) catch ""
+    else
+        "";
+
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        if (first.len == 0) first = line;
+        if (line.len > 2 and line[0] == 'P' and line[1] >= '0' and line[1] <= '9' and
+            std.mem.find(u8, line, " \"") != null)
+        {
+            plans += 1;
+            if (header.len == 0) header = line;
+        }
+        if (action == .step and step_title.len == 0 and step_mark.len > 0) {
+            if (std.mem.find(u8, line, step_mark)) |at| {
+                const tail = line[at + step_mark.len ..];
+                if (std.mem.find(u8, tail, "\": ")) |end| {
+                    step_title = std.mem.print(
+                        &step_title_buf,
+                        "{d} {s}",
+                        .{ step_num, tail[0..end] },
+                    ) catch "";
+                }
+            }
+        }
+        if (action == .step and line.len > 4 and line[0] == '[' and line[2] == ']') {
+            var title = std.mem.trim(u8, line[3..], " \t");
+            const sp = std.mem.findScalar(u8, title, ' ') orelse title.len;
+            const n = std.fmt.parseInt(i64, title[0..sp], 10) catch 0;
+            if (n == step_num and n > 0) {
+                if (std.mem.find(u8, title, " · ")) |end| title = title[0..end];
+                const kept = title[0..@min(title.len, step_title_buf.len)];
+                @memcpy(step_title_buf[0..kept.len], kept);
+                step_title = step_title_buf[0..kept.len];
+            }
+        }
+    }
+
+    if (action == .list and plans > 0) {
+        return std.mem.print(buf, "Plans · {d} plans", .{plans}) catch fallback_title;
+    }
+    if (action == .step and step_title.len > 0) {
+        const verb = step_verb.label();
+        if (std.mem.find(u8, output, "every step ended:") != null) {
+            return std.mem.print(buf, "{s}: {s} · plan done", .{ verb, step_title }) catch
+                fallback_title;
+        }
+        return std.mem.print(buf, "{s}: {s}", .{ verb, step_title }) catch fallback_title;
+    }
+    if (header.len > 0) {
+        const sp = std.mem.findScalar(u8, header, ' ') orelse header.len;
+        const id = header[0..sp];
+        if (action == .create) {
+            const nl = std.mem.findScalar(u8, create_title, '\n') orelse create_title.len;
+            return std.mem.print(
+                buf,
+                "Plan {s}: {s} · {d} steps",
+                .{ id, create_title[0..nl], create_steps_count },
+            ) catch fallback_title;
+        }
+        if (std.mem.findLast(u8, header, ", ")) |comma| {
+            var progress_str = header[comma + 2 ..];
+            if (std.mem.endsWith(u8, progress_str, ")")) {
+                progress_str = progress_str[0 .. progress_str.len - 1];
+            }
+            return std.mem.print(buf, "Plan {s} · {s}", .{ id, progress_str }) catch
+                fallback_title;
+        }
+        return std.mem.print(buf, "Plan {s}", .{id}) catch fallback_title;
+    }
+    if (first.len > 0) {
+        const lim = @min(first.len, @min(PLAN_SUMMARY_CLIP_MAX, buf.len));
+        @memcpy(buf[0..lim], first[0..lim]);
+        return buf[0..lim];
+    }
+    return fallback_title;
+}
+
+const testing = std.testing;
+
+// reference: src/agent/plan_ui.odin:9
+test "plan view: tool_summary formats create, step, show, and list lines" {
+    var buf: [256]u8 = undefined;
+    const create_args =
+        "{\"action\":\"create\",\"title\":\"Parser\",\"steps\":[\"Scout\",\"Implement\"]}";
+    const create_out =
+        "P81 \"Parser\" (open, 0/2 done)\n  [>] 1 Scout\n  [ ] 2 Implement";
+    try testing.expectEqualStrings(
+        "Plan P81: Parser · 2 steps",
+        tool_summary(&buf, create_args, create_out, "plan"),
+    );
+
+    const step_args = "{\"action\":\"step\",\"step\":1,\"state\":\"done\"}";
+    const step_out =
+        "Updated\nP81 \"Parser\" (open, 1/2 done)\n  [x] 1 Scout\n  [>] 2 Implement";
+    try testing.expectEqualStrings(
+        "Done: 1 Scout",
+        tool_summary(&buf, step_args, step_out, "plan"),
+    );
+
+    const done_out = "P81 step 2 \"Implement\": done; every step ended: plan completed";
+    const step2_args = "{\"action\":\"step\",\"step\":2,\"state\":\"done\"}";
+    try testing.expectEqualStrings(
+        "Done: 2 Implement · plan done",
+        tool_summary(&buf, step2_args, done_out, "plan"),
+    );
+
+    const show_args = "{\"action\":\"show\"}";
+    const show_out = "P81 \"Parser\" (open, 1/2 done)\n  [x] 1 Scout\n  [>] 2 Implement";
+    try testing.expectEqualStrings(
+        "Plan P81 · 1/2 done",
+        tool_summary(&buf, show_args, show_out, "plan"),
+    );
+
+    const list_args = "{\"action\":\"list\"}";
+    const list_out = "P81 \"Parser\" (open, 1/2 done)\nP82 \"Lexer\" (open, 0/1 done)";
+    try testing.expectEqualStrings(
+        "Plans · 2 plans",
+        tool_summary(&buf, list_args, list_out, "plan"),
+    );
+
+    try testing.expect(is_plan_tool("plan"));
+    try testing.expect(is_plan_tool("ymir_plan"));
+    try testing.expect(!is_plan_tool("bash"));
+}
