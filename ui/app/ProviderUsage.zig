@@ -464,10 +464,11 @@ test "ProviderUsage: burn_hours" {
     const hours = burn_hours(50, start + 7 * 24 * hour, week, start + 24 * hour) orelse
         return error.TestUnexpectedResult;
     try std.testing.expect(@abs(hours - 24) < 1e-9);
+    const resets_at = start + 7 * 24 * hour;
     // 10 % in 3 days: the week ends first
-    try std.testing.expectEqual(null, burn_hours(10, start + 7 * 24 * hour, week, start + 72 * hour));
+    try std.testing.expectEqual(null, burn_hours(10, resets_at, week, start + 72 * hour));
     // too early to say
-    try std.testing.expectEqual(null, burn_hours(3, start + 7 * 24 * hour, week, start + 2 * hour));
+    try std.testing.expectEqual(null, burn_hours(3, resets_at, week, start + 2 * hour));
 }
 
 // no reference test: Zig GUI ProviderUsage title formats Antigravity alongside Claude Code
