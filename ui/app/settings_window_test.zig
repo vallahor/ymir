@@ -378,61 +378,95 @@ test "settings window: search lands on security and worker fields in their actua
     }
 }
 
-test "settings window: About shows the bundled GUI component licenses" {
+// reference: src/gui/app_settings_nav.odin:504-527 (settings_about): the build row, the state
+// row with Show in Finder, the licences as "name · licence" rows, then the grammar sections.
+// The component names are this build's own (THIRD_PARTY.md); the reference has no list line.
+test "settings window: About shows the build, the state folder and the licenses" {
     const expected = [_][]const u8{
-        "Clay: Zlib",
-        "SDL3: Zlib",
-        "stb_truetype: MIT or public domain",
-        "Source Sans 3: OFL-1.1",
-        "Source Code Pro: OFL-1.1",
-        "Lucide icons: ISC",
-        "Feather subset: MIT",
-        "Octicons: MIT",
-        "JetBrains icons: Apache-2.0 and MIT",
-        "Catppuccin palette: MIT",
-        "Rosé Pine palette: MIT",
-        "Nord palette: MIT",
-        "Dracula palette: MIT",
-        "Kanagawa palette: MIT",
-        "Everforest palette: MIT",
-        "One Dark palette: MIT",
-        "Solarized palette: MIT",
-        "GitHub palette: MIT",
-        "Tokyo Night palette: Apache-2.0",
-        "Gruvbox palette: MIT",
+        "Clay · Zlib",
+        "SDL3 · Zlib",
+        "stb_truetype · MIT or public domain",
+        "Source Sans 3 · OFL-1.1",
+        "Source Code Pro · OFL-1.1",
+        "Lucide icons · ISC",
+        "Feather subset · MIT",
+        "Octicons · MIT",
+        "JetBrains icons · Apache-2.0 and MIT",
+        "Catppuccin palette · MIT",
+        "Rosé Pine palette · MIT",
+        "Nord palette · MIT",
+        "Dracula palette · MIT",
+        "Kanagawa palette · MIT",
+        "Everforest palette · MIT",
+        "One Dark palette · MIT",
+        "Solarized palette · MIT",
+        "GitHub palette · MIT",
+        "Tokyo Night palette · Apache-2.0",
+        "Gruvbox palette · MIT",
     };
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
+    s.app.settings_window.about = .{
+        .exe_path = "/Users/alice/bin/ymir",
+        .version = "0.2.0",
+        .state_dir = "/Users/alice/.ymir",
+        .home_dir = "/Users/alice",
+    };
     for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
         s.renderer.frame_metrics = metrics;
         try s.settle();
         try testing.expect(!s.has("about_credits"));
         try s.nav("about");
         try testing.expect(s.shows("\"About\" tag=settings_page"));
-        try testing.expect(s.shows("\"Component licenses\""));
-        try testing.expect(!s.has("settings_rows"));
+        try testing.expect(!s.shows("Component licenses"));
+        try testing.expect(s.shows("~/bin/ymir · 0.2.0 · "));
+        try testing.expect(s.shows("\"Settings and state\""));
         try testing.expect(!s.has("thinking"));
-        const bounds = try s.rect("about_credits");
-        // Read each actual text command within the scroll clip. Advance only by whole rows.
+        // The narrow frame cuts the state row's second line and its button at the clip's bottom.
+        if (std.meta.eql(metrics, WIDE)) {
+            try testing.expect(s.shows("\"~/.ymir\""));
+            try s.click("about_reveal_state");
+            try testing.expect(s.app.settings_window.take_reveal_state());
+            try testing.expect(!s.app.settings_window.take_reveal_state());
+        }
+        const bounds = try s.rect("settings_rows");
+        // Each credit shows whole inside the page's scroll clip at some wheel step; the rows
+        // out of the clip are cut by it.
         var seen: [expected.len]bool = @splat(false);
-        for (0..expected.len) |_| {
+        var licenses_seen = false;
+        // The page has the build, state and section rows above the credits: more wheel steps.
+        for (0..4 * expected.len) |_| {
             for ([_][]const u8{
                 "settings_header", "settings_search", "settings_close", "settings_nav",
-                "settings_page",   "about",           "about_credits",  "settings_content",
+                "settings_page",   "about",           "settings_rows",  "settings_content",
             }) |tag| try s.on_screen(tag);
+            if (s.shows("\"Licenses\"")) licenses_seen = true;
+            // The text lines whole inside the clip, joined with spaces: the narrow frame wraps
+            // the longer credits on two lines.
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(gpa);
             for (s.ctx.commands.items) |cmd| {
                 if (cmd.kind != .text) continue;
+                const box = cmd.box;
+                if (box.width <= 0 or box.height <= 0) continue;
+                if (box.x < bounds.x or box.y < bounds.y) continue;
+                if (box.x + box.width > bounds.x + bounds.width) continue;
+                if (box.y + box.height > bounds.y + bounds.height) continue;
                 const span = cmd.kind.text.text;
-                const bytes = s.ctx.text.items[span.start..][0..span.len];
-                for (expected, &seen) |credit, *visible| {
-                    if (!std.mem.eql(u8, credit, bytes)) continue;
-                    const box = cmd.box;
-                    try testing.expect(box.width > 0 and box.height > 0);
-                    try testing.expect(box.x >= bounds.x and box.y >= bounds.y);
-                    try testing.expect(box.x + box.width <= bounds.x + bounds.width);
-                    try testing.expect(box.y + box.height <= bounds.y + bounds.height);
-                    visible.* = true;
+                try joined.appendSlice(gpa, s.ctx.text.items[span.start..][0..span.len]);
+                try joined.append(gpa, '\n');
+            }
+            for (expected, &seen) |credit, *visible| {
+                var lines = std.mem.splitScalar(u8, joined.items, '\n');
+                while (lines.next()) |line| {
+                    if (std.mem.eql(u8, credit, line)) visible.* = true;
+                    const rest = lines.rest();
+                    const next = rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len];
+                    if (credit.len == line.len + 1 + next.len and
+                        std.mem.startsWith(u8, credit, line) and
+                        credit[line.len] == ' ' and
+                        std.mem.endsWith(u8, credit, next)) visible.* = true;
                 }
             }
             if (std.mem.allEqual(bool, &seen, true)) break;
@@ -443,6 +477,25 @@ test "settings window: About shows the bundled GUI component licenses" {
             try s.settle();
         }
         try testing.expect(std.mem.allEqual(bool, &seen, true));
+        try testing.expect(licenses_seen);
+        // The grammar sections follow the credits, at the page's end. The wheel goes back up
+        // first: the last credit step can pass the first heading.
+        const grammar_texts = [_][]const u8{
+            "\"Installed grammars\"", "\"Built-in grammars\"", "\"None installed\"",
+        };
+        var grammar_seen: [grammar_texts.len]bool = @splat(false);
+        for (0..2 * expected.len) |step| {
+            for (grammar_texts, &grammar_seen) |text, *visible| {
+                if (s.shows(text)) visible.* = true;
+            }
+            if (std.mem.allEqual(bool, &grammar_seen, true)) break;
+            try s.renderer.push(.{ .wheel = .{
+                .position = bounds.center(),
+                .delta = .{ .x = 0, .y = if (step < 4) -1 else 1 },
+            } });
+            try s.settle();
+        }
+        try testing.expect(std.mem.allEqual(bool, &grammar_seen, true));
         try s.nav("general");
         try testing.expect(!s.has("about_credits"));
         try testing.expect(s.has("thinking"));
