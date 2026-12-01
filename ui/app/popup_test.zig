@@ -1414,8 +1414,8 @@ test "status More: a loaded skill has a Remove button when the server serves ski
 }
 
 // no reference test: git grep 'skill_tip\|skill_card\|Inject_Skill' a0301b53d --
-// 'src/gui/*_test.odin' gives none. The rules: src/gui/app_queue.odin:732 (Inject on every available row),
-// :882 (without the extension Inject inserts `/skill:NAME `), :687 and :832 (the hover card).
+// 'src/gui/*_test.odin' gives none. The rules: src/gui/app_queue.odin:732 (Inject on every
+// available row), :882 (without the extension Inject inserts `/skill:NAME `), :687 and :832 (the hover card).
 test "status More: Inject shows without skills/set and inserts; a hovered skill shows its card" {
     const commands: wire.CommandsListResult = .{ .skills = &.{
         .{ .name = "lint", .on = true },
