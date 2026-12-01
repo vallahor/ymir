@@ -27,6 +27,7 @@ const mention_file = @import("mention.zig");
 const slash_menu_file = @import("slash_menu.zig");
 const skills_menu_file = @import("skills_menu.zig");
 const grammar_card_file = @import("grammar_card.zig");
+const state_file = @import("state.zig");
 const status_file = @import("status.zig");
 const frame_layout = @import("frame_layout.zig");
 const crumb_menu_file = @import("crumb_menu.zig");
@@ -261,6 +262,11 @@ pub const App = struct {
     ask_restore_composer: bool = false,
     palette: palette_file.Palette = .{},
     settings_window: SettingsWindow = .{},
+    client_settings: @import("SettingsPages.zig").ClientSettings = .{},
+    hidden_projects: state_file.StringList = .empty,
+    hidden_status: state_file.StringList = .empty,
+    auto_skills: state_file.StringList = .empty,
+    auto_skills_project: std.array_hash_map.String(state_file.StringList) = .empty,
     install_skills: @import("InstallSkills.zig") = .{},
     sandbox_view: @import("SandboxView.zig") = .{},
     code_checks: @import("CodeChecks.zig") = .{},
@@ -381,6 +387,16 @@ pub const App = struct {
         app.plan.deinit(app.gpa);
         app.plan_popup.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
+        app.install_skills.deinit(app.gpa);
+        state_file.free_list(app.gpa, &app.hidden_projects);
+        state_file.free_list(app.gpa, &app.hidden_status);
+        state_file.free_list(app.gpa, &app.auto_skills);
+        var auto_it = app.auto_skills_project.iterator();
+        while (auto_it.next()) |entry| {
+            app.gpa.free(entry.key_ptr.*);
+            state_file.free_list(app.gpa, entry.value_ptr);
+        }
+        app.auto_skills_project.deinit(app.gpa);
         app.worker_profiles.deinit();
         app.fonts.deinit(app.gpa);
         app.code_checks.deinit();
@@ -1596,6 +1612,7 @@ pub const App = struct {
                     .project_root = app.project_root(),
                     .session_id = app.current() orelse "",
                 };
+                app.client_settings.worker_bar_bottom = app.worker_bar_bottom;
                 const action = try app.settings_window.draw(
                     app.gpa,
                     ctx,
@@ -1617,9 +1634,16 @@ pub const App = struct {
                     &app.storage_page,
                     &app.install_skills,
                     &app.pulls,
+                    &app.client_settings,
+                    &app.contrast,
+                    &app.hidden_projects,
+                    &app.hidden_status,
+                    &app.auto_skills,
+                    &app.auto_skills_project,
                     &app.toasts,
                     app.current() != null and !worker_view,
                 );
+                app.worker_bar_bottom = app.client_settings.worker_bar_bottom;
                 app.workers_max = worker_opts.workers_max;
                 app.workers_max_session = worker_opts.workers_max_session;
                 app.workers_extra = worker_opts.workers_extra;

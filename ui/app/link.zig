@@ -1469,13 +1469,35 @@ fn provider_call(
     var root: ?[]const u8 = null;
     if (session.len == 0) {
         switch (call) {
-            .list, .set, .remove => {},
+            .list, .set, .remove, .custom_save, .custom_remove, .models => {},
             .sign_in, .cancel, .sign_out => return page.refused("No open session"),
         }
         switch (project) {
             .id => |id| project_id = id,
             .root => |path| root = path,
         }
+    }
+    if (call == .models) {
+        const index = call.models;
+        const params: wire.ProviderModelsParams = .{
+            .session = session,
+            .provider = try arena.dupe(u8, page.id(index)),
+            .project = project_id,
+            .root = root,
+        };
+        const models_result = client.call(
+            arena,
+            .@"x-ymir/providers/models",
+            params,
+        ) catch |err| switch (err) {
+            error.Remote => return page.refused(client.last_error.message()),
+            else => |other| return other,
+        };
+        page.fill_models(models_result);
+        if (models_result.models.len > 0 and session.len > 0 and app.intent == .none) {
+            app.intent = .palette_load;
+        }
+        return;
     }
     const result = switch (call) {
         .list => client.call(arena, .@"x-ymir/providers/list", .{
@@ -1493,16 +1515,43 @@ fn provider_call(
             };
             break :set client.call(arena, .@"x-ymir/providers/key", params);
         },
+        .custom_save => custom_save: {
+            const params: wire.ProviderCustomParams = .{
+                .session = session,
+                .name = try arena.dupe(u8, page.custom_name()),
+                .url = try arena.dupe(u8, page.custom_url()),
+                .key = try arena.dupe(u8, page.key()),
+                .models = try arena.dupe(u8, page.custom_models()),
+                .remove = false,
+                .project = project_id,
+                .root = root,
+            };
+            break :custom_save client.call(arena, .@"x-ymir/providers/custom", params);
+        },
+        .custom_remove => custom_rm: {
+            const params: wire.ProviderCustomParams = .{
+                .session = session,
+                .name = try arena.dupe(u8, page.custom_remove_name()),
+                .remove = true,
+                .project = project_id,
+                .root = root,
+            };
+            break :custom_rm client.call(arena, .@"x-ymir/providers/custom", params);
+        },
         .sign_in => |index| signin_call(page, client, arena, session, index, .sign_in),
         .cancel => |index| signin_call(page, client, arena, session, index, .cancel),
         .sign_out => |index| signin_call(page, client, arena, session, index, .sign_out),
+        .models => unreachable,
     } catch |err| switch (err) {
         error.Remote => return page.refused(client.last_error.message()),
         else => |other| return other,
     };
     switch (call) {
-        .list, .cancel => {},
-        .set, .remove, .sign_in, .sign_out => app.status.usage.source_changed(),
+        .list, .cancel, .models => {},
+        .set, .remove, .custom_save, .custom_remove, .sign_in, .sign_out => {
+            app.status.usage.source_changed();
+            if (session.len > 0 and app.intent == .none) app.intent = .palette_load;
+        },
     }
     page.fill(result, call);
 }

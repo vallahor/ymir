@@ -27,6 +27,76 @@ pub fn restore_with_images(
     app.contrast = state.settings.contrast;
     app.shadows = state.settings.shadows;
     app.reduce_motion = state.settings.reduce_motion;
+    app.client_settings.notify = switch (state.settings.notify) {
+        .off => .off,
+        .flash => .flash,
+        .system => .system,
+    };
+    app.client_settings.ask = switch (state.settings.ask) {
+        .off => .off,
+        .on => .on,
+        .prefer => .prefer,
+    };
+    app.client_settings.chat_width = switch (state.layout.chat_width) {
+        .comfortable => .comfortable,
+        .wide => .wide,
+        .full => .full,
+    };
+    app.client_settings.rail_hidden = state.layout.rail_hidden;
+    app.client_settings.ui_scale = state.settings.ui_scale;
+    app.client_settings.images_folded = state.settings.images_folded;
+    app.client_settings.wrap_lines = state.settings.wrap_lines;
+    app.client_settings.tabs_wheel_reverse = state.settings.tabs_wheel_reverse;
+    app.client_settings.worker_bar_bottom = state.settings.worker_bar_bottom;
+    app.worker_bar_bottom = state.settings.worker_bar_bottom;
+    app.client_settings.send = switch (state.settings.send) {
+        .enter => .enter,
+        .cmd_enter => .cmd_enter,
+    };
+    for (state.settings.triggers, 0..) |trig, idx| {
+        const cp: u21 = if (trig.symbol >= 0 and trig.symbol <= 0x10FFFF)
+            @intCast(trig.symbol)
+        else
+            screens.state.TRIGGERS_DEFAULT[idx].symbol;
+        app.client_settings.triggers[idx] = .{
+            .symbol = cp,
+            .action = switch (trig.action) {
+                .off => .off,
+                .files => .files,
+                .commands => .commands,
+                .skills => .skills,
+                .bash => .bash,
+            },
+        };
+    }
+    app.client_settings.full_access_quiet = state.settings.full_access_quiet;
+    app.client_settings.full_access_highlight_s = state.settings.full_access_highlight_s;
+    app.client_settings.projects_last = state.settings.projects_last;
+    app.client_settings.no_tree_sitter = state.settings.no_tree_sitter;
+    app.client_settings.grammars_auto = state.settings.grammars_auto;
+    app.client_settings.vsync_off = state.settings.vsync_off;
+    app.client_settings.update_check = state.settings.update_check;
+    app.client_settings.set_update_url(state.settings.update_url);
+    for (state.hidden_projects) |proj| {
+        if (proj.bytes.len > 0) try screens.state.add_pin(app.gpa, &app.hidden_projects, proj.bytes);
+    }
+    for (state.hidden_status) |item| {
+        if (item.bytes.len > 0) try screens.state.add_pin(app.gpa, &app.hidden_status, item.bytes);
+    }
+    for (state.auto_skills) |sk| {
+        if (sk.bytes.len > 0) try screens.state.add_pin(app.gpa, &app.auto_skills, sk.bytes);
+    }
+    for (state.auto_skills_project.entries) |entry| {
+        if (entry.key.bytes.len == 0) continue;
+        var list: screens.state.StringList = .empty;
+        errdefer screens.state.free_list(app.gpa, &list);
+        for (entry.value) |sk| {
+            if (sk.bytes.len > 0) try screens.state.add_pin(app.gpa, &list, sk.bytes);
+        }
+        const key = try app.gpa.dupe(u8, entry.key.bytes);
+        errdefer app.gpa.free(key);
+        try app.auto_skills_project.put(app.gpa, key, list);
+    }
     app.status_format.restore(state.settings.status_format);
     app.fonts.set_family(.ui, state.settings.font_ui);
     app.fonts.set_family(.code, state.settings.font_code);
@@ -121,7 +191,90 @@ pub fn capture(
     var next = state.*;
     if (app.chat_rich_blocks_changed) next.settings.chat_rich_blocks = app.view.chat_rich_blocks;
     next.settings.shadows = app.shadows;
+    next.settings.contrast = app.contrast;
     if (app.reduce_motion_changed) next.settings.reduce_motion = app.reduce_motion;
+    next.settings.notify = switch (app.client_settings.notify) {
+        .off => .off,
+        .flash => .flash,
+        .system => .system,
+    };
+    next.settings.ask = switch (app.client_settings.ask) {
+        .off => .off,
+        .on => .on,
+        .prefer => .prefer,
+    };
+    next.layout.chat_width = switch (app.client_settings.chat_width) {
+        .comfortable => .comfortable,
+        .wide => .wide,
+        .full => .full,
+    };
+    next.layout.rail_hidden = app.client_settings.rail_hidden;
+    next.settings.ui_scale = app.client_settings.ui_scale;
+    next.settings.images_folded = app.client_settings.images_folded;
+    next.settings.wrap_lines = app.client_settings.wrap_lines;
+    next.settings.tabs_wheel_reverse = app.client_settings.tabs_wheel_reverse;
+    next.settings.worker_bar_bottom = app.client_settings.worker_bar_bottom;
+    next.settings.send = switch (app.client_settings.send) {
+        .enter => .enter,
+        .cmd_enter => .cmd_enter,
+    };
+    for (app.client_settings.triggers, 0..) |trig, idx| {
+        next.settings.triggers[idx] = .{
+            .symbol = @intCast(trig.symbol),
+            .action = switch (trig.action) {
+                .off => .off,
+                .files => .files,
+                .commands => .commands,
+                .skills => .skills,
+                .bash => .bash,
+            },
+        };
+    }
+    next.settings.full_access_quiet = app.client_settings.full_access_quiet;
+    next.settings.full_access_highlight_s = app.client_settings.full_access_highlight_s;
+    next.settings.projects_last = app.client_settings.projects_last;
+    next.settings.no_tree_sitter = app.client_settings.no_tree_sitter;
+    next.settings.grammars_auto = app.client_settings.grammars_auto;
+    next.settings.vsync_off = app.client_settings.vsync_off;
+    next.settings.update_check = app.client_settings.update_check;
+    next.settings.update_url = try arena.dupe(u8, app.client_settings.update_url());
+    {
+        var hp: std.ArrayList(saved.ProjectId) = .empty;
+        for (app.hidden_projects.items) |p| {
+            try hp.append(arena, .{ .bytes = try arena.dupe(u8, p) });
+        }
+        next.hidden_projects = hp.items;
+    }
+    {
+        var hs: std.ArrayList(@import("state_ids.zig").StatusId) = .empty;
+        for (app.hidden_status.items) |s| {
+            try hs.append(arena, .{ .bytes = try arena.dupe(u8, s) });
+        }
+        next.hidden_status = hs.items;
+    }
+    {
+        var as: std.ArrayList(@import("state_ids.zig").SkillId) = .empty;
+        for (app.auto_skills.items) |s| {
+            try as.append(arena, .{ .bytes = try arena.dupe(u8, s) });
+        }
+        next.auto_skills = as.items;
+    }
+    {
+        const Entry = @TypeOf(next.auto_skills_project).Entry;
+        var entries: std.ArrayList(Entry) = .empty;
+        var it = app.auto_skills_project.iterator();
+        while (it.next()) |kv| {
+            const vals = try arena.alloc(@import("state_ids.zig").SkillId, kv.value_ptr.items.len);
+            for (kv.value_ptr.items, vals) |s, *dst| {
+                dst.* = .{ .bytes = try arena.dupe(u8, s) };
+            }
+            try entries.append(arena, .{
+                .key = .{ .bytes = try arena.dupe(u8, kv.key_ptr.*) },
+                .value = vals,
+            });
+        }
+        next.auto_skills_project.entries = entries.items;
+    }
     next.settings.status_format = try arena.dupe(u8, app.status_format.value());
     next.settings.font_ui = try arena.dupe(u8, app.fonts.family(.ui));
     next.settings.font_code = try arena.dupe(u8, app.fonts.family(.code));
@@ -453,4 +606,88 @@ test "GUI state: MRU, pinned worker order and drafts survive switches and reopen
     app.restore_worker_order();
     try std.testing.expectEqual(1, app.worker_tab_count());
     try std.testing.expectEqualStrings("w_b", app.worker_tab_id(0));
+}
+
+// reference: src/gui/app_settings.odin:41, :397, :436, :467, :529, :574, :602, :625, :651
+test "GUI state: client settings, triggers, hidden lists, and auto skills round-trip" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var st: State = .{};
+    {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.client_settings.notify = .off;
+        app.client_settings.ask = .off;
+        app.client_settings.chat_width = .wide;
+        app.client_settings.rail_hidden = true;
+        app.client_settings.ui_scale = 115;
+        app.contrast = 120;
+        app.client_settings.images_folded = true;
+        app.client_settings.wrap_lines = true;
+        app.client_settings.tabs_wheel_reverse = true;
+        app.client_settings.worker_bar_bottom = true;
+        app.client_settings.send = .cmd_enter;
+        app.client_settings.triggers[0].symbol = '#';
+        app.client_settings.full_access_quiet = false;
+        app.client_settings.full_access_highlight_s = 25;
+        app.client_settings.projects_last = true;
+        app.client_settings.no_tree_sitter = true;
+        app.client_settings.grammars_auto = true;
+        app.client_settings.vsync_off = true;
+        app.client_settings.update_check = true;
+        app.client_settings.set_update_url("https://example.com/releases.json");
+        try screens.state.add_pin(gpa, &app.hidden_projects, "/tmp/old");
+        try screens.state.add_pin(gpa, &app.hidden_status, "context");
+        try screens.state.add_pin(gpa, &app.auto_skills, "zig-lang");
+        try screens.SettingsPages.auto_skills_set_own(
+            gpa,
+            &app.auto_skills,
+            &app.auto_skills_project,
+            "/project",
+            true,
+        );
+        try screens.SettingsPages.auto_skills_toggle(
+            gpa,
+            &app.auto_skills,
+            &app.auto_skills_project,
+            "/project",
+            "nets",
+            true,
+        );
+        try capture(arena, &st, &app, "/project", 1500);
+    }
+    const reopened = try saved.decode(arena, try saved.encode(arena, &st));
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try restore(&app, &reopened, "/project");
+
+    try std.testing.expectEqual(screens.state.NotifyMode.off, app.client_settings.notify);
+    try std.testing.expectEqual(screens.state.AskMode.off, app.client_settings.ask);
+    try std.testing.expectEqual(screens.state.ChatWidth.wide, app.client_settings.chat_width);
+    try std.testing.expect(app.client_settings.rail_hidden);
+    try std.testing.expectEqual(@as(i32, 115), app.client_settings.ui_scale);
+    try std.testing.expectEqual(@as(i32, 120), app.contrast);
+    try std.testing.expect(app.client_settings.images_folded);
+    try std.testing.expect(app.client_settings.wrap_lines);
+    try std.testing.expect(app.client_settings.tabs_wheel_reverse);
+    try std.testing.expect(app.client_settings.worker_bar_bottom);
+    try std.testing.expectEqual(screens.state.SendKey.cmd_enter, app.client_settings.send);
+    try std.testing.expectEqual(@as(u21, '#'), app.client_settings.triggers[0].symbol);
+    try std.testing.expect(!app.client_settings.full_access_quiet);
+    try std.testing.expectEqual(@as(i32, 25), app.client_settings.full_access_highlight_s);
+    try std.testing.expect(app.client_settings.projects_last);
+    try std.testing.expect(app.client_settings.no_tree_sitter);
+    try std.testing.expect(app.client_settings.grammars_auto);
+    try std.testing.expect(app.client_settings.vsync_off);
+    try std.testing.expect(app.client_settings.update_check);
+    try std.testing.expectEqualStrings("https://example.com/releases.json", app.client_settings.update_url());
+    try std.testing.expectEqual(@as(usize, 1), app.hidden_projects.items.len);
+    try std.testing.expectEqualStrings("/tmp/old", app.hidden_projects.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), app.hidden_status.items.len);
+    try std.testing.expectEqualStrings("context", app.hidden_status.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), app.auto_skills.items.len);
+    const proj_skills = app.auto_skills_project.get("/project") orelse return error.MissingProjectSkills;
+    try std.testing.expectEqual(@as(usize, 2), proj_skills.items.len);
 }
