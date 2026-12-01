@@ -135,8 +135,9 @@ test "tool row: live and completed clock and silence warning" {
         "No output for 2:00",
         tool_row.tool_silent("bash", .running, 10_000, 130_000, false, &sbuf),
     );
+    // The text beside the clock is i18n.odin:819 (tool_silent_all), not "No output".
     try expectEqualStrings(
-        "No output",
+        "No output yet",
         tool_row.tool_silent("bash", .running, 10_000, 130_000, true, &sbuf),
     );
     try expectEqualStrings(
@@ -146,6 +147,40 @@ test "tool row: live and completed clock and silence warning" {
     try expectEqualStrings(
         "",
         tool_row.tool_silent("acp_delegate_wait", .running, 10_000, 300_000, false, &sbuf),
+    );
+}
+
+// reference: src/gui/app_tool_groups_test.odin:164-181 (test_working_line: the silence part)
+test "tool row: a quiet running tool says how long, or no output yet beside its clock" {
+    var sbuf: [64]u8 = undefined;
+    const heard: i64 = 1_000_000;
+    const silent_ms = tool_row.SILENT_MS;
+    try expectEqualStrings(
+        "",
+        tool_row.tool_silent("bash", .running, heard, heard + silent_ms - 1, false, &sbuf),
+    );
+    try expectEqualStrings(
+        "No output for 3:12",
+        tool_row.tool_silent("bash", .running, heard, heard + 192_000, false, &sbuf),
+    );
+    // Silent since it started: beside the run's clock only that, not the same time twice.
+    try std.testing.expect(tool_row.quiet_since_start(1_000_000, heard));
+    try expectEqualStrings(
+        "No output yet",
+        tool_row.tool_silent("bash", .running, heard, heard + 192_000, true, &sbuf),
+    );
+    try std.testing.expect(!tool_row.quiet_since_start(900_000, heard));
+    try expectEqualStrings(
+        "No output for 3:12",
+        tool_row.tool_silent("bash", .running, heard, heard + 192_000, false, &sbuf),
+    );
+    try expectEqualStrings(
+        "",
+        tool_row.tool_silent("acp_delegate_wait", .running, heard, heard + 192_000, false, &sbuf),
+    );
+    try expectEqualStrings(
+        "",
+        tool_row.tool_silent("bash", .completed, heard, heard + 192_000, false, &sbuf),
     );
 }
 
