@@ -803,6 +803,26 @@ test "extra rows: a compaction says Context compacted with its tip; a custom row
     );
 }
 
+// reference: src/agent/auto_notice_test.odin:7-16 (a batch of two messages: two parts)
+// and src/gui/app_notices.odin:19-27 (layout_auto_notice: one header and body per part)
+test "timeline: a batch of automatic messages draws one header and body per message" {
+    var f = try MarkdownFrame.init("x");
+    defer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"m\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"x-ymir/notice\":true,\"text\":" ++
+        "\"#1 from yw_one:\\none\\n\\n#2 from yw_two, the answer to your #3:\\ntwo\"}}]}");
+    const recorded = try f.record();
+    const first = try text_at(recorded, "\"yw_one · Message → me\"");
+    const one = try text_at(recorded, "\"one\"");
+    const second = try text_at(recorded, "\"yw_two · Reply to #3 → me\"");
+    const two = try text_at(recorded, "\"two\"");
+    try testing.expect(first < one);
+    try testing.expect(one < second);
+    try testing.expect(second < two);
+}
+
 // no reference test: git grep -n 'tool_last_line' a0301b53d -- 'src/gui/*test*' (none);
 // reference: src/gui/app_layout.odin:699-704 (a folded running tool: its last output line)
 test "tool card: a folded running tool shows its last output line" {

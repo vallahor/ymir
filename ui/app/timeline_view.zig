@@ -1416,12 +1416,18 @@ pub const View = struct {
             .user_message => {
                 if (row.automatic) {
                     if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
-                    _ = try view.add(gpa, .{
-                        .row = row.index,
-                        .kind = .auto_notice,
-                        .len = @intCast(@min(row.body.len, std.math.maxInt(u32))),
-                        .first = true,
-                    });
+                    // reference: src/gui/app_notices.odin:19-27 (one header and body per part)
+                    const Part = timeline_layout.NoticePart;
+                    var parts: [timeline_layout.NOTICE_PARTS_MAX]Part = undefined;
+                    for (timeline_layout.auto_notice_parts(row.body, &parts), 0..) |part, k| {
+                        _ = try view.add(gpa, .{
+                            .row = row.index,
+                            .kind = .auto_notice,
+                            .start = part.start,
+                            .len = part.len,
+                            .first = k == 0,
+                        });
+                    }
                     return;
                 }
                 if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
@@ -5430,9 +5436,9 @@ fn draw_line(
                 wrefs[wi] = .{ .id = w.run_id, .label = lbl };
             }
             var hbuf: [256]u8 = undefined;
-            const parsed = timeline_layout.parse_automatic_notice(row.body, wrefs[0..wn], &hbuf);
+            const parsed = timeline_layout.parse_automatic_notice(part, wrefs[0..wn], &hbuf);
             _ = try ymui.column_begin(ctx, @src(), .{
-                .key = .{ .number = row.index },
+                .key = .{ .number = (@as(u64, row.index) << 32) | line.start },
                 .tag = "auto_notice",
                 .width = .grow,
                 .gap = .none,

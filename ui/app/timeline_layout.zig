@@ -807,6 +807,70 @@ pub fn step_below_full(full_h: f32, scale: f32) u8 {
     return @intCast(@min(raw, USER_MORE_MAX));
 }
 
+/// The most messages that one automatic delivery splits into; the last part keeps the rest.
+pub const NOTICE_PARTS_MAX = 32;
+
+/// One message of an automatic delivery: its offset and length in the delivery's text.
+pub const NoticePart = struct { start: u32, len: u32 };
+
+/// Splits a delivery of automatic messages at each blank line that starts another message.
+/// reference: src/agent/auto_notice.odin:13-30 (auto_notice_parts)
+pub fn auto_notice_parts(text: []const u8, out: *[NOTICE_PARTS_MAX]NoticePart) []NoticePart {
+    std.debug.assert(text.len <= std.math.maxInt(u32));
+    var count: u32 = 0;
+    var start: usize = 0;
+    var scan: usize = 0;
+    while (scan < text.len) {
+        const blank = std.mem.find(u8, text[scan..], "\n\n") orelse break;
+        const next = scan + blank + 2;
+        if (count + 1 < out.len and is_auto_notice(text[next..])) {
+            out[count] = .{ .start = @intCast(start), .len = @intCast(next - 2 - start) };
+            count += 1;
+            start = next;
+        }
+        scan = next;
+    }
+    out[count] = .{ .start = @intCast(start), .len = @intCast(text.len - start) };
+    return out[0 .. count + 1];
+}
+
+/// Whether `raw` starts with a message that ymir delivers on its own (mail, a steer, a wake,
+/// the oracle, a claim, a worker's end).
+/// reference: src/agent/auto_notice.odin:34-87 (auto_notice: a kind other than None)
+pub fn is_auto_notice(raw: []const u8) bool {
+    var text = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.startsWith(u8, text, "[ymir urgent message] ")) {
+        text = std.mem.trim(u8, text["[ymir urgent message] ".len..], " \t\r\n");
+    }
+    if (std.mem.startsWith(u8, text, "Your turn: ") and
+        std.mem.find(u8, text, " is yours now. Release it (") != null) return true;
+    if (std.mem.startsWith(u8, text, "[ymir_worker ")) {
+        const head = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+        const close = std.mem.findScalar(u8, head, ']') orelse return false;
+        const name = std.mem.trim(u8, head[close + 1 ..], " \t\r\n");
+        if (!std.mem.startsWith(u8, name, "**")) return false;
+        return std.mem.find(u8, name[2..], "**") != null;
+    }
+    if (std.mem.startsWith(u8, text, "[ymir steer from ")) {
+        if (std.mem.findScalar(u8, text, ']') != null) return true;
+    }
+    inline for (.{ "[ymir oracle]", "[ymir wake]" }) |wrapper| {
+        if (std.mem.startsWith(u8, text, wrapper)) {
+            const mail = std.mem.find(u8, text, "\n\n#") orelse return true;
+            text = text[mail + 2 ..];
+        }
+    }
+    if (!std.mem.startsWith(u8, text, "#")) return false;
+    const head = text[0 .. std.mem.findScalar(u8, text, '\n') orelse return false];
+    const from = std.mem.find(u8, head, " from ") orelse return false;
+    if (from <= 1) return false;
+    _ = std.fmt.parseInt(i64, head[1..from], 10) catch return false;
+    const sender = head[from + " from ".len ..];
+    if (std.mem.startsWith(u8, sender, "sup:")) return sender.len > 1;
+    const end = std.mem.findAny(u8, sender, ", (:") orelse return false;
+    return end > 0;
+}
+
 /// Parsed compact header and body for an automatic mail/steer/wake/oracle notice row.
 pub const AutoNotice = struct {
     header: []const u8,
@@ -1327,6 +1391,40 @@ test "timeline layout: system_details toggle, card fold fade, image chips and to
     _ = try t.settle(ctx, &harness);
     try std.testing.expect(harness.open);
     try std.testing.expect(ctx.find_tag("err_details_raw") != null);
+}
+
+// reference: src/agent/auto_notice_test.odin:7-27 (test_auto_notice_batch)
+test "timeline notice: a batch splits at each blank line that starts another message" {
+    var parts: [NOTICE_PARTS_MAX]NoticePart = undefined;
+    const pair = "#1 from yw_one:\none\n\n#2 from yw_two, the answer to your #3:\ntwo";
+    const two = auto_notice_parts(pair, &parts);
+    try std.testing.expectEqual(2, two.len);
+    try std.testing.expectEqualStrings("#1 from yw_one:\none", pair[two[0].start..][0..two[0].len]);
+    try std.testing.expectEqualStrings(
+        "#2 from yw_two, the answer to your #3:\ntwo",
+        pair[two[1].start..][0..two[1].len],
+    );
+    inline for (.{ "[ymir wake] a message came", "[ymir oracle] calls waiting" }) |wrapper| {
+        const batch = wrapper ++ "\n\n#1 from first:\nfirst body\n\n" ++
+            "#2 from second, the answer to your #4:\nsecond body\n\n" ++
+            "Your turn: a is yours now. Release it (claim release).";
+        const mixed = auto_notice_parts(batch, &parts);
+        try std.testing.expectEqual(4, mixed.len);
+        try std.testing.expectEqualStrings(wrapper, batch[mixed[0].start..][0..mixed[0].len]);
+        try std.testing.expect(std.mem.startsWith(u8, batch[mixed[1].start..], "#1 from first"));
+        try std.testing.expect(std.mem.startsWith(u8, batch[mixed[2].start..], "#2 from second"));
+        try std.testing.expect(std.mem.startsWith(u8, batch[mixed[3].start..], "Your turn: "));
+    }
+}
+
+// reference: src/agent/auto_notice_test.odin:30-59 (test_auto_notice: the None cases)
+test "timeline notice: plain text and a near miss are not automatic messages" {
+    try std.testing.expect(is_auto_notice("[ymir wake] the time came"));
+    try std.testing.expect(is_auto_notice("[ymir_worker FAILED] **tester** (runId `yw_2`)\nx"));
+    try std.testing.expect(is_auto_notice("[ymir steer from sup:/s/main.jsonl]\nuse v2"));
+    try std.testing.expect(!is_auto_notice("fix the bug"));
+    try std.testing.expect(!is_auto_notice("#35 is the issue from yesterday"));
+    try std.testing.expect(!is_auto_notice("Your turn: to answer"));
 }
 
 // reference: src/agent/auto_notice_test.odin:7
