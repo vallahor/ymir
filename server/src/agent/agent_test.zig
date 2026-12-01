@@ -10536,3 +10536,105 @@ test "harness reference: batch order after write" {
         try testing.expect(try log.at(.{ .phase = .end, .arg = arg }) < edit_end);
     try h.finish();
 }
+
+const TEXT_NO_USAGE =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"," ++
+    "\"content\":\"done\"},\"finish_reason\":null}]}\n\n" ++
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+// reference: src/agent_core/context_test.odin:286
+// Mirrors src/agent_core/context.odin:412-413: a fold clears both last_ctx and last_ctx_known.
+test "fold clears context_tokens in native and stats" {
+    const cases = [_]fake.Reply{
+        .{ .script = .{ .text = "the summary", .prompt_tokens = 40 } },
+        .{ .recorded = TEXT_NO_USAGE },
+    };
+    for (cases, 0..) |summary_reply, index| {
+        const replies = [_]fake.Reply{
+            .{ .script = .{ .text = "first", .prompt_tokens = 100 } },
+            summary_reply,
+        };
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.set_fold_at(12);
+        h.native.set_fold_keep(9);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "one" });
+        try pull(&h.native, &out, null);
+        try testing.expectEqual(@as(u64, 101), h.native.context_tokens);
+        try testing.expectEqual(@as(?i64, 101), h.native.agent().stats().context_tokens);
+        try h.native.history.append_text(.user, "two");
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const compacted = try h.native.agent().compact(memory.allocator());
+        try testing.expect(compacted == .changed);
+        try testing.expectEqual(@as(u32, 1), h.native.folds);
+        try testing.expectEqual(@as(u64, 0), h.native.context_tokens);
+        const stats = h.native.agent().stats();
+        try testing.expectEqual(@as(?i64, null), stats.context_tokens);
+        if (index == 0) {
+            try testing.expectEqual(@as(i64, 140), stats.input);
+            try testing.expectEqual(@as(i64, 2), stats.output);
+            const usage = h.native.payload.usage orelse return error.MissingPayloadUsage;
+            try testing.expectEqual(@as(u64, 100), usage.input);
+        } else {
+            try testing.expectEqual(@as(i64, 100), stats.input);
+            try testing.expectEqual(@as(i64, 1), stats.output);
+        }
+        try h.finish();
+    }
+}
+
+// reference: src/agent_core/context_test.odin:238
+// Mirrors src/agent_core/context.odin:172-175: a rewind that drops messages clears both fields.
+test "rewind clears context_tokens in native and stats when messages drop" {
+    const drop_replies = [_]fake.Reply{
+        .{ .script = .{
+            .tool_name = "checkpoint",
+            .tool_args = "{\"goal\":\"find the bug\"}",
+            .prompt_tokens = 100,
+        } },
+        .{ .recorded = one_call("c2", "bash", "{\\\"command\\\":\\\"explore-cmd\\\"}") },
+        .{ .recorded = one_call("r3", "rewind", "{\\\"report\\\":\\\"the bug is at a.zig:7\\\"}") },
+        .{ .recorded = TEXT_NO_USAGE },
+    };
+    var h: Harness = undefined;
+    try h.start(&drop_replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "fix it" });
+    try pull(&h.native, &out, null);
+    try testing.expect(h.native.rewind.rewound);
+    try testing.expectEqual(@as(u64, 0), h.native.context_tokens);
+    try testing.expectEqual(@as(?i64, null), h.native.agent().stats().context_tokens);
+    try h.finish();
+
+    // Negative case: a rewind after a fold drops no messages and keeps the measured context size.
+    const keep_replies = [_]fake.Reply{
+        .{ .script = .{
+            .tool_name = "rewind",
+            .tool_args = "{\"report\":\"found it\"}",
+            .prompt_tokens = 60,
+        } },
+        .{ .recorded = TEXT_NO_USAGE },
+    };
+    var kept: Harness = undefined;
+    try kept.start(&keep_replies, false);
+    defer kept.close();
+    kept.native.rewind.mark = .folded;
+    var kept_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer kept_out.deinit();
+    try kept.native.agent().prompt(.{ .text = "check" });
+    try pull(&kept.native, &kept_out, null);
+    try testing.expect(kept.native.rewind.rewound);
+    try testing.expectEqual(@as(u64, 72), kept.native.context_tokens);
+    try testing.expectEqual(@as(?i64, 72), kept.native.agent().stats().context_tokens);
+    try kept.finish();
+}
