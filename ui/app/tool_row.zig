@@ -552,7 +552,7 @@ pub fn quiet_since_start(started_ms: i64, heard_ms: i64) bool {
     return started_ms != 0 and heard_ms >= started_ms and (heard_ms - started_ms) < 1000;
 }
 
-/// `"No output for 3:12"` (or `"No output"` when `beside` is true) for a running tool that has
+/// `"No output for 3:12"` (or `"No output yet"` when `beside` is true) for a running tool that has
 /// been quiet for at least `SILENT_MS`, else `""`. Tools that wait by design are skipped.
 /// reference: src/gui/app_tools.odin:621-628 (tool_silent)
 pub fn tool_silent(
@@ -569,7 +569,8 @@ pub fn tool_silent(
         std.mem.eql(u8, name, "ask_user")) return "";
     const ms = now_ms - heard_ms;
     if (ms < SILENT_MS) return "";
-    if (beside) return "No output";
+    // reference: src/i18n/i18n.odin:819 (tool_silent_all)
+    if (beside) return "No output yet";
     var clock_buf: [CLOCK_BYTES_MAX]u8 = undefined;
     const elapsed = format_clock(&clock_buf, @divTrunc(ms, 1000));
     return std.mem.print(buffer, "No output for {s}", .{elapsed}) catch unreachable;
