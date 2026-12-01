@@ -1,0 +1,598 @@
+//! Event-driven host driver for durable Petri nets (`server/src/nets/`).
+//!
+//! Runs on the host `Loop` thread with zero background threads and zero busy-waiting.
+//! Discovers active (`running` or `paused`) net runs in each open `project.db` and wakes on:
+//! (a) worker terminal state events, (b) net start/poke signals (host bell / slice), and
+//! (c) the earliest pending timer deadline armed on `Loop`.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const host = @import("host.zig");
+const Host = host.Host;
+const loop_root = @import("../loop/root.zig");
+const Loop = loop_root.Loop;
+const Token = loop_root.Token;
+const Clock = @import("../clock.zig").Clock;
+const store_module = @import("../store/store.zig");
+const Db = store_module.Db;
+const workers_db = @import("../workers/db.zig");
+const run_module = @import("../workers/run.zig");
+const nets = @import("../nets/root.zig");
+const engine = nets.engine;
+const handlers = nets.handlers;
+const net_store = nets.store;
+
+/// Bounded rounds per run per wake pass.
+const DRIVE_ROUNDS_MAX: u32 = 64;
+const PURE_ROUNDS_MAX: u32 = 64;
+const OP_STEPS_MAX: u32 = 64;
+/// Backoff when a due timer could not settle immediately (for example, SQLite contention).
+const RETRY_BACKOFF_NS: u64 = 50 * std.time.ns_per_ms;
+const BELL_PORTS_MAX: usize = 32;
+const NOTICE_KEY_MAX: usize = 96;
+const NOTICE_TEXT_MAX: usize = 512;
+
+/// Wakes a session or worker through the project's bell when a net emits mail or ends.
+pub const RingSink = struct {
+    context: *anyopaque,
+    ring_fn: *const fn (context: *anyopaque, project_index: u32, who: []const u8) void,
+
+    pub fn ring(self: RingSink, project_index: u32, who: []const u8) void {
+        self.ring_fn(self.context, project_index, who);
+    }
+};
+
+/// One open project database watched by `Driver`.
+pub const ProjectDb = struct {
+    index: u32,
+    db: Db,
+};
+
+/// Summary of one drive pass, used for timer re-arming and test assertions.
+pub const DriveStats = struct {
+    settled: u32 = 0,
+    finished: u32 = 0,
+    earliest_deadline_ms: ?i64 = null,
+};
+
+const RunDriveResult = struct {
+    settled: u32 = 0,
+    finished: bool = false,
+    next_deadline_ms: ?i64 = null,
+};
+
+const OpDriveResult = enum { settled, left_open, failed_settle };
+
+pub const Driver = struct {
+    gpa: Allocator,
+    io: std.Io,
+    loop: *Loop,
+    clock: Clock,
+    timer_token: Token,
+    ring: ?RingSink = null,
+    timer_id: ?Loop.TimerId = null,
+    armed_deadline_ms: ?i64 = null,
+    /// Single-flight guard per net run ID: prevents re-entrant double-driving of the same run.
+    in_flight: std.StringHashMapUnmanaged(void) = .empty,
+    stopped: bool = false,
+
+    pub fn init(
+        gpa: Allocator,
+        io: std.Io,
+        loop: *Loop,
+        clock: Clock,
+        timer_token: Token,
+        ring: ?RingSink,
+    ) Driver {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .loop = loop,
+            .clock = clock,
+            .timer_token = timer_token,
+            .ring = ring,
+        };
+    }
+
+    /// Cancels any armed loop timer and prevents future timer arms during shutdown.
+    pub fn stop(self: *Driver) void {
+        self.stopped = true;
+        self.cancel_timer();
+    }
+
+    /// Releases all driver state and cancels any pending timer.
+    pub fn deinit(self: *Driver) void {
+        self.stop();
+        var keys = self.in_flight.keyIterator();
+        while (keys.next()) |key| self.gpa.free(key.*);
+        self.in_flight.deinit(self.gpa);
+    }
+
+    /// Drives every active (`running` or `paused`) net run in `db`.
+    pub fn drive_db(self: *Driver, db: Db, project_index: u32) DriveStats {
+        if (self.stopped) return .{};
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const run_ids = net_store.recoverable(db, arena) catch |err| {
+            std.log.warn("net_driver: recoverable scan failed: {t}", .{err});
+            return .{};
+        };
+
+        var stats: DriveStats = .{};
+        for (run_ids) |run_id| {
+            if (self.stopped) break;
+            const res = self.drive_run(db, project_index, run_id);
+            stats.settled += res.settled;
+            if (res.finished) stats.finished += 1;
+            if (res.next_deadline_ms) |deadline| {
+                if (stats.earliest_deadline_ms == null or deadline < stats.earliest_deadline_ms.?) {
+                    stats.earliest_deadline_ms = deadline;
+                }
+            }
+        }
+        return stats;
+    }
+
+    /// Drives all open projects and arms the loop timer for the earliest pending timer deadline.
+    pub fn drive_and_rearm(self: *Driver, projects: []const ProjectDb) DriveStats {
+        if (self.stopped) return .{};
+        var total: DriveStats = .{};
+        for (projects) |entry| {
+            if (self.stopped) break;
+            const stats = self.drive_db(entry.db, entry.index);
+            total.settled += stats.settled;
+            total.finished += stats.finished;
+            if (stats.earliest_deadline_ms) |deadline| {
+                if (total.earliest_deadline_ms == null or
+                    deadline < total.earliest_deadline_ms.?)
+                {
+                    total.earliest_deadline_ms = deadline;
+                }
+            }
+        }
+        self.rearm(total.earliest_deadline_ms);
+        return total;
+    }
+
+    /// Handles the armed loop timer firing: clears the timer slot, drives all projects, rearms.
+    pub fn on_timer_projects(self: *Driver, projects: []const ProjectDb) DriveStats {
+        self.timer_id = null;
+        self.armed_deadline_ms = null;
+        return self.drive_and_rearm(projects);
+    }
+
+    /// Arms or cancels the single host loop timer to wake at `earliest_deadline_ms`.
+    pub fn rearm(self: *Driver, earliest_deadline_ms: ?i64) void {
+        if (self.stopped) {
+            self.cancel_timer();
+            return;
+        }
+        const deadline_ms = earliest_deadline_ms orelse {
+            self.cancel_timer();
+            return;
+        };
+        if (self.timer_id != null and self.armed_deadline_ms == deadline_ms) return;
+        self.cancel_timer();
+
+        const now_ms = self.clock.wall_ms();
+        const delay_ns: u64 = if (deadline_ms <= now_ms)
+            RETRY_BACKOFF_NS
+        else blk: {
+            const diff_ms: u64 = @intCast(deadline_ms - now_ms);
+            break :blk diff_ms *| std.time.ns_per_ms;
+        };
+        self.timer_id = self.loop.timer_after(delay_ns, self.timer_token) catch |err| {
+            std.log.warn("net_driver: timer arm failed: {t}", .{err});
+            return;
+        };
+        self.armed_deadline_ms = deadline_ms;
+    }
+
+    fn cancel_timer(self: *Driver) void {
+        if (self.timer_id) |id| {
+            _ = self.loop.timer_cancel(id) catch |err| {
+                std.log.warn("net_driver: timer cancel failed: {t}", .{err});
+            };
+        }
+        self.timer_id = null;
+        self.armed_deadline_ms = null;
+    }
+
+    /// Drives one net run under the per-run single-flight guard.
+    pub fn drive_run(self: *Driver, db: Db, project_index: u32, run_id: []const u8) RunDriveResult {
+        if (self.stopped) return .{};
+        if (self.in_flight.contains(run_id)) return .{};
+
+        const owned_key = self.gpa.dupe(u8, run_id) catch return .{};
+        self.in_flight.put(self.gpa, owned_key, {}) catch {
+            self.gpa.free(owned_key);
+            return .{};
+        };
+        defer {
+            if (self.in_flight.fetchRemove(run_id)) |kv| {
+                self.gpa.free(kv.key);
+            }
+        }
+
+        var run = engine.recover(self.gpa, db, run_id) catch |err| {
+            std.log.warn("net_driver: recover {s} failed: {t}", .{ run_id, err });
+            return .{};
+        };
+        defer run.deinit(self.gpa);
+
+        var meta_arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer meta_arena_state.deinit();
+        const summary = net_store.get_run(db, meta_arena_state.allocator(), run_id) catch null;
+        const owner: []const u8 = if (summary) |s| s.owner else "";
+        const net_name: []const u8 = if (summary) |s| s.name else run.net.name;
+
+        const initial_state = run.state;
+        var settled_total: u32 = 0;
+        var attempted: std.ArrayList(u32) = .empty;
+        defer attempted.deinit(self.gpa);
+        var began: std.ArrayList(u32) = .empty;
+        defer began.deinit(self.gpa);
+
+        var round_index: u32 = 0;
+        while (round_index < DRIVE_ROUNDS_MAX) : (round_index += 1) {
+            if (self.stopped) break;
+            const now_ms = self.clock.wall_ms();
+
+            const ticked = engine.tick(&run, self.gpa, db, now_ms) catch |err| {
+                // Concurrent `net{drive=...}` can advance `seq` or hold the write lock: yield.
+                if (is_contention_error(err)) break;
+                std.log.warn("net_driver: tick {s} failed: {t}", .{ run_id, err });
+                break;
+            };
+            settled_total += ticked;
+
+            if (run.state == .running) {
+                var pure_rounds: u32 = 0;
+                while (pure_rounds < PURE_ROUNDS_MAX) : (pure_rounds += 1) {
+                    began.clearRetainingCapacity();
+                    const progress = engine.round(&run, self.gpa, db, now_ms, &began) catch |err| {
+                        if (is_contention_error(err)) break;
+                        std.log.warn("net_driver: round {s} failed: {t}", .{ run_id, err });
+                        break;
+                    };
+                    if (progress != .fired) break;
+                }
+            }
+
+            if (run.state != .running and run.state != .paused) break;
+
+            var settled_here: u32 = ticked;
+            var op_pos: usize = 0;
+            var op_steps: u32 = 0;
+            while (op_pos < run.ops.items.len and op_steps < OP_STEPS_MAX) : (op_steps += 1) {
+                if (self.stopped) break;
+                const op = run.ops.items[op_pos];
+                if (op.res.len > 0 or contains_u32(attempted.items, op.number)) {
+                    op_pos += 1;
+                    continue;
+                }
+                const driven = self.drive_one_op(
+                    &run,
+                    db,
+                    project_index,
+                    owner,
+                    op,
+                    now_ms,
+                ) catch |err| {
+                    if (err == error.OutOfMemory) return .{};
+                    break;
+                };
+                switch (driven) {
+                    .settled => {
+                        settled_here += 1;
+                        settled_total += 1;
+                        // `engine.settle` removed `op_pos`, so keep `op_pos` at the next op.
+                    },
+                    .left_open => {
+                        attempted.append(self.gpa, op.number) catch return .{};
+                        op_pos += 1;
+                    },
+                    .failed_settle => {
+                        attempted.append(self.gpa, op.number) catch return .{};
+                        break;
+                    },
+                }
+            }
+            if (settled_here == 0) break;
+        }
+
+        const was_active = initial_state == .running or initial_state == .paused;
+        const now_finished = run.state == .ended or run.state == .failed;
+        const finished = was_active and now_finished;
+        if (finished and owner.len > 0) {
+            self.notify_finished(
+                db,
+                project_index,
+                owner,
+                run_id,
+                net_name,
+                run.state,
+                run.failure,
+                self.clock.wall_ms(),
+            );
+        }
+
+        const next_deadline_ms: ?i64 = if (run.state == .running or run.state == .paused)
+            engine.next_deadline(&run)
+        else
+            null;
+
+        return .{
+            .settled = settled_total,
+            .finished = finished,
+            .next_deadline_ms = next_deadline_ms,
+        };
+    }
+
+    fn drive_one_op(
+        self: *Driver,
+        run: *engine.Run,
+        db: Db,
+        project_index: u32,
+        owner: []const u8,
+        op: engine.Op,
+        now_ms: i64,
+    ) Allocator.Error!OpDriveResult {
+        const handler = run.handler_of(op);
+        assert(handler != .lua);
+        assert(op.number >= 1);
+        // Timers settle through `engine.tick` once their deadline passes.
+        if (handler == .timer) return .left_open;
+
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+
+        const op_id = try run.op_id(scratch, op.number);
+        const driven: ?handlers.Result = switch (handler) {
+            .wait => try self.resolve_wait(scratch, db, op.args),
+            .worker => try self.resolve_worker(scratch, db, owner, op_id),
+            .msg => try self.resolve_msg(
+                scratch,
+                db,
+                project_index,
+                owner,
+                run.id,
+                op_id,
+                op.args,
+                now_ms,
+            ),
+            // Runner-scoped handlers need policy/approval/catalog context; leave open.
+            .bash, .check, .ask_user => null,
+            .timer, .lua => unreachable,
+        };
+
+        const result = driven orelse return .left_open;
+        const res = try engine.res_of(scratch, result);
+        const settled = engine.settle(run, self.gpa, db, op.number, res, now_ms) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .failed_settle,
+            };
+        return switch (settled) {
+            .settled => .settled,
+            .failed => .failed_settle,
+            .unknown => .left_open,
+        };
+    }
+
+    fn resolve_wait(
+        self: *Driver,
+        scratch: Allocator,
+        db: Db,
+        op_args: []const u8,
+    ) Allocator.Error!?handlers.Result {
+        const args = switch (try engine.parse_op_args(self.gpa, scratch, .wait, op_args)) {
+            .args => |parsed| parsed.wait,
+            .refused => |why| return .{ .wait = .{
+                .outcome = .refused,
+                .tail = try why.text(scratch, .wait),
+            } },
+        };
+        if (args.runs.len == 0) {
+            return .{ .wait = .{ .outcome = .ok, .ended = &.{} } };
+        }
+        var ended: std.ArrayList(handlers.WaitEntry) = .empty;
+        for (args.runs) |watched_id| {
+            const row = workers_db.run_get(db, scratch, watched_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            const found = row orelse return null;
+            if (!found.state.terminal()) return null;
+            try ended.append(scratch, .{
+                .run = found.id,
+                .status = handlers.worker_status_of_run(found),
+            });
+        }
+        return .{ .wait = .{ .outcome = .ok, .ended = ended.items } };
+    }
+
+    fn resolve_worker(
+        self: *Driver,
+        scratch: Allocator,
+        db: Db,
+        owner: []const u8,
+        op_id: []const u8,
+    ) Allocator.Error!?handlers.Result {
+        if (owner.len == 0) return null;
+        var id_buf: [19]u8 = undefined;
+        const expected_run_id = run_module.request_run_id(&id_buf, owner, op_id);
+        const existing = workers_db.run_get(db, scratch, expected_run_id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        const row = existing orelse return null;
+        if (!row.state.terminal()) return null;
+        return .{ .record = try handlers.worker_end(scratch, self.io, row) };
+    }
+
+    fn resolve_msg(
+        self: *Driver,
+        scratch: Allocator,
+        db: Db,
+        project_index: u32,
+        owner: []const u8,
+        run_id: []const u8,
+        op_id: []const u8,
+        op_args: []const u8,
+        now_ms: i64,
+    ) Allocator.Error!?handlers.Result {
+        const args = switch (try engine.parse_op_args(self.gpa, scratch, .msg, op_args)) {
+            .args => |parsed| parsed.msg,
+            .refused => |why| return .{ .msg = .{
+                .outcome = .refused,
+                .tail = try why.text(scratch, .msg),
+            } },
+        };
+        const DefaultTarget = enum { parent };
+        const recipient = if (args.to.len == 0 or
+            std.meta.stringToEnum(DefaultTarget, args.to) != null)
+            owner
+        else
+            args.to;
+        if (recipient.len == 0) return null;
+
+        const sent = workers_db.mail_send_once(db, .{
+            .event_kind = .message,
+            .sender = run_id,
+            .recipient = recipient,
+            .text = args.text,
+        }, op_id, now_ms) catch |err| {
+            std.log.warn("net_driver: mail_send_once for {s} failed: {t}", .{ op_id, err });
+            return null;
+        };
+        if (self.ring) |sink| sink.ring(project_index, recipient);
+        return .{ .msg = .{
+            .outcome = .ok,
+            .id = sent.id,
+            .state = .queued,
+        } };
+    }
+
+    fn notify_finished(
+        self: *Driver,
+        db: Db,
+        project_index: u32,
+        owner: []const u8,
+        run_id: []const u8,
+        net_name: []const u8,
+        state: net_store.RunState,
+        failure: []const u8,
+        now_ms: i64,
+    ) void {
+        var key_buf: [NOTICE_KEY_MAX]u8 = undefined;
+        const key = std.mem.print(&key_buf, "net_end:{s}", .{run_id}) catch return;
+        var text_buf: [NOTICE_TEXT_MAX]u8 = undefined;
+        const body = if (failure.len > 0)
+            std.mem.print(
+                &text_buf,
+                "net {s} ({s}) {s}: {s}",
+                .{ net_name, run_id, @tagName(state), failure },
+            ) catch "net finished"
+        else
+            std.mem.print(
+                &text_buf,
+                "net {s} ({s}) {s}",
+                .{ net_name, run_id, @tagName(state) },
+            ) catch "net finished";
+        _ = workers_db.mail_send_once(db, .{
+            .event_kind = .notice,
+            .sender = "ymir",
+            .recipient = owner,
+            .text = body,
+        }, key, now_ms) catch |err| {
+            std.log.warn("net_driver: finish notice for {s} failed: {t}", .{ run_id, err });
+            return;
+        };
+        if (self.ring) |sink| sink.ring(project_index, owner);
+    }
+};
+
+// ---- Host integration
+
+pub fn init_host(h: *Host) Driver {
+    return Driver.init(
+        h.gpa,
+        h.io,
+        h.loop,
+        h.config.clock,
+        host.token(.net_timer, 0, 0, 0),
+        .{ .context = h, .ring_fn = host_ring },
+    );
+}
+
+pub fn on_project_open(h: *Host, project_index: u32) void {
+    _ = project_index;
+    drive_host(h, false);
+}
+
+pub fn on_worker_terminal(h: *Host, project_index: u32) void {
+    _ = project_index;
+    drive_host(h, false);
+}
+
+pub fn on_poke(h: *Host) void {
+    drive_host(h, false);
+}
+
+pub fn on_timer(h: *Host) void {
+    drive_host(h, true);
+}
+
+fn drive_host(h: *Host, from_timer: bool) void {
+    const driver = if (h.net_driver) |*d| d else return;
+    if (h.stopping or driver.stopped) return;
+    var projects_buf: [host.PROJECTS_MAX]ProjectDb = undefined;
+    const projects = collect_open_projects(h, &projects_buf);
+    if (from_timer) {
+        _ = driver.on_timer_projects(projects);
+    } else {
+        _ = driver.drive_and_rearm(projects);
+    }
+}
+
+fn collect_open_projects(h: *Host, out: *[host.PROJECTS_MAX]ProjectDb) []const ProjectDb {
+    var count: usize = 0;
+    for (h.workers) |*project| {
+        if (!project.open) continue;
+        if (count >= out.len) break;
+        out[count] = .{ .index = project.index, .db = project.db };
+        count += 1;
+    }
+    return out[0..count];
+}
+
+fn host_ring(context: *anyopaque, project_index: u32, who: []const u8) void {
+    const h: *Host = @ptrCast(@alignCast(context));
+    if (project_index >= h.workers.len) return;
+    const project = &h.workers[project_index];
+    if (!project.open) return;
+    const bell = if (h.bell) |*b| b else return;
+    var ports_buffer: [BELL_PORTS_MAX]u16 = undefined;
+    const ports = workers_db.bell_ports(project.db, who, &ports_buffer) catch return;
+    for (ports) |port| {
+        if (port != bell.port()) bell.ring(h.io, port);
+    }
+}
+
+fn contains_u32(slice: []const u32, wanted: u32) bool {
+    for (slice) |item| {
+        if (item == wanted) return true;
+    }
+    return false;
+}
+
+fn is_contention_error(err: engine.Error) bool {
+    return switch (err) {
+        error.Busy, error.Sqlite => true,
+        else => false,
+    };
+}

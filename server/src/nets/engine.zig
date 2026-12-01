@@ -1389,7 +1389,7 @@ pub fn tick(run: *Run, gpa: Allocator, db: Db, now_ms: i64) Error!u32 {
 pub fn next_deadline(run: *const Run) ?i64 {
     var earliest: ?i64 = null;
     for (run.ops.items) |op| {
-        if (run.handler_of(op) != .timer) continue;
+        if (run.handler_of(op) != .timer or op.res.len > 0) continue;
         if (earliest == null or op.deadline_ms < earliest.?) earliest = op.deadline_ms;
     }
     return earliest;

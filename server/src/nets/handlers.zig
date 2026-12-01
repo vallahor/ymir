@@ -597,9 +597,10 @@ pub fn worker_start(
 
 /// The record of a worker run that ended: its report, its time and the git facts of its
 /// checkout.
-pub fn worker_end(arena: Allocator, io: Io, run: run_module.Run) Allocator.Error!Record {
+/// Maps a terminal worker run row to the net `WorkerStatus` enum.
+pub fn worker_status_of_run(run: run_module.Run) WorkerStatus {
     assert(run.state.terminal());
-    const status: WorkerStatus = switch (run.report) {
+    return switch (run.report) {
         .pass => .pass,
         .issues => .issues,
         .blocked => .blocked,
@@ -609,6 +610,11 @@ pub fn worker_end(arena: Allocator, io: Io, run: run_module.Run) Allocator.Error
             .queued, .running, .sleeping => unreachable,
         },
     };
+}
+
+pub fn worker_end(arena: Allocator, io: Io, run: run_module.Run) Allocator.Error!Record {
+    assert(run.state.terminal());
+    const status: WorkerStatus = worker_status_of_run(run);
     var record: Record = .{
         .outcome = switch (status) {
             .pass => .ok,
