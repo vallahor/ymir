@@ -149,6 +149,7 @@ pub const Method = enum {
     @"x-ymir/net/get",
     @"x-ymir/net/edit",
     @"x-ymir/net/control",
+    @"x-ymir/host/summary",
     @"x-ymir/workers/cleanup",
     @"x-ymir/worktree/create",
 };
@@ -920,24 +921,120 @@ pub const SettingsWriteResult = struct {
     seq: i64,
 };
 
+pub const VcsFileStatus = enum(u8) { added, modified, deleted, renamed };
+
+pub const VcsDiffFile = struct {
+    path: []const u8,
+    old_path: ?[]const u8 = null,
+    status: VcsFileStatus = .modified,
+    is_test: bool = false,
+    added: i64 = 0,
+    deleted: i64 = 0,
+};
+
 pub const VcsDiffParams = struct {
     session: []const u8,
     path: ?[]const u8 = null,
     against: ?[]const u8 = null,
+    /// Optional worker run id: diff that worker's worktree against its base (or `against`).
+    worker: ?[]const u8 = null,
 };
 
-pub const VcsDiffResult = struct { diff: []const u8 };
+pub const VcsDiffResult = struct {
+    diff: []const u8,
+    files: []const VcsDiffFile = &.{},
+    truncated: bool = false,
+    worktree: ?[]const u8 = null,
+    base: ?[]const u8 = null,
+    shared: bool = false,
+    removed: bool = false,
+};
+
+/// 1-based inclusive line range for bounded text excerpts (`fs/read`).
+pub const LineRange = struct {
+    start: i64,
+    end: i64,
+    /// Optional byte cap per line (0: no per-line cap).
+    max_line_bytes: i64 = 0,
+};
 
 pub const FsReadParams = struct {
     session: []const u8,
     path: []const u8,
     range: ?struct { offset: i64, length: i64 } = null,
+    line_range: ?LineRange = null,
 };
 
 pub const FsReadResult = struct {
     text: ?[]const u8 = null,
     base64: ?[]const u8 = null,
     size: i64,
+    first_line: ?i64 = null,
+    last_line: ?i64 = null,
+    total_lines: ?i64 = null,
+    truncated: bool = false,
+};
+
+pub const XHostSummaryParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XCacheKind = enum(u8) { trash, worktree, cache };
+
+pub const XCacheSummary = struct {
+    path: []const u8,
+    kind: XCacheKind,
+    bytes: i64,
+};
+
+pub const XDirtyWorktree = struct {
+    run_id: []const u8,
+    path: []const u8,
+    branch: []const u8 = "",
+    why: []const u8 = "",
+    needs_you: bool = false,
+};
+
+pub const XHostSummaryResult = struct {
+    active_workers: []const WorkerInfo = &.{},
+    cleanup_workers: []const WorkerInfo = &.{},
+    dirty_worktrees: []const XDirtyWorktree = &.{},
+    caches: []const XCacheSummary = &.{},
+    reclaimable_bytes: i64 = 0,
+};
+
+pub const XWorkerCleanupAction = enum(u8) { plan, keep, retry, discard };
+
+pub const XWorkerCleanupParams = struct {
+    action: XWorkerCleanupAction,
+    runs: []const []const u8 = &.{},
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorkerCleanupPlanItem = struct {
+    run_id: []const u8,
+    path: []const u8,
+    branch: []const u8 = "",
+};
+
+pub const XWorkerCleanupResult = struct {
+    ended: []const []const u8 = &.{},
+    failed: []const u8 = "",
+    plan: []const XWorkerCleanupPlanItem = &.{},
+};
+
+pub const XWorktreeCreateParams = struct {
+    branch: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeCreateResult = struct {
+    path: []const u8,
+    branch: []const u8,
+    created_branch: bool = false,
 };
 
 pub const PluginCommandParams = struct {
@@ -1186,6 +1283,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/net/get" => NetGetParams,
         .@"x-ymir/net/edit" => NetEditParams,
         .@"x-ymir/net/control" => NetControlParams,
+        .@"x-ymir/host/summary" => XHostSummaryParams,
         .@"x-ymir/workers/cleanup" => XWorkerCleanupParams,
         .@"x-ymir/worktree/create" => XWorktreeCreateParams,
     };
@@ -1238,6 +1336,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/net/get" => NetGetResult,
         .@"x-ymir/net/edit" => NetEditResult,
         .@"x-ymir/net/control" => NetControlResult,
+        .@"x-ymir/host/summary" => XHostSummaryResult,
         .@"x-ymir/workers/cleanup" => XWorkerCleanupResult,
         .@"x-ymir/worktree/create" => XWorktreeCreateResult,
     };
@@ -1455,6 +1554,16 @@ pub const ToolCallData = struct {
     result: Value = .null,
     /// The code spans of `args.code`, `output`, `result.patch` and each retained record.
     @"x-ymir/highlight": Value = .null,
+    /// Wall-clock milliseconds when the call started (0: unknown).
+    started_ms: i64 = 0,
+    /// Wall-clock milliseconds when the call ended (0: running or unknown).
+    ended_ms: i64 = 0,
+    /// Elapsed milliseconds (`ended_ms - started_ms`); null while running or unknown.
+    duration_ms: ?i64 = null,
+    /// Action verb for Ymir's own tools ("Asked", "Waited for", ...); empty: derive from `tool`.
+    tool_verb: []const u8 = "",
+    /// Executed Lua form of a native codemode call; null when absent.
+    executed: ?[]const u8 = null,
 };
 
 /// The role of a code span of `x-ymir/highlight`: the server sends its index. The names are
@@ -1506,8 +1615,28 @@ pub const MailData = struct {
     text: []const u8 = "",
 };
 
+/// How a compaction reduced context (`CompactionData.x-ymir/reduction_kind`).
+pub const ReductionKind = enum(u8) {
+    unknown,
+    history_summary,
+    tool_results,
+
+    pub fn parse(text: []const u8) ReductionKind {
+        return std.meta.stringToEnum(ReductionKind, text) orelse .unknown;
+    }
+};
+
 pub const CompactionData = struct {
     summary: []const u8 = "",
+    /// -1: not measured.
+    tokens_before: i64 = -1,
+    /// -1: not measured.
+    tokens_after: i64 = -1,
+    @"x-ymir/reason": []const u8 = "",
+    @"x-ymir/reduction_kind": []const u8 = "",
+    @"x-ymir/error": []const u8 = "",
+    @"x-ymir/aborted": bool = false,
+    @"x-ymir/quiet": bool = false,
 };
 
 pub const ReferenceData = struct {

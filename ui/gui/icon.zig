@@ -87,9 +87,11 @@ pub fn codepoint(icon: Icon) u21 {
         .bot => 0xe1bb,
         .bug => 0xe20c,
         .flask_conical => 0xe0d5,
+        .flask_conical_off => 0xe396,
         .hammer => 0xe0ec,
         .git_branch => 0xe0e2,
         .container => 0xe4d5,
         .download => 0xe0b2,
+        .image => 0xe0f6,
     };
 }

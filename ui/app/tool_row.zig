@@ -280,6 +280,18 @@ pub fn tool_verb(
     state: State,
     buffer: *[LABEL_BYTES_MAX]u8,
 ) []const u8 {
+    return tool_verb_with_server(name, command, state, "", buffer);
+}
+
+/// The row's verb, honoring a server-supplied `tool_verb` for Ymir's own tools while keeping
+/// failed-file and live tense overrides. reference: src/gui/app_tools.odin:359-409 (tool_verb)
+pub fn tool_verb_with_server(
+    name: []const u8,
+    command: []const u8,
+    state: State,
+    server_verb: []const u8,
+    buffer: *[LABEL_BYTES_MAX]u8,
+) []const u8 {
     const shown = tool_as(name, command);
     if (state == .failed) {
         const Changed = enum { edit, write, read };
@@ -290,10 +302,136 @@ pub fn tool_verb(
         };
     }
     const live = state == .running or state == .pending;
+    if (server_verb.len > 0) {
+        if (live) {
+            const YmirTool = enum { ymir_wait, wait, ymir_msg, msg, check };
+            if (std.meta.stringToEnum(YmirTool, name)) |yt| switch (yt) {
+                .ymir_wait, .wait => return "Waiting for",
+                .ymir_msg, .msg => if (std.mem.eql(u8, server_verb, "Asked")) return "Asking",
+                .check => return "Checking",
+            };
+        }
+        return server_verb;
+    }
     if (live) {
         if (LIVE_VERBS.get(shown)) |verb| return verb;
     }
     return tool_label(shown, buffer);
+}
+
+/// Whether `name` is a delegate wait or cancel call whose title is a bare run id.
+/// reference: src/gui/app_tools.odin:412-414 (is_delegate_ref)
+pub fn is_delegate_ref(name: []const u8) bool {
+    const RefTool = enum { acp_delegate_wait, acp_delegate_cancel };
+    return std.meta.stringToEnum(RefTool, name) != null;
+}
+
+/// Formats a worker label as `"agent: task"` when `agent` is nonempty, else `task`.
+/// reference: src/gui/app_tools.odin:417-419 (worker_name)
+pub fn worker_name(agent: []const u8, task: []const u8, buffer: []u8) []const u8 {
+    if (agent.len == 0) {
+        const len = @min(task.len, buffer.len);
+        @memcpy(buffer[0..len], task[0..len]);
+        return buffer[0..len];
+    }
+    var writer: std.Io.Writer = .fixed(buffer);
+    writer.print("{s}: {s}", .{ agent, task }) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    return writer.buffered();
+}
+
+/// Extracts the leading worker name from a worker tool row title (`"lexer · ..."`).
+/// Empty when the row has no run id or is an `acp_delegate*` row whose whole line opens it.
+/// reference: src/gui/app_tools.odin:445-451 (tool_worker_link)
+pub fn worker_link_name(tool_name: []const u8, run_id: []const u8, title: []const u8) []const u8 {
+    if (run_id.len == 0 or std.mem.startsWith(u8, tool_name, "acp_delegate")) return "";
+    const sep = std.mem.find(u8, title, " · ") orelse title.len;
+    return title[0..sep];
+}
+
+/// Formats elapsed seconds as `"M:SS"` or `"H:MM:SS"`.
+pub const CLOCK_BYTES_MAX = 24;
+
+pub fn format_clock(buffer: *[CLOCK_BYTES_MAX]u8, total_s: i64) []const u8 {
+    const clamped: u64 = @intCast(@max(total_s, 0));
+    const hours = clamped / 3600;
+    const minutes = (clamped % 3600) / 60;
+    const seconds = clamped % 60;
+    if (hours > 0) {
+        return std.mem.print(buffer, "{d}:{d:0>2}:{d:0>2}", .{ hours, minutes, seconds }) catch
+            unreachable;
+    }
+    return std.mem.print(buffer, "{d}:{d:0>2}", .{ minutes, seconds }) catch unreachable;
+}
+
+pub const ClockResult = struct {
+    text: []const u8 = "",
+    /// While running, milliseconds until the next whole-second tick.
+    next_tick_ms: ?u64 = null,
+};
+
+/// A tool's running time (`"0:12"`) while running, or elapsed time once ended; empty when unknown.
+/// reference: src/gui/app_tools.odin:603-613 (tool_clock)
+pub fn tool_clock(
+    state: State,
+    started_ms: i64,
+    ended_ms: i64,
+    duration_ms: ?i64,
+    ts_ms: i64,
+    now_ms: i64,
+    buffer: *[CLOCK_BYTES_MAX]u8,
+) ClockResult {
+    if (state == .running) {
+        const start = if (started_ms != 0) started_ms else ts_ms;
+        if (start == 0) return .{};
+        const ms = @max(now_ms - start, 0);
+        const rem: u64 = @intCast(@mod(ms, 1000));
+        return .{
+            .text = format_clock(buffer, @divTrunc(ms, 1000)),
+            .next_tick_ms = 1000 - rem,
+        };
+    }
+    if (duration_ms) |dur| {
+        if (dur >= 0) return .{ .text = format_clock(buffer, @divTrunc(dur, 1000)) };
+    }
+    if (started_ms != 0 and ended_ms >= started_ms) {
+        return .{ .text = format_clock(buffer, @divTrunc(ended_ms - started_ms, 1000)) };
+    }
+    return .{};
+}
+
+/// A running tool with no new output this long shows a silence warning.
+/// reference: src/gui/app_tools.odin:615 (SILENT_MS)
+pub const SILENT_MS: i64 = 120_000;
+
+/// Nothing new heard since the tool started (its silence is its whole run).
+/// reference: src/gui/app_tools.odin:631-633 (quiet_since_start)
+pub fn quiet_since_start(started_ms: i64, heard_ms: i64) bool {
+    return started_ms != 0 and heard_ms >= started_ms and (heard_ms - started_ms) < 1000;
+}
+
+/// `"No output for 3:12"` (or `"No output"` when `beside` is true) for a running tool that has
+/// been quiet for at least `SILENT_MS`, else `""`. Tools that wait by design are skipped.
+/// reference: src/gui/app_tools.odin:621-628 (tool_silent)
+pub fn tool_silent(
+    name: []const u8,
+    state: State,
+    heard_ms: i64,
+    now_ms: i64,
+    beside: bool,
+    buffer: *[64]u8,
+) []const u8 {
+    if (state != .running or heard_ms == 0) return "";
+    if (std.mem.startsWith(u8, name, "acp_delegate") or
+        std.mem.startsWith(u8, name, "subagent") or
+        std.mem.eql(u8, name, "ask_user")) return "";
+    const ms = now_ms - heard_ms;
+    if (ms < SILENT_MS) return "";
+    if (beside) return "No output";
+    var clock_buf: [CLOCK_BYTES_MAX]u8 = undefined;
+    const elapsed = format_clock(&clock_buf, @divTrunc(ms, 1000));
+    return std.mem.print(buffer, "No output for {s}", .{elapsed}) catch unreachable;
 }
 
 /// A bash result's exit status: the text the agent's bash tool ends a failed command with.
@@ -327,3 +465,460 @@ pub fn last_line(output: []const u8) []const u8 {
     if (std.mem.findScalarLast(u8, text, '\n')) |k| text = text[k + 1 ..];
     return std.mem.trim(u8, text, " \t\r");
 }
+
+/// Strips ANSI escapes and `\r` overwrites from one line into `buffer`.
+/// reference: src/gui/app_tools.odin:636-642 (tool_last_line)
+pub fn strip_ansi_line(raw: []const u8, buffer: []u8) []const u8 {
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) {
+        const c = raw[i];
+        if (c == 0x1b and i + 1 < raw.len and raw[i + 1] == '[') {
+            var j = i + 2;
+            while (j < raw.len and (raw[j] < 0x40 or raw[j] > 0x7e)) : (j += 1) {}
+            i = if (j < raw.len) j + 1 else raw.len;
+        } else if (c == 0x1b and i + 1 < raw.len and raw[i + 1] == ']') {
+            var j = i + 2;
+            while (j < raw.len and raw[j] != 0x07 and
+                !(raw[j] == 0x1b and j + 1 < raw.len and raw[j + 1] == '\\')) : (j += 1)
+            {}
+            i = if (j < raw.len and raw[j] == 0x07) j + 1 else @min(j + 2, raw.len);
+        } else if (c == 0x1b) {
+            const charset = i + 1 < raw.len and std.mem.findScalar(u8, "()*+", raw[i + 1]) != null;
+            i += if (charset) 3 else 2;
+        } else if (c == '\r') {
+            if (i + 1 < raw.len and raw[i + 1] != '\n') out_len = 0;
+            i += 1;
+        } else {
+            if (out_len < buffer.len) {
+                buffer[out_len] = c;
+                out_len += 1;
+            }
+            i += 1;
+        }
+    }
+    return std.mem.trim(u8, buffer[0..out_len], " \t\r");
+}
+
+/// ANSI terminal color span in a parsed tool output.
+/// reference: src/term/term.odin:9-17 (Color, Span)
+pub const AnsiSpan = struct {
+    start: u32 = 0,
+    end: u32 = 0,
+    fg: ymui.command.Rgba = .{},
+    bold: bool = false,
+    dim: bool = false,
+};
+
+/// Standard 16 terminal colors (GitHub dark dimmed): 0-7 normal, 8-15 bright.
+/// reference: src/term/term.odin:20-25 (PALETTE)
+pub const ANSI_PALETTE: [16]ymui.command.Rgba = .{
+    .{ .r = 84, .g = 93, .b = 104, .a = 255 },
+    .{ .r = 240, .g = 112, .b = 104, .a = 255 },
+    .{ .r = 87, .g = 171, .b = 90, .a = 255 },
+    .{ .r = 198, .g = 144, .b = 38, .a = 255 },
+    .{ .r = 83, .g = 155, .b = 245, .a = 255 },
+    .{ .r = 182, .g = 128, .b = 240, .a = 255 },
+    .{ .r = 57, .g = 197, .b = 207, .a = 255 },
+    .{ .r = 144, .g = 157, .b = 171, .a = 255 },
+    .{ .r = 99, .g = 110, .b = 123, .a = 255 },
+    .{ .r = 255, .g = 147, .b = 138, .a = 255 },
+    .{ .r = 107, .g = 201, .b = 110, .a = 255 },
+    .{ .r = 218, .g = 170, .b = 63, .a = 255 },
+    .{ .r = 108, .g = 182, .b = 255, .a = 255 },
+    .{ .r = 220, .g = 189, .b = 251, .a = 255 },
+    .{ .r = 86, .g = 212, .b = 221, .a = 255 },
+    .{ .r = 205, .g = 217, .b = 229, .a = 255 },
+};
+
+fn color_256(n: i32) ymui.command.Rgba {
+    if (n < 0 or n > 255) return .{};
+    if (n < 16) return ANSI_PALETTE[@intCast(n)];
+    if (n < 232) {
+        const c: usize = @intCast(n - 16);
+        const lv = [6]u8{ 0, 95, 135, 175, 215, 255 };
+        return .{ .r = lv[c / 36], .g = lv[(c / 6) % 6], .b = lv[c % 6], .a = 255 };
+    }
+    const g: u8 = @intCast(8 + (n - 232) * 10);
+    return .{ .r = g, .g = g, .b = g, .a = 255 };
+}
+
+fn apply_sgr(cur: *AnsiSpan, params: []const u8) void {
+    if (params.len == 0) {
+        cur.fg = .{};
+        cur.bold = false;
+        cur.dim = false;
+        return;
+    }
+    var nums: [16]i32 = undefined;
+    var n: usize = 0;
+    var v: i32 = 0;
+    var has = false;
+    for (0..params.len + 1) |k| {
+        if (k == params.len or params[k] == ';' or params[k] == ':') {
+            if (n < nums.len) {
+                nums[n] = if (has) v else 0;
+                n += 1;
+            }
+            v = 0;
+            has = false;
+        } else if (params[k] >= '0' and params[k] <= '9') {
+            v = @min(v * 10 + (params[k] - '0'), 9999);
+            has = true;
+        }
+    }
+    var k: usize = 0;
+    while (k < n) : (k += 1) {
+        const p = nums[k];
+        if (p == 0) {
+            cur.fg = .{};
+            cur.bold = false;
+            cur.dim = false;
+        } else if (p == 1) {
+            cur.bold = true;
+        } else if (p == 2) {
+            cur.dim = true;
+        } else if (p == 22) {
+            cur.bold = false;
+            cur.dim = false;
+        } else if (p >= 30 and p <= 37) {
+            cur.fg = ANSI_PALETTE[@intCast(p - 30)];
+        } else if (p >= 90 and p <= 97) {
+            cur.fg = ANSI_PALETTE[@intCast(p - 90 + 8)];
+        } else if (p == 39) {
+            cur.fg = .{};
+        } else if (p == 38 or p == 48) {
+            var fg: ymui.command.Rgba = .{};
+            if (k + 2 < n and nums[k + 1] == 5) {
+                fg = color_256(nums[k + 2]);
+                k += 2;
+            } else if (k + 4 < n and nums[k + 1] == 2) {
+                fg = .{
+                    .r = @intCast(std.math.clamp(nums[k + 2], 0, 255)),
+                    .g = @intCast(std.math.clamp(nums[k + 3], 0, 255)),
+                    .b = @intCast(std.math.clamp(nums[k + 4], 0, 255)),
+                    .a = 255,
+                };
+                k += 4;
+            } else {
+                k = n;
+            }
+            if (p == 38) cur.fg = fg;
+        }
+    }
+}
+
+fn finish_ansi_span(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(AnsiSpan),
+    cur: *AnsiSpan,
+    at: u32,
+) std.mem.Allocator.Error!void {
+    if (at > cur.start and (cur.fg.a > 0 or cur.bold or cur.dim)) {
+        var span = cur.*;
+        span.end = at;
+        try out.append(gpa, span);
+    }
+    cur.start = at;
+}
+
+/// Prepared plain text, ANSI color spans, and bash exit code of a tool output.
+/// reference: src/gui/app_tools.odin:118-136 (tool_plain)
+pub const PlainOutput = struct {
+    plain: []u8 = &.{},
+    spans: []AnsiSpan = &.{},
+    exit: ?u32 = null,
+    /// When true, `plain` is byte-identical to `raw[0..plain_len]` (no escapes/CR/tab rewrite).
+    raw_prefix: bool = false,
+    plain_len: usize = 0,
+
+    pub fn deinit(self: *PlainOutput, gpa: std.mem.Allocator) void {
+        if (self.plain.len > 0) gpa.free(self.plain);
+        if (self.spans.len > 0) gpa.free(self.spans);
+        self.* = .{};
+    }
+};
+
+/// Parses a tool's raw output into plain text (bash exit line stripped, ANSI escapes removed,
+/// `\r` overwrites applied, tabs expanded to 4 spaces with shifted span offsets, trailing `\n`
+/// trimmed) plus its ANSI color spans.
+/// reference: src/gui/app_tools.odin:118-136 (tool_plain), src/term/term.odin:29-82 (parse)
+pub fn parse_ansi_plain(
+    gpa: std.mem.Allocator,
+    tool_name: []const u8,
+    raw: []const u8,
+) std.mem.Allocator.Error!PlainOutput {
+    return parse_ansi_plain_opts(gpa, tool_name, raw, true);
+}
+
+pub fn parse_ansi_plain_opts(
+    gpa: std.mem.Allocator,
+    tool_name: []const u8,
+    raw: []const u8,
+    expand_tabs: bool,
+) std.mem.Allocator.Error!PlainOutput {
+    var body = raw;
+    var code: ?u32 = null;
+    if (std.mem.eql(u8, tool_name, "bash")) {
+        const parsed = exit_code(body);
+        body = parsed.body;
+        code = parsed.code;
+    }
+
+    const has_ansi_or_cr = std.mem.findScalar(u8, body, 0x1b) != null or
+        std.mem.findScalar(u8, body, '\r') != null;
+    const has_tabs = expand_tabs and std.mem.findScalar(u8, body, '\t') != null;
+    if (!has_ansi_or_cr and !has_tabs) {
+        const trimmed = std.mem.trimEnd(u8, body, "\n");
+        const owned: []u8 = if (trimmed.len > 0) try gpa.dupe(u8, trimmed) else &.{};
+        return .{
+            .plain = owned,
+            .spans = &.{},
+            .exit = code,
+            .raw_prefix = true,
+            .plain_len = trimmed.len,
+        };
+    }
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    var spans: std.ArrayList(AnsiSpan) = .empty;
+    errdefer spans.deinit(gpa);
+
+    if (has_ansi_or_cr) {
+        var cur: AnsiSpan = .{};
+        var line_start: usize = 0;
+        var i: usize = 0;
+        while (i < body.len) {
+            const c = body[i];
+            if (c == 0x1b and i + 1 < body.len and body[i + 1] == '[') {
+                var j = i + 2;
+                while (j < body.len and (body[j] < 0x40 or body[j] > 0x7e)) : (j += 1) {}
+                if (j >= body.len) {
+                    i = body.len;
+                    continue;
+                }
+                if (body[j] == 'm') {
+                    try finish_ansi_span(gpa, &spans, &cur, @intCast(buf.items.len));
+                    apply_sgr(&cur, body[i + 2 .. j]);
+                    cur.start = @intCast(buf.items.len);
+                }
+                i = j + 1;
+            } else if (c == 0x1b and i + 1 < body.len and body[i + 1] == ']') {
+                var j = i + 2;
+                while (j < body.len and body[j] != 0x07 and
+                    !(body[j] == 0x1b and j + 1 < body.len and body[j + 1] == '\\')) : (j += 1)
+                {}
+                i = if (j < body.len and body[j] == 0x07) j + 1 else @min(j + 2, body.len);
+            } else if (c == 0x1b) {
+                const charset = i + 1 < body.len and
+                    std.mem.findScalar(u8, "()*+", body[i + 1]) != null;
+                i += if (charset) 3 else 2;
+            } else if (c == '\r') {
+                if (i + 1 < body.len and body[i + 1] == '\n') {
+                    i += 1;
+                    continue;
+                }
+                if (i + 1 < body.len) {
+                    try finish_ansi_span(gpa, &spans, &cur, @intCast(buf.items.len));
+                    while (spans.items.len > 0 and
+                        spans.items[spans.items.len - 1].start >= line_start)
+                    {
+                        _ = spans.pop();
+                    }
+                    if (spans.items.len > 0 and spans.items[spans.items.len - 1].end > line_start) {
+                        spans.items[spans.items.len - 1].end = @intCast(line_start);
+                    }
+                    buf.shrinkRetainingCapacity(line_start);
+                    cur.start = @intCast(line_start);
+                }
+                i += 1;
+            } else if (c == '\n') {
+                try buf.append(gpa, '\n');
+                line_start = buf.items.len;
+                i += 1;
+            } else {
+                try buf.append(gpa, c);
+                i += 1;
+            }
+        }
+        try finish_ansi_span(gpa, &spans, &cur, @intCast(buf.items.len));
+    } else {
+        try buf.appendSlice(gpa, body);
+    }
+
+    // Expand tabs to 4 spaces and shift ANSI span offsets accordingly.
+    if (expand_tabs and std.mem.findScalar(u8, buf.items, '\t') != null) {
+        var expanded: std.ArrayList(u8) = .empty;
+        errdefer expanded.deinit(gpa);
+        const shift = try gpa.alloc(u32, buf.items.len + 1);
+        defer gpa.free(shift);
+        for (buf.items, 0..) |ch, k| {
+            shift[k] = @intCast(expanded.items.len);
+            if (ch == '\t') {
+                try expanded.appendSlice(gpa, "    ");
+            } else {
+                try expanded.append(gpa, ch);
+            }
+        }
+        shift[buf.items.len] = @intCast(expanded.items.len);
+        for (spans.items) |*sp| {
+            sp.start = shift[sp.start];
+            sp.end = shift[sp.end];
+        }
+        buf.deinit(gpa);
+        buf = expanded;
+    }
+
+    while (buf.items.len > 0 and buf.items[buf.items.len - 1] == '\n') {
+        buf.items.len -= 1;
+    }
+    const final_len: u32 = @intCast(buf.items.len);
+    for (spans.items) |*sp| {
+        if (sp.start > final_len) sp.start = final_len;
+        if (sp.end > final_len) sp.end = final_len;
+    }
+
+    const plain_slice: []u8 = if (buf.items.len > 0) try buf.toOwnedSlice(gpa) else blk: {
+        buf.deinit(gpa);
+        break :blk &.{};
+    };
+    errdefer if (plain_slice.len > 0) gpa.free(plain_slice);
+    const spans_slice: []AnsiSpan = if (spans.items.len > 0) try spans.toOwnedSlice(gpa) else blk: {
+        spans.deinit(gpa);
+        break :blk &.{};
+    };
+    return .{
+        .plain = plain_slice,
+        .spans = spans_slice,
+        .exit = code,
+        .raw_prefix = false,
+        .plain_len = plain_slice.len,
+    };
+}
+
+/// Bounded per-row cache of parsed tool outputs (plain text + ANSI spans + bash exit code).
+/// reference: src/gui/app_tools.odin:25-114 (TOOL_OUT_CACHE_MAX, Tool_Out, Tool_Outs)
+pub const TOOL_OUT_CACHE_MAX = 64;
+
+pub const ToolOut = struct {
+    raw_len: usize = 0,
+    raw_hash: u64 = 0,
+    expand_tabs: bool = true,
+    output: PlainOutput = .{},
+
+    pub fn deinit(self: *ToolOut, gpa: std.mem.Allocator) void {
+        self.output.deinit(gpa);
+        self.* = .{};
+    }
+};
+
+pub const ToolOuts = struct {
+    entries: std.AutoHashMapUnmanaged(u32, ToolOut) = .empty,
+
+    pub fn find(self: *const ToolOuts, row: u32) ?*const ToolOut {
+        return self.entries.getPtr(row);
+    }
+
+    pub fn clear(self: *ToolOuts, gpa: std.mem.Allocator) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| entry.deinit(gpa);
+        self.entries.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *ToolOuts, gpa: std.mem.Allocator) void {
+        self.clear(gpa);
+        self.entries.deinit(gpa);
+    }
+
+    pub fn get_or_prepare(
+        self: *ToolOuts,
+        gpa: std.mem.Allocator,
+        row: u32,
+        tool_name: []const u8,
+        raw: []const u8,
+        expand_tabs: bool,
+    ) std.mem.Allocator.Error!*const ToolOut {
+        const h = std.hash.Wyhash.hash(0, raw);
+        if (self.entries.getPtr(row)) |existing| {
+            if (existing.raw_len == raw.len and existing.raw_hash == h and
+                existing.expand_tabs == expand_tabs)
+            {
+                return existing;
+            }
+            existing.deinit(gpa);
+            existing.* = .{
+                .raw_len = raw.len,
+                .raw_hash = h,
+                .expand_tabs = expand_tabs,
+                .output = try parse_ansi_plain_opts(gpa, tool_name, raw, expand_tabs),
+            };
+            return existing;
+        }
+        if (self.entries.count() >= TOOL_OUT_CACHE_MAX) self.clear(gpa);
+        const prepared: ToolOut = .{
+            .raw_len = raw.len,
+            .raw_hash = h,
+            .expand_tabs = expand_tabs,
+            .output = try parse_ansi_plain_opts(gpa, tool_name, raw, expand_tabs),
+        };
+        try self.entries.put(gpa, row, prepared);
+        return self.entries.getPtr(row).?;
+    }
+};
+
+/// Bounded Lua script display cache: hashes source with exact-source collision guard and
+/// enforces both entry count and source byte caps.
+/// reference: src/gui/app_tools.odin:678-697 (LUA_INPUT_CACHE_MAX, tool_lua_display)
+pub const LUA_INPUT_CACHE_MAX = 64;
+pub const LUA_DISPLAY_MAX_BYTES = 64 * 1024;
+
+pub const LuaDisplayEntry = struct {
+    source: []u8 = &.{},
+    summary: []u8 = &.{},
+
+    pub fn deinit(self: *LuaDisplayEntry, gpa: std.mem.Allocator) void {
+        if (self.source.len > 0) gpa.free(self.source);
+        if (self.summary.len > 0) gpa.free(self.summary);
+        self.* = .{};
+    }
+};
+
+pub const LuaDisplayCache = struct {
+    entries: std.AutoHashMapUnmanaged(u64, LuaDisplayEntry) = .empty,
+
+    pub fn clear(self: *LuaDisplayCache, gpa: std.mem.Allocator) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| entry.deinit(gpa);
+        self.entries.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *LuaDisplayCache, gpa: std.mem.Allocator) void {
+        self.clear(gpa);
+        self.entries.deinit(gpa);
+    }
+
+    /// Returns the cached display summary for `source`, or `null` if over the byte cap or on
+    /// hash collision with a different source.
+    pub fn lookup_or_put(
+        self: *LuaDisplayCache,
+        gpa: std.mem.Allocator,
+        source: []const u8,
+        summary: []const u8,
+    ) std.mem.Allocator.Error!?[]const u8 {
+        if (source.len == 0 or source.len > LUA_DISPLAY_MAX_BYTES) return null;
+        const key = std.hash.Wyhash.hash(0x1a0, source);
+        if (self.entries.getPtr(key)) |existing| {
+            if (!std.mem.eql(u8, existing.source, source)) return null;
+            return existing.summary;
+        }
+        if (self.entries.count() >= LUA_INPUT_CACHE_MAX) self.clear(gpa);
+        const owned_src = try gpa.dupe(u8, source);
+        errdefer gpa.free(owned_src);
+        const capped_sum = summary[0..@min(summary.len, LUA_DISPLAY_MAX_BYTES)];
+        const owned_sum = try gpa.dupe(u8, capped_sum);
+        errdefer gpa.free(owned_sum);
+        try self.entries.put(gpa, key, .{ .source = owned_src, .summary = owned_sum });
+        return self.entries.getPtr(key).?.summary;
+    }
+};

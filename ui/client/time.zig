@@ -1,3 +1,6 @@
+const builtin = @import("builtin");
+const std = @import("std");
+
 /// The seconds since 1970 of an RFC 3339 time in UTC (`2026-11-22T10:00:00.000Z`); null for
 /// another form.
 pub fn epoch_seconds(text: []const u8) ?i64 {
@@ -35,4 +38,52 @@ fn days_from_civil(year: i64, month: i64, day: i64) i64 {
     const day_of_era = year_of_era * 365 + @divFloor(year_of_era, 4) -
         @divFloor(year_of_era, 100) + day_of_year;
     return era * 146097 + day_of_era - 719468;
+}
+
+/// The milliseconds since 1970 of an RFC 3339 UTC time (`2026-11-22T10:00:00.123Z`).
+pub fn epoch_ms(text: []const u8) ?i64 {
+    const secs = epoch_seconds(text) orelse return null;
+    var frac_ms: i64 = 0;
+    if (text.len > 20 and text[19] == '.') {
+        const frac = text[20 .. text.len - 1];
+        var place: i64 = 100;
+        for (frac) |char| {
+            if (char < '0' or char > '9') return null;
+            if (place > 0) {
+                frac_ms += @as(i64, char - '0') * place;
+                place = @divTrunc(place, 10);
+            }
+        }
+    }
+    return secs * 1000 + frac_ms;
+}
+
+/// Local timezone offset in seconds east of UTC at `epoch_s`. Returns 0 when unavailable.
+pub fn local_offset_s(epoch_s: i64) i64 {
+    if (builtin.os.tag == .macos or builtin.os.tag == .linux or
+        builtin.os.tag == .freebsd or builtin.os.tag == .openbsd or
+        builtin.os.tag == .netbsd)
+    {
+        const tm = extern struct {
+            tm_sec: c_int,
+            tm_min: c_int,
+            tm_hour: c_int,
+            tm_mday: c_int,
+            tm_mon: c_int,
+            tm_year: c_int,
+            tm_wday: c_int,
+            tm_yday: c_int,
+            tm_isdst: c_int,
+            tm_gmtoff: c_long,
+            tm_zone: ?[*:0]const u8,
+        };
+        const C = struct {
+            extern "c" fn localtime_r(timep: *const i64, result: *tm) ?*tm;
+        };
+        var out: tm = std.mem.zeroes(tm);
+        if (C.localtime_r(&epoch_s, &out) != null) {
+            return @intCast(out.tm_gmtoff);
+        }
+    }
+    return 0;
 }

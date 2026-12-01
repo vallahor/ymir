@@ -1606,3 +1606,93 @@ fn expect_message_footer(frame_state: *MarkdownFrame, time: []const u8, user: bo
     try testing.expectEqual(1, icon_count);
     try testing.expectEqual(1, time_count);
 }
+
+// reference: src/gui/app_extra_rows.odin:14-75 (group_digits, reduction_label, layout_extra)
+test "timeline extra rows: group_digits, reduction_label, and expandable compaction row" {
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("999", timeline_view.group_digits(&buf, 999));
+    try testing.expectEqualStrings("148,200", timeline_view.group_digits(&buf, 148_200));
+    try testing.expectEqualStrings("1,000,000", timeline_view.group_digits(&buf, 1_000_000));
+
+    var label_buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        "History summarized · ~148,200 → ~42,100 tokens",
+        timeline_view.reduction_label(&label_buf, .{
+            .tokens_before = 148_200,
+            .tokens_after = 42_100,
+            .reduction_kind = .history_summary,
+        }),
+    );
+    try testing.expectEqualStrings(
+        "Tool results reduced · ~80,000 → ~20,000 tokens",
+        timeline_view.reduction_label(&label_buf, .{
+            .tokens_before = 80_000,
+            .tokens_after = 20_000,
+            .reduction_kind = .tool_results,
+        }),
+    );
+    try testing.expectEqualStrings(
+        "Context compacted from 50,000 tokens",
+        timeline_view.reduction_label(&label_buf, .{
+            .tokens_before = 50_000,
+        }),
+    );
+    try testing.expectEqualStrings(
+        "History summarized from ~50,000 tokens",
+        timeline_view.reduction_label(&label_buf, .{
+            .tokens_before = 50_000,
+            .reduction_kind = .history_summary,
+        }),
+    );
+    try testing.expectEqualStrings(
+        "Context compacted",
+        timeline_view.reduction_label(&label_buf, .{}),
+    );
+
+    const snap =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\{"id":"c1","kind":"compaction","status":"completed","data":{
+        \\"summary":"Kept key facts.","tokens_before":50000,"tokens_after":12000,
+        \\"x-ymir/reduction_kind":"history_summary"}}
+        \\]}
+    ;
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    try f.load(snap);
+    defer f.deinit();
+    const collapsed = try f.frame();
+    _ = try label_box(&collapsed, "History summarized · ~50,000 → ~12,000 tokens");
+    try testing.expectError(error.LabelNotShown, label_box(&collapsed, "Kept key facts."));
+    f.view.set_open(0, true);
+    const expanded = try f.frame();
+    _ = try label_box(&expanded, "Kept key facts.");
+}
+
+// reference: src/gui/app_tools.odin:645-881 (tool_input_block, out_wraps, tool_out_full, out_piece)
+test "tool row: out_wraps, tool_out_full, ANSI output rendering, and executed script toggle" {
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    try testing.expect(!view.tool_out_full(0));
+    view.output_full.set(0);
+    try testing.expect(view.tool_out_full(0));
+    try testing.expect(view.out_wraps(0, true));
+    try testing.expect(!view.out_wraps(0, false));
+    view.output_wrap_set.set(0);
+    view.output_wrap.setValue(0, false);
+    try testing.expect(!view.out_wraps(0, true));
+
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"local a = 1\"},\"executed\":\"text(1)\"," ++
+            "\"output\":\"\\u001b[32mok\\u001b[0m\"",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const first = try f.frame();
+    _ = try label_box(&first, "Show as executed");
+    _ = try label_box(&first, "ok");
+    try click(&f, try label_center(&first, "Show as executed"));
+    const second = try f.frame();
+    _ = try label_box(&second, "Show the script");
+}
