@@ -25,7 +25,7 @@ pub const EventKind = store.EventKind;
 pub const DIGEST_HEX: u32 = 64;
 /// The bindings that one transition tries in one round.
 pub const BINDINGS_MAX: u32 = 64;
-pub const TIMER_S_MAX: u32 = 604_800;
+pub const TIMER_S_MAX: u32 = handlers.TIMER_S_MAX;
 const FIRINGS_PER_SECOND_MAX: u32 = markdown.Limit.firings_per_second.max();
 const MS_PER_S: i64 = std.time.ms_per_s;
 
@@ -821,7 +821,9 @@ pub fn round(
                     note_firing(run, now_ms);
                     try commit(run, gpa, scratch, db, .fired, data, now_ms);
                     fired += 1;
-                    if (data.args.len > 0 and data.deadline_ms == 0) {
+                    if (data.args.len > 0 and
+                        run.net.transitions[@backingInt(which)].handler != .timer)
+                    {
                         try began.append(gpa, data.number);
                     }
                 },
@@ -1048,7 +1050,7 @@ fn fire(
             .outputs = outputs,
         } };
     }
-    const args = switch (args_of(t.handler, outcome.returned)) {
+    const parsed = switch (handlers.parse_args(t.handler, outcome.returned)) {
         .args => |args| args,
         .refused => |why| return .{ .failed = .{
             .transition = t.name,
@@ -1056,79 +1058,38 @@ fn fire(
             .message = try why.text(scratch, t.handler),
         } },
     };
+    const deadline_ms = switch (parsed) {
+        .timer => |timer_args| handlers.timer_deadline_ms(now_ms, timer_args),
+        else => 0,
+    };
     return .{ .ready = .{
         .transition = t.name,
         .number = number,
         .bound = binding.bound,
-        .args = args.literal,
-        .deadline_ms = if (t.handler == .timer) now_ms + args.timer_ms else 0,
+        .args = outcome.returned.literal,
+        .deadline_ms = deadline_ms,
     } };
 }
 
-const Args = struct {
-    literal: []const u8,
-    timer_ms: i64 = 0,
-};
-
-const ArgsRefusal = union(enum) {
-    not_table,
-    unknown: []const u8,
-    seconds,
-
-    fn text(refusal: ArgsRefusal, scratch: Allocator, handler: Handler) Allocator.Error![]const u8 {
-        return switch (refusal) {
-            .not_table => scratch.print("the arguments of {t} must be a table", .{handler}),
-            .unknown => |name| scratch.print("unknown argument \"{s}\" of {t}", .{ name, handler }),
-            .seconds => scratch.print("seconds must be a number 0 to {d}", .{TIMER_S_MAX}),
-        };
-    }
-};
-
-const ArgsOf = union(enum) {
-    args: Args,
-    refused: ArgsRefusal,
-};
-
-const BashKey = enum { cmd, cwd, timeout };
-const CheckKey = enum { paths };
-const WorkerKey = enum { task, model };
-const MsgKey = enum { text, to };
-const AskKey = enum { question, choices };
-const WaitKey = enum { runs };
-const TimerKey = enum { seconds };
-
-/// The handler arguments that `T.run` returned: a table with the argument names of the
-/// handler (docs/nets.md, "Handlers"). The handler checks the values.
-fn args_of(handler: Handler, returned: blocks.Returned) ArgsOf {
-    if (!returned.is_table) return .{ .refused = .not_table };
-    if (returned.other_keys) return .{ .refused = .not_table };
-    if (returned.not_token != null) return .{ .refused = .not_table };
-    var args: Args = .{ .literal = returned.literal };
-    var seconds: ?f64 = null;
-    for (returned.fields) |field| {
-        const known = switch (handler) {
-            .bash => std.meta.stringToEnum(BashKey, field.key) != null,
-            .check => std.meta.stringToEnum(CheckKey, field.key) != null,
-            .worker => std.meta.stringToEnum(WorkerKey, field.key) != null,
-            .msg => std.meta.stringToEnum(MsgKey, field.key) != null,
-            .ask_user => std.meta.stringToEnum(AskKey, field.key) != null,
-            .wait => std.meta.stringToEnum(WaitKey, field.key) != null,
-            .timer => timer: {
-                if (std.meta.stringToEnum(TimerKey, field.key) == null) break :timer false;
-                seconds = field.number;
-                break :timer true;
-            },
-            .lua => unreachable,
-        };
-        if (!known) return .{ .refused = .{ .unknown = field.key } };
-    }
-    if (handler == .timer) {
-        const value = seconds orelse return .{ .refused = .seconds };
-        const max: f64 = @floatFromInt(TIMER_S_MAX);
-        if (!(value >= 0 and value <= max)) return .{ .refused = .seconds };
-        args.timer_ms = @intFromFloat(@round(value * @as(f64, @floatFromInt(MS_PER_S))));
-    }
-    return .{ .args = args };
+/// Parses a stored canonical `op.args` literal into typed handler arguments through the one
+/// Lua evaluator (for `N4` / host effect runners).
+pub fn parse_op_args(
+    gpa: Allocator,
+    arena: Allocator,
+    handler: Handler,
+    args_literal: []const u8,
+) Allocator.Error!handlers.ParsedArgs {
+    assert(handler != .lua);
+    if (args_literal.len == 0) return .{ .refused = .not_table };
+    const block = try std.mem.concat(arena, u8, &.{ "return ", args_literal, "\n" });
+    const outcome = try blocks.run(gpa, arena, .{
+        .block = block,
+        .name = "args",
+    });
+    return switch (outcome) {
+        .returned => |returned| handlers.parse_args(handler, returned),
+        .failed, .steps => .{ .refused = .not_table },
+    };
 }
 
 const OutputsOf = union(enum) {
@@ -1358,9 +1319,12 @@ pub fn tick(run: *Run, gpa: Allocator, db: Db, now_ms: i64) Error!u32 {
             index += 1;
             continue;
         }
-        var buffer: [48]u8 = undefined;
-        const at_s = @divFloor(op.deadline_ms, MS_PER_S);
-        const res = std.mem.print(&buffer, "{{at = {d}}}", .{at_s}) catch unreachable;
+        var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch_state.deinit();
+        const res = try res_of_timer(
+            scratch_state.allocator(),
+            handlers.timer_result(op.deadline_ms),
+        );
         switch (try settle(run, gpa, db, op.number, res, now_ms)) {
             .settled => settled += 1,
             .failed, .unknown => return settled,
@@ -1525,12 +1489,98 @@ fn same_inputs(
 
 // ---- Results.
 
-/// The `res` literal of a handler record: its fields with sorted keys (docs/nets.md,
-/// "Handlers").
+/// The `res` literal of any effect handler result, with sorted keys (docs/nets.md, "Handlers").
+pub fn res_of(arena: Allocator, result: handlers.Result) Allocator.Error![]const u8 {
+    return switch (result) {
+        .record => |record| res_of_record(arena, record),
+        .msg => |given| res_of_msg(arena, given),
+        .ask_user => |given| res_of_ask_user(arena, given),
+        .wait => |given| res_of_wait(arena, given),
+        .timer => |given| res_of_timer(arena, given),
+    };
+}
+
+/// The `res` literal of a handler record (`bash`, `check`, `worker`): sorted keys.
 pub fn res_of_record(arena: Allocator, record: handlers.Record) Allocator.Error![]const u8 {
     var text: Writer.Allocating = .init(arena);
     write_record(&text.writer, record) catch return error.OutOfMemory;
     return text.written();
+}
+
+/// The `res` literal of a `msg` result: `{id, outcome, state[, tail]}` with sorted keys.
+pub fn res_of_msg(arena: Allocator, result: handlers.MsgResult) Allocator.Error![]const u8 {
+    var text: Writer.Allocating = .init(arena);
+    write_msg(&text.writer, result) catch return error.OutOfMemory;
+    return text.written();
+}
+
+/// The `res` literal of an `ask_user` result: `{answer, outcome[, tail]}` with sorted keys.
+pub fn res_of_ask_user(
+    arena: Allocator,
+    result: handlers.AskUserResult,
+) Allocator.Error![]const u8 {
+    var text: Writer.Allocating = .init(arena);
+    write_ask_user(&text.writer, result) catch return error.OutOfMemory;
+    return text.written();
+}
+
+/// The `res` literal of a `wait` result: `{ended, outcome[, tail]}` with sorted keys.
+pub fn res_of_wait(arena: Allocator, result: handlers.WaitResult) Allocator.Error![]const u8 {
+    var text: Writer.Allocating = .init(arena);
+    write_wait(&text.writer, result) catch return error.OutOfMemory;
+    return text.written();
+}
+
+/// The `res` literal of a `timer` result: `{at = N}`.
+pub fn res_of_timer(arena: Allocator, result: handlers.TimerResult) Allocator.Error![]const u8 {
+    return arena.print("{{at = {d}}}", .{result.at});
+}
+
+fn write_msg(w: *Writer, result: handlers.MsgResult) Writer.Error!void {
+    try w.print("{{id = {d}, outcome = \"{t}\", state = ", .{ result.id, result.outcome });
+    const state = switch (result.state) {
+        .none => "",
+        .queued, .delivered, .answered, .resumed, .undeliverable => @tagName(result.state),
+    };
+    try blocks.write_string(w, state);
+    if (result.tail.len > 0 or result.outcome != .ok) {
+        try w.writeAll(", tail = ");
+        try blocks.write_string(w, result.tail);
+    }
+    try w.writeByte('}');
+}
+
+fn write_ask_user(w: *Writer, result: handlers.AskUserResult) Writer.Error!void {
+    try w.writeAll("{answer = ");
+    try blocks.write_string(w, result.answer);
+    try w.print(", outcome = \"{t}\"", .{result.outcome});
+    if (result.tail.len > 0 or result.outcome != .ok) {
+        try w.writeAll(", tail = ");
+        try blocks.write_string(w, result.tail);
+    }
+    try w.writeByte('}');
+}
+
+fn write_wait(w: *Writer, result: handlers.WaitResult) Writer.Error!void {
+    try w.writeAll("{ended = {");
+    for (result.ended, 0..) |entry, index| {
+        if (index > 0) try w.writeAll(", ");
+        try w.writeAll("{run = ");
+        try blocks.write_string(w, entry.run);
+        try w.writeAll(", status = ");
+        const status = switch (entry.status) {
+            .none, .running => "",
+            .pass, .issues, .blocked, .failed, .cancelled => @tagName(entry.status),
+        };
+        try blocks.write_string(w, status);
+        try w.writeByte('}');
+    }
+    try w.print("}}, outcome = \"{t}\"", .{result.outcome});
+    if (result.tail.len > 0 or result.outcome != .ok) {
+        try w.writeAll(", tail = ");
+        try blocks.write_string(w, result.tail);
+    }
+    try w.writeByte('}');
 }
 
 fn write_record(w: *Writer, record: handlers.Record) Writer.Error!void {

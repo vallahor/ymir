@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Handler = @import("handlers.zig").Handler;
+const LuaParser = @import("../lua/parser.zig");
 
 pub const FILE_BYTES_MAX: u32 = 65536;
 pub const NET_NAME_BYTES_MAX: u32 = 64;
@@ -141,6 +142,7 @@ pub const RefusalKind = enum {
     block_empty,
     block_long,
     block_no_end,
+    block_syntax,
     limit_unknown,
     limit_range,
     places_many,
@@ -242,6 +244,7 @@ pub fn parse(arena: Allocator, source: []const u8) Error!Parsed {
         try parser.refuse(0, .not_utf8, "the file is not UTF-8");
         return parser.finish();
     }
+    defer parser.deinit_lua();
     parser.text = try without_cr(arena, source);
     parser.lines = try split_lines(arena, parser.text);
     try parser.run();
@@ -272,6 +275,16 @@ const Parser = struct {
     notes: []const u8 = "",
     block_seen: [BLOCK_KEYS]bool = @splat(false),
     block_key_last: ?u32 = null,
+    lua_parser: LuaParser = undefined,
+    lua_parser_ready: bool = false,
+    lua_source: std.ArrayList(u8) = .empty,
+
+    fn deinit_lua(parser: *Parser) void {
+        if (parser.lua_parser_ready) {
+            parser.lua_parser.deinit();
+            parser.lua_parser_ready = false;
+        }
+    }
 
     fn refuse(parser: *Parser, line: u32, kind: RefusalKind, text: []const u8) Error!void {
         if (parser.refusals.items.len < REFUSALS_COLLECT_MAX) {
@@ -299,6 +312,7 @@ const Parser = struct {
     fn run(parser: *Parser) Error!void {
         const lines = parser.lines;
         const first = if (lines.len > 0) lines[0] else "";
+        try parser.tabs(1, first);
         if (!std.mem.startsWith(u8, first, TITLE_PREFIX)) {
             return parser.refuse(1, .title, "the first line must be \"# net NAME\"");
         }
@@ -367,7 +381,10 @@ const Parser = struct {
         const end = i;
         var extra = false;
         while (i < lines.len and !is_heading(lines[i])) : (i += 1) {
-            if (lines[i].len > 0) extra = true;
+            if (lines[i].len > 0) {
+                try parser.tabs(line_number(i), lines[i]);
+                extra = true;
+            }
         }
         const purpose = try std.mem.join(parser.arena, "\n", lines[start..end]);
         if (start == end or extra or purpose.len > PURPOSE_BYTES_MAX) {
@@ -631,6 +648,7 @@ const Parser = struct {
             if (key < last) try parser.refuse_block(number, .block_order, name, "is out of order");
         }
         parser.block_key_last = key;
+        try parser.check_block_syntax(number, name, text);
         if (key == 0) {
             parser.init = text;
             return;
@@ -645,6 +663,41 @@ const Parser = struct {
                 target.done = text;
             },
         }
+    }
+
+    /// Checks Lua 5.4 syntax of one block. Prepends `number` line breaks so the Lua parser's
+    /// line number matches the md line of the error directly.
+    fn check_block_syntax(
+        parser: *Parser,
+        number: u32,
+        name: []const u8,
+        text: []const u8,
+    ) Error!void {
+        assert(number >= 1);
+        assert(text.len > 0 and text.len <= BLOCK_BYTES_MAX);
+        if (!parser.lua_parser_ready) {
+            parser.lua_parser.init(parser.arena);
+            parser.lua_parser_ready = true;
+        }
+        const lp = &parser.lua_parser;
+        parser.lua_source.clearRetainingCapacity();
+        try parser.lua_source.ensureTotalCapacity(parser.arena, number + text.len);
+        parser.lua_source.appendNTimesAssumeCapacity('\n', number);
+        parser.lua_source.appendSliceAssumeCapacity(text);
+        if (try lp.parse(parser.lua_source.items, .{ .chunk = "=block" })) return;
+        const lua_err = lp.err();
+        const err_line: u32 = @intCast(@max(lua_err.line, 1));
+        var prefix_buf: [32]u8 = undefined;
+        const prefix = std.mem.print(&prefix_buf, "block:{d}: ", .{lua_err.line}) catch "";
+        const message = if (prefix.len > 0 and std.mem.startsWith(u8, lua_err.message, prefix))
+            lua_err.message[prefix.len..]
+        else
+            lua_err.message;
+        const refusal = try parser.arena.print(
+            "the block \"{s}\" does not compile: {s}",
+            .{ name, message },
+        );
+        try parser.refuse(err_line, .block_syntax, refusal);
     }
 
     fn refuse_block(
@@ -683,8 +736,9 @@ const Parser = struct {
                 }
             }
         }
-        for (transitions, parser.rows.items) |transition, row| {
-            if (!row.handler_known or transition.run.len > 0) continue;
+        for (transitions, parser.rows.items, 0..) |transition, row, index| {
+            const run_key: u32 = 1 + @as(u32, @intCast(index)) * 3 + @backingInt(BlockKind.run);
+            if (!row.handler_known or parser.block_seen[run_key]) continue;
             if (transition.handler != .lua) {
                 const text = try parser.arena.print("the transition \"{s}\" needs a block " ++
                     "\"{s}.run\"", .{ transition.name, transition.name });

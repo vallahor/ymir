@@ -253,6 +253,8 @@ test {
     _ = @import("codemode/host_json.zig");
     _ = @import("codemode/decl_lines.zig");
     _ = @import("codemode/helpers_test.zig");
+    _ = @import("codemode/net_helper.zig");
+    _ = @import("codemode/net_helper_test.zig");
     _ = @import("codemode/tool_fields.zig");
     _ = @import("codemode/check_items.zig");
     _ = @import("checks/report.zig");
