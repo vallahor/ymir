@@ -102,9 +102,12 @@ const planner = @import("../workers/planner.zig");
 const Focus = @import("../agent/focus.zig");
 const explore_module = @import("../harness/explore.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
+const BackendDriver = @import("backend_driver.zig");
+const backend_descriptor = @import("../backend/descriptor.zig");
+const backend_products = @import("../backend/products.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|" ++
-    "fake] [--cwd DIR] [--state DIR]\n";
+    "antigravity|fake] [--cwd DIR] [--state DIR]\n";
 pub const WORKER_USAGE =
     "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
 /// The worker runner's project state folder (`<root>/.ymir/local`), set by the host.
@@ -1245,6 +1248,79 @@ pub fn run(
     );
     const effects = safe_root.check_account_effect(init.environ_map);
     const claude_refusal = if (effects) |_| null else |err| safe_root.describe(err);
+    var backend_discovery: backend_descriptor.DiscoveryCache = .init(gpa);
+    defer backend_discovery.deinit();
+    const backend_overrides = try BackendDriver.BackendOverrides.from_stack(arena, &loaded.stack);
+    models.backend_discovery = &backend_discovery;
+    models.backend_overrides = backend_overrides;
+
+    const self_exe = std.process.executablePathAlloc(io, arena) catch "";
+    const oauth_key = backend_products.CLAUDE_OAUTH_TOKEN_ENV;
+    const configured_oauth = if (init.environ_map.get(oauth_key)) |tok|
+        if (tok.len > 0) tok else null
+    else
+        null;
+    const thinking_name = @tagName(try settings_layers.thinking_level_with_parent(
+        arena,
+        &loaded.stack,
+        run_thinking,
+    ));
+
+    var claude_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
+        .product = .@"claude-code",
+        .cwd = launch,
+        .home = folders.home,
+        .ymir_home = layout.root,
+        .session_id = session_id,
+        .ymir_server_exe = self_exe,
+        .path_env = init.environ_map.get("PATH") orelse "",
+        .runner_env = shell_env,
+        .system_prompt = models.base.head,
+        .codemode_tool = &session_catalog.codemode,
+        .path_override = backend_overrides.claude_code.path,
+        .max_children_override = backend_overrides.claude_code.max_children,
+        .oauth_token = configured_oauth,
+        .sandbox_guard = &session_tools.guard,
+        .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
+        .fold_at_tokens = context.at,
+        .fold_keep_tokens = context.keep,
+        .default_model = if (start_model.len > 0)
+            start_model
+        else
+            init.environ_map.get("YMIR_MODEL") orelse "",
+        .thinking_level = thinking_name,
+        .start_refusal = claude_refusal,
+        .notes = note_sources.sources(),
+    });
+    defer claude_driver.deinit();
+
+    var antigravity_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
+        .product = .antigravity,
+        .cwd = launch,
+        .home = folders.home,
+        .ymir_home = layout.root,
+        .session_id = session_id,
+        .ymir_server_exe = self_exe,
+        .path_env = init.environ_map.get("PATH") orelse "",
+        .runner_env = shell_env,
+        .system_prompt = models.base.head,
+        .codemode_tool = &session_catalog.codemode,
+        .path_override = backend_overrides.antigravity.path,
+        .max_children_override = backend_overrides.antigravity.max_children,
+        .sandbox_guard = &session_tools.guard,
+        .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
+        .fold_at_tokens = context.at,
+        .fold_keep_tokens = context.keep,
+        .default_model = if (start_model.len > 0)
+            start_model
+        else
+            init.environ_map.get("YMIR_MODEL") orelse "",
+        .thinking_level = thinking_name,
+        .start_refusal = claude_refusal,
+        .notes = note_sources.sources(),
+    });
+    defer antigravity_driver.deinit();
+
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
         .start_refusal = claude_refusal,
         .env = shell_env,
@@ -1268,11 +1344,13 @@ pub fn run(
     claude_agent.gate = gate.agent_gate();
     claude_agent.tree_trusted = workspace_trust.trusted;
     // A claude-code session runs on ymir's agent when an enabled provider plugin has the
-    // claude-subscription strategy, else in the claude child. A plugin reload settles the
-    // route again at the next turn.
+    // claude-subscription strategy, else in the codemode-only Claude Code backend driver.
+    // An antigravity session runs in the codemode-only Antigravity backend driver.
     var backend_agent: claude_module.BackendAgent = .{
         .native = models.agent(),
         .claude = &claude_agent,
+        .claude_driver = claude_driver.agent(),
+        .antigravity_driver = antigravity_driver.agent(),
         .registry = &plugin_host.registry,
     };
     if (coordinated) coordination.agent = backend_agent.agent();
@@ -1350,9 +1428,10 @@ pub fn run(
         .db_path = session_db,
         .worker = worker_run != null,
         .plugins = plugins,
-        .backend = backend orelse first_backend(
+        .backend = backend orelse initial_backend(
             if (start_model.len > 0) start_model else init.environ_map.get("YMIR_MODEL") orelse "",
             worker_run != null,
+            plugin_host.registry.entries,
         ),
         // A worker run and an oracle keep the backend of their source.
         .backend_sink = if (prompt_role == .main) backend_agent.backend_sink() else .none,
@@ -1412,7 +1491,10 @@ pub fn run(
         claude_agent.set_settings(try claude_settings.build(gpa, &gate.policy, attribution));
         claude_agent.set_mode(gate.policy.mode);
         try claude_agent.agent().select_model(start_model);
+        try claude_driver.agent().select_model(start_model);
         policy_feed.claude = &claude_agent;
+    } else if (runner.backend == .antigravity) {
+        try antigravity_driver.agent().select_model(start_model);
     }
     try backend_agent.refresh();
     session_catalog.set_table(&runner.languages);
@@ -1473,7 +1555,10 @@ pub fn run(
     var loop = try Loop.init(gpa, io, system_clock.clock(), .{});
     defer loop.deinit();
     if (worker_run) |run_row| {
-        models.set_wake(.{ .context = &loop, .function = wake_loop });
+        const loop_wake: agent_module.Wake = .{ .context = &loop, .function = wake_loop };
+        models.set_wake(loop_wake);
+        claude_driver.set_wake(loop_wake);
+        antigravity_driver.set_wake(loop_wake);
         defer models.halt();
         const note = if (run_row.resume_text.len > 0 and run_row.note.len > 0)
             try resume_note.text(arena, io, &run_row, log)
@@ -1519,8 +1604,11 @@ pub fn run(
     var input: Input = .{ .io = io, .loop = &loop };
     defer input.deinit(gpa);
     try input.start(gpa);
-    models.set_wake(.{ .context = &loop, .function = wake_loop });
-    question_card.wake = .{ .context = &loop, .function = wake_loop };
+    const loop_wake: agent_module.Wake = .{ .context = &loop, .function = wake_loop };
+    models.set_wake(loop_wake);
+    claude_driver.set_wake(loop_wake);
+    antigravity_driver.set_wake(loop_wake);
+    question_card.wake = loop_wake;
     reload_slot.wake = .{ .context = &loop, .function = wake_loop };
     runner.ask_card = &question_card;
     runner.find_wake = .{ .context = &loop, .function = wake_loop };
@@ -2043,8 +2131,23 @@ fn custom_model_of(
 fn first_backend(model: []const u8, worker: bool) ?Backend {
     if (worker) return null;
     const slash = std.mem.findScalar(u8, model, '/') orelse return null;
-    if (!std.mem.eql(u8, model[0..slash], claude_module.PROVIDER)) return null;
-    return .@"claude-code";
+    const id = backend_products.parse_id(model[0..slash]) orelse return null;
+    return BackendDriver.backend_for_product(id);
+}
+
+/// Resolves the initial backend for both main sessions and workers via
+/// `BackendDriver.resolve_route`. API-key providers always return null (native agent);
+/// enabled `claude-subscription` plugins keep `claude-code` on the native route.
+fn initial_backend(
+    model: []const u8,
+    worker: bool,
+    entries: []const plugin.Registry.Entry,
+) ?Backend {
+    _ = worker;
+    return switch (BackendDriver.resolve_route(model, entries)) {
+        .native => null,
+        .backend => |id| BackendDriver.backend_for_product(id),
+    };
 }
 
 /// Why no model runs the session's turns.
@@ -2236,6 +2339,15 @@ pub fn project_models(
     models.keys = &keys;
     models.chatgpt = &chatgpt;
     models.claude_login = &claude_login;
+    var backend_cache: backend_descriptor.DiscoveryCache = .init(arena);
+    defer backend_cache.deinit();
+    var settings_stack = settings_layers.empty_stack();
+    const global_settings_path = try std.fs.path.join(arena, &.{ options.state, "settings.json" });
+    if (files.read_layer(arena, io, .cwd(), global_settings_path)) |read| {
+        settings_stack.set(.global, read.values);
+    } else |_| {}
+    models.backend_discovery = &backend_cache;
+    models.backend_overrides = try BackendDriver.BackendOverrides.from_stack(arena, &settings_stack);
     return model_info(arena, try models.model_rows(arena, .project));
 }
 
@@ -2867,6 +2979,9 @@ const Models = struct {
     fold_at_env: u64 = 0,
     /// The global state handle, owned by the runner.
     context_db: ?store.Db = null,
+    /// Optional L0 backend discovery cache and settings overrides (`backends.<id>`).
+    backend_discovery: ?*backend_descriptor.DiscoveryCache = null,
+    backend_overrides: BackendDriver.BackendOverrides = .{},
 
     /// The settings keys of the tools mode, and the environment variable over them.
     const TOOLS_KEYS = [_][]const u8{ "tools_mode", "tools_mode_models" };
@@ -3342,29 +3457,48 @@ const Models = struct {
         scope: CatalogScope,
     ) error{OutOfMemory}![]const agent_module.Model {
         const builtins = try listed_models(arena, models.env);
-        const host = models.fold_plugins orelse return builtins;
         var list: std.ArrayList(agent_module.Model) = .empty;
-        for (builtins) |row| {
-            if (plugin_provider_of(host.registry.entries, row.provider) != null) continue;
-            try list.append(arena, row);
-        }
-        // Both subscription catalogs can be cold on the first call. Each read is timed.
-        var budget = CATALOG_READS_MAX;
-        for (host.registry.entries, 0..) |entry, index| {
-            if (entry.descriptor != .provider) continue;
-            const provider = entry.descriptor.provider;
-            if (provider.wire == .custom) continue;
-            const link = host.provider_link(index);
-            if (!host.provider_available(link.owner)) continue;
-            const rows = (try models.live_catalog(arena, provider, link, &budget)) orelse blk: {
-                if (scope == .project and is_subscription(provider.id)) continue;
-                break :blk provider.models;
-            };
-            for (rows, 0..) |row, row_index| {
-                for (rows[0..row_index]) |prior| {
-                    if (std.mem.eql(u8, prior.id, row.id)) break;
-                } else try append_provider_model(arena, &list, provider.id, row);
+        const entries: []const plugin.Registry.Entry = if (models.fold_plugins) |host|
+            host.registry.entries
+        else
+            &.{};
+        if (models.fold_plugins) |host| {
+            for (builtins) |row| {
+                if (plugin_provider_of(host.registry.entries, row.provider) != null) continue;
+                try list.append(arena, row);
             }
+            // Both subscription catalogs can be cold on the first call. Each read is timed.
+            var budget = CATALOG_READS_MAX;
+            for (host.registry.entries, 0..) |entry, index| {
+                if (entry.descriptor != .provider) continue;
+                const provider = entry.descriptor.provider;
+                if (provider.wire == .custom) continue;
+                const link = host.provider_link(index);
+                if (!host.provider_available(link.owner)) continue;
+                const rows = (try models.live_catalog(arena, provider, link, &budget)) orelse blk: {
+                    if (scope == .project and is_subscription(provider.id)) continue;
+                    break :blk provider.models;
+                };
+                for (rows, 0..) |row, row_index| {
+                    for (rows[0..row_index]) |prior| {
+                        if (std.mem.eql(u8, prior.id, row.id)) break;
+                    } else try append_provider_model(arena, &list, provider.id, row);
+                }
+            }
+        } else {
+            try list.appendSlice(arena, builtins);
+        }
+        if (models.backend_discovery) |cache| {
+            const backend_rows = try BackendDriver.discovered_models(
+                arena,
+                models.io,
+                models.clock,
+                cache,
+                models.env,
+                models.backend_overrides,
+                entries,
+            );
+            try list.appendSlice(arena, backend_rows);
         }
         return list.items;
     }

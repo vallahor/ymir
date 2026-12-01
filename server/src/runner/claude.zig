@@ -43,6 +43,7 @@ pub const Backend = enum {
     /// The agent with no model, for tests.
     fake,
     @"claude-code",
+    antigravity,
 };
 
 /// The backend of a wire name; the empty name is the default, ymir.
@@ -196,6 +197,10 @@ pub const BackendAgent = struct {
     route: Route = .child,
     native: agent_module.Agent,
     claude: *ClaudeAgent,
+    /// Optional codemode-only Claude Code driver (`backend_driver.zig`); null uses `claude`.
+    claude_driver: ?agent_module.Agent = null,
+    /// Optional codemode-only Antigravity driver (`backend_driver.zig`).
+    antigravity_driver: ?agent_module.Agent = null,
     /// The published plugin set; null: no plugins, so the child route.
     registry: ?*const Registry = null,
     /// The registry generation of `route`; null: not settled yet.
@@ -217,10 +222,10 @@ pub const BackendAgent = struct {
             }
         }
         switch (backend_agent.backend) {
-            .ymir, .fake => {},
+            .ymir, .fake, .antigravity => {},
             .@"claude-code" => switch (backend_agent.route) {
                 .native => backend_agent.claude.close(),
-                .child => try backend_agent.claude.open(),
+                .child => if (backend_agent.claude_driver == null) try backend_agent.claude.open(),
             },
         }
     }
@@ -244,7 +249,7 @@ pub const BackendAgent = struct {
 
     fn to_ymir(context: ?*anyopaque) void {
         const backend_agent = from(context.?);
-        assert(backend_agent.backend == .@"claude-code");
+        assert(backend_agent.backend == .@"claude-code" or backend_agent.backend == .antigravity);
         assert(!backend_agent.claude.running);
         backend_agent.backend = .ymir;
         backend_agent.claude.close();
@@ -278,8 +283,9 @@ pub const BackendAgent = struct {
             .ymir, .fake => backend_agent.native,
             .@"claude-code" => switch (backend_agent.route) {
                 .native => backend_agent.native,
-                .child => backend_agent.claude.agent(),
+                .child => backend_agent.claude_driver orelse backend_agent.claude.agent(),
             },
+            .antigravity => backend_agent.antigravity_driver orelse backend_agent.native,
         };
     }
 
@@ -363,8 +369,12 @@ pub const BackendAgent = struct {
             .ymir, .fake => backend_agent.native.models(arena),
             .@"claude-code" => switch (backend_agent.route) {
                 .native => backend_agent.native.models(arena),
-                .child => &MODELS,
+                .child => if (backend_agent.claude_driver) |drv| drv.models(arena) else &MODELS,
             },
+            .antigravity => if (backend_agent.antigravity_driver) |drv|
+                drv.models(arena)
+            else
+                backend_agent.native.models(arena),
         };
     }
 
@@ -378,8 +388,15 @@ pub const BackendAgent = struct {
             .ymir, .fake => backend_agent.native.usable(arena, model),
             .@"claude-code" => switch (backend_agent.route) {
                 .native => backend_agent.native.usable(arena, model),
-                .child => agent_module.listed(&MODELS, model),
+                .child => if (backend_agent.claude_driver) |drv|
+                    drv.usable(arena, model)
+                else
+                    agent_module.listed(&MODELS, model),
             },
+            .antigravity => if (backend_agent.antigravity_driver) |drv|
+                drv.usable(arena, model)
+            else
+                backend_agent.native.usable(arena, model),
         };
     }
 

@@ -1751,7 +1751,7 @@ fn default_driver(gpa: std.mem.Allocator, io: std.Io, file: []const u8) ?Backend
     const text = layers.plain_string(read.values.get("driver") orelse return null) orelse
         return null;
     return switch (std.meta.stringToEnum(Backend, text) orelse return null) {
-        .ymir, .@"claude-code" => |backend| backend,
+        .ymir, .@"claude-code", .antigravity => |backend| backend,
         .fake => null,
     };
 }
@@ -1789,9 +1789,15 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
     if (backend_text.len > 0) {
         // The fake backend is for tests only: a client cannot ask for it.
         backend = switch (std.meta.stringToEnum(Backend, backend_text) orelse .fake) {
-            .ymir, .@"claude-code" => |wanted| wanted,
+            .ymir, .@"claude-code", .antigravity => |wanted| wanted,
             .fake => {
-                reply_error(h, ref, id, .invalid_params, "backend: ymir or claude-code");
+                reply_error(
+                    h,
+                    ref,
+                    id,
+                    .invalid_params,
+                    "backend: ymir, claude-code or antigravity",
+                );
                 return;
             },
         };

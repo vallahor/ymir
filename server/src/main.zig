@@ -11,7 +11,8 @@ const USAGE =
     \\       ymir-server plugin install|trust|enable|disable|config|inspect [ARG...] [--root DIR] [--state DIR]
     \\       ymir-server mcp ... (mcp --help)
     \\       ymir-server --mcp-stdio SOCKET
-    \\       ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]
+    \\       ymir-server antigravity usage
+    \\       ymir-server --run --root DIR --session ID [--backend ymir|claude-code|antigravity|fake] [--cwd DIR] [--state DIR]
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
     \\       ymir-server update --check
     \\       ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]
@@ -29,6 +30,7 @@ const Command = enum {
     plugin,
     mcp,
     @"--mcp-stdio",
+    antigravity,
     @"--run",
     @"--host",
     @"net-relay",
@@ -112,6 +114,7 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
         .@"plugin-check" => _ = (try ymir_server.plugin.check.parse(rest, err)) orelse return null,
         .mcp => _ = ymir_server.mcp.cli.parse(rest) orelse return null,
         .@"--mcp-stdio" => if (rest.len != 1 or rest[0].len == 0) return null,
+        .antigravity => if (!ymir_server.backend.usage.valid_args(rest)) return null,
         .@"provider-check" => {
             if (!providers.valid_check_args(rest)) return null;
             const json_max = ymir_server.providers.descriptor.JSON_BYTES_MAX;
@@ -156,7 +159,7 @@ pub fn main(os_init: std.process.Init) !u8 {
     // Every command but --version, --help and -h opens a store; these three need none.
     var command = if (args.len > 1) std.meta.stringToEnum(Command, args[1]) else null;
     const needs_no_store = (args.len == 2 and command != null and prints_only(command.?)) or
-        command == .@"--mcp-stdio";
+        command == .@"--mcp-stdio" or command == .antigravity;
     const sqlite = ymir_server.sqlite;
     if (!needs_no_store and !sqlite.library_supported()) {
         try err.print("ymir-server: SQLite {s} is too old: " ++
@@ -208,6 +211,7 @@ pub fn main(os_init: std.process.Init) !u8 {
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
         .mcp => return ymir_server.mcp.cli.run(init, rest, out, err),
         .@"--mcp-stdio" => return ymir_server.backend.mcp_server.run_stdio_relay(io, rest, err),
+        .antigravity => return ymir_server.backend.usage.run(init, rest, out, err),
         .@"--run" => return ymir_server.runner.process.run(init, rest, out, err, granted),
         .@"--host" => return ymir_server.host.serve.run(init, rest, out, err, granted),
         .@"net-relay" => return ymir_server.sandbox.relay.run(io, rest, err),

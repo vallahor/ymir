@@ -10,6 +10,7 @@ pub const wire_acp = @import("wire_acp.zig");
 pub const session = @import("session.zig");
 pub const fold = @import("fold.zig");
 pub const products = @import("products.zig");
+pub const usage = @import("usage.zig");
 
 test {
     _ = descriptor;
@@ -21,4 +22,5 @@ test {
     _ = session;
     _ = fold;
     _ = products;
+    _ = usage;
 }

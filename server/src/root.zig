@@ -107,6 +107,7 @@ pub const runner = struct {
     pub const folders = @import("runner/folders.zig");
     pub const process = @import("runner/process.zig");
     pub const claude = @import("runner/claude.zig");
+    pub const backend_driver = @import("runner/backend_driver.zig");
     pub const coordination = @import("runner/coordination.zig");
     pub const ask_card = @import("runner/ask_card.zig");
     pub const message_log = @import("runner/message_log.zig");
@@ -361,4 +362,6 @@ test {
     _ = @import("runner/claude.zig");
     _ = @import("runner/claude_test.zig");
     _ = @import("runner/claude_settings_test.zig");
+    _ = @import("runner/backend_driver.zig");
+    _ = @import("runner/backend_integration_test.zig");
 }

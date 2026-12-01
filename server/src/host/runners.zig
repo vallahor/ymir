@@ -1669,7 +1669,7 @@ pub const ProcessStarter = struct {
         // ymir is the runner's own default backend.
         if (request.backend) |backend| switch (backend) {
             .ymir => {},
-            .fake, .@"claude-code" => {
+            .fake, .@"claude-code", .antigravity => {
                 argv_buffer[argc] = "--backend";
                 argv_buffer[argc + 1] = @tagName(backend);
                 argc += 2;
