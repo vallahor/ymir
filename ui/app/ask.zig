@@ -22,6 +22,14 @@ pub const REFS_MAX = 6;
 pub const QUESTIONS_MAX = 20;
 /// The bytes of one typed answer.
 pub const TEXT_BYTES_MAX = 4096;
+/// The question/answer pairs parsed from an `ask_user` tool result.
+pub const PAIRS_MAX = QUESTIONS_MAX;
+
+/// One question and its answer, read back from an `ask_user` tool result.
+pub const Pair = struct {
+    question: []const u8 = "",
+    answer: []const u8 = "",
+};
 
 const SPACES = " \t\r\n\x0b\x0c";
 
@@ -449,6 +457,267 @@ fn write_reply(
         try w.writeByte('}');
     }
     try w.writeAll("]}");
+}
+
+/// Strips simple Markdown markers (`**`, `__`, `` ` ``) for plain ask labels.
+/// reference: src/gui/app_ask.odin:700 (`ask_plain`)
+pub fn plain(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '`') {
+            i += 1;
+            continue;
+        }
+        if (i + 1 < text.len and
+            ((text[i] == '*' and text[i + 1] == '*') or
+                (text[i] == '_' and text[i + 1] == '_')))
+        {
+            i += 2;
+            continue;
+        }
+        try w.writeByte(text[i]);
+        i += 1;
+    }
+}
+
+/// Strips simple Markdown markers into `buffer`; a longer string is cut at the buffer end.
+pub fn plain_slice(text: []const u8, buffer: []u8) []const u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    plain(&writer, text) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    return writer.buffered();
+}
+
+const LEGACY_PREFIXES = [_][]const u8{ "User chose: ", "User answered: " };
+const RESULT_HEADER = "The user answered:";
+
+/// The pairs of an `ask_user` result: `"The user answered:"` then `"Q: …"` / `"A: …"` lines,
+/// further lines indented by two spaces; older sessions say `"User chose: X"` /
+/// `"User answered: X"`. Empty for a dismissal or an error.
+/// reference: src/agent/ask.odin:572 (`ask_pairs`)
+pub fn parse_pairs(arena: Allocator, output: []const u8) Allocator.Error![]const Pair {
+    const trimmed = std.mem.trim(u8, output, SPACES);
+    for (LEGACY_PREFIXES) |prefix| {
+        if (std.mem.startsWith(u8, trimmed, prefix)) {
+            const one = try arena.alloc(Pair, 1);
+            one[0] = .{ .question = "", .answer = trimmed[prefix.len..] };
+            return one;
+        }
+    }
+    if (!std.mem.startsWith(u8, trimmed, RESULT_HEADER)) return &.{};
+    var out: std.ArrayList(Pair) = .empty;
+    const Active = enum { none, question, answer };
+    var active: Active = .none;
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.startsWith(u8, line, "Q: ")) {
+            if (out.items.len >= PAIRS_MAX) break;
+            try out.append(arena, .{ .question = line[3..], .answer = "" });
+            active = .question;
+        } else if (std.mem.startsWith(u8, line, "A: ") and out.items.len > 0) {
+            out.items[out.items.len - 1].answer = line[3..];
+            active = .answer;
+        } else if (std.mem.startsWith(u8, line, "  ") and active != .none) {
+            const pair = &out.items[out.items.len - 1];
+            const dst = switch (active) {
+                .question => &pair.question,
+                .answer => &pair.answer,
+                .none => unreachable,
+            };
+            dst.* = try arena.print("{s}\n{s}", .{ dst.*, line[2..] });
+        }
+    }
+    return out.items;
+}
+
+/// True when `output` parses to at least one question/answer pair (without allocating).
+pub fn has_pairs(output: []const u8) bool {
+    const trimmed = std.mem.trim(u8, output, SPACES);
+    for (LEGACY_PREFIXES) |prefix| {
+        if (std.mem.startsWith(u8, trimmed, prefix)) return true;
+    }
+    if (!std.mem.startsWith(u8, trimmed, RESULT_HEADER)) return false;
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.startsWith(u8, line, "Q: ")) return true;
+    }
+    return false;
+}
+
+/// Writes `text` as one line: runs of `\r`, `\n`, `\t`, `' '` become one space, trimmed.
+pub fn write_one_line(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    const trimmed = std.mem.trim(u8, text, SPACES);
+    var in_space = false;
+    for (trimmed) |byte| {
+        if (byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n') {
+            in_space = true;
+            continue;
+        }
+        if (in_space) {
+            try w.writeByte(' ');
+            in_space = false;
+        }
+        try w.writeByte(byte);
+    }
+}
+
+/// Summarizes the answers of an `ask_user` tool output on the collapsed row, separated by
+/// `" · "`. Empty when the output holds no parsed answers.
+/// reference: src/gui/app_ask.odin:707 (`ask_row_answer`)
+pub fn row_answer(w: *std.Io.Writer, output: []const u8) std.Io.Writer.Error!void {
+    const trimmed = std.mem.trim(u8, output, SPACES);
+    for (LEGACY_PREFIXES) |prefix| {
+        if (std.mem.startsWith(u8, trimmed, prefix)) {
+            return write_one_line(w, trimmed[prefix.len..]);
+        }
+    }
+    if (!std.mem.startsWith(u8, trimmed, RESULT_HEADER)) return;
+    const Active = enum { none, question, answer };
+    var active: Active = .none;
+    var pair_count: u32 = 0;
+    var wrote_answer = false;
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.startsWith(u8, line, "Q: ")) {
+            if (pair_count >= PAIRS_MAX) break;
+            if (pair_count > 0) try w.writeAll(" · ");
+            pair_count += 1;
+            active = .question;
+            wrote_answer = false;
+        } else if (std.mem.startsWith(u8, line, "A: ") and pair_count > 0) {
+            active = .answer;
+            const part = std.mem.trim(u8, line[3..], SPACES);
+            if (part.len > 0) {
+                try write_one_line(w, part);
+                wrote_answer = true;
+            }
+        } else if (std.mem.startsWith(u8, line, "  ") and active == .answer) {
+            const part = std.mem.trim(u8, line[2..], SPACES);
+            if (part.len > 0) {
+                if (wrote_answer) try w.writeByte(' ');
+                try write_one_line(w, part);
+                wrote_answer = true;
+            }
+        }
+    }
+}
+
+/// The options shown, in order: a rank's current order, else the options matching `filter`
+/// (case-insensitive substring over label, description and section; all when `filter` is blank).
+/// reference: src/gui/app_ask.odin:743 (`ask_shown_opts`)
+pub fn shown_options(
+    q: Question,
+    draft: *const Draft,
+    filter: []const u8,
+    out: []u32,
+) []u32 {
+    assert(out.len >= q.options.len);
+    if (q.kind == .rank and draft.order.len == q.options.len) {
+        @memcpy(out[0..q.options.len], draft.order);
+        return out[0..q.options.len];
+    }
+    const needle = std.mem.trim(u8, filter, SPACES);
+    var count: usize = 0;
+    for (q.options, 0..) |option, index| {
+        if (needle.len > 0 and !option_matches(option, needle)) continue;
+        out[count] = @intCast(index);
+        count += 1;
+    }
+    return out[0..count];
+}
+
+/// Case-insensitive match of `needle` inside `"<label> <description> <section>"`.
+fn option_matches(option: Option, needle: []const u8) bool {
+    const parts = [_][]const u8{ option.label, " ", option.description, " ", option.section };
+    var total: usize = 0;
+    for (parts) |part| total += part.len;
+    if (needle.len > total) return false;
+    var start: usize = 0;
+    while (start + needle.len <= total) : (start += 1) {
+        var matched = true;
+        for (needle, 0..) |want, offset| {
+            const got = joined_byte(&parts, start + offset);
+            if (std.ascii.toLower(got) != std.ascii.toLower(want)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
+
+fn joined_byte(parts: *const [5][]const u8, index: usize) u8 {
+    var at = index;
+    for (parts) |part| {
+        if (at < part.len) return part[at];
+        at -= part.len;
+    }
+    unreachable;
+}
+
+/// Whether option `index` of `q` carries a preview.
+/// reference: src/gui/app_ask.odin:764 (`ask_preview_opt.has`)
+pub fn has_preview(q: Question, index: usize) bool {
+    return index < q.options.len and q.options[index].preview.kind != .none;
+}
+
+/// The option whose preview shows: the highlighted one, else the first picked, else the
+/// recommended one; null when none or the chosen option itself has no preview.
+/// reference: src/gui/app_ask.odin:763 (`ask_preview_opt`)
+pub fn preview_opt(q: Question, draft: *const Draft, hi: ?u32) ?u32 {
+    if (hi) |index| {
+        if (index < q.options.len) return if (has_preview(q, index)) index else null;
+    }
+    for (0..q.options.len) |index| {
+        if (is_picked(draft, index)) {
+            return if (has_preview(q, index)) @intCast(index) else null;
+        }
+    }
+    for (q.options, 0..) |option, index| {
+        if (option.recommended and has_preview(q, index)) return @intCast(index);
+    }
+    return null;
+}
+
+/// An option's preview as Markdown: code, diff or command in a fenced block, an image, or text.
+/// reference: src/gui/app_ask.odin:773 (`ask_preview_md`)
+pub fn preview_markdown(
+    arena: Allocator,
+    q: Question,
+    index: ?u32,
+) Allocator.Error![]const u8 {
+    const at = index orelse return "";
+    if (at >= q.options.len) return "";
+    const option = q.options[at];
+    const p = option.preview;
+    return switch (p.kind) {
+        .none => "",
+        .image => arena.print("![{s}]({s})", .{
+            option.label,
+            if (p.path.len > 0) p.path else p.text,
+        }),
+        .text => p.text,
+        .code, .diff, .command => {
+            const lang = if (p.lang.len > 0)
+                p.lang
+            else if (p.kind == .diff)
+                "diff"
+            else if (p.kind == .command)
+                "sh"
+            else
+                "";
+            return arena.print("**{s}**\n```{s}\n{s}\n```", .{
+                option.label,
+                lang,
+                std.mem.trimEnd(u8, p.text, SPACES),
+            });
+        },
+    };
 }
 
 // JSON fields: an absent field, or one of another type, reads as empty.

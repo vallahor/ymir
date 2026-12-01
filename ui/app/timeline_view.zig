@@ -50,6 +50,7 @@ pub const Find = find_file.Find;
 const markdown = @import("markdown.zig");
 const rich_block = @import("rich_block.zig");
 const rich_view = @import("rich_block_view.zig");
+const ask = @import("ask.zig");
 const turn_card = @import("turn_card.zig");
 const tool_row = @import("tool_row.zig");
 
@@ -153,6 +154,10 @@ pub const LineKind = enum(u8) {
     no_output,
     /// The last output line of a folded running tool.
     last_line,
+    /// A question line of an expanded `ask_user` row (`ask_pairs_block`).
+    ask_question,
+    /// An answer line of an expanded `ask_user` row (`ask_pairs_block`).
+    ask_answer,
 };
 
 /// A line: its row, and its part of the row's body (of its extra for `failure`, of its block
@@ -341,6 +346,129 @@ pub const View = struct {
     open_diff_turn: u32 = 0,
     /// The timeline was busy at the last `build`: its end can end the last row's turn.
     built_busy: bool = false,
+    /// Pending quote or Related jump to scroll into view (`app_ask_refs.odin:74`).
+    goto_pending: ?Goto = null,
+    /// Pulsed byte range of a quoted message (`app_ask_refs.odin:78`, `app_select.odin:30`).
+    pulse: ?Pulse = null,
+
+    pub const PULSE_MS: u64 = 2000;
+
+    pub const Pulse = struct {
+        row: u32,
+        lo: u32,
+        hi: u32,
+        started_ms: u64,
+    };
+
+    pub const Goto = struct {
+        row: u32,
+        lo: u32,
+        hi: u32,
+        in_output: bool,
+    };
+
+    /// Scrolls the timeline to `row` and pulses `lo..hi` of its text or expanded tool output.
+    /// reference: src/gui/app_ask_refs.odin:74 (`ask_goto`)
+    pub fn goto(
+        view: *View,
+        ctx: *Context,
+        timeline: *const Timeline,
+        row: u32,
+        lo: u32,
+        hi: u32,
+        in_output: bool,
+    ) void {
+        if (row >= timeline.row_count()) return;
+        view.goto_pending = .{ .row = row, .lo = lo, .hi = hi, .in_output = in_output };
+        view.away = true;
+        view.follow_requested = false;
+        view.cursor = null;
+        if (hi > lo) {
+            view.pulse = .{ .row = row, .lo = lo, .hi = hi, .started_ms = ctx.now_ms };
+            ctx.wake_at(ctx.now_ms +| PULSE_MS, @src());
+        } else {
+            view.pulse = null;
+        }
+        if (in_output) {
+            switch (timeline.row(row).kind) {
+                .tool_call, .command => if (!view.open.isSet(row)) view.set_open(row, true),
+                else => {},
+            }
+        }
+        ctx.refresh(@src());
+    }
+
+    fn marks_of(view: *const View, ctx: *Context, row: RowView) Marks {
+        var marks = Marks.of(&view.find, row);
+        if (view.pulse) |p| {
+            if (p.row == row.index and ctx.now_ms -| p.started_ms < PULSE_MS) {
+                marks.body = row.body;
+                marks.pulse = .{ .row = .of(p.row), .start = p.lo, .end = p.hi };
+                ctx.wake_at(p.started_ms +| PULSE_MS, @src());
+            }
+        }
+        return marks;
+    }
+
+    /// Resolves a pending `goto` to a wrapped line index after layout.
+    fn reveal_goto(view: *View, ctx: *Context, timeline: *const Timeline) ?u32 {
+        const target = view.goto_pending orelse return null;
+        if (target.row >= timeline.row_count() or target.row >= view.rows.items.len) {
+            view.goto_pending = null;
+            return null;
+        }
+        if (view.rows.items[target.row].group.get()) |head| {
+            if (!view.groups_open.isSet(head)) {
+                view.groups_open.set(head);
+                view.starts_valid = @min(view.starts_valid, head);
+                ctx.refresh(@src());
+                return null;
+            }
+        }
+        const item = timeline.row(target.row);
+        const header: u32 = @intFromBool(view.rows.items[target.row].group.get() == target.row);
+        const lines = view.row_lines(target.row);
+        for (lines, 0..) |line, i| {
+            const bytes = switch (line.kind) {
+                .user,
+                .text,
+                .quote,
+                .code,
+                .list,
+                .heading,
+                .output,
+                .table_head,
+                .table_body,
+                => item.body[line.start..][0..line.len],
+                else => continue,
+            };
+            const part = switch (line.kind) {
+                .heading => markdown.heading_of(bytes).?.content,
+                .list => markdown.list_item_of(bytes).?.content,
+                else => bytes,
+            };
+            const base = part.ptr - item.body.ptr;
+            const start = base + line.piece_start;
+            const end = base + (if (line.piece_end > 0) line.piece_end else part.len);
+            if (start < target.hi and end > target.lo) {
+                view.goto_pending = null;
+                const at = view.line_starts.items[target.row] +| header +| @as(u32, @intCast(i));
+                return if (at < view.line_count()) at else null;
+            }
+        }
+        if (target.in_output and !view.output_full.isSet(target.row)) {
+            for (lines) |line| {
+                if (line.kind != .output_bar or line.len == 0) continue;
+                view.output_full.set(target.row);
+                view.check_from = @min(view.check_from, target.row);
+                ctx.refresh(@src());
+                return null;
+            }
+        }
+        view.goto_pending = null;
+        const first = view.line_starts.items[target.row] +| header;
+        return if (first < view.line_count()) first else null;
+    }
 
     /// A card's Open diff or file row, once after the frame: the turn's number and the file
     /// ("": the whole turn). The view owns the path until the next click.
@@ -465,6 +593,8 @@ pub const View = struct {
         view.web_len = 0;
         view.source_len = 0;
         view.shift = 0;
+        view.goto_pending = null;
+        view.pulse = null;
         view.forget();
     }
 
@@ -659,6 +789,8 @@ pub const View = struct {
             .output_bar,
             .no_output,
             .last_line,
+            .ask_question,
+            .ask_answer,
             .blank,
             .user,
             .text,
@@ -874,9 +1006,11 @@ pub const View = struct {
         else
             null;
         const has_card = tail_kind == .card_head or tail_kind == .card_node;
-        // A folded group or an empty message shows no lines: a card keeps its row apart.
+        const is_ask = row.detail == .tool and row.detail.tool.verb == .ask_user;
+        // A folded group or an empty message shows no lines: a card or ask keeps its row apart.
+        // reference: src/gui/app_compact_live.odin:53 (ask_user is not foldable)
         entry.foldable = row.kind == .tool_call and row.state != .failed and
-            row.patch.len == 0 and !has_card;
+            row.patch.len == 0 and !has_card and !is_ask;
         entry.empty_message = view.cached.items.len == start;
         // A row with no lines heads no group.
         if (entry.empty_message) entry.foldable = false;
@@ -1023,6 +1157,12 @@ pub const View = struct {
         if (!entry.covered) {
             if (!try view.add_patch(gpa, row, entry.open)) return false;
         }
+        // reference: src/gui/app_layout.odin:737-738 (expanded ask_user: Q and A pairs)
+        if (entry.open and row.detail == .tool and row.detail.tool.verb == .ask_user and
+            ask.has_pairs(row.body))
+        {
+            return view.add_ask_pairs(gpa, row, layout);
+        }
         if (entry.open) {
             if (!try view.add_input(gpa, row, layout)) return false;
         }
@@ -1114,6 +1254,78 @@ pub const View = struct {
         }
         const bar: Line = .{ .row = row.index, .kind = .output_bar, .len = @intFromBool(tall) };
         return view.add(gpa, bar);
+    }
+
+    /// Expanded `ask_user` row: wrapped question (dim) and indented answer lines.
+    /// reference: src/gui/app_ask.odin:720 (`ask_pairs_block`)
+    fn add_ask_pairs(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        layout: Layout,
+    ) Allocator.Error!bool {
+        const body = row.body;
+        const trimmed = std.mem.trim(u8, body, " \t\r\n\x0b\x0c");
+        const lead = measure_width(layout.measure, indent_and_space(depth_of(row) + 1));
+        const answer_indent = measure_width(layout.measure, "  ");
+        const q_width = @max(1, layout.width - lead);
+        const a_width = @max(1, layout.width - lead - answer_indent);
+        var runs_buf: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        for ([_][]const u8{ "User chose: ", "User answered: " }) |prefix| {
+            if (std.mem.startsWith(u8, trimmed, prefix)) {
+                const slice = trimmed[prefix.len..];
+                const start: u32 = @intCast(slice.ptr - body.ptr);
+                const base: Line = .{
+                    .row = row.index,
+                    .kind = .ask_answer,
+                    .start = start,
+                    .len = @intCast(slice.len),
+                };
+                const runs = plain_runs(slice, .ui, &runs_buf);
+                try view.add_pieces(gpa, layout.measure, base, slice, runs, a_width);
+                return true;
+            }
+        }
+        const Active = enum { none, question, answer };
+        var active: Active = .none;
+        var pairs_seen: u32 = 0;
+        var pos: usize = @intCast(trimmed.ptr - body.ptr);
+        const end_pos = pos + trimmed.len;
+        while (pos < end_pos) {
+            if (view.cached.items.len - view.row_start >= LINES_MAX) return false;
+            const nl = std.mem.findScalarPos(u8, body, pos, '\n') orelse end_pos;
+            const line_end = @min(nl, end_pos);
+            const raw_line = std.mem.trimEnd(u8, body[pos..line_end], "\r");
+            pos = if (nl < end_pos) nl + 1 else end_pos;
+            var kind: ?LineKind = null;
+            var content: []const u8 = "";
+            if (std.mem.startsWith(u8, raw_line, "Q: ")) {
+                if (pairs_seen >= ask.PAIRS_MAX) break;
+                pairs_seen += 1;
+                active = .question;
+                kind = .ask_question;
+                content = raw_line[3..];
+            } else if (std.mem.startsWith(u8, raw_line, "A: ") and pairs_seen > 0) {
+                active = .answer;
+                kind = .ask_answer;
+                content = raw_line[3..];
+            } else if (std.mem.startsWith(u8, raw_line, "  ") and active != .none) {
+                kind = if (active == .question) .ask_question else .ask_answer;
+                content = raw_line[2..];
+            }
+            const line_kind = kind orelse continue;
+            const start: u32 = @intCast(content.ptr - body.ptr);
+            const base: Line = .{
+                .row = row.index,
+                .kind = line_kind,
+                .start = start,
+                .len = @intCast(content.len),
+            };
+            const width = if (line_kind == .ask_question) q_width else a_width;
+            const runs = plain_runs(content, .ui, &runs_buf);
+            try view.add_pieces(gpa, layout.measure, base, content, runs, width);
+        }
+        return true;
     }
 
     fn invalidate_offset(view: *View, line: u32) void {
@@ -1636,7 +1848,7 @@ fn input_of(row: RowView) []const u8 {
         .tool => |tool| switch (tool.verb) {
             .codemode => if (tool.block_kind == .script) row.block else row.subject,
             .bash, .shell_list => row.subject,
-            .read, .edit, .write, .ls, .other => "",
+            .read, .edit, .write, .ls, .ask_user, .other => "",
         },
         else => "",
     };
@@ -1648,7 +1860,7 @@ fn input_language(row: RowView) []const u8 {
         .tool => |tool| switch (tool.verb) {
             .codemode => "lua",
             .bash, .shell_list => "sh",
-            .read, .edit, .write, .ls, .other => "",
+            .read, .edit, .write, .ls, .ask_user, .other => "",
         },
         else => "",
     };
@@ -2143,9 +2355,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     view.rows_seen = rows_now;
     if (view.follow_requested) view.away = false;
+    if (view.pulse) |p| {
+        if (ctx.now_ms -| p.started_ms >= View.PULSE_MS) view.pulse = null;
+    }
     const finding = view.find.shown;
-    const force = finding and view.find.go;
-    const reveal = if (force) view.find.reveal(view, ctx, timeline) else if (finding)
+    const goto_force = view.goto_pending != null;
+    const force = (finding and view.find.go) or goto_force;
+    const reveal = if (goto_force)
+        view.reveal_goto(ctx, timeline)
+    else if (finding and view.find.go)
+        view.find.reveal(view, ctx, timeline)
+    else if (finding)
         null
     else if (view.cursor == null and view.away)
         null
@@ -2256,14 +2476,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const lines = view.cached.items[entry.start + start .. entry.start + offset];
             if (!cells and line.first and entry.steer) try steer_tag(ctx, row.index);
             if (cells) {
-                try cell_bubble(Marks.of(&view.find, row), ctx, row, lines, inset);
+                try cell_bubble(view.marks_of(ctx, row), ctx, row, lines, inset);
             } else {
                 const trailing = band(view, ctx, last_index);
                 const bottom = bubble_edge(ctx, last);
                 try bubble(
                     &view.selection,
                     timeline.row_revision(row.index),
-                    Marks.of(&view.find, row),
+                    view.marks_of(ctx, row),
                     ctx,
                     row,
                     lines,
@@ -2720,7 +2940,7 @@ fn draw_fence(
             const offset = if (view.shifted(line) and view.unwrapped.contains(key)) shift else 0;
             const visible = cut(ctx, .mono, piece, offset);
             try draw_fence_code(
-                if (line.input) .{} else Marks.of(&view.find, row),
+                if (line.input) .{} else view.marks_of(ctx, row),
                 ctx,
                 visible,
                 line.start + line.piece_start + @as(u32, @intCast(piece.len - visible.len)),
@@ -2867,7 +3087,7 @@ fn draw_grid(
     diff: ?*DiffView,
 ) Error!u32 {
     const initial = view.line_at(first);
-    const marks = Marks.of(&view.find, row);
+    const marks = view.marks_of(ctx, row);
     const grid = view.grids.getPtr(.{ .row = row.index, .start = initial.block_start }).?;
     const columns = markdown.table_cells(part_of(initial, row)).count;
     const scale = rich_scale(ctx);
@@ -3229,7 +3449,7 @@ fn draw_line(
 ) Error!void {
     const part = part_of(line, row);
     // Find marks offsets in the row's body; an input line is not a part of it.
-    const marks: Marks = if (line.input) .{} else Marks.of(&view.find, row);
+    const marks: Marks = if (line.input) .{} else view.marks_of(ctx, row);
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
     const site: LinkSite = .{ .view = view, .row = &row };
     switch (line.kind) {
@@ -3419,7 +3639,23 @@ fn draw_line(
                 else
                     .{ .add = 0, .del = 0 };
                 const has_counts = changed.add + changed.del > 0;
-                const subject = if (shell.kind == .read) shell.target else first_line(row.subject);
+                const raw_subject = if (shell.kind == .read)
+                    shell.target
+                else
+                    first_line(row.subject);
+                var plain_buf: [LINE_BYTES_MAX]u8 = undefined;
+                const subject = if (verb == .ask_user)
+                    ask.plain_slice(raw_subject, &plain_buf)
+                else
+                    raw_subject;
+                var ans_buf: [LINE_BYTES_MAX]u8 = undefined;
+                const ask_ans: []const u8 = if (verb == .ask_user) ans: {
+                    var aw: std.Io.Writer = .fixed(&ans_buf);
+                    ask.row_answer(&aw, row.body) catch |err| switch (err) {
+                        error.WriteFailed => {},
+                    };
+                    break :ans aw.buffered();
+                } else "";
                 // reference: src/gui/app_tools.odin:542-549 ("exit N" of a failed command)
                 const exit = if ((verb == .bash or verb == .shell_list) and !active)
                     tool_row.exit_code(row.body).code
@@ -3433,7 +3669,34 @@ fn draw_line(
                     std.mem.count(u8, input_of(row), "\n");
                 // The marks at the right: an X for a failed call, then the hidden lines.
                 const marks_right = hidden > 0 or failed or has_counts or exit_shown;
-                if (subject.len > 0) {
+                // reference: src/gui/app_tools.odin:561-574 ("question · answer")
+                if (verb == .ask_user and ask_ans.len > 0) {
+                    _ = try ymui.row_begin(ctx, @src(), .{
+                        .tag = "ask_row_summary",
+                        .width = .grow,
+                        .clip_x = true,
+                        .align_y = .center,
+                        .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
+                    });
+                    if (subject.len > 0) {
+                        _ = try ymui.label(ctx, @src(), clip(subject), .{
+                            .role = .ui,
+                            .color = .muted,
+                            .wrap = .none,
+                        });
+                        _ = try ymui.label(ctx, @src(), " · ", .{
+                            .role = .ui,
+                            .color = .muted,
+                            .wrap = .none,
+                        });
+                    }
+                    _ = try ymui.label(ctx, @src(), clip(ask_ans), .{
+                        .role = .ui,
+                        .color = .text,
+                        .wrap = .none,
+                    });
+                    ymui.row_end(ctx);
+                } else if (subject.len > 0) {
                     // A file chip keeps its size: a spacer takes the room after it.
                     const grow = marks_right and !file;
                     _ = try ymui.row_begin(ctx, @src(), .{
@@ -3447,7 +3710,7 @@ fn draw_line(
                     });
                     if (file) try file_badge(ctx, @src(), subject);
                     _ = try ymui.label(ctx, @src(), clip(subject), .{
-                        .role = if (file or verb == .ls) .ui else .mono,
+                        .role = if (file or verb == .ls or verb == .ask_user) .ui else .mono,
                         .wrap = .none,
                     });
                     ymui.row_end(ctx);
@@ -3694,6 +3957,30 @@ fn draw_line(
                 .wrap = .none,
             });
         },
+        // reference: src/gui/app_ask.odin:720-738 (`ask_pairs_block`)
+        .ask_question => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            var plain_buf: [LINE_BYTES_MAX]u8 = undefined;
+            const piece = piece_of(part, line);
+            const shown = ask.plain_slice(piece, &plain_buf);
+            _ = try ymui.label(ctx, @src(), clip(shown), .{
+                .tag = "ask_pair_question",
+                .role = .ui,
+                .color = .muted,
+                .wrap = .none,
+            });
+        },
+        .ask_answer => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            try app_file.blank(ctx, @src(), "  ");
+            const piece = piece_of(part, line);
+            _ = try ymui.label(ctx, @src(), clip(piece), .{
+                .tag = "ask_pair_answer",
+                .role = .ui,
+                .color = .text,
+                .wrap = .none,
+            });
+        },
         // reference: src/gui/app_tools.odin:732-741, src/i18n/i18n.odin:817
         .no_output => {
             try code_lead(ctx, row);
@@ -3782,6 +4069,7 @@ fn call_label(row: RowView, buffer: *[tool_row.LABEL_BYTES_MAX]u8) []const u8 {
         .bash, .shell_list => "Ran",
         .ls => "Listed",
         .codemode => "Script",
+        .ask_user => "Asked",
         .other => CALL_LABELS.get(row.title) orelse tool_row.tool_label(row.title, buffer),
     };
 }
