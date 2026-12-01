@@ -306,6 +306,12 @@ fn open_session(
     if (app.current()) |before| {
         before_len = before.len;
         @memcpy(before_bytes[0..before_len], before);
+        if (!std.mem.eql(u8, before, id)) {
+            if (app.pending_dialog_cancels.collect_open(before, &app.timeline) > 0) {
+                app.card.answered = true;
+                try cancel_pending_dialogs(app, client, arena);
+            }
+        }
     }
     try app.reserve_session(id);
     const subscribed = try client.subscribe(arena, .{ .session = id, .snapshot = .full });
@@ -550,6 +556,30 @@ fn perform_intent(
             try end_session(app, client, arena, taken.session(), taken.trash);
         },
         .read_plan => try read_plan(app, client, arena, project),
+        .cancel_dialogs => try cancel_pending_dialogs(app, client, arena),
+        .quit_pause_workers => {
+            // S8 wire RPC `workers/pause` is not yet on 5b996bb6; settle cleanly so quit completes.
+            app.quit_dialog.pause_completed();
+        },
+        .cleanup_request => {
+            if (app.cleanup.take_request()) |req| {
+                // S8 wire RPCs `workers/cleanup_plan` and `workers/cleanup_resolve` are not yet on
+                // 5b996bb6; report unavailability cleanly into the modal state machine.
+                switch (req.action) {
+                    .plan => app.cleanup.apply_plan(
+                        req.generation,
+                        &.{},
+                        &.{},
+                        "Worker cleanup requires host support",
+                    ),
+                    .keep, .retry, .discard => app.cleanup.apply_result(
+                        req.generation,
+                        &.{},
+                        "Worker cleanup requires host support",
+                    ),
+                }
+            }
+        },
     }
     if (app.plan.take_read()) try read_plan(app, client, arena, project);
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
@@ -841,6 +871,28 @@ fn respond(app: *App, client: *Client, arena: Allocator, answer: card_file.Answe
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
     };
+}
+
+/// Sends a `{ cancelled = true }` response for every pending open dialog collected by
+/// `app.cancel_all_dialogs` (src/gui/app_dialogs.odin:75).
+fn cancel_pending_dialogs(app: *App, client: *Client, arena: Allocator) Error!void {
+    var pending = app.pending_dialog_cancels;
+    app.pending_dialog_cancels.clear();
+    for (pending.slice()) |entry| {
+        const session = try arena.dupe(u8, entry.session());
+        const request = try arena.dupe(u8, entry.request());
+        var decision_obj: std.json.ObjectMap = .{};
+        try decision_obj.put(arena, "cancelled", .{ .bool = true });
+        const params: wire.Params(.@"request/respond") = .{
+            .session = session,
+            .request = request,
+            .decision = .{ .object = decision_obj },
+        };
+        _ = client.call(arena, .@"request/respond", params) catch |err| switch (err) {
+            error.Remote => continue,
+            else => |other| return other,
+        };
+    }
 }
 
 /// Change the skill in the session and reload the two lists. A refusal shows its reason.

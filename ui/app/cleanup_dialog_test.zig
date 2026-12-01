@@ -1,0 +1,242 @@
+//! Tests for the worker cleanup modal: shortcut blocking, run deduplication,
+//! discard preview formatting, resolve result toasts, and multi-worker selection.
+
+const std = @import("std");
+const ymui = @import("ymui");
+const app_file = @import("app.zig");
+const CleanupDialog = @import("CleanupDialog.zig");
+
+const testing = std.testing;
+const App = app_file.App;
+const Context = ymui.Context;
+
+// reference: src/gui/app_cleanup_test.odin:25
+test "cleanup dialog: open modal blocks session shortcuts and restores them on close" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s1", .title = "Main", .status = .idle }});
+    try app.set_current("s1");
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer t.deinit();
+
+    app.cleanup.open_worker(.{
+        .id = "w1",
+        .label = "Fix auth",
+        .result = "needs you: dirty worktree",
+        .needs_you = true,
+        .dirty = true,
+        .reclaimable_bytes = 4 * 1024 * 1024,
+    });
+    const sidebar_before = app.panels.shown(.left);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Fix auth") != null);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "dirty worktree") != null);
+
+    // Cmd+B (sidebar toggle) is blocked while the cleanup modal is open.
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'b', .mods = .{ .super = true } } });
+    _ = try ymui.renderer.run_frame(ctx, &t, &app);
+    try testing.expectEqual(sidebar_before, app.panels.shown(.left));
+    try testing.expect(app.cleanup.open);
+
+    // Escape closes the modal and restores shortcuts.
+    try t.push(.{ .key = .{ .code = .escape } });
+    _ = try ymui.renderer.run_frame(ctx, &t, &app);
+    try testing.expect(!app.cleanup.open);
+}
+
+// reference: src/gui/app_cleanup.odin:222
+test "cleanup dialog: add_run deduplicates, strips prefix, and filters by project" {
+    var k: CleanupDialog = .{};
+    const w1: CleanupDialog.WorkerInput = .{
+        .id = "r1",
+        .label = "Refactor parser",
+        .result = "needs you: 2 uncommitted files",
+        .project_dir = "/proj/a",
+        .needs_you = true,
+    };
+    const w2: CleanupDialog.WorkerInput = .{
+        .id = "r2",
+        .label = "Add tests",
+        .result = "unmerged commits",
+        .project_dir = "/proj/b",
+        .needs_you = true,
+    };
+    const w3: CleanupDialog.WorkerInput = .{
+        .id = "r3",
+        .label = "gamma",
+        .project_dir = "/proj/a",
+        .needs_you = false,
+    };
+
+    k.add_run(w1);
+    k.add_run(w1); // duplicate ignored
+    try testing.expectEqual(@as(usize, 1), k.items().len);
+    try testing.expectEqualStrings("Refactor parser", k.items()[0].label());
+    try testing.expectEqualStrings("2 uncommitted files", k.items()[0].why());
+
+    const all = [_]CleanupDialog.WorkerInput{ w1, w2, w3 };
+    var out: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+    try testing.expectEqual(@as(usize, 1), CleanupDialog.waiting_in(&all, "/proj/a", &out).len);
+    try testing.expectEqual(@as(usize, 1), CleanupDialog.waiting_in(&all, "/proj/b", &out).len);
+    try testing.expectEqual(@as(usize, 2), CleanupDialog.waiting_in(&all, "", &out).len);
+}
+
+// reference: src/gui/app_cleanup.odin:60
+test "cleanup dialog: discard plan formats trees/artefacts and ignores stale gen" {
+    var k: CleanupDialog = .{};
+    k.open_worker(.{ .id = "r1", .label = "Lane 1", .needs_you = true });
+    k.start(.plan);
+    const req = k.take_request() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(CleanupDialog.Action.plan, req.action);
+    try testing.expectEqual(@as(u32, 1), req.count);
+    try testing.expectEqualStrings("r1", req.id_at(0));
+
+    // Stale generation is ignored.
+    k.apply_plan(req.generation + 99, &.{}, &.{}, "");
+    try testing.expectEqual(CleanupDialog.PlanState.reading, k.plan_state);
+
+    // Matching generation populates formatted lines.
+    const trees = [_]CleanupDialog.DiscardTree{
+        .{ .path = "/wt/a", .branch = "feat/a" },
+        .{ .path = "/wt/b", .branch = "" },
+    };
+    const arts = [_][]const u8{"2 unmerged commits"};
+    k.apply_plan(req.generation, &trees, &arts, "");
+    try testing.expectEqual(CleanupDialog.PlanState.ready, k.plan_state);
+    try testing.expectEqual(@as(u32, 3), k.plan_line_count);
+    try testing.expectEqualStrings("worktree /wt/a and branch feat/a", k.plan_lines[0].text());
+    try testing.expectEqualStrings("worktree /wt/b", k.plan_lines[1].text());
+    try testing.expectEqualStrings("2 unmerged commits", k.plan_lines[2].text());
+
+    // Closing retires generation so late replies are ignored.
+    k.close();
+    try testing.expect(!k.open);
+    try testing.expectEqual(CleanupDialog.PlanState.idle, k.plan_state);
+}
+
+// reference: src/gui/app_cleanup.odin:184
+test "cleanup dialog: resolve results produce exact toast messages and close modal" {
+    const cases = [_]struct {
+        action: CleanupDialog.Action,
+        failed: []const u8,
+        want_toast: []const u8,
+        want_failed: bool,
+    }{
+        .{
+            .action = .keep,
+            .failed = "",
+            .want_toast = "Kept: its files stay",
+            .want_failed = false,
+        },
+        .{
+            .action = .retry,
+            .failed = "",
+            .want_toast = "Cleaned up",
+            .want_failed = false,
+        },
+        .{
+            .action = .discard,
+            .failed = "",
+            .want_toast = "Discarded",
+            .want_failed = false,
+        },
+        .{
+            .action = .retry,
+            .failed = "busy lock",
+            .want_toast = "Cleanup: busy lock",
+            .want_failed = true,
+        },
+    };
+
+    for (cases) |c| {
+        var k: CleanupDialog = .{};
+        k.open_worker(.{ .id = "r1", .label = "Lane 1", .needs_you = true });
+        k.act(c.action);
+        const req = k.take_request() orelse return error.TestUnexpectedResult;
+        try testing.expect(k.busy());
+        k.apply_result(req.generation, &.{"r1"}, c.failed);
+        const res = k.tick();
+        try testing.expect(res.finished);
+        try testing.expectEqual(c.want_failed, res.failed);
+        try testing.expectEqualStrings(c.want_toast, res.toast_text());
+        try testing.expectEqual(@as(u32, 1), res.ended_count);
+        try testing.expectEqualStrings("r1", res.ended_at(0));
+        try testing.expect(!k.open);
+    }
+}
+
+// reference: src/gui/app_cleanup.odin:287
+test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
+    const gpa = testing.allocator;
+    const Screen = struct {
+        cleanup: CleanupDialog = .{},
+
+        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+            try self.cleanup.draw(ctx);
+        }
+    };
+    var screen: Screen = .{};
+    const workers = [_]CleanupDialog.WorkerInput{
+        .{
+            .id = "r1",
+            .label = "Worker A",
+            .result = "dirty worktree",
+            .project_dir = "/p",
+            .needs_you = true,
+            .dirty = true,
+            .reclaimable_bytes = 2 * 1024 * 1024,
+        },
+        .{
+            .id = "r2",
+            .label = "Worker B",
+            .result = "unmerged branch",
+            .project_dir = "/p",
+            .needs_you = true,
+            .unmerged = true,
+            .reclaimable_bytes = 3 * 1024 * 1024,
+        },
+    };
+    screen.cleanup.open_project(&workers, "/p");
+    try testing.expectEqual(@as(u64, 5 * 1024 * 1024), screen.cleanup.selected_reclaimable_bytes());
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer t.deinit();
+
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Clean up workers") != null);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Worker A") != null);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Worker B") != null);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Reclaimable:") != null);
+
+    // Toggle first item off -> reclaimable size drops to 3 MB.
+    try t.click_tag(ctx, "wcu_run_select");
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(!screen.cleanup.runs[0].selected);
+    try testing.expectEqual(@as(u64, 3 * 1024 * 1024), screen.cleanup.selected_reclaimable_bytes());
+
+    // Single-worker modal offers Discard changes... -> confirm stage -> Esc goes back.
+    screen.cleanup.open_worker(workers[1]);
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Cleanup waits for you") != null);
+    try t.click_tag(ctx, "wcu_discard");
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(screen.cleanup.confirm);
+    const plan_req = screen.cleanup.take_request() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(CleanupDialog.Action.plan, plan_req.action);
+    try testing.expectEqual(@as(u32, 1), plan_req.count);
+    try testing.expectEqualStrings("r2", plan_req.id_at(0));
+
+    // Back from discard confirm returns to main cleanup view without closing modal.
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Discard its changes?") != null);
+    try t.push(.{ .key = .{ .code = .escape } });
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(screen.cleanup.open);
+    try testing.expect(!screen.cleanup.confirm);
+}
