@@ -158,6 +158,26 @@ pub const Toasts = struct {
         return toasts.history[0..toasts.history_count];
     }
 
+    /// True when `text` was recorded as an error toast that is no longer active on screen.
+    pub fn is_dismissed_error(toasts: *const Toasts, text: []const u8) bool {
+        if (text.len == 0 or toasts.history_count == 0) return false;
+        const shown = clip_utf8(text, TEXT_BYTES_MAX);
+        var in_history = false;
+        for (toasts.history[0..toasts.history_count]) |entry| {
+            if (std.mem.eql(u8, entry.text(), shown)) {
+                in_history = true;
+                break;
+            }
+        }
+        if (!in_history) return false;
+        for (toasts.list[0..toasts.count]) |toast| {
+            if (toast.kind == .failure and std.mem.eql(u8, toast.text(), shown)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// Adds a toast at the bottom; with `TOAST_MAX` shown, the oldest goes.
     pub fn push(toasts: *Toasts, kind: Kind, text: []const u8, until_ms: u64) void {
         if (kind == .success) assert(text.len <= PATH_BYTES_MAX);
@@ -485,6 +505,7 @@ fn error_card(
     bytes: []const u8,
     button: []const u8,
     count: u32,
+    lift_y: f32,
 ) ErrorMessage {
     const metrics = ctx.metrics;
     const measure = ctx.measure.?;
@@ -493,7 +514,10 @@ fn error_card(
     const sides = 2 * (metrics.gap(.lg) + metrics.gap(.lg));
     const padding = 2 * metrics.gap(.md);
     const count_float: f32 = @floatFromInt(count);
-    const room = metrics.size.height - 2 * metrics.gap(.xl) - (count_float - 1) * metrics.gap(.md);
+    const room = @max(
+        0,
+        metrics.size.height - lift_y - 2 * metrics.gap(.xl) - (count_float - 1) * metrics.gap(.md),
+    );
     const rows = @floor((room / count_float - padding) / label.height);
     const limit: u8 = @intFromFloat(std.math.clamp(rows, 1, ERROR_LINES_MAX));
     var message: ErrorMessage = .{ .width = @max(0, card.width.fixed - sides - controls) };
@@ -511,7 +535,9 @@ pub fn stack_base_y(ctx: *const Context, toast_width: f32) f32 {
     const base = ctx.metrics.size.height - margin;
     const composer_id = ctx.find_tag("prompt_card") orelse return base;
     const c = ctx.box_of(composer_id) orelse return base;
-    if (c.x + c.width > ctx.metrics.size.width - toast_width - margin and c.y < base) {
+    if (c.x + c.width > ctx.metrics.size.width - toast_width - margin and
+        c.y < base and c.y - 8 * scale >= 160 * scale)
+    {
         return @min(base, c.y - 8 * scale);
     }
     return base;
@@ -587,7 +613,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             .info => null,
         };
         const message = if (pixel and toast.kind == .failure)
-            error_card(ctx, &card, toast.text(), button_text.?, toasts.count)
+            error_card(ctx, &card, toast.text(), button_text.?, toasts.count, lift_y)
         else
             null;
         const card_id = try ymui.box_begin(ctx, @src(), card);
@@ -605,6 +631,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
                     .failure, .success => {
                         try ctx.copy(toast.text());
                         toast.copied = true;
+                        ctx.refresh(@src());
                     },
                     .disk => {
                         action = .open_storage;

@@ -138,11 +138,73 @@ pub const Window = struct {
     fff: settings_fff.State = .{},
     plugins: settings_plugins.Plugins = .{},
     prices: model_prices.PricesUi = .{},
+    general_thinking_buf: [thinking_levels.LEVEL_BYTES_MAX]u8 = undefined,
+    general_thinking_len: u8 = 0,
     thinking_project: thinking_levels.ProjectThinkingView = .{},
     /// Local reopen-on-default setting until the server exposes a reopen key.
     reopen_default: bool = false,
     /// Optional YMIR_TOOLS override value ("all" or "codemode") shown on the Tools row.
     tools_env: ?model_tools.Mode = null,
+
+    fn general_thinking(window: *const Window) []const u8 {
+        return window.general_thinking_buf[0..window.general_thinking_len];
+    }
+
+    fn set_general_thinking(window: *Window, value: []const u8) void {
+        const len = @min(value.len, window.general_thinking_buf.len);
+        @memcpy(window.general_thinking_buf[0..len], value[0..len]);
+        window.general_thinking_len = @intCast(len);
+    }
+
+    fn draw_general_thinking(window: *Window, ctx: *Context, narrow: bool) Error!void {
+        if (!narrow) {
+            switch (try thinking_levels.draw_general_row(ctx, &window.select, window.general_thinking())) {
+                .none => {},
+                .reset => {
+                    window.set_general_thinking("");
+                    ctx.refresh(@src());
+                },
+                .set => |val| {
+                    window.set_general_thinking(val);
+                    ctx.refresh(@src());
+                },
+            }
+            return;
+        }
+        const current = window.general_thinking();
+        const line = try controls.settings_row_begin(ctx, @src(), .{
+            .tag = "thinking_general_row",
+            .title = "Thinking",
+            .description = "How much the model thinks before it answers; adaptive: the model " ++
+                "decides. A session takes it when it starts; its model menu changes a session's own.",
+            .dirty = current.len > 0,
+            .control_below = true,
+        });
+        defer controls.settings_row_end(ctx);
+        if (line.reset) {
+            window.set_general_thinking("");
+            ctx.refresh(@src());
+            return;
+        }
+        const normalized = if (thinking_levels.Level.parse(current)) |lvl| lvl.name() else current;
+        if (try thinking_levels.thinking_select(
+            ctx,
+            &window.select,
+            "thinking_general",
+            "",
+            normalized,
+        )) |picked| {
+            window.set_general_thinking(if (std.mem.eql(u8, picked, "adaptive")) "" else picked);
+            ctx.refresh(@src());
+        }
+    }
+
+    fn ensure_project_thinking_root(window: *Window, project_root: []const u8, now_ms: u64) void {
+        const root = if (project_root.len > 0) project_root else "project";
+        if (!std.mem.eql(u8, window.thinking_project.root(), root)) {
+            window.thinking_project.read(root, "", now_ms);
+        }
+    }
 
     pub fn shortcut(key: ymui.event.Key) bool {
         const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
@@ -276,13 +338,15 @@ pub const Window = struct {
         if (palette.shown and palette.level == .settings) palette.close();
         const editing = palette.shown;
         const sizes = Sizes.of(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{
+        const root_id = ymui.id.make(.none, @src(), .none);
+        try ymui.element.box_open(ctx, root_id, .{
+            .direction = .column,
             .tag = "settings_window",
             .width = .grow,
             .height = .grow,
             .fill = .background,
         });
-        defer ymui.column_end(ctx);
+        defer ymui.box_end(ctx);
         ctx.tab_group_begin(0, true);
         defer ctx.tab_group_end();
         // The menu takes its presses and keys before the rows under it.
@@ -1007,9 +1071,10 @@ pub const Window = struct {
             else
                 null;
             try @import("settings_themes.zig").draw(ctx, &window.select, themes);
+            try SettingsPages.draw_appearance_scale(ctx, client_settings, contrast);
             try @import("spacing_settings.zig").draw(ctx, spacing, fonts, ui_font, code_font);
             try controls.section_header(ctx, @src(), "Layout", .{});
-            try SettingsPages.draw_appearance(ctx, client_settings, contrast);
+            try SettingsPages.draw_appearance_layout(ctx, client_settings);
             return action;
         }
         if (page == .chat and pixel) {
@@ -1020,6 +1085,21 @@ pub const Window = struct {
             return null;
         }
         if (page == .projects and pixel) {
+            window.ensure_project_thinking_root(worker_opts.project_root, ctx.now_ms);
+            const project_name = if (worker_opts.project_root.len > 0)
+                std.fs.path.basename(worker_opts.project_root)
+            else
+                "project";
+            switch (try thinking_levels.draw_project_row(
+                ctx,
+                &window.select,
+                &window.thinking_project,
+                project_name,
+                window.general_thinking(),
+            )) {
+                .none => {},
+                .reset, .set => ctx.refresh(@src()),
+            }
             const action = if (main_session and page_has_schema_rows(palette, page))
                 try window.schema_rows(ctx, palette, status, page)
             else
@@ -1065,6 +1145,9 @@ pub const Window = struct {
             return action;
         }
         if (page == .workers and pixel) {
+            window.ensure_project_thinking_root(worker_opts.project_root, ctx.now_ms);
+            worker_opts.general_thinking = window.general_thinking();
+            worker_opts.project_thinking = &window.thinking_project;
             const action = if (main_session)
                 try window.schema_rows(ctx, palette, status, page)
             else
@@ -1106,7 +1189,8 @@ pub const Window = struct {
                 .color = .muted,
             });
             if (page == .general and pixel) {
-                try SettingsPages.draw_general(ctx, client_settings);
+                try SettingsPages.draw_general(ctx, &window.select, client_settings);
+                try window.draw_general_thinking(ctx, sizes.narrow);
             } else if (page == .security and pixel) {
                 try SettingsPages.draw_security_local(ctx, client_settings);
             } else if (page == .advanced) {
@@ -1117,7 +1201,10 @@ pub const Window = struct {
         const result = switch (page) {
             .general => blk: {
                 const schema_action = try window.schema_rows(ctx, palette, status, page);
-                if (pixel) try SettingsPages.draw_general(ctx, client_settings);
+                if (pixel) {
+                    try SettingsPages.draw_general(ctx, &window.select, client_settings);
+                    try window.draw_general_thinking(ctx, sizes.narrow);
+                }
                 break :blk schema_action;
             },
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),

@@ -7,11 +7,9 @@ a11y_keys_diff: git branches (the work folder is no git repo): does not draw "=f
 a11y_keys_menus: needs host state: workers
 a11y_keys_tips: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
 a11y_status: sidebar: no project groups: does not draw "No Project" (line 17)
-ask: timeline: no ask_user card (Other row, line 19)
 ask_long: timeline: no ask_user card (=Select, line 25)
 ask_other_grows: timeline: no ask_user card (Other row, line 15)
 ask_queue_gap: does not draw "queued while it works" (line 11)
-ask_refs: timeline: no ask_user card (your request · You, line 22)
 ask_rich: does not draw "=Embedded" (line 12)
 authorized_continuation: the Working-for status: does not draw "Working for" (line 4)
 automatic_notices: needs host state: workers
@@ -36,7 +34,6 @@ copy_turn_md: the Show Work toggle: does not draw "Show Work" (line 21)
 count_scope: the Changes view (git): does not draw "=Changes" (line 11)
 ctx_compress: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 dial: does not draw "Balanced ▾" (line 6)
-dialogs: does not draw "1/3" (line 7)
 diff_copy: does not draw "a.txt" (line 18)
 diff_files: does not draw "a.txt" (line 18)
 diff_find: git branches (the work folder is no git repo): does not draw "=feat" (line 19)
@@ -69,7 +66,6 @@ git_w1_commit: a git/jj view: stays skipped
 git_w1_stage: a git/jj view: stays skipped
 grammars_notice: needs host state: grammars
 held_continue: UnknownEventType agent (line 7)
-host_stale: toasts: no older-host notice: does not draw "The session host runs an older build of Ymir" (line 9)
 human_agent_cards: needs host state: planner
 images: timeline: the tool-group row (N tools): does not draw "1 tools" (line 5)
 jj_conflict: a git/jj view: stays skipped
@@ -115,7 +111,6 @@ panel_keep: right pane: the Changes view (git): does not draw "a01.txt" (line 8)
 panel_keep_worker: needs host state: workers
 panel_max: right pane: the Changes view (git): does not draw "a_big.txt" (line 5)
 perf_resize: timeline: the find bar (cmd+f): does not draw "ZE059Z" (line 19)
-plan_none: does not draw "This project has no open plan" (line 8)
 plan_running: needs host state: planner
 plan_tab: needs host state: planner
 plan_tool_summary: does not draw "Plan P81: Parser · 2 steps" (line 6)
@@ -133,7 +128,6 @@ qa_steppers: the reference start screen (Main, the project header and Settings):
 queue_images_sessions: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 5)
 queue_keep: needs host state: queue
 queue_scroll: does not draw "Long one" (line 18)
-queue_timeline: does not draw "Show all 4 queued" (line 26)
 rail: timeline: the message rail: the run times out after 180 s
 rail_long: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 8)
 run: drawn 1 times, want none (line 18)
@@ -148,7 +142,6 @@ settings_plugins: the reference start screen (Main, the project header and Setti
 settings_quota: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 settings_quota_migrate: needs host state: workers
 settings_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-settings_thinking: Settings: does not draw "<Oct_Gear>" (line 6)
 sidebar_dots: sidebar: no project groups: does not draw "No Project" (line 17)
 sidebar_fold_height: sidebar: no project groups: does not draw "No Project" (line 4)
 sidebar_hide: sidebar: the session context menu: does not draw "Hide session" (line 14)
@@ -158,9 +151,7 @@ sidebar_menus: sidebar: the session context menu: does not draw "Rename" (line 7
 skills: sidebar: the session … menu: does not draw "<Ellipsis>" (line 7)
 skills_auto: the session … menu: does not draw "<Ellipsis>" (line 6)
 spend_alert: needs host state: usage
-steer_edit: does not draw "Use the old parser" (line 15)
 steer_images_stop: the Working-for status: does not draw "Working for" (line 5)
-storage: settings: does not draw "<Oct_Gear>" (line 4)
 storage_worktrees: settings: does not draw "<Oct_Gear>" (line 6)
 surfaces: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 tab_stops: needs host state: workers
@@ -174,9 +165,7 @@ terminal_select: the reference start screen (Main, the project header and Settin
 themes_targino_source: settings: does not draw "<Oct_Gear>" (line 6)
 themes_workers: needs host state: workers
 thinking: does not draw "0 tools" (line 12)
-toasts: does not draw "Copy" (line 5)
 tool_output: drawn 1 times, want none (line 16)
-tool_running: does not draw "1 running shown" (line 13)
 tooltip: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
 usage_gpt: needs host state: usage
 usage_gpt_error: needs host state: usage
