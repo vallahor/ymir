@@ -5068,6 +5068,15 @@ pub const App = struct {
                     continue;
                 }
             }
+            // Control itself, with or without Shift (src/gui/app_input.odin:240).
+            if (key.code == .tab and key.mods.ctrl and !key.mods.super and !key.mods.alt) {
+                ctx.handle(event, @src());
+                if (key.action == .press) {
+                    app.center_tab_step(if (key.mods.shift) .previous else .next);
+                    ctx.refresh(@src());
+                }
+                continue;
+            }
             const pane = app.focus;
             if (pane == .diff_view and app.diff.surface == .git and app.panels.shown(.right) and
                 app.terminals.selected == null and !app.composer.image_preview.shown and
@@ -5134,6 +5143,20 @@ pub const App = struct {
                 },
             }
         }
+    }
+
+    const TabStep = enum { previous, next };
+
+    /// Control+Tab, Control+Shift+Tab: the next or previous center tab, wrapping. Main, then
+    /// the worker tabs in the order shown (src/gui/app_tabs.odin:442, center_tab_step).
+    fn center_tab_step(app: *App, step: TabStep) void {
+        const count = app.worker_tab_count() + 1;
+        const shown: u32 = if (app.active_worker_tab()) |tab| tab + 1 else 0;
+        const next = switch (step) {
+            .next => (shown + 1) % count,
+            .previous => (shown + count - 1) % count,
+        };
+        app.activate_worker_tab(if (next == 0) null else next - 1);
     }
 
     fn sidebar_key(app: *App, key_command: KeyCommand) void {

@@ -199,3 +199,46 @@ test "session jump: exact chords and row order with no open row" {
     try app.set_current(app.session_id(0));
     try testing.expectEqual(1, next.target(&app).?);
 }
+
+// reference: src/gui/app_input.odin:240 (Control+Tab, Control+Shift+Tab) and
+// src/gui/app_tabs.odin:442 (center_tab_step: Main, then the workers as shown, wrapping).
+test "keys: Control Tab steps the center tabs, Control Shift Tab steps back, both wrap" {
+    const gpa = testing.allocator;
+    const metrics_cases = [_]ymui.Metrics{
+        .cells(180, 40),
+        .pixels(.{ .width = 1480, .height = 720 }, 1),
+    };
+    const next_tab: ymui.event.Key = .{ .code = .tab, .mods = .{ .ctrl = true } };
+    const previous_tab: ymui.event.Key = .{
+        .code = .tab,
+        .mods = .{ .ctrl = true, .shift = true },
+    };
+    for (metrics_cases) |metrics| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, metrics);
+        defer t.deinit();
+        try app.set_current("s_1");
+        for ([_][]const u8{ "alpha", "bravo" }, 0..) |label, i| {
+            try app.workers.update(.{ .session = label, .state = "running" });
+            app.open_worker(@intCast(i));
+            app.toggle_worker_tab_pin(@intCast(i));
+        }
+        app.activate_worker_tab(null);
+        _ = try t.settle(ctx, &app);
+        try send(&t, ctx, &app, next_tab);
+        try testing.expectEqual(@as(?u32, 0), app.active_worker_tab());
+        try send(&t, ctx, &app, next_tab);
+        try testing.expectEqual(@as(?u32, 1), app.active_worker_tab());
+        try send(&t, ctx, &app, next_tab);
+        try testing.expectEqual(@as(?u32, null), app.active_worker_tab());
+        try send(&t, ctx, &app, previous_tab);
+        try testing.expectEqual(@as(?u32, 1), app.active_worker_tab());
+        try send(&t, ctx, &app, previous_tab);
+        try testing.expectEqual(@as(?u32, 0), app.active_worker_tab());
+        try send(&t, ctx, &app, previous_tab);
+        try testing.expectEqual(@as(?u32, null), app.active_worker_tab());
+    }
+}
