@@ -157,7 +157,18 @@ test "settings window: gear replaces the center column and keeps each region ins
         if (metrics.size.width == WIDE.size.width) try s.on_screen("sidebar");
         if (s.has("sidebar")) try testing.expect(root.x > 0);
         // The card rows are taller than the narrow window: the Thinking row is below the fold.
+        // The reference notes of the General rows (src/i18n/i18n.odin:1962) are long: in the
+        // wide window, the rows scroll until the Thinking row shows inside the window.
         if (metrics.size.height == WIDE.size.height) {
+            for (0..NAV_WHEELS_MAX) |_| {
+                const box = try s.rect("thinking");
+                if (box.y + box.height <= metrics.size.height) break;
+                try s.renderer.push(.{ .wheel = .{
+                    .position = (try s.rect("settings_rows")).center(),
+                    .delta = .{ .x = 0, .y = 1 },
+                } });
+                try s.settle();
+            }
             try s.on_screen("thinking");
             try testing.expect(s.shows("Thinking level"));
         } else try testing.expect(s.has("thinking"));
