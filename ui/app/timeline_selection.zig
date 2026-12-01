@@ -1,37 +1,61 @@
-//! A pixel selection in visible user-message runs. A view owns one session's runs.
+//! Pixel selection across visible timeline runs (user bubbles, assistant Markdown, clipped code,
+//! and tool output). A view owns one session's runs.
+//! reference: src/gui/app_select.odin:32-483
 const Selection = @This();
 const std = @import("std");
 const ymui = @import("ymui");
-const model = @import("ymir_client").timeline;
+const ymir_client = @import("ymir_client");
+const model = ymir_client.timeline;
+const wire = ymir_client.wire;
+const markdown = @import("markdown.zig");
 const view_file = @import("timeline_view.zig");
 const Context = ymui.Context;
+const Rect = ymui.metrics.Rect;
 const Point = ymui.event.Point;
 const Error = ymui.context.Error;
-const RUNS_MAX = 256;
+const RUNS_MAX = 512;
 
-const Position = struct {
+fn selectable_kind(kind: wire.ItemKind) bool {
+    return switch (kind) {
+        .user_message, .agent_message, .tool_call, .command => true,
+        else => false,
+    };
+}
+
+pub const Position = struct {
     row: model.RowIndex,
     // A row index and its model generation identify the row even after a snapshot reload.
     revision: u32,
     byte: u32,
 
-    fn valid(p: Position, timeline: *const model.Timeline) bool {
+    pub fn valid(p: Position, timeline: *const model.Timeline) bool {
         const i = @backingInt(p.row);
         if (i >= timeline.row_count() or timeline.row_revision(i) != p.revision) return false;
         const row = timeline.row(i);
-        return row.kind == .user_message and p.byte <= row.body.len;
+        return selectable_kind(row.kind) and p.byte <= row.body.len;
     }
 
-    fn before(a: Position, b: Position) bool {
+    pub fn before(a: Position, b: Position) bool {
         if (a.row == b.row) return a.byte < b.byte;
         return @backingInt(a.row) < @backingInt(b.row);
     }
 };
 
-// The existing bubble line boxes, not a second layout or a copy of the model text.
-boxes: [RUNS_MAX]ymui.Id = undefined,
-starts: [RUNS_MAX]Position = undefined,
-ends: [RUNS_MAX]u32 = undefined,
+pub const Run = struct {
+    box: ymui.Id,
+    clip_box: ymui.Id = .none,
+    start: Position,
+    end: u32,
+    role: ymui.metrics.TextRole = .ui,
+    clipped_code: bool = false,
+    left_inset: f32 = 0,
+    scroll_x: f32 = 0,
+    view_width: f32 = 0,
+    content_width: f32 = 0,
+};
+
+// Existing drawn line boxes, not a second layout or a copy of the model text.
+runs: [RUNS_MAX]Run = undefined,
 count: u32 = 0,
 layout: ?u64 = null,
 capture: ymui.Id = .none,
@@ -49,85 +73,296 @@ pub fn begin(s: *Selection, ctx: *const Context) void {
 }
 
 pub fn run(s: *Selection, box: ymui.Id, row: u32, revision: u32, start: u32, end: u32) void {
-    std.debug.assert(start <= end);
-    if (s.count == RUNS_MAX or end == start or end - start > view_file.LINE_BYTES_MAX) return;
-    s.boxes[s.count] = box;
-    s.starts[s.count] = .{ .row = .of(row), .revision = revision, .byte = start };
-    s.ends[s.count] = end;
+    s.add_run(.{
+        .box = box,
+        .start = .{ .row = .of(row), .revision = revision, .byte = start },
+        .end = end,
+    });
+}
+
+pub fn add_run(s: *Selection, r: Run) void {
+    std.debug.assert(r.start.byte <= r.end);
+    if (s.count == RUNS_MAX or r.end == r.start.byte) return;
+    if (r.end - r.start.byte > view_file.LINE_BYTES_MAX) return;
+    s.runs[s.count] = r;
     s.count += 1;
 }
 
 const Hit = struct { box: ymui.Id, position: Position };
 
-fn hit(s: *const Selection, ctx: *Context, timeline: *const model.Timeline, p: Point) ?Hit {
-    if (s.layout != ctx.frame_index) return null;
-    for (s.boxes[0..s.count], s.starts[0..s.count], s.ends[0..s.count]) |box, start, end| {
-        const target = ctx.target_of(box) orelse continue;
-        if (ctx.match_point(p, target) != .yes or !start.valid(timeline)) continue;
-        const bytes = timeline.row(@backingInt(start.row)).body[start.byte..end];
-        const x = p.x - target.box.x;
-        var at: u32 = 0;
-        var left: f32 = 0;
-        while (at < bytes.len) {
-            const after = at + ymui.text_wrap.cut_start(ctx.measure.?, .ui, bytes[at..], 1e-9);
-            const right = ctx.text_advance(.ui, bytes[0..after]);
-            if (x < (left + right) / 2) break;
-            at = after;
-            left = right;
-        }
-        var position = start;
-        position.byte += at;
-        return .{ .box = box, .position = position };
+fn byte_at_mono_x(line: []const u8, local_x: f32, cell_width: f32) u32 {
+    if (local_x <= 0 or cell_width <= 0) return 0;
+    var x: f32 = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        const step = @min(seq_len, line.len - i);
+        const adv = if (line[i] == '\t')
+            cell_width * @as(f32, @floatFromInt(markdown.TAB_COLUMNS))
+        else
+            cell_width;
+        if (local_x < x + adv / 2) return @intCast(i);
+        x += adv;
+        i += step;
     }
-    return null;
+    return @intCast(line.len);
 }
 
-fn clear(s: *Selection, ctx: *Context) void {
+fn byte_at_ui_x(ctx: *Context, role: ymui.metrics.TextRole, bytes: []const u8, x: f32) u32 {
+    if (x <= 0 or bytes.len == 0) return 0;
+    const measure = ctx.measure orelse return 0;
+    var at: u32 = 0;
+    var left: f32 = 0;
+    while (at < bytes.len) {
+        const after = at + ymui.text_wrap.cut_start(measure, role, bytes[at..], 1e-9);
+        const right = ctx.text_advance(role, bytes[0..after]);
+        if (x < (left + right) / 2) break;
+        at = after;
+        left = right;
+    }
+    return at;
+}
+
+fn rect_of(box: Rect) markdown.Rect {
+    return .{ .x = box.x, .y = box.y, .w = box.width, .h = box.height };
+}
+
+fn hit(
+    s: *const Selection,
+    ctx: *Context,
+    timeline: *const model.Timeline,
+    lane_box: Rect,
+    p: Point,
+    dragging: bool,
+) ?Hit {
+    if (s.layout != ctx.frame_index) return null;
+    const lane_rect = rect_of(lane_box);
+    const mouse_y = if (dragging and lane_rect.h > 0)
+        std.math.clamp(p.y, lane_rect.y + 1, lane_rect.y + @max(lane_rect.h - 1, 1))
+    else
+        p.y;
+    var best: ?Hit = null;
+    var best_score: f32 = std.math.inf(f32);
+    for (s.runs[0..s.count]) |r| {
+        const target = ctx.target_of(r.box) orelse continue;
+        if (!r.start.valid(timeline)) continue;
+        const row = timeline.row(@backingInt(r.start.row));
+        if (r.end > row.body.len or r.start.byte > r.end) continue;
+        const bytes = row.body[r.start.byte..r.end];
+        const base_x = target.box.x + r.left_inset;
+        const op_r: markdown.Rect = if (r.clipped_code) .{
+            .x = base_x - r.scroll_x,
+            .y = target.box.y,
+            .w = @max(r.content_width, target.box.width - r.left_inset),
+            .h = target.box.height,
+        } else .{
+            .x = base_x,
+            .y = target.box.y,
+            .w = @max(target.box.width - r.left_inset, 0),
+            .h = target.box.height,
+        };
+        const clip_r: markdown.Rect = if (r.clipped_code) blk: {
+            const view_w = if (r.view_width > 0)
+                r.view_width
+            else
+                @max(target.box.width - r.left_inset, 0);
+            const local: markdown.Rect = .{
+                .x = base_x,
+                .y = target.box.y,
+                .w = view_w,
+                .h = target.box.height,
+            };
+            const card_r = if (r.clip_box != .none)
+                if (ctx.box_of(r.clip_box)) |cb| rect_of(cb) else lane_rect
+            else
+                lane_rect;
+            break :blk local.intersect(card_r).intersect(lane_rect);
+        } else lane_rect;
+        const ch = markdown.clipped_hit_x(op_r, clip_r, p.x, mouse_y) orelse continue;
+        if (!dragging) {
+            const vis = op_r.intersect(clip_r);
+            const pad_x: f32 = if (row.kind == .user_message)
+                ctx.metrics.space(.lg) + 4
+            else
+                12;
+            const pad_y: f32 = 4;
+            if (mouse_y < vis.y - pad_y or mouse_y > vis.y + vis.h + pad_y) continue;
+            if (p.x < vis.x - pad_x or p.x > vis.x + vis.w + pad_x) continue;
+        }
+        if (ch.score >= best_score) continue;
+        const at: u32 = if (r.clipped_code or r.role == .mono) blk: {
+            const cell_w = ctx.text_advance(.mono, " ");
+            break :blk byte_at_mono_x(bytes, ch.local_x, cell_w);
+        } else byte_at_ui_x(ctx, r.role, bytes, ch.local_x);
+        var position = r.start;
+        position.byte += at;
+        best = .{ .box = r.box, .position = position };
+        best_score = ch.score;
+    }
+    return best;
+}
+
+pub fn clear(s: *Selection, ctx: *Context) void {
     ctx.capture_release(s.capture);
     s.capture = .none;
     s.anchor = null;
     s.end = null;
 }
 
-/// Borrow the text only while validating or copying this range.
-const Parts = struct {
-    head: []const u8,
-    tail: []const u8 = "",
+fn is_word_byte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
+}
 
-    fn copy(parts: Parts, ctx: *Context) Error!bool {
-        const both = parts.head.len != 0 and parts.tail.len != 0;
-        const separator = "\n\n";
-        const size = parts.head.len + parts.tail.len + (if (both) separator.len else @as(usize, 0));
-        if (size > view_file.COPY_BYTES_MAX or size > ctx.text.capacity - ctx.text.items.len) {
-            return false;
-        }
-        if (both) {
-            const span = try ctx.add_text(parts.head);
-            _ = try ctx.add_text(separator);
-            _ = try ctx.add_text(parts.tail);
-            ctx.extras.clipboard = .{ .start = span.start, .len = @intCast(size) };
-        } else {
-            try ctx.copy(if (parts.head.len > 0) parts.head else parts.tail);
-        }
-        return true;
+fn word_bounds(bytes: []const u8, pos: u32) struct { u32, u32 } {
+    if (bytes.len == 0) return .{ 0, 0 };
+    const len: u32 = @intCast(bytes.len);
+    var idx = @min(pos, len - 1);
+    if (pos == len and idx > 0 and is_word_byte(bytes[idx - 1])) idx -= 1;
+    const want_word = is_word_byte(bytes[idx]);
+    var lo = idx;
+    while (lo > 0 and is_word_byte(bytes[lo - 1]) == want_word and bytes[lo - 1] != '\n') {
+        lo -= 1;
     }
-};
+    var hi = idx + 1;
+    while (hi < len and is_word_byte(bytes[hi]) == want_word and bytes[hi] != '\n') {
+        hi += 1;
+    }
+    return .{ lo, hi };
+}
 
-fn selected_parts(s: *const Selection, timeline: *const model.Timeline) ?Parts {
+fn para_bounds(bytes: []const u8, pos: u32) struct { u32, u32 } {
+    if (bytes.len == 0) return .{ 0, 0 };
+    const len: u32 = @intCast(bytes.len);
+    const idx = @min(pos, len - 1);
+    var lo = idx;
+    while (lo > 0 and bytes[lo - 1] != '\n') lo -= 1;
+    var hi = idx;
+    while (hi < len and bytes[hi] != '\n') hi += 1;
+    return .{ lo, hi };
+}
+
+pub fn ordered(
+    s: *const Selection,
+    timeline: *const model.Timeline,
+) ?struct { Position, Position } {
     const a = s.anchor orelse return null;
     const b = s.end orelse return null;
     if (!a.valid(timeline) or !b.valid(timeline)) return null;
     const first, const last = if (a.before(b)) .{ a, b } else .{ b, a };
-    const head = timeline.row(@backingInt(first.row)).body;
     if (first.row == last.row) {
         if (first.byte == last.byte) return null;
-        return .{ .head = head[first.byte..last.byte] };
+        return .{ first, last };
     }
     // Never bridge a tool or a hidden row.
     if (@backingInt(last.row) != @backingInt(first.row) + 1) return null;
+    const head = timeline.row(@backingInt(first.row)).body;
     if (first.byte == head.len and last.byte == 0) return null;
-    const tail = timeline.row(@backingInt(last.row)).body;
-    return .{ .head = head[first.byte..], .tail = tail[0..last.byte] };
+    return .{ first, last };
+}
+
+pub fn is_citable(s: *const Selection, timeline: *const model.Timeline) bool {
+    if (s.capture != .none) return false;
+    const first, const last = s.ordered(timeline) orelse return false;
+    return timeline.row(@backingInt(first.row)).kind == .agent_message and
+        timeline.row(@backingInt(last.row)).kind == .agent_message;
+}
+
+pub fn end_box(s: *const Selection, ctx: *const Context, timeline: *const model.Timeline) ?Rect {
+    _, const last = s.ordered(timeline) orelse return null;
+    var matched: ?Rect = null;
+    for (s.runs[0..s.count]) |r| {
+        if (r.start.row != last.row) continue;
+        if (last.byte < r.start.byte or last.byte > r.end) continue;
+        if (ctx.box_of(r.box)) |b| matched = b;
+    }
+    return matched;
+}
+
+/// Copies the current selection into `ctx.extras.clipboard`, returning `false` if empty or over
+/// `COPY_BYTES_MAX` without leaving a partial write in `ctx.text`.
+pub fn copy_selected(
+    s: *const Selection,
+    ctx: *Context,
+    timeline: *const model.Timeline,
+) Error!bool {
+    const first, const last = s.ordered(timeline) orelse return false;
+    const first_i = @backingInt(first.row);
+    const last_i = @backingInt(last.row);
+    const separator = "\n\n";
+    var size: usize = 0;
+    var pieces: usize = 0;
+    var i = first_i;
+    while (i <= last_i) : (i += 1) {
+        const row = timeline.row(i);
+        if (!selectable_kind(row.kind)) continue;
+        const lo: usize = if (i == first_i) first.byte else 0;
+        const hi: usize = if (i == last_i) last.byte else row.body.len;
+        if (lo >= hi or hi > row.body.len) continue;
+        if (pieces > 0) size += separator.len;
+        size += hi - lo;
+        pieces += 1;
+    }
+    if (size == 0 or size > view_file.COPY_BYTES_MAX or
+        size > ctx.text.capacity - ctx.text.items.len)
+    {
+        return false;
+    }
+    var start_offset: ?u32 = null;
+    var written: usize = 0;
+    i = first_i;
+    while (i <= last_i) : (i += 1) {
+        const row = timeline.row(i);
+        if (!selectable_kind(row.kind)) continue;
+        const lo: usize = if (i == first_i) first.byte else 0;
+        const hi: usize = if (i == last_i) last.byte else row.body.len;
+        if (lo >= hi or hi > row.body.len) continue;
+        if (written > 0) _ = try ctx.add_text(separator);
+        const span = try ctx.add_text(row.body[lo..hi]);
+        if (start_offset == null) start_offset = span.start;
+        written += 1;
+    }
+    if (start_offset) |start| {
+        ctx.extras.clipboard = .{ .start = start, .len = @intCast(size) };
+    }
+    return true;
+}
+
+/// Formats the selected text into `out` as a Markdown blockquote (`> line\n\n`) for citations.
+/// reference: src/gui/app_select.odin:488-499
+pub fn write_cite_body(
+    s: *const Selection,
+    timeline: *const model.Timeline,
+    out: *std.Io.Writer,
+) std.Io.Writer.Error!bool {
+    const first, const last = s.ordered(timeline) orelse return false;
+    const first_i = @backingInt(first.row);
+    const last_i = @backingInt(last.row);
+    var wrote_any = false;
+    var i = first_i;
+    while (i <= last_i) : (i += 1) {
+        const row = timeline.row(i);
+        if (!selectable_kind(row.kind)) continue;
+        const lo: usize = if (i == first_i) first.byte else 0;
+        const hi: usize = if (i == last_i) last.byte else row.body.len;
+        if (lo >= hi or hi > row.body.len) continue;
+        const trimmed = std.mem.trim(u8, row.body[lo..hi], "\n");
+        if (trimmed.len == 0) continue;
+        if (wrote_any) try out.writeAll(">\n");
+        var iter = std.mem.splitScalar(u8, trimmed, '\n');
+        while (iter.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, " \t\r");
+            if (line.len > 0) {
+                try out.writeAll("> ");
+                try out.writeAll(line);
+            } else {
+                try out.writeByte('>');
+            }
+            try out.writeByte('\n');
+        }
+        wrote_any = true;
+    }
+    if (wrote_any) try out.writeByte('\n');
+    return wrote_any;
 }
 
 /// Find and the active pane get first refusal. Pointer and key events then run in input order.
@@ -165,18 +400,40 @@ pub fn input(
                 if (mouse.button != .left) continue;
                 if (mouse.action == .press) {
                     s.clear(ctx);
-                    if (mouse.clicks != 1 or ctx.match(event, lane, @src()) != .yes) continue;
-                    const at = s.hit(ctx, timeline, mouse.position) orelse continue;
-                    s.anchor = at.position;
-                    s.capture = at.box;
-                    ctx.capture_set(at.box);
-                    cursor.* = @backingInt(at.position.row);
+                    if (ctx.match(event, lane, @src()) != .yes) continue;
+                    const at = s.hit(ctx, timeline, lane.box, mouse.position, false) orelse
+                        continue;
+                    const row_i = @backingInt(at.position.row);
+                    cursor.* = row_i;
+                    if (mouse.clicks == 2 or mouse.clicks == 3) {
+                        const body = timeline.row(row_i).body;
+                        const lo, const hi = if (mouse.clicks == 2)
+                            word_bounds(body, at.position.byte)
+                        else
+                            para_bounds(body, at.position.byte);
+                        if (hi > lo) {
+                            s.anchor = .{
+                                .row = at.position.row,
+                                .revision = at.position.revision,
+                                .byte = lo,
+                            };
+                            s.end = .{
+                                .row = at.position.row,
+                                .revision = at.position.revision,
+                                .byte = hi,
+                            };
+                        }
+                    } else {
+                        s.anchor = at.position;
+                        s.capture = at.box;
+                        ctx.capture_set(at.box);
+                    }
                 } else {
                     if (s.capture == .none) continue;
                     s.extend(ctx, timeline, lane, mouse.position);
                     ctx.capture_release(s.capture);
                     s.capture = .none;
-                    if (s.selected_parts(timeline) == null) s.clear(ctx);
+                    if (s.ordered(timeline) == null) s.clear(ctx);
                 }
             },
             .motion => |motion| {
@@ -189,12 +446,12 @@ pub fn input(
                 if (key.code == .escape and key.mods.is_none()) {
                     s.clear(ctx);
                 } else if (letter_c and key.mods.is_command()) {
-                    const range = s.selected_parts(timeline) orelse {
+                    if (s.ordered(timeline) == null) {
                         s.clear(ctx);
                         continue;
-                    };
+                    }
                     // Reject an oversized range once, without falling back to a whole-row copy.
-                    if (!try range.copy(ctx)) s.clear(ctx);
+                    if (!try s.copy_selected(ctx, timeline)) s.clear(ctx);
                 } else continue;
             },
             .focus_lost => {
@@ -215,29 +472,92 @@ fn extend(
     lane: ymui.context.Target,
     p: Point,
 ) void {
-    s.end = null;
-    if (ctx.match_point(p, lane) != .yes) return;
-    const at = s.hit(ctx, timeline, p) orelse return;
+    if (p.y < lane.box.y or p.y > lane.box.y + lane.box.height) {
+        s.end = null;
+        return;
+    }
+    const at = s.hit(ctx, timeline, lane.box, p, true) orelse {
+        s.end = null;
+        return;
+    };
     s.end = at.position;
 }
 
+// reference: src/gui/app_select.odin:387-404 (selection text cap and atomic clipboard write)
 test "timeline selection: refuse a copy over the byte cap without a partial write" {
     const t = std.testing;
     const ctx = try Context.create(t.allocator, .{});
     defer ctx.destroy(t.allocator);
-    const bytes = try t.allocator.alloc(u8, view_file.COPY_BYTES_MAX + 1);
-    defer t.allocator.free(bytes);
-    @memset(bytes, 'a');
-    // At the cap, include a separator only when both rows contribute bytes.
-    const fits: Parts = .{ .head = bytes[0..0], .tail = bytes[1..] };
-    try t.expect(try fits.copy(ctx));
-    const before = ctx.extras.clipboard.?;
-    try t.expectEqual(view_file.COPY_BYTES_MAX, before.len);
-    const used = ctx.text.items.len;
-    const one: Parts = .{ .head = bytes };
-    try t.expect(!try one.copy(ctx));
-    const two: Parts = .{ .head = bytes[3..], .tail = "x" };
-    try t.expect(!try two.copy(ctx));
-    try t.expectEqual(before, ctx.extras.clipboard.?);
-    try t.expectEqual(used, ctx.text.items.len);
+    var timeline: model.Timeline = .init(t.allocator);
+    defer timeline.deinit();
+    const head = try t.allocator.alloc(u8, view_file.COPY_BYTES_MAX);
+    defer t.allocator.free(head);
+    @memset(head, 'a');
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const json_a = try std.fmt.allocPrint(
+        arena.allocator(),
+        "{{\"seq\":1,\"session\":\"s\",\"type\":\"item.completed\",\"data\":{{\"id\":\"u1\"," ++
+            "\"kind\":\"user_message\",\"status\":\"completed\",\"data\":{{\"text\":\"{s}\"}}}}}}",
+        .{head},
+    );
+    const json_b =
+        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"u2",
+        \\"kind":"user_message","status":"completed","data":{"text":"b"}}}
+    ;
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    _ = try timeline.apply(
+        arena.allocator(),
+        try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(), json_a, opts),
+    );
+    _ = try timeline.apply(
+        arena.allocator(),
+        try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(), json_b, opts),
+    );
+    var sel: Selection = .{
+        .anchor = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 0 },
+        .end = .{ .row = .of(1), .revision = timeline.row_revision(1), .byte = 1 },
+    };
+    try t.expect(!try sel.copy_selected(ctx, &timeline));
+    try t.expectEqual(0, ctx.text.items.len);
+    try t.expectEqual(null, ctx.extras.clipboard);
+
+    sel.end = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 1 };
+    try t.expect(try sel.copy_selected(ctx, &timeline));
+    try t.expectEqualStrings("a", ctx.event_text(ctx.extras.clipboard.?));
+}
+
+// reference: src/gui/app_select.odin:441-445,488-499 (word_at double-click & cite_body blockquote)
+test "timeline selection: word_bounds and write_cite_body match reference" {
+    const t = std.testing;
+    const text = "Alpha beta gamma delta.";
+    const lo, const hi = word_bounds(text, 12);
+    try t.expectEqualStrings("gamma", text[lo..hi]);
+
+    var timeline: model.Timeline = .init(t.allocator);
+    defer timeline.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const ev =
+        \\{"seq":1,"session":"s","type":"item.completed","data":{"id":"a1",
+        \\"kind":"agent_message","status":"completed",
+        \\"data":{"text":"Alpha beta gamma delta.\n\nSecond paragraph here.\n"}}}
+    ;
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    _ = try timeline.apply(
+        arena.allocator(),
+        try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(), ev, opts),
+    );
+    const sel: Selection = .{
+        .anchor = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 0 },
+        .end = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 47 },
+    };
+    try t.expect(sel.is_citable(&timeline));
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try t.expect(try sel.write_cite_body(&timeline, &w));
+    try t.expectEqualStrings(
+        "> Alpha beta gamma delta.\n>\n> Second paragraph here.\n\n",
+        w.buffered(),
+    );
 }
