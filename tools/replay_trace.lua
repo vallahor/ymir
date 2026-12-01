@@ -33,6 +33,9 @@
 --              changes between two replays of the same binary
 --   scout ids  "scout:08511a11-5da4-42c0-8842-bf14029b1d64:2" -> "scout:<UUID>:2": a new random
 --              id in each replay of the same binary
+--   nav hints  contiguous runs of "[in Name first-last]" lines are sorted in place: the reference
+--              binary emits parallel read navigation hints in non-deterministic order across reps
+--              (the line content and count stay unchanged; non-hint lines keep their order)
 -- A replay is void when a request did not get the answer its content asks for, or when a recorded
 -- body is shorter than its Content-Length. The replay of rep 1 of each arm is compared with the
 -- other arms and with the recorded result of the session file; reps 2 and up are compared with rep
@@ -163,6 +166,33 @@ local function notice_nonces(bodies)
   return list
 end
 
+local function is_nav_line(line)
+  return line:match('^%[in .+ %d+%-%d+%]$') ~= nil
+end
+
+local function sort_nav_runs(s)
+  if not s:find('[in ', 1, true) then return s end
+  local lines = {}
+  for l in (s .. '\n'):gmatch('([^\n]*)\n') do lines[#lines + 1] = l end
+  local i = 1
+  while i <= #lines do
+    if is_nav_line(lines[i]) then
+      local j = i
+      while j < #lines and is_nav_line(lines[j + 1]) do j = j + 1 end
+      if j > i then
+        local run = {}
+        for k = i, j do run[#run + 1] = lines[k] end
+        table.sort(run)
+        for k = i, j do lines[k] = run[k - i + 1] end
+      end
+      i = j + 1
+    else
+      i = i + 1
+    end
+  end
+  return table.concat(lines, '\n')
+end
+
 -- The normalisation of tools/payload_parity.lua, then the masks of the replay route (see the head
 -- comment).
 local function normalise(text, literals)
@@ -183,6 +213,7 @@ local function normalise(text, literals)
   s = re.gsub(s, [=[\bs\d+-[a-z0-9]{2}\b]=], 's<EV>')
   local uuid = [=[[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}]=]
   s = re.gsub(s, 'scout:' .. uuid, 'scout:<UUID>')
+  s = sort_nav_runs(s)
   return s
 end
 
