@@ -42,6 +42,7 @@ const toasts_file = @import("toasts.zig");
 const dialogs_file = @import("dialogs.zig");
 const EndSession = @import("EndSession.zig");
 const QuitDialog = @import("QuitDialog.zig");
+const ProviderUsage = @import("ProviderUsage.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 const Continuation = @import("Continuation.zig");
 const worker_tabs = @import("worker_tabs.zig");
@@ -2771,6 +2772,12 @@ pub const App = struct {
             app.more_input(ctx);
         } else if (app.skills.shown) {
             app.skills_dismiss(ctx, false);
+        }
+        if (app.status.usage.take_burn_alert()) |hours| {
+            var burn_buffer: [96]u8 = undefined;
+            const burn = std.mem.print(&burn_buffer, ProviderUsage.BURN_TEXT, .{hours}) catch
+                unreachable;
+            app.toasts.push(.info, burn, ctx.now_ms +| ProviderUsage.SPEND_TOAST_MS);
         }
         app.status.usage_popover.keys(&app.status.usage, ctx);
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);

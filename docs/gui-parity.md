@@ -201,7 +201,7 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 | F94 | `…` menu, payload | `gui/app_payload:44` [126] | The last request's segments in K tokens. | `x-ymir/payload` ✓ | missing | S |
 | F95 | Usage popup | `gui/app_usage:413` [524] | The plan's 5 h and weekly use, reset times. | G10 | missing | S |
 | F96 | Skills dropdown | `gui/app_queue:576` draw_skills_popup | The skills in force; turn one on or off. | `commands/list` ✓; on or off: G16 | partial: the status row's "Skills (N)" button and `ui/app/skills_menu.zig` (the loaded skills, the Available submenu, Manage skills…). Open: Inject and Remove on a skill, the hover card. "Manage skills…" opens the settings navigation until the Skills page (F109, G16) exists | S |
-| F97 | Spend alerts | `gui/app_spend_watch` [85] | A toast when a run loses its cache or a worker costs far more. | `worker.updated` usage ✓ | missing | S |
+| F97 | Spend alerts | `gui/app_spend_watch` [85] | A toast when a run loses its cache or a worker costs far more. | `worker.updated` usage ✓ | partial: `ui/app/ProviderUsage.zig` (the weekly burn toast). Open: the cache loss and the cost outlier toasts | S |
 | F98 | Toasts | `gui/app_toasts:167` [250] | A stack bottom right; errors with Copy and ✕; undo for a reversible action; Recent errors. | none | missing (`ui/ymui/layer.zig` has layers) | S |
 | F99 | Disk toast | `gui/app_disk` [200], `gui/app_scratch` [77] | "Only 19.5 GB left on the disk · See what takes it ×". | G18 | missing | S |
 
