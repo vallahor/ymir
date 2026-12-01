@@ -2533,8 +2533,17 @@ fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) e
     };
 }
 
+const UsageKind = enum {
+    conversation,
+    summary,
+};
+
 /// Adds the call's tokens and cost to the totals; returns where the cost came from.
 fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
+    return native.count_usage(usage, .conversation);
+}
+
+fn count_usage(native: *Native, usage: ?types.Usage, kind: UsageKind) ?telemetry.Cost {
     const got = usage orelse return null;
     // Outside the lock: the pricer reads ymir.db. The request keeps its model until it ends.
     const estimate: ?f64 = if (got.cost == null)
@@ -2549,14 +2558,18 @@ fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
         null;
     native.lock();
     defer native.unlock();
-    // A call that reports no tokens keeps the usage of the last one that did.
-    if (got.input + got.output + got.cache_read + got.cache_write > 0) native.payload.usage = got;
     const t = &native.totals;
+    if (kind == .conversation) {
+        // A call that reports no tokens keeps the usage of the last one that did.
+        if (got.input + got.output + got.cache_read + got.cache_write > 0) {
+            native.payload.usage = got;
+        }
+        t.context_tokens = @intCast(got.input + got.cache_read + got.cache_write + got.output);
+    }
     t.input += @intCast(got.input);
     t.output += @intCast(got.output);
     t.cache_read += @intCast(got.cache_read);
     t.cache_write += @intCast(got.cache_write);
-    t.context_tokens = @intCast(got.input + got.cache_read + got.cache_write + got.output);
     if (got.cost) |cost| {
         t.cost += cost;
         t.reported += 1;
@@ -2570,6 +2583,14 @@ fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
         t.unknown += 1;
         return .unknown;
     }
+}
+
+/// Clears the measured context size after a fold or a rewind dropped messages.
+fn clear_context_tokens(native: *Native) void {
+    native.context_tokens = 0;
+    native.lock();
+    defer native.unlock();
+    native.totals.context_tokens = null;
 }
 
 // Folds
@@ -2745,7 +2766,7 @@ fn fold_run(
     const ok = if (native.abort.load(.acquire)) false else sent_call: {
         const outcome = native.call_with_login(&sent, &collect, .normal, &native.abort_call);
         if (collect.oom) return error.OutOfMemory;
-        _ = native.count(collect.usage);
+        _ = native.count_usage(collect.usage, .summary);
         if (collect.usage) |usage| {
             native.run_stats.summary_input += usage.input + usage.cache_read + usage.cache_write;
             native.run_stats.summary_output += usage.output;
@@ -2805,7 +2826,7 @@ fn fold_run(
     native.run_stats.folds += 1;
     native.rewrite = .fold;
     native.fold_bytes = note.len;
-    native.context_tokens = 0;
+    native.clear_context_tokens();
     const tokens_after = fold.scale_tokens(
         fold.tokens(try native.context_view(arena, false)),
         ratio,
@@ -3422,7 +3443,7 @@ fn rewind_after(native: *Native) TurnError!void {
             }
             native.tools.folded();
             if (native.rewrite == .none) native.rewrite = .rewind;
-            native.context_tokens = 0;
+            if (dropped_count > 0) native.clear_context_tokens();
             try native.append_reminder(
                 try rewind_module.note(arena, dropped_count, report, files, step),
             );
