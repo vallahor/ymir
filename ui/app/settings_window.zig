@@ -10,6 +10,7 @@ const Spacing = @import("spacing.zig");
 const FontSettings = @import("FontSettings.zig");
 const settings_fff = @import("settings_fff.zig");
 const settings_plugins = @import("settings_plugins.zig");
+const settings_about = @import("settings_about.zig");
 const model_prices = @import("model_prices.zig");
 const thinking_levels = @import("thinking_levels.zig");
 const palette_file = @import("palette.zig");
@@ -116,6 +117,10 @@ pub const Window = struct {
     shown: bool = false,
     /// About reads local credits and has no page in the editable schema.
     schema_page: ?Page = .general,
+    /// About's build and folder facts, set once by the GUI loop.
+    about: settings_about.AboutInfo = .{},
+    /// About's Show in Finder, asked by a click; the GUI loop reveals the state folder.
+    reveal_state: bool = false,
     /// The catalog item that a search jumped to.
     anchor: ?u32 = null,
     /// The row of the anchor, from the last frame.
@@ -227,11 +232,18 @@ pub const Window = struct {
         window.search_undo.clear();
         const saved_prices = window.prices;
         const saved_tools_env = window.tools_env;
+        const saved_about = window.about;
         window.* = .{
             .search_undo = window.search_undo,
             .prices = saved_prices,
             .tools_env = saved_tools_env,
+            .about = saved_about,
         };
+    }
+
+    pub fn take_reveal_state(window: *Window) bool {
+        defer window.reveal_state = false;
+        return window.reveal_state;
     }
 
     pub fn open(window: *Window) void {
@@ -568,7 +580,6 @@ pub const Window = struct {
             palette,
             status,
             sizes,
-            clipped != null,
             chat_rich_blocks,
             shadows,
             motion,
@@ -1007,7 +1018,6 @@ pub const Window = struct {
         palette: *Palette,
         status: *const Status,
         sizes: Sizes,
-        tip: bool,
         chat_rich_blocks: *bool,
         shadows: *bool,
         motion: *Motion,
@@ -1034,10 +1044,13 @@ pub const Window = struct {
         main_session: bool,
     ) Error!?Action {
         const page = window.schema_page orelse {
-            const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
-            const rows = sizes.rows(ctx, reserve, sizes.row);
-            try @import("settings_about.zig").draw(ctx, sizes.row, rows, window.reveal > 0);
             window.reveal = 0;
+            _ = try controls.page_column_begin(ctx, @src(), .{
+                .tag = "settings_rows",
+                .max_width = controls.PAGE_WIDTH_MAX,
+            });
+            defer controls.page_column_end(ctx);
+            if (try settings_about.draw_full(ctx, window.about)) window.reveal_state = true;
             return null;
         };
         const reveal: ?ymui.Id = if (window.reveal > 0 and window.anchor_id != .none)

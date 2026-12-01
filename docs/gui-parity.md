@@ -225,7 +225,7 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 | F113 | Projects | `gui/app_settings`, `gui/app_project_list` | Known projects: pin, hide, forget. | `initialize` ✓; forget: G26 | partial: `SettingsPages.zig` `draw_projects` (not checked) | S |
 | F114 | Storage | `gui/app_storage` [139], `gui/app_disk` | What ymir keeps on disk; drop what it can rebuild; worktrees. | G18 | present: the Storage page (lane ST1) | M |
 | F115 | Voice | `gui/app_settings_mic` | The local speech model and language. | none (client) | missing | S |
-| F116 | Advanced, About | `gui/app_update` [75], `gui/app_settings` | Check for updates, recent errors; versions. | `initialize` ✓; update check: G24 | partial: `SettingsPages.zig` `draw_advanced_local`, recent errors, `settings_about.zig` (not checked against `page_advanced` row by row) | S |
+| F116 | Advanced, About | `gui/app_update` [75], `gui/app_settings` | Check for updates, recent errors; versions. | `initialize` ✓; update check: G24 | partial: Advanced rows match `page_advanced` (app_settings.odin:625-641, texts i18n.odin:1729-1734, 2245-2257); About is `settings_about.zig` `draw_full` as `settings_about` (app_settings_nav.odin:504-527): build row, state folder with Show in Finder, licences as "name · licence", grammar sections (test "settings window: About shows the build"). Open: no client version (shows 0.1.0), no grammar licence list in the GUI; update check: G24 | S |
 
 ### Input, look and tools
 

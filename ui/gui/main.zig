@@ -706,6 +706,14 @@ fn app_screen(
         init.environ_map.get("YMIR_NOTIFY"),
     );
     scan_startup_crashes(gpa, io, persistence.directory(), persistence.root, &app.toasts);
+    // Settings → About (src/gui/app_settings_nav.odin:508-509): this program and the state
+    // folder. The arguments, the environment and the state root live until the process ends.
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    app.settings_window.about = .{
+        .exe_path = if (args.len > 0) args[0] else "",
+        .state_dir = persistence.root orelse "",
+        .home_dir = init.environ_map.get("HOME") orelse "",
+    };
     var renderer: Renderer = undefined;
     try renderer.init(gpa, io, window_options("ymir", options));
     defer renderer.deinit();
@@ -973,6 +981,11 @@ fn app_loop(
             }
             if (app.storage_page.take_show()) |item| {
                 if (loop.state_root) |root| reveal_storage(renderer.io, arena, root, item);
+            }
+            if (app.settings_window.take_reveal_state()) {
+                if (builtin.os.tag == .macos) {
+                    if (loop.state_root) |root| finder_reveal(renderer.io, arena, root);
+                }
             }
             const plan_exported = app.perform_plan_export(renderer.io, home, folder, false);
             const fonts_loaded = load_system_font_catalog(app, arena);
