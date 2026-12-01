@@ -69,7 +69,7 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 |---|---|---|---|---|---|---|
 | F13 | Sidebar top row | `gui/app_sidebar` [1259] | A Search field; icons: eye (show hidden sessions), folder (open a project, ⌘O), compose (new session, ⌘⇧N). | `session/create` ✓ (a new `root` registers) | partial: `ui/app/sidebar.zig` (list, `n`) | M |
 | F14 | Pinned section | `gui/app_state` (pins), `gui/app_ctxmenu` | A "Pinned" group with a pin icon, its sessions and their age. | none (client state) | missing | S |
-| F15 | Project groups | `gui/app_project_list` [71], `gui/app_sidebar` | One collapsible group per project: name and branch (`ymir main`), its sessions, "Show 18 more"; hide a project. | `initialize` ✓, `project/sessions` ✓ (paged); branch: G01 | missing | M |
+| F15 | Project groups | `gui/app_project_list` [71], `gui/app_sidebar` | One collapsible group per project: name and branch (`ymir main`), its sessions, "Show 18 more"; hide a project. | `initialize` ✓, `project/sessions` ✓ (paged); branch: G01 | missing (Cmd+O adds a group; the others stay) | M |
 | F16 | Session row | `gui/app_sidebar:717` draw_session | Status icon, title cut with "…", age (`1d`, `3m`), unread dot, busy spinner; the open row marked. | `project/sessions` ✓ (`status`, `last_active`) | partial: `ui/app/sidebar.zig` (title, status) | S |
 | F17 | Worker tree of a session | `gui/app_sidebar:828` draw_worker, `gui/app_sidebar_card` [214], `gui/app_worker_activity` [89], `gui/app_worker_repo_counts` [156] | The open row shows `^ 15` (worker count, collapse); under it: indent arrow, status square, name, age, a state line ("Running", "Done") in colour, `+N −M` in green and red. | `workers/list` ✓, `worker.updated` ✓; name, activity, line counts: G06 | missing | M |
 | F18 | Sidebar menus | `gui/app_ctxmenu:123` [298], `gui/app_sidebar_actions` [105] | Right click on a session: clone, rename, mark unread, close, continue in another project, copy id, reveal, export as Markdown, pin. On a project: new session, copy path, pin, hide. | `session/fork` ✓, `session/update` ✓, `session/close` ✓; move: G15; trash: G14 | missing | M |
@@ -390,7 +390,7 @@ The git and jj views need none: they are excluded.
 |---|---|---|---|
 | G01 | `vcs/status` (in the table): kind, branch, base, changes, the branch list (read only) | F15 F68 | M |
 | G02 | `vcs/diff` (in the table): the patch of a file or of all, against the work tree, HEAD or a base | F68 F69 | M |
-| G03 | code spans (`x-ymir/highlight`) on `vcs/diff` and `fs/read` results | F70 F90 | M |
+| G03 | code spans (`x-ymir/highlight`) on `vcs/diff` and `fs/read` results (`fs/read`: `spans`) | F70 F90 | M |
 | G04 | `fs/list` (in the table) | F90 | S |
 | G05 | `fs/read` (in the table), with base64 for images | F87 F90 | S |
 | G06 | Worker_Info: name or role, title, activity line, started time, lines added and removed | F17 F81 | S |

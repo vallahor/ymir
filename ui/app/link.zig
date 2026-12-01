@@ -9,6 +9,7 @@ const std = @import("std");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const sidebar = @import("sidebar.zig");
+const state_file = @import("state.zig");
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
@@ -43,7 +44,7 @@ pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
 pub const Error = queue_link.Error || ymir_client.timeline.Error ||
     ymir_client.nets.ApplyError || app_file.SessionsError || ymir_client.diff.Error ||
-    @import("diff_view.zig").LoadError || error{ NoSnapshot, WrongSession };
+    @import("diff_view.zig").LoadError || error{ NoSnapshot, WrongSession, TooManyProjects };
 /// The errors of a user action that end the loop's pass because the link is gone.
 /// Every other failure of an action is a notice, and the app goes on.
 pub const LinkError = error{ Closed, NotConnected };
@@ -134,14 +135,22 @@ fn fetch_rosters(
     return page;
 }
 
+/// The page goes to the group of the app's folder; the other groups keep their rows.
 pub fn install_sessions(app: *App, page: *const SessionPage) app_file.SessionsError!void {
-    try app.set_sessions(page.sessions);
+    try install_group(app, page, sidebar.current_project(app));
+}
+
+fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.SessionsError!void {
+    try app.set_project_sessions(page.sessions, group);
     app.side.set_next_cursor(page.next);
+    app.side.next_group = group;
     app.side.background = page.background;
     app.side.folded_workers = @splat(false);
     if (page.partial) app.composer.set_notice(.info, "Worker list is partial", .{});
     for (page.sessions[0..@min(page.sessions.len, Rosters.OWNERS_MAX)], 0..) |summary, index| {
-        if (!page.received[index] or app.is_current(@intCast(index))) continue;
+        if (!page.received[index]) continue;
+        const row = app.find_session(summary.id) orelse continue;
+        if (app.is_current(row)) continue;
         if (app.view_index(summary.id)) |view| {
             const range = page.background.range(summary.id);
             app.views.items[view].dismissed.load_background(&page.background, range);
@@ -193,22 +202,27 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     } else if (app.new_draft_key.len != 0) {
         try app.composer.leave(app.gpa, app.new_draft_key);
     }
-    try install_sessions(app, page);
+    // The saved order lists the first folder, then the opened one on top
+    // (src/state/state.odin:940-954, seed_projects and add_project).
+    try state_file.seed_projects(app.gpa, &app.ui_state, app.project_root());
+    try state_file.add_project(app.gpa, &app.ui_state, root);
+    const group = try sidebar.add_project_group(app, root);
+    try install_group(app, page, group);
     enter_folder(app, root, draft_key);
     adopted = true;
 }
 
-/// The app takes `root` as its project and owns `draft_key`; the sidebar starts again.
+/// The app takes `root` as its project and owns `draft_key`; the other groups stay.
 fn enter_folder(app: *App, root: []const u8, draft_key: []u8) void {
     app.set_project_root(root);
     app.set_project(std.fs.path.basename(root));
     app.gpa.free(app.new_draft_key);
     app.new_draft_key = draft_key;
-    app.side.projects[0] = .{};
     app.side.first = 0;
     app.side.wheeled = false;
     app.side.pending = null;
     app.side.background = .{};
+    app.draft_mode = null;
 }
 
 /// The first page of the sessions when the app starts. A failure shows as a notice and the
@@ -257,6 +271,9 @@ fn read_project_draft(
         else => |other| return report(app, client, "settings/read", other),
     };
     for (read.settings) |setting| app.take_setting(setting);
+    if (app.draft_mode) |mode| {
+        app.status.current[status_file.MODE_SETTING] = @backingInt(mode);
+    }
 }
 
 /// One line on the host when it is not of the client's build `own_build` (the app passes
@@ -459,15 +476,43 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     for (values.settings) |setting| app.take_setting(setting);
 }
 
+/// A session of another group makes that group's folder the app's folder: a new session and
+/// the composer's files then use it.
+fn follow_group(app: *App, group: u8) Allocator.Error!void {
+    if (group >= app.side.project_count or group == sidebar.current_project(app)) return;
+    const root = app.side.projects[group].cwd.get();
+    if (root.len == 0) return;
+    const draft_key = try app.gpa.print("new:{s}", .{root});
+    app.gpa.free(app.new_draft_key);
+    app.new_draft_key = draft_key;
+    app.set_project_root(root);
+    app.set_project(std.fs.path.basename(root));
+}
+
 fn more_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const before = app.side.next_cursor() orelse return;
     const room = app_file.SESSIONS_MAX - app.session_count();
     if (room == 0 or !client.serves(.@"project/sessions")) return;
-    const page = try project_sessions(client, arena, project, @min(room, SESSIONS_PAGE), before);
-    try app.append_sessions(page.sessions);
+    // The cursor belongs to the group that got the first page, maybe not the app's folder.
+    const group = app.side.next_group;
+    const folder = app.side.projects[group].cwd.get();
+    const owner: Project = if (folder.len > 0) .{ .root = folder } else project;
+    const page = try project_sessions(client, arena, owner, @min(room, SESSIONS_PAGE), before);
+    try app.append_sessions(page.sessions, group);
     app.side.set_next_cursor(page.next);
-    const shown = &app.side.projects[0].shown;
+    const shown = &app.side.projects[group].shown;
     shown.* = @max(shown.*, sidebar.PROJECT_ROWS) + sidebar.PROJECT_MORE;
+}
+
+/// True when a view queued a host call outside `app.intent` that `perform` will satisfy.
+pub fn has_pending_work(app: *const App) bool {
+    return app.plan.read_pending or
+        app.grammars.census_wanted or
+        app.palette.providers.wanted != null or
+        app.settings_window.plugins.wanted != null or
+        app.nets.wanted != null or
+        app.pending_undo != null or
+        (app.current() != null and app.settings_window.fff.wanted != null);
 }
 
 /// Does what the last frame asked. A failure is a notice; only a lost link is an error.
@@ -491,7 +536,9 @@ fn perform_intent(
             app.side.pending = null;
             if (index >= app.session_count()) return;
             const id = try arena.dupe(u8, app.session_id(index));
+            const group = app.sessions.items[index].project;
             try open(app, client, arena, id);
+            try follow_group(app, group);
             if (pending) |run| {
                 if (app.workers.find(run.get())) |worker| app.open_worker(@backingInt(worker));
             }
@@ -521,7 +568,7 @@ fn perform_intent(
             try load_worker(app, client, arena, id);
         },
         .more_sessions => try more_sessions(app, client, arena, project),
-        .create => try create(app, client, arena, project),
+        .create => try create(app, client, arena, project, draft_backend(&app.status)),
         .start_chat => try start_chat(app, client, arena, project),
         .start_worktree => try start_worktree(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
@@ -707,8 +754,56 @@ fn trust(app: *App, client: *Client, arena: Allocator) Error!void {
     app.diff_pending = true;
 }
 
-fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
-    const backend = app.status.driver().backend_name();
+const DraftSettings = struct {
+    model_bytes: [status_file.MODEL_BYTES_MAX]u8 = undefined,
+    model_len: u8 = 0,
+    thinking: []const u8 = "",
+    thinking_read_only: bool = false,
+    mode: ?[]const u8 = null,
+    backend: ?[]const u8 = null,
+
+    fn model(self: *const DraftSettings) []const u8 {
+        return self.model_bytes[0..self.model_len];
+    }
+
+    fn has_any(self: *const DraftSettings) bool {
+        return self.model_len != 0 or self.mode != null;
+    }
+};
+
+fn draft_backend(status: *const status_file.Status) ?[]const u8 {
+    if (status.driver().backend_name()) |explicit| return explicit;
+    if (status.is_antigravity()) return @import("security_flow.zig").ANTIGRAVITY_BACKEND;
+    if (status.is_claude_code()) return @import("security_flow.zig").CLAUDE_BACKEND;
+    return null;
+}
+
+fn mode_setting_name(mode: status_file.Mode) []const u8 {
+    return status_file.SETTINGS[status_file.MODE_SETTING].values[@backingInt(mode)];
+}
+
+fn capture_draft(app: *const App) DraftSettings {
+    const status = &app.status;
+    var out: DraftSettings = .{
+        .thinking = @tagName(status.thinking_level()),
+        .thinking_read_only = status.thinking_read_only(),
+        .mode = if (app.draft_mode) |m| mode_setting_name(m) else null,
+        .backend = draft_backend(status),
+    };
+    const m = status.model();
+    const n = @min(m.len, out.model_bytes.len);
+    @memcpy(out.model_bytes[0..n], m[0..n]);
+    out.model_len = @intCast(n);
+    return out;
+}
+
+fn create(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+    backend: ?[]const u8,
+) Error!void {
     const params: wire.SessionCreateParams = switch (project) {
         .id => |id| .{ .project = id, .backend = backend },
         .root => |root| .{ .root = root, .backend = backend },
@@ -723,9 +818,9 @@ fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!
 /// model and thinking level that the start view saved for the project.
 fn start_chat(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     if (app.current() != null) return;
-    const pin = app.status.model().len != 0;
-    try create(app, client, arena, project);
-    if (pin) try pin_draft_settings(app, client, arena);
+    const draft = capture_draft(app);
+    try create(app, client, arena, project, draft.backend);
+    if (draft.has_any()) try pin_draft_settings(app, client, arena, draft);
 }
 
 /// Start worktree on the start view (lesson 128): creates a git worktree via
@@ -765,9 +860,9 @@ fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project
     };
     app.start_worktree.close();
     const wt_project: Project = .{ .root = created.path };
-    const pin = app.status.model().len != 0;
-    try create(app, client, arena, wt_project);
-    if (pin) try pin_draft_settings(app, client, arena);
+    const draft = capture_draft(app);
+    try create(app, client, arena, wt_project, draft.backend);
+    if (draft.has_any()) try pin_draft_settings(app, client, arena, draft);
 }
 
 /// Storage -> Worktrees: reads host worktree summaries and discards requested finished/clean
@@ -953,12 +1048,16 @@ fn submit(
     }
     // Opening the first session clears draft options. Capture this submission first.
     const exclude = app.composer.exclude;
+    var draft: ?DraftSettings = null;
     if (app.current() == null) {
-        const pin = app.status.model().len != 0;
-        try create(app, client, arena, project);
-        app.pin_draft_settings = pin;
+        const captured = capture_draft(app);
+        try create(app, client, arena, project, captured.backend);
+        if (captured.has_any()) {
+            draft = captured;
+            app.pin_draft_settings = true;
+        }
     }
-    if (app.pin_draft_settings) try pin_draft_settings(app, client, arena);
+    if (app.pin_draft_settings) try pin_draft_settings(app, client, arena, draft);
     if (app.composer.shell()) |kind| return exec(app, client, arena, kind, exclude);
     const session = try arena.dupe(u8, app.current().?);
     if (is_compact(app.composer.text())) {
@@ -1330,15 +1429,28 @@ fn load_model_catalog(
 }
 
 /// Copy a saved draft model and effort to the session before it receives its first prompt.
-fn pin_draft_settings(app: *App, client: *Client, arena: Allocator) Error!void {
+fn pin_draft_settings(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    captured: ?DraftSettings,
+) Error!void {
     const id = app.current().?;
-    const model = app.status.model();
+    const model = if (captured) |*d| d.model() else app.status.model();
+    const level = if (captured) |*d| d.thinking else @tagName(app.status.thinking_level());
+    const thinking_ro = if (captured) |*d| d.thinking_read_only else app.status.thinking_read_only();
+    const mode = if (captured) |*d|
+        d.mode
+    else if (app.draft_mode) |m|
+        mode_setting_name(m)
+    else
+        null;
     var values: std.json.ObjectMap = .{};
     if (model.len != 0) try values.put(arena, "model", .{ .string = model });
-    const level = @tagName(app.status.thinking_level());
-    if (!app.status.thinking_read_only()) {
+    if (!thinking_ro and level.len != 0) {
         try values.put(arena, "thinking", .{ .string = level });
     }
+    if (mode) |m| try values.put(arena, "mode", .{ .string = m });
     if (values.count() > 0) {
         _ = try client.call(arena, .@"settings/write", .{
             .session = id,
@@ -1347,6 +1459,7 @@ fn pin_draft_settings(app: *App, client: *Client, arena: Allocator) Error!void {
         });
     }
     app.pin_draft_settings = false;
+    app.draft_mode = null;
     try read_session(app, client, arena, id);
 }
 
@@ -1492,11 +1605,14 @@ fn write_project_draft(
     project: Project,
     chosen: palette_file.Chosen,
 ) Error!void {
-    switch (chosen) {
-        .setting => |setting| if (setting.setting != status_file.MODE_SETTING) return,
-        .model, .typed, .thinking => {},
+    const is_mode = switch (chosen) {
+        .setting => |setting| blk: {
+            if (setting.setting != status_file.MODE_SETTING) return;
+            break :blk true;
+        },
+        .model, .typed, .thinking => false,
         .toggle, .number, .text, .reset, .model_of, .context, .model_tools, .sandbox => return,
-    }
+    };
     const write = app.palette.write_of(chosen) orelse return;
     var params: wire.SettingsWriteParams = .{
         .session = "",
@@ -1508,7 +1624,33 @@ fn write_project_draft(
         .id => |id| params.project = id,
         .root => |root| params.root = root,
     }
-    _ = try client.call(arena, .@"settings/write", params);
+    _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+        error.Remote => {
+            // Untrusted working tree or narrower shared policy: cannot widen `.ymir/local/settings.json`
+            // before a session exists, so keep the launch choice in memory until session creation pins it.
+            if (client.last_error.kind == .conflict) {
+                if (chosen == .model or chosen == .typed or chosen == .thinking) {
+                    app.take_setting(.{ .key = write.key, .value = write.value });
+                    if (chosen == .model and write.value == .string) {
+                        const entry = app.palette.entries.items[chosen.model];
+                        app.status.set_model_name(app.palette.text(entry.detail));
+                    }
+                    return;
+                }
+                if (is_mode and std.mem.eql(u8, client.last_error.message(), "mode would widen project policy")) {
+                    app.take_setting(.{ .key = write.key, .value = write.value });
+                    app.draft_mode = if (app.status.current[status_file.MODE_SETTING]) |idx|
+                        @fromBackingInt(idx)
+                    else
+                        null;
+                    return;
+                }
+            }
+            return err;
+        },
+        else => return err,
+    };
+    if (is_mode) app.draft_mode = null;
     try read_project_draft(app, client, arena, project);
     if (chosen == .model and write.value == .string) {
         if (std.mem.eql(u8, app.status.model(), write.value.string)) {
@@ -1762,7 +1904,7 @@ pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const
         return;
     };
     if (bytes.len > size) return app.files.missing();
-    app.files.receive_source(app.gpa, bytes, size) catch |err| {
+    app.files.receive_source(app.gpa, bytes, size, result.spans) catch |err| {
         app.files.missing();
         return err;
     };

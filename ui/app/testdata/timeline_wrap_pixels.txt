@@ -28,10 +28,13 @@ scissor_start 58,131 0x0
 scissor_end 0,0 0x0
 text 68,124 49x14 role=small color=accent "running"
 rectangle 14,146 96x46 color=selection radius=round tag=session_1
-text 33,162 14x14 role=ui color=danger "△" icon=pyramid
-scissor_start 58,169 6x0
+text 33,154 14x14 role=ui color=danger "△" icon=pyramid
+scissor_start 58,161 6x0
 scissor_end 0,0 0x0
-text 74,162 28x14 role=small color=danger "idle"
+text 74,154 28x14 role=small color=danger "idle"
+scissor_start 32,176 70x16
+text 58,176 42x14 role=small color=muted "Faile…"
+scissor_end 0,0 0x0
 text 33,200 14x14 role=ui color=warning "△" icon=pyramid
 scissor_start 58,207 0x0
 scissor_end 0,0 0x0

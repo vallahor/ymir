@@ -885,7 +885,96 @@ test "tool card: a tab in an output line and in a diff line is four columns wide
     try open_group(&edit);
     const diff = try edit.frame();
     const plus = try label_box(&diff, "+");
-    try testing.expectEqual(plus.x + 5 * plus.width, (try label_box(&diff, "b")).x);
+    // The sign, its 8 px gap in pixels (user 12-01: the Diff panel's text pad), then the tab.
+    try testing.expectEqual(plus.x + 5 * plus.width + 8, (try label_box(&diff, "b")).x);
+}
+
+// no reference test: user 12-01, the bar and the sign of a diff line take the Zed theme's
+// version_control.added and version_control.deleted (targino.json) when the theme has them
+test "tool card: a diff line's bar and sign take the theme's diff inks" {
+    var edit = try MarkdownFrame.init_tool(
+        "edit",
+        "\"args\":{\"path\":\"a.lua\",\"oldText\":\"a\",\"newText\":\"b\"}",
+        "completed",
+    );
+    defer edit.deinit();
+    try open_group(&edit);
+    const diff = try edit.frame();
+    const theme = &edit.ctx.options.theme;
+    const add_ink = theme.diff_add_ink orelse return error.NoDiffInk;
+    const remove_ink = theme.diff_remove_ink orelse return error.NoDiffInk;
+    var signs: u32 = 0;
+    var bars: u32 = 0;
+    for (diff.commands) |cmd| switch (cmd.kind) {
+        .text => |text| {
+            const shown = diff.bytes(text.text);
+            const ink = if (std.mem.eql(u8, shown, "+"))
+                add_ink
+            else if (std.mem.eql(u8, shown, "-")) remove_ink else continue;
+            if (cmd.data == .none) return error.NoInk;
+            const data = edit.ctx.data.items[@backingInt(cmd.data)];
+            try testing.expectEqual(ink, data.ink_override.?);
+            signs += 1;
+        },
+        .rectangle => |rect| {
+            const ink = std.meta.eql(rect.color, add_ink) or std.meta.eql(rect.color, remove_ink);
+            if (ink and cmd.box.width == 2) bars += 1;
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(u32, 2), signs);
+    try testing.expectEqual(@as(u32, 2), bars);
+}
+
+/// A frame of one user message with `text` and `images` attached PNG images.
+fn user_images_frame(text: []const u8, images: u32) !MarkdownFrame {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    errdefer f.deinit();
+    const arena = f.arena.allocator();
+    var list: std.ArrayList(u8) = .empty;
+    for (0..images) |i| {
+        if (i > 0) try list.append(arena, ',');
+        try list.appendSlice(arena, "{\"mime_type\":\"image/png\",\"base64\":\"AA==\"}");
+    }
+    const json = try arena.print(
+        "{{\"snapshot_seq\":1," ++
+            "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"items\":[{{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":{f},\"images\":[{s}]}}}}]}}",
+        .{ std.json.fmt(text, .{}), list.items },
+    );
+    try f.load(json);
+    return f;
+}
+
+// reference: src/gui/app_layout.odin:583-587 (the chips over the bubble, only when the text has
+// no inline "[Image #n]" chip) and :1138-1152 (right to left, an image icon, "image" / "image %d")
+test "user bubble: image chips show over the bubble only without an inline image marker" {
+    var inline_marker = try user_images_frame("fiz pelo settings e [Image #1]", 1);
+    defer inline_marker.deinit();
+    _ = try inline_marker.frame();
+    try testing.expectEqual(null, inline_marker.ctx.find_tag("image_chips"));
+
+    var attached = try user_images_frame("look", 2);
+    defer attached.deinit();
+    const result = try attached.frame();
+    const chips_id = attached.ctx.find_tag("image_chips") orelse return error.NoChips;
+    const chips = attached.ctx.box_of(chips_id) orelse return error.NoChips;
+    const bubble_id = attached.ctx.find_tag("user_bubble") orelse return error.NoBubble;
+    const bubble_box = attached.ctx.box_of(bubble_id) orelse return error.NoBubble;
+    try testing.expect(chips.y + chips.height <= bubble_box.y);
+    const first = try label_box(&result, "image 1");
+    const second = try label_box(&result, "image 2");
+    try testing.expect(first.x < second.x);
+    var icons: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        const data = attached.ctx.data.items[@backingInt(cmd.data)];
+        if (data.icon == .image and chips.contains(.{ .x = cmd.box.x + 1, .y = cmd.box.y + 1 })) {
+            icons += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 2), icons);
 }
 
 fn wheel_up(f: *MarkdownFrame) !void {
@@ -1123,6 +1212,68 @@ test "script card: a tall output shows its end, Show all shows the rest, Copy co
     const kept = @min(lines.items.len, ymui.testing.clipboard_bytes_max);
     try testing.expectEqualStrings(lines.items[0..kept], f.renderer.clipboard_text());
     _ = try text_at(try f.record(), "\"Copied\"");
+}
+
+// reference: src/gui/app_tools.odin:736-748 (a tall output is a box that scrolls, starting
+// at its end) and src/ui/widgets.odin:208-222 (the wheel over the innermost scroll region moves
+// it, not the list); src/ui/ui.odin:372-378 (its bar shows while the box is hovered)
+test "script card: the wheel over a tall output scrolls its lines and not the timeline" {
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(gpa);
+    for (1..41) |n| try lines.print(gpa, "{s}line {d}", .{ if (n == 1) "" else "\n", n });
+    var f = try script_card_frame(0, lines.items);
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    const box = try tag_box(&f, "tool_output");
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.record();
+    try testing.expect(f.ctx.find_tag("output_vbar") != null);
+    try f.renderer.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = -3 } } });
+    _ = try f.record();
+    const up = try f.record();
+    _ = try text_at(up, "\"line 22\"");
+    _ = try text_at(up, "\"line 37\"");
+    try testing.expect(std.mem.find(u8, up, "\"line 38\"") == null);
+    try testing.expect(std.mem.find(u8, up, "\"line 21\"") == null);
+    try testing.expectEqual(box, try tag_box(&f, "tool_output"));
+    try f.renderer.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 9 } } });
+    _ = try f.record();
+    const down = try f.record();
+    _ = try text_at(down, "\"line 40\"");
+    try testing.expect(std.mem.find(u8, down, "\"line 24\"") == null);
+    try testing.expectEqual(box, try tag_box(&f, "tool_output"));
+}
+
+fn tag_box(f: *MarkdownFrame, tag: []const u8) !ymui.metrics.Rect {
+    const id = f.ctx.find_tag(tag) orelse return error.TagNotFound;
+    return f.ctx.box_of(id) orelse error.TagNotFound;
+}
+
+// reference: src/gui/app_tools.odin:752-758 and 824-828 (an unwrapped output wider than its box
+// scrolls sideways with the wheel over it; its bar shows under it) and
+// src/gui/app_hscroll.odin:16-52 (hscroll_bar, hscroll_wheel)
+test "script card: a sideways wheel over a wide output moves it without the cursor" {
+    var wide: [168]u8 = @splat('-');
+    @memcpy(wide[0..5], "BEGIN");
+    @memcpy(wide[165..], "END");
+    var f = try script_card_frame(0, &wide);
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const before = try f.record();
+    _ = try text_at(before, "BEGIN");
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.record();
+    try testing.expect(f.ctx.find_tag("output_hbar") != null);
+    const box = try tag_box(&f, "tool_output");
+    try f.renderer.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 40, .y = 0 } } });
+    _ = try f.record();
+    const after = try f.record();
+    _ = try text_at(after, "END\"");
+    try testing.expect(std.mem.find(u8, after, "BEGIN") == null);
+    try testing.expectEqual(@as(?u32, null), f.view.cursor);
 }
 
 // reference: src/gui/app_layout.odin:740-741 (every open tool draws tool_output_block),

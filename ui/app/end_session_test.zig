@@ -177,7 +177,7 @@ test "end session: the host's busy reason asks first, and the forced end says Se
 
     var app: App = .init(gpa);
     defer app.deinit();
-    try app.append_sessions(&.{.{ .id = "s_2", .status = .running }});
+    try app.append_sessions(&.{.{ .id = "s_2", .status = .running }}, 0);
     app.request_end(0);
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
     try expect(app.end_session.open);

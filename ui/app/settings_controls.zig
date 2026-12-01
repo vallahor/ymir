@@ -528,6 +528,8 @@ pub const Select = struct {
     pub const FILTER_BYTES_MAX = 64;
     /// The field whose list shows; `.none`: no list.
     open: Id = .none,
+    /// The floating card id of the open list, for outside-click dismissal.
+    card: Id = .none,
     /// The lit row of the list (within the filtered rows).
     cursor: u32 = 0,
     /// Case-insensitive text filter typed while the list is open.
@@ -544,6 +546,7 @@ pub const Select = struct {
 
     pub fn close(sel: *Select) void {
         sel.open = .none;
+        sel.card = .none;
         sel.cursor = 0;
         sel.filter_len = 0;
     }
@@ -757,7 +760,10 @@ fn list_keys(ctx: *Context, state: *Select, field: Id, items: []const []const u8
             },
             .mouse => |mouse| {
                 if (mouse.button != .left or mouse.action != .press) continue;
-                const card = ymui.id.make(field, list_src(), .none);
+                const card = if (state.card != .none)
+                    state.card
+                else
+                    ymui.id.make(field, list_src(), .none);
                 const inside_card = if (ctx.box_of(card)) |box|
                     box.contains(mouse.position)
                 else
@@ -816,7 +822,7 @@ fn list(
     const show_filter = ctx.metrics.unit == .pixel or state.filter_len > 0;
     const extra_h = if (show_filter) px(ctx, 36, 2) else px(ctx, 12, 1);
     const placement = select_placement(ctx, field, visible_rows, row_height, extra_h);
-    _ = try ymui.layer_begin(ctx, list_src(), .{ .placement = placement, .card = .{
+    const card_id = try ymui.layer_begin(ctx, list_src(), .{ .placement = placement, .card = .{
         .tag = "settings_select_list",
         .direction = .column,
         .padding = .xs,
@@ -828,6 +834,11 @@ fn list(
         .radius = .card,
     } });
     defer ymui.layer_end(ctx);
+    state.card = card_id;
+    // Keep focus on the opener field when clicking inside the list so release picks the item.
+    if (ctx.target_of(card_id)) |target| {
+        if (ctx.take_focus(target)) ctx.focus = field;
+    }
     if (show_filter) {
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "settings_select_filter",
@@ -868,8 +879,12 @@ fn list(
         const item = items[orig_index];
         const at: u32 = @intCast(filtered_idx);
         const id = try ctx.make_id(@src(), .{ .number = orig_index });
-        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-        if (hit.clicked) picked = orig_index;
+        var hovered = false;
+        if (ctx.target_of(id)) |target| {
+            // Rows take clicks, not focus: mouse press must not steal focus from the opener field.
+            if (ymui.element.clicked(ctx, @src(), target)) picked = orig_index;
+            hovered = ctx.hovered(target);
+        }
         const lit = state.cursor == at;
         try ymui.element.box_open(ctx, id, .{
             .tag = if (lit) "settings_select_lit" else "settings_select_item",
@@ -881,7 +896,7 @@ fn list(
             .padding_x = .sm,
             .radius = .inner,
             .clip_x = true,
-            .fill = if (lit) .selection else if (hit.hovered) .hover else .none,
+            .fill = if (lit) .selection else if (hovered) .hover else .none,
         });
         _ = try ymui.label(ctx, @src(), item, .{
             .color = if (lit) .strong else .text,
@@ -985,5 +1000,49 @@ test "settings controls: select filters case-insensitively; Escape clears filter
     try screen.press_key(.enter, .{});
     _ = try screen.settle(ctx, &probe);
     try testing.expectEqual(@as(?u32, 2), probe.picked);
+    try testing.expect(ctx.find_tag("settings_select_list") == null);
+}
+
+// reference: src/gui/app_settings.odin:194 (set_select mouse press + release in separate frames)
+test "settings controls: clicking a dropdown item across separate press and release frames picks it" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var screen: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
+    defer screen.deinit();
+
+    const Probe = struct {
+        sel: Select = .{},
+        selected: u32 = 0,
+        pub fn run(p: *@This(), c: *Context) Error!void {
+            _ = try ymui.column_begin(c, @src(), .{
+                .width = .grow,
+                .height = .grow,
+                .padding = .md,
+            });
+            defer ymui.column_end(c);
+            const items = [_][]const u8{ "adaptive (default)", "off", "low", "medium", "high" };
+            if (try select(c, @src(), &p.sel, &items, p.selected, .{ .tag = "thinking_sel" })) |at| {
+                p.selected = at;
+            }
+        }
+    };
+    var probe: Probe = .{};
+    _ = try screen.settle(ctx, &probe);
+    try screen.click_tag(ctx, "thinking_sel");
+    _ = try screen.settle(ctx, &probe);
+    try testing.expect(ctx.find_tag("settings_select_list") != null);
+
+    // Click the first non-lit item ("off", index 1) with press and release in separate frames.
+    const item_id = ctx.find_tag("settings_select_item") orelse return error.MissingItem;
+    const item_pos = (ctx.box_of(item_id) orelse return error.MissingBox).center();
+    try screen.push(.{ .mouse = .{ .action = .press, .button = .left, .position = item_pos } });
+    _ = try screen.settle(ctx, &probe);
+    try testing.expect(ctx.find_tag("settings_select_list") != null);
+    try screen.push(.{ .mouse = .{ .action = .release, .button = .left, .position = item_pos } });
+    _ = try screen.settle(ctx, &probe);
+
+    try testing.expectEqual(@as(u32, 1), probe.selected);
     try testing.expect(ctx.find_tag("settings_select_list") == null);
 }

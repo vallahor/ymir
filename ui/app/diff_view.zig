@@ -1229,13 +1229,28 @@ pub fn panel_strip(
     try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
     ymui.row_end(ctx);
     if (opened) |name| {
+        // reference: src/gui/app_panel.odin:98 and app_surfaces.odin:132-135,163: the File
+        // tab shows the .File icon, the base name and an x that closes the file.
         _ = try tab_begin(ctx, sizes, .open_file_tab, .{ .top = .xs, .bottom = .tab_gap });
+        _ = try ymui.label(ctx, @src(), Icon.file.glyph(), .{
+            .color = .strong,
+            .icon = .file,
+            .icon_size = .small,
+            .wrap = .none,
+        });
+        try space(ctx, @src(), sizes.tab_gap);
         _ = try ymui.label(ctx, @src(), std.fs.path.basenamePosix(name), .{
             .color = .text,
             .role = .small,
             .type_style = .caption,
             .wrap = .none,
         });
+        try space(ctx, @src(), sizes.tab_gap);
+        if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "file_tab_close")) {
+            if (files) |state| state.open_len = 0;
+            ctx.refresh(@src());
+        }
+        try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
         ymui.row_end(ctx);
     }
     if (terminals) |tabs| {
@@ -1992,6 +2007,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
             y += g.pitch;
         }
     }
+    try body.draw_hover_plus(ctx, list, g);
     ymui.column_end(ctx);
     if (ctx.box_of(list)) |area| {
         try view.find.bar(ctx, &view.rows, area);

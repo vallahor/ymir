@@ -124,7 +124,7 @@ test "file preview: a path click requests the file and draws its received text" 
 
     const expected = "// A real comment\r\n  example_call(42);\nlast";
     var input: [expected.len]u8 = expected.*;
-    try screen.app.files.receive_source(gpa, &input, input.len);
+    try screen.app.files.receive_source(gpa, &input, input.len, &.{});
     @memset(&input, 0);
     try screen.settle();
     try testing.expectEqualStrings(expected, screen.app.files.source.items);
@@ -135,6 +135,70 @@ test "file preview: a path click requests the file and draws its received text" 
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("files_path") != null);
     try testing.expect(screen.ctx.find_tag("file_source") == null);
+}
+
+// reference: src/gui/app_panel.odin:98 (a surface tab: its icon, title and a close x) and
+// src/gui/app_surfaces.odin:132-135,163 (the File tab's icon is .File; its x closes the file)
+test "file preview: the open file tab has a file icon and an x that closes the file" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.diff.surface = .files;
+    try testing.expect(app.files.open(.{ .path = "plugin/godot.lua" }));
+    const text = "local v = vim.v";
+    try app.files.receive_source(gpa, text, text.len, &.{});
+    try screen.settle();
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
+    const tab = try pane_box(screen.ctx, "open_file_tab");
+    var icon = false;
+    for (frame.commands) |*command| {
+        const data = frame.user_data(command) orelse continue;
+        if (data.icon == .file and tab.contains(command.box.center())) icon = true;
+    }
+    try testing.expect(icon);
+    const close = try pane_box(screen.ctx, "file_tab_close");
+    try testing.expect(tab.contains(close.center()));
+    try screen.t.click_tag(screen.ctx, "file_tab_close");
+    try screen.settle();
+    try testing.expectEqual(null, app.files.open_path());
+    try testing.expect(screen.ctx.find_tag("file_source") == null);
+    try testing.expect(screen.ctx.find_tag("open_file_tab") == null);
+}
+
+// reference: src/gui/app_files.odin:635,716 (the viewer colours each row with the file's
+// tree-sitter spans, hl_line); over the wire the spans come with fs/read (docs/gui-parity.md:393)
+test "file preview: the source takes the code colors of the fs/read spans" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.diff.surface = .files;
+    try testing.expect(app.files.open(.{ .path = "plugin/godot.lua" }));
+    const text = "local v = 1\n-- note\n";
+    const keyword: u32 = @backingInt(wire.HighlightRole.keyword);
+    const comment: u32 = @backingInt(wire.HighlightRole.comment);
+    const spans = [_]wire.HighlightSpan{ .{ 0, 5, keyword }, .{ 12, 7, comment } };
+    try app.files.receive_source(gpa, text, text.len, &spans);
+    try screen.settle();
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
+    const code = &screen.ctx.options.theme.code;
+    var found: u32 = 0;
+    for (frame.commands) |*command| {
+        const ink = switch (command.kind) {
+            .text => |ink| ink,
+            else => continue,
+        };
+        const bytes = frame.bytes(ink.text);
+        if (std.mem.eql(u8, bytes, "local")) {
+            try testing.expectEqual(code.get(.keyword), ink.color);
+            found += 1;
+        } else if (std.mem.eql(u8, bytes, "-- note")) {
+            try testing.expectEqual(code.get(.comment), ink.color);
+            found += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 2), found);
 }
 
 test "Files pane inset: the title, gutter and source use their own font space" {
@@ -148,7 +212,7 @@ test "Files pane inset: the title, gutter and source use their own font space" {
         app.diff.surface = .files;
         try testing.expect(app.files.open(.{ .path = "notes/plain-file.txt" }));
         const text = "Pane source text";
-        try app.files.receive_source(gpa, text, text.len);
+        try app.files.receive_source(gpa, text, text.len, &.{});
         try screen.settle();
         const frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
         const tab = try pane_box(ctx, "open_file_tab");
@@ -218,7 +282,7 @@ test "file preview: a chat chip reveals the requested line without a tree listin
     for (0..38) |_| try writer.writeAll("interior row\n");
     try writer.writeAll("requested row\nlast row\n");
     const source = writer.buffered();
-    try app.files.receive_source(gpa, source, source.len);
+    try app.files.receive_source(gpa, source, source.len, &.{});
     try screen.settle();
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"requested row\"") != null);
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"first row\"") == null);
@@ -332,7 +396,7 @@ test "Markdown preview receiver: a changed file opens a drawn flowchart with two
         \\C -. retry .-> A
         \\```
     ;
-    try screen.app.files.receive_source(gpa, text, text.len);
+    try screen.app.files.receive_source(gpa, text, text.len, &.{});
     try screen.settle();
     try expect_file_label(&screen, "Source", true);
     try expect_file_label(&screen, "Start", true);
@@ -382,7 +446,7 @@ test "Markdown preview receiver: sequence messages and notes draw; unknown fence
         \\pie
         \\```
     ;
-    try screen.app.files.receive_source(gpa, text, text.len);
+    try screen.app.files.receive_source(gpa, text, text.len, &.{});
     try screen.settle();
     try expect_file_label(&screen, "Alice", true);
     try expect_file_label(&screen, "request", true);
@@ -445,6 +509,30 @@ test "file tree receiver: shortcut, folders, filter, and project finder open rea
     try testing.expectEqualStrings("src/main.txt", app.files.wanted_path().?);
     try testing.expect(screen.ctx.find_tag("files_finder") == null);
     try testing.expectEqualStrings("", app.composer.text());
+}
+
+// reference: src/fff/list.odin (the Files tree lists the whole project, LIST_CAP 200_000);
+// over the wire x-ymir/files/find gives at most 500 paths (server/src/runner/runner.zig:375)
+test "file tree receiver: the tree takes every path of a full find reply" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.diff.surface = .files;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const paths = try arena.alloc([]const u8, 500);
+    for (paths, 0..) |*item, i| {
+        item.* = try arena.print("src/folder_{d:0>2}/nested/file_{d:0>3}.lua", .{ i / 20, i });
+    }
+    app.files.receive(paths);
+    try testing.expect(app.files.result == .ready);
+    try testing.expectEqual(@as(u32, 500), app.files.result.ready);
+    try screen.settle();
+    try expect_file_label(&screen, "src", true);
+    try click_file_label(&screen, "src", .left);
+    try expect_file_label(&screen, "folder_24", true);
 }
 
 test "file tree receiver: menu copies relative path and row drag adds it to the draft" {

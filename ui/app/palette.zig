@@ -28,6 +28,7 @@ const App = @import("app.zig").App;
 const sidebar = @import("sidebar.zig");
 const HostStatus = @import("HostStatus.zig");
 const client_plugins = @import("client_plugins.zig");
+const frame_layout = @import("frame_layout.zig");
 
 pub const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -378,6 +379,7 @@ pub const Palette = struct {
 
     fn top(palette: *Palette) void {
         palette.from_footer = false;
+        palette.model_card = .none;
         palette.access_selection = null;
         palette.access_targets = .initFill(.none);
         palette.depth = 0;
@@ -1295,6 +1297,133 @@ pub const Palette = struct {
             .content = list,
         });
         if (try band.draw(ctx, scale)) |action| picked = action;
+        const action = picked orelse return null;
+        ctx.refresh(@src());
+        return palette.take(action, status);
+    }
+
+    /// The pixel access menu is anchored to the footer or start-view access chip.
+    /// reference: src/gui/app_header.odin:172-190 (draw_header_menu .Mode)
+    pub fn draw_access_popup(palette: *Palette, ctx: *Context, status: *const Status) Error!?Action {
+        assert(palette.level == .access);
+        assert(ctx.metrics.unit == .pixel);
+        const anchor = ctx.find_tag("access") orelse ctx.find_tag("composer_area");
+        const chip = ctx.box_of(anchor orelse return null) orelse return null;
+        const scale = ctx.metrics.line / 20;
+        const window = ctx.metrics.size;
+        const edge = 8 * scale;
+        const gap = 4 * scale;
+        const pad = 4 * scale;
+        const row_height = 50 * scale;
+        const width = @min(460 * scale, window.width - 2 * edge);
+        const wanted = @as(f32, @floatFromInt(status_file.MODE_NAMES.len)) * row_height + 2 * pad;
+        const below = window.height - chip.y - chip.height - gap - edge;
+        const above = chip.y - gap - edge;
+        const down = wanted <= below or below >= above;
+        const height = @max(0, @min(wanted, if (down) below else above));
+        if (width <= 2 * pad or height < 2 * pad + row_height) return null;
+        const x = if (chip.center().x < window.width / 2) chip.x else chip.x + chip.width - width;
+        const card = try ymui.layer_begin(ctx, @src(), .{
+            .trap = true,
+            .origin = .{
+                .x = std.math.clamp(x, edge, window.width - width - edge),
+                .y = if (down) chip.y + chip.height + gap else chip.y - gap - height,
+            },
+            .card = .{
+                .tag = "palette",
+                .direction = .column,
+                .width = .{ .fixed = width },
+                .height = .{ .fixed = height },
+                .padding = .sm,
+                .fill = .surface,
+                .border = .thin,
+                .overlay_border = true,
+                .radius = .card,
+                .clip_y = true,
+            },
+        });
+        defer ymui.layer_end(ctx);
+        palette.model_card = card;
+        palette.access_layer = ctx.layer;
+        palette.access_targets = .initFill(.none);
+        if (ctx.box_of(card) == null) ctx.refresh(@src());
+        var picked: ?Action = null;
+        const line_height = (row_height - 12 * scale) / 2;
+        for (status_file.MODE_NAMES, 0..) |label, index| {
+            const value: u8 = @intCast(index);
+            const mode: status_file.Mode = @fromBackingInt(value);
+            const marked = status.current[status_file.MODE_SETTING] == value;
+            const row_id = try ctx.make_id(@src(), .{ .number = index });
+            palette.access_targets.set(mode, row_id);
+            const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+            if (hit.target) |target| for (ctx.frame_events()) |event| {
+                if (event.data != .motion) continue;
+                if (ctx.match_point(event.data.motion.position, target) == .yes) {
+                    if (palette.access_selection != mode) ctx.refresh(@src());
+                    palette.access_selection = mode;
+                }
+            };
+            const lit = palette.access_selection == mode;
+            try ymui.element.box_open(ctx, row_id, .{
+                .tag = if (lit) "palette_selected" else "",
+                .semantic = .button,
+                .direction = .row,
+                .width = .grow,
+                .height = .{ .fixed = row_height },
+                .padding_right = .md,
+                .align_y = .center,
+                .fill = if (lit) .hover else .none,
+                .radius = .round,
+            });
+            defer ymui.box_end(ctx);
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .{ .fixed = 26 * scale },
+                .height = .grow,
+                .align_x = .center,
+                .align_y = .center,
+            });
+            if (marked) {
+                try frame_layout.dot(
+                    ctx,
+                    @src(),
+                    7 * scale,
+                    if (mode == .full) .warning else .accent,
+                );
+            }
+            ymui.box_end(ctx);
+            _ = try ymui.column_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .grow,
+                .padding_y = .toolbar_pad,
+                .clip_x = true,
+            });
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .{ .fixed = line_height },
+                .align_y = .center,
+                .clip_x = true,
+            });
+            _ = try ymui.label(ctx, @src(), label, .{
+                .role = .medium,
+                .color = if (mode == .full) .warning else .strong,
+                .wrap = .none,
+            });
+            ymui.row_end(ctx);
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .{ .fixed = line_height },
+                .align_y = .center,
+                .clip_x = true,
+            });
+            _ = try ymui.label(ctx, @src(), status_file.mode_description_for(mode, status), .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            ymui.row_end(ctx);
+            ymui.column_end(ctx);
+            if (hit.fired()) picked = mode_action(mode);
+        }
         const action = picked orelse return null;
         ctx.refresh(@src());
         return palette.take(action, status);
@@ -3107,11 +3236,11 @@ test "palette: thinking actions use available efforts and write the session's ch
     const glm_labels = &.{ "Thinking level: off", "Thinking level: adaptive" };
     try labels_equal(glm_labels, palette.rows(&status, &buffer));
     status.set_setting(.{ .key = "model", .value = .{ .string = "claude-code/opus" } });
-    try testing.expect(status.thinking_read_only());
-    try testing.expectEqual(0, palette.rows(&status, &buffer).len);
+    try testing.expect(!status.thinking_read_only());
+    try testing.expectEqual(5, palette.rows(&status, &buffer).len);
     status.set_setting(.{ .key = "model", .value = .{ .string = "antigravity/default" } });
-    try testing.expect(status.thinking_read_only());
-    try testing.expectEqual(0, palette.rows(&status, &buffer).len);
+    try testing.expect(!status.thinking_read_only());
+    try testing.expectEqual(5, palette.rows(&status, &buffer).len);
 }
 
 // no reference test: Zig GUI palette Actions shortcuts and Antigravity provider label

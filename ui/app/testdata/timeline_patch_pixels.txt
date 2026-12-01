@@ -59,26 +59,26 @@ scissor_end 0,0 0x0
 text 718,155.75 56x14 role=small color=faint_text "+1 lines"
 text 208,175.5 40x16 role=bold color=strong "a.zig"
 text 208,197 120x16 role=mono color=faint "@@ -1,3 +1,3 @@"
-text 208,218.5 104x16 role=mono color=text " const a = 0;"
+text 224,218.5 96x16 role=mono color=text "const a = 0;"
 rectangle 188,240 586x21.5 color=diff_remove radius=none
 rectangle 188,240 2x21.5 color=danger radius=none
 text 208,240 8x16 role=mono color=danger "-"
-text 216,240 112x16 role=mono color=text "const b = one;"
+text 224,240 112x16 role=mono color=text "const b = one;"
 rectangle 188,261.5 586x21.5 color=diff_add radius=none
 rectangle 188,261.5 2x21.5 color=success radius=none
 text 208,261.5 8x16 role=mono color=success "+"
-text 216,261.5 112x16 role=mono color=text "const b = two;"
-text 208,283 104x16 role=mono color=text " const c = 2;"
+text 224,261.5 112x16 role=mono color=text "const b = two;"
+text 224,283 96x16 role=mono color=text "const c = 2;"
 text 208,304.5 40x16 role=bold color=strong "b.zig"
 text 208,326 120x16 role=mono color=faint "@@ -0,0 +1,5 @@"
 rectangle 188,347.5 586x21.5 color=diff_add radius=none
 rectangle 188,347.5 2x21.5 color=success radius=none
 text 208,347.5 8x16 role=mono color=success "+"
-text 216,347.5 16x16 role=mono color=text "x1"
+text 224,347.5 16x16 role=mono color=text "x1"
 rectangle 188,369 586x21.5 color=diff_add radius=none
 rectangle 188,369 2x21.5 color=success radius=none
 text 208,369 8x16 role=mono color=success "+"
-text 216,369 16x16 role=mono color=text "x2"
+text 224,369 16x16 role=mono color=text "x2"
 text 208,390.5 280x16 role=mono color=faint "\\ patch cut: 3 more lines not shown"
 text 208,412 200x16 role=mono color=faint "\\ 1 more change not shown"
 text 208,436.25 16x16 role=ui color=faint "●" icon=circle_dot
@@ -91,22 +91,22 @@ text 294,459.75 40x16 role=ui color=text "c.zig"
 text 728,459.75 16x16 role=mono color=success "+1"
 text 758,459.75 16x16 role=mono color=danger "-1"
 text 208,480.5 120x16 role=mono color=faint "@@ -3,3 +3,3 @@"
-text 208,502 24x16 role=mono color=text " fn" code=keyword
-text 232,502 16x16 role=mono color=text " f" code=function
-text 248,502 24x16 role=mono color=text "() "
-text 272,502 32x16 role=mono color=text "void" code=type
-text 304,502 16x16 role=mono color=text " {"
+text 224,502 16x16 role=mono color=text "fn" code=keyword
+text 240,502 16x16 role=mono color=text " f" code=function
+text 256,502 24x16 role=mono color=text "() "
+text 280,502 32x16 role=mono color=text "void" code=type
+text 312,502 16x16 role=mono color=text " {"
 rectangle 188,523.5 586x21.5 color=diff_remove radius=none
 rectangle 188,523.5 2x21.5 color=danger radius=none
 text 208,523.5 8x16 role=mono color=danger "-"
-text 216,523.5 56x16 role=mono color=text "    old" code=function
-text 272,523.5 24x16 role=mono color=text "();"
+text 224,523.5 56x16 role=mono color=text "    old" code=function
+text 280,523.5 24x16 role=mono color=text "();"
 rectangle 188,545 586x21.5 color=diff_add radius=none
 rectangle 188,545 2x21.5 color=success radius=none
 text 208,545 8x16 role=mono color=success "+"
-text 216,545 56x16 role=mono color=text "    new" code=function
-text 272,545 24x16 role=mono color=text "();"
-text 208,566.5 16x16 role=mono color=text " }"
+text 224,545 56x16 role=mono color=text "    new" code=function
+text 280,545 24x16 role=mono color=text "();"
+text 224,566.5 8x16 role=mono color=text "}"
 text 192,592.75 16x16 role=ui color=muted "‹" icon=chevron_left
 text 216,592.75 448x16 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
 text 759,592.75 16x16 role=ui color=muted "▾" icon=chevron_down
@@ -117,11 +117,11 @@ text 294,616.25 40x16 role=ui color=text "d.zig"
 rectangle 188,637 586x21.5 color=diff_remove radius=none
 rectangle 188,637 2x21.5 color=danger radius=none
 text 208,637 8x16 role=mono color=danger "-"
-text 216,637 8x16 role=mono color=text "x"
+text 224,637 8x16 role=mono color=text "x"
 rectangle 188,658.5 586x21.5 color=diff_add radius=none
 rectangle 188,658.5 2x21.5 color=success radius=none
 text 208,658.5 8x16 role=mono color=success "+"
-text 216,658.5 8x16 role=mono color=text "y"
+text 224,658.5 8x16 role=mono color=text "y"
 scissor_end 0,0 0x0
 composer_hill 465,752 32x18
 text 474,756 14x14 role=ui color=muted "⋯" icon=more tag=more_dots

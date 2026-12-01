@@ -414,6 +414,8 @@ pub const App = struct {
     shell_item_len: u8 = 0,
     /// Keep a failed draft setting write ahead of the first prompt on retry.
     pin_draft_settings: bool = false,
+    /// Launch access mode kept in memory when pre-session project scope refuses to widen policy.
+    draft_mode: ?status_file.Mode = null,
     intent: Intent = .none,
     /// The box of each pane in the last frame (`.none`: not drawn): a left press on a pane
     /// gives it the keys.
@@ -1139,24 +1141,50 @@ pub const App = struct {
     /// Replaces the list with one page of `project/sessions`; the cursor stays on the open
     /// session when the page has it.
     pub fn set_sessions(app: *App, summaries: []const wire.SessionSummary) SessionsError!void {
-        try app.store_sessions(summaries, .replace);
+        try app.set_group_sessions(summaries, .replace, 0);
+    }
+
+    /// Replaces the sessions of project group `project` with one page; the other groups of the
+    /// sidebar keep theirs (src/gui/app_project_list.odin:17-31 lists every opened project).
+    pub fn set_project_sessions(
+        app: *App,
+        summaries: []const wire.SessionSummary,
+        project: u8,
+    ) SessionsError!void {
+        try app.set_group_sessions(summaries, .group, project);
+    }
+
+    fn set_group_sessions(
+        app: *App,
+        summaries: []const wire.SessionSummary,
+        mode: SessionWrite,
+        project: u8,
+    ) SessionsError!void {
+        try app.store_sessions(summaries, mode, project);
         app.side.next_len = 0;
         const count = app.session_count();
         app.selected = if (app.current()) |id| app.find_session(id) orelse 0 else 0;
         if (app.selected >= count) app.selected = if (count == 0) 0 else count - 1;
     }
 
-    /// Append older summaries without changing existing rows, selection, or open views.
-    pub fn append_sessions(app: *App, summaries: []const wire.SessionSummary) SessionsError!void {
-        try app.store_sessions(summaries, .append);
+    /// Append older summaries of project group `project` without changing existing rows,
+    /// selection, or open views.
+    pub fn append_sessions(
+        app: *App,
+        summaries: []const wire.SessionSummary,
+        project: u8,
+    ) SessionsError!void {
+        try app.store_sessions(summaries, .append, project);
     }
 
-    const SessionWrite = enum { replace, append };
+    /// `replace`: every row goes; `group`: only the rows of one project group go.
+    const SessionWrite = enum { replace, group, append };
 
     fn store_sessions(
         app: *App,
         summaries: []const wire.SessionSummary,
         mode: SessionWrite,
+        project: u8,
     ) SessionsError!void {
         if (summaries.len > SESSIONS_MAX) return error.TooManySessions;
         var bytes: usize = 0;
@@ -1172,15 +1200,35 @@ pub const App = struct {
             const parent_len = if (summary.parent) |p| p.session.len else 0;
             bytes += summary.id.len + TITLE_BYTES_MAX + parent_len;
         }
-        const existing = if (mode == .append) app.session_count() else 0;
+        // The rows of the other groups that a group write keeps, and their bytes.
+        var kept: u32 = 0;
+        var kept_bytes: usize = 0;
+        if (mode == .group) for (app.sessions.items) |entry| {
+            if (entry.project == project) continue;
+            kept += 1;
+            kept_bytes += entry.id.len + TITLE_BYTES_MAX + entry.parent.len;
+        };
+        const existing = switch (mode) {
+            .replace => 0,
+            .group => kept,
+            .append => app.session_count(),
+        };
         const stored = if (mode == .append) app.store.items.len else 0;
         if (existing + count > SESSIONS_MAX) return error.TooManySessions;
+        // Kept rows move to a new store, so the bytes of the dropped rows do not pile up.
+        var store: std.ArrayList(u8) = .empty;
+        defer store.deinit(app.gpa);
+        if (kept > 0) try store.ensureTotalCapacity(app.gpa, kept_bytes + bytes);
         try app.sessions.ensureTotalCapacity(app.gpa, existing + count);
-        try app.store.ensureTotalCapacity(app.gpa, stored + bytes);
+        if (kept == 0) try app.store.ensureTotalCapacity(app.gpa, stored + bytes);
         errdefer comptime unreachable;
-        if (mode == .replace) {
-            app.sessions.clearRetainingCapacity();
-            app.store.clearRetainingCapacity();
+        if (mode != .append) {
+            if (kept > 0) {
+                app.keep_other_groups(&store, project);
+            } else {
+                app.sessions.clearRetainingCapacity();
+                app.store.clearRetainingCapacity();
+            }
         }
         for (summaries) |summary| {
             if (mode == .append and app.find_session(summary.id) != null) continue;
@@ -1193,8 +1241,33 @@ pub const App = struct {
                 .parent = parent,
                 .status = summary.status,
                 .active_s = sidebar.epoch_seconds(summary.last_active) orelse 0,
+                .project = project,
             });
         }
+    }
+
+    /// Keeps the rows of every group but `project`, with their bytes in `store`, which then
+    /// takes the place of the app's store. `store` has room for them.
+    fn keep_other_groups(app: *App, store: *std.ArrayList(u8), project: u8) void {
+        var kept: usize = 0;
+        for (app.sessions.items) |entry| {
+            if (entry.project == project) continue;
+            var moved = entry;
+            moved.id = move_span(store, app.store.items, entry.id, entry.id.len);
+            moved.title = move_span(store, app.store.items, entry.title, TITLE_BYTES_MAX);
+            moved.parent = move_span(store, app.store.items, entry.parent, entry.parent.len);
+            app.sessions.items[kept] = moved;
+            kept += 1;
+        }
+        app.sessions.shrinkRetainingCapacity(kept);
+        std.mem.swap(std.ArrayList(u8), store, &app.store);
+    }
+
+    /// Copies the `room` bytes of `span` (a title keeps its whole slot) to the end of `store`.
+    fn move_span(store: *std.ArrayList(u8), from: []const u8, span: Span, room: u32) Span {
+        const start: u32 = @intCast(store.items.len);
+        store.appendSliceAssumeCapacity(from[span.start..][0..room]);
+        return .{ .start = start, .len = span.len };
     }
 
     /// Puts a new session with no title first in the list, for a host that does not list its
@@ -1208,7 +1281,12 @@ pub const App = struct {
         errdefer comptime unreachable;
         const span = app.put(id);
         const title = app.put_title("");
-        app.sessions.insertAssumeCapacity(0, .{ .id = span, .title = title, .status = .idle });
+        app.sessions.insertAssumeCapacity(0, .{
+            .id = span,
+            .title = title,
+            .status = .idle,
+            .project = sidebar.current_project(app),
+        });
         if (app.current() != null) app.selected = app.find_session(app.current().?) orelse 0;
     }
 
@@ -1804,6 +1882,7 @@ pub const App = struct {
     /// pending steers and its shell line wait in its slot; the box empties.
     fn put_away(app: *App) queue_file.Error!void {
         app.pin_draft_settings = false;
+        app.draft_mode = null;
         if (app.intent == .queue_action) app.intent = .none;
         try app.keep_queue_edit();
         if (app.current()) |old| {
@@ -1978,6 +2057,8 @@ pub const App = struct {
         theme.diff_remove_gutter = chosen.diff_remove_gutter;
         theme.diff_selection_gutter = chosen.diff_selection_gutter;
         theme.diff_line_number = chosen.diff_line_number;
+        theme.diff_add_ink = chosen.diff_add_ink;
+        theme.diff_remove_ink = chosen.diff_remove_ink;
     }
 
     /// Asks the server for `intent` unless the frame asked for another one first.
@@ -3181,7 +3262,7 @@ pub const App = struct {
     /// press. A press on the model chip also closes it, so the chip does not open it again.
     fn model_picker_dismiss(app: *App, ctx: *Context) void {
         if (ctx.metrics.unit != .pixel or app.popup_style != .modal) return;
-        if (!app.palette.shown or app.palette.level != .models) return;
+        if (!app.palette.shown or (app.palette.level != .models and app.palette.level != .access)) return;
         const card = ctx.box_of(app.palette.model_card) orelse return;
         for (ctx.frame_events()) |event| {
             if (event.handled) continue;
@@ -3484,9 +3565,15 @@ pub const App = struct {
             frame_layout.card_end(ctx);
             return;
         }
+        const width = composer_file.Composer.card_width(&ctx.metrics, center.width);
+        const queue_width = if (pixels) width else center.width;
         const local = app.local_queue();
-        const rows = if (local) |q| try q.prepare(app.gpa, ctx, center.width) else 0;
-        const steers = try app.pending.prepare(app.gpa, ctx, center.width);
+        const rows = if (local) |q| try q.prepare(app.gpa, ctx, queue_width) else 0;
+        const steers = try app.pending.prepare(app.gpa, ctx, queue_width);
+        const queue_editing: queue_file.Key = switch (app.composer.editing) {
+            .none => .none,
+            .queue, .steer => |key| key,
+        };
         const stopping = app.stop_pending(ctx);
         const queued = (if (local) |q| q.count else 0) + app.pending.count;
         if (queued > app.queue_seen) {
@@ -3583,11 +3670,17 @@ pub const App = struct {
                     revisions[saved.index] = saved.revision;
                 }
             };
+            const pixel_queue_h: f32 = if (pixels and local != null and queue_lines > 0)
+                local.?.pixel_view_height(ctx, queue_editing)
+            else
+                @as(f32, @floatFromInt(queue_lines)) * ctx.metrics.line;
+            const pixel_other_h = @as(
+                f32,
+                @floatFromInt(center.timeline_lines - timeline_lines - queue_lines),
+            ) * ctx.metrics.line + steer_room;
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = timeline_lines,
-                .height = if (pixels) @max(0, center.timeline_height -
-                    @as(f32, @floatFromInt(center.timeline_lines - timeline_lines)) *
-                        ctx.metrics.line - steer_room) else null,
+                .height = if (pixels) @max(0, center.timeline_height - pixel_queue_h - pixel_other_h) else null,
                 .diff = &app.diff,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
@@ -3628,6 +3721,11 @@ pub const App = struct {
         const pending = &app.pending;
         const images = &app.composer.images;
         const preview = &app.composer.image_preview;
+        const has_queue_block = steer_lines > 0 or (local != null and (queue_lines > 0 or recover_lines > 0));
+        if (pixels and has_queue_block) {
+            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+            _ = try ymui.column_begin(ctx, @src(), .{ .width = .{ .fixed = width } });
+        }
         const steer = try pending.draw(
             ctx,
             @src(),
@@ -3714,18 +3812,23 @@ pub const App = struct {
                     .kind = .send,
                 } });
         }
+        if (pixels and has_queue_block) {
+            ymui.column_end(ctx);
+            ymui.row_end(ctx);
+        }
         if (finding and !app.view.find.shown) app.focus = app.view.find.saved_pane;
         if (pixels) {
             ymui.column_end(ctx);
             if (center.notice) try app.draw_notice(ctx, center);
             if (center.status_lines > 0) try app.draw_status(ctx, center);
         }
-        const model_popup = popup == .palette and app.palette.level == .models and
+        const anchored_popup = popup == .palette and
+            (app.palette.level == .models or app.palette.level == .access) and
             pixels and app.popup_style == .modal;
-        if (popup != .none and !above and !model_popup) try app.draw_popup(ctx, popup, card_row);
-        // The menu, the file list and the grammar notice float above the composer: its box is
-        // their parent.
-        const width = composer_file.Composer.card_width(&ctx.metrics, center.width);
+        const card_above = popup == .card and pixels and app.popup_style == .modal;
+        if (popup != .none and !above and !anchored_popup and !card_above) try app.draw_popup(ctx, popup, card_row);
+        // The menu, the file list, the dialog card and the grammar notice float above the
+        // composer: its box is their parent.
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .grow,
             .align_x = .center,
@@ -3749,14 +3852,14 @@ pub const App = struct {
                 app.ask(.{ .continue_command = op });
             }
         }
-        if (above and !caret_menu and !model_popup) try app.draw_popup(ctx, popup, card_row);
+        if ((above or card_above) and !caret_menu and !anchored_popup) try app.draw_popup(ctx, popup, card_row);
         // No chat before a session (lesson 128): the start view takes the composer's place.
         if (app.status.update_mode_highlight(ctx.now_ms)) |wake_ms| {
             ctx.wake_at(wake_ms, @src());
         }
         if (pixels and app.current() == null) {
             const picked = try start_view.draw(ctx, app, width);
-            if (model_popup) try app.draw_popup(ctx, popup, card_row);
+            if (anchored_popup) try app.draw_popup(ctx, popup, card_row);
             ymui.column_end(ctx);
             ymui.row_end(ctx);
             switch (picked) {
@@ -3819,8 +3922,8 @@ pub const App = struct {
                 ctx.refresh(@src());
             }
         }
-        // The model picker needs the chip ID declared by the composer footer.
-        if (model_popup or (caret_menu and typed.focused)) try app.draw_popup(ctx, popup, card_row);
+        // The model and access pickers need the chip IDs declared by the composer footer.
+        if (anchored_popup or (caret_menu and typed.focused)) try app.draw_popup(ctx, popup, card_row);
         ymui.column_end(ctx);
         ymui.row_end(ctx);
         switch (typed.action) {
@@ -4072,13 +4175,19 @@ pub const App = struct {
 
     /// The popup in a layer (`modal`) or in a bordered box of the flow (`flow`).
     fn draw_popup(app: *App, ctx: *Context, popup: Popup, card_row: ?u32) Error!void {
-        if (popup == .palette and app.palette.level == .models and
-            ctx.metrics.unit == .pixel and app.popup_style == .modal)
-        {
-            if (try app.palette.draw_model_popup(ctx, &app.status)) |action| {
-                try app.palette_action(ctx, action);
+        if (popup == .palette and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
+            if (app.palette.level == .models) {
+                if (try app.palette.draw_model_popup(ctx, &app.status)) |action| {
+                    try app.palette_action(ctx, action);
+                }
+                return;
             }
-            return;
+            if (app.palette.level == .access) {
+                if (try app.palette.draw_access_popup(ctx, &app.status)) |action| {
+                    try app.palette_action(ctx, action);
+                }
+                return;
+            }
         }
         if (popup == .skills and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
             const id = ctx.find_tag("status_skills") orelse {
@@ -4101,7 +4210,10 @@ pub const App = struct {
                 .{ .layer = .menu, .placement = .above }
             else
                 .{ .layer = .modal, .placement = .center },
-            .card => .{ .layer = .modal, .placement = .center },
+            .card => if (ctx.metrics.unit == .pixel)
+                .{ .layer = .modal, .placement = .above }
+            else
+                .{ .layer = .modal, .placement = .center },
             .palette => if (app.palette.from_footer)
                 .{ .layer = .menu, .placement = .above, .trap = true }
             else
@@ -4110,6 +4222,13 @@ pub const App = struct {
         };
         if (popup == .menu and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
             app.menu.place(ctx, &app.palette, &app.status, &options);
+        }
+        if (popup == .card and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
+            if (ctx.find_tag("composer_area")) |area_id| {
+                if (ctx.box_of(area_id)) |box| {
+                    if (box.width > 0) options.card.width = .{ .fixed = box.width };
+                }
+            }
         }
         const command = popup == .palette and app.window_command(ctx);
         if (command) palette_file.Palette.place_command(ctx, &options);

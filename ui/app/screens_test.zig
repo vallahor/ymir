@@ -1108,6 +1108,19 @@ fn patch_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     try testing.expect(std.mem.find(u8, t.recorded(), "color=text \"x\"\n") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "color=success \"+\"\n") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "color=text \"y\"\n") != null);
+    // no reference test: user 12-01, the sign stands in its own column and the code starts
+    // after the Diff panel's text pad of 8 px (diff_body.zig Geometry.text_pad); a context
+    // line's code takes the same x (`git grep -n add_bar a0301b53d -- src/gui`: no chat sign)
+    if (frame_metrics.unit == .pixel) {
+        const signs = [_][]const u8{
+            "text 208,240 8x16 role=mono color=danger \"-\"\n",
+            "text 224,240 112x16 role=mono color=text \"const b = one;\"\n",
+            "text 208,261.5 8x16 role=mono color=success \"+\"\n",
+            "text 224,261.5 112x16 role=mono color=text \"const b = two;\"\n",
+            "text 224,218.5 96x16 role=mono color=text \"const a = 0;\"\n",
+        };
+        for (signs) |sign| try testing.expect(std.mem.find(u8, t.recorded(), sign) != null);
+    }
     try expect_golden(name, t.recorded());
 }
 
@@ -1766,7 +1779,12 @@ test "app Diff pixels: one change tint under the gutter divider" {
         else
             theme.rgba(.faint_text);
         const numbers = [_][]const u8{ "1", "2", "2" };
-        const inks = [_]ymui.command.Rgba{ context_ink, theme.rgba(.danger), theme.rgba(.success) };
+        // Targino takes its Zed hunk inks (lesson 143); the other themes keep danger and success.
+        const inks = [_]ymui.command.Rgba{
+            context_ink,
+            theme.diff_remove_ink orelse theme.rgba(.danger),
+            theme.diff_add_ink orelse theme.rgba(.success),
+        };
         var previous_end: ?f32 = null;
         for (tags, kinds, numbers, inks) |tag, kind, number, ink| {
             const row = try box_of(ctx, tag);
@@ -2086,7 +2104,11 @@ test "app Diff pixels: a changed line has a 2 px sign bar and the code does not 
     const frame = try ymui.renderer.run_frame(ctx, &t, &app);
     const theme = &ctx.options.theme;
     const rows = [_][]const u8{ "diff_line_1", "diff_line_2" };
-    const inks = [_]ymui.command.Rgba{ theme.rgba(.danger), theme.rgba(.success) };
+    // The default theme Targino takes its Zed hunk inks for the bar (lesson 143).
+    const inks = [_]ymui.command.Rgba{
+        theme.diff_remove_ink orelse theme.rgba(.danger),
+        theme.diff_add_ink orelse theme.rgba(.success),
+    };
     for (rows, inks) |tag, ink| {
         const row = try box_of(ctx, tag);
         var bar: ?ymui.metrics.Rect = null;
@@ -2166,6 +2188,50 @@ test "app right pane: mono geometry, semantic colors and stable disclosure" {
         gutters += 1;
     }
     try testing.expectEqual(2, gutters);
+}
+
+// reference: src/gui/app_diff_sel.odin:125
+test "app Diff pixels: hovering a diff line shows the round + marker on the separator and clicking selects the line" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try with_hunks(&app);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    // Not hovered yet: no + marker.
+    try testing.expect(ctx.find_tag("diff_line_plus") == null);
+
+    const row = try box_of(ctx, "diff_line_1");
+    const list = try box_of(ctx, "diff_list");
+    // Hover over row 1 code area: round + marker appears centred on the gutter separator.
+    try t.push(.{ .motion = .{ .position = .{ .x = row.x + 80, .y = row.center().y } } });
+    _ = try t.settle(ctx, &app);
+    const plus = try box_of(ctx, "diff_line_plus");
+    const gutter = app.diff.body.hits[1].text_x - 2 - 8;
+    try testing.expectEqual(@as(f32, 14), plus.width);
+    try testing.expectEqual(@as(f32, 14), plus.height);
+    try testing.expectEqual(list.x + @round(gutter + (2.0 - 14.0) / 2.0), plus.x);
+    try testing.expectEqual(list.y + @round(app.diff.body.hits[1].y + (row.height - 14.0) / 2.0), plus.y);
+
+    // Moving onto the + marker marks it hot and clicking selects that line.
+    try t.push(.{ .motion = .{ .position = plus.center() } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.diff.body.hovered_plus);
+    try t.click(plus.center());
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.diff.body.selection != null);
+    try testing.expect(app.diff.body.selection.?.lines);
+    try testing.expectEqual(@as(u32, 1), app.diff.body.selection.?.anchor.row);
+    try testing.expect(ctx.find_tag("diff_selection_add") != null);
+
+    // Opening the comment box hides the + marker.
+    try t.click_tag(ctx, "diff_selection_add");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("diff_line_plus") == null);
 }
 
 test "app right pane: wheel over the diff does not move the timeline" {
