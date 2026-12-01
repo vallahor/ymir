@@ -19,6 +19,9 @@ const WorkerProfiles = @import("WorkerProfiles.zig");
 const SandboxView = @import("SandboxView.zig");
 const CodeChecks = @import("CodeChecks.zig");
 const StoragePage = @import("StoragePage.zig");
+const SettingsPages = @import("SettingsPages.zig");
+const state_file = @import("state.zig");
+const toasts_file = @import("toasts.zig");
 const Status = status_file.Status;
 const Palette = palette_file.Palette;
 const Action = palette_file.Action;
@@ -110,6 +113,8 @@ pub const Window = struct {
     anchor_id: ymui.Id = .none,
     /// Frames left to keep the anchor in view.
     reveal: u8 = 0,
+    /// When the anchor jump happened, for the highlight flash (`controls.FLASH_MS`).
+    flash_at_ms: u64 = 0,
     revision: ?u32 = null,
     /// The open list of the page's select fields.
     select: controls.Select = .{},
@@ -169,6 +174,7 @@ pub const Window = struct {
         window.anchor = at;
         window.anchor_id = .none;
         window.reveal = REVEAL_FRAMES;
+        window.flash_at_ms = if (at != null) @max(@as(u64, 1), ctx.now_ms) else 0;
         window.select = .{};
         window.restoring = null;
         window.confirm = false;
@@ -203,7 +209,13 @@ pub const Window = struct {
         storage_page: *StoragePage,
         install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
-        toasts: *const @import("toasts.zig").Toasts,
+        client_settings: *SettingsPages.ClientSettings,
+        contrast: *i32,
+        hidden_projects: *state_file.StringList,
+        hidden_status: *state_file.StringList,
+        auto_skills: *state_file.StringList,
+        auto_skills_project: *std.array_hash_map.String(state_file.StringList),
+        toasts: *const toasts_file.Toasts,
         main_session: bool,
     ) Error!?Action {
         std.debug.assert(window.shown);
@@ -231,7 +243,15 @@ pub const Window = struct {
         _ = window.field_menu.take_input(ctx, !palette.shown);
         const pixel_settings = ctx.metrics.unit == .pixel;
         const local: LocalDiffs = if (pixel_settings) switch (window.schema_page orelse .general) {
+            .general => .{
+                .notify = client_settings.notify != .flash,
+                .ask = client_settings.ask != .on,
+            },
             .appearance => .{
+                .chat_width = client_settings.chat_width != .comfortable,
+                .rail_hidden = client_settings.rail_hidden,
+                .ui_scale = client_settings.ui_scale != 100,
+                .contrast = contrast.* != 100,
                 .theme_ui = themes.selected.get(.interface) != .inherit,
                 .theme_code = themes.selected.get(.code) != .inherit,
                 .shadows = !shadows.*,
@@ -241,6 +261,21 @@ pub const Window = struct {
                 .font_code = fonts.family(.code).len > 0,
                 .ui_font = ui_font.* != Spacing.UI_FONT_DEFAULT,
                 .code_font = code_font.* != Spacing.CODE_FONT_DEFAULT,
+            },
+            .chat => .{
+                .images_folded = client_settings.images_folded,
+                .wrap_lines = client_settings.wrap_lines,
+                .tabs_wheel_reverse = client_settings.tabs_wheel_reverse,
+                .worker_bar_bottom = client_settings.worker_bar_bottom,
+                .send = client_settings.send != .enter,
+                .triggers = !std.meta.eql(client_settings.triggers, state_file.TRIGGERS_DEFAULT),
+            },
+            .security => .{
+                .full_access_quiet = !client_settings.full_access_quiet,
+                .full_access_highlight_s = client_settings.full_access_highlight_s != 10,
+            },
+            .projects => .{
+                .projects_last = client_settings.projects_last,
             },
             .status_bar => .{ .status_row = status_format.value().len > 0 },
             .workers => blk: {
@@ -255,6 +290,12 @@ pub const Window = struct {
                     .quit_workers = worker_opts.quit_workers != def.quit_workers,
                     .prewalk = worker_opts.prewalk != def.prewalk,
                 };
+            },
+            .advanced => .{
+                .no_tree_sitter = client_settings.no_tree_sitter,
+                .grammars_auto = client_settings.grammars_auto,
+                .vsync_off = client_settings.vsync_off,
+                .update_check = client_settings.update_check,
             },
             else => .{},
         } else .{};
@@ -271,7 +312,16 @@ pub const Window = struct {
         if (restore) {
             window.restoring = if (main_session) 0 else null;
             if (pixel_settings) switch (window.schema_page orelse .general) {
+                .general => {
+                    client_settings.notify = .flash;
+                    client_settings.ask = .on;
+                    ctx.refresh(@src());
+                },
                 .appearance => {
+                    client_settings.chat_width = .comfortable;
+                    client_settings.rail_hidden = false;
+                    client_settings.ui_scale = 100;
+                    contrast.* = 100;
                     shadows.* = true;
                     motion.enabled = motion.system_default;
                     spacing.* = Spacing.DEFAULT;
@@ -280,6 +330,24 @@ pub const Window = struct {
                     code_font.* = Spacing.CODE_FONT_DEFAULT;
                     themes.select(.interface, .inherit);
                     themes.select(.code, .inherit);
+                    ctx.refresh(@src());
+                },
+                .chat => {
+                    client_settings.images_folded = false;
+                    client_settings.wrap_lines = false;
+                    client_settings.tabs_wheel_reverse = false;
+                    client_settings.worker_bar_bottom = false;
+                    client_settings.send = .enter;
+                    client_settings.reset_triggers();
+                    ctx.refresh(@src());
+                },
+                .security => {
+                    client_settings.full_access_quiet = true;
+                    client_settings.full_access_highlight_s = 10;
+                    ctx.refresh(@src());
+                },
+                .projects => {
+                    client_settings.projects_last = false;
                     ctx.refresh(@src());
                 },
                 .status_bar => status_format.* = .{},
@@ -292,6 +360,13 @@ pub const Window = struct {
                     worker_opts.workers_cleanup_s = def.workers_cleanup_s;
                     worker_opts.quit_workers = def.quit_workers;
                     worker_opts.prewalk = def.prewalk;
+                    ctx.refresh(@src());
+                },
+                .advanced => {
+                    client_settings.no_tree_sitter = false;
+                    client_settings.grammars_auto = false;
+                    client_settings.vsync_off = false;
+                    client_settings.update_check = false;
                     ctx.refresh(@src());
                 },
                 else => {},
@@ -313,7 +388,9 @@ pub const Window = struct {
             .plugins => window.plugins.field,
             else => .none,
         };
-        const page_input_focused = page_field != .none and ctx.focus == page_field;
+        const page_input_focused = (page_field != .none and ctx.focus == page_field) or
+            (window.schema_page == .chat and client_settings.has_focused_trigger(ctx.focus)) or
+            (window.schema_page == .providers and palette.providers.has_focused_field(ctx.focus));
         if (sizes.narrow) {
             // A fixed height: the body is the one box that Clay compresses, to the exact pixel.
             _ = try ymui.row_begin(ctx, @src(), .{
@@ -398,6 +475,12 @@ pub const Window = struct {
             storage_page,
             install_skills,
             pulls,
+            client_settings,
+            contrast,
+            hidden_projects,
+            hidden_status,
+            auto_skills,
+            auto_skills_project,
             toasts,
             main_session,
         );
@@ -558,6 +641,8 @@ pub const Window = struct {
                         // An open list takes its own Escape.
                         .escape => if (window.select.open != .none) {
                             continue;
+                        } else if (window.confirm) {
+                            window.confirm = false;
                         } else if (focused and window.len > 0) {
                             window.search_undo.clear();
                             window.len = 0;
@@ -829,7 +914,13 @@ pub const Window = struct {
         storage_page: *StoragePage,
         install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
-        toasts: *const @import("toasts.zig").Toasts,
+        client_settings: *SettingsPages.ClientSettings,
+        contrast: *i32,
+        hidden_projects: *state_file.StringList,
+        hidden_status: *state_file.StringList,
+        auto_skills: *state_file.StringList,
+        auto_skills_project: *std.array_hash_map.String(state_file.StringList),
+        toasts: *const toasts_file.Toasts,
         main_session: bool,
     ) Error!?Action {
         const page = window.schema_page orelse {
@@ -859,7 +950,8 @@ pub const Window = struct {
         defer controls.page_column_end(ctx);
         ctx.tab_group_begin(2, false);
         defer ctx.tab_group_end();
-        if (page == .appearance and ctx.metrics.unit == .pixel) {
+        const pixel = ctx.metrics.unit == .pixel;
+        if (page == .appearance and pixel) {
             try controls.section_header(ctx, @src(), "Display", .{});
             try rich_blocks_row(ctx, chat_rich_blocks);
             try shadows_row(ctx, shadows);
@@ -870,21 +962,63 @@ pub const Window = struct {
                 null;
             try @import("settings_themes.zig").draw(ctx, &window.select, themes);
             try @import("spacing_settings.zig").draw(ctx, spacing, fonts, ui_font, code_font);
+            try controls.section_header(ctx, @src(), "Layout", .{});
+            try SettingsPages.draw_appearance(ctx, client_settings, contrast);
             return action;
         }
-        if (page == .status_bar and ctx.metrics.unit == .pixel) {
-            try status_format.draw(ctx);
+        if (page == .chat and pixel) {
+            try SettingsPages.draw_chat(ctx, client_settings);
+            if (main_session and page_has_schema_rows(palette, page)) {
+                return window.schema_rows(ctx, palette, status, page);
+            }
             return null;
         }
-        if (page == .storage and ctx.metrics.unit == .pixel) {
+        if (page == .projects and pixel) {
+            const action = if (main_session and page_has_schema_rows(palette, page))
+                try window.schema_rows(ctx, palette, status, page)
+            else
+                null;
+            try SettingsPages.draw_projects(ctx, gpa, client_settings, hidden_projects);
+            return action;
+        }
+        if (page == .status_bar and pixel) {
+            try status_format.draw(ctx);
+            try SettingsPages.draw_status_hidden(ctx, gpa, hidden_status);
+            return null;
+        }
+        if (page == .storage and pixel) {
             try storage_page.draw(ctx);
             return null;
         }
-        if (page == .skills and ctx.metrics.unit == .pixel and install_skills.available) {
-            try install_skills.draw(ctx);
+        if (page == .skills and pixel) {
+            var skill_names: [256][]const u8 = undefined;
+            var skill_count: usize = 0;
+            for (palette.entries.items) |entry| {
+                if (entry.kind != .skill or skill_count == skill_names.len) continue;
+                skill_names[skill_count] = palette.text(entry.name);
+                skill_count += 1;
+            }
+            try SettingsPages.draw_auto_skills(
+                ctx,
+                gpa,
+                client_settings,
+                worker_opts.project_root,
+                skill_names[0..skill_count],
+                auto_skills,
+                auto_skills_project,
+            );
+            if (install_skills.available) try install_skills.draw(gpa, ctx);
             return null;
         }
-        if (page == .workers and ctx.metrics.unit == .pixel) {
+        if (page == .advanced and pixel) {
+            const action = if (main_session and page_has_schema_rows(palette, page))
+                try window.schema_rows(ctx, palette, status, page)
+            else
+                null;
+            try SettingsPages.draw_advanced_local(ctx, client_settings, toasts);
+            return action;
+        }
+        if (page == .workers and pixel) {
             const action = if (main_session)
                 try window.schema_rows(ctx, palette, status, page)
             else
@@ -925,10 +1059,21 @@ pub const Window = struct {
                 .tag = "settings_session_note",
                 .color = .muted,
             });
-            if (page == .advanced) try @import("toasts.zig").draw_recent_errors(toasts, ctx);
+            if (page == .general and pixel) {
+                try SettingsPages.draw_general(ctx, client_settings);
+            } else if (page == .security and pixel) {
+                try SettingsPages.draw_security_local(ctx, client_settings);
+            } else if (page == .advanced) {
+                try toasts_file.draw_recent_errors(toasts, ctx);
+            }
             return null;
         }
         const result = switch (page) {
+            .general => blk: {
+                const schema_action = try window.schema_rows(ctx, palette, status, page);
+                if (pixel) try SettingsPages.draw_general(ctx, client_settings);
+                break :blk schema_action;
+            },
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
             .context => if (palette.schema.context) |settings|
                 try window.context_rows(ctx, settings)
@@ -936,7 +1081,8 @@ pub const Window = struct {
                 try window.schema_rows(ctx, palette, status, page),
             .security => blk: {
                 const schema_action = try window.schema_rows(ctx, palette, status, page);
-                const sandbox_action: ?Action = if (ctx.metrics.unit == .pixel)
+                if (pixel) try SettingsPages.draw_security_local(ctx, client_settings);
+                const sandbox_action: ?Action = if (pixel)
                     if (try sandbox_view.draw(
                         ctx,
                         worker_opts.project_root.len > 0 or main_session,
@@ -1122,6 +1268,7 @@ pub const Window = struct {
         const entry = &palette.schema.entries[row];
         const field = palette.catalog.field_of(row);
         if (field == .model) return window.model_rows(ctx, palette, row, anchored);
+        const lit = window.anchor_lit(ctx, anchored);
         const line = try controls.settings_row_begin(ctx, @src(), .{
             .key = .{ .number = row },
             .tag = "settings_row",
@@ -1131,7 +1278,7 @@ pub const Window = struct {
                 palette.model_tools.has_default
             else
                 entry.dirty(),
-            .lit = anchored,
+            .lit = lit,
             .title_tag = if (anchored) "settings_anchor" else "",
         });
         defer controls.settings_row_end(ctx);
@@ -1390,7 +1537,7 @@ pub const Window = struct {
             .title = palette.catalog.title(&palette.schema, .{ .row = row }),
             .description = index.Field.model.description(),
             .dirty = entry.dirty() and !project,
-            .lit = anchored,
+            .lit = window.anchor_lit(ctx, anchored),
             .title_tag = if (anchored) "settings_anchor" else "",
         });
         if (anchored) window.anchor_id = line.id;
@@ -1500,7 +1647,26 @@ pub const Window = struct {
         };
         return .{ .chosen = model_of };
     }
+
+    fn anchor_lit(window: *const Window, ctx: *Context, anchored: bool) bool {
+        if (!anchored) return false;
+        if (window.flash_at_ms == 0) return true;
+        const until = window.flash_at_ms +| controls.FLASH_MS;
+        if (ctx.now_ms < until) {
+            ctx.wake_at(until, @src());
+            return true;
+        }
+        return false;
+    }
 };
+
+fn page_has_schema_rows(palette: *const Palette, page: Page) bool {
+    for (palette.catalog.items[0..palette.catalog.count]) |item| {
+        if (item == .page) continue;
+        if (palette.catalog.page_of(item) == page) return true;
+    }
+    return false;
+}
 
 /// The scope that a reset writes null at: the layer of the value in force, else the key's
 /// write scope.
@@ -1517,6 +1683,12 @@ fn reset_scope(entry: *const Entry) wire.WriteScope {
 /// The page's client settings that differ from their defaults, in the order that the
 /// confirmation names them.
 const LocalDiffs = struct {
+    notify: bool = false,
+    ask: bool = false,
+    chat_width: bool = false,
+    rail_hidden: bool = false,
+    ui_scale: bool = false,
+    contrast: bool = false,
     theme_ui: bool = false,
     theme_code: bool = false,
     shadows: bool = false,
@@ -1526,6 +1698,15 @@ const LocalDiffs = struct {
     font_code: bool = false,
     ui_font: bool = false,
     code_font: bool = false,
+    images_folded: bool = false,
+    wrap_lines: bool = false,
+    tabs_wheel_reverse: bool = false,
+    worker_bar_bottom: bool = false,
+    send: bool = false,
+    triggers: bool = false,
+    full_access_quiet: bool = false,
+    full_access_highlight_s: bool = false,
+    projects_last: bool = false,
     status_row: bool = false,
     workers_max: bool = false,
     workers_max_session: bool = false,
@@ -1534,10 +1715,20 @@ const LocalDiffs = struct {
     workers_cleanup: bool = false,
     quit_workers: bool = false,
     prewalk: bool = false,
+    no_tree_sitter: bool = false,
+    grammars_auto: bool = false,
+    vsync_off: bool = false,
+    update_check: bool = false,
 
     /// The row titles of src/gui/app_settings_nav.odin:368 (settings_diffs), EN strings of
     /// src/i18n/i18n.odin. Shadows has no reference row: its own title.
     const LABELS = [_][]const u8{
+        "When the agent needs you or is done",
+        "Questions",
+        "Layout",
+        "Turn outline",
+        "UI scale",
+        "Contrast",
         "Interface theme",
         "Code theme",
         "Shadows",
@@ -1547,6 +1738,15 @@ const LocalDiffs = struct {
         "Code font",
         "Interface font size",
         "Code font size",
+        "Collapse images by default",
+        "Wrap long lines",
+        "Reverse wheel on tab bar",
+        "Worker bar at bottom",
+        "Send",
+        "Triggers",
+        "Highlight full access",
+        "Highlight duration",
+        "New projects at the end",
         "Status row",
         "Workers at once",
         "Workers at once per session",
@@ -1555,6 +1755,10 @@ const LocalDiffs = struct {
         "Clean up finished workers",
         "On quit",
         "Plan on Main, edit on Worker",
+        "Tree-sitter highlighting",
+        "Install grammars automatically",
+        "Sync to display (vsync)",
+        "Check for updates",
     };
 
     fn any(diffs: LocalDiffs) bool {
@@ -1563,12 +1767,24 @@ const LocalDiffs = struct {
 
     fn list(diffs: LocalDiffs) [LABELS.len]bool {
         return .{
-            diffs.theme_ui,      diffs.theme_code,   diffs.shadows,
-            diffs.motion,        diffs.spacing,      diffs.font_ui,
-            diffs.font_code,     diffs.ui_font,      diffs.code_font,
-            diffs.status_row,    diffs.workers_max,  diffs.workers_max_session,
-            diffs.workers_extra, diffs.worker_quota, diffs.workers_cleanup,
-            diffs.quit_workers,  diffs.prewalk,
+            diffs.notify,                  diffs.ask,
+            diffs.chat_width,              diffs.rail_hidden,
+            diffs.ui_scale,                diffs.contrast,
+            diffs.theme_ui,                diffs.theme_code,
+            diffs.shadows,                 diffs.motion,
+            diffs.spacing,                 diffs.font_ui,
+            diffs.font_code,               diffs.ui_font,
+            diffs.code_font,               diffs.images_folded,
+            diffs.wrap_lines,              diffs.tabs_wheel_reverse,
+            diffs.worker_bar_bottom,       diffs.send,
+            diffs.triggers,                diffs.full_access_quiet,
+            diffs.full_access_highlight_s, diffs.projects_last,
+            diffs.status_row,              diffs.workers_max,
+            diffs.workers_max_session,     diffs.workers_extra,
+            diffs.worker_quota,            diffs.workers_cleanup,
+            diffs.quit_workers,            diffs.prewalk,
+            diffs.no_tree_sitter,          diffs.grammars_auto,
+            diffs.vsync_off,               diffs.update_check,
         };
     }
 };

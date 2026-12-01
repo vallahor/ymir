@@ -6,6 +6,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const palette_file = @import("palette.zig");
+const state_file = @import("state.zig");
 const Status = @import("status.zig").Status;
 const controls = @import("settings_controls.zig");
 
@@ -18,15 +19,21 @@ pub const Error = ymui.context.Error || std.mem.Allocator.Error;
 
 /// The providers the page keeps; more do not show.
 pub const PROVIDERS_MAX = 32;
+pub const CUSTOM_MAX = 32;
 const ID_BYTES_MAX = 48;
 const NAME_BYTES_MAX = 64;
 const ENV_BYTES_MAX = 64;
 const PATH_BYTES_MAX = 512;
+const CUSTOM_URL_BYTES_MAX = 256;
+const CUSTOM_MODELS_BYTES_MAX = 512;
+const CLAUDE_STR_BYTES_MAX = 128;
 /// The longest key the server takes.
 pub const KEY_BYTES_MAX = 4096;
 const MESSAGE_BYTES_MAX = 240;
 /// The bytes of the env file's path that the note shows: its end, after "…".
 const PATH_SHOWN_MAX = 47;
+/// Maximum byte budget for the session handoff summary (reference: app_providers.odin:32).
+pub const HANDOFF_MAX = 6000;
 
 const NOTE = "Who can run your sessions, signed in by ymir. Keys and login tokens go in {s} " ++
     "(only you can read it; a variable exported in your shell wins), each checked with its " ++
@@ -44,6 +51,14 @@ const CHATGPT_IN = "Signed in to ChatGPT";
 const CHECKING = "Checking…";
 const ZAI_NOTE = "Use a key for this endpoint. GLM 5.3 is listed as a published fallback; " ++
     "availability depends on your account. Coding Plan and API keys are separate.";
+const CUSTOM_TITLE = "Custom (OpenAI-compatible)";
+const CUSTOM_KIND = "Any OpenAI-compatible server (Ollama, LM Studio, vLLM, a proxy)";
+const CUSTOM_NOTE = "A server that speaks OpenAI's API (Ollama, LM Studio, vLLM, a proxy): " ++
+    "ymir asks its /models first, then saves it in its env file";
+const CUSTOM_URL_NOTE = "Up to /v1 (requests go to <base>/chat/completions)";
+const CUSTOM_KEY_NOTE = "Empty for a local server";
+const CUSTOM_MODELS_NOTE = "Model ids, comma separated";
+const VERIFIED_SAVED = "Checked and saved";
 /// The open page asks for the list again this often.
 pub const PROV_CHECK_MS: u64 = 60_000;
 /// The key field's width: the settings value field's 240 by 1.4.
@@ -59,6 +74,9 @@ comptime {
     std.debug.assert(KEY_NOTE.len + ENV_BYTES_MAX <= NOTE_BYTES_MAX);
 }
 
+/// How a provider is authenticated (reference: src/gui/app_providers.odin:508).
+pub const ProvAuth = enum(u8) { none, login, shell, file };
+
 /// What the page asks of the server.
 pub const Call = union(enum) {
     /// `x-ymir/providers/list`.
@@ -73,9 +91,53 @@ pub const Call = union(enum) {
     cancel: u8,
     /// `x-ymir/providers/signin` `sign_out`: the login leaves ymir's env file.
     sign_out: u8,
+    /// `x-ymir/providers/custom` to test and save the custom provider form.
+    custom_save,
+    /// `x-ymir/providers/custom` with `remove = true` for `custom_remove_name()`.
+    custom_remove,
+    /// `x-ymir/providers/models` for the provider at this index.
+    models: u8,
 };
 
-const View = union(enum) { list, provider: u8, native_subscription };
+pub const CustomEntry = struct {
+    name_bytes: [NAME_BYTES_MAX]u8 = undefined,
+    name_len: u8 = 0,
+    url_bytes: [CUSTOM_URL_BYTES_MAX]u8 = undefined,
+    url_len: u16 = 0,
+
+    pub fn name(entry: *const CustomEntry) []const u8 {
+        return entry.name_bytes[0..entry.name_len];
+    }
+
+    pub fn url(entry: *const CustomEntry) []const u8 {
+        return entry.url_bytes[0..entry.url_len];
+    }
+};
+
+pub const ClaudeLoginState = struct {
+    known: bool = false,
+    logged_in: bool = false,
+    method_bytes: [CLAUDE_STR_BYTES_MAX]u8 = undefined,
+    method_len: u8 = 0,
+    email_bytes: [CLAUDE_STR_BYTES_MAX]u8 = undefined,
+    email_len: u8 = 0,
+    plan_bytes: [CLAUDE_STR_BYTES_MAX]u8 = undefined,
+    plan_len: u8 = 0,
+
+    pub fn method(c: *const ClaudeLoginState) []const u8 {
+        return c.method_bytes[0..c.method_len];
+    }
+
+    pub fn email(c: *const ClaudeLoginState) []const u8 {
+        return c.email_bytes[0..c.email_len];
+    }
+
+    pub fn plan(c: *const ClaudeLoginState) []const u8 {
+        return c.plan_bytes[0..c.plan_len];
+    }
+};
+
+const View = union(enum) { list, provider: u8, native_subscription, custom };
 
 const Outcome = enum(u8) { none, saved, removed, signed_in, failed };
 
@@ -88,6 +150,7 @@ const Provider = struct {
     env_len: u8 = 0,
     key: wire.KeySource = .none,
     sign_in: bool = false,
+    verify: bool = false,
 
     fn id(provider: *const Provider) []const u8 {
         return provider.id_bytes[0..provider.id_len];
@@ -134,6 +197,28 @@ pub const Providers = struct {
     /// The sign-in page to open after the frame (`take_web_url`); empty: none.
     web_url_bytes: [URL_BYTES_MAX:0]u8 = undefined,
     web_url_len: u16 = 0,
+    /// Claude Code login state from the host.
+    claude: ClaudeLoginState = .{},
+    /// Saved custom OpenAI-compatible providers.
+    custom: [CUSTOM_MAX]CustomEntry = undefined,
+    custom_count: u8 = 0,
+    /// Custom provider form inputs.
+    custom_name_bytes: [NAME_BYTES_MAX]u8 = undefined,
+    custom_name_len: u32 = 0,
+    custom_url_bytes: [CUSTOM_URL_BYTES_MAX]u8 = undefined,
+    custom_url_len: u32 = 0,
+    custom_models_bytes: [CUSTOM_MODELS_BYTES_MAX]u8 = undefined,
+    custom_models_len: u32 = 0,
+    /// Pending custom provider name to remove.
+    custom_remove_bytes: [NAME_BYTES_MAX]u8 = undefined,
+    custom_remove_len: u8 = 0,
+    /// Index of provider currently refreshing its model catalog.
+    models_refreshing: ?u8 = null,
+    /// Focused text input ids in the active form (prevents `/` search steal).
+    field_ids: [4]ymui.Id = @splat(.none),
+    /// Pending terminal command requested via "Run in Terminal" (`take_run_cmd`).
+    run_cmd_bytes: [64]u8 = undefined,
+    run_cmd_len: u8 = 0,
 
     /// Opens the setup view even before the host has sent its list.
     pub fn open_native_subscription(providers: *Providers) void {
@@ -142,15 +227,36 @@ pub const Providers = struct {
         if (providers.native_index == null and !providers.asked) providers.loaded = false;
     }
 
+    pub fn open_custom(providers: *Providers) void {
+        providers.view = .custom;
+        providers.clear_editor();
+    }
+
+    pub fn has_focused_field(providers: *const Providers, focus: ymui.Id) bool {
+        if (focus == .none or providers.view == .list) return false;
+        for (providers.field_ids) |fid| {
+            if (fid == focus) return true;
+        }
+        return false;
+    }
+
     fn clear_key(providers: *Providers) void {
         @memset(&providers.key_bytes, 0);
         providers.key_len = 0;
     }
 
-    fn clear_editor(providers: *Providers) void {
+    fn clear_custom_fields(providers: *Providers) void {
+        providers.custom_name_len = 0;
+        providers.custom_url_len = 0;
+        providers.custom_models_len = 0;
         providers.clear_key();
+    }
+
+    fn clear_editor(providers: *Providers) void {
+        providers.clear_custom_fields();
         providers.outcome = .none;
         providers.message_len = 0;
+        providers.field_ids = @splat(.none);
     }
 
     /// The call the page asked for, once.
@@ -160,12 +266,24 @@ pub const Providers = struct {
         return call;
     }
 
+    /// A command requested via "Run in Terminal", once.
+    pub fn take_run_cmd(providers: *Providers) ?[]const u8 {
+        if (providers.run_cmd_len == 0) return null;
+        const len = providers.run_cmd_len;
+        providers.run_cmd_len = 0;
+        return providers.run_cmd_bytes[0..len];
+    }
+
     /// The call goes after this frame; the page waits for its reply.
     fn ask(providers: *Providers, call: Call) void {
         providers.asked = true;
         providers.wanted = call;
-        providers.outcome = .none;
-        providers.checking = call == .set;
+        if (call != .models) providers.outcome = .none;
+        providers.checking = call == .set or call == .custom_save;
+        providers.models_refreshing = switch (call) {
+            .models => |idx| idx,
+            else => null,
+        };
     }
 
     /// Escape in a provider's form: back to the list. False: the list shows already.
@@ -174,6 +292,73 @@ pub const Providers = struct {
         providers.view = .list;
         providers.clear_editor();
         return true;
+    }
+
+    /// Only a Claude subscription login, not Claude Code configured with an API key
+    /// (reference: src/gui/app_providers.odin:530).
+    pub fn subscription_login_ready(providers: *const Providers) bool {
+        return providers.claude.logged_in and std.mem.eql(u8, providers.claude.method(), "claude.ai");
+    }
+
+    /// True when Claude Code is logged in or its subscription token is configured
+    /// (reference: src/gui/app_providers.odin:330).
+    pub fn claude_ready(providers: *const Providers) bool {
+        if (providers.claude.logged_in) return true;
+        if (providers.native_index) |idx| {
+            if (idx < providers.count and providers.providers[idx].key != .none) return true;
+        }
+        return false;
+    }
+
+    /// Authentication source for built-in provider at `index`
+    /// (reference: src/gui/app_providers.odin:510).
+    pub fn provider_state(providers: *const Providers, index: u8) ProvAuth {
+        std.debug.assert(index < providers.count);
+        const provider = &providers.providers[index];
+        return switch (provider.key) {
+            .shell => .shell,
+            .file => .file,
+            .none => if (providers.native_index == index and providers.subscription_login_ready())
+                .login
+            else
+                .none,
+        };
+    }
+
+    /// Authentication source for the Custom (OpenAI-compatible) tile.
+    pub fn custom_state(providers: *const Providers) ProvAuth {
+        return if (providers.custom_count > 0) .file else .none;
+    }
+
+    /// True on first run when every provider's state is known and none has credentials
+    /// (reference: src/gui/app_providers.odin:523).
+    pub fn providers_none(providers: *const Providers) bool {
+        if (!providers.loaded or !providers.claude.known or providers.claude_ready()) return false;
+        if (providers.custom_count > 0) return false;
+        for (0..providers.count) |i| {
+            if (providers.provider_state(@intCast(i)) != .none) return false;
+        }
+        return true;
+    }
+
+    pub fn custom_name(providers: *const Providers) []const u8 {
+        return std.mem.trim(u8, providers.custom_name_bytes[0..providers.custom_name_len], " \t\r\n");
+    }
+
+    pub fn custom_url(providers: *const Providers) []const u8 {
+        return std.mem.trimEnd(
+            u8,
+            std.mem.trim(u8, providers.custom_url_bytes[0..providers.custom_url_len], " \t\r\n"),
+            "/",
+        );
+    }
+
+    pub fn custom_models(providers: *const Providers) []const u8 {
+        return std.mem.trim(u8, providers.custom_models_bytes[0..providers.custom_models_len], " \t\r\n");
+    }
+
+    pub fn custom_remove_name(providers: *const Providers) []const u8 {
+        return providers.custom_remove_bytes[0..providers.custom_remove_len];
     }
 
     fn find(providers: *const Providers, provider_id: []const u8) ?*const Provider {
@@ -244,11 +429,16 @@ pub const Providers = struct {
         providers.checking = false;
         providers.count = 0;
         providers.native_index = null;
+        providers.models_refreshing = null;
         for (result.providers) |listed| {
             if (providers.count == PROVIDERS_MAX) break;
             if (listed.id.len > ID_BYTES_MAX or listed.key_env.len > ENV_BYTES_MAX) continue;
             const provider = &providers.providers[providers.count];
-            provider.* = .{ .key = listed.key, .sign_in = listed.sign_in };
+            provider.* = .{
+                .key = listed.key,
+                .sign_in = listed.sign_in,
+                .verify = listed.verify,
+            };
             const shown = if (listed.name.len > 0) listed.name else listed.id;
             provider.id_len = copy(&provider.id_bytes, listed.id);
             provider.name_len = copy(&provider.name_bytes, shown);
@@ -257,6 +447,22 @@ pub const Providers = struct {
                 providers.native_index = providers.count;
             }
             providers.count += 1;
+        }
+        providers.custom_count = 0;
+        for (result.custom) |entry| {
+            if (providers.custom_count == CUSTOM_MAX) break;
+            const dst = &providers.custom[providers.custom_count];
+            dst.* = .{};
+            dst.name_len = copy(&dst.name_bytes, entry.name);
+            dst.url_len = copy_u16(&dst.url_bytes, entry.url);
+            providers.custom_count += 1;
+        }
+        if (result.claude.known or call == .list) {
+            providers.claude.known = result.claude.known;
+            providers.claude.logged_in = result.claude.logged_in;
+            providers.claude.method_len = copy(&providers.claude.method_bytes, result.claude.method);
+            providers.claude.email_len = copy(&providers.claude.email_bytes, result.claude.email);
+            providers.claude.plan_len = copy(&providers.claude.plan_bytes, result.claude.plan);
         }
         const path = result.env_file[0..@min(result.env_file.len, PATH_BYTES_MAX)];
         @memcpy(providers.env_file_bytes[0..path.len], path);
@@ -272,12 +478,24 @@ pub const Providers = struct {
             providers.clear_key();
         }
         switch (call) {
-            .list => {},
+            .list, .models => {},
             .set => {
                 providers.outcome = .saved;
+                providers.message_len = copy(&providers.message_bytes, result.message);
                 providers.clear_key();
             },
-            .remove, .sign_out => providers.outcome = .removed,
+            .custom_save => {
+                providers.outcome = .saved;
+                providers.message_len = copy(
+                    &providers.message_bytes,
+                    if (result.message.len > 0) result.message else VERIFIED_SAVED,
+                );
+                providers.clear_custom_fields();
+            },
+            .remove, .sign_out, .custom_remove => {
+                providers.outcome = .removed;
+                providers.message_len = copy(&providers.message_bytes, result.message);
+            },
             .sign_in, .cancel => {},
         }
         // A sign-in that ends (or fails at its start) shows its outcome once.
@@ -293,15 +511,224 @@ pub const Providers = struct {
         providers.message_len = copy(&providers.message_bytes, result.signin.message);
     }
 
+    /// Receives the reply of `x-ymir/providers/models`.
+    pub fn fill_models(providers: *Providers, result: wire.ProviderModelsResult) void {
+        providers.asked = false;
+        providers.checking = false;
+        providers.models_refreshing = null;
+        if (result.message.len > 0) {
+            providers.outcome = .failed;
+            providers.message_len = copy(&providers.message_bytes, result.message);
+        }
+    }
+
     /// The server refused the call: the reason shows. A refused list shows an empty page.
     pub fn refused(providers: *Providers, reason: []const u8) void {
         providers.loaded = true;
         providers.asked = false;
         providers.checking = false;
+        providers.models_refreshing = null;
         providers.outcome = .failed;
         providers.message_len = copy(&providers.message_bytes, reason);
     }
 };
+
+/// Whether `provider_id` has an API-fetched model catalog that supports "Refresh models"
+/// (reference: server/src/runner/api_catalog.zig:25, src/gui/app_providers.odin:755).
+pub fn api_catalog_managed(provider_id: []const u8) bool {
+    const managed = [_][]const u8{
+        "openai",
+        "openai-chatgpt",
+        "openai-codex",
+        "zai",
+        "zai-api",
+    };
+    for (managed) |id| {
+        if (std.mem.eql(u8, provider_id, id)) return true;
+    }
+    return false;
+}
+
+/// True when `models` already contains `(provider, model_id)`
+/// (reference: src/gui/app_providers.odin:548).
+pub fn has_model(models: []const wire.ModelInfo, provider: []const u8, model_id: []const u8) bool {
+    for (models) |m| {
+        if (std.mem.eql(u8, m.provider, provider) and std.mem.eql(u8, m.id, model_id)) return true;
+    }
+    return false;
+}
+
+/// Merges refreshed provider models into `list`, replacing stale entries for `provider`
+/// (reference: src/gui/app_providers.odin:538). Returns true when `list` changed.
+pub fn merge_models(
+    gpa: std.mem.Allocator,
+    list: *std.ArrayList(wire.ModelInfo),
+    provider: []const u8,
+    incoming: []const wire.ModelInfo,
+) std.mem.Allocator.Error!bool {
+    if (incoming.len == 0) return false;
+    var changed = false;
+    var i: usize = list.items.len;
+    while (i > 0) {
+        i -= 1;
+        const m = list.items[i];
+        if (!std.mem.eql(u8, m.provider, provider)) continue;
+        var keep = false;
+        for (incoming) |v| {
+            if (std.mem.eql(u8, v.id, m.id) and std.mem.eql(u8, v.name, m.name) and
+                v.context_window == m.context_window)
+            {
+                keep = true;
+                break;
+            }
+        }
+        if (!keep) {
+            _ = list.orderedRemove(i);
+            changed = true;
+        }
+    }
+    for (incoming) |m| {
+        if (has_model(list.items, m.provider, m.id)) continue;
+        try list.append(gpa, m);
+        changed = true;
+    }
+    return changed;
+}
+
+/// One session item summarized by `handoff_text`.
+pub const HandoffItem = union(enum) {
+    user: []const u8,
+    assistant: []const u8,
+    edit_file: []const u8,
+    bash,
+};
+
+/// Summarizes session requests, changed files, command count, and last answer for a backend
+/// handoff (reference: src/gui/app_providers.odin:613).
+pub fn handoff_text(
+    writer: *std.Io.Writer,
+    driver: state_file.Driver,
+    items: []const HandoffItem,
+) std.Io.Writer.Error!void {
+    const driver_name: []const u8 = switch (driver) {
+        .claude => "Claude Code",
+        .ymir => "ymir",
+    };
+    var written: usize = 0;
+    const head_prefix = "[Continued from a session that ";
+    const head_suffix = " ran. What it did:]";
+    try writer.writeAll(head_prefix);
+    try writer.writeAll(driver_name);
+    try writer.writeAll(head_suffix);
+    written += head_prefix.len + driver_name.len + head_suffix.len;
+
+    var asks_buf: [64][]const u8 = undefined;
+    var asks_count: usize = 0;
+    var files_buf: [64][]const u8 = undefined;
+    var files_count: usize = 0;
+    var cmds: usize = 0;
+    var last: []const u8 = "";
+
+    for (items) |item| {
+        switch (item) {
+            .user => |raw| {
+                var t = std.mem.trim(u8, raw, " \t\r\n");
+                if (std.mem.findScalar(u8, t, '\n')) |nl| t = t[0..nl];
+                if (asks_count < asks_buf.len) {
+                    asks_buf[asks_count] = t;
+                    asks_count += 1;
+                } else {
+                    std.mem.copyForwards([]const u8, asks_buf[0 .. asks_buf.len - 1], asks_buf[1..]);
+                    asks_buf[asks_buf.len - 1] = t;
+                }
+            },
+            .assistant => |raw| {
+                if (raw.len > 0) last = raw;
+            },
+            .edit_file => |path| {
+                if (path.len == 0) continue;
+                var seen = false;
+                for (files_buf[0..files_count]) |f| {
+                    if (std.mem.eql(u8, f, path)) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen and files_count < files_buf.len) {
+                    files_buf[files_count] = path;
+                    files_count += 1;
+                }
+            },
+            .bash => cmds += 1,
+        }
+    }
+
+    const req_hdr = "\n\nRequests:\n";
+    try writer.writeAll(req_hdr);
+    written += req_hdr.len;
+    const start_ask = asks_count -| 20;
+    for (asks_buf[start_ask..asks_count]) |ask| {
+        try writer.writeAll("- ");
+        written += 2;
+        if (ask.len > 200) {
+            var cut: usize = 200;
+            while (cut > 0 and (ask[cut] & 0xc0) == 0x80) cut -= 1;
+            try writer.writeAll(ask[0..cut]);
+            try writer.writeAll("…");
+            written += cut + 3;
+        } else {
+            try writer.writeAll(ask);
+            written += ask.len;
+        }
+        try writer.writeByte('\n');
+        written += 1;
+    }
+
+    if (files_count > 0) {
+        const fh = "\nFiles changed: ";
+        try writer.writeAll(fh);
+        written += fh.len;
+        for (files_buf[0..files_count], 0..) |f, i| {
+            if (i > 0) {
+                try writer.writeAll(", ");
+                written += 2;
+            }
+            try writer.writeAll(f);
+            written += f.len;
+        }
+        try writer.writeByte('\n');
+        written += 1;
+    }
+
+    if (cmds > 0) {
+        var cmd_buf: [64]u8 = undefined;
+        const line = std.mem.print(&cmd_buf, "Commands run: {d}\n", .{cmds}) catch unreachable;
+        try writer.writeAll(line);
+        written += line.len;
+    }
+
+    if (last.len > 0) {
+        const room: usize = @max(HANDOFF_MAX -| written -| 40, 200);
+        try writer.writeAll("\nLast answer:\n");
+        if (last.len > room) {
+            var start = last.len - room;
+            while (start < last.len and (last[start] & 0xc0) == 0x80) start += 1;
+            try writer.writeAll("…");
+            try writer.writeAll(last[start..]);
+        } else {
+            try writer.writeAll(last);
+        }
+        try writer.writeByte('\n');
+    }
+}
+
+fn copy_u16(dest: []u8, source: []const u8) u16 {
+    std.debug.assert(dest.len <= std.math.maxInt(u16));
+    var len = @min(source.len, dest.len);
+    while (len < source.len and len > 0 and source[len] & 0xc0 == 0x80) len -= 1;
+    @memcpy(dest[0..len], source[0..len]);
+    return @intCast(len);
+}
 
 /// Copies the start of `source` that fits in `dest`, cut at a codepoint boundary.
 fn copy(dest: []u8, source: []const u8) u8 {
@@ -352,6 +779,7 @@ fn page_providers(ctx: *ymui.Context, providers: *Providers) Error!void {
     switch (providers.view) {
         .native_subscription => return native_form(ctx, providers),
         .provider => |index| return provider_form(ctx, providers, index),
+        .custom => return custom_form(ctx, providers),
         .list => if (!providers.loaded) {
             _ = try ymui.label(ctx, @src(), "Loading…", .{ .color = .muted, .wrap = .none });
             return;
@@ -367,6 +795,8 @@ fn page_providers(ctx: *ymui.Context, providers: *Providers) Error!void {
     var note_buffer: [NOTE_BYTES_MAX]u8 = undefined;
     const note = std.mem.print(&note_buffer, NOTE, .{shown_path}) catch unreachable;
     _ = try ymui.label(ctx, @src(), note, .{ .tag = "providers_note", .color = .muted });
+    const show_custom_tile = providers.count > 0 or providers.custom_count > 0;
+    const custom_connected = providers.custom_state() != .none;
     for ([_]bool{ true, false }) |connected| {
         const section: ymui.element.LabelOptions = .{
             .key = .{ .number = @intFromBool(connected) },
@@ -377,17 +807,26 @@ fn page_providers(ctx: *ymui.Context, providers: *Providers) Error!void {
         _ = try ymui.label(ctx, @src(), heading, section);
         var shown: u32 = 0;
         for (providers.providers[0..providers.count], 0..) |*provider, index| {
-            if ((provider.key != .none) != connected) continue;
-            shown += 1;
             const provider_index: u8 = @intCast(index);
+            const auth = providers.provider_state(provider_index);
+            if ((auth != .none) != connected) continue;
+            shown += 1;
             const native = providers.native_index == provider_index;
-            if (try provider_tile(ctx, provider, provider_index, connected, native)) {
+            if (try provider_tile(ctx, provider, provider_index, auth, native, &providers.claude)) {
                 if (native) {
                     providers.open_native_subscription();
                 } else {
                     providers.view = .{ .provider = provider_index };
                     providers.clear_editor();
                 }
+                ctx.focus = .none;
+                ctx.refresh(@src());
+            }
+        }
+        if (show_custom_tile and custom_connected == connected) {
+            shown += 1;
+            if (try custom_tile(ctx, providers, connected)) {
+                providers.open_custom();
                 ctx.focus = .none;
                 ctx.refresh(@src());
             }
@@ -405,19 +844,25 @@ fn page_providers(ctx: *ymui.Context, providers: *Providers) Error!void {
 }
 
 /// A provider's settings row: its name, how it is connected under it, and "Manage" or
-/// "Connect". True on the button.
+/// "Connect". True on the button (reference: src/gui/app_providers.odin:683).
 fn provider_tile(
     ctx: *ymui.Context,
     provider: *const Provider,
     index: u8,
-    connected: bool,
+    auth: ProvAuth,
     native: bool,
+    claude: *const ClaudeLoginState,
 ) Error!bool {
-    var how_buffer: [ENV_BYTES_MAX + 32]u8 = undefined;
-    const how = switch (provider.key) {
+    var how_buffer: [CLAUDE_STR_BYTES_MAX * 2 + 32]u8 = undefined;
+    const how = switch (auth) {
         .none => if (native) KIND_OAUTH else if (provider.sign_in)
             CHATGPT_KIND
         else if (provider.env().len == 0) KIND_OAUTH else "API key",
+        .login => std.mem.print(
+            &how_buffer,
+            "Claude Code · {s} · {s}",
+            .{ claude.plan(), claude.email() },
+        ) catch unreachable,
         .shell => std.mem.print(&how_buffer, "API key from {s}", .{provider.env()}) catch
             unreachable,
         .file => if (provider.sign_in) CHATGPT_IN else "Key in ymir's env file",
@@ -427,12 +872,70 @@ fn provider_tile(
         .title = provider.name(),
         .description = how,
     });
-    const opened = try ymui.button(ctx, @src(), if (connected) "Manage" else "Connect", .{
+    const opened = try ymui.button(ctx, @src(), if (auth != .none) "Manage" else "Connect", .{
         .key = .{ .number = index },
         .tag = "provider_open",
     });
     controls.settings_row_end(ctx);
     return opened;
+}
+
+/// The "Custom (OpenAI-compatible)" tile (reference: src/gui/app_providers.odin:692, :698).
+fn custom_tile(ctx: *ymui.Context, providers: *const Providers, connected: bool) Error!bool {
+    var desc_buf: [256]u8 = undefined;
+    const desc: []const u8 = if (providers.custom_count > 0) blk: {
+        var writer: std.Io.Writer = .fixed(&desc_buf);
+        writer.writeAll("Custom: ") catch {};
+        for (providers.custom[0..providers.custom_count], 0..) |*entry, idx| {
+            if (idx > 0) writer.writeAll(", ") catch break;
+            writer.writeAll(entry.name()) catch break;
+        }
+        break :blk writer.buffered();
+    } else CUSTOM_KIND;
+    _ = try controls.settings_row_begin(ctx, @src(), .{
+        .key = .{ .text = "custom" },
+        .title = CUSTOM_TITLE,
+        .description = desc,
+    });
+    const opened = try ymui.button(ctx, @src(), if (connected) "Manage" else "Connect", .{
+        .key = .{ .text = "custom" },
+        .tag = "provider_custom_open",
+    });
+    controls.settings_row_end(ctx);
+    return opened;
+}
+
+/// One labeled provider text field with optional masking (reference: src/gui/app_providers.odin:729).
+fn prov_field(
+    ctx: *ymui.Context,
+    providers: *Providers,
+    slot: usize,
+    title: []const u8,
+    note: []const u8,
+    tag: []const u8,
+    bytes: []u8,
+    len: *u32,
+    hint: []const u8,
+    mask: bool,
+) Error!bool {
+    _ = try controls.settings_row_begin(ctx, @src(), .{
+        .key = .{ .text = tag },
+        .title = title,
+        .description = note,
+    });
+    defer controls.settings_row_end(ctx);
+    var buffer: TextBuffer = .{ .bytes = bytes, .len = len.* };
+    const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
+        .key = .{ .text = tag },
+        .tag = tag,
+        .placeholder = hint,
+        .presentation = if (mask) .password else .plain,
+        .width = .{ .fixed = controls.px(ctx, KEY_FIELD_WIDTH, 34) },
+        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
+    });
+    len.* = buffer.len;
+    if (slot < providers.field_ids.len) providers.field_ids[slot] = typed.id;
+    return typed.submitted;
 }
 
 /// True when the user goes back to the list.
@@ -448,9 +951,33 @@ fn back_button(ctx: *ymui.Context, providers: *Providers) Error!bool {
 fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
     if (try back_button(ctx, providers)) return;
     _ = try ymui.label(ctx, @src(), native_subscription.name, .{ .role = .bold, .wrap = .none });
+    if (providers.claude.logged_in) {
+        var login_buf: [CLAUDE_STR_BYTES_MAX * 2 + 32]u8 = undefined;
+        const login_text = std.mem.print(
+            &login_buf,
+            "Claude Code · {s} · {s}",
+            .{ providers.claude.plan(), providers.claude.email() },
+        ) catch unreachable;
+        _ = try ymui.label(ctx, @src(), login_text, .{ .color = .success });
+    }
     const manual = "Run this command yourself in a terminal with Claude Code:";
     _ = try ymui.label(ctx, @src(), manual, .{ .color = .muted });
-    _ = try ymui.label(ctx, @src(), "claude setup-token", .{ .role = .mono, .wrap = .none });
+    {
+        const cmd = "claude setup-token";
+        _ = try controls.settings_row_begin(ctx, @src(), .{
+            .title = "Command",
+            .description = cmd,
+        });
+        if (try ymui.button(ctx, @src(), "Run in Terminal", .{ .tag = "provider_run" })) {
+            providers.run_cmd_len = copy(&providers.run_cmd_bytes, cmd);
+            ctx.refresh(@src());
+        }
+        if (try ymui.button(ctx, @src(), "Copy", .{ .tag = "provider_copy" })) {
+            ctx.extras.clipboard = try ctx.add_text(cmd);
+            ctx.refresh(@src());
+        }
+        controls.settings_row_end(ctx);
+    }
     const help = "Set " ++ native_subscription.key_env ++ " in the environment that starts " ++
         "your ymir host.";
     _ = try ymui.label(ctx, @src(), help, .{ .color = .muted });
@@ -465,11 +992,112 @@ fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
     try outcome_line(ctx, providers);
 }
 
+/// Custom OpenAI-compatible providers form (reference: src/gui/app_providers.odin:836-863).
+fn custom_form(ctx: *ymui.Context, providers: *Providers) Error!void {
+    if (try back_button(ctx, providers)) return;
+    _ = try ymui.label(ctx, @src(), CUSTOM_TITLE, .{ .role = .bold, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), CUSTOM_NOTE, .{ .role = .small, .color = .muted });
+    const s0 = try prov_field(
+        ctx,
+        providers,
+        0,
+        "Name",
+        "",
+        "provider_custom_name",
+        &providers.custom_name_bytes,
+        &providers.custom_name_len,
+        "ollama",
+        false,
+    );
+    const s1 = try prov_field(
+        ctx,
+        providers,
+        1,
+        "Base URL",
+        CUSTOM_URL_NOTE,
+        "provider_custom_url",
+        &providers.custom_url_bytes,
+        &providers.custom_url_len,
+        "http://localhost:11434/v1",
+        false,
+    );
+    const s2 = try prov_field(
+        ctx,
+        providers,
+        2,
+        "API key",
+        CUSTOM_KEY_NOTE,
+        "provider_key",
+        &providers.key_bytes,
+        &providers.key_len,
+        "",
+        true,
+    );
+    const s3 = try prov_field(
+        ctx,
+        providers,
+        3,
+        "Models",
+        CUSTOM_MODELS_NOTE,
+        "provider_custom_models",
+        &providers.custom_models_bytes,
+        &providers.custom_models_len,
+        "qwen2.5-coder:7b, llama3.1",
+        false,
+    );
+    const ready = providers.custom_name().len > 0 and providers.custom_url().len > 0;
+    _ = try controls.settings_row_begin(ctx, @src(), .{ .title = "" });
+    try ymui.spacer(ctx, @src(), .none);
+    const save = try ymui.button(ctx, @src(), "Test & save", .{
+        .tag = "provider_save",
+        .disabled = !ready or providers.asked,
+    });
+    controls.settings_row_end(ctx);
+    if (!providers.asked and ready and (save or s0 or s1 or s2 or s3)) {
+        providers.ask(.custom_save);
+        ctx.refresh(@src());
+    }
+    var remove_idx: ?u8 = null;
+    for (providers.custom[0..providers.custom_count], 0..) |*entry, idx| {
+        _ = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .text = entry.name() },
+            .title = entry.name(),
+            .description = entry.url(),
+        });
+        if (try ymui.button(ctx, @src(), "Remove key", .{
+            .key = .{ .text = entry.name() },
+            .tag = "provider_custom_remove",
+            .disabled = providers.asked,
+        })) {
+            remove_idx = @intCast(idx);
+        }
+        controls.settings_row_end(ctx);
+    }
+    if (remove_idx) |idx| {
+        providers.custom_remove_len = copy(&providers.custom_remove_bytes, providers.custom[idx].name());
+        providers.ask(.custom_remove);
+        ctx.refresh(@src());
+    }
+    try form_end(ctx, providers);
+}
+
 /// A provider's form: back, its name, its note, its sign-in or key, then the check or outcome.
 fn provider_form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void {
     if (try back_button(ctx, providers)) return;
     const provider = &providers.providers[index];
     _ = try ymui.label(ctx, @src(), provider.name(), .{ .role = .bold, .wrap = .none });
+    const auth = providers.provider_state(index);
+    if (api_catalog_managed(provider.id()) and auth != .none) {
+        const refreshing = providers.models_refreshing == index;
+        const label = if (refreshing) "Refreshing models…" else "Refresh models";
+        if (try ymui.button(ctx, @src(), label, .{
+            .tag = "provider_models_refresh",
+            .disabled = providers.asked,
+        }) and !providers.asked) {
+            providers.ask(.{ .models = index });
+            ctx.refresh(@src());
+        }
+    }
     const note: ymui.element.LabelOptions = .{ .role = .small, .color = .muted };
     const id = provider.id();
     if (std.mem.eql(u8, id, "zai") or std.mem.eql(u8, id, "zai-api")) {
@@ -499,28 +1127,25 @@ fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) 
         _ = try ymui.label(ctx, @src(), shell, .{ .color = .success });
     }
     const submitted = if (native) try token_input(ctx, providers) else typed: {
-        // The key's settings row: its title and note at the left, the hidden field at the right.
         const note = std.mem.print(&note_buffer, KEY_NOTE, .{env}) catch unreachable;
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "API key",
-            .description = note,
-        });
-        defer controls.settings_row_end(ctx);
-        var buffer: TextBuffer = .{ .bytes = &providers.key_bytes, .len = providers.key_len };
-        const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-            .tag = "provider_key",
-            .placeholder = "sk-…",
-            .presentation = .password,
-            .width = .{ .fixed = controls.px(ctx, KEY_FIELD_WIDTH, 34) },
-            .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
-        });
-        providers.key_len = buffer.len;
-        break :typed typed.submitted;
+        break :typed try prov_field(
+            ctx,
+            providers,
+            0,
+            "API key",
+            note,
+            "provider_key",
+            &providers.key_bytes,
+            &providers.key_len,
+            "sk-…",
+            true,
+        );
     };
     _ = try controls.settings_row_begin(ctx, @src(), .{ .title = "" });
     try ymui.spacer(ctx, @src(), .none);
     const empty = providers.key().len == 0;
-    const save = try ymui.button(ctx, @src(), "Save", .{
+    const save_label = if (provider.verify) "Verify & save" else "Save";
+    const save = try ymui.button(ctx, @src(), save_label, .{
         .tag = "provider_save",
         .disabled = empty or providers.asked,
     });
@@ -621,8 +1246,18 @@ fn outcome_line(ctx: *ymui.Context, providers: *const Providers) Error!void {
     const options: ymui.element.LabelOptions = .{ .tag = "providers_outcome", .color = .success };
     switch (providers.outcome) {
         .none => {},
-        .saved => _ = try ymui.label(ctx, @src(), SAVED, options),
-        .removed => _ = try ymui.label(ctx, @src(), "Key removed", options),
+        .saved => _ = try ymui.label(
+            ctx,
+            @src(),
+            if (providers.message().len > 0) providers.message() else SAVED,
+            options,
+        ),
+        .removed => _ = try ymui.label(
+            ctx,
+            @src(),
+            if (providers.message().len > 0) providers.message() else "Key removed",
+            options,
+        ),
         .signed_in => _ = try ymui.label(ctx, @src(), providers.message(), options),
         .failed => {
             var failed = options;
@@ -959,4 +1594,122 @@ test "settings providers: a copy cuts at a codepoint boundary" {
     try testing.expectEqualStrings("ab", bytes[0..2]);
     try testing.expectEqual(3, copy(&bytes, "abc←"));
     try testing.expectEqual(4, copy(&bytes, "abcd"));
+}
+
+// reference: src/gui/app_providers.odin:330, :510, :523, :530, :538, :548
+test "settings providers: auth state helpers, model merge, and handoff summary" {
+    var p: Providers = .{};
+    const listed = [_]wire.ProviderInfo{
+        .{ .id = "openai", .name = "OpenAI", .key_env = "OPENAI_API_KEY" },
+        .{ .id = "anthropic", .name = "Anthropic", .key_env = "ANTHROPIC_API_KEY" },
+    };
+    p.fill(.{ .providers = &listed, .claude = .{ .known = true } }, .list);
+    try testing.expect(p.providers_none());
+    try testing.expect(!p.claude_ready());
+    try testing.expect(!p.subscription_login_ready());
+    try testing.expectEqual(ProvAuth.none, p.provider_state(0));
+    try testing.expect(api_catalog_managed("openai"));
+    try testing.expect(!api_catalog_managed("custom"));
+
+    const signed_in = [_]wire.ProviderInfo{
+        .{ .id = "openai", .name = "OpenAI", .key_env = "OPENAI_API_KEY", .key = .shell },
+        .{ .id = "anthropic", .name = "Anthropic", .key_env = "ANTHROPIC_API_KEY", .key = .file, .verify = true },
+    };
+    p.fill(.{
+        .providers = &signed_in,
+        .claude = .{ .known = true, .logged_in = true, .method = "claude.ai", .email = "u@example.com", .plan = "Max" },
+    }, .list);
+    try testing.expect(!p.providers_none());
+    try testing.expect(p.claude_ready());
+    try testing.expect(p.subscription_login_ready());
+    try testing.expectEqual(ProvAuth.shell, p.provider_state(0));
+    try testing.expectEqual(ProvAuth.file, p.provider_state(1));
+
+    var models: std.ArrayList(wire.ModelInfo) = .empty;
+    defer models.deinit(testing.allocator);
+    try models.append(testing.allocator, .{ .id = "old-gpt", .provider = "openai", .name = "Old GPT" });
+    try models.append(testing.allocator, .{ .id = "claude-4", .provider = "anthropic", .name = "Claude 4" });
+    try testing.expect(has_model(models.items, "openai", "old-gpt"));
+    try testing.expect(!has_model(models.items, "openai", "gpt-5"));
+
+    const incoming = [_]wire.ModelInfo{
+        .{ .id = "gpt-5", .provider = "openai", .name = "GPT-5", .context_window = 200_000 },
+    };
+    try testing.expect(try merge_models(testing.allocator, &models, "openai", &incoming));
+    try testing.expect(!has_model(models.items, "openai", "old-gpt"));
+    try testing.expect(has_model(models.items, "openai", "gpt-5"));
+    try testing.expect(has_model(models.items, "anthropic", "claude-4"));
+    // Merging identical models reports no change.
+    try testing.expect(!try merge_models(testing.allocator, &models, "openai", &incoming));
+}
+
+// reference: src/gui/app_providers.odin:613 (handoff_text)
+test "settings providers: handoff_text summarizes asks, files, commands, and last answer" {
+    var buf: [HANDOFF_MAX + 128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try handoff_text(&w, .claude, &.{
+        .{ .user = "Fix the build" },
+        .{ .edit_file = "ui/app/settings_providers.zig" },
+        .{ .edit_file = "ui/app/settings_providers.zig" },
+        .bash,
+        .bash,
+        .{ .assistant = "Updated provider form and verified tests." },
+    });
+    const out = w.buffered();
+    try testing.expect(std.mem.find(u8, out, "Claude Code ran") != null);
+    try testing.expect(std.mem.find(u8, out, "Fix the build") != null);
+    try testing.expect(std.mem.find(u8, out, "ui/app/settings_providers.zig") != null);
+    try testing.expect(std.mem.find(u8, out, "2") != null);
+    try testing.expect(std.mem.find(u8, out, "Updated provider form") != null);
+}
+
+// reference: src/gui/app_providers.odin:683, :729, :743 (provider_tile, prov_field, provider_form)
+test "settings providers: custom provider CRUD form and Refresh models dispatch calls" {
+    var palette: palette_file.Palette = .{};
+    const providers = &palette.providers;
+    const ctx = try ymui.Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    var screen: ymui.testing.Testing = .init(testing.allocator, .pixels(.{ .width = 1000, .height = 750 }, 1));
+    defer screen.deinit();
+    const probe: PageProbe = .{ .palette = &palette };
+
+    const listed = [_]wire.ProviderInfo{
+        .{ .id = "openai", .name = "OpenAI", .key_env = "OPENAI_API_KEY", .key = .file, .verify = true },
+    };
+    const custom = [_]wire.CustomProvider{
+        .{ .name = "local-vllm", .url = "http://localhost:8000/v1" },
+    };
+    providers.fill(.{ .providers = &listed, .custom = &custom }, .list);
+    _ = try screen.settle(ctx, probe);
+    try testing.expect(ctx.find_tag("provider_custom_open") != null);
+
+    // Open OpenAI form: verify=true shows "Verify & save" and "Refresh models".
+    providers.view = .{ .provider = 0 };
+    _ = try screen.settle(ctx, probe);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "Verify & save") != null);
+    try testing.expect(ctx.find_tag("provider_models_refresh") != null);
+    try screen.click_tag(ctx, "provider_models_refresh");
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(Call{ .models = 0 }, providers.take_wanted().?);
+    providers.fill_models(.{ .models = &.{.{ .id = "gpt-5", .provider = "openai" }} });
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(@as(?u8, null), providers.models_refreshing);
+    try testing.expect(providers.outcome != .failed);
+
+    // Open Custom provider form: fill name & URL, then Save -> Call.custom_save.
+    providers.open_custom();
+    _ = try screen.settle(ctx, probe);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "local-vllm") != null);
+    try screen.click_tag(ctx, "provider_custom_name");
+    _ = try screen.settle(ctx, probe);
+    try screen.write_text("ollama");
+    try screen.click_tag(ctx, "provider_custom_url");
+    _ = try screen.settle(ctx, probe);
+    try screen.write_text("http://127.0.0.1:11434/v1");
+    _ = try screen.settle(ctx, probe);
+    try screen.click_tag(ctx, "provider_save");
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(Call{ .custom_save = {} }, providers.take_wanted().?);
+    try testing.expectEqualStrings("ollama", providers.custom_name());
+    try testing.expectEqualStrings("http://127.0.0.1:11434/v1", providers.custom_url());
 }

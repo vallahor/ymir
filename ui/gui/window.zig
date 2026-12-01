@@ -290,6 +290,22 @@ pub const Renderer = struct {
         r.images.invalidate_native(r.gpa);
     }
 
+    pub fn set_vsync(r: *Renderer, enabled: bool) void {
+        if (r.surface != null) return;
+        const interval: c_int = if (enabled) 1 else 0;
+        if (!c.SDL_SetRenderVSync(r.sdl_renderer, interval)) {
+            log.info("vsync change ignored: {s}", .{std.mem.span(c.SDL_GetError())});
+        }
+    }
+
+    pub fn set_ui_scale(r: *Renderer, percent: i32) void {
+        const clamped: u16 = @intCast(std.math.clamp(percent, 50, 300));
+        if (r.display.font_scale_percent == clamped) return;
+        r.display.font_scale_percent = clamped;
+        r.take_scale();
+        r.invalidate_target();
+    }
+
     /// The window's size in logical and physical pixels and its display scale.
     fn take_scale(r: *Renderer) void {
         // An offscreen target keeps the size and the density it was made with.
