@@ -856,8 +856,8 @@ test "settings window: Models lists the session's models; picks and resets write
     for ([_][]const u8{
         "\"Default model\"",                     "\"Last used\"",
         "\"Model for this project\"",            "\"The default model\"",
-        "\"Reopen a session on its own model\"", "Not available yet",
-        "\"Fallback model\"",                    "\"None\"",
+        "\"Reopen a session on its own model\"", "\"Fallback model\"",
+        "\"None\"",
     }) |text| try testing.expect(s.shows(text));
     try testing.expect(!s.has("settings_reset") and !s.has("settings_empty"));
     // The default model: the list is the session's models, "NAME · provider".
@@ -894,6 +894,63 @@ test "settings window: Models lists the session's models; picks and resets write
     const restored = try s.take_write();
     try testing.expect(restored.value == .null);
     try testing.expectEqual(.project, restored.scope);
+}
+
+// reference: src/gui/app_settings_models.odin:19 (page_models: the no-list note at :27, the rows
+// at :51-79, prices_settings at :80 before page_tools_mode at :81; the reopen toggle at :70);
+// texts: src/i18n/i18n.odin:2051 and :2061-2091
+test "settings models: reference titles, notes, reopen toggle and the prices before the tools" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
+    s.app.set_project_root("/work/demo");
+    try s.app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "zai", .id = "glm-5", .name = "GLM 5", .context_window = 1000 },
+    } }, &.{
+        .{ .key = "model", .type = .string, .scopes = &.{ .session, .project, .global } },
+        .{ .key = "fallback", .type = .string, .scopes = &.{.global} },
+        .{ .key = "tools_mode", .type = .string, .scopes = &.{.global} },
+        .{ .key = "tools_mode_models", .type = .object, .scopes = &.{.global} },
+    });
+    s.app.palette.model_tools.ready = true;
+    try s.settle();
+    try s.nav("models");
+    try testing.expect(s.shows("\"Model for demo\""));
+    for ([_][]const u8{
+        "What a new session starts on. Last used: the model you picked last, in any session ",
+        "This project's new sessions start on it, over the default model ",
+        "On: a session goes on with the model picked in it. Off: every session opens on the " ++
+            "default model ",
+        "What a session runs when its model is not available here (its provider is not " ++
+            "signed in, or the model is gone) ",
+        "What the model gets: every tool and codemode, or codemode alone (every tool stays " ++
+            "callable in its scripts). A change applies from the next request; the model's " ++
+            "prompt cache is written again once ",
+        "Adds a row for the model with the other mode ",
+    }) |text| try testing.expect(try s.shows_wrapped(text));
+    try testing.expect(!try s.shows_wrapped(
+        "The lists are the models of the session on screen: open a session to fill them.",
+    ));
+    // The prices row comes after the fallback row and before the tools rows.
+    const frame: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = 1400, .height = 2400 };
+    const fallback = try s.text_rect("Fallback model", frame);
+    const prices = try s.text_rect("Model prices", frame);
+    const tools = try s.text_rect("Tools", frame);
+    try testing.expect(fallback.y < prices.y and prices.y < tools.y);
+    // The reopen row is a toggle of the client's settings.
+    try testing.expect(!s.app.client_settings.reopen_default);
+    try s.click("model_reopen");
+    try testing.expect(s.app.client_settings.reopen_default);
+    try testing.expect(s.app.take_intent() != .write_setting);
+    // With no models listed, the page says where the lists come from.
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{ .key = "model", .type = .string, .scopes = &.{ .session, .project, .global } },
+    });
+    try s.settle();
+    try testing.expect(try s.shows_wrapped(
+        "The lists are the models of the session on screen: open a session to fill them.",
+    ));
 }
 
 // reference: src/gui/app_context_settings.odin:45 (the rows; their texts: src/i18n/i18n.odin:1953)

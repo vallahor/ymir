@@ -56,6 +56,8 @@ pub const ClientSettings = struct {
     grammars_auto: bool = false,
     vsync_off: bool = false,
     update_check: bool = false,
+    /// Every session opens on the default model (reference st.reopen_default).
+    reopen_default: bool = false,
     update_url_bytes: [UPDATE_URL_BYTES_MAX]u8 = undefined,
     update_url_len: u16 = 0,
     // Trigger editor field buffers (UI-only state).
