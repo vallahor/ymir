@@ -184,6 +184,35 @@ test "tool row: a quiet running tool says how long, or no output yet beside its 
     );
 }
 
+// reference: src/gui/app_tool_groups_test.odin:61-90 (test_tool_group_summary: the counts)
+test "tool row: a group summary counts each read and edited file once" {
+    var s: tool_row.GroupSummary = .{};
+    const items = [_]struct { []const u8, []const u8, bool }{
+        .{ "bash", "make", false },   .{ "bash", "cat a.go", false },
+        .{ "read", "a.go", false },   .{ "read", "b.go", false },
+        .{ "bash", "rg foo", false }, .{ "ffgrep", "", false },
+        .{ "ls", "", false },         .{ "edit", "a.go", false },
+        .{ "write", "c.go", false },  .{ "edit", "a.go", true },
+        .{ "codemode", "", false },
+    };
+    for (items) |item| s.add(item[0], item[1], item[2]);
+    // "Explored 2 files, 2 searches, 1 directory, ran 1 command, 1 other tool, edited 2 files"
+    try expectEqual(2, s.read.count);
+    try expectEqual(2, s.searches);
+    try expectEqual(1, s.dirs);
+    try expectEqual(1, s.cmds);
+    try expectEqual(1, s.others);
+    try expectEqual(2, s.files());
+    try expectEqual(3, s.edits);
+    try expectEqual(1, s.failed);
+    var twice: tool_row.GroupSummary = .{};
+    twice.add("edit", "x", false);
+    twice.add("edit", "x", false);
+    // "Edited 1 file"
+    try expectEqual(1, twice.files());
+    try expectEqual(0, twice.failed);
+}
+
 // reference: src/gui/app_tools.odin:50-136 (tool_outs_find, tool_out, tool_plain)
 test "tool row: parse_ansi_plain, ToolOuts cache, and LuaDisplayCache" {
     const gpa = std.testing.allocator;

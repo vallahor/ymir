@@ -3654,39 +3654,58 @@ fn format_timeline_unseen(
 ) []const u8 {
     const total = timeline.row_count();
     var turns: u32 = 0;
-    var files: u32 = 0;
-    var failed: u32 = 0;
+    // reference: src/gui/app_unseen.odin:96 (the files and failures of tool_group_summary)
+    var summary: tool_row.GroupSummary = .{};
     var i: usize = from_row;
     while (i < total) : (i += 1) {
         const r = timeline.row(@intCast(i));
+        const failed = r.state == .failed;
         switch (r.kind) {
             .user_message => if (!r.automatic) {
                 turns += 1;
             },
-            .tool_call => {
-                if (r.state == .failed) failed += 1;
-                if (r.detail == .tool) {
-                    const v = r.detail.tool.verb;
-                    if (v == .write or v == .edit) {
-                        files += 1;
-                    }
-                }
-            },
-            .command => if (r.state == .failed) {
-                failed += 1;
-            },
-            .file_change => {
-                files += 1;
-                if (r.state == .failed) failed += 1;
-            },
+            .tool_call => summary.add(r.title, r.subject, failed),
+            .command => summary.add("bash", r.title, failed),
+            .file_change => summary.add("edit", r.title, failed),
             else => {},
         }
     }
+    const files = summary.files();
+    const failed = summary.failed;
     const ts = if (since_s > 0) since_s else if (from_row < total)
         (timeline.row(@intCast(from_row)).at_s orelse 0)
     else
         0;
     return timeline_layout.format_unseen_label(buf, ts, @max(turns, 1), files, failed);
+}
+
+// reference: src/gui/app_unseen.odin:96-101 (the divider counts tool_group_summary's files:
+// each edited file once, a failed edit not)
+test "timeline unseen: the divider counts each edited file once" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const json = "{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1},\"items\":[" ++
+        "{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"go\"}}," ++
+        "{\"id\":\"e1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"a.go\"}}}," ++
+        "{\"id\":\"e2\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"a.go\"}}}," ++
+        "{\"id\":\"e3\",\"kind\":\"tool_call\",\"status\":\"failed\"," ++
+        "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"b.go\"}}}]}";
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{
+        .ignore_unknown_fields = true,
+    });
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try timeline.load(arena.allocator(), snapshot);
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "New since last view — 1 turn · 1 file changed · 1 failed",
+        format_timeline_unseen(&buf, &timeline, 0, 0),
+    );
 }
 
 /// A left press on a line of the list (in the last layout) puts the cursor on its row; the
