@@ -257,11 +257,69 @@ pub const Options = struct {
     composer: ymui.Id,
 };
 
+fn icon_button(
+    ctx: *ymui.Context,
+    src: std.lang.SourceLocation,
+    icon: ymui.command.Icon,
+    size: f32,
+    tag: []const u8,
+    tip: []const u8,
+) Error!bool {
+    const id = try ctx.make_id(src, .none);
+    const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
+    const states = hit.states(false, false);
+    const resolved = ymui.element.resolve(ctx, .icon, .none, states);
+    try ymui.element.styled_open(ctx, id, resolved, .{
+        .tag = tag,
+        .semantic = .button,
+        .width = .{ .fixed = size },
+        .height = .{ .fixed = size },
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, src, icon.glyph(), .{
+        .color = resolved.look.text,
+        .icon = icon,
+        .icon_size = .medium,
+        .wrap = .none,
+    });
+    ymui.element.box_end(ctx);
+    try ymui.tooltip(ctx, id, tip, .below);
+    return hit.fired();
+}
+
+/// Human-readable byte size (`src/gui/app_files.odin:233`).
+pub fn size_text(buf: []u8, size: u64) []const u8 {
+    if (size >= (1 << 30)) {
+        const gb = @as(f64, @floatFromInt(size)) / @as(f64, 1 << 30);
+        return std.mem.print(buf, "{d:.1} GB", .{gb}) catch unreachable;
+    }
+    if (size >= (1 << 20)) {
+        const mb = @as(f64, @floatFromInt(size)) / @as(f64, 1 << 20);
+        return std.mem.print(buf, "{d:.1} MB", .{mb}) catch unreachable;
+    }
+    return std.mem.print(buf, "{d} KB", .{(size +| 1023) / 1024}) catch unreachable;
+}
+
 fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options) Error!void {
-    const controls = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
+    const controls = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .gap = .sm,
+        .align_y = .center,
+    });
     const typed = try files.filter.input(ctx, "files_filter", "Filter files", null);
     if (typed.changed) ctx.refresh(@src());
-    const refresh = try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
+    const refresh = if (ctx.metrics.unit == .pixel)
+        try icon_button(
+            ctx,
+            @src(),
+            .refresh,
+            ctx.metrics.control_height(.medium),
+            "files_refresh",
+            "Refresh",
+        )
+    else
+        try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
     ymui.row_end(ctx);
     if (refresh) {
         files.menu = null;
@@ -603,7 +661,28 @@ fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
 
 fn draw_preview(files: *Files, ctx: *ymui.Context, width: f32, font: i32) Error!void {
     const name = files.open_bytes[0..files.open_len];
-    if (std.fs.path.dirnamePosix(name)) |folder| {
+    if (ctx.metrics.unit == .pixel) {
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .gap = .sm,
+            .align_y = .center,
+        });
+        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+        if (std.fs.path.dirnamePosix(name)) |folder| {
+            var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
+            const prefix = std.mem.print(&bytes, "{s}/", .{folder}) catch unreachable;
+            _ = try ymui.label(ctx, @src(), prefix, .{ .color = .muted, .wrap = .none });
+        } else {
+            _ = try ymui.label(ctx, @src(), name, .{ .color = .muted, .wrap = .none });
+        }
+        ymui.box_end(ctx);
+        const btn_size = ctx.metrics.control_height(.compact);
+        if (try icon_button(ctx, @src(), .copy, btn_size, "copy_path", "Copy path")) {
+            try ctx.copy(name);
+            ctx.refresh(@src());
+        }
+        ymui.row_end(ctx);
+    } else if (std.fs.path.dirnamePosix(name)) |folder| {
         var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
         const prefix = std.mem.print(&bytes, "{s}/", .{folder}) catch unreachable;
         _ = try ymui.label(ctx, @src(), prefix, .{ .color = .muted, .wrap = .none });
@@ -612,9 +691,13 @@ fn draw_preview(files: *Files, ctx: *ymui.Context, width: f32, font: i32) Error!
         .loading => _ = try ymui.label(ctx, @src(), "Loading file…", .{}),
         .unavailable => _ = try ymui.label(ctx, @src(), "Cannot read file", .{}),
         .binary => |size| {
+            var size_buf: [32]u8 = undefined;
             var buffer: [64]u8 = undefined;
-            const message = std.mem.print(&buffer, "Binary file, {B:.1}", .{size}) catch
-                unreachable;
+            const message = std.mem.print(
+                &buffer,
+                "Binary file, {s}",
+                .{size_text(&size_buf, size)},
+            ) catch unreachable;
             _ = try ymui.label(ctx, @src(), message, .{});
         },
         .ready => |cut| {
@@ -719,4 +802,47 @@ fn draw_line(
         .role = .mono,
         .wrap = .none,
     });
+}
+
+// reference: src/gui/app_files.odin:233
+test "files view: size_text matches reference KB, MB, and GB formatting" {
+    const testing = std.testing;
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("0 KB", size_text(&buf, 0));
+    try testing.expectEqualStrings("1 KB", size_text(&buf, 1));
+    try testing.expectEqualStrings("3 KB", size_text(&buf, 2500));
+    try testing.expectEqualStrings("3 KB", size_text(&buf, 3072));
+    try testing.expectEqualStrings("1.0 MB", size_text(&buf, 1 << 20));
+    try testing.expectEqualStrings("1.5 GB", size_text(&buf, (1 << 30) + (1 << 29)));
+}
+
+// reference: src/gui/app_files.odin:267
+test "files view: pixel mode draws Refresh and Copy path icon buttons" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 600 }, 1));
+    defer t.deinit();
+
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{ "README.md", "blob.bin" });
+
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            try self.files.draw(c, 500, .{ .font = 0, .focused = true, .composer = .none });
+        }
+    };
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("files_refresh") != null);
+
+    // Open a binary file and verify "Binary file, 3 KB" and the Copy path icon button.
+    try testing.expect(files.open(.{ .path = "blob.bin" }));
+    files.preview = .{ .binary = 2500 };
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("copy_path") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Binary file, 3 KB") != null);
 }

@@ -33,7 +33,9 @@ const frame_layout = @import("frame_layout.zig");
 const crumb_menu_file = @import("crumb_menu.zig");
 const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
+const git_panel = @import("git_panel.zig");
 const net_panel = @import("net_panel.zig");
+const timeline_layout = @import("timeline_layout.zig");
 const plan_view_file = @import("plan_view.zig");
 const plan_popup_file = @import("plan_popup.zig");
 const toasts_file = @import("toasts.zig");
@@ -429,6 +431,11 @@ pub const App = struct {
     modal_shown: bool = false,
     /// The right pane's Changes view, and the toasts at the frame's bottom right.
     diff: diff_view.DiffView,
+    git: git_panel.Panel,
+    /// Per-session preserved surface, DiffView keep, and Git panel keep.
+    session_panel_keeps: std.ArrayList(SessionPanelKeep) = .empty,
+    /// Pending VCS RPC action emitted by `git` for the host/client layer to execute.
+    pending_git_action: ?git_panel.Action = null,
     diff_pending: bool = false,
     /// The file of a turn card row to open when the turn's recorded edits arrive.
     turn_reveal_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
@@ -470,12 +477,21 @@ pub const App = struct {
     panel_maxed: bool = false,
     worker_bar_bottom: bool = false,
 
+    pub const SESSION_PANEL_KEEPS_MAX = 64;
+    const SessionPanelKeep = struct {
+        session: session_views.Id,
+        surface: diff_view.Surface = .diff,
+        diff: diff_view.PanelKeep = .{},
+        git: git_panel.Keep = .{},
+    };
+
     pub fn init(gpa: Allocator) App {
         return .{
             .gpa = gpa,
             .timeline = .init(gpa),
             .worker_timeline = .init(gpa),
             .diff = .{ .gpa = gpa },
+            .git = .init(gpa),
             .worker_profiles = .init(gpa),
             .nets = .init(gpa),
         };
@@ -484,8 +500,10 @@ pub const App = struct {
     pub fn deinit(app: *App) void {
         for (app.views.items) |*view| view.deinit(app.gpa);
         app.views.deinit(app.gpa);
+        app.session_panel_keeps.deinit(app.gpa);
         app.gpa.free(app.new_draft_key);
         app.diff.clear();
+        app.git.deinit();
         app.sessions.deinit(app.gpa);
         app.store.deinit(app.gpa);
         app.timeline.deinit();
@@ -1408,12 +1426,14 @@ pub const App = struct {
                 app.ask(.{ .open = next_idx });
             }
             app.leave_session() catch return .blocked;
+            app.remove_session_panel_keep(id);
             _ = app.close_open(id);
             if (toast) app.push_closed_toast(id, now_ms);
             return .switched;
         }
         if (app.replaceable()) return .kept_empty;
         app.leave_session() catch return .blocked;
+        app.remove_session_panel_keep(id);
         _ = app.close_open(id);
         if (toast) app.push_closed_toast(id, now_ms);
         return .closed;
@@ -1662,12 +1682,16 @@ pub const App = struct {
             try app.put_away();
             const at = app.view_index(id);
             if (at == null) try app.views.ensureUnusedCapacity(app.gpa, 1);
-            if (app.current() != null) {
+            if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
+                try app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1);
+            }
+            if (app.current()) |old| {
                 if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
                 app.views.items[0].panel_seen = true;
                 app.views.items[0].panel_hidden = app.panels.hidden.get(.right);
                 app.views.items[0].viewed_ms = app.next_view_ms(app.toasts.live_ms orelse 0);
                 app.views.items[0].mode_highlight = app.status.mode_highlight_state;
+                app.save_session_panel_keep(old);
             } else if (app.new_draft_key.len != 0 and kind == .existing) {
                 try app.composer.leave(app.gpa, app.new_draft_key);
             }
@@ -1691,6 +1715,7 @@ pub const App = struct {
                 app.composer.restore(&slot.queue.recovered, &slot.queue.continuation);
             }
             app.clear_session_view();
+            app.load_session_panel_keep(id);
         }
         @memcpy(app.current_bytes[0..id.len], id);
         app.current_len = @intCast(id.len);
@@ -1701,19 +1726,77 @@ pub const App = struct {
         }
     }
 
+    fn find_session_panel_keep(app: *const App, id: []const u8) ?usize {
+        for (app.session_panel_keeps.items, 0..) |*entry, i| {
+            if (std.mem.eql(u8, entry.session.text(), id)) return i;
+        }
+        return null;
+    }
+
+    fn save_session_panel_keep(app: *App, id: []const u8) void {
+        if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return;
+        const entry: *SessionPanelKeep = if (app.find_session_panel_keep(id)) |idx|
+            &app.session_panel_keeps.items[idx]
+        else if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) blk: {
+            app.session_panel_keeps.appendAssumeCapacity(.{ .session = .of(id) });
+            break :blk &app.session_panel_keeps.items[app.session_panel_keeps.items.len - 1];
+        } else blk: {
+            var evicted = app.session_panel_keeps.orderedRemove(0);
+            evicted = .{ .session = .of(id) };
+            app.session_panel_keeps.appendAssumeCapacity(evicted);
+            break :blk &app.session_panel_keeps.items[app.session_panel_keeps.items.len - 1];
+        };
+        entry.surface = app.diff.surface;
+        app.diff.save_keep(&entry.diff, 0, 0);
+        app.git.save_keep(&entry.git);
+    }
+
+    fn load_session_panel_keep(app: *App, id: []const u8) void {
+        if (app.find_session_panel_keep(id)) |idx| {
+            const entry = &app.session_panel_keeps.items[idx];
+            app.diff.surface = entry.surface;
+            app.diff.load_keep(&entry.diff);
+            app.git.load_keep(&entry.git);
+        } else {
+            app.diff.surface = .diff;
+            const empty_keep: git_panel.Keep = .{};
+            app.git.load_keep(&empty_keep);
+        }
+    }
+
+    fn remove_session_panel_keep(app: *App, id: []const u8) void {
+        if (app.find_session_panel_keep(id)) |idx| {
+            _ = app.session_panel_keeps.orderedRemove(idx);
+        }
+    }
+
+    /// Returns and clears the latest VCS action emitted by the Git panel.
+    pub fn take_git_action(app: *App) ?git_panel.Action {
+        const action = app.pending_git_action;
+        app.pending_git_action = null;
+        return action;
+    }
+
     /// Leaves the open session for the project's start view (lesson 134): the session keeps
     /// its draft, its queue and its worker order as a switch keeps them, and goes on at the
     /// host. No session is open after it.
     pub fn leave_session(app: *App) queue_file.Error!void {
-        if (app.current() == null) return;
+        const old = app.current() orelse return;
         try app.put_away();
         if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
+        if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
+            try app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1);
+        }
         errdefer comptime unreachable;
+        app.save_session_panel_keep(old);
         app.order_pending = false;
         app.shell_item_len = 0;
         app.current_len = 0;
         app.timeline.clear();
         app.clear_session_view();
+        app.diff.surface = .diff;
+        const empty_keep: git_panel.Keep = .{};
+        app.git.load_keep(&empty_keep);
         app.reset_panels();
     }
 
@@ -1914,6 +1997,9 @@ pub const App = struct {
         app.diff.load_ordered(files, branch, base_copy[0..blen]) catch |err| {
             app.composer.set_notice(.failure, "Cannot display changes: {t}", .{err});
         };
+        if (branch.len > 0 and !app.git.has_repo) {
+            app.git.set_branch(branch, false, 0, 0, false);
+        }
     }
 
     /// The first open session of the run asks for the project's languages: the grammar card
@@ -2911,6 +2997,7 @@ pub const App = struct {
                     }
                     break :files strip;
                 },
+                .git => try app.draw_git(ctx, cards.right),
                 .plan => try app.draw_plan(ctx, cards.right),
                 .pulls => try app.draw_pulls(ctx, cards.right),
                 .nets => try app.draw_nets(ctx, cards.right),
@@ -3521,6 +3608,15 @@ pub const App = struct {
             }
             if (app.view.take_open_worker()) |worker_index| app.open_worker(worker_index);
             if (app.view.take_run()) |command| try app.run_in_terminal(ctx, command);
+            if (pixels and app.current() != null and app.timeline.rows.len == 0 and
+                app.active_worker_tab() == null and !app.ymir_starting() and
+                app.palette.providers.providers_none())
+            {
+                if (try timeline_layout.draw_first_run(ctx)) {
+                    app.show_settings_window(ctx, .providers);
+                    ctx.refresh(@src());
+                }
+            }
         }
         const session = app.current() orelse "";
         const pending = &app.pending;
@@ -3666,6 +3762,10 @@ pub const App = struct {
                 },
                 .start_chat => app.ask(.start_chat),
                 .start_worktree => app.ask(.start_worktree),
+                .setup_provider => {
+                    app.show_settings_window(ctx, .providers);
+                    ctx.refresh(@src());
+                },
                 .open => |index| app.ask(.{ .open = index }),
             }
             ymui.column_end(ctx);
@@ -4315,6 +4415,11 @@ pub const App = struct {
                         switch (choice) {
                             .terminal => app.show_terminal(ctx, .new),
                             .diff => app.diff.surface = .diff,
+                            .git => {
+                                app.diff.surface = .git;
+                                app.composer.image_preview.shown = false;
+                                app.images.panel_on = false;
+                            },
                             .files => app.show_files(),
                             .plan => {
                                 app.diff.surface = .plan;
@@ -4363,6 +4468,7 @@ pub const App = struct {
             .enter => return choice orelse .diff,
             .codepoint => return switch (key.codepoint) {
                 'd', 'D' => .diff,
+                'g', 'G' => .git,
                 'f', 'F' => .files,
                 'p', 'P' => .plan,
                 'n', 'N' => .nets,
@@ -4498,6 +4604,100 @@ pub const App = struct {
         }
         if (app.plan.read_pending) app.ask(.read_plan);
         return strip;
+    }
+
+    fn draw_git(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
+        if (!app.git.has_repo and !app.diff.no_git) {
+            const group: usize = if (app.current()) |id|
+                if (app.find_session(id)) |i| app.sessions.items[i].project else 0
+            else
+                0;
+            if (group < app.side.projects.len) {
+                const branch = app.side.projects[group].branch.get();
+                if (branch.len > 0) app.git.set_branch(branch, false, 0, 0, false);
+            }
+        }
+        app.diff.git_is_jj = app.git.is_jj;
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "diff_view",
+            .width = .grow,
+            .height = .grow,
+        });
+        defer ymui.column_end(ctx);
+        const strip = try diff_view.panel_strip(
+            &app.diff,
+            ctx,
+            .of(&ctx.metrics),
+            app.panel_maxed,
+            null,
+            &app.terminals,
+        );
+        // A choice in the right-hand launcher can have changed the surface this frame.
+        if (app.diff.surface != .git) return strip;
+        try app.git.draw(ctx, width);
+        if (app.git.take_action()) |action| try app.dispatch_git_action(ctx, action);
+        return strip;
+    }
+
+    fn git_agent_prompt(agent_ask: git_panel.AgentAsk, is_jj: bool) []const u8 {
+        // reference: src/i18n/i18n.odin:1330-1337
+        return switch (agent_ask) {
+            .commit => if (is_jj)
+                "This is a jj repository. Split the working-copy change (jj diff) into a few " ++
+                    "logical changes (jj split, jj describe) with messages in the style of the " ++
+                    "recent ones (jj log). Do not push. Tell me the changes you made."
+            else
+                "Commit the uncommitted changes of this repository (git status, git diff, " ++
+                    "git diff --cached) as a few logical commits: group related files together, " ++
+                    "and write each message in the style of the recent ones (git log --oneline " ++
+                    "-15). Do not push. Tell me the commits you made.",
+            .review => if (is_jj)
+                "This is a jj repository. Review the working-copy change (jj diff): bugs, " ++
+                    "risky edge cases, missing tests, leftovers. List the findings by severity " ++
+                    "with file:line. Do not change any file."
+            else
+                "Review the uncommitted changes of this repository (git diff HEAD, and the " ++
+                    "untracked files): bugs, risky edge cases, missing tests, leftovers. List " ++
+                    "the findings by severity with file:line. Do not change any file.",
+            .merge => "I want to merge the branch into the current branch. First show me what " ++
+                "comes in (git log --oneline HEAD..that branch, the files it touches) and the " ++
+                "conflicts you expect, then wait for my OK. After my OK: merge it, resolve " ++
+                "conflicts keeping both sides' intent, run the build and the tests, and tell me " ++
+                "what you did.",
+            .rebase => if (is_jj)
+                "This is a jj repository. I want to rebase the working copy's stack. First show " ++
+                    "me the plan (the changes that move, the conflicts you expect), then wait " ++
+                    "for my OK. After my OK: jj rebase, resolve conflicts, run the build and " ++
+                    "the tests, and tell me what you did. Do not push."
+            else
+                "I want to rebase onto the target branch. First show me the plan (the commits " ++
+                    "that move, the conflicts you expect), then wait for my OK. After my OK: " ++
+                    "rebase, resolve conflicts keeping both sides' intent, run the build and " ++
+                    "the tests, and tell me what you did. Do not force-push.",
+            .resolve => "A git operation is paused on conflicts. Resolve them keeping both " ++
+                "sides' intent, check that the build passes, git add each file, then continue. " ++
+                "Tell me how you resolved each one.",
+        };
+    }
+
+    fn dispatch_git_action(app: *App, ctx: *Context, action: git_panel.Action) Error!void {
+        switch (action) {
+            .copy_text => |value| {
+                try ctx.copy(value);
+                ctx.refresh(@src());
+            },
+            .ask_agent => |agent_ask| {
+                const prompt = git_agent_prompt(agent_ask, app.git.is_jj);
+                app.composer.set_text(prompt);
+                try app.ask_submit(ctx, .queue);
+                app.toasts.push(.info, "Sent to the agent", ctx.now_ms +| toasts_file.UNDO_MS);
+                ctx.refresh(@src());
+            },
+            else => {
+                app.pending_git_action = action;
+                ctx.refresh(@src());
+            },
+        }
     }
 
     fn draw_pulls(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
@@ -4710,7 +4910,9 @@ pub const App = struct {
             if (key.action == .press and key.code == .codepoint) {
                 var mods = key.mods;
                 mods.shift = false;
-                if (key.codepoint == 'e' and key.mods.shift and mods.is_command()) {
+                if ((key.codepoint == 'e' or key.codepoint == 'E') and
+                    key.mods.shift and mods.is_command())
+                {
                     ctx.handle(event, @src());
                     app.show_files();
                     app.files.open_len = 0;
@@ -4729,7 +4931,9 @@ pub const App = struct {
                 } else app.open_command_palette(ctx);
                 return;
             }
-            if (key.action == .press and key.code == .codepoint and key.codepoint == 'n') {
+            if (key.action == .press and key.code == .codepoint and
+                (key.codepoint == 'n' or key.codepoint == 'N'))
+            {
                 var mods = key.mods;
                 mods.shift = false;
                 if (key.mods.shift and mods.is_command()) {
@@ -4740,6 +4944,16 @@ pub const App = struct {
                 }
             }
             const pane = app.focus;
+            if (pane == .diff_view and app.diff.surface == .git and app.panels.shown(.right) and
+                app.terminals.selected == null and !app.composer.image_preview.shown and
+                ctx.focus == .none and key.action == .press)
+            {
+                if (app.git.handle_key(key)) {
+                    ctx.handle(event, @src());
+                    ctx.refresh(@src());
+                    continue;
+                }
+            }
             if ((app.diff.surface == .pulls or app.diff.surface == .nets) and
                 app.panels.shown(.right))
             {
@@ -4900,4 +5114,9 @@ pub fn frame(app: *App, ctx: *Context, input: ymui.context.Input) FrameError!ymu
 
 comptime {
     assert(SESSION_ID_BYTES_MAX <= std.math.maxInt(u8));
+}
+
+test {
+    _ = @import("HostStatus.zig");
+    _ = @import("files_view.zig");
 }
