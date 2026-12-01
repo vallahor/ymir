@@ -22,6 +22,7 @@ const test_report = @import("test_report.zig");
 const test_context = @import("test_context.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const regex_call = @import("../regex/call.zig");
+const net_helper = @import("net_helper.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -64,6 +65,7 @@ pub const Helper = enum {
     search,
     lessons,
     lesson,
+    net,
     // flow
     outcome,
     wait_mail,
@@ -558,6 +560,15 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "backlog{id=N, blocked=NEED}",
         .returns = "{id, state, text}",
     },
+    .net = .{
+        .fields = &.{
+            "check", "start", "tokens", "status", "edit", "text", "base", "pause", "resume",
+            "stop",  "step",  "drive",  "list",
+        },
+        .usage = "net{check|start|status|edit|pause|resume|stop|step|drive|list, ...}",
+        .returns = "{ok?, run?, digest?, state?, progress?, " ++
+            "places?, open?, error?, refusals?, runs?, text}",
+    },
 });
 
 /// The helper of a global name; null: no helper.
@@ -755,6 +766,7 @@ const Context = struct {
     /// server yet".
     coordination: ?Coordination,
     git_finder: ?GitFinder,
+    net: net_helper.Runtime,
     stop: *const std.atomic.Value(bool),
 };
 
@@ -792,6 +804,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .search = lua_search,
     .lessons = lua_lessons,
     .lesson = lua_lesson,
+    .net = lua_net,
     .outcome = null,
     .wait_mail = null,
     .wait = null,
@@ -847,6 +860,7 @@ pub fn setup(
     root: []const u8,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
+    net: net_helper.Runtime,
     stop: *const std.atomic.Value(bool),
 ) LuaFailure!void {
     const context = try ev.arena.create(Context);
@@ -867,6 +881,7 @@ pub fn setup(
         .outcome_note = outcome_note,
         .coordination = coordination,
         .git_finder = git_finder,
+        .net = net,
         .stop = stop,
     };
     for (std.enums.values(Helper)) |helper| {
@@ -897,6 +912,7 @@ pub fn rebind(
     root: []const u8,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
+    net: net_helper.Runtime,
     stop: *const std.atomic.Value(bool),
 ) void {
     const states = ev.o.natives.items(.state);
@@ -912,6 +928,7 @@ pub fn rebind(
         context.root = root;
         context.coordination = coordination;
         context.git_finder = git_finder;
+        context.net = net;
         context.stop = stop;
         return;
     }
@@ -934,7 +951,7 @@ const TOOL_ALIASES = [_][]const u8{
     "search",          "me",           "parent",       "children",  "siblings",    "workers",
     "worker_activity", "brief_of",     "report",       "db",        "query",       "transcript",
     "tests",           "headless",     "git",          "git_data",  "stacks",      "tail",
-    "wait_for",        "procs",        "store",        "load",
+    "wait_for",        "procs",        "store",        "load",      "net",
 };
 
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
@@ -7510,6 +7527,14 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     for ([_][]const u8{ "body", "verified" }) |key| try put(ev, out, key, get(ev, t, key));
     const answer = try data_answer(c, .lesson_store, out);
     return lesson_text(c, answer, named.note);
+}
+
+/// net{check|start|status|edit|pause|resume|stop|step|drive|list, ...}: validates, runs and
+/// controls durable Petri nets in project.db (docs/nets.md).
+fn lua_net(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    const t = try check_named(ev, .net, lib.arg(args, 0), c.from_lua);
+    return net_helper.call(ev, c.context.net, c.context.stop, t, c.from_lua);
 }
 
 /// claim's argument table: a string or a list is paths; paths= a string is a list of one.

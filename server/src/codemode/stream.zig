@@ -31,6 +31,7 @@ const catalog_module = @import("catalog.zig");
 const codemode = @import("codemode.zig");
 const trace_module = @import("trace.zig");
 const helpers = @import("helpers.zig");
+const net_helper = @import("net_helper.zig");
 const checks_config = @import("checks_config.zig");
 const SpecTests = @import("SpecTests.zig");
 const resume_module = @import("resume.zig");
@@ -146,6 +147,8 @@ pub const Config = struct {
     probe: ?Probe = null,
     /// The coordination helpers (claim, msg, ...); null: they raise "not available".
     coordination: ?helpers.Coordination = null,
+    /// Durable net runtime handles for net{}.
+    net: net_helper.Runtime = .{},
     /// The runner's startup proof for the local claim path.
     standalone_claims: ?codemode.StandaloneClaimant = null,
     /// The test runners and the gate of checks.json.
@@ -575,6 +578,7 @@ fn run_main(stream: *Stream) void {
         .prerun = stream.config.prerun,
         .gate = .{ .context = stream, .check = check_gate, .ended = ended_gate },
         .coordination = stream.config.coordination,
+        .net = stream.config.net,
         .standalone_claims = stream.config.standalone_claims,
         .checks = stream.config.checks,
         .log_dir = stream.config.log_dir,

@@ -37,6 +37,7 @@ const harness_catalog = @import("../harness/catalog.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const helpers = @import("helpers.zig");
+const net_helper = @import("net_helper.zig");
 const SpecTests = @import("SpecTests.zig");
 const checks_config = @import("checks_config.zig");
 const tool_fields = @import("tool_fields.zig");
@@ -276,6 +277,8 @@ pub const Options = struct {
     /// The session's speculative tests{} (SpecTests.zig); null: none.
     spec: ?SpecTests.Link = null,
     test_reuse: ?*@import("../harness/TestReuse.zig") = null,
+    /// Durable net runtime handles for net{}; empty allows only net{check=...}.
+    net: net_helper.Runtime = .{},
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -835,10 +838,12 @@ fn run_parsed(
             return read_ahead(arena, result, &options);
         }
     }
+    var run_opts = options;
+    run_opts.net = resolve_net(gpa, catalog, options);
     var runner: Runner = .{
         .arena = arena,
         .catalog = catalog,
-        .options = options,
+        .options = run_opts,
         .tools = try run_tools(arena, catalog, options.bash_preferred),
         .catalog_global = names_catalog(source),
         .trace = trace_of(options),
@@ -980,6 +985,7 @@ fn resume_run(
         options.root,
         options.coordination,
         if (options.explore) |state| state.finder else null,
+        resolve_net(gpa, catalog, options),
         options.stop,
     );
     const resumed = engine.resume_tree(
@@ -1123,6 +1129,15 @@ fn revert_of(gpa: Allocator, options: Options) ?Revert {
     return .{ .gpa = gpa, .files = options.files };
 }
 
+fn resolve_net(gpa: Allocator, catalog: Catalog, options: Options) net_helper.Runtime {
+    var net = options.net;
+    if (net.gpa == null) net.gpa = gpa;
+    if (net.io == null) net.io = options.io;
+    if (net.catalog == null) net.catalog = catalog;
+    if (net.workspace.len == 0) net.workspace = options.root;
+    return net;
+}
+
 fn trace_of(options: Options) ?Trace {
     if (!options.outcome.contains(.trace)) return null;
     const files = options.files orelse return null;
@@ -1217,11 +1232,13 @@ pub fn stream_run(
     const tools = try script_tools(arena, catalog);
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
+    var stream_opts = options;
+    stream_opts.net = resolve_net(gpa, catalog, options);
     s.* = .{
         .runner = .{
             .arena = arena,
             .catalog = catalog,
-            .options = options,
+            .options = stream_opts,
             .tools = try run_tools(arena, catalog, options.bash_preferred),
             .trace = trace_of(options),
             .clock = .start(options),
@@ -1861,6 +1878,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.root,
         runner.options.coordination,
         if (runner.options.explore) |state| state.finder else null,
+        runner.options.net,
         runner.options.stop,
     );
     try entry_helpers(ev, table);
