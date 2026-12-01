@@ -268,6 +268,8 @@ const RowLines = struct {
     tools: u32 = 0,
     retained: u32 = 0,
     running: u32 = 0,
+    failed: u32 = 0,
+    failed_only: bool = false,
 };
 
 /// What the last frame did, in rows: the cost of a frame depends on these, not on the length
@@ -342,6 +344,7 @@ pub const View = struct {
     source_len: u16 = 0,
     source_line: ?u32 = null,
     copied_fence: ?struct { key: BlockKey, until_ms: u64 } = null,
+    copied_msg: ?struct { row: u32, kind: enum { copy, turn_md }, until_ms: u64 } = null,
     chat_rich_blocks: bool = true,
     rich_enabled: bool = true,
     rich_cache: rich_view.Cache = .{},
@@ -367,9 +370,10 @@ pub const View = struct {
     pixel_offset: f64 = 0,
     /// Frame metrics with the inventory gaps applied. Wrapping uses the original metrics.
     pixel_chat: ymui.metrics.ChatSpacing = .{},
-    /// The columns the cursor row's code, output, diff and script lines start to the right of
-    /// their start. The frame clamps it to the longest of those lines in view.
-    unwrapped: std.AutoHashMapUnmanaged(BlockKey, void) = .empty,
+    /// Per-block wrap overrides (`markdown.code_wraps(override, wrap_lines)`).
+    fence_wrap: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
+    /// Per-block horizontal scroll state for unwrapped code blocks (`markdown.CodeScroll`).
+    code_scrolls: std.AutoHashMapUnmanaged(BlockKey, markdown.CodeScroll) = .empty,
     grids: std.AutoHashMapUnmanaged(BlockKey, Grid) = .empty,
     shift: u32 = 0,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
@@ -399,6 +403,9 @@ pub const View = struct {
     /// Pending image path to open in panel when requested from image context menu.
     open_image_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
     open_image_len: u16 = 0,
+    /// Pending blockquote citation text from clicking "Cite" on a timeline selection.
+    cite_bytes: [8192]u8 = undefined,
+    cite_len: u16 = 0,
     /// 1-based unseen divider row index (`timeline_layout.should_draw_unseen`).
     unseen_at: ?usize = null,
     unseen_since_s: i64 = 0,
@@ -623,11 +630,22 @@ pub const View = struct {
     /// Keeps the command of a shell block's text for `take_run`; a longer one does not run.
     fn request_run(view: *View, text: []const u8) void {
         var writer: std.Io.Writer = .fixed(&view.run_bytes);
-        shell_command(text, &writer) catch {
+        markdown.shell_command(text, &writer) catch {
             view.run_len = 0;
             return;
         };
         view.run_len = @intCast(writer.buffered().len);
+    }
+
+    pub fn take_cite(view: *View) ?[]const u8 {
+        if (view.cite_len == 0) return null;
+        const len = view.cite_len;
+        view.cite_len = 0;
+        return view.cite_bytes[0..len];
+    }
+
+    fn fence_wraps(view: *const View, block: BlockKey, wrap_lines: bool) bool {
+        return markdown.code_wraps(view.fence_wrap.get(block), wrap_lines);
     }
 
     /// Consume once after the frame, before its text is released.
@@ -747,7 +765,8 @@ pub const View = struct {
         view.tool_outs.deinit(gpa);
         view.user_folds.deinit(gpa);
         view.session_seen.deinit(gpa);
-        view.unwrapped.deinit(gpa);
+        view.fence_wrap.deinit(gpa);
+        view.code_scrolls.deinit(gpa);
         view.grids.deinit(gpa);
         view.rows.deinit(gpa);
         view.line_starts.deinit(gpa);
@@ -761,7 +780,10 @@ pub const View = struct {
         view.find = .{};
         view.selection.reset();
         view.cursor = null;
-        view.unwrapped.clearRetainingCapacity();
+        view.fence_wrap.clearRetainingCapacity();
+        view.code_scrolls.clearRetainingCapacity();
+        view.copied_msg = null;
+        view.cite_len = 0;
         view.open = .empty;
         view.groups_open = .empty;
         view.output_wrap_set = .empty;
@@ -1707,13 +1729,59 @@ pub const View = struct {
         if (view.starts_valid == count) return;
         // A new or changed member can split a group or extend the previous one.
         var i = view.starts_valid;
-        if (i > 0) i = view.rows.items[i - 1].group.get() orelse i;
+        if (i > 0) {
+            if (view.rows.items[i - 1].group.get()) |head| {
+                i = head;
+            } else {
+                // Re-scan a preceding failed-tool run when a later assistant row finishes its turn.
+                while (i > 0) {
+                    const prev_entry = view.rows.items[i - 1];
+                    const prev_row = timeline.row(i - 1);
+                    if (prev_entry.empty_message or
+                        (prev_row.kind == .tool_call and prev_row.state == .failed))
+                    {
+                        i -= 1;
+                    } else break;
+                }
+            }
+        }
         view.invalidate_offset(starts[i]);
         while (i < count) {
             const first = i;
             const entry = &view.rows.items[first];
             if (!entry.foldable) {
+                const first_row = timeline.row(first);
+                if (first_row.kind == .tool_call and first_row.state == .failed) {
+                    var scan = first;
+                    var failed_count: u32 = 0;
+                    while (scan < count) : (scan += 1) {
+                        const m = &view.rows.items[scan];
+                        if (m.empty_message) continue;
+                        const r = timeline.row(scan);
+                        if (r.kind != .tool_call or r.state != .failed) break;
+                        failed_count += 1;
+                    }
+                    // A finished turn whose tools all failed still shows a "Show Work" summary row
+                    // while keeping the failed tool rows visible (`vis_failures.txt`).
+                    if (failed_count > 0 and scan < count and
+                        timeline.row(scan).kind == .agent_message)
+                    {
+                        entry.retained = 0;
+                        entry.running = 0;
+                        entry.tools = failed_count;
+                        entry.failed = failed_count;
+                        entry.failed_only = true;
+                        while (i < scan) : (i += 1) {
+                            const member = &view.rows.items[i];
+                            member.group = .of(first);
+                            starts[i + 1] = starts[i] +| member.count +| @intFromBool(i == first);
+                        }
+                        continue;
+                    }
+                }
                 entry.group = .none;
+                entry.failed = 0;
+                entry.failed_only = false;
                 starts[i + 1] = starts[i] +| entry.count;
                 i += 1;
                 continue;
@@ -1721,6 +1789,8 @@ pub const View = struct {
             entry.retained = 0;
             entry.running = 0;
             entry.tools = 0;
+            entry.failed = 0;
+            entry.failed_only = false;
             while (i < count) : (i += 1) {
                 const member = &view.rows.items[i];
                 if (member.empty_message) {
@@ -1898,8 +1968,9 @@ pub const View = struct {
                 .code => {
                     base.kind = .code;
                     base.block_start = block_start;
+                    const fence_key: BlockKey = .{ .row = row.index, .start = block_start };
                     if (layout.pixel_scale > 0 and
-                        !view.unwrapped.contains(.{ .row = row.index, .start = block_start }))
+                        view.fence_wraps(fence_key, layout.wrap_lines))
                     {
                         const code_runs = plain_runs(content, .mono, &runs_buffer);
                         const inner = width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
@@ -2105,7 +2176,7 @@ pub const View = struct {
         };
         if (!try view.add(gpa, header)) return false;
         const fence: BlockKey = .{ .row = row.index, .start = 0 };
-        const wrapped = layout.pixel_scale > 0 and !view.unwrapped.contains(fence);
+        const wrapped = layout.pixel_scale > 0 and view.fence_wraps(fence, layout.wrap_lines);
         const inner = layout.width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
         var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
         var lines: markdown.Lines = .init(input, false);
@@ -2674,7 +2745,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     view.selection.begin(ctx);
     const cells = ctx.metrics.unit == .cell;
     const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
-    const width = @max(1, options.width - 2 * inset);
+    const max_column: f32 = if (cells) std.math.inf(f32) else (736.0 - 32.0) * rich_scale(ctx);
+    const width = @min(@max(1, options.width - 2 * inset), max_column);
     const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
     const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;
     const outer_height = options.height orelse @as(f32, @floatFromInt(options.lines)) *
@@ -2711,6 +2783,19 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             list_press(view, ctx, timeline, target, view.last_first, .groups);
         }
     }
+    // Anchor the row at the top of the viewport across width changes when scrolled away.
+    // reference: src/gui/app_live_resize.odin (proportional top-row anchor across width resize)
+    const ResizeAnchor = struct { row: u32, rel: u32, total: u32 };
+    const pre_resize: ?ResizeAnchor = if (view.away and !view.follow_requested and
+        view.wrap_width > 0 and @abs(width - view.wrap_width) > 0.5 and
+        view.rows.items.len > 0 and view.starts_valid == view.rows.items.len and
+        view.last_first < view.line_count())
+    blk: {
+        const a_row = view.row_of_line(view.last_first);
+        const row_start = view.line_starts.items[a_row];
+        const row_total = view.line_starts.items[a_row + 1] - row_start;
+        break :blk .{ .row = a_row, .rel = view.last_first - row_start, .total = row_total };
+    } else null;
     if (!cells) view.update_pixel_chat(&ctx.metrics, options.spacing);
     try view.build(gpa, timeline, .{
         .measure = ctx.measure.?,
@@ -2728,7 +2813,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     });
     if (view.copy_pending) {
         view.copy_pending = false;
-        if (view.cursor) |row| {
+        if (view.selection.ordered(timeline) != null) {
+            _ = try view.selection.copy_selected(ctx, timeline);
+        } else if (view.cursor) |row| {
             if (row < timeline.row_count()) try ctx.copy(copy_text(timeline.row(row)));
         }
     }
@@ -2790,23 +2877,48 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         break :blk null;
     } else null;
-    const force = (finding and view.find.go) or goto_force or unseen_jump != null;
+    const resize_top: ?u32 = if (pre_resize) |anc| blk: {
+        if (anc.row >= view.rows.items.len or anc.row + 1 >= view.line_starts.items.len) {
+            break :blk null;
+        }
+        const new_start = view.line_starts.items[anc.row];
+        const new_total = view.line_starts.items[anc.row + 1] - new_start;
+        const new_rel = if (anc.total > 0 and new_total > 0)
+            @min(new_total - 1, (anc.rel * new_total) / anc.total)
+        else
+            0;
+        break :blk @min(new_start + new_rel, count - 1);
+    } else null;
+    const force = (finding and view.find.go) or goto_force or unseen_jump != null or
+        resize_top != null;
+    const find_target: ?u32 = if (finding and view.find.go)
+        view.find.reveal(view, ctx, timeline)
+    else
+        null;
+    const measured_rows = !cells or view.rich_count > 0;
+    if (measured_rows) view.update_pixel_chat(&ctx.metrics, options.spacing);
+    // Put a find hit one-third down the viewport (`app_find.odin:298-309`) so context above it
+    // shows.
+    const find_top: ?u32 = if (find_target) |target_line|
+        if (measured_rows) first_ending_at(view, ctx, target_line, height / 3) else target_line
+    else
+        null;
     const reveal = if (unseen_jump) |u_line|
         u_line
     else if (goto_force)
         view.reveal_goto(ctx, timeline)
     else if (goto_row_target != null)
         view.reveal(count)
-    else if (finding and view.find.go)
-        view.find.reveal(view, ctx, timeline)
+    else if (find_top) |top_line|
+        top_line
+    else if (resize_top) |r_line|
+        r_line
     else if (finding)
         null
     else if (view.cursor == null and view.away)
         null
     else
         view.reveal(count);
-    const measured_rows = !cells or view.rich_count > 0;
-    if (measured_rows) view.update_pixel_chat(&ctx.metrics, options.spacing);
     const wheel_mask = view.rich_wheels.mask_outer(ctx, view.last_list);
     var window = window: {
         defer rich_view.WheelRouter.unmask_inner(ctx, wheel_mask);
@@ -2821,6 +2933,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .last_first = first_ending_at(view, ctx, count - 1, height),
                 .reveal_first = if (unseen_jump) |u_line|
                     u_line
+                else if (find_top) |top_line|
+                    top_line
+                else if (resize_top) |r_line|
+                    r_line
                 else if (reveal) |r|
                     first_ending_at(view, ctx, r, height)
                 else
@@ -2902,7 +3018,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
     var reply: ?ymui.Id = null;
-    if (window.sideways != 0) view.wheel_sideways(window.sideways);
+    var sideways = window.sideways;
     view.clamp_shift(ctx, timeline, window.first, end, width);
     const shift_width = @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width;
     var index = window.first;
@@ -3022,7 +3138,19 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             }
             if (!cells) switch (line.kind) {
                 .language, .code => {
-                    index = try draw_fence(view, gpa, ctx, row, index, end, width, shift_width);
+                    index = try draw_fence(
+                        view,
+                        gpa,
+                        ctx,
+                        row,
+                        timeline.row_revision(row.index),
+                        index,
+                        end,
+                        width,
+                        shift_width,
+                        options.wrap_lines,
+                        &sideways,
+                    );
                     break :body band(view, ctx, index);
                 },
                 .table_head, .table_body => {
@@ -3067,6 +3195,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 const target = ctx.target_of(row_id) orelse break :hot false;
                 break :hot ctx.hovered(target);
             } else false;
+            if (!cells) register_line_selection(
+                view,
+                row_id,
+                line,
+                row,
+                timeline.row_revision(line.row),
+            );
             try draw_line(
                 view,
                 gpa,
@@ -3084,7 +3219,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const card_next = index + 1 < end and view.line_at(index + 1).kind == .card_head;
             const row_end = index + 1 == view.line_starts.items[line.row + 1] or card_next;
             if (row_end and tail.action > 0) {
-                try message_footer(ctx, row, group, tail.action);
+                try message_footer(view, timeline, ctx, row, group, tail.action);
             }
             if (row_end or index + 1 == end) {
                 ymui.column_end(ctx);
@@ -3131,6 +3266,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             ctx.refresh(@src());
         }
     }
+    if (sideways != 0) view.wheel_sideways(sideways);
     ymui.scroll.scroll_list_end(ctx);
     view.last_first = window.first;
     view.last_list = window.id;
@@ -3162,20 +3298,136 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             try view.ctx_menu.draw(ctx, items);
         if (chosen) |action| switch (action) {
             .copy_selection => {
-                if (view.selection.anchor) |a| if (view.selection.end) |b| {
-                    if (a.row == b.row and @backingInt(a.row) < timeline.row_count()) {
-                        const lo = @min(a.byte, b.byte);
-                        const hi = @max(a.byte, b.byte);
-                        const body = timeline.row(@backingInt(a.row)).body;
-                        if (lo < hi and hi <= body.len) try ctx.copy(body[lo..hi]);
-                    }
-                };
+                _ = try view.selection.copy_selected(ctx, timeline);
             },
             .open_image_panel => {
                 if (view.ctx_menu.path().len > 0) view.request_open_image(view.ctx_menu.path());
             },
             else => {},
         };
+    }
+    if (!cells and !view.ctx_menu.open and view.selection.is_citable(timeline)) {
+        try draw_cite_button(view, timeline, ctx);
+    }
+}
+
+fn register_line_selection(
+    view: *View,
+    box: ymui.Id,
+    line: Line,
+    row: RowView,
+    revision: u32,
+) void {
+    switch (line.kind) {
+        .text, .quote, .output => {
+            const start = line.start + line.piece_start;
+            const end = line.start + (if (line.piece_end > 0) line.piece_end else line.len);
+            if (end <= row.body.len and start < end) {
+                view.selection.add_run(.{
+                    .box = box,
+                    .start = .{ .row = .of(row.index), .revision = revision, .byte = start },
+                    .end = end,
+                    .role = if (line.kind == .output) .mono else .ui,
+                });
+            }
+        },
+        .heading => {
+            const part = view_part_of(view, line, row);
+            if (markdown.heading_of(part)) |h| {
+                const offset: u32 = @intCast(h.content.ptr - part.ptr);
+                const start = line.start + offset + line.piece_start;
+                const piece_len: u32 = if (line.piece_end > 0)
+                    line.piece_end
+                else
+                    @intCast(h.content.len);
+                const end = line.start + offset + piece_len;
+                if (end <= row.body.len and start < end) {
+                    view.selection.add_run(.{
+                        .box = box,
+                        .start = .{ .row = .of(row.index), .revision = revision, .byte = start },
+                        .end = end,
+                        .role = heading_role(h.level),
+                    });
+                }
+            }
+        },
+        .list => {
+            const part = view_part_of(view, line, row);
+            if (markdown.list_item_of(part)) |item| {
+                const offset: u32 = @intCast(item.content.ptr - part.ptr);
+                const start = line.start + offset + line.piece_start;
+                const piece_len: u32 = if (line.piece_end > 0)
+                    line.piece_end
+                else
+                    @intCast(item.content.len);
+                const end = line.start + offset + piece_len;
+                if (end <= row.body.len and start < end) {
+                    view.selection.add_run(.{
+                        .box = box,
+                        .start = .{ .row = .of(row.index), .revision = revision, .byte = start },
+                        .end = end,
+                        .role = .ui,
+                    });
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+/// Floating "Cite" pill shown below an assistant-message selection (`app_select.odin:426-437`).
+fn draw_cite_button(view: *View, timeline: *const Timeline, ctx: *Context) Error!void {
+    const end_b = view.selection.end_box(ctx, timeline) orelse return;
+    const scale = rich_scale(ctx);
+    const pad_y = 6 * scale;
+    const x = end_b.x;
+    const y = end_b.y + end_b.height + pad_y;
+    _ = try ymui.layer.layer_begin(ctx, @src(), .{
+        .layer = .menu,
+        .origin = .{ .x = x, .y = y },
+        .occlusion = .except_scroll,
+        .shadow = false,
+        .card = .{
+            .direction = .row,
+            .padding = .none,
+            .fill = .none,
+            .border = .none,
+            .radius = .none,
+        },
+    });
+    defer ymui.layer.layer_end(ctx);
+    const btn_id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), btn_id, .{});
+    try ymui.element.box_open(ctx, btn_id, .{
+        .semantic = .button,
+        .tag = "cite_selection",
+        .fill = .surface,
+        .border = .thin,
+        .radius = .card,
+        .padding_x = .sm,
+        .padding_y = .xs,
+        .gap = .xs,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), ymui.command.Icon.message_square.glyph(), .{
+        .icon = .message_square,
+        .icon_size = .small,
+        .color = .muted,
+        .wrap = .none,
+    });
+    _ = try ymui.label(ctx, @src(), "Cite", .{
+        .role = .small,
+        .color = .text,
+        .wrap = .none,
+    });
+    ymui.element.box_end(ctx);
+    if (hit.fired()) {
+        var w: std.Io.Writer = .fixed(&view.cite_bytes);
+        if (view.selection.write_cite_body(timeline, &w) catch false) {
+            view.cite_len = @intCast(w.buffered().len);
+        }
+        view.selection.clear(ctx);
+        ctx.refresh(@src());
     }
 }
 
@@ -3352,30 +3604,6 @@ fn scroll_to_end(ctx: *Context, queued: u32) Error!bool {
     return hit.fired();
 }
 
-/// The fence languages whose code Run types into a terminal.
-fn shell_language(language: []const u8) bool {
-    const Shell = enum { sh, bash, zsh, shell, console, shellsession, terminal };
-    var lower: [16]u8 = undefined;
-    if (language.len > lower.len) return false;
-    return std.meta.stringToEnum(Shell, std.ascii.lowerString(&lower, language)) != null;
-}
-
-/// The command of a shell block: the lines after a `$ ` or `% ` prompt, without it (the
-/// other lines are output); with no prompt, the whole text without the spaces around it.
-fn shell_command(text: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
-    var prompted = false;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trimStart(u8, std.mem.trimEnd(u8, raw, "\r"), " \t");
-        const prompt = std.mem.startsWith(u8, line, "$ ") or std.mem.startsWith(u8, line, "% ");
-        if (!prompt) continue;
-        if (prompted) try out.writeByte('\n');
-        try out.writeAll(line[2..]);
-        prompted = true;
-    }
-    if (!prompted) try out.writeAll(std.mem.trim(u8, text, " \t\r\n"));
-}
-
 fn first_word(text: []const u8) []const u8 {
     return text[0 .. std.mem.findAny(u8, text, " \t") orelse text.len];
 }
@@ -3437,14 +3665,21 @@ fn draw_fence(
     gpa: Allocator,
     ctx: *Context,
     row: RowView,
+    revision: u32,
     first: u32,
     end: u32,
     width: f32,
     shift: f32,
+    wrap_lines: bool,
+    sideways: *f32,
 ) Error!u32 {
     const initial = view.line_at(first);
     const key: BlockKey = .{ .row = row.index, .start = initial.block_start };
     const scale = rich_scale(ctx);
+    const pad_x = rich.FENCE_PAD_X * scale;
+    const view_w = @max(width - 2 * pad_x, 0);
+    const cell_w = ctx.text_advance(.mono, " ");
+    const wrapped = view.fence_wraps(key, wrap_lines);
     const card = try ymui.column_begin(ctx, @src(), .{
         .key = .{ .number = first },
         .tag = "markdown_fence",
@@ -3454,6 +3689,30 @@ fn draw_fence(
         .clip_x = true,
     });
     const hovered = if (ctx.target_of(card)) |target| ctx.hovered(target) else false;
+    var scroll: markdown.CodeScroll = .{ .view_width = view_w };
+    if (!wrapped) {
+        var widest: f32 = 0;
+        var scan = first;
+        while (scan < end) : (scan += 1) {
+            const sl = view.line_at(scan);
+            if (scan != first and (sl.kind != .code or sl.row != row.index or
+                sl.block_start != key.start)) break;
+            if (sl.kind != .code) continue;
+            const sp = clip(piece_of(view_part_of(view, sl, row), sl));
+            const cols = markdown.tab_fwd(sp, sp.len);
+            widest = @max(widest, @as(f32, @floatFromInt(cols)) * cell_w);
+        }
+        const gop = try view.code_scrolls.getOrPutValue(gpa, key, .{});
+        gop.value_ptr.view_width = view_w;
+        gop.value_ptr.content_width = widest;
+        gop.value_ptr.clamp_offset(gop.value_ptr.offset);
+        if (hovered and sideways.* != 0) {
+            const step_px = sideways.* * cell_w * @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS));
+            if (gop.value_ptr.wheel(step_px)) ctx.refresh(@src());
+            sideways.* = 0;
+        }
+        scroll = gop.value_ptr.*;
+    }
     var i = first;
     while (i < end) : (i += 1) {
         const line = view.line_at(i);
@@ -3467,7 +3726,7 @@ fn draw_fence(
             .height = .{ .fixed = height },
             .align_y = if (header) .center else .start,
         });
-        try horizontal_gap(ctx, @src(), rich.FENCE_PAD_X * scale);
+        try horizontal_gap(ctx, @src(), pad_x);
         if (header) {
             if (line.fence_icon != .default) {
                 try file_icon_label(ctx, @src(), line.fence_icon);
@@ -3489,28 +3748,32 @@ fn draw_fence(
                 (ctx.capture == ymui.id.make(lane, copy_src, .none) or
                     ctx.capture == ymui.id.make(lane, wrap_src, .none) or
                     ctx.capture == ymui.id.make(lane, run_src, .none));
-            if (hovered or copied or held) {
+            const language = if (initial.input)
+                input_language(row)
+            else
+                first_word(view_part_of(view, line, row));
+            const btns = markdown.code_buttons(language, hovered or held, copied);
+            if (btns.show_wrap or btns.show_run or btns.show_copy) {
                 try ymui.spacer(ctx, @src(), .none);
                 const body = if (initial.input)
                     (if (initial.executed) row.executed else input_of(row))
                 else
                     fence_body(row.body, key.start);
-                const wrapped = !view.unwrapped.contains(key);
-                if (try ymui.icon_button(ctx, wrap_src, .wrap, .{
-                    .tag = "wrap_fence",
-                    .on = wrapped,
-                    .tip = if (wrapped) "Disable line wrap" else "Wrap lines",
-                })) {
-                    if (!view.unwrapped.remove(key)) try view.unwrapped.put(gpa, key, {});
-                    view.check_from = @min(view.check_from, row.index);
-                    view.rows.items[row.index].fence_changed = true;
-                    ctx.refresh(@src());
+                if (btns.show_wrap) {
+                    if (try ymui.icon_button(ctx, wrap_src, .wrap, .{
+                        .tag = "wrap_fence",
+                        .on = wrapped,
+                        .tip = if (wrapped) "Disable line wrap" else "Wrap lines",
+                    })) {
+                        const next = !wrapped;
+                        try view.fence_wrap.put(gpa, key, next);
+                        if (next) _ = view.code_scrolls.remove(key);
+                        view.check_from = @min(view.check_from, row.index);
+                        view.rows.items[row.index].fence_changed = true;
+                        ctx.refresh(@src());
+                    }
                 }
-                const language = if (initial.input)
-                    input_language(row)
-                else
-                    first_word(view_part_of(view, line, row));
-                if (shell_language(language)) {
+                if (btns.show_run) {
                     if (try ymui.icon_button(ctx, run_src, .play, .{
                         .tag = "run_fence",
                         .tip = "Run in terminal",
@@ -3523,27 +3786,73 @@ fn draw_fence(
                     _ = try ymui.label(ctx, @src(), "Copied", .{ .role = .small, .wrap = .none });
                     ctx.wake_at(feedback.?.until_ms, @src());
                 }
-                const icon: ymui.command.Icon = if (copied) .check else .copy;
-                if (try ymui.icon_button(ctx, copy_src, icon, .{
-                    .tag = "copy_fence",
-                    .tip = if (copied) "" else "Copy code",
-                })) {
-                    try ctx.copy(body);
-                    view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
-                    ctx.refresh(@src());
+                if (btns.show_copy) {
+                    const icon: ymui.command.Icon = if (copied) .check else .copy;
+                    if (try ymui.icon_button(ctx, copy_src, icon, .{
+                        .tag = "copy_fence",
+                        .tip = if (copied) "" else "Copy code",
+                    })) {
+                        try ctx.copy(body);
+                        view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
+                        ctx.refresh(@src());
+                    }
                 }
             }
         } else {
             const piece = clip(piece_of(view_part_of(view, line, row), line));
-            const offset = if (view.shifted(line) and view.unwrapped.contains(key)) shift else 0;
-            const visible = cut(ctx, .mono, piece, offset);
-            try draw_fence_code(
-                if (line.input) .{} else view.marks_of(ctx, row),
-                ctx,
-                visible,
-                line.start + line.piece_start + @as(u32, @intCast(piece.len - visible.len)),
-                code_of(line, row),
-            );
+            if (!wrapped) {
+                const eff_scroll = scroll.offset + (if (view.shifted(line)) shift else 0);
+                const vis = markdown.code_visible_range(piece, eff_scroll, view_w, cell_w);
+                const visible = vis.slice(piece);
+                if (!line.input and piece.len > 0) {
+                    const line_w = @as(f32, @floatFromInt(markdown.tab_fwd(piece, piece.len))) *
+                        cell_w;
+                    view.selection.add_run(.{
+                        .box = lane,
+                        .clip_box = card,
+                        .start = .{
+                            .row = .of(row.index),
+                            .revision = revision,
+                            .byte = line.start + line.piece_start,
+                        },
+                        .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
+                        .role = .mono,
+                        .clipped_code = true,
+                        .left_inset = pad_x,
+                        .scroll_x = eff_scroll,
+                        .view_width = view_w,
+                        .content_width = line_w,
+                    });
+                }
+                try draw_fence_code(
+                    if (line.input) .{} else view.marks_of(ctx, row),
+                    ctx,
+                    visible,
+                    line.start + line.piece_start + @as(u32, @intCast(vis.start)),
+                    code_of(line, row),
+                );
+            } else {
+                if (!line.input and piece.len > 0) {
+                    view.selection.add_run(.{
+                        .box = lane,
+                        .start = .{
+                            .row = .of(row.index),
+                            .revision = revision,
+                            .byte = line.start + line.piece_start,
+                        },
+                        .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
+                        .role = .mono,
+                        .left_inset = pad_x,
+                    });
+                }
+                try draw_fence_code(
+                    if (line.input) .{} else view.marks_of(ctx, row),
+                    ctx,
+                    piece,
+                    line.start + line.piece_start,
+                    code_of(line, row),
+                );
+            }
         }
         ymui.row_end(ctx);
     }
@@ -4016,11 +4325,135 @@ fn bubble(
     }
 
     const action = if (footer.actions) ctx.metrics.chat.action_line else 0;
-    if (action > 0) try message_footer(ctx, row, group, action);
+    if (action > 0) try message_footer(view, null, ctx, row, group, action);
     try vertical_gap(ctx, @src(), row.index, footer.height - action);
 }
 
-fn message_footer(ctx: *Context, row: RowView, group: ymui.Id, height: f32) Error!void {
+const TurnSpan = struct { start: u32, end: u32, last: bool };
+
+/// Turn range `[start, end)` around `row_index` and whether it is the last non-empty assistant
+/// reply of its turn (`reference: src/gui/app_turn_md.odin:14-24`).
+fn turn_span(timeline: *const Timeline, row_index: u32) TurnSpan {
+    const total = timeline.row_count();
+    var start = row_index;
+    while (start > 0 and timeline.row(start).kind != .user_message) start -= 1;
+    var end = total;
+    var last = true;
+    var j = row_index + 1;
+    while (j < total) : (j += 1) {
+        const r = timeline.row(j);
+        if (r.kind == .user_message) {
+            end = j;
+            break;
+        }
+        if (r.kind == .agent_message and
+            std.mem.trim(u8, r.body, " \t\r\n").len > 0)
+        {
+            last = false;
+        }
+    }
+    return .{ .start = start, .end = end, .last = last };
+}
+
+/// Formats `[start, end)` as a Markdown turn document (`src/gui/app_turn_md.odin:27-88`).
+pub fn write_turn_markdown(
+    timeline: *const Timeline,
+    start: u32,
+    end: u32,
+    out: *std.Io.Writer,
+) std.Io.Writer.Error!void {
+    var wrote = false;
+    var assistant = false;
+    var list = false;
+    var i = start;
+    while (i < end) : (i += 1) {
+        const r = timeline.row(i);
+        switch (r.kind) {
+            .user_message => {
+                if (wrote) try out.writeAll("\n\n");
+                try out.writeAll("## User\n\n");
+                try out.writeAll(std.mem.trim(u8, r.body, " \t\r\n"));
+                wrote = true;
+                assistant = false;
+                list = false;
+            },
+            .agent_message => {
+                const trimmed = std.mem.trim(u8, r.body, " \t\r\n");
+                if (trimmed.len == 0) continue;
+                if (!assistant) {
+                    if (wrote) try out.writeAll("\n\n");
+                    try out.writeAll("## Assistant");
+                    wrote = true;
+                    assistant = true;
+                }
+                if (wrote) try out.writeAll("\n\n");
+                try out.writeAll(trimmed);
+                wrote = true;
+                list = false;
+            },
+            .tool_call => {
+                if (!assistant) {
+                    if (wrote) try out.writeAll("\n\n");
+                    try out.writeAll("## Assistant");
+                    wrote = true;
+                    assistant = true;
+                }
+                try out.writeAll(if (list) "\n" else "\n\n");
+                var label_buf: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
+                const label = tool_row.tool_label(r.title, &label_buf);
+                try out.writeAll("- ");
+                try out.writeAll(label);
+                const subj = std.mem.trim(u8, first_line(r.subject), " \t\r\n");
+                if (subj.len > 0) {
+                    const has_tick = std.mem.findScalar(u8, subj, '`') != null;
+                    if (has_tick) {
+                        try out.writeAll(" `` ");
+                        try out.writeAll(subj);
+                        try out.writeAll(" ``");
+                    } else {
+                        try out.writeAll(" `");
+                        try out.writeAll(subj);
+                        try out.writeByte('`');
+                    }
+                }
+                const is_bash = r.detail == .tool and
+                    (r.detail.tool.verb == .bash or r.detail.tool.verb == .shell_list);
+                if (is_bash and r.state != .running) {
+                    if (tool_row.exit_code(r.body).code) |code| {
+                        if (code > 0) {
+                            try out.print(" (exit {d})", .{code});
+                        } else if (r.state == .failed) {
+                            try out.writeAll(" (failed)");
+                        }
+                    } else if (r.state == .failed) {
+                        try out.writeAll(" (failed)");
+                    }
+                } else if (r.state == .failed) {
+                    try out.writeAll(" (failed)");
+                } else if (r.detail == .tool and
+                    (r.detail.tool.verb == .edit or r.detail.tool.verb == .write))
+                {
+                    const cnt = ymir_client.diff.patch_counts(r.patch);
+                    if (cnt.add + cnt.del > 0) {
+                        try out.print(" (+{d} \xe2\x88\x92{d})", .{ cnt.add, cnt.del });
+                    }
+                }
+                wrote = true;
+                list = true;
+            },
+            else => {},
+        }
+    }
+}
+
+fn message_footer(
+    view: *View,
+    timeline: ?*const Timeline,
+    ctx: *Context,
+    row: RowView,
+    group: ymui.Id,
+    height: f32,
+) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .height = .{ .fixed = height },
         .gap = .md,
@@ -4028,12 +4461,20 @@ fn message_footer(ctx: *Context, row: RowView, group: ymui.Id, height: f32) Erro
     });
     defer ymui.row_end(ctx);
     const copy = try ctx.make_id(@src(), .none);
+    const layers = try ctx.make_id(@src(), .none);
     const group_hit = try ctx.tab_stop(group, .field, 0);
     const over = if (ctx.target_of(group)) |target| ctx.hovered(target) else false;
-    if (!over and !group_hit.ring and ctx.capture != copy) return;
+    const feedback = view.copied_msg;
+    const copied_active = if (feedback) |f|
+        f.row == row.index and ctx.now_ms < f.until_ms
+    else
+        false;
+    const held = ctx.capture == copy or ctx.capture == layers;
+    if (!over and !group_hit.ring and !held) return;
     const user = row.kind == .user_message;
     if (user) try message_time(ctx, row.at_s);
     const hit = try ymui.element.interact(ctx, @src(), copy, .{});
+    const copied_copy = copied_active and feedback.?.kind == .copy;
     try ymui.element.box_open(ctx, copy, .{
         .semantic = .button,
         .width = .{ .fixed = height },
@@ -4042,14 +4483,65 @@ fn message_footer(ctx: *Context, row: RowView, group: ymui.Id, height: f32) Erro
         .align_y = .center,
         .tag = "copy_message",
     });
-    _ = try ymui.label(ctx, @src(), ymui.command.Icon.copy.glyph(), .{
-        .icon = .copy,
+    const copy_icon: ymui.command.Icon = if (copied_copy) .check else .copy;
+    _ = try ymui.label(ctx, @src(), copy_icon.glyph(), .{
+        .icon = copy_icon,
         .icon_size = .medium,
         .color = .muted,
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    if (hit.fired()) try ctx.copy(copy_text(row));
+    if (hit.fired()) {
+        try ctx.copy(copy_text(row));
+        view.copied_msg = .{ .row = row.index, .kind = .copy, .until_ms = ctx.now_ms +| COPIED_MS };
+        ctx.refresh(@src());
+    }
+    if (!user) {
+        if (timeline) |tl| {
+            const span = turn_span(tl, row.index);
+            if (span.last) {
+                const layers_hit = try ymui.element.interact(ctx, @src(), layers, .{});
+                const copied_turn = copied_active and feedback.?.kind == .turn_md;
+                try ymui.element.box_open(ctx, layers, .{
+                    .semantic = .button,
+                    .width = .{ .fixed = height },
+                    .height = .{ .fixed = height },
+                    .align_x = .center,
+                    .align_y = .center,
+                    .tag = "copy_turn_md",
+                });
+                const layers_icon: ymui.command.Icon = if (copied_turn) .check else .layers;
+                _ = try ymui.label(ctx, @src(), layers_icon.glyph(), .{
+                    .icon = layers_icon,
+                    .icon_size = .medium,
+                    .color = .muted,
+                    .wrap = .none,
+                });
+                ymui.box_end(ctx);
+                try ymui.tooltip(ctx, layers, "Copy turn as Markdown", .above);
+                if (layers_hit.fired()) {
+                    var buf: [COPY_BYTES_MAX]u8 = undefined;
+                    var w: std.Io.Writer = .fixed(&buf);
+                    write_turn_markdown(tl, span.start, span.end, &w) catch |err| switch (err) {
+                        error.WriteFailed => {},
+                    };
+                    if (w.buffered().len > 0) {
+                        try ctx.copy(w.buffered());
+                        view.copied_msg = .{
+                            .row = row.index,
+                            .kind = .turn_md,
+                            .until_ms = ctx.now_ms +| COPIED_MS,
+                        };
+                        ctx.refresh(@src());
+                    }
+                }
+            }
+        }
+    }
+    if (copied_active) {
+        _ = try ymui.label(ctx, @src(), "Copied", .{ .role = .small, .wrap = .none });
+        ctx.wake_at(feedback.?.until_ms, @src());
+    }
     if (!user) try message_time(ctx, row.at_s);
 }
 
@@ -4172,11 +4664,23 @@ fn draw_line(
             const expanded = view.groups_open.isSet(line.row);
             _ = try work_icon(ctx, @src(), .chevron_left, .muted);
             var buffer: [128]u8 = undefined;
-            const caption = std.mem.print(
-                &buffer,
-                "{s} Work · {d} tools · {d} retained calls · {d} running shown",
-                .{ if (expanded) "Hide" else "Show", entry.tools, entry.retained, entry.running },
-            ) catch unreachable;
+            const caption = if (entry.failed > 0)
+                std.mem.print(
+                    &buffer,
+                    "{s} Work · {d} tools · {d} failed",
+                    .{ if (expanded) "Hide" else "Show", entry.tools, entry.failed },
+                ) catch unreachable
+            else
+                std.mem.print(
+                    &buffer,
+                    "{s} Work · {d} tools · {d} retained calls · {d} running shown",
+                    .{
+                        if (expanded) "Hide" else "Show",
+                        entry.tools,
+                        entry.retained,
+                        entry.running,
+                    },
+                ) catch unreachable;
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
             if (expanded) {
                 try ymui.spacer(ctx, @src(), .none);
