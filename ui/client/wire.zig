@@ -77,6 +77,7 @@ pub const EventType = enum {
     @"x-ymir/backlog.changed",
     @"x-ymir/grammar.progress",
     @"x-ymir/grammars.installed",
+    @"x-ymir/net.updated",
 };
 /// The `data.kind` of an error reply.
 pub const ErrorKind = enum {
@@ -141,6 +142,10 @@ pub const Method = enum {
     @"x-ymir/providers/models",
     @"workers/list",
     @"workers/cancel",
+    @"x-ymir/net/list",
+    @"x-ymir/net/get",
+    @"x-ymir/net/edit",
+    @"x-ymir/net/control",
 };
 
 /// The methods the server sends to this client.
@@ -916,6 +921,153 @@ pub const PluginsResult = struct {
     value: struct { plugins: []const PluginInfo = &.{} },
 };
 
+// Durable nets (`x-ymir/net/*` and `x-ymir/net.updated`).
+
+pub const NetRunState = enum { running, paused, failed, stopped, ended };
+
+pub const NetEventKind = enum {
+    started,
+    fired,
+    settled,
+    failed,
+    edited,
+    paused,
+    resumed,
+    stopped,
+    ended,
+    checkpoint,
+};
+
+pub const NetHandler = enum { bash, check, worker, msg, ask_user, wait, timer, lua };
+
+pub const NetControlAction = enum { pause, @"resume", stop, step };
+
+pub const NetProgress = enum { fired, idle, ended, rate_limited, failed, not_running };
+
+pub const NetRefusalKind = enum { refused, stale, not_live, in_use, parse };
+
+pub const NetListParams = struct {
+    session: []const u8,
+    state: ?NetRunState = null,
+    limit: ?i64 = null,
+};
+
+pub const NetRunSummary = struct {
+    run: []const u8,
+    name: []const u8,
+    owner: []const u8 = "",
+    state: NetRunState,
+    started: i64 = 0,
+    updated: i64 = 0,
+};
+
+pub const NetListResult = struct {
+    runs: []const NetRunSummary = &.{},
+};
+
+pub const NetGetParams = struct {
+    session: []const u8,
+    run: []const u8,
+    log_limit: ?i64 = null,
+};
+
+pub const NetPlace = struct {
+    name: []const u8,
+    capacity: i64 = 0,
+    note: []const u8 = "",
+    tokens: []const []const u8 = &.{},
+};
+
+pub const NetBoundToken = struct {
+    place: []const u8,
+    token: []const u8,
+};
+
+pub const NetOpenOp = struct {
+    id: []const u8,
+    number: i64,
+    transition: []const u8,
+    handler: NetHandler,
+    bound: []const NetBoundToken = &.{},
+    args: []const u8 = "",
+    deadline_ms: i64 = 0,
+    res: []const u8 = "",
+};
+
+pub const NetLogEntry = struct {
+    seq: i64,
+    at: i64 = 0,
+    kind: NetEventKind,
+    data: Value = .null,
+};
+
+pub const NetGetResult = struct {
+    run: []const u8,
+    name: []const u8,
+    purpose: []const u8 = "",
+    state: NetRunState,
+    digest: []const u8,
+    seq: i64,
+    firings: i64,
+    markdown: []const u8,
+    places: []const NetPlace = &.{},
+    open: []const NetOpenOp = &.{},
+    @"error": []const u8 = "",
+    log: []const NetLogEntry = &.{},
+};
+
+pub const NetEditParams = struct {
+    session: []const u8,
+    run: []const u8,
+    markdown: []const u8,
+    base: []const u8,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const NetRefusal = struct {
+    line: i64 = 0,
+    kind: NetRefusalKind = .refused,
+    text: []const u8,
+};
+
+pub const NetEditResult = struct {
+    ok: bool,
+    run: []const u8,
+    digest: []const u8,
+    state: NetRunState,
+    seq: ?i64 = null,
+    refusals: []const NetRefusal = &.{},
+};
+
+pub const NetControlParams = struct {
+    session: []const u8,
+    run: []const u8,
+    action: NetControlAction,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const NetControlResult = struct {
+    run: []const u8,
+    state: NetRunState,
+    digest: []const u8,
+    net_seq: i64,
+    firings: i64,
+    seq: ?i64 = null,
+    progress: ?NetProgress = null,
+    @"error": []const u8 = "",
+};
+
+pub const NetUpdatedData = struct {
+    run: []const u8,
+    name: []const u8,
+    kind: NetEventKind,
+    state: NetRunState,
+    digest: []const u8,
+    net_seq: i64,
+    firings: i64,
+    @"error": []const u8 = "",
+};
+
 /// The params type of a method.
 pub fn Params(comptime method: Method) type {
     return switch (method) {
@@ -962,6 +1114,10 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/providers/signin" => ProviderSigninParams,
         .@"x-ymir/providers/custom" => ProviderCustomParams,
         .@"x-ymir/providers/models" => ProviderModelsParams,
+        .@"x-ymir/net/list" => NetListParams,
+        .@"x-ymir/net/get" => NetGetParams,
+        .@"x-ymir/net/edit" => NetEditParams,
+        .@"x-ymir/net/control" => NetControlParams,
     };
 }
 
@@ -1006,6 +1162,10 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/providers/models" => ProviderModelsResult,
         .@"x-ymir/providers/signin" => ProviderSigninResult,
         .@"x-ymir/usage" => struct { value: Value },
+        .@"x-ymir/net/list" => NetListResult,
+        .@"x-ymir/net/get" => NetGetResult,
+        .@"x-ymir/net/edit" => NetEditResult,
+        .@"x-ymir/net/control" => NetControlResult,
     };
 }
 
