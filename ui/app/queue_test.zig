@@ -277,6 +277,37 @@ test "queue controls: edit a prompt and cancel to the draft and caret" {
     try s.requests(&.{});
 }
 
+// reference: src/gui/app_popups_test.odin:59 (.Queue_Edit = {shortcuts = true}) and
+// src/gui/app_state.odin:355 (app_keys: keys_blocked turns the session shortcuts off).
+test "popup registry: a queue edit turns the session shortcuts off until it ends" {
+    const mac = @import("builtin").os.tag == .macos;
+    const command: ymui.event.Modifiers = .{ .super = mac, .ctrl = !mac };
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("original");
+    try s.click("queue_edit");
+    try t.expect(s.app.composer.editing != .none);
+    const left = s.app.panels.shown(.left);
+    const right = s.app.panels.shown(.right);
+    for ([_]u21{ 'b', 'd' }) |letter| {
+        try s.view.push(.{ .key = .{ .code = .codepoint, .codepoint = letter, .mods = command } });
+        try s.dispatch();
+    }
+    try s.view.push(.{ .key = .{ .code = .escape, .mods = .{ .shift = true } } });
+    try s.dispatch();
+    try t.expectEqual(left, s.app.panels.shown(.left));
+    try t.expectEqual(right, s.app.panels.shown(.right));
+    try t.expect(!s.app.panel_maxed);
+    try t.expectEqualStrings("original", s.app.composer.text());
+    try s.key(.escape, .{});
+    try t.expect(s.app.composer.editing == .none);
+    try s.view.push(.{ .key = .{ .code = .codepoint, .codepoint = 'd', .mods = command } });
+    try s.dispatch();
+    try t.expectEqual(!right, s.app.panels.shown(.right));
+    try s.requests(&.{});
+}
+
 test "queue controls: save in place; an edit holds automatic advance" {
     var s: Screen = undefined;
     try s.init();
