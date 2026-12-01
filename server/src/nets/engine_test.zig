@@ -5,6 +5,7 @@ const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const engine = @import("engine.zig");
 const blocks = @import("blocks.zig");
+const handlers = @import("handlers.zig");
 const store = @import("../store/store.zig");
 
 const TestDb = struct {
@@ -737,4 +738,232 @@ test "nets engine: a block list built out of key order yields items in 1..n orde
     try testing.expectEqualStrings("\"a\"", items[0]);
     try testing.expectEqualStrings("\"b\"", items[1]);
     try testing.expectEqualStrings("\"c\"", items[2]);
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets engine: parse_op_args decodes all 7 handlers and refuses unknown arguments" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const b = (try engine.parse_op_args(
+        gpa,
+        arena,
+        .bash,
+        "{cmd = \"ls\", timeout = 12}",
+    )).args.bash;
+    try testing.expectEqualStrings("ls", b.cmd);
+    try testing.expectEqual(12, b.timeout_s);
+    const c = (try engine.parse_op_args(gpa, arena, .check, "{paths = {\"a.zig\"}}")).args.check;
+    try testing.expectEqual(1, c.paths.len);
+    try testing.expectEqualStrings("a.zig", c.paths[0]);
+    const w = (try engine.parse_op_args(
+        gpa,
+        arena,
+        .worker,
+        "{model = \"m\", task = \"go\"}",
+    )).args.worker;
+    try testing.expectEqualStrings("go", w.task);
+    try testing.expectEqualStrings("m", w.model);
+    const m = (try engine.parse_op_args(
+        gpa,
+        arena,
+        .msg,
+        "{text = \"hi\", to = \"parent\"}",
+    )).args.msg;
+    try testing.expectEqualStrings("hi", m.text);
+    try testing.expectEqualStrings("parent", m.to);
+    const a = (try engine.parse_op_args(
+        gpa,
+        arena,
+        .ask_user,
+        "{choices = {\"y\", \"n\"}, question = \"ok?\"}",
+    )).args.ask_user;
+    try testing.expectEqualStrings("ok?", a.question);
+    try testing.expectEqual(2, a.choices.len);
+    const wt = (try engine.parse_op_args(gpa, arena, .wait, "{runs = {\"yw_1\"}}")).args.wait;
+    try testing.expectEqual(1, wt.runs.len);
+    try testing.expectEqualStrings("yw_1", wt.runs[0]);
+    const tm = (try engine.parse_op_args(gpa, arena, .timer, "{seconds = 3}")).args.timer;
+    try testing.expectEqual(3.0, tm.seconds);
+
+    const refused = (try engine.parse_op_args(
+        gpa,
+        arena,
+        .msg,
+        "{text = \"hi\", foo = 1}",
+    )).refused;
+    try testing.expectEqualStrings(
+        "unknown argument \"foo\" of msg",
+        try refused.text(arena, .msg),
+    );
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets engine: an unknown argument in T.run fails the run naming the argument and line" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const net_bad_arg =
+        "# net badarg\n\n## Purpose\n\nRefuse unknown handler args.\n\n## Places\n\n" ++
+        "| place | capacity | note |\n|---|---|---|\n| a | - | - |\n| b | - | - |\n\n" ++
+        "## Transitions\n\n| transition | in | out | handler | note |\n|---|---|---|---|---|\n" ++
+        "| send | a | b | msg | - |\n\n## Code\n\n" ++
+        "```lua send.run\nreturn {text = tok.a, priority = 1}\n```\n";
+    const tokens = [_]engine.StartToken{.{ .place = "a", .token = "\"hi\"" }};
+    var run = try start_run(arena, t.db, "RBAD", net_bad_arg, &tokens);
+    defer run.deinit(gpa);
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+    try testing.expectEqual(.failed, try engine.round(&run, gpa, t.db, START_MS, &began));
+    try testing.expectEqual(.failed, run.state);
+    const line = try line_of(net_bad_arg, "```lua send.run");
+    try testing.expectEqualStrings(
+        try arena.print("badarg.md:{d}: send.run: unknown argument \"priority\" of msg", .{line}),
+        run.failure,
+    );
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets engine: res_of serializes every handler result as canonical Lua that round-trips" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { result: handlers.Result, want: []const u8 }{
+        .{
+            .result = .{ .msg = .{ .outcome = .ok, .id = 7, .state = .queued } },
+            .want = "{id = 7, outcome = \"ok\", state = \"queued\"}",
+        },
+        .{
+            .result = .{ .msg = .{ .outcome = .refused, .tail = "Blocked" } },
+            .want = "{id = 0, outcome = \"refused\", state = \"\", tail = \"Blocked\"}",
+        },
+        .{
+            .result = .{ .ask_user = .{ .outcome = .ok, .answer = "line 1\nline 2" } },
+            .want = "{answer = \"line 1\\nline 2\", outcome = \"ok\"}",
+        },
+        .{
+            .result = .{ .ask_user = .{ .outcome = .interrupted, .tail = "dismissed" } },
+            .want = "{answer = \"\", outcome = \"interrupted\", tail = \"dismissed\"}",
+        },
+        .{
+            .result = .{ .wait = .{
+                .outcome = .ok,
+                .ended = &.{
+                    .{ .run = "yw_1", .status = .pass },
+                    .{ .run = "yw_2", .status = .issues },
+                },
+            } },
+            .want = "{ended = {{run = \"yw_1\", status = \"pass\"}, " ++
+                "{run = \"yw_2\", status = \"issues\"}}, outcome = \"ok\"}",
+        },
+        .{
+            .result = .{ .wait = .{ .outcome = .timeout, .tail = "timed out" } },
+            .want = "{ended = {}, outcome = \"timeout\", tail = \"timed out\"}",
+        },
+        .{
+            .result = .{ .timer = .{ .at = 1700000002 } },
+            .want = "{at = 1700000002}",
+        },
+        .{
+            .result = .{ .record = .{ .outcome = .ok, .exit_code = 0, .tail = "ok\n" } },
+            .want = "{branch = \"\", dirty = false, exit = 0, failed = 0, kind = \"none\", " ++
+                "ms = 0, outcome = \"ok\", passed = 0, run = \"\", skipped = 0, status = \"\", " ++
+                "tail = \"ok\\n\", tip = \"\", worktree = \"\"}",
+        },
+    };
+    for (cases) |case| {
+        const lit = try engine.res_of(arena, case.result);
+        try testing.expectEqualStrings(case.want, lit);
+        const block = try std.mem.concat(arena, u8, &.{ "return ", lit, "\n" });
+        const evaluated = try blocks.run(gpa, arena, .{ .block = block, .name = "res" });
+        try testing.expectEqualStrings(lit, evaluated.returned.literal);
+    }
+}
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "nets engine: msg, ask_user and wait ops settle with typed res values in T.done" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const net_coord =
+        "# net coord\n\n## Purpose\n\nFire msg, ask_user and wait.\n\n## Places\n\n" ++
+        "| place | capacity | note |\n|---|---|---|\n" ++
+        "| start | - | - |\n| asked | - | - |\n| waited | - | - |\n| done | - | - |\n\n" ++
+        "## Transitions\n\n| transition | in | out | handler | note |\n|---|---|---|---|---|\n" ++
+        "| notify | start | asked | msg | - |\n" ++
+        "| prompt | asked | waited | ask_user | - |\n" ++
+        "| join | waited | done | wait | - |\n\n" ++
+        "## Code\n\n" ++
+        "```lua notify.run\nreturn {text = tok.start}\n```\n\n" ++
+        "```lua notify.done\nreturn {asked = {{id = res.id, state = res.state}}}\n```\n\n" ++
+        "```lua prompt.run\nreturn {question = 'Proceed?', choices = {'yes', 'no'}}\n```\n\n" ++
+        "```lua prompt.done\nreturn {waited = {{ans = res.answer}}}\n```\n\n" ++
+        "```lua join.run\nreturn {runs = {'yw_1'}}\n```\n\n" ++
+        "```lua join.done\nreturn {done = {{ans = tok.waited.ans, " ++
+        "run = res.ended[1].run, status = res.ended[1].status}}}\n```\n";
+    const tokens = [_]engine.StartToken{.{ .place = "start", .token = "\"hello\"" }};
+    var run = try start_run(arena, t.db, "RCOORD", net_coord, &tokens);
+    defer run.deinit(gpa);
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+
+    // 1. msg op
+    try testing.expectEqual(.fired, try engine.round(&run, gpa, t.db, START_MS, &began));
+    try testing.expectEqualSlices(u32, &.{1}, began.items);
+    const msg_args = (try engine.parse_op_args(gpa, arena, .msg, run.ops.items[0].args)).args.msg;
+    try testing.expectEqualStrings("hello", msg_args.text);
+    const msg_res = try engine.res_of(arena, .{ .msg = .{
+        .outcome = .ok,
+        .id = 4,
+        .state = .queued,
+    } });
+    try testing.expectEqual(.settled, try engine.settle(&run, gpa, t.db, 1, msg_res, START_MS + 1));
+
+    // 2. ask_user op
+    began.clearRetainingCapacity();
+    try testing.expectEqual(.fired, try engine.round(&run, gpa, t.db, START_MS + 2, &began));
+    try testing.expectEqualSlices(u32, &.{2}, began.items);
+    const ask_args = (try engine.parse_op_args(
+        gpa,
+        arena,
+        .ask_user,
+        run.ops.items[0].args,
+    )).args.ask_user;
+    try testing.expectEqualStrings("Proceed?", ask_args.question);
+    const ask_res = try engine.res_of(arena, .{ .ask_user = .{
+        .outcome = .ok,
+        .answer = "yes",
+    } });
+    try testing.expectEqual(.settled, try engine.settle(&run, gpa, t.db, 2, ask_res, START_MS + 3));
+
+    // 3. wait op
+    began.clearRetainingCapacity();
+    try testing.expectEqual(.fired, try engine.round(&run, gpa, t.db, START_MS + 4, &began));
+    try testing.expectEqualSlices(u32, &.{3}, began.items);
+    const wait_args = (try engine.parse_op_args(
+        gpa,
+        arena,
+        .wait,
+        run.ops.items[0].args,
+    )).args.wait;
+    try testing.expectEqualStrings("yw_1", wait_args.runs[0]);
+    const wait_res = try engine.res_of(arena, .{ .wait = .{
+        .outcome = .ok,
+        .ended = &.{.{ .run = "yw_1", .status = .pass }},
+    } });
+    const settled3 = try engine.settle(&run, gpa, t.db, 3, wait_res, START_MS + 5);
+    try testing.expectEqual(.settled, settled3);
+    try expect_tokens(arena, &run, "done", &.{
+        "{ans = \"yes\", run = \"yw_1\", status = \"pass\"}",
+    });
 }

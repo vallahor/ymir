@@ -65,6 +65,8 @@ pub const Field = struct {
     string: ?[]const u8 = null,
     /// The value is a list (keys 1..n, n may be 0): the literal of each item, in order.
     items: ?[]const []const u8 = null,
+    /// The value is a list of strings (keys 1..n, n may be 0): each string in order.
+    string_items: ?[]const []const u8 = null,
 };
 
 pub const Returned = struct {
@@ -239,7 +241,10 @@ fn returned_of(
             .int => field.number = @floatFromInt(next.v.u.i),
             .float => field.number = next.v.u.f,
             .string => field.string = try arena.dupe(u8, value.as_str(objects, next.v)),
-            .table => field.items = try items_of(arena, objects, next.v.u.t),
+            .table => if (try list_of(arena, objects, next.v.u.t)) |list| {
+                field.items = list.items;
+                field.string_items = list.strings;
+            },
             else => {},
         }
         try fields.append(arena, field);
@@ -253,12 +258,18 @@ fn field_before(_: void, a: Field, b: Field) bool {
     return std.mem.order(u8, a.key, b.key) == .lt;
 }
 
-/// The literals of a list (keys 1..n); null: the table has another key.
-fn items_of(
+const ListItems = struct {
+    items: []const []const u8,
+    strings: ?[]const []const u8,
+};
+
+/// The literals (and raw strings when every item is a string) of a list (keys 1..n); null:
+/// the table has another key.
+fn list_of(
     arena: Allocator,
     objects: *const value.Objects,
     table: value.TableId,
-) Allocator.Error!?[]const []const u8 {
+) Allocator.Error!?ListItems {
     var entries: std.ArrayList(Entry) = .empty;
     var key = value.NIL;
     var count: u32 = 0;
@@ -272,13 +283,23 @@ fn items_of(
     std.mem.sort(Entry, entries.items, objects, entry_before);
     if (!is_list(entries.items)) return null;
     const items = try arena.alloc([]const u8, entries.items.len);
+    var all_strings = true;
     for (entries.items, items) |entry, *slot| {
+        if (entry.item.kind != .string) all_strings = false;
         slot.* = switch (try literal(arena, objects, entry.item)) {
             .literal => |text| text,
             .not_token => "",
         };
     }
-    return items;
+    var strings: ?[]const []const u8 = null;
+    if (all_strings) {
+        const raw_strings = try arena.alloc([]const u8, entries.items.len);
+        for (entries.items, raw_strings) |entry, *slot| {
+            slot.* = try arena.dupe(u8, value.as_str(objects, entry.item));
+        }
+        strings = raw_strings;
+    }
+    return .{ .items = items, .strings = strings };
 }
 
 pub const Literal = union(enum) {
