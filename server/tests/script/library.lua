@@ -22,7 +22,7 @@ local probes = {
     script = { "--help" }, ["fake-provider"] = { "--help" },
     ["provider-check"] = { "--help" }, ["plugin-check"] = { "--help" },
     plugin = { "--help" }, mcp = { "--help" }, ["--mcp-stdio"] = {}, antigravity = { "--help" }, ["--run"] = { "--help" },
-    ["--host"] = { "--help" }, ["net-relay"] = { "--help" }, update = { "--help" },
+    ["--host"] = { "--help" }, ["net-relay"] = { "--help" }, update = { "--help" }, pool = { "--help" },
     ["--trust"] = {}, ["--trust-save"] = {}, ["--version"] = {}, ["-p"] = { "x", "-h" },
 }
 local listed = 0
