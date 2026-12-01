@@ -254,6 +254,7 @@ fn finish(connection: *HostConnection, app: *App, result: Failure!Attached, now:
 fn activate(connection: *HostConnection, app: *App, page: ?*link.SessionPage) link.Error!void {
     const client = &connection.client;
     const arena = connection.arena.allocator();
+    try link.load_project_groups(app, client, arena);
     if (page) |rows| try link.install_sessions(app, rows);
     client.deadline = discover.timeout_of(client.io, ACTIVATE_TIMEOUT_MS);
     defer client.deadline = null;

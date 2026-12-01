@@ -19,6 +19,7 @@ const sidebar_actions = @import("sidebar_actions.zig");
 const sidebar_plan = @import("sidebar_plan.zig");
 const ctx_menu_file = @import("ctx_menu.zig");
 const state_file = @import("state.zig");
+const toasts_file = @import("toasts.zig");
 
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
@@ -2894,6 +2895,29 @@ fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: 
     try draw_session_menu_card(app, ctx, index, null);
 }
 
+/// Takes project cwd off the sidebar and the ⌘N jumps, with an Undo toast; the open project
+/// stays (src/gui/app_state.odin:207-216). ⌘O adds it back.
+pub fn hide_project(app: *App, cwd: []const u8, now_ms: u64) std.mem.Allocator.Error!void {
+    const projects = &app.ui_state.projects;
+    if (std.mem.eql(u8, cwd, app.project_root())) return;
+    if (!state_file.is_pinned(projects.items, cwd)) return;
+    var at: u32 = 0;
+    for (projects.items, 0..) |p, i| {
+        if (std.mem.eql(u8, p, cwd)) at = @intCast(i);
+    }
+    // i18n.T.toast_hidden: "Hidden project %s"; push_undo clips a long name.
+    const prefix = "Hidden project ";
+    var text_buffer: [toasts_file.TEXT_BYTES_MAX]u8 = undefined;
+    const base = std.fs.path.basename(cwd);
+    const base_len = @min(base.len, text_buffer.len - prefix.len);
+    @memcpy(text_buffer[0..prefix.len], prefix);
+    @memcpy(text_buffer[prefix.len..][0..base_len], base[0..base_len]);
+    const text = text_buffer[0 .. prefix.len + base_len];
+    // The toast keeps its own copy: toggle_pin frees cwd when cwd is the list's item.
+    app.toasts.push_undo(text, .unhide_project, cwd, "", at, now_ms);
+    _ = try state_file.toggle_pin(app.gpa, projects, cwd);
+}
+
 fn find_project_by_key(app: *const App, key: []const u8) ?u8 {
     for (0..app.side.project_count) |pi| {
         const p: u8 = @intCast(pi);
@@ -3071,16 +3095,8 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
             }
         },
         .hide_project => {
-            if (find_project_by_key(app, target_path)) |p_idx| {
-                if (p_idx != 0) {
-                    try state_file.add_pin(
-                        app.gpa,
-                        &app.ui_state.hidden_projects,
-                        target_path,
-                    );
-                    ctx.refresh(@src());
-                }
-            }
+            try hide_project(app, target_path, ctx.now_ms);
+            ctx.refresh(@src());
         },
         .show_hidden_sessions => {
             if (find_project_by_key(app, target_path)) |p_idx| {
@@ -3372,6 +3388,43 @@ pub fn age_short(seconds: i64, buffer: *[TAG_BYTES_MAX]u8) []const u8 {
 pub const epoch_seconds = @import("ymir_client").time.epoch_seconds;
 
 const testing = std.testing;
+
+// reference: src/gui/app_toasts_test.odin:28 (test_hide_project_undo)
+test "sidebar: Hide project takes it off the list and Undo puts it back in place" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    for ([_][]const u8{ "/a", "/b", "/c" }) |p| {
+        try state_file.add_pin(gpa, &app.ui_state.projects, p);
+    }
+    try hide_project(&app, "/b", 100);
+    try testing.expectEqual(2, app.ui_state.projects.items.len);
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expectEqualStrings("Hidden project b", app.toasts.list[0].text());
+    // A text field has the keys: ⌘Z is its own.
+    try testing.expectEqual(toasts_file.Action.none, app.toasts.undo_key(false));
+    const action = app.toasts.undo_key(true);
+    try testing.expectEqual(0, app.toasts.count);
+    switch (action) {
+        .unhide_project => |p| try app.undo_hide_project(p.cwd.slice(), p.index),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(3, app.ui_state.projects.items.len);
+    try testing.expectEqualStrings("/b", app.ui_state.projects.items[1]); // back where it was
+}
+
+// reference: src/gui/app_state.odin:209 (the open project and one not listed stay as they are)
+test "sidebar: Hide project leaves the open project and an unlisted one alone" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project_root("/a");
+    try state_file.add_pin(gpa, &app.ui_state.projects, "/a");
+    try hide_project(&app, "/a", 100);
+    try hide_project(&app, "/z", 100);
+    try testing.expectEqual(1, app.ui_state.projects.items.len);
+    try testing.expectEqual(0, app.toasts.count);
+}
 
 // reference: src/gui/app_sidebar.odin:191 (age_short)
 test "sidebar: an RFC 3339 time in UTC to seconds, another form to null" {

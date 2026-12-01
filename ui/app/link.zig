@@ -237,6 +237,28 @@ pub fn start_sessions(
         return report(app, client, "project/sessions", err);
 }
 
+/// The sessions of every saved project but the app's folder, each in its own sidebar group
+/// (src/gui/app_project_list.odin:17-31, src/gui/app_workers.odin:936-945): one
+/// `project/sessions` call each. A folder that is gone is left out; a failed call is a notice
+/// and the others load. It comes before `install_sessions`, which sets the app's group cursor.
+pub fn load_project_groups(app: *App, client: *Client, arena: Allocator) LinkError!void {
+    if (!client.serves(.@"project/sessions")) return;
+    for (app.ui_state.projects.items) |root| {
+        if (std.mem.eql(u8, root, app.project_root())) continue;
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        _ = ymir_client.discover.real_folder(client.io, root, &buffer) catch continue;
+        const page = SESSIONS_PAGE;
+        const listed = project_sessions(client, arena, .{ .root = root }, page, null) catch |err| {
+            try report(app, client, "project/sessions", err);
+            continue;
+        };
+        const group = sidebar.add_project_group(app, root) catch |err|
+            return report(app, client, "project/sessions", err);
+        app.set_project_sessions(listed.sessions, group) catch |err|
+            try report(app, client, "project/sessions", err);
+    }
+}
+
 /// Read project launch settings and resolve a saved model's live display name.
 pub fn load_project_draft(
     app: *App,

@@ -83,6 +83,12 @@ pub fn restore_with_images(
     for (state.hidden_status) |item| {
         if (item.bytes.len > 0) try screens.state.add_pin(app.gpa, &app.hidden_status, item.bytes);
     }
+    for (state.projects) |proj| {
+        if (proj.bytes.len == 0) continue;
+        try screens.state.add_pin(app.gpa, &app.ui_state.projects, proj.bytes);
+    }
+    // The launch folder joins the sidebar's projects (src/gui/main.odin:359).
+    try screens.state.seed_projects(app.gpa, &app.ui_state, project_root);
     for (state.auto_skills) |sk| {
         if (sk.bytes.len > 0) try screens.state.add_pin(app.gpa, &app.auto_skills, sk.bytes);
     }
@@ -269,6 +275,13 @@ pub fn capture(
             try hp.append(arena, .{ .bytes = try arena.dupe(u8, p) });
         }
         next.hidden_projects = hp.items;
+    }
+    {
+        var projects: std.ArrayList(saved.ProjectId) = .empty;
+        for (app.ui_state.projects.items) |p| {
+            try projects.append(arena, .{ .bytes = try arena.dupe(u8, p) });
+        }
+        next.projects = projects.items;
     }
     {
         var hs: std.ArrayList(@import("state_ids.zig").StatusId) = .empty;
@@ -734,6 +747,32 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
     try std.testing.expectEqual(@as(usize, 1), app.auto_skills.items.len);
     const proj_skills = app.auto_skills_project.get("/project") orelse return error.MissingProjectSkills;
     try std.testing.expectEqual(@as(usize, 2), proj_skills.items.len);
+}
+
+// reference: src/state/state.odin:670 (the saved projects list is read back) and
+// src/gui/main.odin:359 with src/state/state.odin:944-953 (seed_projects at start)
+test "GUI state: saved projects come back in order and the launch folder joins" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var st: State = .{};
+    {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try screens.state.add_project(gpa, &app.ui_state, "/a");
+        try screens.state.add_project(gpa, &app.ui_state, "/b");
+        try capture(arena, &st, &app, "/b", 1500);
+    }
+    const reopened = try saved.decode(arena, try saved.encode(arena, &st));
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try restore(&app, &reopened, "/launch");
+    const projects = app.ui_state.projects.items;
+    try std.testing.expectEqual(@as(usize, 3), projects.len);
+    try std.testing.expectEqualStrings("/launch", projects[0]);
+    try std.testing.expectEqualStrings("/b", projects[1]);
+    try std.testing.expectEqualStrings("/a", projects[2]);
 }
 
 // reference: src/gui/app_sessions.odin:508
