@@ -1251,7 +1251,29 @@ pub const App = struct {
         if (!app.panels.shown(.right)) app.toggle_side(.right);
     }
 
+    /// Whether the right pane is expanded over the center (Settings takes the center).
+    pub fn panel_maxed_effective(app: *const App) bool {
+        return app.panel_maxed and app.panels.shown(.right) and !app.settings_window.shown;
+    }
+
+    /// Shows the right pane, overriding narrow-window hiding as well.
+    pub fn panel_show(app: *App) void {
+        _ = app.panels.panel_show();
+        if (app.current() != null) app.diff_pending = true;
+    }
+
+    /// Expands the right pane (showing it first when hidden or narrow) or restores the layout.
+    pub fn panel_max_toggle(app: *App) void {
+        if (!app.panel_maxed) app.panel_show();
+        app.panel_maxed = !app.panel_maxed;
+    }
+
     fn toggle_side(app: *App, side: frame_layout.Side) void {
+        if (app.panel_maxed_effective()) {
+            app.panel_maxed = false;
+            return;
+        }
+        app.panel_maxed = false;
         app.panels.toggle(side);
         if (side == .right and app.current() != null) app.diff_pending = app.panels.shown(.right);
         if (side == .left) app.focus = if (app.panels.shown(.left)) .sidebar else .composer;
@@ -3203,9 +3225,9 @@ pub const App = struct {
                 else => continue,
             };
             if (key.code != .escape or key.action != .press) continue;
-            if (key.mods.eql(.{ .shift = true }) and app.panels.shown(.right)) {
+            if (key.mods.eql(.{ .shift = true })) {
                 ctx.handle(event, @src());
-                app.panel_maxed = !app.panel_maxed;
+                app.panel_max_toggle();
                 ctx.refresh(@src());
                 continue;
             }

@@ -9,6 +9,7 @@ const ymui = @import("ymui");
 
 const Context = ymui.Context;
 const Metrics = ymui.Metrics;
+const ColorToken = ymui.command.ColorToken;
 const assert = std.debug.assert;
 
 pub const Error = ymui.context.Error;
@@ -128,6 +129,8 @@ pub const Panels = struct {
     forced: std.EnumArray(Side, bool) = .initFill(false),
 
     grab_width: f32 = 0,
+    /// The right pane is expanded over the chat area (not persisted across restarts).
+    maxed: bool = false,
 
     /// The GUI has a six-point grip centered on each gap. Cells keep fixed-width panels.
     pub fn splitters(panels: *Panels, ctx: *Context, sizes: *Sizes, enabled: bool) Error!void {
@@ -211,6 +214,38 @@ pub const Panels = struct {
             panels.forced.set(side, !panels.hidden.get(side));
         }
         assert(panels.shown(side) != before);
+    }
+
+    /// Shows the right pane even in a narrow window; returns true if the saved state changed.
+    pub fn panel_show(panels: *Panels) bool {
+        const changed = panels.hidden.get(.right);
+        if (changed) panels.hidden.set(.right, false);
+        panels.forced.set(.right, true);
+        return changed;
+    }
+
+    /// Whether the right pane is currently expanded over the center (Settings takes the center).
+    pub fn panel_maxed(panels: *const Panels, settings_open: bool) bool {
+        return panels.maxed and panels.shown(.right) and !settings_open;
+    }
+
+    /// Expands the right pane (showing it first when hidden or narrow) or restores the layout.
+    pub fn panel_max_toggle(panels: *Panels) bool {
+        var changed = false;
+        if (!panels.maxed) changed = panels.panel_show();
+        panels.maxed = !panels.maxed;
+        return changed;
+    }
+
+    /// Header toggle / Cmd+B / Cmd+D: restores an expanded right pane first, else toggles `side`.
+    pub fn panel_toggle(panels: *Panels, side: Side, settings_open: bool) bool {
+        if (panels.panel_maxed(settings_open)) {
+            return panels.panel_max_toggle();
+        }
+        panels.maxed = false;
+        const was_narrow = panels.narrow.get(side);
+        panels.toggle(side);
+        return !was_narrow;
     }
 };
 
@@ -341,6 +376,197 @@ pub fn card_end(ctx: *Context) void {
     ymui.box_end(ctx);
 }
 
+/// The card outer outline configuration for themes that define `pane_border`.
+pub const CardOutline = struct {
+    enabled: bool = false,
+    width: u16 = 0,
+    color: ColorToken = .pane_border,
+};
+
+/// The cards' padding for `card_outline`: 0 when `pane_border` is transparent, else round(scale).
+pub fn card_inset(ctx: *const Context) u16 {
+    if (ctx.options.theme.rgba(.pane_border).a == 0) return 0;
+    const scale = if (ctx.metrics.unit == .pixel)
+        ctx.metrics.line / PIXEL_LINE
+    else
+        1;
+    return @intFromFloat(@max(@round(scale), 1));
+}
+
+/// The sidebar, center, and right pane outer outline from the theme's `pane_border`.
+pub fn card_outline(ctx: *const Context) CardOutline {
+    const width = card_inset(ctx);
+    if (width == 0) return .{};
+    return .{ .enabled = true, .width = width, .color = .pane_border };
+}
+
+/// Bounds of a filled circle centered at `(cx, cy)` with diameter `diameter`.
+pub fn dot_rect(cx: f32, cy: f32, diameter: f32) ymui.metrics.Rect {
+    const d = @max(diameter, 1);
+    return .{ .x = cx - d / 2, .y = cy - d / 2, .width = d, .height = d };
+}
+
+/// Draws a filled circular marker with diameter `diameter`.
+pub fn dot(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    diameter: f32,
+    color: ColorToken,
+) Error!void {
+    const d = @max(diameter, 1);
+    _ = try ymui.box_begin(ctx, src, .{
+        .tag = "dot",
+        .width = .{ .fixed = d },
+        .height = .{ .fixed = d },
+        .fill = color,
+        .radius = .pill,
+    });
+    ymui.box_end(ctx);
+}
+
+/// State inputs for the composer border bash tag (`!` / `!!`).
+pub const BashTagState = struct {
+    active: bool = true,
+    quiet: bool = false,
+    bash_wait: bool = false,
+    busy: bool = false,
+    ymir_exited: bool = false,
+    ext_ok: bool = true,
+};
+
+pub const BashTag = struct {
+    label: []const u8,
+    color: ColorToken,
+};
+
+/// Exact badge label and accent token for the composer bash mode tag.
+pub fn bash_tag_info(state: BashTagState) ?BashTag {
+    if (!state.active) return null;
+    if (state.bash_wait) {
+        return .{ .label = "bash running · Esc stops it", .color = .warning };
+    }
+    if (state.busy) {
+        return .{
+            .label = "Shell commands wait until the run has finished",
+            .color = .warning,
+        };
+    }
+    if (!state.ymir_exited and !state.ext_ok) {
+        return .{
+            .label = "Shell commands are off: the agent does not enforce the security mode",
+            .color = .danger,
+        };
+    }
+    return .{
+        .label = if (state.quiet) "bash · not sent to the model" else "bash",
+        .color = .accent,
+    };
+}
+
+/// Draws the composer border bash tag when `!` or `!!` mode is active.
+pub fn draw_bash_tag(ctx: *Context, state: BashTagState) Error!void {
+    const info = bash_tag_info(state) orelse return;
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .tag = "bash_tag",
+        .padding = .xs,
+        .fill = .surface,
+        .border = .thin,
+        .border_color = info.color,
+        .radius = .pill,
+    });
+    defer ymui.row_end(ctx);
+    _ = try ymui.label(ctx, @src(), info.label, .{
+        .role = .small,
+        .color = info.color,
+        .wrap = .none,
+    });
+}
+
+/// Redraw reason buckets counted for the F1 debug overlay (`YMIR_FRAMES`).
+pub const RedrawReason = enum(u8) {
+    input,
+    ymir,
+    timer,
+    motion,
+    resize,
+    other,
+};
+
+/// Renderer tile-cache and redraw counters shown by the F1 debug overlay.
+pub const DebugStats = struct {
+    tiles_dirty: u32 = 0,
+    tiles_total: u32 = 0,
+    frame_ms: f32 = 0,
+    build_ms: f32 = 0,
+    items: usize = 0,
+    measured: usize = 0,
+    drawn: usize = 0,
+    cache_enabled: bool = true,
+    frames: std.EnumArray(RedrawReason, u64) = .initFill(0),
+    wakeups: u64 = 0,
+};
+
+/// Formats the frame-reason breakdown line for the F1 debug overlay.
+pub fn frames_text(stats: *const DebugStats, buf: []u8) []const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "frames: input {d}  agent {d}  timer {d}  motion {d}" ++
+            "  resize {d}  other {d}   (wakeups {d})",
+        .{
+            stats.frames.get(.input),
+            stats.frames.get(.ymir),
+            stats.frames.get(.timer),
+            stats.frames.get(.motion),
+            stats.frames.get(.resize),
+            stats.frames.get(.other),
+            stats.wakeups,
+        },
+    ) catch buf[0..0];
+}
+
+/// Formats the tile-cache and build timing summary line for the F1 debug overlay.
+pub fn tiles_text(stats: *const DebugStats, buf: []u8) []const u8 {
+    const suffix: []const u8 = if (stats.cache_enabled) "" else "   [cache off]";
+    return std.fmt.bufPrint(
+        buf,
+        "tiles {d}/{d}   {d:.1} ms   build {d:.1} ms   items {d} (measured {d}, drawn {d}){s}",
+        .{
+            stats.tiles_dirty,
+            stats.tiles_total,
+            stats.frame_ms,
+            stats.build_ms,
+            stats.items,
+            stats.measured,
+            stats.drawn,
+            suffix,
+        },
+    ) catch buf[0..0];
+}
+
+/// Draws the F1 debug overlay with tile-cache stats and frame-reason breakdown.
+pub fn draw_debug(ctx: *Context, stats: *const DebugStats) Error!void {
+    var fbuf: [256]u8 = undefined;
+    var tbuf: [256]u8 = undefined;
+    const fline = frames_text(stats, &fbuf);
+    const tline = tiles_text(stats, &tbuf);
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .tag = "debug_overlay",
+        .align_x = .end,
+        .padding = .xs,
+    });
+    defer ymui.column_end(ctx);
+    _ = try ymui.label(ctx, @src(), fline, .{
+        .role = .small,
+        .color = .faint,
+        .wrap = .none,
+    });
+    _ = try ymui.label(ctx, @src(), tline, .{
+        .role = .small,
+        .color = .faint,
+        .wrap = .none,
+    });
+}
+
 test "frame layout: a narrow frame hides the right pane first, then the sidebar" {
     const sizes = Sizes.PIXELS;
     var panels: Panels = .{};
@@ -414,4 +640,118 @@ test "frame layout: the cell sizes keep the sidebar from 100 columns and the rig
     try std.testing.expectEqual(28, cards.sidebar);
     try std.testing.expectEqual(45, cards.right);
     try std.testing.expectEqual(72, cards.center);
+}
+// reference: src/gui/app_layout.odin:32 (card_outline and card_inset follow pane_border alpha)
+test "frame layout: card_outline and card_inset depend on pane_border alpha and scale" {
+    const gpa = std.testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    ctx.metrics = Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
+    ctx.options.theme.colors.set(.pane_border, .{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    try std.testing.expectEqual(@as(u16, 0), card_inset(ctx));
+    try std.testing.expect(!card_outline(ctx).enabled);
+
+    ctx.options.theme.colors.set(.pane_border, .{ .r = 80, .g = 80, .b = 80, .a = 255 });
+    try std.testing.expectEqual(@as(u16, 1), card_inset(ctx));
+    try std.testing.expect(card_outline(ctx).enabled);
+    try std.testing.expectEqual(@as(u16, 1), card_outline(ctx).width);
+
+    ctx.metrics = Metrics.pixels(.{ .width = 1400, .height = 900 }, 2);
+    try std.testing.expectEqual(@as(u16, 2), card_inset(ctx));
+}
+
+// reference: src/gui/app_layout.odin:255 (panel_toggle, panel_max_toggle, panel_maxed, panel_show)
+test "frame layout: panel_show, panel_maxed, panel_max_toggle and panel_toggle" {
+    const sizes = Sizes.PIXELS;
+    var panels: Panels = .{};
+    panels.hidden.set(.right, true);
+    panels.fit(sizes, 820);
+    try std.testing.expect(!panels.shown(.right));
+
+    // panel_max_toggle shows the hidden/narrow right pane first, then maximizes.
+    try std.testing.expect(panels.panel_max_toggle());
+    try std.testing.expect(panels.shown(.right));
+    try std.testing.expect(panels.panel_maxed(false));
+    // Settings open takes the center: panel_maxed is false while settings is open.
+    try std.testing.expect(!panels.panel_maxed(true));
+
+    // panel_toggle while maxed restores the usual layout first without hiding the sidebar.
+    _ = panels.panel_toggle(.left, false);
+    try std.testing.expect(!panels.maxed);
+    try std.testing.expect(panels.shown(.left));
+    try std.testing.expect(panels.shown(.right));
+}
+
+// reference: src/gui/app_layout.odin:333 (draw_bash_tag labels and priority)
+test "frame layout: bash_tag_info matches reference priority and labels" {
+    try std.testing.expect(bash_tag_info(.{ .active = false }) == null);
+    try std.testing.expectEqualStrings("bash", bash_tag_info(.{}).?.label);
+    try std.testing.expectEqualStrings(
+        "bash · not sent to the model",
+        bash_tag_info(.{ .quiet = true }).?.label,
+    );
+    try std.testing.expectEqualStrings(
+        "bash running · Esc stops it",
+        bash_tag_info(.{ .bash_wait = true, .busy = true }).?.label,
+    );
+    try std.testing.expectEqualStrings(
+        "Shell commands wait until the run has finished",
+        bash_tag_info(.{ .busy = true }).?.label,
+    );
+    try std.testing.expectEqualStrings(
+        "Shell commands are off: the agent does not enforce the security mode",
+        bash_tag_info(.{ .ext_ok = false }).?.label,
+    );
+}
+
+// reference: src/gui/app_layout.odin:1165 (draw_debug and frames_text formatting)
+test "frame layout: frames_text, tiles_text, dot and draw_debug" {
+    var stats: DebugStats = .{
+        .tiles_dirty = 3,
+        .tiles_total = 12,
+        .frame_ms = 4.2,
+        .build_ms = 1.5,
+        .items = 42,
+        .measured = 10,
+        .drawn = 8,
+        .cache_enabled = false,
+        .wakeups = 9,
+    };
+    stats.frames.set(.input, 1);
+    stats.frames.set(.ymir, 2);
+    stats.frames.set(.timer, 3);
+    stats.frames.set(.motion, 4);
+    stats.frames.set(.resize, 5);
+    stats.frames.set(.other, 6);
+
+    var fbuf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "frames: input 1  agent 2  timer 3  motion 4  resize 5  other 6   (wakeups 9)",
+        frames_text(&stats, &fbuf),
+    );
+    var tbuf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "tiles 3/12   4.2 ms   build 1.5 ms   items 42 (measured 10, drawn 8)   [cache off]",
+        tiles_text(&stats, &tbuf),
+    );
+
+    const gpa = std.testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    defer t.deinit();
+    var harness = struct {
+        stats: *const DebugStats,
+        pub fn run(self: *@This(), c: *Context) Error!void {
+            const dr = dot_rect(10, 10, 8);
+            std.debug.assert(dr.x == 6 and dr.y == 6 and dr.width == 8 and dr.height == 8);
+            try dot(c, @src(), 8, .accent);
+            try draw_bash_tag(c, .{ .quiet = true });
+            try draw_debug(c, self.stats);
+        }
+    }{ .stats = &stats };
+    _ = try t.settle(ctx, &harness);
+    try std.testing.expect(ctx.find_tag("dot") != null);
+    try std.testing.expect(ctx.find_tag("bash_tag") != null);
+    try std.testing.expect(ctx.find_tag("debug_overlay") != null);
 }
