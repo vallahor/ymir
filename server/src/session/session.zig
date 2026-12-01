@@ -18,6 +18,7 @@ const protocol = @import("../wire/protocol.zig");
 const frame = @import("../wire/frame.zig");
 const paths = @import("../platform/paths.zig");
 pub const lock = @import("lock.zig");
+const worker_info = @import("../workers/info.zig");
 
 pub const Db = sqlite.Db;
 
@@ -346,6 +347,10 @@ pub const SubscribeRead = struct {
     runner_ready: bool = false,
     /// The bytes of the request id, so that the reply stays within one message.
     reply_id_bytes: u32 = 0,
+    /// Optional project.db path for reading snapshot `workers`.
+    project_db_path: ?[:0]const u8 = null,
+    /// Optional planner.db path for enriching snapshot `workers` with `plan_summary`.
+    planner_db_path: ?[:0]const u8 = null,
     /// Set by another thread to stop the read early (the result is then `read`).
     cancelled: ?*const std.atomic.Value(bool) = null,
 
@@ -632,6 +637,23 @@ fn snapshot(
     }
     if (skills.len > 0) try w.print(",\"x-ymir/skills\":{s}", .{skills});
     if (queue.len > 0) try w.print(",\"queue\":{s}", .{queue});
+    if (request.project_db_path) |proj_db| {
+        if (!request.stopped()) {
+            const workers = worker_info.read_workers_db(
+                arena,
+                proj_db,
+                request.planner_db_path,
+                request.session,
+            ) catch &.{};
+            if (workers.len > 0) {
+                try w.writeAll(",\"workers\":");
+                codec.encode(w, workers) catch |err| switch (err) {
+                    error.WriteFailed => return error.WriteFailed,
+                    else => return .read,
+                };
+            }
+        }
+    }
     if (cursor > 0) try w.print(",\"history_cursor\":\"{d}\"", .{cursor});
     try w.writeByte('}');
     return .none;

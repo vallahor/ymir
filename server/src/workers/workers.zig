@@ -23,6 +23,7 @@ pub const wire = @import("wire.zig");
 pub const oracle = @import("oracle.zig");
 pub const resume_note = @import("resume_note.zig");
 pub const look = @import("look.zig");
+pub const info = @import("info.zig");
 
 test {
     _ = Bus;
@@ -53,4 +54,5 @@ test {
     _ = run;
     _ = Actor;
     _ = db;
+    _ = info;
 }

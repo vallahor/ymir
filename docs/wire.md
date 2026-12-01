@@ -114,7 +114,7 @@ later `initialize` replies.
 | `session/unsubscribe` | view | host | `session` | `{}` |
 | `session/update` | admin | runner | `session`, `title` | `{session, seq}` |
 | `session/stats` | view | runner | `session` | SessionStats |
-| `session/close` | drive | host | `session`, `force` | `{closed, ended?}` |
+| `session/close` | drive | host | `session`, `force` | `{closed, ended?, held?, held_outside?, lock?}` |
 | `session/fork` | admin | host | `session`, `before_item` or `through_turn`, `title`, `side`, `seed` | `{session}` |
 | `participants/list` | view | host | `session` | `{presence}` |
 | `turn/start` | drive | runner | `session`, `input`, `mode` | `{item, queued, seq}` |
@@ -185,10 +185,16 @@ later `initialize` replies.
 | `share/revoke` | admin | unsupported | `session`, `id` | `{}` |
 | `settings/schema` | view | runner | `session` | `{settings}` |
 | `fs/list` | view | unsupported | `session`, `path`, `glob`, `limit` | `{entries}` |
-| `fs/read` | view | unsupported | `session`, `path`, `range` | `{text or base64, size}` |
+| `fs/read` | view | runner | `session`, `path`, `range?`, `line_range?` | `{text or base64, size, first_line?, last_line?, total_lines?, truncated?}` |
 | `fs/write` | drive | unsupported | `session`, `path`, `base64` | `{}` |
 | `vcs/status` | view | unsupported | `session` | `{kind, branch, changes}` |
-| `vcs/diff` | view | runner | `session`, `path?`, `against?` | `{diff}` |
+| `vcs/diff` | view | runner | `session`, `path?`, `against?`, `worker?` | `{diff, files?, worktree?, base?, shared?, removed?}` |
+| `x-ymir/session/trash` | admin | host | `session`, `project` or `root`, `force` | `{trashed, trash_path, ended, held, held_outside, lock}` |
+| `x-ymir/session/untrash` | admin | host | `session`, `project` or `root` | `{restored}` |
+| `x-ymir/sessions/open` | drive | host | `op` (`get` or `set`), `sessions` | `{sessions}` |
+| `x-ymir/host/summary` | view | host | `project` or `root` | `{active_workers, cleanup_workers, dirty_worktrees, caches, reclaimable_bytes}` |
+| `x-ymir/workers/cleanup` | admin | host | `action` (`plan`, `keep`, `retry`, `discard`), `runs`, `project` or `root` | `{ended, failed, plan}` |
+| `x-ymir/worktree/create` | admin | host | `branch`, `project` or `root` | `{path, branch, created_branch}` |
 | `x-ymir/pty/open` | drive | unsupported | `session`, `cols`, `rows`, `command` | `{pty}` |
 | `x-ymir/pty/write` | drive | unsupported | `session`, `pty`, `base64` | `{}` |
 | `x-ymir/pty/resize` | drive | unsupported | `session`, `pty`, `cols`, `rows` | `{}` |
@@ -197,12 +203,22 @@ later `initialize` replies.
 | `x-ymir/continue_at` | drive | unsupported | `session`, `value` | `{value}` |
 | `x-ymir/usage` | view | unsupported | `session`, `value` | `{value}` |
 
-`vcs/diff` reads tracked Git changes in the session's working folder. Omit `path` for all
-files, or name a literal relative path. Omit `against` to compare with the index; pass
-`HEAD`, a commit ID or a ref name to compare with that revision. Untracked files and submodule
-contents are not included. The reply contains one UTF-8 unified patch, empty for no changes.
-The runner refuses untrusted trees, non-UTF-8 patches and output over 512 KiB. Recorded tool
-edits retain their event patches and `x-ymir/highlight` spans independently of this request.
+`vcs/diff` reads tracked Git changes in the session's working folder, or in a worker's
+worktree when `worker` names a worker run id (the reply adds `worktree`, `base`, `shared`
+when the worker shares the main folder, and `removed` when its worktree is gone). Omit
+`path` for all files, or name a literal relative path. Omit `against` to compare with the
+index (or with the worker's `base` when `worker` is set); pass `HEAD`, a commit ID or a ref
+name to compare with that revision. Untracked files and submodule contents are not included.
+The reply contains one UTF-8 unified patch (`diff`, empty for no changes) and `files`, each
+with `path`, optional `old_path`, `status` (`added`, `modified`, `deleted`, `renamed`),
+`is_test`, `added` and `deleted`. The runner refuses untrusted trees, non-UTF-8 patches and
+output over 512 KiB. Recorded tool edits retain their event patches and `x-ymir/highlight`
+spans independently of this request.
+
+`fs/read` reads a file inside the session's working folder after checking the session's read
+policy (`forbidden` when denied, before opening the file). `range` selects a byte slice;
+`line_range` (`{start, end, max_line_bytes?}`, 1-based inclusive) returns a bounded UTF-8
+excerpt with `first_line`, `last_line`, `total_lines` and `truncated`.
 
 The server sends three methods to clients:
 
@@ -249,7 +265,27 @@ Notes on the served methods:
   new turn starts at once with that input; without it, the next queued entry starts.
 - `session/close` ends the session's runner so that its writer lock goes. A busy runner (a turn runs or a request
   waits) gets `conflict` unless `force` is true. With `force`, open requests are resolved as `cancel`, waiting calls
-  fail, and the subscribers are unsubscribed. A session without a runner replies `{closed: true}`.
+  fail, and the subscribers are unsubscribed. A session without a runner replies `{closed: true}`. `session/close`,
+  `project/sessions` (`SessionSummary`) and `session/read` (`Session`) report lock probe state with `held`,
+  `held_outside` and `lock` (`free`, `held`, `held_outside`).
+- `workers/list`, `worker.updated` and snapshot `workers` return rich `WorkerInfo` records: `session`, `state`,
+  `plan`, `step`, `model`, `usage`, `name`, `task`, `agent`, `role`, `phase`, `reason`, `activity`, `needs_you`,
+  `paused`, `held_by`, `held_reason`, `diff_add`, `diff_del`, `diff_files`, `diff_ready`, `parent_id`, `of`, `depth`,
+  `started_ms`, `ended_ms`, `worktree`, `base`, `result`, `error` and `plan_summary`.
+- Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
+  `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
+  `x-ymir/reduction_kind` (`history_summary` or `tool_results`).
+- `x-ymir/session/trash` closes the session's runner (honouring `force`) and moves the session's files into the
+  project's trash folder (`{trashed, trash_path, ended, held, held_outside, lock}`); `x-ymir/session/untrash` moves
+  them back (`{restored}`).
+- `x-ymir/sessions/open` reads (`op: "get"`) or saves (`op: "set"`) the user's open session list in the state root
+  (`sessions[].{session, project, root, active}`).
+- `x-ymir/host/summary` reports active workers, workers awaiting cleanup, dirty worktrees (`run_id`, `path`,
+  `branch`, `why`, `needs_you`), cache summaries (`path`, `kind`, `bytes`) and `reclaimable_bytes`.
+- `x-ymir/workers/cleanup` previews (`action: "plan"`) or runs (`keep`, `retry`, `discard`) worktree cleanup for
+  selected `runs` (or all matching runs in the project).
+- `x-ymir/worktree/create` creates a sibling Git worktree for `branch` in a trusted project (`{path, branch,
+  created_branch}`).
 - `session/fork` writes the new session off the host loop (a copy of session.db). It replies `{session}`. A `title`
   that is not empty is applied as for `session/create`; without one the fork keeps its parent's title.
 - The `x-ymir/backlog/*` methods serve the project's backlog in planner.db: the user's questions and the work to
@@ -424,8 +460,10 @@ and is not stored: a client that misses it gets the state from the next snapshot
 
 `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress`,
-`x-ymir/grammars.installed`, the `x-ymir/net/*` methods and `x-ymir/net.updated` are not in the schema
-file. The schema includes `session/export`; the wire id identifies the current schema bytes.
+`x-ymir/grammars.installed`, the `x-ymir/net/*` methods, `x-ymir/net.updated`, `x-ymir/session/trash`,
+`x-ymir/session/untrash`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/workers/cleanup` and
+`x-ymir/worktree/create` are not in the schema file. The schema includes `session/export`; the wire id identifies
+the current schema bytes.
 
 For `session/export` with `target: "stream"`, concatenate `result.text` from replies with
 the request ID in arrival order. The final reply has `more: false`. Use `target: "file"`
@@ -532,6 +570,7 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/start` | `settings/write` key, scope `session` | the client's start settings `{env?, model?, thinking?, fallback?}`, write only and kept in memory (no file, no event). When the agent cannot run `model` (or, with no `model`, the model that it is set to run) and it can run `fallback`, the session runs `fallback` and gets a warning `notice` item. A session with no `model` setting keeps the model as its own (one `settings.updated`). The runner does not apply `env` and `thinking` yet. Another `x-ymir/` key gets `setting_scope` |
 | `x-ymir/bypass` | `command/exec` params, command item data | `!!cmd`: the line runs with no policy check and no sandbox; a local client only, else `forbidden` (see security.md) |
 | `x-ymir/error` | agent message item data | why an agent message failed |
+| `x-ymir/reduction_kind` | compaction item data | what reduced the context: `history_summary` or `tool_results` |
 | `x-ymir/nested` | script tool call item data | the writes and edits of the script: `{calls: [{id, name, status: "ok"\|"error", arguments: {path}, details?: {patch}}], complete, omitted}`. `patch` is a unified line diff; a long one ends with a `\ patch cut` line. The field holds whole records up to 64 KiB; `omitted` counts the others. The details of a write or edit tool call carry `patch_coarse: true` only when the patch is coarse (the diff search stopped at its budget and the patch removes and adds the changed middle whole); `x-ymir/nested` does not copy it |
 | `x-ymir/custom` | item kind | an item of an extension |
 | `x-ymir/highlight` | item data (`item.started`, `item.completed`, snapshot items), `item.updated` data | the code spans of the item's texts, from the server's tree-sitter grammars (see "Code spans") |

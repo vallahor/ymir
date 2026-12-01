@@ -2328,6 +2328,7 @@ fn expect_setting(
     return error.NoSetting;
 }
 
+// no reference test: git grep -n 'project/sessions' a0301b53d -- 'src/*test*.odin'
 test "host: project/sessions lists the rows of session/create and the runner's activity, newest first, in pages" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -2429,7 +2430,11 @@ test "host: project/sessions lists the rows of session/create and the runner's a
             .{session},
         );
         try testing.expect(std.mem.startsWith(u8, listed, prefix));
-        try testing.expect(std.mem.endsWith(u8, listed, "Z\",\"status\":\"idle\"}]}"));
+        try testing.expect(std.mem.endsWith(
+            u8,
+            listed,
+            "Z\",\"status\":\"idle\",\"held\":true,\"lock\":\"held\"}]}",
+        ));
     }
 
     // A turn starts: the list says running until it completes; a title event names it.
@@ -3515,6 +3520,7 @@ fn list_until(client: *LineIn, buffer: []u8, id: *u32, state: []const u8) ![]con
     return error.NotFound;
 }
 
+// no reference test: git grep -n 'workers/list' a0301b53d -- 'src/*test*.odin'
 test "host workers: list shows a running worker; pause, resume, cancel and discard change it, each with worker.updated" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -3628,12 +3634,28 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
 
     var id: u32 = 10;
     const running = try list_until(&client, &buffer, &id, "running");
-    var expected_buffer: [256]u8 = undefined;
-    const expected = try std.mem.print(&expected_buffer, "{{\"workers\":[{{\"session\":\"{s}\"," ++
-        "\"state\":\"running\",\"plan\":2,\"step\":3,\"usage\":{" ++
-        "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0}}}}]}" ++
-        "}", .{run_id});
-    try testing.expectEqualStrings(expected, try result_of(running));
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const listed = try codec.decode(
+            protocol.WorkersListResult,
+            arena_state.allocator(),
+            try result_of(running),
+            null,
+        );
+        try testing.expectEqual(@as(usize, 1), listed.workers.len);
+        const w = listed.workers[0];
+        try testing.expectEqualStrings(run_id, w.session);
+        try testing.expectEqualStrings("running", w.state);
+        try testing.expectEqual(@as(?i64, 2), w.plan);
+        try testing.expectEqual(@as(?i64, 3), w.step);
+        try testing.expectEqualStrings("do", w.task);
+        try testing.expectEqualStrings("worker", w.agent);
+        try testing.expectEqualStrings("running", w.phase);
+        try testing.expectEqualStrings("working", w.reason);
+        try testing.expectEqualStrings("sup:s_1", w.parent_id);
+        try testing.expect(w.started_ms > 0);
+    }
 
     // Pause: its process ends and it sleeps; resume: it runs again.
     try testing.expectEqualStrings("{}", try result_of(try request_and_update(
@@ -4581,6 +4603,299 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     try main.send(comptime oracle_end("2") ++ "\n");
     _ = try client.expect("x-ymir/oracle");
     try testing.expect(runner_closed(second_fd));
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
+
+// no reference test: git grep -n 'session/trash\|worktree/create' a0301b53d -- src
+test "host gui ops: lock probe, trash, open sessions, summary, cleanup and worktree" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yg_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const base_real = try paths.real_path(gpa, io, base);
+    defer gpa.free(base_real);
+    var state_tmp = testing.tmpDir(.{});
+    defer state_tmp.cleanup();
+    const root = try paths.join(arena, .native, &.{ base_real, "repo" });
+    const listen_dir = try paths.join(arena, .native, &.{ base_real, "listen" });
+    const state_root = try state_tmp.dir.realPathFileAlloc(io, ".", arena);
+    try std.Io.Dir.cwd().createDirPath(io, root);
+
+    // Initialize a real git repo in root so worktree/create can be tested end-to-end.
+    const run_git = struct {
+        fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, argv);
+            const r = try std.process.run(a, io, .{ .argv = full.items });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        }
+    }.call;
+    try run_git(arena, root, &.{ "init", "-q", "-b", "main" });
+    try run_git(arena, root, &.{ "config", "user.email", "t@example.com" });
+    try run_git(arena, root, &.{ "config", "user.name", "Test" });
+    const readme = try paths.join(arena, .native, &.{ root, "README.md" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = readme, .data = "hello\n" });
+    try run_git(arena, root, &.{ "add", "README.md" });
+    try run_git(arena, root, &.{ "commit", "-q", "-m", "init" });
+
+    // Create two session databases and a project.db with a completed worker candidate.
+    const s1_db = try session_module.db_path(arena, root, "s_1");
+    {
+        var w1 = try session_module.Writer.open(gpa, io, s1_db, "s_1", 1);
+        w1.close();
+    }
+    const s2_db = try session_module.db_path(arena, root, "s_2");
+    {
+        var w2 = try session_module.Writer.open(gpa, io, s2_db, "s_2", 2);
+        w2.close();
+    }
+    const store = @import("../store/store.zig");
+    const run_module = @import("../workers/run.zig");
+    const workers_db = @import("../workers/db.zig");
+    const wt_clean_dir = try paths.join(arena, .native, &.{ root, ".ymir", "local", "worktrees", "yw_clean1" });
+    try std.Io.Dir.cwd().createDirPath(io, wt_clean_dir);
+    {
+        const project_db_path = try paths.project_file(arena, .native, root, .project_db);
+        if (std.fs.path.dirname(project_db_path)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+        const pdb_z = try arena.dupeSentinel(u8, project_db_path, 0);
+        var refusal: store.Refusal = undefined;
+        var pdb = try store.open(.project, pdb_z, .read_write, &refusal);
+        defer pdb.close();
+        const r_clean: run_module.Run = .{
+            .id = "yw_clean1",
+            .name = "worker-clean",
+            .task = "finish task",
+            .worktree = true,
+            .wt_path = wt_clean_dir,
+            .wt_branch = "ymir/yw_clean1",
+            .state = .done,
+            .cleanup = .waiting,
+            .cleanup_why = run_module.CleanupWhy.NEEDS_YOU ++ "uncommitted changes",
+            .created_ms = 1000,
+            .ended_ms = 2000,
+        };
+        try workers_db.run_put(pdb, gpa, &r_clean, "s_1", null);
+    }
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .state_root = state_root,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [1024]u8 = undefined;
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // 1. session/subscribe snapshot includes rich workers from project.db.
+    const sub_reply = try send_request(
+        &client,
+        &buffer,
+        2,
+        "session/subscribe",
+        "{\"session\":\"s_1\",\"snapshot\":\"full\"}",
+    );
+    try testing.expect(std.mem.find(u8, sub_reply, "\"workers\":[") != null);
+    try testing.expect(std.mem.find(u8, sub_reply, "\"session\":\"yw_clean1\"") != null);
+    try testing.expect(std.mem.find(u8, sub_reply, "\"name\":\"worker-clean\"") != null);
+
+    // 2. External flock on s_2 shows held_outside in session/close and x-ymir/session/trash.
+    {
+        var ext_lock = try session_module.lock.WriterLock.acquire(gpa, io, s2_db);
+        defer ext_lock.release();
+
+        const closed_held = try result_of(try send_request(
+            &client,
+            &buffer,
+            3,
+            "session/close",
+            "{\"session\":\"s_2\"}",
+        ));
+        const close_res = try codec.decode(protocol.SessionCloseResult, arena, closed_held, null);
+        try testing.expect(close_res.held_outside);
+        try testing.expectEqual(protocol.SessionLockState.held_outside, close_res.lock.?);
+
+        const trash_held = try result_of(try send_request(
+            &client,
+            &buffer,
+            4,
+            "x-ymir/session/trash",
+            "{\"session\":\"s_2\"}",
+        ));
+        const trash_res = try codec.decode(protocol.XSessionTrashResult, arena, trash_held, null);
+        try testing.expect(!trash_res.trashed);
+        try testing.expect(trash_res.held_outside);
+        try testing.expectEqual(protocol.SessionLockState.held_outside, trash_res.lock.?);
+    }
+
+    // 3. Once unlocked, x-ymir/session/trash moves s_2 to trash and untrash restores it.
+    {
+        const trashed = try result_of(try send_request(
+            &client,
+            &buffer,
+            5,
+            "x-ymir/session/trash",
+            "{\"session\":\"s_2\"}",
+        ));
+        const trash_res = try codec.decode(protocol.XSessionTrashResult, arena, trashed, null);
+        try testing.expect(trash_res.trashed);
+        try testing.expect(trash_res.trash_path.len > 0);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, s2_db, .{}));
+
+        const untrashed = try result_of(try send_request(
+            &client,
+            &buffer,
+            6,
+            "x-ymir/session/untrash",
+            "{\"session\":\"s_2\"}",
+        ));
+        const untrash_res = try codec.decode(
+            protocol.XSessionUntrashResult,
+            arena,
+            untrashed,
+            null,
+        );
+        try testing.expect(untrash_res.restored);
+        try std.Io.Dir.cwd().access(io, s2_db, .{});
+    }
+
+    // 4. x-ymir/sessions/open persists and restores open tabs.
+    {
+        const set_res = try result_of(try send_request(
+            &client,
+            &buffer,
+            7,
+            "x-ymir/sessions/open",
+            try arena.print(
+                "{{\"op\":\"set\",\"sessions\":[{{\"session\":\"s_1\",\"project\":\"{s}\",\"active\":true}}]}}",
+                .{resolved.id},
+            ),
+        ));
+        const got_set = try codec.decode(protocol.XOpenSessionsResult, arena, set_res, null);
+        try testing.expectEqual(@as(usize, 1), got_set.sessions.len);
+
+        const get_res = try result_of(try send_request(
+            &client,
+            &buffer,
+            8,
+            "x-ymir/sessions/open",
+            "{\"op\":\"get\"}",
+        ));
+        const got_get = try codec.decode(protocol.XOpenSessionsResult, arena, get_res, null);
+        try testing.expectEqual(@as(usize, 1), got_get.sessions.len);
+        try testing.expectEqualStrings("s_1", got_get.sessions[0].session);
+        try testing.expect(got_get.sessions[0].active);
+    }
+
+    // 5. x-ymir/host/summary & x-ymir/workers/cleanup report and resolve cleanup candidates.
+    {
+        const sum_raw = try result_of(try send_request(
+            &client,
+            &buffer,
+            9,
+            "x-ymir/host/summary",
+            try arena.print("{{\"project\":\"{s}\"}}", .{resolved.id}),
+        ));
+        const sum = try codec.decode(protocol.XHostSummaryResult, arena, sum_raw, null);
+        try testing.expectEqual(@as(usize, 0), sum.active_workers.len);
+        try testing.expectEqual(@as(usize, 1), sum.cleanup_workers.len);
+        try testing.expectEqualStrings("yw_clean1", sum.cleanup_workers[0].session);
+
+        const plan_raw = try result_of(try send_request(
+            &client,
+            &buffer,
+            10,
+            "x-ymir/workers/cleanup",
+            "{\"action\":\"plan\",\"runs\":[\"yw_clean1\"]}",
+        ));
+        const plan = try codec.decode(protocol.XWorkerCleanupResult, arena, plan_raw, null);
+        try testing.expectEqual(@as(usize, 1), plan.plan.len);
+        try testing.expectEqualStrings("yw_clean1", plan.plan[0].run_id);
+
+        const keep_raw = try result_of(try send_request(
+            &client,
+            &buffer,
+            11,
+            "x-ymir/workers/cleanup",
+            "{\"action\":\"keep\",\"runs\":[\"yw_clean1\"]}",
+        ));
+        const kept = try codec.decode(protocol.XWorkerCleanupResult, arena, keep_raw, null);
+        try testing.expectEqual(@as(usize, 1), kept.ended.len);
+    }
+
+    // 6. x-ymir/worktree/create refuses untrusted repos, and succeeds once trusted.
+    {
+        const denied = try send_request(
+            &client,
+            &buffer,
+            12,
+            "x-ymir/worktree/create",
+            try arena.print("{{\"project\":\"{s}\",\"branch\":\"feat/gui\"}}", .{resolved.id}),
+        );
+        try testing.expect(std.mem.find(u8, denied, "\"kind\":\"forbidden\"") != null);
+
+        const trust_module = @import("../settings/trust.zig");
+        const trust_store = try paths.join(arena, .native, &.{ state_root, trust_module.STORE_FILE });
+        _ = try trust_module.trust(arena, io, trust_store, root, 1_000_000_000);
+
+        const created_raw = try result_of(try send_request(
+            &client,
+            &buffer,
+            13,
+            "x-ymir/worktree/create",
+            try arena.print("{{\"project\":\"{s}\",\"branch\":\"feat/gui\"}}", .{resolved.id}),
+        ));
+        const created = try codec.decode(protocol.XWorktreeCreateResult, arena, created_raw, null);
+        try testing.expectEqualStrings("feat/gui", created.branch);
+        try testing.expect(created.created_branch);
+        try testing.expect(std.mem.endsWith(u8, created.path, "repo-feat-gui"));
+        try std.Io.Dir.cwd().access(io, created.path, .{});
+    }
 
     host.request_stop();
     thread.join();

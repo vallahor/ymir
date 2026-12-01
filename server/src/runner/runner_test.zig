@@ -8523,3 +8523,323 @@ test "runner: x-ymir/net/control pauses, steps, resumes and stops with durable e
     try testing.expect(try st.step());
     try testing.expectEqual(@as(i64, 4), st.column_int(0));
 }
+
+// reference: src/agent_lines/ymir_tools_test.odin:22
+test "runner: tool_call events carry started_ms, ended_ms, duration_ms and tool_verb" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{
+            .call_id = "c1",
+            .name = "msg",
+            .args = "{\"to\":\"sup:/x/a\",\"action\":\"call\",\"text\":\"scope?\"}",
+        } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "ok" } },
+        .{ .tool_start = .{
+            .call_id = "c2",
+            .name = "wait",
+            .args = "{\"seconds\":600,\"arg\":\"56\",\"for\":\"reply\"}",
+        } },
+        .{ .tool_end = .{ .call_id = "c2", .output = "done" } },
+        .{ .tool_start = .{
+            .call_id = "c3",
+            .name = "worker",
+            .args = "{\"action\":\"start\",\"name\":\"lexer\",\"task\":\"Write lexer\"}",
+        } },
+        .{ .tool_end = .{ .call_id = "c3", .output = "started" } },
+        .{ .tool_start = .{
+            .call_id = "c4",
+            .name = "lsp",
+            .args = "{\"action\":\"references\",\"symbol\":\"helper\",\"path\":\"a.zig\"}",
+        } },
+        .{ .tool_end = .{ .call_id = "c4", .output = "a.zig:4" } },
+    };
+    var agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var runner = try open_script_agent(fixture, &agent);
+    defer runner.close();
+
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+        "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const wire = fixture.out.written();
+    try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Asked\""));
+    try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Waited for\""));
+    try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Started worker\""));
+    try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"References of\""));
+    try testing.expectEqual(@as(usize, 8), count(wire, "\"started_ms\":1767323100000"));
+    try testing.expectEqual(
+        @as(usize, 4),
+        count(wire, "\"ended_ms\":1767323100000,\"duration_ms\":0"),
+    );
+}
+
+// reference: src/agent/extra_test.odin:80
+test "runner: compaction carries tokens_before, tokens_after and reduction_kind" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const reduced: agent_seam.Compaction = .{
+        .summary = "trimmed tool results",
+        .tokens_before = 1200,
+        .tokens_after = 50,
+        .reduction_kind = .tool_results,
+    };
+    var script_agent: ScriptCallsAgent = .{
+        .fake = &fixture.fake,
+        .compact_result = .{ .changed = reduced },
+    };
+    var runner = try open_script_agent(fixture, &script_agent);
+    defer runner.close();
+    const output = try send(fixture, &runner, COMPACT_REQUEST);
+    defer testing.allocator.free(output);
+    try testing.expectEqual(@as(usize, 1), count(output, "\"tokens_before\":1200"));
+    try testing.expectEqual(@as(usize, 1), count(output, "\"tokens_after\":50"));
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(output, "\"x-ymir/reduction_kind\":\"tool_results\""),
+    );
+}
+
+// no reference test: git grep -n 'line_range\|fs/read' a0301b53d -- 'src/*test*.odin' 'src/**/*test*.odin' (bounded fs/read line_range is a Zig wire extension)
+test "runner: fs/read enforces read policy and serves bounded line_range excerpts" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "notes.txt",
+        .data = "one\ntwo\nthree_long_line\nfour\nfive\nsix\n",
+    });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "secret.txt", .data = "top-secret\n" });
+
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const rules = try arena.print(
+        "{{\"rules\":[{{\"deny\":\"file.read {s}/secret.txt\"}}]}}",
+        .{fixture.root},
+    );
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{rules},
+        .{ .project = fixture.root, .workspace = fixture.root },
+    );
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
+    defer gate.deinit();
+    gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
+    var options = fixture.options(fixture.root, null);
+    options.policy = gate.policy_sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    // Denied path is rejected by policy before opening.
+    const denied = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fs/read\"," ++
+            "\"params\":{\"session\":\"s_1\",\"path\":\"secret.txt\",\"line_range\":{\"start\":1,\"end\":2}}}",
+    );
+    defer testing.allocator.free(denied);
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"kind\":\"forbidden\""));
+    try testing.expectEqual(@as(usize, 0), count(denied, "top-secret"));
+
+    // Bounded line_range reads lines 2..4 with metadata.
+    const excerpt = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"fs/read\"," ++
+            "\"params\":{\"session\":\"s_1\",\"path\":\"notes.txt\",\"line_range\":{\"start\":2,\"end\":4}}}",
+    );
+    defer testing.allocator.free(excerpt);
+    const Reply = struct { result: protocol.FsReadResult };
+    const parsed = try codec.decode(Reply, arena, excerpt, null);
+    try testing.expectEqualStrings("two\nthree_long_line\nfour", parsed.result.text.?);
+    try testing.expectEqual(@as(?i64, 2), parsed.result.first_line);
+    try testing.expectEqual(@as(?i64, 4), parsed.result.last_line);
+    try testing.expectEqual(@as(?i64, 6), parsed.result.total_lines);
+    try testing.expect(!parsed.result.truncated);
+
+    // max_line_bytes clips long lines and sets truncated.
+    const clipped = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"fs/read\"," ++
+            "\"params\":{\"session\":\"s_1\",\"path\":\"notes.txt\"," ++
+            "\"line_range\":{\"start\":3,\"end\":3,\"max_line_bytes\":5}}}",
+    );
+    defer testing.allocator.free(clipped);
+    const clipped_parsed = try codec.decode(Reply, arena, clipped, null);
+    try testing.expectEqualStrings("three", clipped_parsed.result.text.?);
+    try testing.expect(clipped_parsed.result.truncated);
+
+    // Invalid ranges and mutually exclusive range + line_range return invalid_params.
+    const bad1 = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"fs/read\"," ++
+            "\"params\":{\"session\":\"s_1\",\"path\":\"notes.txt\",\"line_range\":{\"start\":0,\"end\":2}}}",
+    );
+    defer testing.allocator.free(bad1);
+    try testing.expectEqual(@as(usize, 1), count(bad1, "\"kind\":\"invalid_params\""));
+
+    const bad2 = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"fs/read\"," ++
+            "\"params\":{\"session\":\"s_1\",\"path\":\"notes.txt\",\"range\":{\"offset\":0,\"limit\":4}," ++
+            "\"line_range\":{\"start\":1,\"end\":2}}}",
+    );
+    defer testing.allocator.free(bad2);
+    try testing.expectEqual(@as(usize, 1), count(bad2, "\"kind\":\"invalid_params\""));
+}
+
+// no reference test: git grep -n 'vcs/diff' a0301b53d -- 'src/*test*.odin' 'src/**/*test*.odin' (vcs/diff metadata and worker selector are Zig wire extensions)
+test "runner: vcs/diff includes file status, is_test and optional worker worktree" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    const run_git = struct {
+        fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, argv);
+            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        }
+    }.call;
+
+    try run_git(arena, fixture.root, &.{ "init", "-q", "-b", "main" });
+    try run_git(arena, fixture.root, &.{ "config", "user.email", "t@example.com" });
+    try run_git(arena, fixture.root, &.{ "config", "user.name", "Test" });
+    try fixture.tmp.dir.createDirPath(testing.io, "src");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/app.zig", .data = "pub const x = 1;\n" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/old.zig", .data = "pub const y = 2;\n" });
+    try run_git(arena, fixture.root, &.{ "add", "." });
+    try run_git(arena, fixture.root, &.{ "commit", "-q", "-m", "init" });
+
+    // Create a worker worktree under .ymir/local/worktrees/yw_diff1 with a distinct edit.
+    const wt_dir = try std.fs.path.join(arena, &.{ fixture.root, ".ymir", "local", "worktrees", "yw_diff1" });
+    try fixture.tmp.dir.createDirPath(testing.io, ".ymir/local/worktrees");
+    try run_git(arena, fixture.root, &.{ "worktree", "add", "-q", "-b", "w1", wt_dir });
+    const wt_file = try std.fs.path.join(arena, &.{ wt_dir, "src", "app.zig" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = wt_file, .data = "pub const x = 99;\n" });
+
+    // Edit main checkout: modify src/app.zig, delete src/old.zig, add staged src/app_test.zig.
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/app.zig", .data = "pub const x = 2;\n" });
+    try fixture.tmp.dir.deleteFile(testing.io, "src/old.zig");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/app_test.zig", .data = "test {}\n" });
+    try run_git(arena, fixture.root, &.{ "add", "src/app_test.zig" });
+
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+
+    // Insert worker rows (own worktree, shared cwd, and removed worktree) in project.db.
+    const run_module = @import("../workers/run.zig");
+    const workers_db = @import("../workers/db.zig");
+    const r_own: run_module.Run = .{
+        .id = "yw_diff1",
+        .name = "w1",
+        .task = "edit",
+        .worktree = true,
+        .wt_path = wt_dir,
+        .wt_base = "HEAD",
+        .state = .running,
+        .created_ms = T0,
+    };
+    try workers_db.run_put(runner.project_db, testing.allocator, &r_own, "s_1", null);
+    const r_shared: run_module.Run = .{
+        .id = "yw_shared",
+        .name = "shared",
+        .task = "edit",
+        .state = .running,
+        .created_ms = T0,
+    };
+    try workers_db.run_put(runner.project_db, testing.allocator, &r_shared, "s_1", null);
+    const gone_wt = try std.fs.path.join(arena, &.{ fixture.root, ".ymir", "local", "worktrees", "yw_gone" });
+    const r_gone: run_module.Run = .{
+        .id = "yw_gone",
+        .name = "gone",
+        .task = "edit",
+        .worktree = true,
+        .wt_path = gone_wt,
+        .wt_base = "HEAD",
+        .state = .done,
+        .created_ms = T0,
+    };
+    try workers_db.run_put(runner.project_db, testing.allocator, &r_gone, "s_1", null);
+
+    const Reply = struct { result: protocol.VcsDiffResult };
+    const main_raw = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vcs/diff\",\"params\":{\"session\":\"s_1\",\"against\":\"HEAD\"}}",
+    );
+    defer testing.allocator.free(main_raw);
+    const main_res = (try codec.decode(Reply, arena, main_raw, null)).result;
+    try testing.expectEqual(@as(usize, 3), main_res.files.len);
+    var saw_mod = false;
+    var saw_del = false;
+    var saw_add_test = false;
+    for (main_res.files) |f| {
+        if (std.mem.eql(u8, f.path, "src/app.zig")) {
+            try testing.expectEqual(protocol.VcsFileStatus.modified, f.status);
+            try testing.expect(!f.is_test);
+            saw_mod = true;
+        } else if (std.mem.eql(u8, f.path, "src/old.zig")) {
+            try testing.expectEqual(protocol.VcsFileStatus.deleted, f.status);
+            saw_del = true;
+        } else if (std.mem.eql(u8, f.path, "src/app_test.zig")) {
+            try testing.expectEqual(protocol.VcsFileStatus.added, f.status);
+            try testing.expect(f.is_test);
+            saw_add_test = true;
+        }
+    }
+    try testing.expect(saw_mod and saw_del and saw_add_test);
+
+    // Worker with own worktree diffs that worktree.
+    const w_raw = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_diff1\"}}",
+    );
+    defer testing.allocator.free(w_raw);
+    const w_res = (try codec.decode(Reply, arena, w_raw, null)).result;
+    try testing.expect(!w_res.shared);
+    try testing.expect(!w_res.removed);
+    try testing.expectEqualStrings(wt_dir, w_res.worktree.?);
+    try testing.expect(std.mem.find(u8, w_res.diff, "pub const x = 99;") != null);
+
+    // Worker without worktree reports shared=true.
+    const s_raw = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_shared\"}}",
+    );
+    defer testing.allocator.free(s_raw);
+    const s_res = (try codec.decode(Reply, arena, s_raw, null)).result;
+    try testing.expect(s_res.shared);
+
+    // Worker whose worktree was removed reports removed=true.
+    const g_raw = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_gone\"}}",
+    );
+    defer testing.allocator.free(g_raw);
+    const g_res = (try codec.decode(Reply, arena, g_raw, null)).result;
+    try testing.expect(g_res.removed);
+}

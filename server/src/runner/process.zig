@@ -8367,7 +8367,7 @@ fn read_worker_output(file: std.Io.File, needle: []const u8) ![]const u8 {
     const deadline: std.Io.Timeout = .{
         .deadline = .fromNow(io, .{ .raw = .fromSeconds(15), .clock = .awake }),
     };
-    var bytes: [16 * 1024]u8 = undefined;
+    var bytes: [32 * 1024]u8 = undefined;
     var used: usize = 0;
     errdefer std.debug.print("worker did not send {s}:\n{s}\n", .{ needle, bytes[0..used] });
     for (0..bytes.len) |_| {

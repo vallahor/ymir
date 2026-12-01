@@ -28,6 +28,12 @@ pub const GitFacts = struct {
     behind: ?u32 = null,
     /// Files that `git status --porcelain` lists (untracked ones too). Null: unknown.
     dirty: ?u32 = null,
+    /// Lines added across changed files against base (or working tree on base). Null: unknown.
+    diff_add: ?u32 = null,
+    /// Lines deleted across changed files against base (or working tree on base). Null: unknown.
+    diff_del: ?u32 = null,
+    /// Changed files counted by `git diff --numstat`. Null: unknown.
+    diff_files: ?u32 = null,
 
     /// No commit since the base and no uncommitted file: a pass needs no checks.
     pub fn no_changes(facts: *const GitFacts) bool {
@@ -51,6 +57,7 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
     const head = own_lines.next() orelse return null;
     var facts: GitFacts = .{ .head = head, .branch = name_of(own_lines.next()) };
     const git_dir = try arena.print("--git-dir={s}", .{common});
+    var diff_base: []const u8 = "";
     const main_args = [_][]const u8{ git_dir, "rev-parse", "HEAD", "--abbrev-ref", "HEAD" };
     if (try risk_review.git(arena, io, cwd, &main_args)) |main| {
         var main_lines = std.mem.tokenizeAny(u8, main, "\r\n");
@@ -58,6 +65,7 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
         facts.base = name_of(main_lines.next());
         const on_base = facts.branch.len != 0 and std.mem.eql(u8, facts.branch, facts.base);
         if (base_head.len != 0 and !on_base) {
+            diff_base = base_head;
             const range = try arena.print("{s}...HEAD", .{base_head});
             const count_args = [_][]const u8{ "rev-list", "--left-right", "--count", range };
             if (try risk_review.git(arena, io, cwd, &count_args)) |counts| {
@@ -77,6 +85,28 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
         var dirty: u32 = 0;
         while (lines.next()) |_| dirty += 1;
         facts.dirty = dirty;
+    }
+    const numstat = if (diff_base.len > 0)
+        try risk_review.git(arena, io, cwd, &.{ "diff", "--numstat", diff_base })
+    else
+        try risk_review.git(arena, io, cwd, &.{ "diff", "--numstat" });
+    if (numstat) |stats| {
+        var add: u32 = 0;
+        var del: u32 = 0;
+        var files: u32 = 0;
+        var lines = std.mem.tokenizeAny(u8, stats, "\r\n");
+        while (lines.next()) |line| {
+            var fields = std.mem.splitScalar(u8, line, '\t');
+            const a = fields.next() orelse continue;
+            const d = fields.next() orelse continue;
+            _ = fields.next() orelse continue;
+            files +|= 1;
+            if (!std.mem.eql(u8, a, "-")) add +|= std.fmt.parseInt(u32, a, 10) catch 0;
+            if (!std.mem.eql(u8, d, "-")) del +|= std.fmt.parseInt(u32, d, 10) catch 0;
+        }
+        facts.diff_add = add;
+        facts.diff_del = del;
+        facts.diff_files = files;
     }
     return facts;
 }

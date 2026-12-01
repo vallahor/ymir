@@ -50,6 +50,8 @@ const Host = @import("../plugin/host.zig");
 const limit_module = @import("../workers/limit.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_db = @import("../workers/db.zig");
+const run_module = @import("../workers/run.zig");
+const diff_meta = @import("../git/diff_meta.zig");
 const NoteSources = @import("note_sources.zig");
 const Continuation = @import("continuation.zig");
 const oracle_module = @import("../workers/oracle.zig");
@@ -370,6 +372,8 @@ const HISTORY_LIMIT_MAX = 100;
 const FIND_LIMIT_DEFAULT = 50;
 const FIND_LIMIT_MAX = 500;
 const FS_READ_BYTES_MAX = 64 * 1024;
+const FS_READ_LINES_MAX = 200;
+const FS_READ_LINE_SCAN_MAX = 1024 * 1024;
 const FIND_RETRY_AFTER_MS: i64 = 500;
 /// `/ymir-skill {"name","path"}` (the client's skills menu): the skill's text goes to the agent
 /// as a hidden text of its next request; no turn and no user item. The reply has item "".
@@ -656,6 +660,8 @@ const OpenTool = struct {
     parent: []u8 = &.{},
     /// The model asked for the call and it has not started.
     pending: bool = false,
+    /// Wall-clock milliseconds when the tool call started (0: unknown).
+    started_ms: i64 = 0,
 
     fn free(tool: *OpenTool, gpa: std.mem.Allocator) void {
         gpa.free(tool.item);
@@ -1753,7 +1759,7 @@ fn publish_compaction(runner: *Runner, compaction: agent_module.Compaction) !voi
     item.data.summary = compaction.summary;
     item.data.tokens_before = compaction.tokens_before;
     item.data.tokens_after = compaction.tokens_after;
-    item.data.@"x-ymir/reduction_kind" = "history_summary";
+    item.data.@"x-ymir/reduction_kind" = compaction.reduction_kind.wire();
     _ = try runner.publish(.@"item.completed", turn, id, null, item, item);
 }
 
@@ -1932,6 +1938,70 @@ const ToolOutput = struct {
     details: []const u8 = "",
 };
 
+const VerbTool = enum {
+    ymir_msg,
+    msg,
+    ymir_wait,
+    wait,
+    ymir_worker,
+    worker,
+    ymir_claim,
+    claim,
+    ymir_link,
+    read_link,
+    checkpoint,
+    rewind,
+    check,
+    lsp,
+};
+
+const MsgAction = enum { call, reply, read, sent };
+const WorkerVerbAction = enum { start, status, list, wait, steer, cancel, @"resume", cleanup };
+const ClaimAction = enum { release };
+const LspVerbAction = enum { definition, references, hover, symbols };
+
+/// The display verb for Ymir's own tools based on the tool name and its `action` argument.
+/// Empty for tools whose verb comes from their name alone.
+pub fn tool_verb_of(arena: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) []const u8 {
+    const kind = std.meta.stringToEnum(VerbTool, tool_name) orelse return "";
+    const ActionArg = struct { action: []const u8 = "" };
+    const action_text: []const u8 = if (args_json.len > 0)
+        (codec.decode(ActionArg, arena, args_json, null) catch ActionArg{}).action
+    else
+        "";
+    return switch (kind) {
+        .ymir_msg, .msg => if (std.meta.stringToEnum(MsgAction, action_text)) |action| switch (action) {
+            .call => "Asked",
+            .reply => "Replied",
+            .read => "Read messages",
+            .sent => "Checked sent messages",
+        } else "Sent to",
+        .ymir_wait, .wait => "Waited for",
+        .ymir_worker, .worker => if (std.meta.stringToEnum(WorkerVerbAction, action_text)) |action| switch (action) {
+            .start => "Started worker",
+            .status, .list => "Checked workers",
+            .wait => "Waited for worker",
+            .steer => "Steered",
+            .cancel => "Cancelled worker",
+            .@"resume" => "Resumed worker",
+            .cleanup => "Approved cleanup of",
+        } else "Worker",
+        .ymir_claim, .claim => if (std.meta.stringToEnum(ClaimAction, action_text)) |action| switch (action) {
+            .release => "Released",
+        } else "Claimed",
+        .ymir_link, .read_link => "Read link",
+        .checkpoint => "Checkpoint",
+        .rewind => "Rewound",
+        .check => "Checked",
+        .lsp => if (std.meta.stringToEnum(LspVerbAction, action_text)) |action| switch (action) {
+            .definition => "Definition of",
+            .references => "References of",
+            .hover => "Looked up",
+            .symbols => "Symbols",
+        } else "Looked up",
+    };
+}
+
 fn publish_tool_item(
     runner: *Runner,
     comptime event_type: protocol.EventType,
@@ -1942,11 +2012,12 @@ fn publish_tool_item(
     var time_buffer: [24]u8 = undefined;
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
     // The result goes out with sorted keys, whatever order the tool wrote its details in.
     const result = if (out.details.len == 0)
         ""
     else
-        try codec.sorted_json(arena_state.allocator(), out.details);
+        try codec.sorted_json(arena, out.details);
     const tool_item: highlight.ToolItem = .{
         .tool = tool.name,
         .args = tool.args,
@@ -1954,16 +2025,22 @@ fn publish_tool_item(
         .details = out.details,
     };
     const highlights: []const protocol.Highlight = if (runner.highlighter) |highlighter|
-        try highlight.tool_highlights(highlighter, arena_state.allocator(), tool_item)
+        try highlight.tool_highlights(highlighter, arena, tool_item)
     else
         &.{};
+    const now_ms = runner.clock.wall_ms();
+    const ended_ms: i64 = if (event_type == .@"item.completed") now_ms else 0;
+    const duration_ms: ?i64 = if (event_type == .@"item.completed" and tool.started_ms > 0)
+        @max(0, ended_ms - tool.started_ms)
+    else
+        null;
     const Item = protocol.ItemOf(protocol.ToolCallData);
     const item: Item = .{
         .id = tool.item,
         .turn = runner.turn.items,
         .kind = .tool_call,
         .status = status,
-        .at = runner.now_text(&time_buffer),
+        .at = session.rfc3339_ms(&time_buffer, now_ms),
         .data = .{
             .tool = tool.name,
             .args = .{ .json = if (tool.args.len > 0) tool.args else "{}" },
@@ -1971,6 +2048,10 @@ fn publish_tool_item(
             .result = .{ .json = result },
             .@"error" = out.error_text,
             .parent = if (tool.parent.len > 0) tool.parent else null,
+            .started_ms = tool.started_ms,
+            .ended_ms = ended_ms,
+            .duration_ms = duration_ms,
+            .tool_verb = tool_verb_of(arena, tool.name, tool.args),
             .@"x-ymir/pending" = event_type == .@"item.started" and tool.pending,
             .@"x-ymir/call_id" = tool.call_id,
             .@"x-ymir/highlight" = highlights,
@@ -1982,11 +2063,13 @@ fn publish_tool_item(
 
 fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
     if (start.opens_message) try runner.open_agent_message();
+    const started_ms = runner.clock.wall_ms();
     if (!start.pending) {
         for (runner.open_tools.items) |*open_tool| {
             if (!open_tool.pending or !std.mem.eql(u8, open_tool.call_id, start.call_id)) continue;
             // The call the model asked for runs now: its item starts.
             open_tool.pending = false;
+            open_tool.started_ms = started_ms;
             return runner.publish_tool_item(.@"item.started", open_tool, .running, .{});
         }
     }
@@ -2000,6 +2083,7 @@ fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
     tool.name = try gpa.dupe(u8, start.name);
     tool.args = try gpa.dupe(u8, start.args);
     tool.pending = start.pending;
+    tool.started_ms = if (start.pending) 0 else started_ms;
     if (start.parent.len > 0) {
         if (runner.open_tool_item(start.parent)) |parent| tool.parent = try gpa.dupe(u8, parent);
     }
@@ -3955,6 +4039,9 @@ fn session_info(runner: *Runner, buffer: *[24]u8) protocol.Session {
         .status = if (runner.busy()) .running else .idle,
         .settings_rev = runner.settings_rev,
         .last_seq = runner.writer.last_seq,
+        .held = true,
+        .held_outside = false,
+        .lock = .held,
     };
 }
 
@@ -4988,20 +5075,46 @@ fn export_file(
 
 const FsReadError = codec.EncodeError || std.mem.Allocator.Error || std.Io.Cancelable;
 
-/// `fs/read`: bounded data from a regular file in the same root used by Files search.
+/// `fs/read`: bounded data or a line excerpt from a regular file allowed by the read policy.
 fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) FsReadError!void {
     const params = try runner.params_of(protocol.FsReadParams, arena, message) orelse return;
     const id = message.id;
     const range = params.range;
+    const line_range = params.line_range;
+    if (range != null and line_range != null) {
+        return runner.reply_path(id, "line_range", "cannot combine range and line_range");
+    }
     if (range) |window| {
         if (window.offset < 0) return runner.reply_path(id, "range.offset", "negative offset");
         if (window.length < 0 or window.length > FS_READ_BYTES_MAX) {
             return runner.reply_path(id, "range.length", "expected 0 to 65536 bytes");
         }
     }
+    if (line_range) |lines| {
+        if (lines.start < 1) return runner.reply_path(id, "line_range.start", "expected >= 1");
+        if (lines.end < lines.start) {
+            return runner.reply_path(id, "line_range.end", "expected >= line_range.start");
+        }
+        if (lines.end - lines.start + 1 > FS_READ_LINES_MAX) {
+            return runner.reply_path(id, "line_range.end", "at most 200 lines per request");
+        }
+        if (lines.max_line_bytes < 0) {
+            return runner.reply_path(id, "line_range.max_line_bytes", "negative max_line_bytes");
+        }
+    }
     const io = runner.io;
     const root = runner.file_root orelse
         return runner.reply_kind(id, .forbidden, "Project folder unavailable");
+    // Enforce the read policy before touching the file system.
+    confine.check_text(params.path) catch |err| switch (err) {
+        error.TooLong, error.Absolute, error.Drive, error.Parent, error.NulByte, error.TooDeep => {
+            return runner.reply_path(id, "path", "expected a relative path inside the project");
+        },
+    };
+    const abs = try std.fs.path.resolveAlloc(arena, &.{ runner.root, params.path });
+    if (!try runner.policy.allows_read(arena, abs)) {
+        return runner.reply_kind(id, .forbidden, "Cannot read this file");
+    }
     const file = confine.open_file(io, root, params.path) catch |err| switch (err) {
         error.TooLong, error.Absolute, error.Drive, error.Parent, error.NulByte, error.TooDeep => {
             return runner.reply_path(id, "path", "expected a relative path inside the project");
@@ -5019,6 +5132,9 @@ fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message)
     };
     if (size > std.math.maxInt(i64)) {
         return runner.reply_kind(id, .unsupported, "File size exceeds protocol limit");
+    }
+    if (line_range) |lines| {
+        return runner.fs_read_lines(arena, id, file, size, lines);
     }
     const offset: u64 = if (range) |window| @intCast(window.offset) else 0;
     const length: u64 = if (range) |window| @intCast(window.length) else size;
@@ -5039,6 +5155,149 @@ fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message)
         result.base64 = encoder.encode(try arena.alloc(u8, encoder.calcSize(bytes.len)), bytes);
     }
     try runner.reply(id, result);
+}
+
+fn utf8_prefix_cap(bytes: []const u8, cap: usize) []const u8 {
+    if (bytes.len <= cap) return bytes;
+    var end = cap;
+    while (end > 0 and (bytes[end] & 0xC0) == 0x80) end -= 1;
+    return bytes[0..end];
+}
+
+fn fs_read_lines(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    file: std.Io.File,
+    size: u64,
+    lines: protocol.LineRange,
+) FsReadError!void {
+    const io = runner.io;
+    const scan_limit: u64 = @min(size, FS_READ_LINE_SCAN_MAX);
+    const max_line: ?usize = if (lines.max_line_bytes > 0) @intCast(lines.max_line_bytes) else null;
+
+    var out: std.ArrayList(u8) = .empty;
+    var line_buf: std.ArrayList(u8) = .empty;
+    var chunk: [4096]u8 = undefined;
+    var pos: u64 = 0;
+    var line_no: i64 = 1;
+    var first_line: ?i64 = null;
+    var last_line: ?i64 = null;
+    var truncated = false;
+    var stop_output = false;
+    var saw_any_byte = false;
+
+    const flush_line = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            buf: *std.ArrayList(u8),
+            dst: *std.ArrayList(u8),
+            cur_line: i64,
+            start: i64,
+            end: i64,
+            line_cap: ?usize,
+            first_out: *?i64,
+            last_out: *?i64,
+            trunc_out: *bool,
+            stop_out: *bool,
+        ) error{OutOfMemory}!void {
+            defer buf.clearRetainingCapacity();
+            if (stop_out.* or cur_line < start or cur_line > end) return;
+            var raw = buf.items;
+            if (raw.len > 0 and raw[raw.len - 1] == '\r') raw = raw[0 .. raw.len - 1];
+            var text: []const u8 = raw;
+            if (line_cap) |cap| {
+                if (text.len > cap) {
+                    text = utf8_prefix_cap(text, cap);
+                    trunc_out.* = true;
+                }
+            }
+            const sep_len: usize = if (first_out.* != null) 1 else 0;
+            if (dst.items.len + sep_len + text.len > FS_READ_BYTES_MAX) {
+                const room = FS_READ_BYTES_MAX -| dst.items.len -| sep_len;
+                if (room > 0) {
+                    if (sep_len == 1) try dst.append(alloc, '\n');
+                    try dst.appendSlice(alloc, utf8_prefix_cap(text, room));
+                    if (first_out.* == null) first_out.* = cur_line;
+                    last_out.* = cur_line;
+                }
+                trunc_out.* = true;
+                stop_out.* = true;
+                return;
+            }
+            if (sep_len == 1) try dst.append(alloc, '\n');
+            try dst.appendSlice(alloc, text);
+            if (first_out.* == null) first_out.* = cur_line;
+            last_out.* = cur_line;
+        }
+    }.call;
+
+    while (pos < scan_limit) {
+        const want: usize = @intCast(@min(chunk.len, scan_limit - pos));
+        const got = file.readPositionalAll(io, chunk[0..want], pos) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return runner.reply_kind(id, .internal, "File read failed"),
+        };
+        if (got == 0) break;
+        saw_any_byte = true;
+        pos += got;
+        for (chunk[0..got]) |byte| {
+            if (byte == '\n') {
+                try flush_line(
+                    arena,
+                    &line_buf,
+                    &out,
+                    line_no,
+                    lines.start,
+                    lines.end,
+                    max_line,
+                    &first_line,
+                    &last_line,
+                    &truncated,
+                    &stop_output,
+                );
+                line_no += 1;
+            } else if (!stop_output and line_no >= lines.start and line_no <= lines.end) {
+                if (line_buf.items.len < FS_READ_BYTES_MAX + 4) {
+                    try line_buf.append(arena, byte);
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+        if (size > FS_READ_LINE_SCAN_MAX and line_no > lines.end) break;
+    }
+    const had_tail = saw_any_byte and line_buf.items.len > 0;
+    if (had_tail) {
+        try flush_line(
+            arena,
+            &line_buf,
+            &out,
+            line_no,
+            lines.start,
+            lines.end,
+            max_line,
+            &first_line,
+            &last_line,
+            &truncated,
+            &stop_output,
+        );
+    }
+    if (!std.unicode.utf8ValidateSlice(out.items)) {
+        return runner.reply_kind(id, .unsupported, "line_range requires UTF-8 text");
+    }
+    const total_lines: ?i64 = if (pos >= size)
+        (if (!saw_any_byte) 0 else if (had_tail) line_no else line_no - 1)
+    else
+        null;
+    try runner.reply(id, protocol.FsReadResult{
+        .text = out.items,
+        .size = @intCast(size),
+        .first_line = first_line,
+        .last_line = last_line,
+        .total_lines = total_lines,
+        .truncated = truncated,
+    });
 }
 
 /// `x-ymir/fs/exists`: the paths of one request at most.
@@ -5403,23 +5662,68 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         while (parts.next()) |part| if (std.mem.eql(u8, part, ".."))
             return runner.reply_path(message.id, "path", "path leaves the working folder");
     }
+    var target_dir: []const u8 = runner.work;
+    var against: ?[]const u8 = params.against;
+    var worktree_out: ?[]const u8 = null;
+    var base_out: ?[]const u8 = null;
+    var shared = false;
+
+    if (params.worker) |worker_id| {
+        if (worker_id.len == 0) {
+            return runner.reply_path(message.id, "worker", "expected a worker run id");
+        }
+        const worker_run = (try lookup_worker_run(runner.project_db, arena, worker_id)) orelse {
+            return runner.reply_kind(message.id, .not_found, "no such worker");
+        };
+        if (worker_run.wt_base.len > 0) base_out = worker_run.wt_base;
+        if (against == null and worker_run.wt_base.len > 0) against = worker_run.wt_base;
+        if (worker_run.wt_path.len == 0 or std.mem.eql(u8, worker_run.wt_path, runner.root)) {
+            shared = true;
+            worktree_out = if (worker_run.wt_path.len > 0) worker_run.wt_path else runner.root;
+            target_dir = runner.work;
+        } else {
+            const local_dir = try paths.project_file(arena, .native, runner.root, .state);
+            const wt_root = try paths.join(arena, .native, &.{ local_dir, "worktrees" });
+            const wt_resolved = try std.fs.path.resolveAlloc(arena, &.{worker_run.wt_path});
+            if (!path_within(wt_resolved, wt_root)) {
+                return runner.reply_kind(
+                    message.id,
+                    .forbidden,
+                    "Worker worktree is outside the project worktree folder.",
+                );
+            }
+            worktree_out = wt_resolved;
+            std.Io.Dir.cwd().access(runner.io, wt_resolved, .{}) catch |err| switch (err) {
+                error.FileNotFound => return runner.reply(message.id, protocol.VcsDiffResult{
+                    .diff = "",
+                    .worktree = worktree_out,
+                    .base = base_out,
+                    .shared = false,
+                    .removed = true,
+                }),
+                else => {},
+            };
+            target_dir = wt_resolved;
+        }
+    }
+
     const fixed = [_][]const u8{
         "git",
         "--no-optional-locks",
         "--literal-pathspecs",
         "-C",
-        runner.work,
+        target_dir,
         "-c",
         "core.fsmonitor=false",
         "-c",
         "core.quotePath=false",
-        if (params.against == null) "diff-files" else "diff-index",
+        if (against == null) "diff-files" else "diff-index",
         "--patch",
         "--relative",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
-        "--no-renames",
+        "-M",
         "--ignore-submodules=all",
         "--src-prefix=a/",
         "--dst-prefix=b/",
@@ -5430,7 +5734,7 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
     var args: [fixed.len + 3][]const u8 = undefined;
     @memcpy(args[0..fixed.len], &fixed);
     var len: usize = fixed.len;
-    if (params.against) |base| {
+    if (against) |base| {
         if (base.len == 0 or base.len > 255 or base[0] == '-' or
             std.mem.find(u8, base, "..") != null)
             return runner.reply_path(message.id, "against", "expected a commit or ref name");
@@ -5468,7 +5772,7 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
     };
     if (!out.term.success()) {
         // Plain projects have no Git source. Keep a bad ref in a repository an error.
-        if (try diff_has_no_git(runner.io, arena, runner.work)) return runner.reply_unsupported(
+        if (try diff_has_no_git(runner.io, arena, target_dir)) return runner.reply_unsupported(
             message.id,
             "git-worktree",
             "Not a git repository",
@@ -5484,7 +5788,30 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         message.method,
         "diff is not UTF-8",
     );
-    try runner.reply(message.id, protocol.VcsDiffResult{ .diff = out.stdout });
+    const diff_files = try diff_meta.parse_diff_files(arena, out.stdout);
+    try runner.reply(message.id, protocol.VcsDiffResult{
+        .diff = out.stdout,
+        .files = diff_files,
+        .worktree = worktree_out,
+        .base = base_out,
+        .shared = shared,
+    });
+}
+
+fn path_within(candidate: []const u8, folder: []const u8) bool {
+    if (candidate.len <= folder.len) return false;
+    if (!std.mem.startsWith(u8, candidate, folder)) return false;
+    return candidate[folder.len] == std.fs.path.sep;
+}
+
+fn lookup_worker_run(db: store.Db, arena: std.mem.Allocator, run_id: []const u8) !?run_module.Run {
+    var statement = db.prepare("SELECT data FROM run WHERE id = ?1 LIMIT 1") catch return null;
+    defer statement.finalize();
+    statement.bind_text(1, run_id) catch return null;
+    if (!(statement.step() catch return null)) return null;
+    const raw = statement.column_text(0);
+    if (raw.len == 0) return null;
+    return run_module.Run.decode(arena, raw) catch return null;
 }
 
 fn diff_has_no_git(io: std.Io, arena: std.mem.Allocator, work: []const u8) paths.Error!bool {

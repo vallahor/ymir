@@ -565,12 +565,29 @@ fn page_json(
     const summaries = try arena.alloc(protocol.SessionSummary, page.rows.len);
     for (page.rows, summaries) |row, *summary| {
         const time = try arena.create([24]u8);
+        const has_runner = runners.runner_of(h, row.id) != null;
+        var held = has_runner;
+        var held_outside = false;
+        var lock_state: protocol.SessionLockState = if (has_runner) .held else .free;
+        if (!has_runner) {
+            if (session_module.db_path(arena, root, row.id)) |db_file| {
+                const is_busy = session_module.lock.probe_busy(arena, h.io, db_file) catch false;
+                if (is_busy) {
+                    held = true;
+                    held_outside = true;
+                    lock_state = .held_outside;
+                }
+            } else |_| {}
+        }
         summary.* = .{
             .id = row.id,
             .title = row.title,
             .parent = if (row.parent.len > 0) .{ .session = row.parent, .item = "" } else null,
             .last_active = session_module.rfc3339_ms(time, row.last_active),
             .status = status_of(h, row.id),
+            .held = held,
+            .held_outside = held_outside,
+            .lock = if (lock_state == .free) null else lock_state,
         };
     }
     var next: ?[]const u8 = null;

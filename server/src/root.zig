@@ -158,6 +158,7 @@ pub const host = struct {
     pub const records = @import("host/records.zig");
     pub const serve = @import("host/serve.zig");
     pub const session_index = @import("host/session_index.zig");
+    pub const gui_ops = @import("host/gui_ops.zig");
 };
 
 test {
@@ -188,6 +189,7 @@ test {
     _ = host.session_index;
     _ = host.serve;
     _ = host.work;
+    _ = host.gui_ops;
     _ = wire.codec;
     _ = wire.document;
     _ = wire.members;
@@ -199,6 +201,7 @@ test {
     _ = wire.event;
     _ = wire.envelope;
     _ = @import("wire/golden_test.zig");
+    _ = @import("git/diff_meta.zig");
     _ = clock;
     _ = telemetry;
     _ = loop;
