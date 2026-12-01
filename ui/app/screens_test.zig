@@ -1800,15 +1800,75 @@ test "app Diff pixels: one change tint under the gutter divider" {
     try expect_golden("diff_open_pixels.txt", record.written());
 }
 
+// reference: src/gui/app_diff.odin:1067-1073 (draw_row, a Gap row), src/i18n/i18n.odin:1586
+test "app Diff gap shows its unmodified line count at the code column" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try app.diff.load_ordered(&.{.{
+        .path = "a.txt",
+        .add = 2,
+        .del = 1,
+        .patch = "--- a.txt\n+++ a.txt\n@@ -3,3 +3,3 @@\n c\n-old\n+new\n d\n" ++
+            "@@ -20,2 +20,3 @@\n x\n+y\n z\n",
+    }}, "feat", "main");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const theme = &ctx.options.theme;
+    const labels = [_][]const u8{ "2 unmodified lines", "14 unmodified lines" };
+    const gaps = [_][]const u8{ "diff_line_0", "diff_line_5" };
+    const codes = [_][]const u8{ "c", "x" };
+    for (labels, gaps, codes) |label, tag, code_text| {
+        const gap = try box_of(ctx, tag);
+        try testing.expectEqual(theme.rgba(.code), try surface_color(ctx, &frame, tag));
+        var code_x: ?f32 = null;
+        var label_x: ?f32 = null;
+        for (frame.commands) |command| switch (command.kind) {
+            .text => |ink| {
+                const bytes = frame.bytes(ink.text);
+                if (std.mem.eql(u8, code_text, bytes) and code_x == null) {
+                    code_x = command.box.x;
+                }
+                if (!std.mem.eql(u8, label, bytes)) continue;
+                try testing.expectEqual(theme.rgba(.faint_text), ink.color);
+                try testing.expect(command.box.y >= gap.y);
+                try testing.expect(command.box.y + command.box.height <= gap.y + gap.height);
+                label_x = command.box.x;
+            },
+            else => {},
+        };
+        for (frame.commands) |command| switch (command.kind) {
+            .text => |ink| {
+                const inside = command.box.y >= gap.y and command.box.y < gap.y + gap.height;
+                try testing.expect(!inside or !std.mem.eql(u8, "⋯", frame.bytes(ink.text)));
+            },
+            else => {},
+        };
+        try testing.expectEqual(
+            code_x orelse return error.MissingCode,
+            label_x orelse return error.MissingLabel,
+        );
+    }
+}
+
+// The fixture is two recorded parts: a hunk gap now shows its line count
+// (src/gui/app_diff.odin:1073), and only the border between two parts keeps gap 0.
 test "app Diff gap centers three dots above the bottom border in each theme" {
     var app: App = undefined;
     try frame_app(&app);
     defer app.deinit();
     try app.diff.load_ordered(&.{.{
-        .path = "src/x.lua",
-        .add = 2,
+        .path = "notes.txt",
+        .add = 3,
         .del = 1,
-        .patch = sample_patch ++ "@@ -5 +5,2 @@\n tail\n+last\n",
+        .parts = &.{
+            .{ .text = "+First\n+Second" },
+            .{ .text = "@@ -2 +2 @@\n-Second\n+Again" },
+        },
     }}, "feat", "main");
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -1818,9 +1878,9 @@ test "app Diff gap centers three dots above the bottom border in each theme" {
         app.take_setting(.{ .key = "theme", .value = .{ .string = name } });
         _ = try t.settle(ctx, &app);
         const frame = try ymui.renderer.run_frame(ctx, &t, &app);
-        const gap = try box_of(ctx, "diff_line_3");
+        const gap = try box_of(ctx, "diff_line_2");
         const theme = &ctx.options.theme;
-        const fill = try surface_color(ctx, &frame, "diff_line_3");
+        const fill = try surface_color(ctx, &frame, "diff_line_2");
         try testing.expectEqual(theme.rgba(.code), fill);
         const rule_height: f32 = @floatFromInt(ctx.metrics.border(.thin));
         const rule_y = gap.y + gap.height - rule_height;
@@ -1848,7 +1908,7 @@ test "app Diff gap centers three dots above the bottom border in each theme" {
         };
         try testing.expectEqual(1, ink_count);
         try testing.expectEqual(1, rule_count);
-        try testing.expectEqual(gap.y + gap.height, (try box_of(ctx, "diff_line_4")).y);
+        try testing.expectEqual(gap.y + gap.height, (try box_of(ctx, "diff_line_3")).y);
     }
 }
 
