@@ -42,6 +42,7 @@ const plugin = @import("../plugin/root.zig");
 const settings_layers = @import("../settings/layers.zig");
 const notes_module = @import("../agent/notes.zig");
 const agent_tools = @import("../agent/tools.zig");
+const codemode_module = @import("../codemode/codemode.zig");
 const codemode_tool_module = @import("../codemode/agent_tool.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const Loop = @import("../loop/loop.zig");
@@ -368,6 +369,8 @@ current_output: ?OwnedOutput = null,
 selected_model: std.ArrayList(u8) = .empty,
 stats_model_buf: std.ArrayList(u8) = .empty,
 stats_snapshot: agent_module.Stats = .{},
+/// Optional spill directory for oversized ACP MCP tool responses.
+spill_dir_buf: std.ArrayList(u8) = .empty,
 
 pub fn init(
     gpa: Allocator,
@@ -420,6 +423,10 @@ pub fn prepare(self: *BackendDriver) Allocator.Error!void {
     });
     if (self.config.default_model.len > 0) {
         try self.selected_model.appendSlice(self.gpa, self.config.default_model);
+    }
+    if (self.desc.mcp_max_response_bytes > 0 and self.config.cwd.len > 0) {
+        try self.spill_dir_buf.appendSlice(self.gpa, self.config.cwd);
+        try self.spill_dir_buf.appendSlice(self.gpa, "/.ymir/local/spill");
     }
     self.initialized = true;
 }
@@ -514,6 +521,7 @@ pub fn deinit(self: *BackendDriver) void {
     self.child_actions.deinit(self.gpa);
     self.selected_model.deinit(self.gpa);
     self.stats_model_buf.deinit(self.gpa);
+    self.spill_dir_buf.deinit(self.gpa);
     if (self.initialized) {
         self.fold_ctrl.deinit();
         self.session.deinit();
@@ -577,7 +585,8 @@ pub fn fire_cancel_timeout(self: *BackendDriver) Allocator.Error!void {
     if (should_wake) self.notify_wake();
 }
 
-/// Polls worker `notes` for pushed steers and delivers them to the backend session (spec 3.8 #3).
+/// Polls worker `notes` for pushed steers, mail, and child status and delivers them to the
+/// backend session (spec 3.8 #3).
 pub fn poll_worker_steers(self: *BackendDriver) Allocator.Error!u32 {
     const sources = blk: {
         self.mu.lockUncancelable(self.io);
@@ -587,26 +596,49 @@ pub fn poll_worker_steers(self: *BackendDriver) Allocator.Error!u32 {
 
     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena_state.deinit();
-    const texts = try sources.vtable.take_steers(sources.context, arena_state.allocator());
-    if (texts.len == 0) return 0;
+    const arena = arena_state.allocator();
+    const steers = try sources.vtable.take_steers(sources.context, arena);
+    const mail = try sources.vtable.take_mail(sources.context, arena);
+    const status = std.mem.trim(
+        u8,
+        try sources.vtable.status(sources.context, arena),
+        " \t\r\n",
+    );
+    if (steers.len == 0 and mail.len == 0 and status.len == 0) return 0;
 
     var delivered: u32 = 0;
     var should_wake = false;
     {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        for (texts) |msg| {
-            const blocks = [_]wire.Block{.{ .text = msg }};
-            self.prompt_seq += 1;
-            var id_buf: [32]u8 = undefined;
-            const pid = std.fmt.bufPrint(&id_buf, "steer-{d}", .{self.prompt_seq}) catch "steer";
-            try self.session.steer(pid, &blocks);
+        for (steers) |msg| {
+            try self.deliver_note_steer_locked(msg);
+            delivered += 1;
+        }
+        for (mail) |msg| {
+            try self.deliver_note_steer_locked(msg);
+            delivered += 1;
+        }
+        if (status.len > 0) {
+            const prefixed = if (std.mem.startsWith(u8, status, "[ymir "))
+                status
+            else
+                try std.fmt.allocPrint(arena, "[ymir status] {s}", .{status});
+            try self.deliver_note_steer_locked(prefixed);
             delivered += 1;
         }
         should_wake = try self.drain_session_events_locked();
     }
     if (should_wake) self.notify_wake();
     return delivered;
+}
+
+fn deliver_note_steer_locked(self: *BackendDriver, msg: []const u8) Allocator.Error!void {
+    const blocks = [_]wire.Block{.{ .text = msg }};
+    self.prompt_seq += 1;
+    var id_buf: [32]u8 = undefined;
+    const pid = std.fmt.bufPrint(&id_buf, "steer-{d}", .{self.prompt_seq}) catch "steer";
+    try self.session.steer(pid, &blocks);
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,6 +1118,9 @@ fn mcp_config(self: *BackendDriver) McpServer.Config {
         .current_call_id = current_call_id_cb,
         .run_codemode = run_codemode_cb,
         .on_result = on_mcp_result_cb,
+        .post_call_envelope = post_call_envelope_cb,
+        .max_response_bytes = self.desc.mcp_max_response_bytes,
+        .spill_dir = self.spill_dir_buf.items,
     };
 }
 
@@ -1193,6 +1228,8 @@ fn run_codemode_cb(
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
+    const budget_guard = codemode_module.CallBudgetGuard.enter(self.desc.mcp_call_budget_ms);
+    defer budget_guard.exit();
     const res = tool.tools().run(arena_state.allocator(), .{
         .id = if (parent_call_id.len > 0) parent_call_id else "codemode",
         .name = codemode_tool_module.NAME,
@@ -1203,6 +1240,94 @@ fn run_codemode_cb(
         .text = try gpa.dupe(u8, res.text),
         .is_error = res.is_error,
     };
+}
+
+const MAX_PIGGYBACK_ENVELOPE_BYTES: usize = 1_500;
+
+fn post_call_envelope_cb(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+) Allocator.Error![]const u8 {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
+    var queued: []Session.PiggybackSteer = &.{};
+    var sources: ?notes_module.Sources = null;
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (!self.initialized) return "";
+        queued = try self.session.take_queued_steers_for_piggyback(arena);
+        sources = self.config.notes;
+    }
+
+    var pushed_steers: []const []const u8 = &.{};
+    var pushed_mail: []const []const u8 = &.{};
+    var status_text: []const u8 = "";
+    if (sources) |src| {
+        pushed_steers = try src.vtable.take_steers(src.context, arena);
+        pushed_mail = try src.vtable.take_mail(src.context, arena);
+        status_text = std.mem.trim(
+            u8,
+            try src.vtable.status(src.context, arena),
+            " \t\r\n",
+        );
+    }
+
+    if (queued.len == 0 and pushed_steers.len == 0 and
+        pushed_mail.len == 0 and status_text.len == 0)
+    {
+        return "";
+    }
+
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, "\n---\n");
+    for (queued) |st| {
+        try append_envelope_line(arena, &buf, "[ymir mail] ", st.text);
+    }
+    for (pushed_steers) |msg| {
+        try append_envelope_line(arena, &buf, "[ymir mail] ", msg);
+    }
+    for (pushed_mail) |msg| {
+        try append_envelope_line(arena, &buf, "[ymir mail] ", msg);
+    }
+    if (status_text.len > 0) {
+        try append_envelope_line(arena, &buf, "[ymir status] ", status_text);
+    }
+    if (buf.items.len <= 5) return "";
+
+    if (pushed_steers.len > 0 or pushed_mail.len > 0 or status_text.len > 0) {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.initialized) {
+            try self.session.record_piggyback_note(buf.items);
+        }
+    }
+    return buf.items;
+}
+
+fn append_envelope_line(
+    arena: Allocator,
+    buf: *std.ArrayList(u8),
+    prefix: []const u8,
+    raw: []const u8,
+) Allocator.Error!void {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return;
+    if (buf.items.len >= MAX_PIGGYBACK_ENVELOPE_BYTES) return;
+    const use_prefix = !std.mem.startsWith(u8, trimmed, "[ymir ");
+    const needed = (if (use_prefix) prefix.len else 0) + trimmed.len + 1;
+    const avail = MAX_PIGGYBACK_ENVELOPE_BYTES - buf.items.len;
+    if (needed <= avail) {
+        if (use_prefix) try buf.appendSlice(arena, prefix);
+        try buf.appendSlice(arena, trimmed);
+        try buf.append(arena, '\n');
+        return;
+    }
+    if (avail > (if (use_prefix) prefix.len else 0) + 4) {
+        if (use_prefix) try buf.appendSlice(arena, prefix);
+        const body_cap = MAX_PIGGYBACK_ENVELOPE_BYTES - buf.items.len - 4;
+        try buf.appendSlice(arena, trimmed[0..@min(trimmed.len, body_cap)]);
+        try buf.appendSlice(arena, "...\n");
+    }
 }
 
 fn on_mcp_result_cb(

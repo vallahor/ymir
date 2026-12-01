@@ -236,6 +236,10 @@ pub const Descriptor = struct {
     sandbox_trees: []const []const u8 = &.{},
     /// Required isolation levers verified at descriptor load.
     levers: Levers = .{},
+    /// Maximum duration in ms for one MCP `tools/call` before clamping waits (`0` = unlimited).
+    mcp_call_budget_ms: u32 = 0,
+    /// Maximum MCP tool result bytes before spilling full output to a file (`0` = unlimited).
+    mcp_max_response_bytes: u32 = 0,
 };
 
 pub const ValidateError = error{InvalidDescriptor};

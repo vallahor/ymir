@@ -206,6 +206,8 @@ pub const ANTIGRAVITY: Descriptor = .{
     .rules_place = .every_prompt,
     .call_filters = &.{ .inline_python, .lua_hint },
     .max_children = descriptor.DEFAULT_MAX_CHILDREN,
+    .mcp_call_budget_ms = 140_000,
+    .mcp_max_response_bytes = 7_500,
     .sandbox_trees = &.{
         "~/.config/antigravity-cli",
         "~/.local/share/antigravity-cli",

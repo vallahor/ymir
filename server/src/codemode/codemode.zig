@@ -279,6 +279,26 @@ pub const Options = struct {
     test_reuse: ?*@import("../harness/TestReuse.zig") = null,
     /// Durable net runtime handles for net{}; empty allows only net{check=...}.
     net: net_helper.Runtime = .{},
+    /// External MCP call budget in ms (`0` = unlimited, native mode untouched).
+    mcp_call_budget_ms: u32 = 0,
+};
+
+threadlocal var thread_mcp_call_budget_ms: u32 = 0;
+
+/// Scoped thread-local MCP call budget propagated from external backend MCP servers into
+/// `codemode.run` without altering native-mode call sites.
+pub const CallBudgetGuard = struct {
+    prev: u32,
+
+    pub fn enter(budget_ms: u32) CallBudgetGuard {
+        const prev = thread_mcp_call_budget_ms;
+        thread_mcp_call_budget_ms = budget_ms;
+        return .{ .prev = prev };
+    }
+
+    pub fn exit(self: CallBudgetGuard) void {
+        thread_mcp_call_budget_ms = self.prev;
+    }
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -303,11 +323,16 @@ const Clock = struct {
         const io = options.io orelse return .{};
         const started_ms = now_ms(io);
         const deadline = started_ms + options.timeout_ms;
+        const base_limit = deadline + UNTIMED_MAX_MS;
+        const limit = if (options.mcp_call_budget_ms > 0)
+            @min(base_limit, started_ms + @as(i64, options.mcp_call_budget_ms))
+        else
+            base_limit;
         return .{
             .io = io,
             .started_ms = started_ms,
             .deadline = deadline,
-            .limit = deadline + UNTIMED_MAX_MS,
+            .limit = limit,
         };
     }
 
@@ -839,7 +864,10 @@ fn run_parsed(
         }
     }
     var run_opts = options;
-    run_opts.net = resolve_net(gpa, catalog, options);
+    if (run_opts.mcp_call_budget_ms == 0) {
+        run_opts.mcp_call_budget_ms = thread_mcp_call_budget_ms;
+    }
+    run_opts.net = resolve_net(gpa, catalog, run_opts);
     var runner: Runner = .{
         .arena = arena,
         .catalog = catalog,
@@ -847,7 +875,7 @@ fn run_parsed(
         .tools = try run_tools(arena, catalog, options.bash_preferred),
         .catalog_global = names_catalog(source),
         .trace = trace_of(options),
-        .clock = .start(options),
+        .clock = .start(run_opts),
         .statements = try failure_module.statements(arena, &parser.ast, catalog),
         .top_spans = parser.ast.top_spans.items,
         .revert = revert_of(gpa, options),
@@ -3100,11 +3128,17 @@ fn nested_with_wait(
     wait_scope: ?catalog_module.WaitScope,
 ) LuaFailure!Result {
     if (effect != .read) try drain_handles(runner, runner.handles.len);
+    var effective_args = args_json;
+    if (target == .builtin and (target.builtin == .bash or target.builtin == .powershell)) {
+        if (mcp_budget_left_ms(runner)) |budget_left| {
+            effective_args = try bash_within(ev.arena, args_json, budget_left);
+        }
+    }
     const call = try begin_nested(
         ev,
         runner,
         target,
-        args_json,
+        effective_args,
         structured,
         effect,
         expect,
@@ -3112,7 +3146,7 @@ fn nested_with_wait(
     );
     runner.job_arg_peak = @max(
         runner.job_arg_peak,
-        runner.handle_arg_bytes + target.spelling().len + args_json.len,
+        runner.handle_arg_bytes + target.spelling().len + effective_args.len,
     );
     // A read can start alongside earlier reads. Record completions in dispatch order.
     const drained = drain_handles(runner, runner.handles.len);
@@ -4431,8 +4465,13 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (runner.wait_interrupted and !mail_poll(ev, helper, fields)) {
             return eval.throw(ev, WAIT_INTERRUPTED);
         }
+        const mcp_left = mcp_budget_left_ms(runner);
+        if (mcp_left) |left| {
+            if (left <= 0) return slice_limited_result(ev, runner.waited_ms);
+        }
         const cap_ms = runner.options.script_wait_cap_ms;
         if (runner.waited_ms >= cap_ms) {
+            if (mcp_left != null) return slice_limited_result(ev, runner.waited_ms);
             const cap_text = try duration_text(ev.arena, cap_ms);
             return eval.throw(ev, try ev.arena.print(
                 "this script waited {s} in all: end it; wait waits longer and wakes on mail",
@@ -4440,6 +4479,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             ));
         }
         wait_left_ms = cap_ms - runner.waited_ms;
+        if (mcp_left) |left| wait_left_ms = @min(wait_left_ms, left);
         if (!native_wait) call_json = try wait_within(ev.arena, args_json, wait_left_ms);
     }
     // The pre-run check reads only literal arguments: a computed one meets the gate here.
@@ -4556,6 +4596,12 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             return lib.ret2(ev, NIL, text);
         }
         return lib.ret1(ev, text);
+    }
+    // External MCP budget timeout: return graceful non-error slice_limited table.
+    if (waits and runner.options.mcp_call_budget_ms > 0 and !result.failed and
+        is_wait_timeout(result.details_json))
+    {
+        return slice_limited_result(ev, runner.waited_ms);
     }
     // wait{mail=true} that no mail ended: nil and the text.
     if (helper == .wait and std.mem.eql(
@@ -4886,6 +4932,88 @@ fn worker_wait_row(ev: *Eval, runner: *Runner, id: []const u8, got: std.json.Obj
         }
     }
     return .{ .object = row };
+}
+
+const MCP_BUDGET_MARGIN_MS: i64 = 10_000;
+const MCP_BUDGET_MARGIN_THRESHOLD_MS: i64 = 30_000;
+const SLICE_LIMITED_HINT =
+    "MCP call ceiling reached. End your turn to wake automatically on mail, or start a net{}.";
+
+fn mcp_budget_left_ms(runner: *const Runner) ?i64 {
+    if (runner.options.mcp_call_budget_ms == 0) return null;
+    const budget: i64 = @intCast(runner.options.mcp_call_budget_ms);
+    const margin: i64 = if (budget >= MCP_BUDGET_MARGIN_THRESHOLD_MS) MCP_BUDGET_MARGIN_MS else 0;
+    const elapsed: i64 = if (runner.clock.io) |io|
+        Clock.now_ms(io) - runner.clock.started_ms
+    else
+        runner.waited_ms;
+    return @max(@as(i64, 0), budget - margin - elapsed);
+}
+
+fn is_wait_timeout(details_json: []const u8) bool {
+    return std.mem.indexOf(u8, details_json, "\"outcome\":\"timeout\"") != null or
+        std.mem.indexOf(u8, details_json, "\"status\":\"timeout\"") != null;
+}
+
+fn slice_limited_result(ev: *Eval, waited_ms: i64) LuaFailure![]const Value {
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try value.raw_set_str(&ev.o, ev.arena, tbl, "woke", value.bool_value(false));
+    try value.raw_set_str(&ev.o, ev.arena, tbl, "slice_limited", value.bool_value(true));
+    const waited_s: i64 = @divFloor(@max(waited_ms, 0), 1000);
+    try value.raw_set_str(&ev.o, ev.arena, tbl, "waited_s", value.int_value(waited_s));
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        tbl,
+        "hint",
+        try value.str_copy(&ev.o, ev.arena, SLICE_LIMITED_HINT),
+    );
+    return lib.ret1(ev, value.table_value(tbl));
+}
+
+/// Clamps foreground bash `timeout` and `wait` arguments within the remaining MCP call budget.
+fn bash_within(arena: Allocator, args_json: []const u8, left_ms: i64) Allocator.Error![]const u8 {
+    var parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return args_json,
+    };
+    if (parsed != .object) return args_json;
+    if (parsed.object.get("background")) |b| {
+        if (b == .bool and b.bool) return args_json;
+    }
+    const cap_s: i64 = @max(@as(i64, 1), @divFloor(left_ms, 1000));
+    var changed = false;
+    if (parsed.object.get("job") != null) {
+        if (parsed.object.get("wait")) |w| {
+            const asked: f64 = switch (w) {
+                .integer => |i| @floatFromInt(i),
+                .float => |f| f,
+                else => 0,
+            };
+            if (asked > @as(f64, @floatFromInt(cap_s))) {
+                try parsed.object.put(arena, "wait", .{ .integer = cap_s });
+                changed = true;
+            }
+        }
+    } else {
+        const default_s: f64 = 120;
+        const asked: f64 = if (parsed.object.get("timeout")) |t| switch (t) {
+            .integer => |i| @floatFromInt(i),
+            .float => |f| f,
+            else => default_s,
+        } else default_s;
+        if (asked > @as(f64, @floatFromInt(cap_s))) {
+            try parsed.object.put(arena, "timeout", .{ .integer = cap_s });
+            changed = true;
+        }
+    }
+    if (!changed) return args_json;
+    return std.json.Stringify.valueAlloc(arena, parsed, .{});
 }
 
 /// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or

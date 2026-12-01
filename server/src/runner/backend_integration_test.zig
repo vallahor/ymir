@@ -660,3 +660,155 @@ test "backend_integration: antigravity usage command args and output formatting"
     const blocks = products.usage_prompt_blocks();
     try testing.expect(products.is_usage_passthrough(&products.ANTIGRAVITY, blocks));
 }
+
+// no reference test: grep for "post_call_envelope" in a0301b53d found none
+test "backend_integration: acp mid-turn piggyback drains steer_queue and caps oversized output" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock_state: SystemClock = .{ .io = io };
+    const clock = clock_state.clock();
+
+    const LiveFeed = struct {
+        mail: ?[]const u8 = null,
+        status: ?[]const u8 = null,
+
+        const VTABLE: notes_module.Sources.VTable = blk: {
+            var vt = notes_module.Sources.none.vtable.*;
+            vt.take_mail = take_mail_fn;
+            vt.status = status_fn;
+            break :blk vt;
+        };
+
+        fn sources(self: *@This()) notes_module.Sources {
+            return .{ .context = self, .vtable = &VTABLE };
+        }
+
+        fn take_mail_fn(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const []const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = self.mail orelse return &.{};
+            self.mail = null;
+            const out = try arena.alloc([]const u8, 1);
+            out[0] = try arena.dupe(u8, msg);
+            return out;
+        }
+
+        fn status_fn(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = self.status orelse return "";
+            self.status = null;
+            return arena.dupe(u8, msg);
+        }
+    };
+
+    const HookCtx = struct {
+        big_output: bool = false,
+
+        fn run(
+            ctx: ?*anyopaque,
+            alloc: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: agent_module.ApprovalWait,
+            _: *const std.atomic.Value(bool),
+        ) Allocator.Error!McpServer.CallResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.big_output) {
+                const buf = try alloc.alloc(u8, 12_000);
+                @memset(buf, 'x');
+                return .{ .text = buf, .is_error = false };
+            }
+            return .{ .text = try alloc.dupe(u8, "ok-result"), .is_error = false };
+        }
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = try tmp.dir.realPath(io, &cwd_buf);
+    const cwd_path = cwd_buf[0..cwd_len];
+
+    var feed: LiveFeed = .{};
+    var hook: HookCtx = .{};
+    var fake_child = FakeChild.init(gpa);
+    defer fake_child.deinit();
+
+    var driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = cwd_path,
+        .notes = feed.sources(),
+        .test_child_ops = fake_child.ops(),
+        .test_codemode_run = HookCtx.run,
+        .test_codemode_ctx = &hook,
+    });
+    defer driver.deinit();
+    try driver.open();
+    const sock_path = try driver.start_mcp_for_test();
+
+    // Complete ACP initialize + session/new handshake and start turn 1.
+    try driver.feed_line(
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+    );
+    try driver.feed_line(
+        \\{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-piggy"}}
+    );
+    try driver.agent().prompt(.{ .text = "start work" });
+
+    // (b) Queue a steer + unread mail + child status during active turn.
+    _ = try driver.agent().steer(.{ .text = "urgent: rebase first" });
+    try testing.expect(driver.agent().steer_pending());
+    feed.mail = "#8613 reply from oracle";
+    feed.status = "yw_child1 (tests): done (exit 0)";
+
+    const lines_before_mcp = fake_child.written.items.len;
+    const resp = try send_mcp_request(
+        sock_path,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"return 1\"}}}",
+        gpa,
+    );
+    defer gpa.free(resp);
+
+    // Mid-turn MCP response carries piggybacked steer, mail, and child status.
+    try testing.expect(std.mem.find(u8, resp, "ok-result") != null);
+    try testing.expect(std.mem.find(u8, resp, "[ymir mail] urgent: rebase first") != null);
+    try testing.expect(std.mem.find(u8, resp, "[ymir mail] #8613 reply from oracle") != null);
+    try testing.expect(
+        std.mem.find(u8, resp, "[ymir status] yw_child1 (tests): done (exit 0)") != null,
+    );
+    // steer_queue was atomically drained, so turn_end does NOT send a duplicate prompt.
+    try testing.expect(!driver.agent().steer_pending());
+    try driver.feed_line(
+        \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+    );
+    try testing.expectEqual(lines_before_mcp, fake_child.written.items.len);
+
+    // (c) Steer arriving after the last tools/call still flushes once on turn_end.
+    try driver.agent().prompt(.{ .text = "turn 2" });
+    const lines_before_t2_end = fake_child.written.items.len;
+    _ = try driver.agent().steer(.{ .text = "after last tool call" });
+    try testing.expect(driver.agent().steer_pending());
+    try driver.feed_line(
+        \\{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}
+    );
+    try testing.expect(!driver.agent().steer_pending());
+    try testing.expectEqual(lines_before_t2_end + 1, fake_child.written.items.len);
+    const flushed = fake_child.written.items[fake_child.written.items.len - 1];
+    try testing.expect(std.mem.find(u8, flushed, "after last tool call") != null);
+
+    // P0.4: Oversized 12 KB ACP response spills to file and stays <= 7,500 B.
+    hook.big_output = true;
+    const big_resp = try send_mcp_request(
+        sock_path,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"return 2\"}}}",
+        gpa,
+    );
+    defer gpa.free(big_resp);
+    try testing.expect(std.mem.find(u8, big_resp, "truncated for ACP") != null);
+    try testing.expect(std.mem.find(u8, big_resp, "mcp-spill-") != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, big_resp, .{});
+    defer parsed.deinit();
+    const content = parsed.value.object.get("result").?.object.get("content").?.array.items[0];
+    const text_val = content.object.get("text").?.string;
+    try testing.expect(text_val.len <= products.ANTIGRAVITY.mcp_max_response_bytes);
+}

@@ -329,14 +329,30 @@ const OwnedBlock = union(enum) {
     }
 };
 
+pub const PiggybackSteer = struct {
+    id: []const u8,
+    text: []const u8,
+    mail_id: i64 = 0,
+};
+
 const OwnedPrompt = struct {
     id: []u8,
     blocks: []OwnedBlock,
+    mail_id: i64 = 0,
 
     fn clone(
         gpa: Allocator,
         id: []const u8,
         blocks: []const wire.Block,
+    ) Allocator.Error!OwnedPrompt {
+        return clone_with_mail_id(gpa, id, blocks, 0);
+    }
+
+    fn clone_with_mail_id(
+        gpa: Allocator,
+        id: []const u8,
+        blocks: []const wire.Block,
+        mail_id: i64,
     ) Allocator.Error!OwnedPrompt {
         const id_copy = try gpa.dupe(u8, id);
         errdefer gpa.free(id_copy);
@@ -358,7 +374,7 @@ const OwnedPrompt = struct {
             };
             built += 1;
         }
-        return .{ .id = id_copy, .blocks = owned_blocks };
+        return .{ .id = id_copy, .blocks = owned_blocks, .mail_id = mail_id };
     }
 
     fn plain_text(self: *const OwnedPrompt, arena: Allocator) Allocator.Error![]u8 {
@@ -682,6 +698,16 @@ pub fn prompt(self: *Session, id: []const u8, blocks: []const wire.Block) Alloca
 
 /// Submits a steer during an active turn (spec 3.5 rule 2).
 pub fn steer(self: *Session, id: []const u8, blocks: []const wire.Block) Allocator.Error!void {
+    return self.steer_with_mail_id(id, blocks, 0);
+}
+
+/// Submits a steer carrying an optional durable `mail_id` for idempotent piggyback receipts.
+pub fn steer_with_mail_id(
+    self: *Session,
+    id: []const u8,
+    blocks: []const wire.Block,
+    mail_id: i64,
+) Allocator.Error!void {
     if (self.state == .dead) return;
     if (self.state == .idle or self.state == .ready) {
         try self.prompt(id, blocks);
@@ -689,14 +715,22 @@ pub fn steer(self: *Session, id: []const u8, blocks: []const wire.Block) Allocat
     }
     if (self.state == .starting) {
         if (self.held_prompt == null) {
-            self.held_prompt = try OwnedPrompt.clone(self.gpa, id, blocks);
+            self.held_prompt = try OwnedPrompt.clone_with_mail_id(
+                self.gpa,
+                id,
+                blocks,
+                mail_id,
+            );
         } else {
-            try self.steer_queue.append(self.gpa, try OwnedPrompt.clone(self.gpa, id, blocks));
+            try self.steer_queue.append(
+                self.gpa,
+                try OwnedPrompt.clone_with_mail_id(self.gpa, id, blocks, mail_id),
+            );
         }
         return;
     }
 
-    var owned = try OwnedPrompt.clone(self.gpa, id, blocks);
+    var owned = try OwnedPrompt.clone_with_mail_id(self.gpa, id, blocks, mail_id);
     errdefer owned.deinit(self.gpa);
 
     switch (self.desc.wire) {
@@ -1387,11 +1421,41 @@ fn on_turn_end(self: *Session, te: wire.TurnEndEvent) Allocator.Error!void {
     {
         try self.flush_acp_steers_as_one_prompt();
     } else if (te.stop == .cancelled or te.stop == .@"error") {
-        // Cancel/error clears any unstarted ACP steer queue cleanly with warnings if needed.
+        // Never silently drop queued ACP steers on cancel/error: emit warnings before clearing.
         if (self.desc.wire == .acp and self.steer_queue.items.len > 0) {
-            self.clear_steer_queue();
+            try self.drain_unanswered_steers_with_warnings();
         }
     }
+}
+
+/// Atomically drains pending ACP steers for mid-turn MCP piggybacking, records them in
+/// `self.record` for fold/restart handoff, and clears `steer_queue` so `turn_end` never
+/// duplicates them.
+pub fn take_queued_steers_for_piggyback(
+    self: *Session,
+    arena: Allocator,
+) Allocator.Error![]PiggybackSteer {
+    if (self.desc.wire != .acp or self.steer_queue.items.len == 0) return &.{};
+    const out = try arena.alloc(PiggybackSteer, self.steer_queue.items.len);
+    for (self.steer_queue.items, 0..) |*st, i| {
+        const txt = try st.plain_text(arena);
+        out[i] = .{
+            .id = try arena.dupe(u8, st.id),
+            .text = txt,
+            .mail_id = st.mail_id,
+        };
+        if (txt.len > 0) {
+            try self.append_record_parts(&.{ "User (mid-turn steer): ", txt });
+        }
+    }
+    self.clear_steer_queue();
+    return out;
+}
+
+/// Appends a piggybacked mid-turn notice to the verbatim session record.
+pub fn record_piggyback_note(self: *Session, text: []const u8) Allocator.Error!void {
+    if (text.len == 0) return;
+    try self.append_record_parts(&.{ "Mid-turn notice:\n", text });
 }
 
 fn dispatch_prompt(self: *Session, owned: *const OwnedPrompt) Allocator.Error!void {
