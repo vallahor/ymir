@@ -1,41 +1,151 @@
-//! The breadcrumb menu selects an owner from the subscribed root's roster.
+//! Breadcrumb dropdown menus: project sessions (Open, Recent, New session) and session
+//! owners (Main, workers, and optional fork parent lineage).
 const std = @import("std");
 const ymui = @import("ymui");
+const wire = @import("ymir_client").wire;
 const Tabs = @import("worker_tabs.zig").Tabs;
 const Sizes = @import("frame_layout.zig").Sizes;
 const Context = ymui.Context;
 const Id = ymui.Id;
 const Error = ymui.context.Error;
+
 const ROWS_VISIBLE_MAX = 8;
+pub const PROJECT_MENU_ROWS: u32 = 8;
+pub const PROJECT_ENTRIES_MAX: u32 = 24;
 const WORKER_TAG_PREFIX = "crumb_pick_";
 const TAG_BYTES_MAX = WORKER_TAG_PREFIX.len + @import("ymir_client").client.SESSION_ID_BYTES_MAX;
 
-pub const Choice = union(enum) { main, worker: u32 };
+pub const Kind = enum(u8) { none, workers, project };
+
+pub const Choice = union(enum) {
+    main,
+    worker: u32,
+    session: u32,
+    new_session,
+};
+
+pub const ProjectEntry = struct {
+    session_index: u32,
+    title: []const u8,
+    note: []const u8,
+    open: bool,
+    current: bool,
+    status: wire.SessionStatus,
+};
+
+pub const ParentInfo = struct {
+    session_index: u32,
+    title: []const u8,
+};
+
+/// Places a menu above or below its anchor within the viewport (`app_header.odin:385`).
+pub fn menu_place(
+    anchor: ymui.metrics.Rect,
+    width: f32,
+    height: f32,
+    viewport: ymui.metrics.Size,
+    scale: f32,
+) ymui.metrics.Rect {
+    const gap = 4 * scale;
+    const edge = 8 * scale;
+    const below = @max(0, viewport.height - (anchor.y + anchor.height + gap) - edge);
+    const above = @max(0, anchor.y - gap - edge);
+    var rect: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = width, .height = height };
+    if (height <= below or below >= above) {
+        rect.height = @min(height, below);
+        rect.y = anchor.y + anchor.height + gap;
+    } else {
+        rect.height = @min(height, above);
+        rect.y = anchor.y - gap - rect.height;
+    }
+    const raw_x = if (anchor.x + anchor.width / 2 < viewport.width / 2)
+        anchor.x
+    else
+        anchor.x + anchor.width - width;
+    const max_x = @max(edge, viewport.width - width - edge);
+    rect.x = std.math.clamp(raw_x, edge, max_x);
+    return rect;
+}
+
+/// Maps a keyboard item slot `item` to its visual row in the workers menu (skipping the
+/// empty-roster notice line when no workers exist and a parent row is shown).
+pub fn worker_item_row(item: u32, worker_count: u32) u32 {
+    return if (worker_count > 0 or item == 0) item else item + 1;
+}
+
 pub const Menu = struct {
+    kind: Kind = .none,
     anchor: Id = .none,
+    project: Id = .none,
     session: Id = .none,
     worker: Id = .none,
     card: Id = .none,
     cursor: u32 = 0,
 
+    pub fn close(menu: *Menu) void {
+        menu.* = .{};
+    }
+
     pub fn toggle(menu: *Menu, ctx: *Context, id: Id, workers: *const Tabs) void {
         menu.* = if (menu.anchor == id) .{} else .{
+            .kind = .workers,
             .anchor = id,
             .cursor = if (workers.active) |tab| workers.index_at(tab) + 1 else 0,
         };
         ctx.refresh(@src());
     }
 
-    fn pick(menu: *Menu, ctx: *Context, row: u32) Choice {
+    pub fn toggle_project(menu: *Menu, ctx: *Context, id: Id) void {
+        menu.* = if (menu.anchor == id and menu.kind == .project) .{} else .{
+            .kind = .project,
+            .anchor = id,
+            .cursor = 0,
+        };
+        ctx.refresh(@src());
+    }
+
+    fn pick_worker(
+        menu: *Menu,
+        ctx: *Context,
+        row: u32,
+        worker_count: u32,
+        parent: ?ParentInfo,
+    ) ?Choice {
         menu.* = .{};
         ctx.refresh(@src());
-        return if (row == 0) .main else .{ .worker = row - 1 };
+        if (row == 0) return .main;
+        if (row <= worker_count) return .{ .worker = row - 1 };
+        if (parent) |p| return .{ .session = p.session_index };
+        return null;
+    }
+
+    fn pick_project(
+        menu: *Menu,
+        ctx: *Context,
+        row: u32,
+        entries: []const ProjectEntry,
+    ) Choice {
+        menu.* = .{};
+        ctx.refresh(@src());
+        if (row < entries.len) return .{ .session = entries[row].session_index };
+        return .new_session;
     }
 
     /// The open menu takes its input before the pane underneath it.
-    pub fn input(menu: *Menu, ctx: *Context, count: u32) ?Choice {
+    pub fn input(
+        menu: *Menu,
+        ctx: *Context,
+        worker_count: u32,
+        parent: ?ParentInfo,
+        project_entries: []const ProjectEntry,
+    ) ?Choice {
         if (menu.anchor == .none) return null;
-        menu.cursor = @min(menu.cursor, count);
+        const max_cursor: u32 = switch (menu.kind) {
+            .none => return null,
+            .workers => worker_count + @as(u32, if (parent != null) 1 else 0),
+            .project => @intCast(project_entries.len),
+        };
+        menu.cursor = @min(menu.cursor, max_cursor);
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
             switch (event.data) {
@@ -44,14 +154,22 @@ pub const Menu = struct {
                     if (key.action != .press and key.code != .up and key.code != .down) continue;
                     switch (key.code) {
                         .up => menu.cursor -|= 1,
-                        .down => menu.cursor = @min(count, menu.cursor + 1),
+                        .down => menu.cursor = @min(max_cursor, menu.cursor + 1),
                         .tab => menu.cursor = if (key.mods.shift)
                             menu.cursor -| 1
                         else
-                            @min(count, menu.cursor + 1),
+                            @min(max_cursor, menu.cursor + 1),
                         .home => menu.cursor = 0,
-                        .end => menu.cursor = count,
-                        .enter => if (count != 0) return menu.pick(ctx, menu.cursor),
+                        .end => menu.cursor = max_cursor,
+                        .enter => switch (menu.kind) {
+                            .none => {},
+                            .workers => {
+                                if (worker_count != 0 or (parent != null and menu.cursor > 0)) {
+                                    return menu.pick_worker(ctx, menu.cursor, worker_count, parent);
+                                }
+                            },
+                            .project => return menu.pick_project(ctx, menu.cursor, project_entries),
+                        },
                         .escape => menu.* = .{},
                         else => {},
                     }
@@ -59,7 +177,7 @@ pub const Menu = struct {
                 .wheel => |wheel| {
                     if (!inside(ctx, menu.card, wheel.position)) continue;
                     ctx.handle(event, @src());
-                    if (wheel.delta.y > 0) menu.cursor = @min(count, menu.cursor + 1);
+                    if (wheel.delta.y > 0) menu.cursor = @min(max_cursor, menu.cursor + 1);
                     if (wheel.delta.y < 0) menu.cursor -|= 1;
                 },
                 .mouse => |mouse| {
@@ -79,7 +197,6 @@ pub const Menu = struct {
         return null;
     }
 
-    /// Only build a window of rows. A session id keys each clickable worker across resyncs.
     pub fn draw(
         menu: *Menu,
         ctx: *Context,
@@ -87,12 +204,40 @@ pub const Menu = struct {
         workers: *const Tabs,
         session: []const u8,
         main_note: []const u8,
+        parent: ?ParentInfo,
+        project_entries: []const ProjectEntry,
+    ) Error!?Choice {
+        return switch (menu.kind) {
+            .none => null,
+            .workers => menu.draw_workers(ctx, sizes, workers, session, main_note, parent),
+            .project => menu.draw_project(ctx, sizes, project_entries),
+        };
+    }
+
+    /// Only build a window of rows. A session id keys each clickable worker across resyncs.
+    fn draw_workers(
+        menu: *Menu,
+        ctx: *Context,
+        sizes: Sizes,
+        workers: *const Tabs,
+        session: []const u8,
+        main_note: []const u8,
+        parent: ?ParentInfo,
     ) Error!?Choice {
         const anchor = ctx.box_of(menu.anchor) orelse return null;
+        const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / 20 else 1;
         const width = @min(ctx.metrics.size.width, sizes.crumb_max);
-        const y = anchor.y + anchor.height;
+        const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const has_parent = parent != null;
+        const total_items: u32 = @as(u32, workers.count) + 1 + @as(u32, if (has_parent) 1 else 0);
+        const est_rows: u32 = @min(
+            ROWS_VISIBLE_MAX,
+            total_items + @as(u32, if (workers.count == 0) 1 else 0),
+        );
+        const est_h = @as(f32, @floatFromInt(est_rows)) * sizes.chip + 2 * padding;
+        const placed = menu_place(anchor, width, est_h, ctx.metrics.size, scale);
         menu.card = try ymui.layer_begin(ctx, @src(), .{
-            .origin = .{ .x = @min(anchor.x, ctx.metrics.size.width - width), .y = y },
+            .origin = .{ .x = placed.x, .y = placed.y },
             .trap = true,
             .card = .{
                 .tag = "crumb_choices",
@@ -106,12 +251,12 @@ pub const Menu = struct {
         });
         defer ymui.layer_end(ctx);
         const count: u32 = @as(u32, workers.count) + 1;
-        menu.cursor = @min(menu.cursor, count - 1);
-        const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
-        const available = @max(0, ctx.metrics.size.height - y - 2 * padding);
+        menu.cursor = @min(menu.cursor, total_items - 1);
+        const available = @max(0, placed.height - 2 * padding);
         const fit = @max(1, @floor(available / sizes.chip));
         const visible: u32 = @intFromFloat(@min(ROWS_VISIBLE_MAX, fit));
-        const first = menu.cursor -| (visible - 1);
+        const worker_cursor = @min(menu.cursor, count - 1);
+        const first = worker_cursor -| (visible - 1);
         const active = if (workers.active) |tab| workers.index_at(tab) + 1 else 0;
         for (first..@min(count, first + visible)) |i| {
             const row: u32 = @intCast(i);
@@ -150,7 +295,7 @@ pub const Menu = struct {
             const note = if (main) main_note else @tagName(workers.states[row - 1]);
             _ = try ymui.label(ctx, @src(), note, .{ .color = .muted, .wrap = .none });
             ymui.box_end(ctx);
-            if (hit.fired()) return menu.pick(ctx, row);
+            if (hit.fired()) return menu.pick_worker(ctx, row, workers.count, parent);
         }
         if (workers.count == 0) {
             _ = try ymui.label(ctx, @src(), "No workers", .{
@@ -158,9 +303,166 @@ pub const Menu = struct {
                 .tag = "crumb_empty",
             });
         }
+        if (parent) |p| {
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .{ .fixed = if (ctx.metrics.unit == .pixel) 1 else 0 },
+                .fill = .border,
+            });
+            ymui.box_end(ctx);
+            const p_row = count;
+            const pid = try ctx.make_id(@src(), .none);
+            const phit = try ymui.element.interact(ctx, @src(), pid, .{ .tab = null });
+            try ymui.element.box_open(ctx, pid, .{
+                .tag = "crumb_parent",
+                .semantic = .list_item,
+                .width = .grow,
+                .height = .{ .fixed = sizes.chip },
+                .align_y = .center,
+                .gap = .sm,
+                .padding_x = .sm,
+                .clip_x = true,
+                .fill = if (phit.hovered) .hover else if (p_row == menu.cursor)
+                    .selection
+                else
+                    .none,
+            });
+            var fbuf: [160]u8 = undefined;
+            const label = std.mem.print(&fbuf, "forked from {s}", .{p.title}) catch "forked from";
+            _ = try ymui.label(ctx, @src(), label, .{ .color = .muted, .wrap = .none });
+            ymui.box_end(ctx);
+            if (phit.hovered) {
+                try ymui.tooltip(ctx, pid, "Open the session this one was forked from", .above);
+            }
+            if (phit.fired()) return menu.pick_worker(ctx, p_row, workers.count, parent);
+        }
+        return null;
+    }
+
+    fn draw_project(
+        menu: *Menu,
+        ctx: *Context,
+        sizes: Sizes,
+        entries: []const ProjectEntry,
+    ) Error!?Choice {
+        const anchor = ctx.box_of(menu.anchor) orelse return null;
+        const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / 20 else 1;
+        const width = @min(
+            ctx.metrics.size.width - 16 * scale,
+            if (ctx.metrics.unit == .pixel) 360 * scale else 42,
+        );
+        const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        var open_n: usize = 0;
+        for (entries) |entry| if (entry.open) {
+            open_n += 1;
+        };
+        const heads: usize = @as(usize, if (open_n > 0) 1 else 0) +
+            @as(usize, if (entries.len > open_n) 1 else 0);
+        const est_h = @as(f32, @floatFromInt(entries.len + 1 + heads)) * sizes.chip + 2 * padding;
+        const placed = menu_place(anchor, width, est_h, ctx.metrics.size, scale);
+        menu.card = try ymui.layer_begin(ctx, @src(), .{
+            .origin = .{ .x = placed.x, .y = placed.y },
+            .trap = true,
+            .card = .{
+                .tag = "crumb_project_choices",
+                .direction = .column,
+                .width = .{ .fixed = width },
+                .padding = .sm,
+                .fill = .surface,
+                .border = .thin,
+                .radius = .round,
+            },
+        });
+        defer ymui.layer_end(ctx);
+
+        menu.cursor = @min(menu.cursor, @as(u32, @intCast(entries.len)));
+        for (entries, 0..) |entry, i| {
+            const row: u32 = @intCast(i);
+            if (i == 0 and open_n > 0) {
+                try draw_menu_head(ctx, sizes, "Open", "crumb_head_open");
+            } else if (i == open_n) {
+                try draw_menu_head(ctx, sizes, "Recent", "crumb_head_recent");
+            }
+            const id = try ctx.make_id(@src(), .{ .number = i });
+            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+            var tag_buf: [32]u8 = undefined;
+            const tag = std.mem.print(&tag_buf, "crumb_project_row_{d}", .{i}) catch
+                "crumb_project_row";
+            try ymui.element.box_open(ctx, id, .{
+                .tag = tag,
+                .semantic = .list_item,
+                .width = .grow,
+                .height = .{ .fixed = sizes.chip },
+                .align_y = .center,
+                .gap = .sm,
+                .padding_x = .sm,
+                .clip_x = true,
+                .fill = if (hit.hovered) .hover else if (row == menu.cursor) .selection else .none,
+            });
+            if (entry.current) {
+                const icon: ymui.command.Icon = .check;
+                _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .accent });
+            }
+            const title = if (entry.title.len > 0) entry.title else "(empty)";
+            _ = try ymui.label(ctx, @src(), title, .{
+                .color = if (entry.current) .strong else .text,
+                .wrap = .none,
+            });
+            try ymui.spacer(ctx, @src(), .none);
+            if (entry.note.len > 0) {
+                _ = try ymui.label(ctx, @src(), entry.note, .{
+                    .role = .small,
+                    .color = .faint_text,
+                    .wrap = .none,
+                });
+            }
+            ymui.box_end(ctx);
+            if (hit.fired()) return menu.pick_project(ctx, row, entries);
+        }
+
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .{ .fixed = if (ctx.metrics.unit == .pixel) 1 else 0 },
+            .fill = .border,
+        });
+        ymui.box_end(ctx);
+        const new_row: u32 = @intCast(entries.len);
+        const nid = try ctx.make_id(@src(), .none);
+        const nhit = try ymui.element.interact(ctx, @src(), nid, .{ .tab = null });
+        try ymui.element.box_open(ctx, nid, .{
+            .tag = "crumb_project_new",
+            .semantic = .list_item,
+            .width = .grow,
+            .height = .{ .fixed = sizes.chip },
+            .align_y = .center,
+            .gap = .sm,
+            .padding_x = .sm,
+            .clip_x = true,
+            .fill = if (nhit.hovered) .hover else if (new_row == menu.cursor) .selection else .none,
+        });
+        _ = try ymui.label(ctx, @src(), "+", .{ .color = .muted, .wrap = .none });
+        _ = try ymui.label(ctx, @src(), "New session", .{ .wrap = .none });
+        ymui.box_end(ctx);
+        if (nhit.fired()) return menu.pick_project(ctx, new_row, entries);
         return null;
     }
 };
+
+fn draw_menu_head(ctx: *Context, sizes: Sizes, label: []const u8, tag: []const u8) Error!void {
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .tag = tag,
+        .width = .grow,
+        .height = .{ .fixed = sizes.chip },
+        .padding_x = .sm,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), label, .{
+        .role = .small,
+        .color = .faint_text,
+        .wrap = .none,
+    });
+    ymui.row_end(ctx);
+}
 
 fn inside(ctx: *Context, id: Id, point: ymui.metrics.Point) bool {
     const rect = ctx.box_of(id) orelse return false;

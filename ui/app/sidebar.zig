@@ -1098,18 +1098,47 @@ fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: 
         ctx.refresh(@src());
     };
     if (app.diff.launcher != .session or app.launcher_button != hit.id) return;
+    try draw_session_menu_card(app, ctx, index, null);
+}
+
+pub fn draw_session_menu_card(
+    app: *App,
+    ctx: *Context,
+    index: u32,
+    origin: ?ymui.metrics.Point,
+) Error!void {
     const can_dismiss = ctx.metrics.unit == .pixel and app.listed_worker_count(index) != 0;
     const width = @min(ctx.metrics.size.width, 8 * ctx.metrics.line);
-    const menu = try ymui.layer_begin(ctx, @src(), .{ .trap = true, .card = .{
-        .tag = "view_menu",
-        .direction = .column,
-        .width = if (can_dismiss) .{ .fixed = width } else .fit,
-        .padding = .sm,
-        .fill = .surface,
-        .border = .thin,
-        .radius = .round,
-    } });
+    const menu = try ymui.layer_begin(ctx, @src(), .{
+        .origin = origin,
+        .trap = true,
+        .card = .{
+            .tag = "view_menu",
+            .direction = .column,
+            .width = if (can_dismiss) .{ .fixed = width } else .fit,
+            .padding = .sm,
+            .fill = .surface,
+            .border = .thin,
+            .radius = .round,
+        },
+    });
     defer ymui.layer_end(ctx);
+    if (app.turn_runs(index)) {
+        if (try ymui.list_item(ctx, @src(), "Stop turn", .{ .tag = "session_stop_turn" })) {
+            app.diff.launcher = .closed;
+            app.stop_turn(index, ctx.now_ms);
+            ctx.refresh(@src());
+            return;
+        }
+    }
+    if (app.is_current(index) or app.find_open(app.session_id(index)) != null) {
+        if (try ymui.list_item(ctx, @src(), "Close session", .{ .tag = "session_close" })) {
+            app.diff.launcher = .closed;
+            _ = app.close_session(app.session_id(index), true, ctx.now_ms);
+            ctx.refresh(@src());
+            return;
+        }
+    }
     // End session (src/gui/app_ctxmenu.odin:203): open in this window, or held by a runner; the
     // wire lists only a running one as held.
     if (app.is_current(index) or app.session_status(index) == .running) {
