@@ -296,6 +296,8 @@ pub const App = struct {
     /// null with local_time uses local timezone.
     tz_offset_s: ?i64 = null,
     local_time: bool = false,
+    masked_hash: u64 = 0,
+    user_fold: @import("timeline_layout.zig").UserFoldState = .{},
     workers_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).workers_cleanup_s,
     /// At most this many workers run at once: the note of a queued worker names it.
     workers_max: i32 = @as(@import("state.zig").Settings, .{}).workers_max,
@@ -496,6 +498,7 @@ pub const App = struct {
         app.worker_expanded.deinit(app.gpa);
         app.ui_state.deinit(app.gpa);
         app.card.deinit();
+        app.user_fold.deinit(app.gpa);
         app.view.deinit(app.gpa);
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
@@ -1695,6 +1698,7 @@ pub const App = struct {
         app.current_len = @intCast(id.len);
         if (app.find_session(id)) |index| app.selected = index;
         app.reset_panels();
+        app.user_fold.clear();
         if (app.views.items.len > 0) {
             app.status.mode_highlight_state = app.views.items[0].mode_highlight;
         }
@@ -2379,9 +2383,10 @@ pub const App = struct {
                 app.plan_popup.scroll_offset = 0;
             }
         }
-        if (app.focus == .composer and !worker_view and
-            !app.quit_dialog.open and !app.cleanup.open)
-        {
+        const had_card = app.card.request().len > 0 and !app.card.answered;
+        const composer_typing_allowed = app.focus == .composer and !worker_view and
+            !app.quit_dialog.open and !app.cleanup.open;
+        if (composer_typing_allowed and !had_card) {
             app.card.note_typing(ctx, true);
         }
         const edit = &app.composer.undo;
@@ -2392,6 +2397,45 @@ pub const App = struct {
             try app.card.sync(app.gpa, ctx, &app.timeline, typing or app.modal_shown)
         else
             null;
+        var confirm_guarded = false;
+        if (card_row) |row| {
+            const view = app.timeline.row(row);
+            if (!app.card.ask.active() and view.detail.request.kind == .confirm) {
+                if (composer_typing_allowed) {
+                    var saw_typing = false;
+                    for (ctx.frame_events()) |event| {
+                        if (event.handled) continue;
+                        switch (event.data) {
+                            .paste, .compose => saw_typing = true,
+                            .key => |key| {
+                                if (!key.mods.super and !key.mods.ctrl and
+                                    !key.mods.alt and
+                                    (key.code == .codepoint or key.code == .backspace or
+                                        key.code == .delete))
+                                {
+                                    saw_typing = true;
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                    if (saw_typing) {
+                        app.card.typed_ms = ctx.now_ms;
+                        app.card.armed = false;
+                        ctx.refresh(@src());
+                    }
+                }
+                const since = app.card.since_typed(ctx.now_ms);
+                if (since < dialogs_file.DIALOG_TYPING_GUARD_MS) {
+                    app.card.armed = false;
+                    confirm_guarded = true;
+                    ctx.wake_at(app.card.typed_ms + dialogs_file.DIALOG_TYPING_GUARD_MS, @src());
+                } else if (!app.card.armed and app.card.typed_ms > 0) {
+                    app.card.armed = true;
+                    ctx.refresh(@src());
+                }
+            }
+        }
         const now_ask = card_row != null and app.card.ask.active();
         if (!app.ask_open and now_ask) {
             app.ask_restore_composer = app.focus == .composer;
@@ -2432,15 +2476,13 @@ pub const App = struct {
                     0;
                 if (side > 0) {
                     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-                }
-                defer if (side > 0) ymui.row_end(ctx);
-                if (side > 0) {
                     try sidebar.draw(app, ctx, .{
                         .width = side,
                         .height = frame_metrics.size.height,
                         .focused = false,
                     });
                 }
+                defer if (side > 0) ymui.row_end(ctx);
                 if (!app.settings_window.shown) return;
                 const rich_before = app.view.chat_rich_blocks;
                 var motion: settings_file.Motion = .{
@@ -2584,8 +2626,21 @@ pub const App = struct {
         } else if (worker_view) {
             try app.take_keys(ctx);
         } else if (card_row) |row| {
-            const view = app.timeline.row(row);
-            if (app.card.take_keys(ctx, view)) |answer| app.ask(.{ .respond = answer });
+            if (confirm_guarded) {
+                for (ctx.frame_events()) |*event| {
+                    if (event.handled or event.data != .key) continue;
+                    const key = event.data.key;
+                    if (dialogs_file.dialog_pressed(key, .tab) and key.action == .press) {
+                        ctx.handle(event, @src());
+                        app.card.armed = true;
+                        confirm_guarded = false;
+                        ctx.refresh(@src());
+                    }
+                }
+            } else {
+                const view = app.timeline.row(row);
+                if (app.card.take_keys(ctx, view)) |answer| app.ask(.{ .respond = answer });
+            }
         } else if (grammars_shown) {
             if (app.grammars.take_keys(ctx)) |answer| app.grammar_answer(answer);
         } else if (image_menu) {
@@ -3382,10 +3437,98 @@ pub const App = struct {
                     .task = app.worker_label(idx),
                 };
             }
+            const MaskedRow = struct {
+                index: usize,
+                kind: wire.ItemKind,
+                body: ymir_client.timeline.Span,
+                extra: ymir_client.timeline.Span,
+                revision: u32,
+            };
+            var masked_buf: [64]MaskedRow = undefined;
+            var masked_n: usize = 0;
+            var fold_row: ?usize = null;
+            if (pixels) {
+                const tl_layout = @import("timeline_layout.zig");
+                const kinds = app.timeline.rows.items(.kind);
+                const bodies = app.timeline.rows.items(.body);
+                const extras = app.timeline.rows.items(.extra);
+                const details = app.timeline.rows.items(.detail);
+                const revisions = app.timeline.rows.items(.revision);
+                var hasher = std.hash.Wyhash.init(0);
+                for (kinds, 0..) |kind, row_idx| {
+                    if (masked_n >= masked_buf.len) break;
+                    const body_slice = app.timeline.store.items[bodies[row_idx].start..][0..bodies[row_idx].len];
+                    if (kind == .user_message) {
+                        const fold_cut = user_fold_cut(
+                            body_slice,
+                            tl_layout.USER_COLLAPSE_LINES,
+                            tl_layout.USER_COLLAPSE_CODEPOINTS,
+                        );
+                        if (fold_cut) |cut| {
+                            if (kinds.len - 1 - row_idx <= 2) fold_row = row_idx;
+                            if (!app.user_fold.opened.contains(row_idx)) {
+                                masked_buf[masked_n] = .{
+                                    .index = row_idx,
+                                    .kind = kind,
+                                    .body = bodies[row_idx],
+                                    .extra = extras[row_idx],
+                                    .revision = revisions[row_idx],
+                                };
+                                masked_n += 1;
+                                hasher.update(std.mem.asBytes(&row_idx));
+                                hasher.update(std.mem.asBytes(&cut));
+                                bodies[row_idx].len = @intCast(cut);
+                                revisions[row_idx] ^= 0x4000_0000;
+                            }
+                        }
+                        continue;
+                    }
+                    const should_mask = switch (kind) {
+                        .request => app.popup_style == .modal,
+                        .notice => details[row_idx].notice == .@"error" and
+                            app.toasts.is_dismissed_error(body_slice),
+                        else => false,
+                    };
+                    if (should_mask) {
+                        masked_buf[masked_n] = .{
+                            .index = row_idx,
+                            .kind = kind,
+                            .body = bodies[row_idx],
+                            .extra = extras[row_idx],
+                            .revision = revisions[row_idx],
+                        };
+                        masked_n += 1;
+                        hasher.update(std.mem.asBytes(&row_idx));
+                        kinds[row_idx] = .agent_message;
+                        bodies[row_idx] = .{};
+                        extras[row_idx] = .{};
+                        revisions[row_idx] ^= 0x8000_0000;
+                    }
+                }
+                const next_mask_hash = if (masked_n > 0) hasher.final() else 0;
+                if (next_mask_hash != app.masked_hash) {
+                    app.masked_hash = next_mask_hash;
+                    app.view.revision = null;
+                }
+            }
+            defer if (masked_n > 0) {
+                const kinds = app.timeline.rows.items(.kind);
+                const bodies = app.timeline.rows.items(.body);
+                const extras = app.timeline.rows.items(.extra);
+                const revisions = app.timeline.rows.items(.revision);
+                for (masked_buf[0..masked_n]) |saved| {
+                    kinds[saved.index] = saved.kind;
+                    bodies[saved.index] = saved.body;
+                    extras[saved.index] = saved.extra;
+                    revisions[saved.index] = saved.revision;
+                }
+            };
+            const fold_lines: u16 = @intFromBool(fold_row != null and timeline_lines > 1);
+            const draw_timeline_lines = timeline_lines - fold_lines;
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
-                .lines = timeline_lines,
+                .lines = draw_timeline_lines,
                 .height = if (pixels) @max(0, center.timeline_height -
-                    @as(f32, @floatFromInt(center.timeline_lines - timeline_lines)) *
+                    @as(f32, @floatFromInt(center.timeline_lines - draw_timeline_lines)) *
                         ctx.metrics.line - steer_room) else null,
                 .diff = &app.diff,
                 .focused = app.focus == .timeline,
@@ -3400,6 +3543,27 @@ pub const App = struct {
                 .has_dialog = center.card_row != null,
                 .workers = worker_refs_buf[0..worker_n],
             });
+            if (fold_row) |row_idx| {
+                const is_open = app.user_fold.opened.contains(row_idx);
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .width = .grow,
+                    .height = .{ .fixed = ctx.metrics.line },
+                    .align_x = .end,
+                    .align_y = .center,
+                    .padding_right = .md,
+                });
+                const caption = if (is_open) "Show less" else "Show full message";
+                if (try ymui.button(ctx, @src(), caption, .{
+                    .tag = "user_fold_toggle",
+                    .size = .compact,
+                    .style = .subtle,
+                })) {
+                    try app.user_fold.set_open(app.gpa, row_idx, !is_open);
+                    app.view.revision = null;
+                    ctx.refresh(@src());
+                }
+                ymui.row_end(ctx);
+            }
             if (app.view.take_source()) |target| app.open_source(ctx, target);
             if (app.view.take_open_diff()) |request| {
                 app.open_turn_diff(ctx, request.turn, request.path);
@@ -3520,7 +3684,12 @@ pub const App = struct {
         });
         const caret_menu = above and popup == .menu and app.popup_style == .modal and
             ctx.metrics.unit == .pixel;
-        if (pixels) try app.host_status.draw(ctx);
+        if (pixels) {
+            try app.host_status.draw(ctx);
+            if (ctx.find_tag("host_restart")) |restart_id| {
+                try ymui.tooltip(ctx, restart_id, "ymir --host-stop", .above);
+            }
+        }
         if (pixels and app.current() != null and app.continuation.active()) {
             const can_run = app.continuation.ready(app.agent_exited, app.switching);
             if (try app.continuation.draw(ctx, width, can_run)) |op| {
@@ -3552,6 +3721,16 @@ pub const App = struct {
             frame_layout.card_end(ctx);
             return;
         }
+        var pointer_drop_at_end: ?usize = null;
+        const before_drop_len = app.composer.len;
+        if (pixels and app.composer.caret == app.composer.len) {
+            for (ctx.frame_events(), 0..) |event, ev_idx| {
+                if (!event.handled and event.data == .drop and event.data.drop.source == .pointer) {
+                    pointer_drop_at_end = ev_idx;
+                    break;
+                }
+            }
+        }
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,
@@ -3560,7 +3739,8 @@ pub const App = struct {
                 app.focus == .composer and
                 !app.diff.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
-                (popup == .none or (above and popup != .palette)),
+                (popup == .none or (above and popup != .palette) or
+                    (popup == .card and !app.card.armed and !app.card.ask.active())),
             .timeline = &app.timeline,
             .height = center.prompt_height,
             .visible_lines = center.visible_lines,
@@ -3569,6 +3749,17 @@ pub const App = struct {
             .running = app.turn_running(),
             .stopping = stopping,
         });
+        if (pointer_drop_at_end) |ev_idx| {
+            if (ctx.frame_events()[ev_idx].handled and
+                app.composer.len > before_drop_len and
+                app.composer.caret == app.composer.len and
+                app.composer.bytes[app.composer.len - 1] == ' ' and
+                app.composer.images.has_chip(app.composer.text()[before_drop_len..]))
+            {
+                app.composer.bytes[app.composer.len - 1] = '\n';
+                ctx.refresh(@src());
+            }
+        }
         // The model picker needs the chip ID declared by the composer footer.
         if (model_popup or (caret_menu and typed.focused)) try app.draw_popup(ctx, popup, card_row);
         ymui.column_end(ctx);
@@ -3729,6 +3920,7 @@ pub const App = struct {
                 if (key.code != .escape or !key.mods.is_none()) continue;
                 app.composer.end_edit();
             } else if (q.count != 0 and key.code == .up and key.mods.eql(.{ .alt = true })) {
+                if (q.count - 1 >= q.shown()) q.all = true;
                 app.ask(.{ .queue_action = .{
                     .source = .local,
                     .key = q.keys[q.count - 1],
@@ -4717,6 +4909,27 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
 /// The mark of the open session in the sidebar. The sidebar's header and the empty timeline's
 /// hint start after a blank place as wide, with the gap of a row: a session row's title starts
 /// there too.
+/// Byte cut for a long user message when folded, or null if it fits unfolded.
+fn user_fold_cut(body: []const u8, max_lines: usize, max_codepoints: usize) ?usize {
+    var lines: usize = 1;
+    var codepoints: usize = 0;
+    var cut: ?usize = null;
+    var i: usize = 0;
+    while (i < body.len) {
+        if (body[i] == '\n') {
+            if (lines == max_lines and cut == null) cut = i;
+            lines += 1;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(body[i]) catch 1;
+        const step = @min(seq_len, body.len - i);
+        codepoints += 1;
+        if (codepoints == max_codepoints and cut == null) cut = i + step;
+        i += step;
+    }
+    if (lines > max_lines or codepoints > max_codepoints) return cut orelse body.len;
+    return null;
+}
+
 pub const OPEN_MARK = "●";
 
 /// An empty place as wide as `sample` in the text role `.ui`, one line high. A label of only
